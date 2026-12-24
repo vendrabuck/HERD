@@ -2804,7 +2804,9 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   sign-in. The object is sent whole for a service that does not know
   `saved_filter_fields`: it ignores the field and replaces the page's object, as it did
   for every tab. A tab opened before the field existed still replaces the object. Rows per
-  page and a sort are one value under their own key, so their save replaces nothing else. \
+  page and a sort are one value under their own key, so their save replaces nothing else;
+  one whose save failed is sent again in the same way, and then replaces a newer one that
+  another tab saved for the same list in between. Known gap, see #2372. \
   Enforced in: `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `recordFilterChange`, `unsavedPatch`, `settleChanges`); `frontend/src/pages/InventoryPage.tsx` (`persistFilters`); `frontend/src/pages/ReservationsPage.tsx` (`persistFilters`); `frontend/src/pages/TopologyPage.tsx` (`persistFilters`) \
   Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`names each field changed since the last save, once, and forgets it once saved`, `names a cleared field, which the object it sends does not hold`, `names nothing after Clear filters, and only the later change once that is saved`, `names a field again with the next change, of any page, when its save failed`, `still names a field changed again while its save was out`, `keeps a change held through the read named until a save of it succeeds`, `a sign-out forgets the changes whose save failed`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`a %s picked here is saved, and nothing else`, `a %s cleared here is removed, and nothing else`, `a search of %j is saved, and nothing else`, `a change whose save failed replaces the newer value of its filter, and nothing else`, `Clear filters clears the newer values too`); `tests/e2e/test_two_tabs_saved_filters_playwright.py` (`test_two_tabs_that_change_different_filters_keep_both`)
 - **OPS-PREF-16.** A change of a filter, a sort, or the rows per page is saved, or the
@@ -2813,7 +2815,7 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   every PATCH carries every unsaved change, of every page, with the value the tab holds
   when the PATCH is sent. A PATCH that fails, or whose request has no answer after
   15 s (`PREFERENCES_TIMEOUT_MS`), leaves all of them unsaved. From then until one succeeds,
-  or the user signs out, the strip under the header (OPS-PREF-13) says `Could not save your list settings.` with the
+  or the user reloads the page or signs out, the strip under the header (OPS-PREF-13) says `Could not save your list settings.` with the
   reason, `Your latest changes to filters, sorting, or rows per page are kept for this visit but
   are not saved yet. HERD tries again when you make another change or open another page.`, and
   Retry. It says so of every save, whether or not the page had said before that the
@@ -2826,7 +2828,7 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   refuses because of one change (OPS-PREF-4) saves none of those it carries; the strip shows
   the reason, and the next PATCH after that change is corrected saves them all. \
   Enforced in: `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `unsavedPatch`, `save`, `saveWhenFree`, `settleChanges`); `frontend/src/api/userProfile.ts` (`patchPreferences`); `frontend/src/hooks/usePreferencesLoad.ts` (`usePreferencesLoad`); `frontend/src/components/layout/PreferencesNotice.tsx` (`PreferencesNotice`) \
-  Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`changes made %s stay unsaved when their save fails, and the next try saves each once`, `any later change carries what a failed save left, with the value it has by then`, `never sends a failed save again by itself`, `a sign-out drops the failure and the changes left unsaved`, `trying again does nothing while no save has failed: a waiting change keeps its wait`, `trying again joins a save already out, and takes along a change still waiting`, `a change taken along by a try that fails is not sent again when its own wait ends`, `a change due at a sign-out does not send the next account's failed save again`, `sends one save at a time: changes made while one is out follow once it %s`, `a save begun before a sign-out that %s after it is not the next account's`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`$reads: the change is saved, and nothing is said`, `$reads: said, kept, and saved on $again`, `the notice stays, with the focus of its Retry, until a save succeeds`, `a save tried again on a page change says nothing new, and fails quietly`, `never repeats a failed save by itself`); `frontend/src/test/pages/preferencesOneAccount.test.tsx` (`a change whose save failed is dropped, with its notice, on %s (issue #2272)`); `tests/e2e/test_inventory_saved_search_late_load_playwright.py` (`test_a_change_whose_save_failed_is_said_and_saved_by_retry`)
+  Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`changes made %s stay unsaved when their save fails, and the next try saves each once`, `any later change carries what a failed save left, with the value it has by then`, `never sends a failed save again by itself`, `a sign-out drops the failure and the changes left unsaved`, `trying again does nothing while no save has failed: a waiting change keeps its wait`, `trying again joins a save already out, and takes along a change still waiting`, `a change taken along by a try that fails is not sent again when its own wait ends`, `a change due at a sign-out does not send the next account's failed save again`, `sends one save at a time: changes made while one is out follow once it %s`, `a save begun before a sign-out that %s after it is not the next account's`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`$reads: the change is saved, and nothing is said`, `$reads: said, kept, and saved on $again`, `the notice stays, with the focus of its Retry, until a save succeeds`, `a change the service refuses is said, and holds back the later ones until it is corrected`, `a save tried again on a page change says nothing new, and fails quietly`, `never repeats a failed save by itself`); `frontend/src/test/pages/preferencesOneAccount.test.tsx` (`a change whose save failed is dropped, with its notice, on %s (issue #2272)`, `a Retry of the first account still out leaves the next account's Retry working`); `tests/e2e/test_inventory_saved_search_late_load_playwright.py` (`test_a_change_whose_save_failed_is_said_and_saved_by_retry`)
 
 **Out of scope.** Which keys each page stores and the browser's debounce
 (the page owners' documents); notification channel preferences (`integration.md`).
@@ -4388,6 +4390,8 @@ path changes, and on a compose stack `DB_SCHEMA` is set, so nothing changes ther
   time, although a registry read lists the device sooner (OPS-POLL-4).
 - Issue #2278: with `HEALTH_POLL_IN_USE_INTERVAL_SECONDS` at 300 or more, a tick can poll
   a device a peer has just claimed (OPS-POLL-4).
+- Issue #2372: a filter, sort, or rows per page whose save failed is sent again over a newer
+  value that another tab of the account stored in between (OPS-PREF-15).
 
 (#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REPORT-14; #2216 by
 OPS-POLL-4.)
