@@ -171,6 +171,18 @@ async def test_a_name_that_is_no_channel_is_ignored_and_one_that_is_no_event_is_
     assert await client.stored() == {"notifications": wanted}
 
 
+async def test_put_preferences_predating_failed_writes_it_on(client):
+    """Issue #1077: a save over preferences that predate reservation.failed stores it on."""
+    older = {name: value for name, value in ALL_EVENTS.items() if name != "reservation.failed"}
+    await client.store({"notifications": {"channels": ALL_CHANNELS, "events": older}})
+    wanted = {
+        "channels": ALL_CHANNELS,
+        "events": {**older, "reservation.failed": True, "reservation.updated": True},
+    }
+    assert await _save(client, {"events": {"reservation.updated": True}}) == wanted
+    assert await client.stored() == {"notifications": wanted}
+
+
 @pytest.mark.parametrize(
     "broken",
     [
