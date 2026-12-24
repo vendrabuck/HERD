@@ -10,13 +10,12 @@ the guard cannot see. This one holds:
   must refuse, with what the message tells the reader to do, and the changes it must
   pass. They use a limit of 6 lines and complexity 3 so that a case fits on the screen;
   one test pins the real limits;
-- the two counts on source written out here, and that a layout cannot change them;
+- the two counts on source written out here;
 - `lower` and `record`, directly and through `make function-budget`.
 """
 
 from __future__ import annotations
 
-import ast
 import os
 import shutil
 import subprocess
@@ -69,7 +68,9 @@ def _branches(complexity: int, name: str = "f", calls: int = 0) -> str:
 
 
 def _functions(tree: dict[str, str]) -> list[fb.Function]:
-    return [item for path, source in tree.items() for item in fb.functions_of(source, path)]
+    return [
+        item for path, source in tree.items() for item in fb.functions_of(source.encode(), path)
+    ]
 
 
 def _budget(tree: dict[str, str]) -> str:
@@ -142,6 +143,24 @@ IN_CLASS = "class C:\n    def f(self):\n" + "        work()\n" * 9
             {B: _function(10, "g")},
             [f"{A}::f is listed in", f"{B}::g is over the limit"],
             id="renamed-and-moved",
+        ),
+        pytest.param(
+            {A: _branches(5)},
+            {A: _branches(6, "g")},
+            [f"{A}::f is listed in", f"{A}::g is over the limit"],
+            id="renamed-and-grew-in-complexity",
+        ),
+        pytest.param(
+            {},
+            {A: "def f():\n    return join(" + "'some text', call(a),\n" * 20 + ").DONE\n"},
+            [f"{A}::f is over the limit"],
+            id="a-call-that-ends-in-an-upper-case-name-is-no-constant",
+        ),
+        pytest.param(
+            {},
+            {A: "def f():\n    return {" + "call_number_one(a): 'some text',\n" * 20 + "}\n"},
+            [f"{A}::f is over the limit"],
+            id="a-dict-with-computed-keys-is-no-table",
         ),
         pytest.param(
             {A: _function(10) + _function(8)},
@@ -233,12 +252,12 @@ def test_only_product_code_is_scanned(tmp_path):
 def test_the_limits_are_100_lines_and_complexity_20():
     # A change of either is the owner's decision; the budget is then recorded afresh.
     assert (fb.MAX_LINES, fb.MAX_COMPLEXITY) == (100, 20)
-    assert fb.judge(fb.functions_of(_function(100), A), "") == []
-    (line,) = fb.judge(fb.functions_of(_function(101), A), "")
+    assert fb.judge(_functions({A: _function(100)}), "") == []
+    (line,) = fb.judge(_functions({A: _function(101)}), "")
     assert "101 lines, complexity 1; the limit is 100 lines, complexity 20" in line
     ifs = "    if x: pass\n"
-    assert fb.judge(fb.functions_of("def f():\n" + ifs * 19, A), "") == []
-    (line,) = fb.judge(fb.functions_of("def f():\n" + ifs * 20, A), "")
+    assert fb.judge(_functions({A: "def f():\n" + ifs * 19}), "") == []
+    (line,) = fb.judge(_functions({A: "def f():\n" + ifs * 20}), "")
     assert "complexity 21" in line
 
 
@@ -266,13 +285,20 @@ def test_a_raise_with_a_reason_in_the_line_passes_as_the_message_says_it(before)
         (f"{A}::f 11 1 raised to 11 1:", "is not an entry"),
         (f"{A}::f 11 1 raised to 11 1: needed it", "is not an entry"),
         (f"{A}::f 11 1 raised to 10 1: one more device kind", "changed by hand with no reason"),
-        (fb._marked(fb.functions_of(_function(10), A)[0]).replace(" 10 ", " 11 "), "by hand"),
+        (fb._marked(_functions({A: _function(10)})[0]).replace(" 10 ", " 11 "), "by hand"),
         ("<<<<<<< HEAD", "is not an entry"),
     ],
 )
 def test_a_raise_without_a_reason_for_its_numbers_fails(line, says):
     problems = _judge({A: _function(11)}, line)
     assert says in problems[0]
+
+
+def test_a_line_written_twice_gives_no_room_to_a_copy_of_the_function():
+    twice = _budget(BEFORE) + _budget(BEFORE)
+    problems = _judge({A: _function(10), B: _function(10)}, twice)
+    assert [problem.split(" is ")[0] for problem in problems] == [f"{A}::f", f"{B}::f"]
+    assert fb.lower(_functions(BEFORE), twice, LIMIT) == _budget(BEFORE)
 
 
 def test_an_unsorted_file_fails():
@@ -288,70 +314,40 @@ def test_an_unsorted_file_fails():
 
 
 def _size(source: str) -> Size:
-    return fb.functions_of(source, A)[0].size
-
-
-LONG = "a_rather_long_argument_name"
-CALL = f"    result = call({LONG}_1, {LONG}_2, {LONG}_3)\n"  # 100 columns
-SPLIT_CALL = CALL.replace("call(", "a_call_with_a_longer_name(")
+    return _functions({A: source})[0].size
 
 
 @pytest.mark.parametrize(
     ("body", "lines"),
     [
         ("    pass\n", 2),
-        ("    a = 1; b = 2\n", 3),
-        ("    if a: b()\n    elif c: d()\n    else: e()\n", 7),
-        ("    try:\n        a()\n    except E:\n        b()\n    else:\n        c()\n"
-         "    finally:\n        d()\n", 9),
-        ("    for a in b:\n        c()\n    else:\n        d()\n", 5),
-        ("    match a:\n        case 1:\n            b()\n        case _:\n            c()\n", 6),
-        ("    with a:\n        class B(C):\n            '''Text.'''\n            d = 1\n", 4),
+        ("    if a:\n        b()\n    elif c:\n        d()\n    else:\n        e()\n", 7),
+        ("    call(\n        a,\n        b,\n    )\n", 5),
+        ("    # one\n\n    a()  # two\n\n    # three\n", 2),
+        ("    a = \\\n        b\n", 3),
+        ("    with a:\n\n        class B(C):\n            '''Text,\n\n            more.'''\n"
+         "            d = 1\n", 4),
         ("    @a\n    def g():\n        '''Text.'''\n        b()\n", 4),
-        (SPLIT_CALL, 4),
-        (SPLIT_CALL.replace(")", f", {LONG}_4)"), 7),
-        (SPLIT_CALL.replace("result = ", "return await "), 4),
-        (f"    if {LONG}_1 and {LONG}_2 and {LONG}_3 and {LONG}_4:\n        a()\n", 8),
-        (f"    from module import {LONG}_1, {LONG}_2, {LONG}_3\n", 4),
-        (f"    from module import {LONG}_1, {LONG}_2, {LONG}_3, {LONG}_4\n", 7),
-        ("    return " + "'some text ' " * 40 + "\n", 2),
-        ("    return f'{a} " + "some text " * 40 + "'\n", 2),
-        ("    return [" + "ONE, 'two', x.THREE, -4, (5, 6), " * 40 + "]\n", 2),
-        ("    return [" + "one, " * 40 + "]\n", 43),
-        ("    return {" + "'key': one, " * 40 + "}\n", 43),
-        ("    call(" + "a, " * 40 + ")\n", 43),
-        (f"    result = call('{'text' * 20}', a)\n", 4),
-        (f"    {LONG}, {LONG} = call({LONG}, {LONG})\n", 4),
-        (f"    if not ({LONG}_1 and {LONG}_2 and {LONG}_3 and {LONG}_4):\n        a()\n", 8),
+        ("    a = '''one\n\n    # two\n    '''\n    b()\n", 3),
+        ("    a = (\n        'one'\n        'two'\n    )\n", 4),
+        ("    a = (\n        f'{b}'\n        'two'\n    )\n", 4),
+        ("    a = [\n        ONE,\n        'two',\n        x.THREE,\n        (-4, 5),\n    ]\n", 2),
+        ("    a = {\n        'b': 1,\n        C: {2, 3},\n    }\n    d()\n", 3),
+        ("    a = [\n        one,\n        'two',\n    ]\n", 5),
+        ("    a = {\n        **b,\n        'c': 1,\n    }\n", 5),
+        ("    a = {\n        b(): 1,\n    }\n", 4),
+        ("    a = b(\n        c,\n    ).D\n", 4),
     ],
 )  # fmt: skip
 def test_lines(body, lines):
     assert _size("def f():\n" + body).lines == lines
+    assert _size("# above\n\nasync def f():\n" + body + "\n\nafter()\n").lines == lines
 
 
-def test_lines_of_a_long_signature_and_decorator():
-    parameters = "".join(f"{LONG}_{n}: int = 0, " for n in range(4))
-    assert _size(f"def f(*, {parameters}):\n    pass\n").lines == 7
-    stars = f"*{LONG}_args, **{LONG}_kwargs"
-    assert _size(f"def f({LONG}_1, {LONG}_2, {stars}):\n    pass\n").lines == 7
-    assert _size(f"@decorate({parameters.replace(': int', '')})\ndef f():\n    pass\n").lines == 8
-
-
-REFORMATS = [
-    ("f(a, b)", "f(\n        a,\n        b,\n    )"),
-    ("(a and b)", "(\n        a\n        and (b)\n    )"),
-    ("'one two'", '("one "\n        "two")'),
-    ("{'a': b}", "{\n\n        'a': b,  # why\n    }"),
-    ("a + b", "a \\\n        + b"),
-]
-
-
-@pytest.mark.parametrize("name", ["x", "x" * 90], ids=["short", "long"])
-@pytest.mark.parametrize(("one", "other"), REFORMATS)
-def test_a_layout_does_not_change_the_size(name, one, other):
-    first, second = (f"def f():\n    {name} = {text}\n" for text in (one, other))
-    assert ast.dump(ast.parse(first)) == ast.dump(ast.parse(second))
-    assert _size(first) == _size(second)
+def test_lines_of_a_signature_and_a_decorator():
+    assert (
+        _size("@decorate(\n    a,\n)\n@b\n# c\ndef f(\n    d,\n    e=1,\n):\n    pass\n").lines == 9
+    )
 
 
 @pytest.mark.parametrize(

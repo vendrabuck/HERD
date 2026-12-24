@@ -2,154 +2,162 @@
 # They may shrink, never grow. After a shrink, run `make function-budget`.
 # How it counts, and how to raise an entry: tests/unit/function_budget.py.
 
-services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant 154 10 0369e6d2
+services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant 164 10 79f36f57
 
-services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant_stream 190 22 21d1c448
+services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant_stream 192 22 98ca322a
 
-services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant_stream.<locals>._turn_frames 144 15 86b244e1
+services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant_stream.<locals>._turn_frames 143 15 ba42ea48
 
-services/ai-orchestrator/app/services/ai_client.py::AIClient.answer_reservation_question_streaming 142 32 b3c440ec
+services/ai-orchestrator/app/services/ai_client.py::AIClient.answer_reservation_question_streaming 147 32 ac01321b
 
-services/ai-orchestrator/app/services/ai_client.py::AIClient.answer_reservation_question_with_tools 108 17 cd6fbb0b
+services/ai-orchestrator/app/services/ai_client.py::AIClient.answer_reservation_question_with_tools 114 17 f53e4db0
 
-services/ai-orchestrator/app/services/committer.py::commit_proposal 65 21 eaeef2cd
+services/ai-orchestrator/app/services/committer.py::_apply_configs 102 9 824525a8
 
-services/ai-orchestrator/app/services/generator.py::_validate_against_inventory 48 22 e948b8ad
+services/ai-orchestrator/app/services/committer.py::commit_proposal 71 21 69981421
 
-services/ai-orchestrator/app/services/resolver.py::plan_assignment 70 22 036f0f84
+services/ai-orchestrator/app/services/generator.py::_validate_against_inventory 56 22 2dde994a
 
-services/auth/app/services/ldap_service.py::_structure_problem 47 32 9462080b
+services/ai-orchestrator/app/services/resolver.py::plan_assignment 69 22 1abf0472
 
-services/auth/app/services/ldap_sync_service.py::_reconcile_mapping 120 27 a81a0071
+services/auth/app/services/ldap_service.py::_structure_problem 42 32 85b54e22
 
-services/auth/app/services/ldap_sync_service.py::_run_deactivation_sweep 63 23 8f3d4b9c
+services/auth/app/services/ldap_sync_service.py::_reconcile_mapping 128 27 103f327c
 
-services/cabling/app/routes/topologies.py::update_topology 70 27 33f867f9
+services/auth/app/services/ldap_sync_service.py::_run_deactivation_sweep 64 23 1e18a9b3
 
-services/cabling/app/services/bulk_service.py::_import_topology_rows 149 32 0b0010b9
+services/cabling/app/routes/forks.py::save_fork_internal 104 16 ca146057
+
+services/cabling/app/routes/topologies.py::update_topology 83 27 6a1985be
+
+services/cabling/app/services/bulk_service.py::_import_topology_rows 157 32 416780f6
 
 services/cabling/app/services/canvas_shape.py::_drain 50 31 aa401a8f
 
 services/cabling/app/services/canvas_shape.py::_judge 61 37 15ba1bf2
 
-services/cabling/app/services/canvas_shape.py::_judge_items 73 38 27691393
+services/cabling/app/services/canvas_shape.py::_judge_items 71 38 c3ffd1c4
 
 services/cabling/app/services/canvas_shape.py::_node_structure 34 27 b79bce06
 
-services/cabling/app/services/connection_service.py::create_connections_bulk 66 21 9efc82e7
+services/cabling/app/services/connection_service.py::create_connections_bulk 76 21 bde73471
 
-services/cabling/app/services/fork_save_service.py::_cheapest_own_path 60 29 1dd50aac
+services/cabling/app/services/fork_save_service.py::_cheapest_own_path 58 29 38326108
 
-services/cabling/app/services/fork_save_service.py::prune_fork_devices 119 28 66e88474
+services/cabling/app/services/fork_save_service.py::prune_fork_devices 137 28 48f1cd60
 
-services/cabling/app/services/fork_save_service.py::resolve_canvas_wiring 200 47 50c9f269
+services/cabling/app/services/fork_save_service.py::resolve_canvas_wiring 191 47 2790d509
 
-services/cabling/app/services/fork_save_service.py::save_fork 113 13 5dcaaa44
+services/cabling/app/services/fork_save_service.py::save_fork 116 13 180a90bb
 
-services/cabling/app/services/link_sharing.py::apply_sharing 106 37 49641586
+services/cabling/app/services/link_sharing.py::apply_sharing 114 37 5315b7f3
 
-services/cabling/app/services/pathfind_service.py::choose_path 53 26 ff328f06
+services/cabling/app/services/pathfind_service.py::choose_path 52 26 633ad769
 
 services/cabling/app/services/topology_validation.py::validate_canvas_edges 86 24 cf22b7a9
 
-services/common/herd_common/column_text.py::_walk 67 34 f073582b
+services/common/herd_common/column_text.py::_walk 65 34 87e7057f
 
-services/common/herd_common/device_config.py::_evaluated_property_keys 50 22 5fbb1800
+services/common/herd_common/device_config.py::_evaluated_property_keys 49 22 278a6e17
 
 services/common/herd_common/device_config.py::_rule_text 79 58 96bcef8c
 
 services/common/herd_common/device_config.py::_string_sets_not_of_strings 31 23 70130d51
 
-services/common/herd_common/device_config.py::_structural_problem 83 41 72cb6d71
+services/common/herd_common/device_config.py::_structural_problem 78 41 539e7f01
 
-services/common/herd_common/jetstream.py::run_durable_consumer 159 31 4e378ae0
+services/common/herd_common/jetstream.py::run_durable_consumer 160 31 309a700c
 
-services/common/herd_common/json_depth.py::_admits_object 28 21 a7d29835
+services/common/herd_common/json_depth.py::_admits_object 24 21 17f4b01e
 
 services/common/herd_common/l3_validation.py::validate_one_route 55 22 28e297cb
 
-services/common/herd_common/outbox.py::run_outbox_relay 96 25 7dfb38ad
+services/common/herd_common/outbox.py::run_outbox_relay 95 25 43f66b70
 
-services/execution/app/services/driver_sandbox.py::execute_driver_method 152 30 f9a68f6a
+services/execution/app/services/driver_sandbox.py::execute_driver_method 165 30 adc6eb91
 
-services/execution/app/services/execution_service.py::_drive_run 162 27 de96a47f
+services/execution/app/services/execution_service.py::_drive_run 171 27 941544ae
 
-services/execution/app/services/health_scheduler.py::fire_poll 142 27 0c24b202
+services/execution/app/services/health_scheduler.py::fire_poll 146 27 95cc6667
 
-services/execution/app/services/l1_assignment_service.py::record_l1_connect 137 18 ac15e21c
+services/execution/app/services/l1_assignment_service.py::record_l1_connect 151 18 317c0a60
 
-services/execution/app/services/l1_assignment_service.py::record_l1_failed 118 16 97dec928
+services/execution/app/services/l1_assignment_service.py::record_l1_failed 117 16 f40de71f
 
 services/execution/app/services/l2_membership_service.py::_record_l2_failed_for_row 104 20 d6231116
 
-services/execution/app/services/l2_membership_service.py::_record_l2_membership_active_once 308 46 7bcd65b9
+services/execution/app/services/l2_membership_service.py::_record_l2_membership_active_once 323 46 bf31678b
 
-services/execution/app/services/l2_membership_service.py::record_l2_failed 153 40 f42155ca
+services/execution/app/services/l2_membership_service.py::record_l2_failed 154 40 898b9ee7
 
-services/execution/app/services/nats_consumer.py::_apply_l2_memberships 346 71 2b507d04
+services/execution/app/services/nats_consumer.py::_apply_l2_memberships 348 71 48f8de5b
 
-services/execution/app/services/nats_consumer.py::_apply_l3_adjacency 334 72 23645863
+services/execution/app/services/nats_consumer.py::_apply_l3_adjacency 339 72 f3808608
 
-services/execution/app/services/nats_consumer.py::_apply_one_port_action 102 9 78af3320
+services/execution/app/services/nats_consumer.py::_apply_one_port_action 103 9 739303c6
 
-services/execution/app/services/nats_consumer.py::_apply_one_vlan_action 136 13 7cfbb324
+services/execution/app/services/nats_consumer.py::_apply_one_vlan_action 139 13 71a056df
 
-services/execution/app/services/nats_consumer.py::_apply_wiring_changed 106 20 8d3ac49a
+services/execution/app/services/nats_consumer.py::_apply_wiring_changed 112 20 4924f3eb
 
-services/execution/app/services/nats_consumer.py::_apply_wiring_pairs 308 48 8b34c05f
+services/execution/app/services/nats_consumer.py::_apply_wiring_pairs 312 48 4771b979
 
-services/execution/app/services/nats_consumer.py::_provision_one_instance 237 32 c4609879
+services/execution/app/services/nats_consumer.py::_provision_one_instance 242 32 e3ed01d8
 
-services/execution/app/services/nats_consumer.py::_reconcile_l2_memberships 149 30 a3c390ef
+services/execution/app/services/nats_consumer.py::_reconcile_l2_memberships 153 30 f299e7f2
 
-services/execution/app/services/nats_consumer.py::_reconcile_l3_adjacency 161 36 02de48dd
+services/execution/app/services/nats_consumer.py::_reconcile_l3_adjacency 157 36 e19de2b9
 
-services/execution/app/services/nats_consumer.py::_release_orphaned_allocations 137 25 310e0367
+services/execution/app/services/nats_consumer.py::_release_orphaned_allocations 151 25 1f3985d3
 
-services/execution/app/services/nats_consumer.py::_teardown_attempt 139 18 65187663
+services/execution/app/services/nats_consumer.py::_teardown_attempt 148 18 cbdf809a
 
-services/execution/app/services/nats_consumer.py::_teardown_ledger_rows 225 69 a4a4bf9c
+services/execution/app/services/nats_consumer.py::_teardown_ledger_rows 229 69 8c6e3741
 
 services/execution/app/services/package_validator.py::_credential_literal_errors 34 24 a1d11c68
 
-services/execution/app/services/route_service.py::_record_route_active_once 112 16 70b15ee2
+services/execution/app/services/route_service.py::_record_route_active_once 118 16 69aaf778
 
-services/execution/app/services/wiring_retry_service.py::_reattempt_l2_rows 248 71 f71aa8de
+services/execution/app/services/wiring_retry_service.py::_reattempt_l2_rows 259 71 877c6d1d
 
-services/execution/app/services/wiring_retry_service.py::_reattempt_l3_rows 175 35 78bfc3a4
+services/execution/app/services/wiring_retry_service.py::_reattempt_l3_rows 174 35 2365b839
 
-services/execution/app/services/wiring_retry_service.py::_reattempt_rows 121 36 a283c60a
+services/execution/app/services/wiring_retry_service.py::_reattempt_rows 130 36 2537e5cd
 
-services/execution/app/services/wiring_retry_service.py::reattempt_reservation 71 39 305a7659
+services/execution/app/services/wiring_retry_service.py::reattempt_reservation 72 39 fba30d44
 
-services/execution/app/services/wiring_retry_service.py::redrive_pinned_releases 45 32 5e7a3517
+services/execution/app/services/wiring_retry_service.py::redrive_pinned_releases 52 32 f76caeb8
 
-services/execution/app/services/wiring_retry_service.py::run_wiring_retry_tick 151 36 a9e99c7f
+services/execution/app/services/wiring_retry_service.py::run_wiring_retry_tick 150 36 843de8e8
 
-services/integration/app/services/delivery.py::deliver_one 122 7 0dadbfaf
+services/integration/app/services/delivery.py::deliver_one 129 7 176448d7
 
 services/inventory/app/routers/apply_jobs.py::_validate_reservation_for_job 67 21 afa2963d
 
-services/inventory/app/services/bulk_service.py::_import_device_rows 131 24 985260ce
+services/inventory/app/services/bulk_service.py::_import_device_rows 133 24 d41e126a
 
 services/inventory/app/services/bulk_service.py::_import_template_rows 129 33 c49e009a
 
-services/inventory/app/services/inventory_service.py::validate_field_data 47 32 38ed1b27
+services/inventory/app/services/inventory_service.py::validate_field_data 62 32 6899ad87
 
-services/inventory/app/services/template_service.py::update_template 50 21 8f1762a0
+services/inventory/app/services/template_service.py::update_template 51 21 bc293094
 
-services/reservations/app/services/purpose_service.py::classify_purpose_one 127 15 2a6735ab
+services/reservations/app/routers/reservations.py::get_my_reservations 115 9 7486b8dd
 
-services/reservations/app/services/reporting_service.py::build_utilization_report 326 58 fa8a8dc7
+services/reservations/app/services/purpose_service.py::classify_purpose_one 142 15 b3896de1
 
-services/reservations/app/services/reporting_service.py::report_to_csv 112 21 20fd8ae9
+services/reservations/app/services/reporting_service.py::build_utilization_report 324 58 a58d1b28
 
-services/reservations/app/services/reservation_service.py::_judge_validation_answer 50 23 d2305b1c
+services/reservations/app/services/reporting_service.py::report_to_csv 107 21 5d836e98
 
-services/reservations/app/services/reservation_service.py::apply_provision_result 112 17 d40024ea
+services/reservations/app/services/reservation_service.py::_judge_validation_answer 49 23 44786824
 
-services/reservations/app/services/reservation_service.py::create_reservation 184 43 628565fd
+services/reservations/app/services/reservation_service.py::_record_wiring_refusal 102 12 ca818a36
 
-services/reservations/app/services/reservation_service.py::update_reservation 218 62 673649db
+services/reservations/app/services/reservation_service.py::apply_provision_result 123 17 14b42f77
 
-services/reservations/app/tasks/expiration.py::_run_expiration_cycle 114 16 5e5fdc25
+services/reservations/app/services/reservation_service.py::create_reservation 201 43 1c1d9e91
+
+services/reservations/app/services/reservation_service.py::update_reservation 220 62 1d08fe4a
+
+services/reservations/app/tasks/expiration.py::_run_expiration_cycle 124 16 e8168b4e

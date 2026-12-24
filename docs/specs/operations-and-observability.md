@@ -3878,12 +3878,12 @@ job, the gates' "Building frontend" step, and the frontend image build).
   until the entry of a deleted function is removed. A function that moves keeps its entry
   by its name when the old place is gone; one renamed in its file keeps it when both
   numbers are the same. Numbers the `make function-budget` target did not write need a
-  reason in the same line. Lines and complexity are counted from the syntax tree: a
-  comment, a docstring, a blank line, or a reformat changes neither, and a table of
-  constants is one line. The guard does not see code outside functions, the frontend, or
+  reason in the same line. Lines are the lines of the file that hold code, as
+  `ruff format` lays them out: a comment, a docstring, and a blank line do not count, and a
+  string or a table of constants is one line. Complexity is counted from the syntax tree. The guard does not see code outside functions, the frontend, or
   whether a reason is a good one. \
   Enforced in: `tests/unit/function_budget.py` (`judge`, `pair`, `lower`, `MAX_LINES`, `MAX_COMPLEXITY`); `Makefile` (`function-budget`) \
-  Pinned by: `tests/unit/test_function_budget.py` (`test_every_product_function_is_within_the_limit_or_its_budget`, `test_every_service_the_shared_package_and_the_drivers_are_scanned`, `test_a_change_that_must_fail`, `test_a_change_that_must_pass`, `test_only_product_code_is_scanned`, `test_the_limits_are_100_lines_and_complexity_20`, `test_a_raise_without_a_reason_for_its_numbers_fails`, `test_lines`, `test_a_layout_does_not_change_the_size`, `test_complexity`, `test_lower_records_a_gain_and_nothing_else`, `test_make_function_budget_lowers_the_file`)
+  Pinned by: `tests/unit/test_function_budget.py` (`test_every_product_function_is_within_the_limit_or_its_budget`, `test_every_service_the_shared_package_and_the_drivers_are_scanned`, `test_a_change_that_must_fail`, `test_a_change_that_must_pass`, `test_only_product_code_is_scanned`, `test_the_limits_are_100_lines_and_complexity_20`, `test_a_raise_without_a_reason_for_its_numbers_fails`, `test_lines`, `test_complexity`, `test_lower_records_a_gain_and_nothing_else`, `test_make_function_budget_lowers_the_file`)
 
 **Out of scope.** The build-identifier wiring guard (OPS-BUILD-2, OPS-BUILD-3); the NATS
 CLI documentation guard (OPS-NATS-14).

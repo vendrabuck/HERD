@@ -64,9 +64,9 @@ This file collects the developer-workflow rules for HERD: how to install, run, b
 
 ## Function size budget
 
-A product function has at most 100 code lines and complexity 20. The functions that were
-over a limit when the guard was written are listed in `tests/unit/function_budget.txt` with
-their numbers; they may shrink and never grow. `tests/unit/test_function_budget.py`, in
+A product function has at most 100 code lines and complexity 20. The functions over a
+limit are listed in `tests/unit/function_budget.txt` with their numbers; they may shrink,
+and grow only with a reason in the file. `tests/unit/test_function_budget.py`, in
 `make test-root`, enforces it, and its message says what to do (OPS-GUARD-22). The module
 docstring of `tests/unit/function_budget.py` defines both counts.
 
@@ -77,7 +77,9 @@ docstring of `tests/unit/function_budget.py` defines both counts.
   the entry of a function that was moved or renamed.
 - A function must be over its number: put the line the message prints into the file, with
   a reason of three words or more in that line. The reviewer judges the reason.
-- A conflict in the file: keep either side of each line, then run `make function-budget`.
+- A conflict in the file (two branches changed one line, or one removed the line next to
+  it): keep either side of each line, both when each side has a line of its own, then run
+  `make function-budget`.
 - The limits are two constants at the top of `tests/unit/function_budget.py`. To change
   them, change the constants, delete the budget file, and run
   `uv run --frozen python -I tests/unit/function_budget.py record`.

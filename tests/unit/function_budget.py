@@ -1,7 +1,7 @@
 """The size of every product function, and the budget no function may outgrow.
 
 `tests/unit/test_function_budget.py` fails on what `judge` finds here, and
-`make function-budget` runs `lower`. Standard library only (`ast`).
+`make function-budget` runs `lower`. Standard library only (`ast`, `tokenize`).
 
 The invariant. A product function within the limit stays within it. A function over
 the limit is listed in `function_budget.txt` with its present numbers: it may shrink
@@ -13,26 +13,19 @@ What is scanned. Every `def` and `async def` (methods and nested functions too) 
 scanned: tests, migrations, and the Python outside those directories (`seedtools/`,
 `scripts/`, `infra/`). There is no exemption for generated code: none exists there.
 
-Lines. The number is the code lines the function takes when laid out at WIDTH columns,
-computed from its syntax tree and never read from the file. Comments, blank lines,
-quotes, redundant parentheses, and trailing commas are not in the tree, so a reformat
-does not change it. The layout:
+Lines. The lines of the file, decorators included, that hold code. Not counted: a blank
+line, a line of comment only, and a docstring (of a nested function or class too). A string,
+an f-string, and a table of constants count as the one line they start on; a table is a
+list, tuple, set, or dict whose keys and items are literals, `NAME`, `name.NAME`, or such
+tables. A nested function counts in the function that holds it, and is judged on its own
+as well.
 
-- each statement and each `else`, `except`, `finally`, `case`, and decorator is one line,
-  more when it does not fit; `elif` is not a deeper level; a docstring is none;
-- a call, a display, a comprehension, or a parameter list that does not fit takes its
-  opening line, its contents (one line if they fit there, else each item in turn by this
-  rule), and its closing line; a dict key shares its value's line, and a default its
-  parameter's. Any other expression that does not fit takes the lines of its parts, and
-  a parenthesis line above and below when it stands in the statement itself;
-- a table of constants is one line however long: a list, tuple, set, or dict whose keys
-  and items are literals, upper-case names, or such tables. So is a string or an f-string;
-- a function is laid out as if it stood at the left margin, and its own name takes no
-  width, so moving or renaming it changes nothing. A nested function counts in the
-  function that holds it, and is judged on its own as well.
-
-Widths are estimated from the tree, so the number is close to what an editor shows, not
-equal to it: text counts one line here and several there.
+The layout of a file is not anyone's choice here: CI runs `ruff format --check`, and ruff
+refuses a line over 100 columns. Three things still move a number with no change of logic:
+a trailing comma, which makes ruff split a list that would fit; a longer name, when a line
+no longer fits; and a move into or out of a class, which changes the room for every line.
+If such a change must land, give the entry a reason. A new line length or a ruff release
+with a new style is a new recording of the whole file.
 
 Complexity. 1, plus one for each `if`, `elif`, conditional expression, `for`, `while`,
 `except`, `assert`, comprehension `for`, comprehension `if`, `and` or `or` beyond the
@@ -51,7 +44,8 @@ pass pairs the next does not see:
 3. the old name is gone too: an over-limit function in the same file with exactly the
    recorded numbers. This is a rename.
 
-An entry nothing pairs with is stale and must go. An over-limit function nothing pairs
+An entry nothing pairs with is stale and must go, and so is a second line for a function
+that has one. An over-limit function nothing pairs
 with is new, also when it holds the body of a listed function that is still there.
 
 The file. One line for each function, sorted, with a blank line between, so that two
@@ -79,8 +73,11 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import re
 import sys
+import tokenize
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -88,8 +85,6 @@ from pathlib import Path
 MAX_LINES = 100
 MAX_COMPLEXITY = 20
 
-WIDTH = 100  # ruff's line-length in pyproject.toml
-INDENT = 4
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BUDGET = Path("tests/unit/function_budget.txt")
 HEADER = """\
@@ -101,34 +96,15 @@ HEADER = """\
 
 # --- Lines ---------------------------------------------------------------------------
 
-_WIDTHLESS = (ast.expr_context, ast.operator, ast.boolop, ast.cmpop, ast.unaryop)
-_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
-_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-_BLOCKS = ("body", "handlers", "cases", "orelse", "finalbody")
-
-
-def _width(node: ast.AST) -> int:
-    """About how many columns the node takes on one line."""
-    if isinstance(node, ast.Constant):
-        text = isinstance(node.value, (str, bytes))
-        return len(node.value) + 2 if text else len(repr(node.value))
-    gap = 1 if isinstance(node, (ast.Attribute, ast.keyword)) else 2
-    total = 0
-    for _, value in ast.iter_fields(node):
-        for item in value if isinstance(value, list) else [value]:
-            if isinstance(item, str):
-                total += len(item)
-            elif isinstance(item, ast.AST) and not isinstance(item, _WIDTHLESS):
-                total += _width(item) + gap
-    return total
+_DOCUMENTED = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def _is_table(node: ast.AST | None) -> bool:
-    """A literal, an upper-case name, or a display of nothing else."""
+    """A literal, `NAME`, `name.NAME`, or a display of nothing else."""
     if isinstance(node, ast.Name):
         return node.id.isupper()
     if isinstance(node, ast.Attribute):
-        return node.attr.isupper()
+        return node.attr.isupper() and isinstance(node.value, ast.Name)
     if isinstance(node, ast.UnaryOp):
         return _is_table(node.operand)
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
@@ -138,89 +114,23 @@ def _is_table(node: ast.AST | None) -> bool:
     return isinstance(node, ast.Constant)
 
 
-def _contents(node: ast.AST) -> tuple[ast.AST | None, list[ast.AST], bool]:
-    """What stands before the node's bracket, what it holds, and whether it has one."""
-    if isinstance(node, ast.Call):
-        return node.func, [*node.args, *node.keywords], True
-    if isinstance(node, ast.Subscript):
-        return node.value, [node.slice], True
-    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        return None, node.elts, True
-    if isinstance(node, ast.Dict):
-        return None, node.values, True
-    if isinstance(node, ast.arguments):
-        stars = [arg for arg in (node.vararg, node.kwarg) if arg]
-        return None, [*node.posonlyargs, *node.args, *node.kwonlyargs, *stars], True
-    kinds = (ast.expr, ast.keyword, ast.comprehension)
-    parts = [child for child in ast.iter_child_nodes(node) if isinstance(child, kinds)]
-    return None, parts, isinstance(node, _COMPREHENSIONS)
+def _code_lines(source: bytes, tree: ast.Module) -> list[int]:
+    """The numbers of the lines that hold code, in order."""
+    tokens = tokenize.tokenize(io.BytesIO(source).readline)
+    empty = (tokenize.COMMENT, tokenize.NL)
+    lines = {token.start[0] for token in tokens if token.type not in empty}
+    for node in ast.walk(tree):
+        if isinstance(node, _DOCUMENTED) and ast.get_docstring(node, clean=False) is not None:
+            text = node.body[0]
+            lines.difference_update(range(text.lineno, text.end_lineno + 1))
+        elif isinstance(node, ast.JoinedStr) or _is_table(node):
+            lines.difference_update(range(node.lineno + 1, node.end_lineno + 1))
+    return sorted(lines)
 
 
-def _layout(node: ast.AST, room: int, taken: int = 0, in_statement: bool = False) -> int:
-    """Lines the node takes in `room` columns, `taken` of them used on its first line."""
-    if taken + _width(node) <= room or _is_table(node) or isinstance(node, ast.JoinedStr):
-        return 1
-    head, parts, bracketed = _contents(node)
-    if not bracketed:
-        if len(parts) < 2:
-            return _layout(parts[0], room, taken, in_statement) if parts else 1
-        if not in_statement:
-            return sum(_layout(part, room) for part in parts)
-    opening = _layout(head, room, taken) if head else 1
-    if not parts:
-        return opening
-    inner = room - INDENT
-    if sum(_width(part) + 2 for part in parts) - 2 <= inner:
-        return opening + 2
-    return opening + sum(_layout(part, inner) for part in parts) + 1
-
-
-def _import_lines(node: ast.Import | ast.ImportFrom, room: int) -> int:
-    names = sum(_width(name) + 2 for name in node.names) - 2
-    if names + len(getattr(node, "module", None) or "") + len("from  import ") <= room:
-        return 1
-    return 3 if names <= room - INDENT else len(node.names) + 2
-
-
-def _statement_lines(node: ast.AST, depth: int) -> int:
-    """Lines of a statement (or an `except` or `case` clause) and everything under it."""
-    room = WIDTH - INDENT * depth
-    if isinstance(node, (ast.Import, ast.ImportFrom)):
-        return _import_lines(node, room)
-    parts: list[ast.AST] = []
-    total = 1
-    for field, value in ast.iter_fields(node):
-        items = value if isinstance(value, list) else [value]
-        if field == "decorator_list":
-            total += sum(_layout(item, room) for item in items)
-        elif field not in _BLOCKS:
-            kinds = (ast.expr, ast.arguments, ast.withitem, ast.keyword)
-            parts += [item for item in items if isinstance(item, kinds)]
-    widths = [_width(part) + 2 for part in parts]
-    header = sum(widths) + INDENT
-    if header > room:
-        for part, width in zip(parts, widths, strict=True):
-            is_target = isinstance(getattr(part, "ctx", None), ast.Store)  # its value splits first
-            taken = 0 if is_target else header - width
-            total += _layout(part, room, taken, in_statement=True) - 1
-    return total + _block_lines(node, depth)
-
-
-def _block_lines(node: ast.AST, depth: int) -> int:
-    body = getattr(node, "body", [])
-    if isinstance(node, _DEFS) and ast.get_docstring(node, clean=False) is not None:
-        body = body[1:]
-    clauses = [*getattr(node, "handlers", []), *getattr(node, "cases", [])]
-    clause_depth = depth + 1 if isinstance(node, ast.Match) else depth
-    total = sum(_statement_lines(item, depth + 1) for item in body)
-    total += sum(_statement_lines(item, clause_depth) for item in clauses)
-    orelse = getattr(node, "orelse", [])
-    if isinstance(node, ast.If) and len(orelse) == 1 and isinstance(orelse[0], ast.If):
-        return total + _statement_lines(orelse[0], depth)
-    for block in (orelse, getattr(node, "finalbody", [])):
-        if block:
-            total += 1 + sum(_statement_lines(item, depth + 1) for item in block)
-    return total
+def _line_count(function: ast.FunctionDef | ast.AsyncFunctionDef, code: list[int]) -> int:
+    first = min([function.lineno, *(item.lineno for item in function.decorator_list)])
+    return bisect_right(code, function.end_lineno) - bisect_left(code, first)
 
 
 # --- Complexity ----------------------------------------------------------------------
@@ -271,14 +181,16 @@ class Function:
         return f"{self.path}::{self.name}"
 
 
-def functions_of(source: str | bytes, path: str) -> list[Function]:
+def functions_of(source: bytes, path: str) -> list[Function]:
     found = []
+    tree = ast.parse(source, filename=path)
+    code = _code_lines(source, tree)
 
     def visit(node: ast.AST, prefix: str) -> None:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 complexity = 1 + sum(_decisions(item) for item in ast.walk(child))
-                size = Size(_statement_lines(child, 0), complexity)
+                size = Size(_line_count(child, code), complexity)
                 found.append(Function(path, prefix + child.name, size))
                 visit(child, f"{prefix}{child.name}.<locals>.")
             elif isinstance(child, ast.ClassDef):
@@ -286,7 +198,7 @@ def functions_of(source: str | bytes, path: str) -> list[Function]:
             else:
                 visit(child, prefix)
 
-    visit(ast.parse(source, filename=path), "")
+    visit(tree, "")
     return found
 
 
@@ -381,11 +293,14 @@ def pair(entries: list[Entry], functions: list[Function], limit: Size) -> Pairin
                 unpaired.append(entry)
         return unpaired, [function for group in waiting.values() for function in group]
 
-    stale, rest = one_pass(entries, functions, lambda item: item.key)
+    left, rest = one_pass(entries, functions, lambda item: item.key)
+    present = {function.key for function in functions}
+    second_lines = [entry for entry in left if entry.key in present]
+    stale = [entry for entry in left if entry.key not in present]
     over = [function for function in rest if not function.size.fits(limit)]
     stale, over = one_pass(stale, over, lambda item: item.last_name)
     stale, over = one_pass(stale, over, lambda item: (item.path, item.size))
-    return Pairing(pairs, sorted(stale), sorted(over))
+    return Pairing(pairs, sorted(stale + second_lines), sorted(over))
 
 
 def judge(functions: list[Function], budget: str, limit: Size | None = None) -> list[str]:
@@ -427,9 +342,9 @@ def judge(functions: list[Function], budget: str, limit: Size | None = None) -> 
                 "`make function-budget` to keep the gain, and commit the file."
             )
     problems += [
-        f"{entry.key} is listed in {BUDGET} and is gone: run `make function-budget`, which "
-        "removes the line, and commit the file. If you renamed the function and changed it "
-        "too, give its new name the line shown for it as over the limit."
+        f"{entry.key} is listed in {BUDGET} and is gone, or has another line: run "
+        "`make function-budget`, which removes this one, and commit the file. If you renamed the "
+        "function and changed it too, give its new name the line shown for it as over the limit."
         for entry in paired.stale
     ]
     problems += [
