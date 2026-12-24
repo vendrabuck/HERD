@@ -3,7 +3,7 @@
 The scheduler polls `device_config_apply_jobs` every
 `settings.apply_scheduler_interval_seconds` for rows where
 `status='pending' AND scheduled_for <= now()`. Each due job is claimed by
-flipping its status to `running`, then resolved in one of four ways:
+flipping its status to `running`, then resolved in one of these ways:
 
 - `success` if the execution service returns 2xx with a SUCCESS run.
 - `skipped` if the job had a `reservation_id` and the reservations service
@@ -17,9 +17,10 @@ flipping its status to `running`, then resolved in one of four ways:
   could not be answered (issue #2254): a service that decides it was unreachable or
   gave no usable answer. This claim sent nothing. A job still without an answer at a
   try `settings.apply_job_check_retry_seconds` or more after the first such try ends
-  `skipped`, with a reason that says the check could not be made. Also when execution
-  answered that it did not start the run (issues #2296, #2301): the device was busy with
-  another configure, or the send came too late.
+  `skipped`, with a reason that says the check could not be made.
+- back to `pending` as well, for as long as it takes, when execution answered that it did
+  not start the run (issues #2296, #2301): the device was busy with another configure, or
+  the send came too late.
 
 A job whose run may still be going, or may have ended unheard, stays `running` (issue
 #2296). Each tick asks execution how such runs ended (`_settle_sent_jobs`).
