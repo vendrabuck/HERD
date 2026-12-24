@@ -10,8 +10,13 @@ import asyncio
 
 import httpx
 import pytest
+from app.services import committer
 
-from tests._commit_route import RESERVATION_ID, TOPOLOGY_ID, commit, commit_body
+from tests._commit_route import RESERVATION_ID, STEPS, TOPOLOGY_ID, commit, commit_body
+
+# A commit's calls up to its booking, in order: the two reads, which come before the first
+# write so that a refusal there has nothing to undo (AI-COMMIT-22), then AI-COMMIT-8's steps.
+TO_THE_BOOKING = ["devices", "ports", "create", "save", "validate", "book"]
 
 # The errors that say the request never left, written out: a class added to the product's
 # list has to be added here.
@@ -74,7 +79,7 @@ async def test_a_booking_that_may_still_be_running_keeps_the_topology_and_says_s
         )
     assert resp.status_code == 502, resp.text
     assert resp.json() == {"detail": _MAY_BE_RUNNING + (_UNAPPLIED if applies else "")}
-    assert called == ["ports", "create", "save", "validate", "book"]
+    assert called == TO_THE_BOOKING
     record = _one_record(caplog, "ai_commit_booking_no_answer")
     assert (record["topology_id"], record["error_class"]) == (TOPOLOGY_ID, error.__name__)
 
@@ -94,6 +99,34 @@ async def test_a_commit_cancelled_while_it_books_sends_no_delete():
     with pytest.raises(RuntimeError, match="No response returned"):
         await commit({"book": _cancelled, "rollback": _delete})
     assert deletes == []
+
+
+@pytest.mark.parametrize("step", ["devices", "ports", "judgment", "create", "save", "validate"])
+async def test_a_commit_cancelled_before_it_books_sends_nothing_more(monkeypatch, step):
+    """The reads and the judgment of the configuration come before the create, so a commit
+    cancelled in one of them has written nothing; one cancelled later sends no delete."""
+    order = ["devices", "ports", "judgment", "create", "save", "validate"]
+    reached: list[str] = []
+
+    def _reach(name: str) -> None:
+        reached.append(name)
+        if name == step:
+            raise asyncio.CancelledError
+
+    def _answered(name: str):
+        def _answer():
+            _reach(name)
+            return STEPS[name][2:]
+
+        return _answer
+
+    async def _judge(*_args, **_kwargs) -> None:
+        _reach("judgment")
+
+    monkeypatch.setattr(committer, "judge_on_a_worker", _judge)
+    with pytest.raises(RuntimeError, match="No response returned"):
+        await commit({name: _answered(name) for name in STEPS})
+    assert reached == order[: order.index(step) + 1]
 
 
 # Cabling asks reservations before it deletes (TOPO-DEL-3), so with reservations down the
@@ -123,7 +156,7 @@ async def test_a_booking_that_was_never_sent_is_rolled_back(caplog, error, delet
             else ""
         )
     }
-    assert called == ["ports", "create", "save", "validate", "book", "rollback"]
+    assert called == [*TO_THE_BOOKING, "rollback"]
     [record] = [vars(r) for r in caplog.records if r.msg == "ai_commit_booking_not_sent"]
     assert "internal-host" not in resp.text
     assert (record["topology_id"], record["error_class"]) == (TOPOLOGY_ID, error.__name__)
@@ -174,7 +207,7 @@ async def test_a_booking_that_ended_in_a_500_is_told_by_what_became_of_the_delet
         resp, called = await commit({"book": (500, body), "rollback": deleted})
     assert resp.status_code == 502, resp.text
     assert resp.json() == {"detail": text}
-    assert called == ["ports", "create", "save", "validate", "book", "rollback"]
+    assert called == [*TO_THE_BOOKING, "rollback"]
     record = _one_record(caplog, "ai_commit_booking_answer_unreadable")
     assert (record["status_code"], record["reason"], record["outcome"]) == (
         500,
@@ -261,7 +294,8 @@ async def test_no_order_of_events_leaves_a_reservation_whose_topology_is_gone(co
 
 @pytest.mark.parametrize("error", ERRORS, ids=lambda e: e.__name__)
 async def test_a_topology_create_with_no_answer_is_a_worded_502(caplog, error):
-    """Nothing later is called, and with no id there is no delete to send."""
+    """The reads come before the create, nothing later is called, and with no id there is no
+    delete to send."""
     with caplog.at_level("WARNING"):
         resp, called = await commit({"create": error(_INTERNAL)})
     assert resp.status_code == 502, resp.text
@@ -274,7 +308,7 @@ async def test_a_topology_create_with_no_answer_is_a_worded_502(caplog, error):
             "an empty topology with this name may be left in your topologies."
         )
     }
-    assert called == ["ports", "create"]
+    assert called == ["devices", "ports", "create"]
     assert _one_record(caplog, "ai_commit_topology_no_answer")["error_class"] == error.__name__
 
 
@@ -282,11 +316,26 @@ async def test_a_topology_create_with_no_answer_is_a_worded_502(caplog, error):
 
 
 @pytest.mark.parametrize("error", ERRORS, ids=lambda e: e.__name__)
-@pytest.mark.parametrize("step", ["ports", "create", "save", "validate", "book"])
+@pytest.mark.parametrize("step", TO_THE_BOOKING)
 async def test_no_step_with_no_answer_leaves_the_route_as_a_500(step, error):
-    """And only the booking may have been sent when the topology is kept with its id known."""
+    """The commit ends at that step. A read with no answer comes before the first write, so
+    there is nothing to undo; after the create the topology is deleted, unless the booking may
+    have been sent."""
     resp, called = await commit({step: error(_INTERNAL)})
     assert resp.status_code in (502, 503), resp.text
     assert "internal-host" not in resp.text
     kept = step == "book" and error in SENT
-    assert ("rollback" in called) is (step not in ("ports", "create") and not kept)
+    undone = step not in ("devices", "ports", "create") and not kept
+    ended_at = TO_THE_BOOKING[: TO_THE_BOOKING.index(step) + 1]
+    assert called == ended_at + (["rollback"] if undone else [])
+
+
+@pytest.mark.parametrize("error", ERRORS, ids=lambda e: e.__name__)
+async def test_a_device_read_with_no_answer_is_a_worded_503(caplog, error):
+    """Whatever the error's class; the record holds the class and no text of the error."""
+    with caplog.at_level("WARNING"):
+        resp, called = await commit({"devices": error(_INTERNAL)})
+    assert (resp.status_code, resp.json()) == (503, {"detail": "Failed to fetch devices"})
+    assert called == ["devices"]
+    record = _one_record(caplog, "ai_commit_devices_fetch_failed")
+    assert (record["device_count"], record["error_class"]) == (2, error.__name__)

@@ -142,7 +142,7 @@ On **Accept**, a modal opens with:
 
 Click **Commit**. The orchestrator:
 
-1. Checks what the reservation would refuse for the request alone (a start too far in the past or ahead, a window over the longest duration, a device id that is not one, more than 200 devices), and validates every device's config against the allowlist. Either fails with 422 here; nothing is written. It then reads the ports of each device attached to a network element and builds the canvas: a port list that cannot be read fails with 503, and a canvas over the request size limit with 413, also before anything is written.
+1. Checks what the reservation would refuse for the request alone (a start too far in the past or ahead, a window over the longest duration, a device id that is not one, more than 200 devices), and that each configured device's connection type takes a config. Either fails with 422 here. When the proposal carries a config, it then reads the proposal's devices from inventory as you see them: one that inventory does not answer fails with 422, and a read that gives no usable answer with 503. It reads the ports of each device attached to a network element and builds the canvas: a port list that cannot be read fails with 503, and a canvas over the request size limit with 413. Last, it validates every device's config against the allowlist, and a refused one fails with 422. All of this comes before anything is written.
 2. Creates the topology in the cabling service.
 3. Saves the canvas data.
 4. Checks the saved canvas is actually wireable (see [Commit-time wireability check](#commit-time-wireability-check) below).

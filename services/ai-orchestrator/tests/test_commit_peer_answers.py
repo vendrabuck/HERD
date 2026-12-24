@@ -263,6 +263,15 @@ async def test_a_redirect_is_neither_a_success_nor_a_status_to_relay(step):
     assert "push" not in called
 
 
+async def test_a_redirect_of_the_wiring_check_is_an_answer_it_cannot_read():
+    resp, called = await commit({"validate": (307, None)})
+    assert resp.status_code == 503, resp.text
+    assert resp.json() == {
+        "detail": "Failed to validate topology wireability: response body was not JSON"
+    }
+    assert called == ["devices", "ports", "create", "save", "validate", "rollback"]
+
+
 # --- A refusal keeps its status whatever its body ----------------------------------
 
 

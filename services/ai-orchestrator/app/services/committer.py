@@ -905,12 +905,13 @@ async def _require_devices(
     client: httpx.AsyncClient, headers: dict[str, str], req: CommitRequest
 ) -> None:
     """Refuse a commit naming a device inventory does not answer for the caller, as the
-    booking would (RES-CREATE-9), before anything of the request is judged or written.
+    booking would (RES-CREATE-9), before any configuration is judged or anything written.
 
     One batch read with the caller's JWT, so a device that does not exist and one the
     caller may not see are the same answer, a 422 naming the proposal roles. An
-    inventory that cannot be asked, or whose answer cannot be read, is a 503: whether
-    the devices exist is not known. A refusal of the read itself is relayed.
+    inventory that cannot be asked, whatever the error of the request, or whose answer
+    cannot be read, is a 503: whether the devices exist is not known. A refusal of the
+    read itself is relayed.
     """
     what = "Failed to fetch devices"
     log = {"device_count": len(req.devices)}
@@ -926,15 +927,15 @@ async def _require_devices(
         if resp.status_code >= 500:
             raise CommitError(503, f"{what}: inventory answered HTTP {resp.status_code}") from None
         raise _refused(what, resp, _refusal_body(resp), _roles_by_device_id(req)) from None
-    except httpx.HTTPError as exc:
+    except UpstreamBodyUnusable as exc:
+        logger.warning("ai_commit_devices_fetch_failed", extra={**log, "reason": exc.reason})
+        raise CommitError(503, f"{what}: inventory's answer could not be read") from None
+    except Exception as exc:
         # The class only (issue #1036): the error's text names the internal URL.
         logger.warning(
             "ai_commit_devices_fetch_failed", extra={**log, "error_class": type(exc).__name__}
         )
         raise CommitError(503, what) from None
-    except UpstreamBodyUnusable as exc:
-        logger.warning("ai_commit_devices_fetch_failed", extra={**log, "reason": exc.reason})
-        raise CommitError(503, f"{what}: inventory's answer could not be read") from None
     answered = {uuid.UUID(item["id"]) for item in items}
     gone = [d.role for d in req.devices if _as_uuid(d.device_id) not in answered]
     if gone:
@@ -1306,15 +1307,16 @@ async def commit_proposal(
     Judges the window as the reservation create will (issue #2223), before the first call
     to another service. Reservations stays the judge: a start that passes here and is past
     the grace by the time the booking is made is refused there, and rolled back.
-    Validates every device config before we write to any upstream service, so the request
-    fails with a 422 and nothing to undo. This is the guardrail between LLM-proposed
+    Validates every device config before we write to any upstream service, so a refused
+    one is a 422 with nothing to undo. This is the guardrail between LLM-proposed
     kwargs and driver method_kwargs. The judgments are the last thing before the first
     write: every check that needs none (the window, the connection types, the devices, the
     ports, the canvas's size) has passed by then. If topology creation succeeds
     but the canvas save or the wireability validate fails, or the reservation
     create is refused or never sent, the topology is deleted to roll back so the
     user does not end up with a dangling empty topology; a booking that may still
-    be running keeps it (issue #2260). All upstream calls carry the user's JWT so
+    be running keeps it (issue #2260), and one that ended without saying how is told
+    by what became of the delete (`_booked_id`). All upstream calls carry the user's JWT so
     existing RBAC rules apply (device visibility, admin-only config apply, etc.).
     """
     try:
