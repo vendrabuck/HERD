@@ -64,6 +64,20 @@ async def hidden_after_booking(admin_client, user_client, fresh_devices):
         return answer
 
     try:
+        # Before the groups: a cable between devices whose groups share none is refused
+        # when it is made (TOPO-BOUND-1), and a new device shares the default group.
+        await made(
+            admin_client,
+            "/cabling/connections",
+            {
+                "device_a_id": kept,
+                "port_a": "eth0",
+                "device_b_id": leaving,
+                "port_b": "eth0",
+                "connection_type": "L1",
+            },
+            "/cabling/connections",
+        )
         user_group = (
             await made(
                 admin_client, "/auth/groups", {"name": f"int-2281-ug-{suffix}"}, "/auth/groups"
@@ -81,18 +95,6 @@ async def hidden_after_booking(admin_client, user_client, fresh_devices):
                 f"{groups}/{group}/permissions/bulk",
                 {"user_group_ids": [user_group]},
             )
-        await made(
-            admin_client,
-            "/cabling/connections",
-            {
-                "device_a_id": kept,
-                "port_a": "eth0",
-                "device_b_id": leaving,
-                "port_b": "eth0",
-                "connection_type": "L1",
-            },
-            "/cabling/connections",
-        )
         topology_id = (
             await made(user_client, "/cabling/topologies", {"name": f"int-2281-{suffix}"})
         )["id"]

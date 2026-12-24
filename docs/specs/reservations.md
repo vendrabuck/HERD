@@ -1284,9 +1284,10 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
   of physical devices plus instances can change its physical devices while keeping its
   instances (issue #1030, decided 2026-10-07). A device not yet held is always judged.
   Existence and type are asked only of an edit that adds a device, a replace included
-  (issue #2281): one that only takes devices off cannot break either, so it waits on no
-  inventory read, and an inventory that cannot answer refuses no removal. (The owner's own
-  edit may read the names of RES-CREATE-24 then; no failure of that read refuses it.)
+  (issue #2281): one that only takes devices off cannot break either, so nothing inventory
+  answers, and no failure to answer, refuses it. (The owner's own edit may read the names
+  of RES-CREATE-24 before it commits; no failure of that read refuses it. The release of
+  RES-PATCH-10 follows the commit, and the PATCH answers when it is done.)
   For an edit that adds, the devices are read as on create (RES-CREATE-9), with the
   caller's token: an added device missing from the answer refuses the edit (400, naming
   the added devices alone), and an inventory that cannot be reached, or whose answer
@@ -1394,7 +1395,10 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
   committed edit stands, by decision: no double booking follows, because the conflict
   check reads reservations' own rows, and the row's next transition writes the device
   again. A removed device whose release failed is no longer the row's: inventory shows it
-  `RESERVED` until a later booking that holds it ends or an admin sets it. \
+  `RESERVED`, and a booking that starts now or an add to an `ACTIVE` reservation is
+  refused for it, until a reservation booked for a later start has held it and released
+  it, or an admin sets it `AVAILABLE`. No sweep retries the release, as after a cancel
+  (RES-HOLD-7). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`, `ReservationStatusChanged`, `_hold_added_devices_after_edit`, `_release_exclusive_devices_best_effort`) \
   Pinned by: `services/reservations/tests/test_reservation_patch_hold.py` (`test_active_add_reserves_only_after_the_edit_committed`, `test_active_add_inventory_failure_is_retried_logged_and_the_edit_stands`, `test_active_remove_inventory_failure_is_retried_logged_and_the_edit_stands`, `test_commit_failure_writes_nothing_to_inventory`, `test_patch_losing_its_status_guard_keeps_nothing`, `test_cancel_committing_after_the_edit_reverts_the_added_hold`, `test_patch_route_answers_409_when_the_status_guard_loses`); `services/reservations/tests/test_reservation_patch_race_live_pg.py` (`test_cancel_during_the_patch_checks_keeps_nothing_of_the_patch`, `test_cancel_during_the_post_commit_flip_leaves_the_added_device_released`, `test_patch_versus_cancel_jittered_around_the_patch_commit`); `services/reservations/tests/test_coverage_gaps.py` (`test_update_reservation_add_exclusive_device_marks_reserved`, `test_update_reservation_remove_exclusive_device_marks_available`)
 - **RES-PATCH-11.** Removing devices from an `ACTIVE` reservation records them in
