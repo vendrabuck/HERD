@@ -629,7 +629,7 @@ describe.each(PAGES)("$name: a saved $label filter and the list it is checked ag
     expect(panel().queryByRole("button", { name: "Clear filters" })).not.toBeInTheDocument();
   });
 
-  it("a value the loaded list lacks is not sent, and the next save drops it", async () => {
+  it("a value the loaded list lacks is not sent, and a save of another filter does not name it", async () => {
     save(page);
     const { rows } = serve(page, "loaded", [page.otherValue]);
     open(page);
@@ -640,6 +640,10 @@ describe.each(PAGES)("$name: a saved $label filter and the list it is checked ag
     const [label, value, field] = page.others[0];
     pick(label, value);
     expect(sentFilters(page)).toEqual([{ search: "", [field]: value }]);
+    // Another tab may have saved a value the list has since (issue #2271).
+    expect(patchPreferencesMock.mock.lastCall?.[0].saved_filter_fields).toEqual({
+      [page.prefKey]: [field],
+    });
   });
 });
 
