@@ -124,11 +124,11 @@
 
     <h2 class="sec" id="config">Deployment settings</h2>
     <p class="sectitle">The configuration page</p>
-    <p>The wrench icon on the login page opens <b>HERD Configuration</b> (<code>/config</code>), where the settings of the whole deployment are kept: Authentication, LDAP, OIDC, Superadmin, Security, CORS, Messaging, AI Integration, and Logging. It has a password of its own, separate from every HERD account.</p>
+    <p>The wrench icon on the login page opens <b>HERD Configuration</b> (<code>/config</code>), where the main settings of the deployment are kept: Authentication, LDAP, OIDC, Superadmin, Security, CORS, Messaging, AI Integration, and Logging. A setting it does not list, such as <code>HEALTH_POLL_BATCH_SIZE</code>, is set in the environment file only. The page has a password of its own, separate from every HERD account.</p>
     <ul class="list">
-      <li><b>The first sign-in.</b> The config password is the value of <code>CONFIG_ADMIN_PASSWORD</code> in the environment, read once, at the first start. When that is not set, a stack started with <code>make prod</code> makes one up and writes it once to the config service's log (<code>docker compose logs config</code>), while a development stack (<code>make up</code>) uses the test password in <code>docker-compose.override.yml</code>. After you sign in with a made-up one, the page asks for a new password of 8 to 32 characters before it shows any setting. The old one works until you do, so change it promptly.</li>
+      <li><b>The first sign-in.</b> The config password is the value of <code>CONFIG_ADMIN_PASSWORD</code> in the environment, read once, when the login page is first opened; changing the variable later has no effect. When it is not set, a stack started with <code>make prod</code> makes a password up at that moment and writes it once to the config service's log, so open the login page first and then read <code>docker compose logs config</code>. A development stack (<code>make up</code>) uses the test password in <code>docker-compose.override.yml</code>. After you sign in with a made-up one, the page asks for a new password of 8 to 32 characters, and HERD saves no setting until you have set it. The old one works until you do, so change it promptly.</li>
       <li><b>Save</b> writes the settings, and each service reads them the next time it starts. <b>Save and Restart</b> also restarts the services that read them, then lists each one, and any that failed, under <b>Restart Result</b>. A stored password or key shows as <code>********</code>; leave it as it is to keep it.</li>
-      <li><b>The page outranks the environment.</b> Until the first save, HERD follows the environment file. From the first save on, the saved values win, and a later change to the same setting in <code>.env</code> has no effect until you make it here too.</li>
+      <li><b>The page outranks the environment.</b> Until the first save, HERD follows the environment file. From the first save on, the saved values win, and a later change to the same setting in <code>.env</code> has no effect until you make it here too. A field left empty on the page follows the environment.</li>
       <li><b>A refused save</b> stores nothing. The reasons stay on the page above the buttons, each naming its setting.</li>
     </ul>
 
@@ -185,7 +185,7 @@
     <p>Now make the actual equipment. Open <b>Administration</b>, then <b>Add Device</b>, click <b>Add Device</b> to show the form, pick a template, and fill in the field data. (Full walkthrough with ports and cabling is in <a href="admin-equipment.html">Equipment &amp; cabling</a>.)</p>
     <div class="callout calm">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg></span>
-      <div><p>New devices auto-join the seeded <code>No Pool</code> group so nothing is ever unassigned. You move them into real groups in the next step.</p></div>
+      <div><p>New devices auto-join the seeded <code>No Pool</code> group, so nothing is unassigned the moment it is created. You move them into real groups in the next step.</p></div>
     </div>
 
     <p class="sectitle" id="groups">Step 4 &middot; Device groups &amp; user groups</p>
