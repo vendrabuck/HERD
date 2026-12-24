@@ -108,6 +108,7 @@ async def lab(monkeypatch):
     engine = create_async_engine(
         PG_DSN,
         pool_size=CONTENDERS + 2,
+        pool_pre_ping=True,  # as the service's own engine
         connect_args={
             "server_settings": {
                 "search_path": EXECUTION_SCHEMA,
@@ -205,3 +206,20 @@ async def test_a_release_frees_only_the_lease_of_its_own_run(lab):
                 raise HTTPException(status_code=422)
     [(held_by, _)], _ = await lab.rows(lab.device_id)
     assert held_by == theirs
+
+
+async def test_no_connection_is_held_while_the_driver_call_runs(lab):
+    """The pool is not spent on slow devices, and a connection the server ends meanwhile
+    does not turn a configure that succeeded into a failed run."""
+    ours = "FROM pg_stat_activity WHERE application_name = 'herd_configure_lease'"
+    async with lab.sf() as watcher:
+        await watcher.execute(text("SELECT 1"))  # a connection of its own, before the run's
+        run = asyncio.create_task(lab.configure())
+        await asyncio.wait_for(lab.entered.wait(), 20)
+        others = f"{ours} AND pid <> pg_backend_pid()"
+        states = (await watcher.execute(text(f"SELECT state {others}"))).scalars().all()
+        assert states and set(states) == {"idle"}
+        await watcher.execute(text(f"SELECT pg_terminate_backend(pid) {others}"))
+    lab.go_on.set()
+    assert await run == "SUCCESS"
+    assert (await lab.rows(lab.device_id))[0] == []

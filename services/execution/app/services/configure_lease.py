@@ -20,14 +20,18 @@ worker thread, so a wait for a thread counts), so an expired lease has no driver
 behind it.
 """
 
+import contextlib
 import logging
 import uuid
 from collections.abc import Callable
-from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
-from herd_common.configure_runs import CONFIGURE_IN_PROGRESS_ERROR, configure_run_bound_seconds
+from herd_common.configure_runs import (
+    CONFIGURE_IN_PROGRESS_ERROR,
+    CONFIGURE_SENT_TOO_LATE_ERROR,
+    configure_run_bound_seconds,
+)
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -47,6 +51,11 @@ CONFIGURE_IN_PROGRESS_DETAIL = {
     ),
 }
 
+CONFIGURE_SENT_TOO_LATE_DETAIL = {
+    "error": CONFIGURE_SENT_TOO_LATE_ERROR,
+    "message": "The configuration arrived after the time it had to start by, so it was not sent.",
+}
+
 # Stored on a run whose driver call was not started because its lease could end first.
 CONFIGURE_LEASE_SPENT_ERROR = (
     "not sent to the device: preparing the driver took too long; apply the configuration again"
@@ -61,9 +70,22 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-async def _take(db: AsyncSession, device_id: uuid.UUID, holder: uuid.UUID) -> bool:
-    """One statement, so of two contenders exactly one takes a free or expired lease."""
+def refuse_late(start_by: datetime | None, now: datetime | None = None) -> None:
+    """Raise the 409 of a run past the moment it had to start by (CFG-EXEC-23)."""
+    if start_by is not None and (now or _utc_now()) > start_by:
+        raise HTTPException(status_code=409, detail=CONFIGURE_SENT_TOO_LATE_DETAIL)
+
+
+async def _take(
+    db: AsyncSession, device_id: uuid.UUID, holder: uuid.UUID, start_by: datetime | None = None
+) -> bool:
+    """One statement, so of two contenders exactly one takes a free or expired lease.
+
+    One clock read judges `start_by` and sets `held_until`, so a process that stops after
+    it, for however long, finds its lease spent and starts nothing.
+    """
     now = _utc_now()
+    refuse_late(start_by, now)
     held_until = now + timedelta(
         seconds=configure_run_bound_seconds(settings.execution_timeout_seconds)
     )
@@ -99,18 +121,23 @@ async def _release(db: AsyncSession, device_id: uuid.UUID, holder: uuid.UUID) ->
         )
 
 
-@asynccontextmanager
-async def device_lease(db: AsyncSession, device_id: uuid.UUID, holder: uuid.UUID):
-    """Hold the device for run `holder`, or raise the 409 that names it busy.
+@contextlib.asynccontextmanager
+async def device_lease(
+    db: AsyncSession, device_id: uuid.UUID, holder: uuid.UUID, start_by: datetime | None = None
+):
+    """Hold the device for run `holder`, or raise the 409 that names it busy or too late.
 
     A cancellation (a BaseException) does not release: the driver child may still run.
     """
-    if not await _take(db, device_id, holder):
+    if not await _take(db, device_id, holder, start_by):
         logger.info("Configure of device %s refused: another one holds it", device_id)
         raise HTTPException(status_code=409, detail=CONFIGURE_IN_PROGRESS_DETAIL)
     try:
         yield
     except Exception:
+        # A refused statement leaves the transaction unusable, for the release too.
+        with contextlib.suppress(Exception):
+            await db.rollback()
         await _release(db, device_id, holder)
         raise
     await _release(db, device_id, holder)
@@ -127,6 +154,8 @@ async def latest_start(db: AsyncSession, device_id: uuid.UUID, holder: uuid.UUID
             ConfigureLease.device_id == device_id, ConfigureLease.holder == holder
         )
     )
+    # Ends the read: no pooled connection is held for the length of the driver call.
+    await db.commit()
     if held_until is None:
         raise ConfigureLeaseSpent
     if held_until.tzinfo is None:  # SQLite drops the zone

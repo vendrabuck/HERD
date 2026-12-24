@@ -26,6 +26,7 @@ from app.services import execution_service as ex_service
 from herd_common.configure_runs import CONFIGURE_PREPARATION_SECONDS, configure_run_bound_seconds
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 ADMIN = {"sub": str(uuid.uuid4()), "username": "admin", "role": "admin"}
@@ -196,6 +197,16 @@ async def test_the_device_is_free_when_the_run_ends(lab, monkeypatch, ending):
     assert await _rows(lab, ConfigureLease) == []
 
 
+async def test_a_run_row_the_database_refused_leaves_the_device_free(lab):
+    """The row's INSERT fails, and with it the transaction the release would have used."""
+    run_id = str(uuid.uuid4())
+    assert (await _send(lab, run_id=run_id)).status_code == 201
+    with pytest.raises(IntegrityError):
+        await _send(lab, run_id=run_id)
+    assert await _rows(lab, ConfigureLease) == []
+    assert (await _send(lab)).json()["status"] == "SUCCESS"
+
+
 async def test_a_cancelled_request_keeps_the_device_while_its_driver_call_runs(lab):
     """The worker thread is not cancelled with the request, so the device is still being
     configured: the lease stays, and ends by itself."""
@@ -242,12 +253,16 @@ async def test_a_lease_nobody_released_ends_at_its_bound(lab):
     assert (run["status"], run["id"] != str(old)) == ("SUCCESS", True)
 
 
-@pytest.mark.parametrize("what", ["taken over", "too short", "a wait for a thread"])
+@pytest.mark.parametrize(
+    "what", ["taken over", "too short", "too short for an install", "a wait for a thread"]
+)
 async def test_no_driver_call_starts_that_its_lease_could_not_cover(lab, monkeypatch, what):
     """After the driver was loaded, and again in the worker thread: with no time left for a
     whole call the run fails and says nothing was sent."""
     device_id = uuid.UUID(lab.device_id)
     spare = timedelta(seconds=settings.execution_timeout_seconds + 5)
+    # The install before the call has 60 seconds of its own, when installs are on.
+    monkeypatch.setattr(settings, "allow_driver_pip_install", what == "too short for an install")
 
     async def load(*_args):
         async with lab.sessions() as db:
@@ -255,7 +270,7 @@ async def test_no_driver_call_starts_that_its_lease_could_not_cover(lab, monkeyp
             if what == "taken over":
                 lease.holder = uuid.uuid4()
             else:
-                left = -1 if what == "too short" else 1000
+                left = {"too short": -1, "too short for an install": 59}.get(what, 1000)
                 lease.held_until = datetime.now(timezone.utc) + spare + timedelta(seconds=left)
             await db.commit()
         return "/tmp/driver"
@@ -308,6 +323,20 @@ def test_the_preparation_allowance_covers_its_parts():
 async def test_a_send_past_its_start_by_starts_nothing(lab, dry_run):
     late = datetime.now(timezone.utc) - timedelta(seconds=1)
     resp = await _send(lab, start_by=late.isoformat(), dry_run=dry_run)
+    assert (resp.status_code, resp.json()["detail"]["error"]) == (409, "configure_sent_too_late")
+    assert (await _rows(lab, ExecutionRun), await _rows(lab, ConfigureLease)) == ([], [])
+    assert lab.driver.calls == []
+
+
+async def test_a_process_that_stopped_before_it_took_the_device_starts_nothing(lab, monkeypatch):
+    """`start_by` had not passed when the send was judged, and has when the lease is taken:
+    the job may be cancelled, or sent by another process, since."""
+    now = datetime.now(timezone.utc)
+    reads = iter([now])
+    monkeypatch.setattr(
+        configure_lease, "_utc_now", lambda: next(reads, now + timedelta(seconds=400))
+    )
+    resp = await _send(lab, start_by=(now + timedelta(seconds=60)).isoformat())
     assert (resp.status_code, resp.json()["detail"]["error"]) == (409, "configure_sent_too_late")
     assert (await _rows(lab, ExecutionRun), await _rows(lab, ConfigureLease)) == ([], [])
     assert lab.driver.calls == []

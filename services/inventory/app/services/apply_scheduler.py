@@ -278,6 +278,10 @@ class _RunNotKnown(Exception):
     """Execution gave no usable answer about a run."""
 
 
+class _ExecutionNotReached(_RunNotKnown):
+    """Execution gave no answer at all, so asking about another run is of no use now."""
+
+
 # A claim may start its run this long and no longer. Execution refuses a later send
 # (CFG-EXEC-23), so once a claim is stale nothing it sent can still start, however long
 # its scheduler was paused (issue #2301).
@@ -318,7 +322,7 @@ async def _read_run(client: httpx.AsyncClient, run_id: uuid.UUID) -> _Sent | Non
         if not isinstance(status, str):
             raise _RunNotKnown(WRONG_FIELD)
     except httpx.HTTPError as exc:
-        raise _RunNotKnown(type(exc).__name__) from None
+        raise _ExecutionNotReached(type(exc).__name__) from None
     except UpstreamBodyUnusable as exc:
         raise _RunNotKnown(exc.reason) from None
     if status in ("PENDING", "RUNNING"):
@@ -754,17 +758,18 @@ async def fire_job(
         logger.warning("apply job %s is no longer held by this claim; not sent", job_id)
         return
     sent = _Sent(*await _post_internal_execute(client, job, version.config))
-    if sent.status == _NOT_STARTED:
-        await _requeue_not_started(db, job_id, claimed_at, sent.error)
-        return
     if sent.status == _STILL_OUT:
         logger.warning("apply job %s: its run may still be going; asked for at each tick", job_id)
         return
     try:
-        await _record_outcome(db, job, claimed_at, sent)
+        if sent.status == _NOT_STARTED:
+            await _requeue_not_started(db, job_id, claimed_at, sent.error)
+        else:
+            await _record_outcome(db, job, claimed_at, sent)
     except Exception:
-        # Not a crash to record as `failed`: the run has ended, and execution knows how.
-        logger.exception("outcome of apply job %s not stored; it is asked for again", job_id)
+        # Not a crash to record as `failed`: execution knows how the run ended, or that it
+        # has none, and the next ticks ask it.
+        logger.exception("answer to apply job %s not stored; it is asked for again", job_id)
 
 
 async def _settle_sent_jobs(
@@ -798,7 +803,9 @@ async def _settle_sent_jobs(
                 run = await _read_run(client, _run_id(job_id, claimed_at))
             except _RunNotKnown as exc:
                 logger.warning("apply scheduler: execution did not say how a run ended (%s)", exc)
-                break
+                if isinstance(exc, _ExecutionNotReached):
+                    break
+                continue
             if run is None:
                 keep.remove(job_id)
                 continue

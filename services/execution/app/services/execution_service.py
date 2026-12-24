@@ -9,7 +9,6 @@ from functools import partial
 import httpx
 from fastapi import HTTPException
 from herd_common.config_redaction import redact_command_text, redact_config
-from herd_common.configure_runs import CONFIGURE_SENT_TOO_LATE_ERROR
 from herd_common.device_config import (
     ConfigValidationError,
     PublishedSchemaError,
@@ -822,12 +821,6 @@ async def _assert_ports_unprotected(
     raise HTTPException(status_code=503, detail=PROTECTED_PORTS_UNAVAILABLE_DETAIL)
 
 
-CONFIGURE_SENT_TOO_LATE_DETAIL = {
-    "error": CONFIGURE_SENT_TOO_LATE_ERROR,
-    "message": "The configuration arrived after the time it had to start by, so it was not sent.",
-}
-
-
 async def run_driver_action(
     db: AsyncSession,
     device_data: dict,
@@ -861,8 +854,7 @@ async def run_driver_action(
     _assert_action_permitted(device_data, action)
     device_id = uuid.UUID(device_data["id"])
     await _assert_ports_unprotected(device_id, action, port_a, port_b, method_kwargs)
-    if start_by is not None and datetime.now(timezone.utc) > start_by:
-        raise HTTPException(status_code=409, detail=CONFIGURE_SENT_TOO_LATE_DETAIL)
+    configure_lease.refuse_late(start_by)
     run_id = run_id or uuid.uuid4()
     changes_device = action == "configure" and not dry_run
     driver_id = uuid.UUID(device_data["driver_id"])
@@ -902,7 +894,11 @@ async def run_driver_action(
         },
     )
 
-    lease = configure_lease.device_lease(db, device_id, run_id) if changes_device else nullcontext()
+    lease = (
+        configure_lease.device_lease(db, device_id, run_id, start_by)
+        if changes_device
+        else nullcontext()
+    )
     async with lease:
         # Create execution run record
         run = await create_execution_run(

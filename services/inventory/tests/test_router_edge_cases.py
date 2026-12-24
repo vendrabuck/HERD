@@ -279,6 +279,43 @@ async def test_an_apply_is_failed_only_when_nothing_was_applied(client, answer, 
 
 
 @pytest.mark.asyncio
+async def test_an_applied_version_is_current_from_when_its_run_started(client):
+    """CFG-APPLY-6: by the run's own start, not by when the answer was read, so an outcome
+    learned late is compared with it (issue #2296). And no database connection is held
+    while execution works."""
+    from app.models.device import Device
+
+    device_id, version_id = await _seed_device(client)
+    sessions, held = [], []
+
+    async def get_session():
+        async with TestSessionLocal() as session:
+            sessions.append(session)
+            yield session
+
+    def respond(request):
+        held.extend(session.in_transaction() for session in sessions)
+        return httpx.Response(201, json=run)
+
+    app.dependency_overrides[get_db] = get_session
+    started = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    run = {"id": str(uuid.uuid4()), "status": "SUCCESS", "started_at": started.isoformat()}
+    transport = httpx.MockTransport(respond)
+    real_client = httpx.AsyncClient
+    with patch(
+        "app.routers.device_configs.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=transport, **kwargs),
+    ):
+        resp = await client.post(f"/devices/{device_id}/config-versions/{version_id}/apply")
+    assert resp.json()["status"] == "success"
+    async with TestSessionLocal() as db:
+        device = await db.get(Device, uuid.UUID(device_id))
+    assert str(device.current_config_version_id) == version_id
+    assert device.current_config_applied_at.replace(tzinfo=timezone.utc) == started
+    assert held == [False]
+
+
+@pytest.mark.asyncio
 async def test_apply_handles_non_json_error_body(client):
     """A >=400 response whose body is not JSON reports the status only; the raw
     text is logged, never returned (issue #1093)."""

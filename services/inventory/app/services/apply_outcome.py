@@ -189,8 +189,11 @@ async def move_current_config_pointer(
     `applied_at` is when the run started (now when execution did not say). Real configures
     of a device never overlap (CFG-EXEC-22), so that order is the device's own, and an
     outcome recorded late leaves the pointer of a newer apply where it is (issue #2296).
+    Never later than now: a time execution's clock put ahead would hold the pointer until
+    then, against every apply that succeeds meanwhile.
     """
-    applied_at = (applied_at or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    now = datetime.now(timezone.utc)
+    applied_at = min((applied_at or now).astimezone(timezone.utc), now)
     await db.execute(
         update(Device)
         .where(

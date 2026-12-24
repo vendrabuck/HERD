@@ -1050,9 +1050,7 @@ async def test_run_scheduler_loop_backs_off_on_db_failure_then_recovers(monkeypa
     """A failing tick (simulated DB outage) is caught by the outer except,
     backoff fires, and the next tick proceeds normally. Validates that the
     loop does not crash or busy-loop on transient DB errors."""
-    real_sleep = (
-        asyncio.sleep
-    )  # capture before monkeypatching, used inside fake_sleep + polling loop
+    real_sleep = asyncio.sleep  # captured before monkeypatching, used inside fake_sleep
     call_count = {"n": 0}
     sleeps: list[float] = []
 
@@ -1065,8 +1063,12 @@ async def test_run_scheduler_loop_backs_off_on_db_failure_then_recovers(monkeypa
     async def fake_resweep(db, now, **_):
         return None
 
+    slept_twice = asyncio.Event()
+
     async def fake_sleep(seconds):
         sleeps.append(seconds)
+        if len(sleeps) >= 2:
+            slept_twice.set()
         await real_sleep(0)
 
     monkeypatch.setattr(apply_scheduler, "_due_jobs", fake_due_jobs)
@@ -1075,12 +1077,9 @@ async def test_run_scheduler_loop_backs_off_on_db_failure_then_recovers(monkeypa
 
     task = asyncio.create_task(apply_scheduler.run_scheduler_loop(TestSessionLocal))
 
-    # Wait for both sleeps to be recorded (one per tick). Polling on call_count
-    # would cancel between the second _due_jobs return and the second sleep.
-    for _ in range(500):
-        await real_sleep(0.001)
-        if len(sleeps) >= 2:
-            break
+    # Both sleeps recorded (one per tick). Waiting on call_count would cancel between
+    # the second _due_jobs return and the second sleep.
+    await asyncio.wait_for(slept_twice.wait(), 30)
 
     task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
