@@ -87,8 +87,9 @@ interface CreateReservationModalProps {
   onCreated?: (reservation: Reservation) => void;
   // Asked right before the booking is sent; false sends nothing, and the caller has said
   // why (the topology editor's check that the saved topology is the canvas on screen,
-  // TOPO-UI-9). Cancel while it is out sends nothing either.
-  beforeCreate?: () => Promise<boolean>;
+  // TOPO-UI-9). Cancel while it is out sends nothing either; `isAwaited` then answers
+  // false, so the caller says and does nothing for a form that is gone.
+  beforeCreate?: (isAwaited: () => boolean) => Promise<boolean>;
   onClose: () => void;
 }
 
@@ -241,7 +242,7 @@ export function CreateReservationModal({
       const check = {};
       checkRef.current = check;
       setChecking(true);
-      const go = await beforeCreate();
+      const go = await beforeCreate(() => checkRef.current === check);
       if (checkRef.current !== check) return;
       checkRef.current = null;
       setChecking(false);

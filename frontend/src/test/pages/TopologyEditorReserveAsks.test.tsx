@@ -516,6 +516,51 @@ describe("the topology saved elsewhere while the reservation form is open (issue
     expect(form()).toBeNull();
     expect(lab.sent.bookings).toEqual([]);
   });
+
+  it("a read that fails after Cancel says nothing", async () => {
+    const lab = serve();
+    await open();
+    pressReserve();
+    const read = held();
+    const reads = lab.sent.reads;
+    lab.answer.read = async () => {
+      await read.until;
+      return HttpResponse.error();
+    };
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(lab.sent.reads).toBe(reads + 1));
+    fireEvent.click(button("Cancel"));
+    read.release();
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(errors()).toEqual([]);
+  });
+
+  it("a read answered after Cancel does not replace the topology saved from here since", async () => {
+    const lab = serve();
+    await open();
+    pressReserve();
+    const read = held();
+    const reads = lab.sent.reads;
+    lab.savedElsewhere(THEIRS);
+    const older = lab.stored();
+    lab.answer.read = async () => {
+      await read.until;
+      return HttpResponse.json(older);
+    };
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(lab.sent.reads).toBe(reads + 1));
+    fireEvent.click(button("Cancel"));
+    lab.answer.read = async () => {};
+    fireEvent.click(button("Save"));
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Topology changed" })).getByRole("button", { name: "Overwrite" }));
+    await waitFor(() => expect(lab.stored().revision).toBe(3));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Topology changed" })).toBeNull());
+    read.release();
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    pressReserve();
+    expect(question()).toBeNull();
+    expect(form()).toBeInTheDocument();
+  });
 });
 
 describe("a person who may not save the topology (TOPO-EDIT-1, issue #2343)", () => {
