@@ -1437,7 +1437,8 @@ HERD_LOAD_RESULTS_DIR ?= $(or $(TMPDIR),/tmp)/herd-load-results
 
 # test-load judges every row of tests/load/p95_budgets.json against the run's p95
 # (`--p95-budgets`, see the locustfile): a row over its budget, or a budgeted row
-# with no requests, fails the run like a request error does. The run shape (20
+# with no requests, fails the run like a request error does; one with 1 to 20
+# requests is reported and not judged. The run shape (20
 # users, 5 a second, one minute) is the one the budgets were derived from.
 test-load:  ## Run headless locust load test, judged against the p95 budgets (needs a running stack)
 	cd tests/load && uv run locust -f locustfile.py --host $(LOAD_HOST) --headless -u 20 -r 5 --run-time 1m --csv "$(HERD_LOAD_RESULTS_DIR)/load" --p95-budgets p95_budgets.json; rc=$$?; echo "Load stats and the p95 budget verdict: $(HERD_LOAD_RESULTS_DIR)/load_stats.csv, $(HERD_LOAD_RESULTS_DIR)/load_p95_budgets.txt"; exit $$rc

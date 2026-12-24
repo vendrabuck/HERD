@@ -1,4 +1,4 @@
-"""Per-endpoint p95 latency budgets for `make test-load` (issues #1305, #1739, #2230).
+"""Per-endpoint p95 latency budgets for `make test-load` (issues #1305, #1739, #2230, #2304).
 
 The budget table is `p95_budgets.json`, next to this file. It is derived, never typed
 by hand, from the stats of every green nightly on main that carries the
@@ -36,40 +36,60 @@ the newest LIST_LIMIT green runs; when it returns that many and the oldest of th
 was created after the newest stored run (or the store is empty), green runs between
 the two may be missing, and the refresh fails instead of deriving from a cut list.
 
-The rule, for each stats row (`METHOD name`) any run of the store recorded. A row is
-judged from its own runs (the owner's decision of 2026-12-23, issue #2230): its RUNS
-are the stored runs that recorded at least one request of it, so the runs made before
-its request was written say nothing about it.
+The rule, for each stats row (`METHOD name`) any run of the store recorded. A stored
+run says one of three things about a row, by its
+count of the row's requests:
 
-- a row with a run of 1 to MIN_REQUESTS - 1 requests is listed under
-  `too_few_requests` and not budgeted. Locust's p95 of n <= 20 requests is the slowest
-  request, so the p95 of a smaller row is one request's time, not a percentile; from
-  21 to 40 requests it is the second slowest, so the minimum is a floor on what the
-  number means, not a promise that it is a stable percentile;
-- else a row with fewer than MIN_RUNS runs is listed under `waiting_for_runs` with
+- MIN_REQUESTS or more: a full run. A row is judged from its full runs alone;
+- 1 to MIN_REQUESTS - 1: a thin run, which says nothing about the row's p95 (issue
+  #2304). Locust's p95 of n <= 20 requests is the slowest request, so the p95 of a thin
+  run is one request's time, not a percentile; from 21 to 40 requests it is the second
+  slowest, so the minimum is a floor on what the number means, not a promise that it is
+  a stable percentile. The table names a row's thin runs under `thin_runs`;
+- 0: the run did not record the row. Before the row's first recorded run that says
+  nothing (its request was not written yet; the owner's decision of 2026-12-23, issue
+  #2230). After it, the run gives no p95 and takes nothing away either: a budgeted row
+  keeps its budget, so every later run without the row fails (`evaluate`), the table
+  names such runs under `missed_runs`, and the refresh prints them for a budgeted row.
+
+The first of these that holds decides the row:
+
+- it is in BUDGETS_GIVEN_UP, or has no full run: listed under `too_few_requests` and not
+  budgeted (a given-up row with its reason, `budget_given_up`);
+- it has fewer than MIN_RUNS full runs: listed under `waiting_for_runs` with
   `runs_needed`, how many more it needs, and not budgeted yet;
-- else the row is budgeted: budget = max(ceil(MARGIN x the worst p95 of its runs),
+- else it is budgeted: budget = max(ceil(MARGIN x the worst p95 of its full runs),
   FLOOR_MS), then rounded up to the recording step locust uses at that size (below).
 
-A stored run later than a row's first run that did not record the row counts as 0
-requests for it. It is no run of the row's (it has no p95 to give), and it takes
-nothing away either: a row that had its budget keeps it, so every later run without
-the row fails (`evaluate`). A budgeted row lists such runs under `missed_runs`, and
-the refresh names them. The two shortfalls are kept apart because they mean different
-things: 1 to 20 requests is chance, a row its task sends too rarely to measure, while
-a row that sends 21 or more in each of its runs sends none by chance about once in
-10 ** 9 runs (exp(-21), taking its count as Poisson), so a 0 is a request that was
-renamed, dropped, or never ran.
+A thin run and a run without the row are kept apart because they mean different things:
+1 to 20 requests is chance, a row its task sends too rarely to measure, while a row that
+sends 21 or more in a run sends none by chance about once in 10 ** 9 runs (exp(-21),
+taking its count as Poisson), so a 0 is a request that was renamed, dropped, or never
+ran.
+
+A row that stays thin. Its budget judges nothing while the runs are thin, so a budgeted
+row whose newest THIN_RUNS_LIMIT runs are all thin fails the unit test on the table
+(`rows_that_stay_thin`), and the refresh prints it. Only the runs that recorded the row
+are counted, so a run without it neither ends the row of thin runs nor adds to it. Two
+ways out: raise the weight of its task, or give the budget up. Stored runs do not
+change, so either way the row goes into BUDGETS_GIVEN_UP with the reason, unless a run
+stored since is full. An entry there is stale, and fails the unit tests, once the row's
+newest THIN_RUNS_LIMIT runs are all full: the entry goes and the budget is back, from
+all the row's full runs.
 
 What the rule does not do:
 
-- one run of 1 to 20 requests takes a row out for good, a budgeted one too, since a
-  stored run counts for good. The refresh prints each budget lost that way, with the
-  first such run and its count; nothing fails;
-- a row with no budget yet that stops being recorded fails no run: it has no budget to
+- a run in which a budgeted row is thin passes that row at any p95, with a line that
+  says so; a run in which every row is thin passes them all;
+- the thin runs in a row are counted in the store, so nothing is said about them before
+  a refresh stores the nightlies, and a red nightly, which is never stored, is not
+  counted;
+- a row that never had MIN_RUNS full runs has no budget to give up, so no test fails on
+  its thin runs: `too_few_requests` and `waiting_for_runs` list it;
+- a row with no budget that stops being recorded fails no run: it has no budget to
   fail. Only the unit tests see it, when the locustfile no longer sends the row;
 - the count moves only when the store does: however many nightlies recorded a new row,
-  a run reports it as not judged until a refresh has stored MIN_RUNS of them and its
+  a run reports it as not judged until a refresh has stored MIN_RUNS full ones and its
   table is merged;
 - which run was a row's first is read from the store alone. A row whose earlier runs
   were never stored (red, or their artifact expired) starts at the first stored one.
@@ -106,18 +126,21 @@ noisy number: if the green runs' p95 values of a row are exchangeable, the chanc
 that the next green run is slower than the worst of n is 1 / (n + 1), so a table from
 one run is beaten by every other run half the time, and from five runs at most one
 time in six; MARGIN covers how far past the worst such a run lands. The argument is
-about one row's values, so the same number is the fewest runs of its own a row needs.
+about one row's values, so the same number is the fewest full runs of its own a row
+needs. THIN_RUNS_LIMIT is the same number by issue #2304's proposal.
 
 How a run is judged (`evaluate`), from the stats locust keeps for the whole run:
 
-- a budgeted row whose p95 is above its budget fails the run, named with its p95 and
-  its budget; a p95 equal to the budget passes;
+- a budgeted row with MIN_REQUESTS or more requests whose p95 is above its budget fails
+  the run, named with its p95 and its budget; a p95 equal to the budget passes;
+- a budgeted row with 1 to MIN_REQUESTS - 1 requests is not judged: it passes at any
+  p95, is reported on its own line, and is counted apart from the rows within budget;
 - a budgeted row that recorded no requests fails the run, so a renamed or dropped
   task cannot pass unnoticed;
 - a row that is not in the table at all (a new task, a renamed request), or that waits
   for runs, passes and is reported on its own line as having no budget, with how many
   runs it still needs;
-- a row listed under `too_few_requests` passes and is only counted.
+- a row listed under `too_few_requests` passes and is only listed in the verdict file.
 
 Standard library only, so the unit tests import it without locust.
 """
@@ -143,6 +166,7 @@ MARGIN = 1.5
 FLOOR_MS = 250
 MIN_REQUESTS = 21
 MIN_RUNS = 5
+THIN_RUNS_LIMIT = 5
 PERCENT = 0.95
 
 # Locust's recording steps (module docstring), as powers of ten: (below this many ms,
@@ -167,8 +191,8 @@ LIST_LIMIT = 200
 # neither in the table nor here, on an entry here that the table holds, and on an
 # entry here the locustfile no longer sends. A pull request that adds a request adds
 # its row here; the first refresh after a nightly recorded it moves it into the table
-# (budgeted once MIN_RUNS stored runs recorded it, each with MIN_REQUESTS requests), and
-# the test then asks for the entry to be removed.
+# (budgeted once MIN_RUNS stored runs recorded it with at least MIN_REQUESTS requests
+# each), and the test then asks for the entry to be removed.
 NOT_IN_THE_DATA = {
     "POST /api/reservations/availability": (
         "added by issue #1939 after the stored runs; the next green nightlies record it"
@@ -217,6 +241,14 @@ NOT_IN_THE_DATA = {
         "issue #2230 after every run in the store; most runs have none"
     ),
 }
+
+# Rows the locustfile sends whose budget is given up because their runs stay thin, each
+# with the reason: the row is meant to be rare, or its weight was raised in a named
+# issue and the stored runs do not show it yet (issue #2304, module docstring). The unit
+# tests fail on an entry whose row the locustfile does not send, that has fewer than
+# MIN_RUNS full runs (it has no budget to give up), whose newest THIN_RUNS_LIMIT runs are
+# all full, or that has no reason.
+BUDGETS_GIVEN_UP: dict[str, str] = {}
 
 _LOG_PREFIX = re.compile(r"^[^\t]*\t[^\t]*\t\d{4}-\d\d-\d\dT[\d:.]+Z ?")
 _SHUTDOWN = re.compile(r"Shutting down \(exit code (\d+)\)")
@@ -439,13 +471,40 @@ def missed_runs(requests: Sequence[int], run_ids: Sequence[str]) -> list[str]:
     return [run_ids[n] for n in range(first, len(requests)) if not requests[n]]
 
 
-def derive(runs: Sequence[tuple[Run, Mapping[str, Row]]], derived_on: str) -> dict:
+def runs_in_a_row(requests: Sequence[int], *, thin: bool) -> int:
+    """How many of the row's newest runs in a row are thin, or full when `thin` is false,
+    given its requests in each run, oldest first. A run that did not record the row (0)
+    is skipped."""
+    count = 0
+    for n in reversed(requests):
+        if n and (n < MIN_REQUESTS) != thin:
+            break
+        count += bool(n)
+    return count
+
+
+def rows_that_stay_thin(table: Mapping) -> dict[str, int]:
+    """Each budgeted row whose newest THIN_RUNS_LIMIT or more runs are all thin, with how
+    many are."""
+    counts = {
+        key: runs_in_a_row(entry["requests"], thin=True) for key, entry in table["budgets"].items()
+    }
+    return {key: count for key, count in counts.items() if count >= THIN_RUNS_LIMIT}
+
+
+def derive(
+    runs: Sequence[tuple[Run, Mapping[str, Row]]],
+    derived_on: str,
+    given_up: Mapping[str, str] | None = None,
+) -> dict:
     """The budget table for the given runs (each with its stats rows), in start_order.
-    Each row is judged from the runs that recorded it (module docstring); in its lists,
-    one value per run of the table, a run that did not record it has 0 requests and a
-    null p95.
+    Each row is judged from the runs that recorded it with at least MIN_REQUESTS requests
+    (module docstring); in its lists, one value per run of the table, a run that did not
+    record it has 0 requests, and every run with fewer than MIN_REQUESTS a null p95.
+    `given_up` is BUDGETS_GIVEN_UP unless given.
     ValueError when there are fewer than MIN_RUNS runs, a run is given twice, or a
     run is not a green main nightly."""
+    given_up = BUDGETS_GIVEN_UP if given_up is None else given_up
     if len(runs) < MIN_RUNS:
         raise ValueError(f"the budgets come from at least {MIN_RUNS} green runs, not {len(runs)}")
     ids = [run.id for run, _ in runs]
@@ -462,14 +521,19 @@ def derive(runs: Sequence[tuple[Run, Mapping[str, Row]]], derived_on: str) -> di
     for key in sorted(keys):
         found = [rows.get(key) for _, rows in ordered]
         requests = [row.requests if row else 0 for row in found]
-        recorded = [count for count in requests if count]
-        if min(recorded) < MIN_REQUESTS:
+        p95 = [row.p95_ms if row and row.requests >= MIN_REQUESTS else None for row in found]
+        full = [ms for ms in p95 if ms is not None]
+        thin = [run_ids[n] for n, count in enumerate(requests) if 0 < count < MIN_REQUESTS]
+        if key in given_up:
+            too_few[key] = {"requests": requests, "budget_given_up": given_up[key]}
+        elif not full:
             too_few[key] = {"requests": requests}
-        elif len(recorded) < MIN_RUNS:
-            waiting[key] = {"requests": requests, "runs_needed": MIN_RUNS - len(recorded)}
+        elif len(full) < MIN_RUNS:
+            waiting[key] = {"requests": requests, "runs_needed": MIN_RUNS - len(full)}
+            if thin:
+                waiting[key]["thin_runs"] = thin
         else:
-            p95 = [row.p95_ms if row and row.requests else None for row in found]
-            worst = max(ms for ms in p95 if ms is not None)
+            worst = max(full)
             budgets[key] = {
                 "requests": requests,
                 "p95_ms": p95,
@@ -480,6 +544,8 @@ def derive(runs: Sequence[tuple[Run, Mapping[str, Row]]], derived_on: str) -> di
             missed = missed_runs(requests, run_ids)
             if missed:
                 budgets[key]["missed_runs"] = missed
+            if thin:
+                budgets[key]["thin_runs"] = thin
     return {
         "issue": 1739,
         "derived_on": derived_on,
@@ -488,10 +554,11 @@ def derive(runs: Sequence[tuple[Run, Mapping[str, Row]]], derived_on: str) -> di
             f"the {STATS_ARTIFACT} artifact), {FLOOR_MS} ms), rounded up to locust's "
             "recording step at that size (1 ms below 100 ms, 10 ms below 1000 ms, 100 ms "
             f"below 10000 ms, 1000 ms from there up), for a row that at least {MIN_RUNS} "
-            f"runs recorded, each with at least {MIN_REQUESTS} requests; a run that did not "
-            "record the row (0 requests) gives it no p95 and takes no budget away; a run "
-            "fails when a budgeted row's p95 is over its budget, whatever its request "
-            "count in that run, or when it recorded no requests; a row under "
+            f"runs recorded with at least {MIN_REQUESTS} requests each; a run with fewer "
+            "(thin_runs) or none (missed_runs) gives the row no p95 and takes no budget "
+            "away; a run fails when a budgeted row recorded no requests, or recorded at "
+            f"least {MIN_REQUESTS} and its p95 is over its budget; a budgeted row with 1 to "
+            f"{MIN_REQUESTS - 1} requests in the run is not judged; a row under "
             "waiting_for_runs or too_few_requests or not in the table at all passes"
         ),
         "margin": MARGIN,
@@ -554,6 +621,8 @@ def load_table(path: Path) -> dict:
 class Verdict:
     within: list[tuple[str, Row, int]] = field(default_factory=list)
     over: list[tuple[str, Row, int]] = field(default_factory=list)
+    # A budgeted row with 1 to MIN_REQUESTS - 1 requests in the run.
+    not_judged: list[tuple[str, Row, int]] = field(default_factory=list)
     no_requests: list[tuple[str, int]] = field(default_factory=list)
     # Each with why it has none, for its note line.
     no_budget: list[tuple[str, Row, str]] = field(default_factory=list)
@@ -577,17 +646,22 @@ class Verdict:
         return lines
 
     def note_lines(self) -> list[str]:
-        return [
+        lines = [
+            f"p95 not judged: {key}: {row.requests} requests, {MIN_REQUESTS} needed"
+            for key, row, _ in self.not_judged
+        ]
+        return lines + [
             f"p95 no budget: {key}: p95 {row.p95_ms} ms over {row.requests} requests; "
             f"not judged: {reason}"
             for key, row, reason in self.no_budget
         ]
 
     def summary(self) -> str:
-        budgeted = len(self.within) + len(self.over) + len(self.no_requests)
+        budgeted = sum(map(len, (self.within, self.over, self.no_requests, self.not_judged)))
         return (
             f"p95 budgets: {budgeted} budgeted, {len(self.within)} within, "
             f"{len(self.over)} over, {len(self.no_requests)} without requests; "
+            f"{len(self.not_judged)} not judged (under {MIN_REQUESTS} requests); "
             f"{len(self.no_budget)} rows with no budget"
         )
 
@@ -597,6 +671,7 @@ class Verdict:
         out = [self.summary(), "", heading]
         rows = [("OVER", key, row, budget) for key, row, budget in self.over]
         rows += [("NO REQUESTS", key, Row(0, 0), budget) for key, budget in self.no_requests]
+        rows += [("not judged", key, row, budget) for key, row, budget in self.not_judged]
         rows += [("within", key, row, budget) for key, row, budget in self.within]
         rows += [("no budget", key, row, None) for key, row, _ in self.no_budget]
         rows += [("too few", key, row, None) for key, row in self.too_few]
@@ -607,8 +682,8 @@ class Verdict:
 
 
 def _why_no_budget(recorded: int) -> str:
-    """Why a row that `recorded` stored runs recorded, each with enough requests, has no
-    budget yet."""
+    """Why a row that `recorded` stored runs recorded with enough requests has no budget
+    yet."""
     return (
         f"tests/load/p95_budgets.json holds {recorded} of the {MIN_RUNS} green runs a budget "
         f"needs that recorded it with at least {MIN_REQUESTS} requests, so it needs "
@@ -627,6 +702,8 @@ def evaluate(table: Mapping, rows: Mapping[str, Row]) -> Verdict:
         row = rows.get(key)
         if row is None or row.requests == 0:
             verdict.no_requests.append((key, budget))
+        elif row.requests < MIN_REQUESTS:
+            verdict.not_judged.append((key, row, budget))
         elif row.p95_ms > budget:
             verdict.over.append((key, row, budget))
         else:
@@ -819,21 +896,34 @@ def _budgets_before(path: Path) -> dict[str, int]:
 
 
 def change_lines(before: Mapping[str, int], table: Mapping) -> list[str]:
-    """What a refresh must say beside the budgets: each budget of the table before that
-    the new one does not hold, with the first run that took it, each budgeted row some
-    later run did not record, and each row that waits for runs."""
-    ids = [run["id"] for run in table["runs"]]
+    """What a refresh must say beside the budgets, given the budgets of the table before
+    and the new table: each row whose budget is given up with the budget it had; each
+    other budget of the table before that the new one does not hold; each budgeted row
+    whose runs stay thin or that some later run did not record; and each row that waits
+    for runs."""
+
+    def had(key: str) -> str:
+        return f"had a budget of {before[key]} ms" if key in before else "had no budget"
+
     lines = []
-    for key in sorted(set(before) - set(table["budgets"])):
-        counts = table["too_few_requests"].get(key, {}).get("requests", [])
-        thin = [n for n, count in enumerate(counts) if 0 < count < MIN_REQUESTS]
-        why = "the store has too few runs that recorded it"
-        if thin:
-            why = (
-                f"{len(thin)} of {len(ids)} runs recorded fewer than {MIN_REQUESTS} requests "
-                f"of it, the first run {ids[thin[0]]} with {counts[thin[0]]}"
-            )
-        lines.append(f"  LOST ITS BUDGET of {before[key]} ms: {key}: {why}")
+    given_up = {
+        key: entry["budget_given_up"]
+        for key, entry in table["too_few_requests"].items()
+        if "budget_given_up" in entry
+    }
+    for key, reason in given_up.items():
+        lines.append(f"  BUDGET GIVEN UP: {key}: {had(key)} in the table before: {reason}")
+    for key in sorted(set(before) - set(table["budgets"]) - set(given_up)):
+        lines.append(
+            f"  LOST ITS BUDGET of {before[key]} ms: {key}: fewer than {MIN_RUNS} stored runs "
+            f"recorded it with at least {MIN_REQUESTS} requests"
+        )
+    for key, count in rows_that_stay_thin(table).items():
+        lines.append(
+            f"  STAYS THIN: {key}: its newest {count} runs recorded fewer than {MIN_REQUESTS} "
+            f"requests of it, and {THIN_RUNS_LIMIT} in a row fail the unit tests: raise its "
+            "weight or give its budget up, and name it in BUDGETS_GIVEN_UP with the reason"
+        )
     for key, entry in table["budgets"].items():
         if entry.get("missed_runs"):
             lines.append(
