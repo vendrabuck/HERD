@@ -154,7 +154,7 @@ How a run is judged (`evaluate`), from the stats locust keeps for the whole run:
   so the row fails once at least half of its requests are over: 3 of 5, 10 of 20. A locust
   user waits for each answer, so a slow request is sent less often: 3 seconds added to the
   unread count took it from 34 requests to 19, and without this rule that run passed.
-  MEDIAN_REQUESTS is 5 so that one or two slow requests never fail a row;
+  MEDIAN_REQUESTS is 5 so that one or two slow requests never fail a thin row;
 - any other budgeted row with 1 to MIN_REQUESTS - 1 requests is not judged: it passes at
   any p95, is reported on its own line, and is counted apart from the rows within budget;
 - a budgeted row that recorded no requests fails the run, so a renamed or dropped

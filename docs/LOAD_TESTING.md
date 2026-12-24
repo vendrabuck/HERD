@@ -546,13 +546,17 @@ The steps, in this order (the paragraphs below say more about each):
 3. Run `uv run pytest tests/unit/test_load_p95_budgets.py`, and settle what it names in
    `tests/load/p95_budgets.py`: a row whose request was removed on purpose goes into
    `RETIRED_ROWS` (one whose request was renamed by mistake gets its name back in the
-   locustfile), and an entry of `NOT_IN_THE_DATA` that the data now hold is removed.
+   locustfile), and an entry of `NOT_IN_THE_DATA` that the data now hold, or of
+   `BUDGETS_GIVEN_UP` whose row is full again, is removed.
 4. For each row the refresh printed as `STAYS THIN`, raise the weight of its task or give
    its budget up, and name it in `BUDGETS_GIVEN_UP` with the reason ("How the table is
    derived" above).
 5. Derive the table again from the store, `uv run python tests/load/p95_budgets.py
    --offline`, and run the unit file again: it passes.
-6. Commit the store, the table, and `tests/load/p95_budgets.py` together.
+6. Bring the figures of this section and of docs/GAPS.md (which rows have a budget, how
+   large it is, how many runs it came from) in line with the new table: no test compares
+   them.
+7. Commit the store, the table, `tests/load/p95_budgets.py`, and the documents together.
 
 The command only reads GitHub, and names the repository, `vendrabuck/HERD` (`REPOSITORY`
 in the script), in every call rather than trusting `gh`'s default:

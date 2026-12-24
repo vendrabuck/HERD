@@ -1785,6 +1785,8 @@ def listener_results(tmp_path_factory):
                     ["GET", "/api/v", list(range(3, 400, 9))],
                     ["POST", "/api/w [x, y]", [5, 1200, 7, 35, 990, 101, 99, 3000, 64]],
                     ["GET", "/api/one", [77]],
+                    # The 94th, 95th, and 96th percentiles of these are three times.
+                    ["GET", "/api/hundred", list(range(1, 100)) + [150]],
                 ],
             },
             {
