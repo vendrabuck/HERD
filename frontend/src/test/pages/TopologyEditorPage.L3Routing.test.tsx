@@ -383,6 +383,45 @@ describe("TopologyEditorPage plain save: L3 routing intent (ADR 0014 phase 2, is
     expect(renderedNode?.data.l3ValidationInvalid).toBe(true);
   });
 
+  it("keeps the badge while a later check fails, naming an inventory outage, and drops it with the last route", async () => {
+    let answer = () =>
+      HttpResponse.json({
+        valid: false,
+        invalid_edges: [],
+        device_ids: [],
+        invalid_routes: [{ node_id: "n1", device_id: "d-1", index: null, reason: "l3_switch_unattached", detail: null }],
+      } as object);
+    let checks = 0;
+    server.use(
+      http.put(`/api/cabling/topologies/${TOPO_ID}`, () => HttpResponse.json(PARENT_TOPOLOGY)),
+      http.post(`/api/cabling/topologies/${TOPO_ID}/validate`, () => {
+        checks += 1;
+        return answer();
+      }),
+    );
+    await renderPageWithCanvas([l3Node("n1", "d-1", [route()])]);
+    const isMarked = () =>
+      (rfProps.current?.nodes as Array<{ data: DeviceNodeData }>).some((n) => n.data.l3ValidationInvalid);
+    const save = () => fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    save();
+    await waitFor(() => expect(isMarked()).toBe(true));
+
+    toastError.mockClear();
+    answer = () => HttpResponse.json({ detail: { error: "l3_config_unavailable", message: "x" } }, { status: 503 });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+    save();
+    await waitFor(() =>
+      expect(toastError.mock.calls).toEqual([["Could not verify routing intent: inventory unavailable"]]),
+    );
+    expect(isMarked()).toBe(true);
+
+    act(() => useTopologyStore.getState().setNodeL3Routes("n1", []));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+    save();
+    await waitFor(() => expect(isMarked()).toBe(false));
+    expect(checks).toBe(2);
+  });
+
   it("marks a node with a blocking route problem and hands React Flow a usable copy of its stored fields (issue #1784)", async () => {
     server.use(
       http.put(`/api/cabling/topologies/${TOPO_ID}`, () => HttpResponse.json(PARENT_TOPOLOGY)),
