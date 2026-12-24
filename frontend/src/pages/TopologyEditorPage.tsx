@@ -24,7 +24,7 @@ import { LoadError } from "@/components/ui/LoadError";
 import { NOT_STARTED_TEXT, NO_AS_BUILT_RECORD_TEXT, forkLoadFailure } from "@/lib/forkLoad";
 import toast from "react-hot-toast";
 
-import { useQueryClient } from "@tanstack/react-query";
+import { onlineManager, useQueryClient } from "@tanstack/react-query";
 import {
   fetchTopology,
   fetchVersion,
@@ -61,6 +61,8 @@ import {
   COMMITTED_CANVAS_UNREAD_TEXT,
   COMMIT_WITHOUT_NEW_DEVICES_TEXT,
   NO_DEVICE_COMMIT_TEXT,
+  OFFLINE_COMMIT_TEXT,
+  OFFLINE_COMMIT_TOAST_ID,
   RESERVATION_UNREAD_COMMIT_TEXT,
   dismissDeviceSetAfterSave,
   knownUnchanged,
@@ -1991,6 +1993,13 @@ function TopologyEditorInner() {
       );
       return;
     }
+    // TanStack Query would keep its requests back until the network returns, with no
+    // word, and the canvas would be held until then. This is the state it goes by, so
+    // nothing it would have sent is refused.
+    if (!onlineManager.isOnline()) {
+      toastErrorUntilDismissed(OFFLINE_COMMIT_TEXT, { id: OFFLINE_COMMIT_TOAST_ID });
+      return;
+    }
     const currentDeviceIds = liveReservation.device_ids;
     const addedDeviceIds = allDeviceIds.filter((deviceId) => !currentDeviceIds.includes(deviceId));
     // Each device of this canvas as the canvas draws it: a refusal that names
@@ -2004,6 +2013,7 @@ function TopologyEditorInner() {
     const nameOf = (deviceId: string) =>
       canvasLabels.get(deviceId) ?? takenOffNames.nameOf(deviceId);
     dismissDeviceSetAfterSave();
+    toast.dismiss(OFFLINE_COMMIT_TOAST_ID);
     setIsCommitting(true);
     // The PATCH names the whole set, so each one starts from the set as it is booked
     // now: a device added elsewhere since the page read the reservation stays (#2320).
@@ -2226,6 +2236,24 @@ function TopologyEditorInner() {
     queryClient,
     editorUser,
   ]);
+
+  const commitRef = useRef(handleCommitToReservation);
+  useLayoutEffect(() => {
+    commitRef.current = handleCommitToReservation;
+  }, [handleCommitToReservation]);
+  // A rename and a route's row write to the canvas when their field loses the focus. A
+  // click that moves none (`element.click()`) leaves the field open, and the canvas takes
+  // no edit from here on, so the field is left first, and the Commit is the one of the
+  // render that follows, whose canvas has the text (TOPO-UIFORK-18).
+  const handleCommitPressed = useCallback(() => {
+    const field = document.activeElement;
+    if (field instanceof HTMLInputElement && canvasAreaRef.current?.contains(field)) {
+      flushSync(() => field.blur());
+    }
+    // Counted until its last request is answered, leaving the page included, so
+    // the editor opened again reads the fork as the Commit left it.
+    void trackForkWrite(reservationId!, commitRef.current());
+  }, [reservationId]);
 
   const handleCancelLiveEdit = useCallback(() => {
     navigate("/reservations");
@@ -2722,15 +2750,18 @@ function TopologyEditorInner() {
               in the tab order, so the note it is described by stays
               reachable; the note is a polite live region (no status role,
               which the canvas loading cover already holds), so selecting
-              nodes on the canvas announces the new state. */}
-          {!isPaletteLocked && (
+              nodes on the canvas announces the new state. During a Commit it stays,
+              held: without it every control beside it would move, and move back when
+              the Commit ends. */}
+          {(!isPaletteLocked || isHeldByCommitOnly) && (
             <>
               <button
                 ref={connectSelectedButtonRef}
                 type="button"
                 onClick={handleConnectSelected}
                 aria-disabled={!canConnectSelected || undefined}
-                aria-describedby="connect-selected-note"
+                aria-describedby={canvasHold ? HELD_REASON_ID : "connect-selected-note"}
+                title={canvasHold ? heldControlText(canvasHold) : undefined}
                 className="text-sm px-3 py-1 rounded font-medium bg-gray-100 text-gray-700 hover:bg-gray-200 transition-colors aria-disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:hover:bg-gray-100"
               >
                 Connect selected
@@ -2943,9 +2974,7 @@ function TopologyEditorInner() {
               reservationStatus={reservationStatus}
               autosaveStatus={autosave.status}
               autosaveRefusal={autosave.refusal}
-              // Counted until its last request is answered, leaving the page included, so
-              // the editor opened again reads the fork as the Commit left it.
-              onCommit={() => void trackForkWrite(reservationId!, handleCommitToReservation())}
+              onCommit={handleCommitPressed}
               onCancel={handleCancelLiveEdit}
             />
           )}
