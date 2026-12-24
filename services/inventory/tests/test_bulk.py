@@ -40,6 +40,16 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests._names_apart import (
+    add_device,
+    add_driver,
+    add_hypervisor,
+    add_template,
+    assert_round_trip_changes_nothing,
+    import_file,
+    seed_every_name,
+)
+
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
 
 engine = create_async_engine(TEST_DATABASE_URL, echo=False)
@@ -1021,10 +1031,6 @@ async def _stored_rows(model) -> list[dict]:
         return [dict(row) for row in rows.mappings()]
 
 
-# What an update records about itself (INV-DEV-10), which a no-op one records too.
-_UPDATE_STAMPS = {"modified_by", "modified_by_name", "updated_at"}
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
 @pytest.mark.parametrize("fmt", ["json", "csv"])
@@ -1034,13 +1040,11 @@ async def test_an_export_imported_back_unchanged_changes_nothing_stored(
 ):
     """The round trip through the real routes: each row of HERD's own file is an update,
     and every stored column but the update's own stamps is what it was; a dry run leaves
-    those too. The names of devices and templates here have no outer space of their own
-    when their kind is imported: a row is matched by its trimmed name (INV-BULK-8)."""
+    those too. Two templates, and two devices on one template, have names that differ only
+    by an outer space (issue #2377)."""
     twin = await _create_template(client, name="Twin")
-    templates = [twin]
-    if kind == "devices":
-        templates.append(await _create_template(client, name="Twin "))
-    else:
+    templates = [twin, await _create_template(client, name="Twin ")]
+    if kind == "templates":
         full = await client.post(
             "/templates",
             json={
@@ -1089,27 +1093,165 @@ async def test_an_export_imported_back_unchanged_changes_nothing_stored(
             },
         )
         assert other.status_code == 201, other.text
-    before = await _stored_rows(model)
-    exported = await client.get(f"/{kind}/export", params={"format": fmt})
-    assert exported.status_code == 200, exported.text
-    resp = await client.post(
-        f"/{kind}/import",
-        params={"format": fmt, "dry_run": "true" if dry_run else "false"},
-        files={"file": (f"x.{fmt}", io.BytesIO(exported.content), "text/plain")},
+    await _create_device_with_poll(client, twin["id"], name="FW-0 ")
+    await assert_round_trip_changes_nothing(
+        client, functools.partial(_stored_rows, model), kind, fmt, dry_run
     )
-    assert resp.status_code == 200, resp.text
-    rows = resp.json()["rows"]
-    assert [(r["action"], r["reason"]) for r in rows] == [("update", None)] * 4
-    assert sorted(r["identity"] for r in rows) == sorted(r["name"] for r in before)
-    after = await _stored_rows(model)
-    if not dry_run:
-        before, after = (
-            [{k: v for k, v in row.items() if k not in _UPDATE_STAMPS} for row in stored]
-            for stored in (before, after)
-        )
-    assert after == before
-    again = await client.get(f"/{kind}/export", params={"format": fmt})
-    assert again.content == exported.content
+
+
+# A row finds the stored row whose name it carries, and never another (issue #2377) --
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+@pytest.mark.parametrize("kind, model", [("devices", Device), ("templates", DeviceTemplate)])
+async def test_an_export_of_names_an_import_could_confuse_changes_nothing_stored(
+    client, kind, model, fmt, dry_run
+):
+    """Every name of `_names_apart.NAMES` stored at once, as a device, a template, a
+    template's driver, and (the blank ones apart, which its route refuses) a dynamic
+    template's hypervisor. Before issue #2377 the row of `X ` was written over `X`, the
+    template on the driver `X ` was moved to the driver `X`, and in CSV `'=x` was read
+    as `=x`."""
+    await seed_every_name(client, TestSessionLocal)
+    await assert_round_trip_changes_nothing(
+        client, functools.partial(_stored_rows, model), kind, fmt, dry_run
+    )
+
+
+def _differs(kind: str, written: str, stored: str) -> str:
+    return (
+        f"no {kind} is named {written!r}, but one is named {stored!r}, and the names "
+        f"differ only by a space at the start or end; correct the name to update "
+        f"{stored!r}, or give a new {kind} another name"
+    )
+
+
+_MISSING_NAME = "missing required field: name"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+@pytest.mark.parametrize("kind", ["device", "template"])
+@pytest.mark.parametrize(
+    "stored, rows",
+    [
+        (["X", "X "], [("X ", "update")]),
+        (["X", "X "], [("X", "update")]),
+        (["X", " X"], [(" X", "update")]),
+        # As written no stored row has it, trimmed one has: whichever blank it is.
+        (["X"], [("X ", "X"), (" X", "X"), ("X\t", "X"), ("\u00a0X", "X"), (" X\n ", "X")]),
+        (["X", " X"], [("X ", "X")]),
+        # Neither: a new row, named as the file writes it, beside a stored name that
+        # differs from it by an outer space but is not the trimmed one.
+        ([], [("X ", "create")]),
+        (["X "], [("X", "create")]),
+        (["X "], [(" X", "create")]),
+        (["X"], [("x", "create"), ("X\u200b", "create")]),
+        # A row the file itself created counts as stored.
+        ([], [("X", "create"), ("X ", "X"), ("X", "update")]),
+        ([], [("X ", "create"), ("X", "create"), ("X ", "update")]),
+        # Nothing but blanks: a name only when a stored row has it as written.
+        (["  "], [("  ", "update"), (" ", None)]),
+        ([], [("  ", None), ("", None)]),
+    ],
+)
+async def test_a_row_finds_the_stored_row_whose_name_it_carries_and_no_other(
+    client, kind, stored, rows, fmt, dry_run
+):
+    """`rows` gives each row's name and what comes of it: an action, the stored name it
+    is refused for, or None for a missing name. Every stored row but the ones the file
+    updates keeps every value."""
+    driver_id = await add_driver(client, "Drv")
+    template = await add_template(client, "Base", driver_id)
+    for n, name in enumerate(stored):
+        if kind == "device":
+            await add_device(client, name, template["id"], n)
+        else:
+            await add_template(client, name, driver_id, mark=str(n))
+    if kind == "device":
+        model, column, value = Device, "poll_interval_seconds", 999
+        columns = {"template_name": "Base", "topology_type": "CLOUD", column: value}
+    else:
+        model, column, value = DeviceTemplate, "description", "from the file"
+        columns = {"driver_name": "Drv", "vendor": "V", "model": "M", column: value}
+        columns["sections"] = _ONE_SECTION
+    before = {row["name"]: row for row in await _stored_rows(model)}
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=["name", *columns])
+    writer.writeheader()
+    items = [{"name": name, **columns} for name, _ in rows]
+    for item in items:
+        writer.writerow({k: json.dumps(v) if isinstance(v, list) else v for k, v in item.items()})
+    content = json.dumps(items) if fmt == "json" else out.getvalue()
+
+    report = await import_file(client, f"{kind}s", content.encode(), fmt, dry_run)
+
+    expected = []
+    for name, outcome in rows:
+        if outcome is None:
+            expected.append((None, "reject", _MISSING_NAME))
+        elif outcome in ("create", "update"):
+            expected.append((name, outcome, None))
+        else:
+            expected.append((name, "reject", _differs(kind, name, outcome)))
+    assert [(r["identity"], r["action"], r["reason"]) for r in report] == expected
+    after = {row["name"]: row for row in await _stored_rows(model)}
+    if dry_run:
+        assert after == before
+        return
+    written = {name for name, outcome in rows if outcome in ("create", "update")}
+    assert set(after) == set(before) | written
+    assert {name for name, row in after.items() if row[column] == value} == written
+    for name in set(before) - written:
+        assert after[name] == before[name]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+@pytest.mark.parametrize("reference", ["driver", "hypervisor"])
+async def test_a_template_row_names_its_driver_and_hypervisor_as_written_then_trimmed(
+    client, reference, fmt, dry_run
+):
+    """The rule of a device row's `template_name` (INV-BULK-9), for both references of a
+    template row, on a template that is on neither: a name finds the driver or
+    hypervisor that has it as written, else the one that has it trimmed, else none."""
+    recipe = await add_driver(client, "Recipe", "Hypervisor")
+    ids, names = {}, ["Start", "Twin", "Twin ", " Lone"]
+    for name in names:
+        if reference == "driver":
+            ids[name] = await add_driver(client, name)
+        else:
+            ids[name] = await add_hypervisor(TestSessionLocal, name)
+    finds = {
+        "Twin": "Twin",
+        "Twin ": "Twin ",
+        " Twin": "Twin",
+        " Lone": " Lone",
+        "Lone": None,
+        "twin": None,
+        "  ": "Start",  # an empty reference on an update row keeps the stored one
+    }
+    items, expected = [], []
+    for n, (written, found) in enumerate(finds.items()):
+        if reference == "driver":
+            await add_template(client, f"T{n}", ids["Start"])
+        else:
+            more = {"template_type": "dynamic", "hypervisor_id": ids["Start"]}
+            await add_template(client, f"T{n}", recipe, **more)
+        items.append({"name": f"T{n}", f"{reference}_name": written})
+        reason = None if found else f"{reference} not found by name: {written.strip()!r}"
+        expected.append(("update" if found else "reject", reason))
+    lines = [f"name,{reference}_name", *(",".join(item.values()) for item in items)]
+    content = json.dumps(items) if fmt == "json" else "\n".join(lines)
+    report = await import_file(client, "templates", content.encode(), fmt, dry_run)
+    assert [(r["action"], r["reason"]) for r in report] == expected
+    held = {r["name"]: str(r[f"{reference}_id"]) for r in await _stored_rows(DeviceTemplate)}
+    for n, found in enumerate(finds.values()):
+        assert held[f"T{n}"] == ids["Start" if dry_run or found is None else found]
 
 
 @pytest.mark.asyncio
