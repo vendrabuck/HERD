@@ -2744,7 +2744,7 @@ are stored on the server, so they follow the user between browsers.
 
 **Surfaces.** `services/user-profile/app/routers/preferences.py`,
 `services/user-profile/app/services/preferences_service.py`; the browser side is
-`frontend/src/stores/preferencesStore.ts` (OPS-PREF-12, OPS-PREF-13, and OPS-PREF-15), its use
+`frontend/src/stores/preferencesStore.ts` (OPS-PREF-12, OPS-PREF-13, OPS-PREF-15, and OPS-PREF-16), its use
 specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
 
 **Rules.**
@@ -2863,13 +2863,17 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   (INV-LIST-9): a text still waiting when the read succeeds, or erased before it
   applied, is applied and saved after the read (INV-LIST-8). The page that is open takes
   the stored value of every control the user has not changed, and goes back to its first
-  page when that changes what its list shows. Changes not yet sent are lost on a reload and on a
-  sign-out. The preferences store belongs to one account: it is cleared, and read again,
-  when the signed-in account changes (IAM-UI-15). Changes not yet sent are then dropped,
-  the open page starts anew, and an answer to a read begun before the change, or before
-  a sign-out, is ignored. New tokens of the same account change nothing. \
+  page when that changes what its list shows. A change is held until a save of it has
+  succeeded, and a save that fails is said (OPS-PREF-16). Changes not saved yet are lost on a
+  reload and on a sign-out. The preferences store belongs to one account: it is cleared, and read again,
+  when the signed-in account changes (IAM-UI-15). Changes not saved yet are then dropped,
+  the open page starts anew, and an answer to a read or a save begun before the change, or before
+  a sign-out, is ignored. New tokens of the same account change nothing. The browser
+  knows who is signed in from the access token, which is also where the service reads the
+  account (OPS-PREF-1), so the read does not wait for `GET /auth/me`: one that fails, or
+  never answers, holds no change (issue #2274). \
   Enforced in: `frontend/src/queryClient.ts` (`resetOnSignOut`); `frontend/src/components/layout/AppLayout.tsx` (`AppLayout`); `frontend/src/hooks/usePreferencesLoad.ts` (`usePreferencesLoad`); `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `readStoredPreferences`, `readAndApply`, `mergeUnsavedFilter`); `frontend/src/hooks/useRestartOnLatePreferences.ts` (`useRestartOnLatePreferences`) \
-  Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`tells could-not-be-read from read-and-nothing-stored`, `after %s nothing is sent, and a later read saves every change once, merged`, `a change held through several failed reads is still saved once`, `a filter saved whole leaves no stored field behind, nor does a change after it`, `a read begun before a sign-out that %s after it is not the next account's`, `sign-out drops the failure and the writes held through it`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`is not sent while the read is %s, then saved once over what was stored`, `is not sent when the read it was made during then fails, nor by a later change`, `is kept across a visit to another page`, `Clear filters is a choice of every filter: no stored one comes back`, `stored filters that arrive late apply from the first page`, `a late read with nothing stored for the page leaves the person on their page`, `rows per page and a sort chosen meanwhile are saved over the stored ones, and nothing else`, `is no search, applied and saved, when the first read answers $when`, `is no search, applied and saved, when the first read ends in $how and $again reads again`, `a text $what ends as the last one, applied and saved once`, `another filter changed meanwhile is saved by the read, and the emptied search 300 ms after it`); `frontend/src/test/pages/preferencesOneAccount.test.tsx` (`when the first account's read was %s`, `starts anew with the new account's stored filters`, `keeps what the person typed when the same account gets new tokens`); `frontend/src/test/components/AppLayout.test.tsx` (`reads the preferences again when the signed-in user becomes another one`); `tests/e2e/test_inventory_saved_search_late_load_playwright.py` (`test_filter_change_after_a_failed_preferences_read_keeps_the_saved_filters`, `test_a_search_erased_after_a_failed_preferences_read_stays_erased`)
+  Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`tells could-not-be-read from read-and-nothing-stored`, `after %s nothing is sent, and a later read saves every change once, merged`, `a change held through several failed reads is still saved once`, `a filter saved whole leaves no stored field behind, nor does a change after it`, `a read begun before a sign-out that %s after it is not the next account's`, `sign-out drops the failure and the writes held through it`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`is not sent while the read is %s, then saved once over what was stored`, `is not sent when the read it was made during then fails, nor by a later change`, `is kept across a visit to another page`, `Clear filters is a choice of every filter: no stored one comes back`, `stored filters that arrive late apply from the first page`, `a late read with nothing stored for the page leaves the person on their page`, `rows per page and a sort chosen meanwhile are saved over the stored ones, and nothing else`, `is no search, applied and saved, when the first read answers $when`, `is no search, applied and saved, when the first read ends in $how and $again reads again`, `a text $what ends as the last one, applied and saved once`, `another filter changed meanwhile is saved by the read, and the emptied search 300 ms after it`); `frontend/src/test/pages/preferencesOneAccount.test.tsx` (`when the first account's read was %s`, `starts anew with the new account's stored filters`, `keeps what the person typed when the same account gets new tokens`); `frontend/src/test/components/AppLayout.test.tsx` (`reads the preferences of each account signed in, once, when /auth/me %s`); `tests/e2e/test_inventory_saved_search_late_load_playwright.py` (`test_filter_change_after_a_failed_preferences_read_keeps_the_saved_filters`, `test_a_search_erased_after_a_failed_preferences_read_stays_erased`, `test_a_filter_change_is_saved_while_auth_me_fails`)
 - **OPS-PREF-13.** After a failed read the browser reads the preferences again on each
   change of page and each time the browser tab, having been hidden, becomes visible
   again (going to another window beside it and back is no such time), one read at a time
@@ -2881,8 +2885,8 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   Changes you make now are kept for this visit and saved once your settings load.`, and
   Retry. The button reads `Retrying...` only for a Retry the user asked for, so a read
   tried again on a page change is not announced. \
-  Enforced in: `frontend/src/hooks/usePreferencesLoad.ts` (`usePreferencesLoad`); `frontend/src/components/layout/PreferencesLoadNotice.tsx` (`PreferencesLoadNotice`); `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`); `frontend/src/api/userProfile.ts` (`getPreferences`) \
-  Pinned by: `frontend/src/test/pages/preferencesNotRead.test.tsx` (`a %s read is said once, with its reason and what happens to changes`, `says nothing while the first read is out, or once a read succeeded with nothing stored`, `Retry stays with its focus while it runs, comes back on another failure, and goes on success`, `a page change reads again, without a word of it, until a read succeeds`, `a hidden tab that becomes visible again reads again, until a read succeeds`, `a read with no answer within 15 seconds is a failed read, said so, and Retry works`, `never repeats a failed read by itself`); `frontend/src/test/stores/preferencesStore.test.ts` (`asks again after a failure, never twice at once, and not at all after a success`)
+  Enforced in: `frontend/src/hooks/usePreferencesLoad.ts` (`usePreferencesLoad`); `frontend/src/components/layout/PreferencesNotice.tsx` (`PreferencesNotice`); `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`); `frontend/src/api/userProfile.ts` (`getPreferences`) \
+  Pinned by: `frontend/src/test/pages/preferencesNotRead.test.tsx` (`a %s read is said once, with its reason and what happens to changes`, `says nothing while the first read is out, or once a read succeeded with nothing stored`, `Retry stays with its focus while it runs, comes back on another failure, and goes on success`, `a page change reads again, without a word of it, until a read succeeds`, `a hidden tab that becomes visible again reads again, until a read succeeds`, `a read with no answer within 15 seconds is a failed read, said so, and Retry works`, `never repeats a failed read by itself`); `frontend/src/test/stores/preferencesStore.test.ts` (`asks again after a failure, never twice at once, and not at all after a success`); `frontend/src/test/components/AppLayout.test.tsx` (`does not read again on new tokens of the same account after a failed read`)
 - **OPS-PREF-14.** A PATCH may name, in `saved_filter_fields`, the fields of a page's
   filter object that it changes: `{"inventory": ["status"]}`. Of a page named there only
   those fields change (issue #2271): a named field that the page's object in
@@ -2903,19 +2907,41 @@ specified with the pages (`inventory.md`, `topology.md`, `reservations.md`).
   change different filters of one list both keep their change, and of two that change the
   same filter the later save stands. The PATCH carries the page's whole filter object as
   the tab shows it and names the changed fields in `saved_filter_fields`: each field
-  changed since the last save of it that succeeded, so a field whose save failed, or is
-  not answered yet, is named again by that page's next filter change, and by nothing
-  sooner. That save then stores this tab's value of the field, or removes it, even over
-  a value another tab saved in between. Clear filters chooses every field: its PATCH names
+  changed since the last save of it that succeeded, so a field whose save failed is named
+  again by the tab's next save, whatever starts it (OPS-PREF-16). That save then stores
+  this tab's value of the field, or removes it, even over a value another tab saved in
+  between. Clear filters chooses every field: its PATCH names
   none and replaces the page's object, and so does each later PATCH of that page until one
   of them has succeeded, whatever another tab saved in between. A tab does not show
   what another one stored until it reads the preferences again, on a reload or a new
   sign-in. The object is sent whole for a service that does not know
   `saved_filter_fields`: it ignores the field and replaces the page's object, as it did
   for every tab. A tab opened before the field existed still replaces the object. Rows per
-  page and a sort are one value under their own key, so their save replaces nothing else. \
-  Enforced in: `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `recordFilterChange`, `settleFilterChanges`); `frontend/src/pages/InventoryPage.tsx` (`persistFilters`); `frontend/src/pages/ReservationsPage.tsx` (`persistFilters`); `frontend/src/pages/TopologyPage.tsx` (`persistFilters`) \
-  Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`names each field changed since the last save, once, and forgets it once saved`, `names a cleared field, which the object it sends does not hold`, `names nothing after Clear filters, and only the later change once that is saved`, `names a field again with the page's next change when its save failed`, `still names a field changed again while its save was out`, `keeps a change held through the read named until a save of it succeeds`, `a sign-out forgets the changes whose save failed`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`a %s picked here is saved, and nothing else`, `a %s cleared here is removed, and nothing else`, `a search of %j is saved, and nothing else`, `Clear filters clears the newer values too`); `tests/e2e/test_two_tabs_saved_filters_playwright.py` (`test_two_tabs_that_change_different_filters_keep_both`)
+  page and a sort are one value under their own key, so their save replaces nothing else;
+  one whose save failed is sent again in the same way, and then replaces a newer one that
+  another tab saved for the same list in between. Known gap, see #2372. \
+  Enforced in: `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `recordFilterChange`, `unsavedPatch`, `settleChanges`); `frontend/src/pages/InventoryPage.tsx` (`persistFilters`); `frontend/src/pages/ReservationsPage.tsx` (`persistFilters`); `frontend/src/pages/TopologyPage.tsx` (`persistFilters`) \
+  Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`names each field changed since the last save, once, and forgets it once saved`, `names a cleared field, which the object it sends does not hold`, `names nothing after Clear filters, and only the later change once that is saved`, `names a field again with the next change, of any page, when its save failed`, `still names a field changed again while its save was out`, `keeps a change held through the read named until a save of it succeeds`, `a sign-out forgets the changes whose save failed`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`a %s picked here is saved, and nothing else`, `a %s cleared here is removed, and nothing else`, `a search of %j is saved, and nothing else`, `a change whose save failed replaces the newer value of its filter, and nothing else`, `Clear filters clears the newer values too`); `tests/e2e/test_two_tabs_saved_filters_playwright.py` (`test_two_tabs_that_change_different_filters_keep_both`)
+- **OPS-PREF-16.** A change of a filter, a sort, or the rows per page is saved, or the
+  page says that it is not (issue #2272). The browser lets go of a change only when a
+  PATCH that carries it has succeeded. Until then it stays unsaved in that browser tab, and
+  every PATCH carries every unsaved change, of every page, with the value the tab holds
+  when the PATCH is sent. A PATCH that fails, or whose request has no answer after
+  15 s (`PREFERENCES_TIMEOUT_MS`), leaves all of them unsaved. From then until one succeeds,
+  or the user reloads the page or signs out, the strip under the header (OPS-PREF-13) says `Could not save your list settings.` with the
+  reason, `Your latest changes to filters, sorting, or rows per page are kept for this visit but
+  are not saved yet. HERD tries again when you make another change or open another page.`, and
+  Retry. It says so of every save, whether or not the page had said before that the
+  change would be saved. The PATCH is sent again on Retry, on a change of page, when the
+  hidden browser tab becomes visible again, and with the next change, never on a timer.
+  The button reads `Retrying...` only for a Retry the user asked for. One PATCH is out at
+  a time, so two saves of one tab are stored in the order of its changes, unless one was
+  given up after 15 s and reaches the service later; a change made while one is out is
+  sent when that one has ended, with that one's changes if it failed. A PATCH the service
+  refuses because of one change (OPS-PREF-4) saves none of those it carries; the strip shows
+  the reason, and the next PATCH after that change is corrected saves them all. \
+  Enforced in: `frontend/src/stores/preferencesStore.ts` (`usePreferencesStore`, `unsavedPatch`, `save`, `saveWhenFree`, `settleChanges`); `frontend/src/api/userProfile.ts` (`patchPreferences`); `frontend/src/hooks/usePreferencesLoad.ts` (`usePreferencesLoad`); `frontend/src/components/layout/PreferencesNotice.tsx` (`PreferencesNotice`) \
+  Pinned by: `frontend/src/test/stores/preferencesStore.test.ts` (`changes made %s stay unsaved when their save fails, and the next try saves each once`, `any later change carries what a failed save left, with the value it has by then`, `never sends a failed save again by itself`, `a sign-out drops the failure and the changes left unsaved`, `trying again does nothing while no save has failed: a waiting change keeps its wait`, `trying again joins a save already out, and takes along a change still waiting`, `a change taken along by a try that fails is not sent again when its own wait ends`, `a change due at a sign-out does not send the next account's failed save again`, `sends one save at a time: changes made while one is out follow once it %s`, `a save begun before a sign-out that %s after it is not the next account's`); `frontend/src/test/pages/preferencesNotRead.test.tsx` (`$reads: the change is saved, and nothing is said`, `$reads: said, kept, and saved on $again`, `the notice stays, with the focus of its Retry, until a save succeeds`, `a change the service refuses is said, and holds back the later ones until it is corrected`, `a save tried again on a page change says nothing new, and fails quietly`, `never repeats a failed save by itself`); `frontend/src/test/pages/preferencesOneAccount.test.tsx` (`a change whose save failed is dropped, with its notice, on %s (issue #2272)`, `a Retry of the first account still out leaves the next account's Retry working`); `tests/e2e/test_inventory_saved_search_late_load_playwright.py` (`test_a_change_whose_save_failed_is_said_and_saved_by_retry`)
 
 **Out of scope.** Which keys each page stores and the browser's debounce
 (the page owners' documents); notification channel preferences (`integration.md`).
@@ -3522,12 +3548,21 @@ job, the gates' "Building frontend" step, and the frontend image build).
   `:<HTTPS port>` when that port is not 443, it exports `NATS_URL_HOST` and
   `SELENIUM_HUB` from their ports, and the Postgres-live phase's DSN uses
   `POSTGRES_HOST_PORT`. The gateway ports guard asks Docker about exactly this stack's
-  HTTP and HTTPS host ports, so a stack on other ports starts beside the holder of 80
-  and 443 and a second stack on the same ports is refused; a value that is not a port
-  number from 1 to 65535 is a usage error. `make logs` passes the guard's `--list`
+  HTTP and HTTPS host ports, so a stack on other gateway ports passes it beside the
+  holder of 80 and 443 and a second stack on the same ones is refused; a value that is
+  not a port number from 1 to 65535 is a usage error. Its refusal ends with one line,
+  the same whoever holds the ports, that names the setting of every host port the
+  compose files of `make prod`, `make up`, and the gate publish without a profile
+  (today the gateway's two, the dashboard, Postgres, and NATS's two) and asks for a
+  free port for each; under `make stack-up`, where the base sets them all, it asks for
+  another `STACK_PORT_BASE` instead (issue #2326). The line cannot promise that the
+  ports a reader picks are free, and it leaves out what a profile publishes (Selenium's
+  two). A remedy that ends in "then run" names the make command that was refused:
+  `make up`, `make dev`, `make prod`, the gate target that was run, or the stack's own
+  `make stack-up`. `make logs` passes the guard's `--list`
   mode the same two ports when it looks for the stack that is serving. \
-  Enforced in: `docker-compose.yml` (`HERD_GATEWAY_HTTPS_PORT`, `HERD_NATS_PORT`); `docker-compose.override.yml` (`HERD_SELENIUM_PORT`); `Makefile` (`env_or_dotenv`, `dotenv_value`, `env_port`, `GATEWAY_URL`, `POSTGRES_HOST_PORT`, `NATS_URL_HOST`, `SELENIUM_HUB`); `scripts/check_gateway_ports_free.sh` (`https_port`) \
-  Pinned by: `tests/unit/test_extra_stack.py` (`test_make_reads_a_dotenv_port_as_compose_publishes_it`); `tests/unit/test_compose_ports.py` (`test_every_published_host_port_is_its_variable_with_the_old_port_as_default`, `test_each_port_variable_moves_one_entry_only`, `test_defaults_render_exactly_the_configuration_of_the_literal_ports`, `test_setting_every_port_variable_moves_only_the_published_ports`, `test_traefik_http_and_https_publish_on_the_gateway_bind_knob`); `tests/unit/test_gateway_ports_guard.py` (`test_the_ports_asked_about_are_this_stacks_gateway_ports`, `test_a_stack_on_other_ports_starts_beside_the_holder_of_80_and_443`, `test_a_second_stack_on_the_same_ports_is_refused_with_its_url`, `test_a_port_that_is_not_a_port_number_is_a_usage_error`, `test_both_guards_pass_this_stacks_gateway_ports`, `test_up_on_other_ports_starts_beside_a_gate_on_80_and_443_through_real_make`, `test_a_holder_of_this_stacks_ports_is_refused_through_real_make`, `test_gateway_url_carries_a_non_default_https_port`, `test_host_side_clients_follow_their_port_variables`, `test_the_postgres_live_phase_takes_its_port_from_postgres_host_port`, `test_logs_asks_about_this_stacks_gateway_ports_and_names_its_url`)
+  Enforced in: `docker-compose.yml` (`HERD_GATEWAY_HTTPS_PORT`, `HERD_NATS_PORT`); `docker-compose.override.yml` (`HERD_SELENIUM_PORT`); `Makefile` (`env_or_dotenv`, `dotenv_value`, `env_port`, `GATEWAY_URL`, `POSTGRES_HOST_PORT`, `NATS_URL_HOST`, `SELENIUM_HUB`, `START_RETRY`, `GATE_TARGETS`, `HERD_GATE_GOAL`); `scripts/check_gateway_ports_free.sh` (`https_port`, `stack_base`, `retry`) \
+  Pinned by: `tests/unit/test_extra_stack.py` (`test_make_reads_a_dotenv_port_as_compose_publishes_it`, `test_a_stack_up_refusal_names_that_stacks_own_command`); `tests/unit/test_compose_ports.py` (`test_every_published_host_port_is_its_variable_with_the_old_port_as_default`, `test_each_port_variable_moves_one_entry_only`, `test_defaults_render_exactly_the_configuration_of_the_literal_ports`, `test_setting_every_port_variable_moves_only_the_published_ports`, `test_traefik_http_and_https_publish_on_the_gateway_bind_knob`); `tests/unit/test_gateway_ports_guard.py` (`test_the_ports_asked_about_are_this_stacks_gateway_ports`, `test_a_stack_on_other_ports_starts_beside_the_holder_of_80_and_443`, `test_a_second_stack_on_the_same_ports_is_refused_with_its_url`, `test_a_port_that_is_not_a_port_number_is_a_usage_error`, `test_every_refusal_ends_naming_every_port_setting`, `test_the_line_names_every_host_port_a_start_publishes`, `test_following_the_line_shares_no_host_port_with_a_stack_on_the_defaults`, `test_an_extra_stacks_refusal_names_another_base_not_the_settings`, `test_a_start_without_a_base_ends_with_the_settings_line_through_make`, `test_a_start_refusal_names_the_start_that_was_refused`, `test_a_gates_refusal_names_the_gate_that_was_run`, `test_every_target_that_starts_the_gate_stack_is_a_gate_make_can_name`, `test_both_guards_pass_this_stacks_gateway_ports`, `test_up_on_other_ports_starts_beside_a_gate_on_80_and_443_through_real_make`, `test_a_holder_of_this_stacks_ports_is_refused_through_real_make`, `test_gateway_url_carries_a_non_default_https_port`, `test_host_side_clients_follow_their_port_variables`, `test_the_postgres_live_phase_takes_its_port_from_postgres_host_port`, `test_logs_asks_about_this_stacks_gateway_ports_and_names_its_url`)
 - **OPS-GUARD-13.** An isolated extra stack is the test stack's three compose files plus
   `docker-compose.stack.yml`, which labels every service, volume, and network, and every
   image a service builds, `herd.extra-stack=true`, and replaces the gateway's port list
@@ -4509,6 +4544,8 @@ The ticks between two refreshes are unchanged. No page changes, so no browser te
   time, although a registry read lists the device sooner (OPS-POLL-4). It waits at most
   one interval after that read (OPS-POLL-17), so this is left for intervals longer than
   what remains of the refresh period the row was put off by.
+- Issue #2372: a filter, sort, or rows per page whose save failed is sent again over a newer
+  value that another tab of the account stored in between (OPS-PREF-15).
 
 (#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REPORT-14; #2216 and
 #2278 by OPS-POLL-4; #2276 by OPS-POLL-17.)

@@ -1,26 +1,34 @@
 import { useEffect } from "react";
 import { focusManager } from "@tanstack/react-query";
+import { useAuthStore } from "@/stores/authStore";
 import { usePreferencesStore } from "@/stores/preferencesStore";
 
 /**
- * Reads the signed-in person's preferences, and reads them again after a
- * failure (issue #2253): once when they are signed in, then on each page
- * change and each time the hidden tab becomes visible again (the query
- * library's focus signal), until a read succeeds. `userId` is null while
- * nobody is signed in; another id is another account, whose preferences are
- * read anew (`resetOnSignOut` clears the store). The store ignores a call once
- * it has read them and joins a read already out, so an attempt costs one
- * request, two are never out at once, and no timer repeats one.
+ * Reads the signed-in person's preferences, and tries again what failed, the read
+ * (issue #2253) or a save (issue #2272): once when they are signed in, then on each
+ * page change and each time the hidden tab becomes visible again (the query
+ * library's focus signal). The store ignores a call that finds nothing to try again
+ * and joins a request already out, so an attempt costs one request, two are never
+ * out at once, and no timer repeats one.
+ *
+ * Who is signed in comes from the access token, never from the answer of
+ * `/auth/me`, so a failure of that read holds nobody's changes (issue #2274). The
+ * service reads the account from the same token. Another account is another person,
+ * whose preferences are read anew (`resetOnSignOut` clears the store); a token whose
+ * account cannot be read is no other token's account (IAM-UI-16).
  */
-export function usePreferencesLoad(userId: string | null, pathname: string): void {
-  useEffect(() => {
-    if (userId !== null) void usePreferencesStore.getState().load();
-  }, [userId, pathname]);
+export function usePreferencesLoad(pathname: string): void {
+  const signedIn = useAuthStore((s) => s.isAuthenticated);
+  const account = useAuthStore((s) => s.lastSubject ?? s.accessToken);
 
   useEffect(() => {
-    if (userId === null) return;
+    if (signedIn) void usePreferencesStore.getState().catchUp();
+  }, [signedIn, account, pathname]);
+
+  useEffect(() => {
+    if (!signedIn) return;
     return focusManager.subscribe((focused) => {
-      if (focused) void usePreferencesStore.getState().load();
+      if (focused) void usePreferencesStore.getState().catchUp();
     });
-  }, [userId]);
+  }, [signedIn]);
 }
