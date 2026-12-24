@@ -9,7 +9,9 @@ same time here, and the poll clears it when it writes its outcome.
 Additive and nullable: NULL means that no poll is running, which is what every existing
 row means but for one whose poll is running while the service is upgraded.
 
-Revision 0031 is taken by pull request #2355, open beside this one.
+No revision 0031 stands between: it was held for pull request #2355, open beside this one.
+A revision merged after this one goes after 0033, whatever its number. Put in front of
+this one, it would never run on a database that is already at 0033.
 
 Revision ID: 0032
 Revises: 0030

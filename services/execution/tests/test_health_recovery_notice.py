@@ -176,6 +176,16 @@ async def test_a_threshold_of_zero_reports_nothing_and_recovers_nothing(poller, 
         assert await _poll(poller, device, good=good) == []
 
 
+@pytest.mark.parametrize("polls", [[True], [False, True], [False, False, True]])
+async def test_a_record_an_earlier_release_left_behind_reports_no_second_recovery(poller, polls):
+    """A new poller reported the failure, and one of a release without the column ended it
+    and sent its recovery: the count is 0 and the record still says reported."""
+    device = await _device(failure_reported=True)
+    for good in polls:
+        assert await _poll(poller, device, good=good) == []
+        assert (await _row(device)).failure_reported is False
+
+
 # --- A device whose status fails, and an event that cannot be staged ---
 
 

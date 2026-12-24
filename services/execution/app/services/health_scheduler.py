@@ -1000,7 +1000,9 @@ async def fire_poll(
         new_failures = row.consecutive_failures
         notify = settings.health_poll_notify_enabled
         threshold = settings.health_poll_max_consecutive_failures
-        failure_reported = row.failure_reported
+        # A failure not begun cannot have been reported: a poller of an earlier release that
+        # ended the last one left the record as it was.
+        failure_reported = row.failure_reported if old_failures else False
         if failure_reported is None:
             # Last polled by a release that did not record it: judged once, by the count
             # and the settings in force, which is what that release went by.

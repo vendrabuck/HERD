@@ -272,6 +272,15 @@ async def test_a_backoff_is_recomputed_from_the_new_interval_and_never_dropped(
         assert after == before
 
 
+async def test_devices_in_backoff_pulled_by_one_read_are_spread_out(inventory):
+    """The jitter of a backoff is drawn anew for each device, so devices that fail
+    together are not all polled at one time after a read that pulls them."""
+    ids = [await _add(DAY_SECONDS, consecutive_failures=6) for _ in range(20)]
+    inventory.intervals.update(dict.fromkeys(ids, 60))
+    await Poller(TestSessionLocal, []).tick()
+    assert len({await _next_poll(d) for d in ids}) > 1
+
+
 async def test_a_device_in_backoff_is_polled_no_more_often_for_the_registry_reads(inventory):
     """Six hours of reads every five minutes over a device that never answers."""
     starts: list = []
@@ -338,6 +347,19 @@ async def test_a_read_during_a_poll_leaves_the_device_to_that_poll(inventory, en
     # The peer read at 1 s, so again at 301 s.
     first = 331 if ends == "answers" else 301
     assert _polls(starts, device)[1:] == list(range(first, 421, 30))
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_poll_that_ends_clears_its_claim_whatever_its_outcome(inventory, fails):
+    """A claim left behind would keep the next reads from pulling the device closer."""
+    device = await _add(0)
+    inventory.intervals[device] = DAY_SECONDS
+    poller = Poller(TestSessionLocal, [])
+    if fails:
+        poller.failing.add(device)
+    await poller.tick()
+    row = await _row(device)
+    assert (row.consecutive_failures, row.claimed_until) == (int(fails), None)
 
 
 # --- Tiers (OPS-TIER-2) ---

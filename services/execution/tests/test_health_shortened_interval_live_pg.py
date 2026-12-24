@@ -44,7 +44,7 @@ from app.database import Base
 from app.models.device_health_status import DeviceHealthStatus
 from app.services.health_scheduler import CLAIM_WINDOW, TIER_IN_USE
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
-from sqlalchemy import select, text, update
+from sqlalchemy import event, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.sql.dml import Update
 from sqlalchemy.sql.selectable import Select
@@ -287,8 +287,27 @@ async def test_refreshes_and_bookings_at_once_never_deadlock_and_move_no_poll_la
 
 
 async def test_more_rows_than_one_chunk_are_pulled_in_one_refresh(world):
+    """In transactions of 500 rows at most, so a booking never waits for the locks of a
+    whole fleet."""
     ids = await world.add(*[START + DAY] * 1201, interval=60)
-    await world.refresh(world.poller())
+    seen: list = []
+
+    def _updates(_conn, _cursor, statement, parameters, *_rest):
+        if statement.startswith("UPDATE"):
+            seen.append(len(parameters))
+
+    def _commits(_conn):
+        seen.append("commit")
+
+    engine = world.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", _updates)
+    event.listen(engine, "commit", _commits)
+    try:
+        await world.refresh(world.poller())
+    finally:
+        event.remove(engine, "before_cursor_execute", _updates)
+        event.remove(engine, "commit", _commits)
+    assert seen == [500, "commit", 500, "commit", 201, "commit"]
     assert set(await world.next_polls(ids)) == {START + MINUTE}
 
 
