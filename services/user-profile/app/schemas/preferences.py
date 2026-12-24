@@ -5,7 +5,14 @@ from typing import Annotated, Any
 
 from herd_common.column_text import refuse_nul_deep
 from herd_common.json_depth import refuse_too_deep
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+)
 
 # Bounds for preference payloads. These are self-scoped (a user can only set
 # their own row), so the caps exist to keep a single row from holding an
@@ -82,6 +89,15 @@ class PreferencesPatchRequest(BaseModel):
     saved_filters: JsonbObject | None = None
     page_sizes: JsonbObject | None = None
     extras: JsonbObject | None = None
+    saved_filter_fields: dict[str, Annotated[list[str], Field(min_length=1)]] | None = Field(
+        default=None,
+        description=(
+            "For a page named here, the only fields of its saved_filters object this "
+            "PATCH changes: a named field the object holds is stored, a named field it "
+            "lacks is removed, and every other stored field stays. A page not named here "
+            "has its stored object replaced whole."
+        ),
+    )
 
     @field_validator("page_sizes")
     @classmethod
@@ -92,3 +108,15 @@ class PreferencesPatchRequest(BaseModel):
     @classmethod
     def _check_blob(cls, value: dict | None, info: Any) -> dict | None:
         return _validate_blob(value, info.field_name)
+
+    @field_validator("saved_filter_fields")
+    @classmethod
+    def _check_named_pages(
+        cls, value: dict[str, list[str]] | None, info: ValidationInfo
+    ) -> dict[str, list[str]] | None:
+        # A saved_filters that was refused has its own item and is not in info.data.
+        if value and "saved_filters" in info.data:
+            pages = info.data["saved_filters"] or {}
+            if not all(isinstance(pages.get(page), dict) for page in value):
+                raise ValueError("every page named must hold an object in saved_filters")
+        return value
