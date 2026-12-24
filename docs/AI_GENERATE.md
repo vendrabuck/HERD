@@ -193,7 +193,7 @@ If anything during the commit fails after the topology is created:
   Anything else: the reservation may have been booked.
 - Config apply fails (per-device): **no rollback**; the topology and reservation persist, the failure is recorded in the response.
 
-The commit waits 143 seconds for the booking: the longest reservations may take for a window that starts now, 113 seconds, and 30 more (#2358). Its other requests wait 15 seconds each, and a configuration push its own time.
+The commit waits 143 seconds for the booking: 113 seconds, what the time limits of reservations' own requests add up to for a window that starts now, and 30 more (#2358). Its other requests wait 15 seconds each, and a configuration push its own time.
 
 The commit runs to its end whether or not the page is still waiting. When the page gets no answer it can use (a dropped connection, a proxy that gave up), the dialog says that the outcome is not known and to look on the Reservations and Topologies pages before you commit again (#2321).
 

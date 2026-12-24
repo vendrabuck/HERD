@@ -45,7 +45,7 @@ describe("useAIStatus", () => {
 describe("useAICommit", () => {
   const COMMITTED = { topology_id: "t", reservation_id: "r", config_results: [] };
 
-  // Issue #2358: a commit may take minutes, and the browser must not be the first to stop.
+  // Issue #2358: a commit may take minutes, and the page must not be the first to stop.
   it("waits for a commit without a limit of its own", async () => {
     const sent: InternalAxiosRequestConfig[] = [];
     const watch = apiClient.interceptors.request.use((config) => {

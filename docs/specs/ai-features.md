@@ -1333,17 +1333,15 @@ route `POST /commit` (body `CommitRequest`); the flow in
   waits of 0.5 and 1), the copy of the topology (the same), and the devices again (10). A
   later start takes fewer steps and is given the same wait, since reservations decides which
   it is. A create that takes longer than the wait is still told as one that may have been
-  booked. With every step at its own bound a commit that pushes no configuration ends within
-  238 seconds: the device read (15), the port reads (20), the topology's create, save, and
-  check (15 each), the booking (143), and the delete (15). One with pushes ends within 523,
-  the pushes' `AI_COMMIT_CONFIG_DEADLINE_S` (300, AI-COMMIT-20) in place of the delete. The
-  judgment of the configurations (AI-COMMIT-22), processor time before the first write, is
-  in neither. The gateway sets no bound on an answer (its `readTimeout` bounds the request,
+  booked. With every step at its own bound and each request counted once at its timeout, as
+  above, a commit that pushes no configuration takes 238 seconds: the device read (15), the
+  port reads (20), the topology's create, save, and check (15 each), the booking (143), and
+  the delete (15). One with pushes takes 523, the pushes' `AI_COMMIT_CONFIG_DEADLINE_S`
+  (300, AI-COMMIT-20) in place of the delete. The judgment of the configurations
+  (AI-COMMIT-22), processor time before the first write, is in neither. The gateway sets no bound on an answer (its `readTimeout` bounds the request,
   OPS-GUARD-20) and the page's request has none (`apiClient`), so nothing HERD sets ends a
-  commit first. Firefox by default gives up on an answer after 300 seconds
-  (`network.http.response.timeout`), longer than a commit without pushes and shorter than
-  the longest with them; a browser or a proxy that gives up is AI-UI-24's case, and the
-  commit goes on. \
+  commit first. What a browser, or a proxy in front of HERD, allows is not HERD's to set: one
+  that gives up is AI-UI-24's case, and the commit goes on. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_create_reservation`, `_booking_may_be_running`, `BookingMayBeRunning`, `BOOKING_NO_ANSWER_TEXT`, `BOOKING_NOT_SENT_TEXT`, `booking_bound_seconds`, `booking_timeout`, `BOOKING_REQUEST_SECONDS`, `BOOKING_TOPOLOGY_CHECK_SECONDS`, `BOOKING_RETRY_WAITS_SECONDS`, `BOOKING_MARGIN_SECONDS`, `PUSH_NOT_SENT_ERRORS`) \
   Pinned by: `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_commit_unexpected_error_rolls_back_and_wraps_502`); `services/ai-orchestrator/tests/test_commit_unknown_outcome.py` (`test_a_booking_that_may_still_be_running_keeps_the_topology_and_says_so`, `test_a_commit_cancelled_while_it_books_sends_no_delete`, `test_a_commit_cancelled_before_it_books_sends_nothing_more`, `test_a_commit_that_carries_no_configuration_ends_by_the_same_rule`, `test_a_booking_that_was_never_sent_is_rolled_back`, `test_a_5xx_reservations_does_not_send_is_no_answer`, `test_no_order_of_events_leaves_a_reservation_whose_topology_is_gone`, `test_no_step_with_no_answer_leaves_the_route_as_a_500`); `services/ai-orchestrator/tests/test_commit_booking_wait.py` (`test_the_wait_is_the_sum_of_what_reservations_may_take_and_a_margin`, `test_only_the_booking_waits_longer_than_the_commits_other_requests`, `test_a_booking_answered_after_the_commits_other_timeouts_is_a_success`, `test_a_booking_past_its_bound_is_one_that_may_have_been_made`, `test_the_bound_counts_one_attempt_more_than_there_are_waits`); `tests/unit/test_booking_wait_parity.py` (`test_every_request_of_the_create_is_one_the_wait_counts`, `test_the_commit_sends_no_dynamic_request`, `test_each_request_has_the_timeout_the_wait_counts_for_it`, `test_each_retried_step_has_the_attempts_and_waits_the_wait_counts`, `test_each_function_on_the_way_to_a_request_calls_the_next_as_often_as_counted`, `test_nothing_on_the_way_repeats_or_sleeps_but_the_steps_named_for_it`, `test_a_create_that_asks_or_waits_once_more_is_found`, `test_a_create_that_takes_no_longer_passes`, `test_the_wait_is_the_sum_of_the_steps_of_the_longest_way_through_the_create`, `test_a_commit_that_pushes_nothing_ends_within_five_minutes`, `test_the_gateway_sets_no_bound_on_an_answer`); `frontend/src/test/api/ai.test.tsx` (`waits for a commit without a limit of its own`); `tests/integration/test_ai_commit_outcomes_live.py` (`test_a_booking_that_takes_longer_than_fifteen_seconds_is_a_booking_that_worked`)
 - **AI-COMMIT-13.** The topology's delete never raises; a refusal (status 300 or above, for
@@ -2961,7 +2959,7 @@ plain sentences.
   | a 502 with a sentence in its `detail`: the service's own | the sentence as it is, since it says itself what failed, was booked, or may be | yes |
   | a 5xx other than 503 with no sentence: a gateway's own 502 or 504, or a 500 the service did not write | the outcome is not known | yes |
   | a 4xx or a 503 | `Commit failed: <detail>`, or `Commit failed` with no sentence | when the detail holds AI-COMMIT-13's statement |
-  | another 5xx with a sentence: a refusal relayed with its status (AI-COMMIT-11) | `Commit failed: <detail>` | when the detail holds AI-COMMIT-13's statement |
+  | another 5xx with a sentence: a refusal relayed with its status (AI-COMMIT-8, AI-COMMIT-11) | `Commit failed: <detail>` | when the detail holds AI-COMMIT-13's statement |
   | any other status (1xx, 3xx) | the outcome is not known | yes |
 
   The outcome is not known reads `No usable answer came back, so the topology and the
