@@ -123,20 +123,15 @@ export function useForkAutosave(params: {
   // Bumped to arm the debounce for a canvas that did not change just now.
   const [owedDrafts, setOwedDrafts] = useState(0);
 
-  // The canvas held now is still owed: its timer is armed again if it has none left.
-  const armOwedDraft = useCallback(() => {
-    if (timeoutRef.current === null) setOwedDrafts((n) => n + 1);
-  }, []);
   // THE way a canvas that was sent and taken becomes the baseline. When it is not the
-  // canvas held now, that one is still owed (its draft went out, and the answer to an
-  // older one came after it).
-  const recordStored = useCallback(
-    (stored: string) => {
-      lastSavedRef.current = stored;
-      if (stored !== latestRef.current.signature) armOwedDraft();
-    },
-    [armOwedDraft],
-  );
+  // canvas held now, that one is still owed: its timer is armed again if it has none left
+  // (its draft went out, and the answer to an older one came after it).
+  const recordStored = useCallback((stored: string) => {
+    lastSavedRef.current = stored;
+    if (stored !== latestRef.current.signature && timeoutRef.current === null) {
+      setOwedDrafts((n) => n + 1);
+    }
+  }, []);
 
   // Sends one draft PUT and settles it: the baseline and status on success,
   // the validation callback under the rules above. Shared by the debounce and
@@ -162,11 +157,9 @@ export function useForkAutosave(params: {
       .catch((err: unknown) => {
         if (isForkCanvasSuperseded(err)) {
           // A newer canvas of this page is stored, so this one is not wanted, and nothing
-          // is said. The page may not know that of the canvas held now (the answer to its
-          // Commit was lost, say): it is then still owed.
-          const held = latestRef.current.signature;
-          if (held === lastSavedRef.current) setStatus("saved");
-          else armOwedDraft();
+          // is said. The canvas held now, when it is not known to be stored, has a timer or
+          // a request of its own, whose answer sets the status.
+          if (latestRef.current.signature === lastSavedRef.current) setStatus("saved");
           return;
         }
         setStatus("error");
@@ -180,7 +173,7 @@ export function useForkAutosave(params: {
         inFlightRef.current.delete(settled);
       });
     inFlightRef.current.add(settled);
-  }, [editedAs, recordStored, armOwedDraft]);
+  }, [editedAs, recordStored]);
 
   // Seed the baseline when autosave is enabled and holds none: the first time, and
   // after `forgetBaseline`. Kept while disabled, see the hook's own comment.

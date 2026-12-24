@@ -209,6 +209,57 @@ describe("useForkAutosave", () => {
   // load; that is not an edit, so opening live edit writes nothing. Every
   // other line field still counts, and a PUT sent for an edit carries the
   // answer along with the rest of the canvas.
+  describe("a draft the server refuses as older than one it has stored (TOPO-ORDER-1)", () => {
+    const superseded = () =>
+      new AxiosError("409", undefined, undefined, undefined, {
+        status: 409,
+        statusText: "",
+        headers: {},
+        config: { headers: new AxiosHeaders() },
+        data: { detail: { error: "fork_canvas_superseded", message: "a newer one is stored" } },
+      });
+    function autosaving() {
+      return renderHook(
+        (props: { canvas: CanvasData }) =>
+          useForkAutosave({ reservationId: RES_ID, canvas: props.canvas, enabled: true, delay: 2000 }),
+        { initialProps: { canvas: canvasWith("a") } },
+      );
+    }
+    const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+    it("is dropped with no failure, and the status is the one of the canvas held now", async () => {
+      let refuse!: (err: unknown) => void;
+      putForkCanvasMock.mockReturnValueOnce(new Promise((_resolve, reject) => (refuse = reject)));
+      const { result, rerender } = autosaving();
+      rerender({ canvas: canvasWith("b") });
+      await pass(2000);
+      expect(result.current.status).toBe("saving");
+      // Undone, and committed with an answer that was lost.
+      rerender({ canvas: canvasWith("a") });
+      refuse(superseded());
+      await pass(0);
+      expect(result.current).toMatchObject({ status: "saved", refusal: null });
+      await pass(5000);
+      expect(putForkCanvasMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("leaves the failure of a newer draft standing, and sends nothing again", async () => {
+      let refuse!: (err: unknown) => void;
+      putForkCanvasMock.mockReturnValueOnce(new Promise((_resolve, reject) => (refuse = reject)));
+      const { result, rerender } = autosaving();
+      rerender({ canvas: canvasWith("b") });
+      await pass(2000);
+      putForkCanvasMock.mockRejectedValueOnce(new Error("no answer"));
+      rerender({ canvas: canvasWith("c") });
+      await pass(2000);
+      expect(result.current.status).toBe("error");
+      refuse(superseded());
+      await pass(5000);
+      expect(result.current.status).toBe("error");
+      expect(putForkCanvasMock).toHaveBeenCalledTimes(2);
+    });
+  });
+
   describe("a line's path answer", () => {
     function withLine(data: Record<string, unknown>, label = "a"): CanvasData {
       return {
