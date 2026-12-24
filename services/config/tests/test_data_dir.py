@@ -135,6 +135,32 @@ async def test_reads_are_served_from_a_read_only_directory(tmp_config_dir, async
     assert (schema.status_code, login.status_code, settings.status_code) == (200, 200, 200)
 
 
+async def test_an_auth_file_of_another_user_is_named_at_the_start_and_signs_nobody_in(
+    tmp_config_dir, async_client, caplog
+):
+    """The service writes the auth file with mode 600, so one that belongs to another
+    user (a restore before its chown) can be neither read nor written: mode 0 here."""
+    config_store.load_auth()
+    login = await async_client.post("/login", json={"password": "test-config-pass"})
+    headers = {"Authorization": f"Bearer {login.json()['token']}"}
+    os.chmod(config_store.AUTH_FILE, 0)
+    async with lifespan(app):
+        assert _error_lines(caplog) == [_expected_remedy(tmp_config_dir)]
+        login = await async_client.post("/login", json={"password": "test-config-pass"})
+        settings = await async_client.get("/settings", headers=headers)
+        status = await async_client.get("/status")
+    assert (login.status_code, login.json()) == (401, {"detail": "Invalid password"})
+    assert (settings.status_code, settings.json()) == (
+        503,
+        {"detail": config_store.STORE_UNUSABLE_DETAIL},
+    )
+    assert (status.status_code, status.json()["password_changed"]) == (200, False)
+    # The command gives the file back to the service: the same password signs in.
+    os.chmod(config_store.AUTH_FILE, 0o600)
+    login = await async_client.post("/login", json={"password": "test-config-pass"})
+    assert login.status_code == 200
+
+
 async def test_a_refused_write_is_503_with_the_fixed_detail(tmp_config_dir, async_client, caplog):
     config_store.load_auth()
     login = await async_client.post("/login", json={"password": "test-config-pass"})

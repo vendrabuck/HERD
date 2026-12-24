@@ -1616,7 +1616,9 @@ reservation (any reservation for an admin), else 404 `Reservation not found`. On
 admin's answer names the reservations that hold a busy span (`reservation_ids`); a
 non-admin's names no reservation, user, owner, or purpose. A booking refused for a
 time conflict (409) carries the same per-device facts as `conflicts`, beside the
-unchanged `detail` sentence, with no holder named for anyone.
+unchanged `detail` sentence, with no holder named for anyone. A non-admin's
+entry has those facts when their own read of inventory answered the device, and is the
+device's id alone otherwise.
 
 The web UI asks this before saving in the create dialog, the Edit devices dialog, the
 end-time edit, and the AI commit dialog, and shows each busy device with when it is
@@ -1715,7 +1717,7 @@ POST /api/config/apply             # configuration session, password changed
 
 The configuration page does not use HERD accounts. It has one password, taken from
 `CONFIG_ADMIN_PASSWORD` or generated and logged on its first use, and a login with it answers a
-session token good for 30 minutes on these routes only. A HERD access token does not open
+session token good for 30 minutes, or until the password changes, on these routes only. A HERD access token does not open
 them, a superadmin's included, and a configuration session opens nothing else. While the
 password is still a generated one, saving settings and applying them answer 403 until it is
 changed. Whoever holds the password can change the sign-in method and every other setting

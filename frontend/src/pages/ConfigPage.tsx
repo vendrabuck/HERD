@@ -4,7 +4,9 @@ import toast from "react-hot-toast";
 import { TOAST_CLEARANCE_CLASS } from "@/lib/toastClearance";
 import {
   CONFIG_SAVE_REFUSED_TOAST,
+  configChangeFirst,
   configChangePasswordErrorText,
+  configSessionEnded,
   configSaveRefusalText,
   errorDetail,
   loginRetryAfterSeconds,
@@ -35,9 +37,11 @@ import {
   useChangeConfigPassword,
   useConfigSchema,
   useConfigSettings,
+  useConfigStatus,
   useSaveConfigSettings,
   useApplyConfig,
   type ConfigField,
+  type ConfigStatus,
   type RestartResult,
 } from "@/api/config";
 
@@ -46,11 +50,7 @@ import {
 // setTimeout takes a signed 32-bit delay; a longer one fires at once.
 const MAX_TIMER_MS = 2_147_483_647;
 
-function ConfigLogin({
-  onLoginSuccess,
-}: {
-  onLoginSuccess: (passwordChanged: boolean) => void;
-}) {
+function ConfigLogin() {
   const [password, setPassword] = useState("");
   const login = useConfigLogin();
   // Issue #1126: a 429 from the attempt limit (OPS-CONFIG-22) holds Sign in
@@ -72,8 +72,7 @@ function ConfigLogin({
     e.preventDefault();
     if (lockout) return;
     try {
-      const result = await login.mutateAsync(password);
-      onLoginSuccess(result.password_changed);
+      await login.mutateAsync(password);
     } catch (err) {
       const lockedText = loginRetryAfterText(err);
       if (lockedText === null) {
@@ -131,10 +130,11 @@ function ConfigLogin({
 
 // -- Password Change --
 
-function PasswordChange({ onChanged }: { onChanged: () => void }) {
+function PasswordChange() {
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const changePassword = useChangeConfigPassword();
+  const clearConfigToken = useConfigStore((s) => s.clearConfigToken);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -150,8 +150,12 @@ function PasswordChange({ onChanged }: { onChanged: () => void }) {
     try {
       await changePassword.mutateAsync(newPassword);
       toast.success("Config password changed");
-      onChanged();
     } catch (err) {
+      if (configSessionEnded(err)) {
+        toast.error(errorDetail(err, "Sign in again to change the password"));
+        clearConfigToken();
+        return;
+      }
       // The server's own sentence for a refused password, else the generic text.
       toast.error(configChangePasswordErrorText(err));
     }
@@ -162,7 +166,7 @@ function PasswordChange({ onChanged }: { onChanged: () => void }) {
       <div className="mb-6 text-center">
         <h1 className="text-2xl font-bold text-gray-900">Change Config Password</h1>
         <p className="text-sm text-gray-500 mt-1">
-          You must change the default password before configuring HERD
+          Choose a password of your own before configuring HERD
         </p>
       </div>
       <form onSubmit={handleSubmit} className="space-y-4">
@@ -211,6 +215,15 @@ function PasswordChange({ onChanged }: { onChanged: () => void }) {
           {changePassword.isPending ? "Changing..." : "Change Password"}
         </button>
       </form>
+      <p className="text-center text-sm mt-4">
+        <button
+          type="button"
+          onClick={() => clearConfigToken()}
+          className="text-gray-500 hover:text-gray-700"
+        >
+          Sign out
+        </button>
+      </p>
     </div>
   );
 }
@@ -324,6 +337,7 @@ function ConfigEditor() {
   const saveSettings = useSaveConfigSettings();
   const applyConfig = useApplyConfig();
   const clearConfigToken = useConfigStore((s) => s.clearConfigToken);
+  const requirePasswordChange = useConfigStore((s) => s.requirePasswordChange);
 
   const [values, setValues] = useState<Record<string, string | number | boolean>>({});
   // The config service's refusal of the last save (OPS-CONFIG-35): every refused
@@ -445,13 +459,20 @@ function ConfigEditor() {
     return true;
   };
 
+  // Every other refusal of a save or an apply: the server's sentence, and for the one
+  // that asks for a new password first (OPS-CONFIG-9), the step that sets it.
+  const showRefusal = (err: unknown, fallback: string) => {
+    toast.error(errorDetail(err, fallback));
+    if (configChangeFirst(err)) requirePasswordChange();
+  };
+
   const handleSave = async () => {
     setSaveRefusal(null);
     try {
       await saveSettings.mutateAsync(values);
       toast.success("Configuration saved");
     } catch (err: unknown) {
-      if (!showSaveRefusal(err)) toast.error(errorDetail(err, "Failed to save configuration"));
+      if (!showSaveRefusal(err)) showRefusal(err, "Failed to save configuration");
     }
   };
 
@@ -468,7 +489,7 @@ function ConfigEditor() {
       await saveSettings.mutateAsync(values);
     } catch (err: unknown) {
       // A refused save names the settings, as Save does; nothing is restarted.
-      if (!showSaveRefusal(err)) toast.error("Failed to save or restart");
+      if (!showSaveRefusal(err)) showRefusal(err, "Failed to save or restart");
       return;
     }
     // From here on any panel would read as this click's result: an earlier run's
@@ -493,7 +514,7 @@ function ConfigEditor() {
         // restart itself can cut the request off (issue #1433), so the verdict comes
         // from the config service's record of the run.
         if (!answerWasLost(err)) {
-          toast.error("Failed to save or restart");
+          showRefusal(err, "Failed to save or restart");
           return;
         }
         const outcome = await waitForRestart(fetchLastRestart, priorId, {
@@ -687,19 +708,25 @@ function ConfigEditor() {
 
 // -- Main Page --
 
+const answersPasswordChanged = (status: ConfigStatus) =>
+  isPlainObject(status) && typeof status.password_changed === "boolean";
+
 export function ConfigPage() {
   const configToken = useConfigStore((s) => s.configToken);
-  const [passwordChanged, setPasswordChanged] = useState<boolean | null>(null);
-
-  const handleLoginSuccess = (changed: boolean) => {
-    setPasswordChanged(changed);
-  };
+  const answered = useConfigStore((s) => s.passwordChanged);
+  const clearConfigToken = useConfigStore((s) => s.clearConfigToken);
+  // OPS-CONFIG-18: a session the page did not just open (a reload, a tab that copied
+  // it) comes without the sign-in's answer, so the page asks before it shows a step.
+  const statusQuery = useConfigStatus(configToken !== null && answered === null);
+  const statusState = loadState(statusQuery, undefined, answersPasswordChanged);
+  const passwordChanged =
+    answered ?? (statusState === "loaded" ? statusQuery.data?.password_changed : undefined);
 
   // Not authenticated to config
   if (!configToken) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-gray-50">
-        <ConfigLogin onLoginSuccess={handleLoginSuccess} />
+        <ConfigLogin />
         <footer className="mt-4 px-4 text-center">
           <AuthorCredit />
         </footer>
@@ -711,10 +738,39 @@ export function ConfigPage() {
   if (passwordChanged === false) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-gray-50">
-        <PasswordChange onChanged={() => setPasswordChanged(true)} />
+        <PasswordChange />
         <footer className="mt-4 px-4 text-center">
           <AuthorCredit />
         </footer>
+      </div>
+    );
+  }
+
+  // Not known yet, or the read failed: neither step.
+  if (passwordChanged === undefined) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-gray-50 p-4">
+        {statusState === "error" ? (
+          <div className="w-full max-w-2xl">
+            <div className="flex items-center justify-between mb-6">
+              <h1 className="text-2xl font-bold text-gray-900">HERD Configuration</h1>
+              <button
+                onClick={() => clearConfigToken()}
+                className="text-sm text-gray-500 hover:text-gray-700"
+              >
+                Sign out
+              </button>
+            </div>
+            <LoadError
+              what="the configuration status"
+              error={statusQuery.error}
+              onRetry={() => void statusQuery.refetch()}
+              retrying={statusQuery.isFetching}
+            />
+          </div>
+        ) : (
+          <div className="text-center py-12 text-gray-500">Loading configuration...</div>
+        )}
       </div>
     );
   }
