@@ -796,7 +796,7 @@ async def test_after_the_teardown_and_a_tick_every_row_is_released():
     assert await _foreign_snapshot() == foreign_before
 
 
-# --- A row a retry pass holds at the teardown is left as before #1501 -------------
+# --- A row a retry pass holds at the teardown is left to that pass ----------------
 
 
 async def _hold_build(layer: str, row_id):
@@ -860,13 +860,13 @@ async def _allocation_status(allocation) -> str:
 
 
 @pytest.mark.parametrize("layer", ["l1", "l2"])
-async def test_a_held_build_whose_failure_lands_late_is_left_failed_as_before(layer):
+async def test_a_held_build_whose_failure_lands_late_is_a_pending_release(layer):
     """A retry pass holds a live claim on a FAILED intended-ACTIVE row when the
     reservation ends. The teardown leaves the row exactly as it is (no park, no driver
     call; on L2 its allocation is not released and no delete_vlan runs, since the join
-    may still land). The holder's failure then lands under its own claim: the row reads
-    FAILED intended ACTIVE with the holder's failure, as before #1501, never RELEASED
-    over a connect or join that may have landed."""
+    may still land). The holder's failure then lands under its own claim as a pending
+    release that keeps the holder's reason (WIRE-LEDGER-17), and the tick removes the
+    build."""
     allocation = await _allocation(defined=True) if layer == "l2" else None
     row_id = await _seed(layer, "FAILED", "ACTIVE", allocation=allocation)
     holder = await _hold_build(layer, row_id)
@@ -877,10 +877,15 @@ async def test_a_held_build_whose_failure_lands_late_is_left_failed_as_before(la
 
     written = await _held_failure(layer, row_id, holder, allocation)
     assert written is not None
-    assert await _row(layer, row_id) == ("FAILED", "ACTIVE", 6, "holder timeout")
+    assert await _row(layer, row_id) == ("FAILED", "RELEASED", 0, "holder timeout")
     if layer == "l2":
         assert await _allocation_status(allocation) == "ACTIVE"
         assert "delete_vlan" not in calls
+
+    execute_fn, calls = _recorder()
+    assert (await _tick(execute_fn))["released"] == 1
+    assert RELEASE_ACTION[layer] in calls
+    assert (await _row(layer, row_id))[:2] == ("RELEASED", "RELEASED")
 
 
 @pytest.mark.parametrize("layer", ["l1", "l2"])

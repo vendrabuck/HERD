@@ -684,8 +684,8 @@ def direction_admits(model, intended: str):
     on L2, allocation) also has an ACTIVE row; and an L3 holder's
     partial-failure write can land over a pin the teardown parked (WIRE-TEARDOWN-6).
     A key-based build failure written after the freeze no longer makes that flip
-    (issue #1501: it records intended RELEASED on a frozen reservation), so what
-    remains is a flip by a writer whose statement read the reservation as not frozen.
+    (issue #1501: it records intended RELEASED on a frozen reservation), and one that
+    read the reservation as not frozen commits before the freeze (`hold_wiring_state`).
     """
     if intended == "RELEASED":
         return or_(model.intended == "RELEASED", reservation_frozen(model))
@@ -778,6 +778,10 @@ class WiringRowClaims:
     intends, except a FAILED intended-ACTIVE row on a frozen reservation, which no
     retry drives (as on main).
 
+    `superseded` holds the release rows the pass settled with no driver call once it had
+    claimed them (`nats_consumer._claimed_release_is_due`, WIRE-LEDGER-16); the read-back
+    reports them `superseded`.
+
     The ordinary consumer path never constructs one of these and never claims, so on L2
     and L3 a reconcile can still write a row a retry pass holds (its key-based failure
     write clears `claimed_until`, and so does its stale park of a row still intended
@@ -795,6 +799,8 @@ class WiringRowClaims:
         self.held_direction: dict[uuid.UUID, str] = {}
         self.lost: set[uuid.UUID] = set()
         self.wrong_direction: set[uuid.UUID] = set()
+        # Release rows settled with no driver call at their own step (WIRE-LEDGER-16).
+        self.superseded: set[uuid.UUID] = set()
 
     async def claim(
         self,
