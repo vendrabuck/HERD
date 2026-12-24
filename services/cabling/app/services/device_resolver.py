@@ -21,6 +21,12 @@ import json
 import logging
 
 import httpx
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
 
 from app.config import settings
 
@@ -73,9 +79,11 @@ async def resolve_device_names(names: list[str]) -> dict[str, str]:
     Names with no matching device are omitted from the returned map, so the
     caller treats a missing key as an unresolved reference. Raises on transport
     failure so the import surfaces the inventory outage rather than silently
-    dropping every device reference, and raises TimeoutError when the batches have
-    not all answered within `RESOLVE_DEADLINE_SECONDS` of the first, never the names
-    resolved so far.
+    dropping every device reference, raises UpstreamBodyUnusable when any batch's
+    answer is not an object whose `resolved` is an object of UUID strings and nulls (a
+    null leaves its name unresolved, as an absent one is; TOPO-SHAPE-5), and raises
+    TimeoutError when the batches have not all answered within
+    `RESOLVE_DEADLINE_SECONDS` of the first, never the names resolved so far.
     """
     batches = name_batches(names)
     if not batches:
@@ -90,5 +98,11 @@ async def resolve_device_names(names: list[str]) -> dict[str, str]:
         for batch in batches:
             resp = await client.post(url, json={"names": batch}, headers=headers)
             resp.raise_for_status()
-            resolved.update(resp.json().get("resolved", {}))
+            answered = read_json_body(resp, expect=dict).get("resolved")
+            if not isinstance(answered, dict):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+            found = {name: i for name, i in answered.items() if i is not None}
+            if not all(map(is_uuid_text, found.values())):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+            resolved.update(found)
     return resolved
