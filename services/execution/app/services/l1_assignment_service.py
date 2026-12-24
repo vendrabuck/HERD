@@ -156,7 +156,9 @@ async def record_l1_connect(
       (FROZEN_BUILD_PENDING_RELEASE) so the release-direction retry channels, which run
       while frozen, tear the just-built cross-connect down. This is the record-time
       analogue of the issue #412 guard: the commit path re-checks the invariant the
-      caller checked before the driver call.
+      caller checked before the driver call. The frozen fact is read under the
+      reservation's wiring state, held to this record's commit (`hold_wiring_state`), so
+      it still stands when the record is committed.
 
     Issue #2029: an L1 key holds at most one live row (`uq_l1_live_per_res_switch_pair`,
     WIRE-LEDGER-3). The ACTIVE insert, the frozen park's insert, and the FAILED flip are
@@ -212,8 +214,12 @@ async def record_l1_connect(
         )
         return winner
 
+    # Held to this record's commit, before any ledger read (WIRE-LEDGER-4).
+    frozen = await hold_wiring_state(db, res_uuid)
     existing = await _find_active(db, switch_uuid, ca, cb)
     if existing is not None and existing.reservation_id == res_uuid:
+        # Nothing is written: end the transaction so the wiring state is not held.
+        await db.commit()
         return existing
     if existing is not None:
         # Cross-reservation stale ACTIVE row: superseded by this build (see docstring).
@@ -258,11 +264,10 @@ async def record_l1_connect(
                 extra={"action": "l1_supersede_skipped_row_moved"},
             )
 
-    # Record-time freeze re-check (issue #461, the #412 discipline): the selection-time
+    # Record-time freeze check (issue #461, the #412 discipline): the selection-time
     # frozen checks (wiring_changed entry, retry-tick row skip) cannot cover a freeze
     # that lands while the driver call is off-loop; only the commit path can.
-    state = await get_wiring_state(db, res_uuid)
-    if state is not None and state.frozen:
+    if frozen:
         parked = await _park_frozen_build(db, res_uuid, switch_uuid, ca, cb)
         if parked is not None:
             return parked
@@ -537,6 +542,10 @@ async def freeze_reservation_wiring(
     wiring_changed no-op guard. Upsert is read-then-insert with an IntegrityError
     fallback so two terminal events for one reservation cannot both insert.
 
+    The write of the state row waits for every record of a build that holds it
+    (`hold_wiring_state`): a few statements each, never a driver call. It holds no other
+    lock while it waits.
+
     `frozen_at` (issue #1501) is stamped with the current time only on the transition
     to frozen (an insert, or a row read as not frozen): a redelivered terminal event
     finds the row frozen and leaves the stamp as it was, and a row frozen before the
@@ -592,6 +601,48 @@ async def get_wiring_state(
         select(ReservationWiringState).where(ReservationWiringState.reservation_id == res_uuid)
     )
     return result.scalar_one_or_none()
+
+
+async def hold_wiring_state(db: AsyncSession, reservation_id: uuid.UUID | str) -> bool:
+    """Take the reservation's wiring state for a record; True when the wiring is frozen.
+
+    Every record of a build (its success, a failure written by key, or an L1 or L2 failure
+    written by row id on a row the pass holds) calls this before it reads or writes a ledger
+    row, in the transaction that commits the record. The state row
+    is read `FOR SHARE` and the lock is held to that transaction's commit or rollback, and
+    `freeze_reservation_wiring` updates the same row, so of a record and a freeze one comes
+    first: the freeze waits for a record that read the wiring as not frozen, and the
+    terminal teardown, which reads the ledger after the freeze committed, reads that
+    record's row; or the record waits for the freeze and answers True here.
+
+    A reservation may have no state row yet. One is then inserted, not frozen and with no
+    version, which reads as a missing row does, and committed by itself before the read that
+    takes the lock. A freeze that finds it updates
+    it; a freeze that inserts first is the row that read finds.
+
+    A share lock, so records of one reservation do not wait for each other on it. Taken before any
+    other lock of the transaction, so a transaction that waits here holds nothing another
+    one waits for, and the commit of the insert ends nothing of the caller's. The caller ends
+    the transaction on every path before it returns or makes a driver call. SQLite has no row
+    lock and renders the read without it.
+    """
+    res_uuid = _as_uuid(reservation_id)
+    held = (
+        select(ReservationWiringState.frozen)
+        .where(ReservationWiringState.reservation_id == res_uuid)
+        .with_for_update(read=True)
+    )
+    frozen = (await db.execute(held)).scalar_one_or_none()
+    if frozen is None:
+        insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+        await db.execute(
+            insert(ReservationWiringState)
+            .values(reservation_id=res_uuid)
+            .on_conflict_do_nothing(index_elements=[ReservationWiringState.reservation_id])
+        )
+        await db.commit()
+        frozen = (await db.execute(held)).scalar_one()
+    return frozen
 
 
 async def stamp_last_applied(
@@ -972,10 +1023,14 @@ async def _record_l1_failed_for_row(
     `RETURNING intended` tell an admitted write from a refused one; a refused write is
     rolled back, which is what leaves every value as it was, returns None, and adds the
     row to `claims.wrong_direction`. A row this pass holds takes no compare: its claim
-    compared the direction already. Known gap: with `claims` None a refused write is
+    compared the direction already. Its build failure is recorded as the key-based path
+    records one (WIRE-LEDGER-17): on a frozen reservation as a pending release, read under
+    the wiring state (`hold_wiring_state`). Known gap: with `claims` None a refused write is
     recorded nowhere and logs nothing (no retry caller passes `row_id` without
     `claims` today).
     """
+    from app.services.wiring_retry_service import is_retryable_failure
+
     values: dict = {
         "status": "FAILED",
         "intended": intended,
@@ -984,8 +1039,13 @@ async def _record_l1_failed_for_row(
         # The drive this failure records is over, so release the claim (issue #817).
         "claimed_until": None,
     }
-    if claims is None or row_id not in claims.held:
+    held = claims is not None and row_id in claims.held
+    if not held:
         values = direction_guarded_values(L1ConnectionAssignment, values, intended)
+    elif intended == "ACTIVE" and is_retryable_failure(last_error):
+        # Held to this write's commit, so the frozen fact its statement reads stands.
+        await hold_wiring_state(db, res_uuid)
+        values |= frozen_build_failure_values(L1ConnectionAssignment, values["attempts"])
     result = await db.execute(
         update(L1ConnectionAssignment)
         .where(
@@ -997,7 +1057,7 @@ async def _record_l1_failed_for_row(
         .returning(L1ConnectionAssignment.intended)
     )
     found = result.first()
-    if found is not None and found[0] != intended:
+    if not held and found is not None and found[0] != intended:
         # The direction is not admitted (issue #1496): every value was written back
         # as it was.
         await db.rollback()
@@ -1094,19 +1154,21 @@ async def record_l1_failed(
     write changes nothing on the row, returns None, and adds the row to `claims.lost`.
     The key-based upsert ignores `claims`.
 
-    Issue #1501, the key-based path only: a BUILD failure (`intended` ACTIVE) with a
+    Issue #1501, the key-based path: a BUILD failure (`intended` ACTIVE) with a
     hardware-retryable reason that lands on a reservation whose wiring is frozen is
     recorded intended RELEASED with attempts 0, the state the terminal teardown parks
     a FAILED intended-ACTIVE row in (`TEARDOWN_PENDING_DISCONNECT`), so the
     release-direction retry channels disconnect whatever the build may have landed (a
     disconnect of a pair that was never connected is the idempotent no-op the #491
     stale settlement already relies on). The frozen fact is read inside the UPDATE or
-    INSERT itself (`wiring_due.frozen_build_failure_values`). Without it, a failure
-    from a reconcile that passed its frozen gate before the freeze, landing after the
-    teardown's read, left the row FAILED intended ACTIVE, which no pass drives on a
+    INSERT itself (`wiring_due.frozen_build_failure_values`), under the reservation's
+    wiring state (`hold_wiring_state`), so a write that reads it as not frozen commits
+    before the freeze and the teardown's read. No pass drives a row intended ACTIVE on a
     frozen reservation. `last_error` keeps the failure's own reason. A pinned-reason
     failure, a release failure, and every write on a reservation that is not frozen
-    are unchanged. The row-id path is unchanged.
+    are unchanged. The row-id path records the same on a row the calling pass holds (it
+    drove the connect); on a row it does not hold nothing was driven, and the write is
+    unchanged.
 
     Issue #2008, the key-based path, the record_route_failed rule: the key's first live
     row in `KEY_ROW_ORDER` (#2009) is read `FOR UPDATE` and the lock is held to this
@@ -1160,6 +1222,9 @@ async def record_l1_failed(
     # Issue #2029: at most LIVE_ROW_ROUNDS rounds; a round whose insert is refused by
     # the one-live-row index reads the key again and writes on the winner.
     for _round in range(LIVE_ROW_ROUNDS):
+        if intended == "ACTIVE":
+            # Held to this write's commit, so the frozen fact its statement reads stands.
+            await hold_wiring_state(db, res_uuid)
         # Issue #2008: the row is read under its row lock and written by a compare-and-swap
         # on the status it was read in (see the docstring).
         result = await db.execute(_key_row_for_write(res_uuid, switch_uuid, ca, cb))

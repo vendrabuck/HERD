@@ -2499,8 +2499,9 @@ async def _apply_wiring_pairs(
 
     A release admitted by `pair_needs_release` is settled with no driver call when a newer
     row of another reservation holds one of its ports (`settle_release_if_port_held`,
-    issue #2283), for the reconcile and the teardown. The retry channels made that check
-    on the rows they loaded, before this call.
+    issue #2283). The reconcile and the teardown ask right after that gate; a retry pass
+    asks once it holds the row's claim, right before the disconnect
+    (`_apply_one_port_action`), and asked it of the rows it loaded before this call too.
 
     `holds` (issue #1823) is passed only by the terminal teardown, whose parks ran
     before this apply: at the start of each switch, before its reads, the holds of the
@@ -2563,8 +2564,7 @@ async def _apply_wiring_pairs(
             # Nothing believed live for this pair (already released, never applied, or a
             # FAILED row whose intended is ACTIVE): an idempotent no-op.
             return False
-        # A retry pass (`claims`) settled its superseded rows before this apply, under
-        # their claim guard.
+        # A retry pass (`claims`) asks under the row's own claim (_apply_one_port_action).
         return claims is not None or not await settle_release_if_port_held(
             db, res_uuid, uuid.UUID(switch_id), port_a, port_b
         )
@@ -2867,6 +2867,30 @@ async def _apply_wiring_pairs(
             )
 
 
+async def _claimed_release_is_due(
+    db, model, row_id: uuid.UUID | None, claims: "WiringRowClaims | None", settle
+) -> bool:
+    """Check a release row a retry pass claimed, before its driver call; True when the call is
+    due (WIRE-LEDGER-16).
+
+    A batch is driven row by row, so this is asked for each row at its own step. `settle` is
+    the layer's rule at the call: it releases the row with no driver call and answers True
+    when that rule settles it. It runs in `write_guard`, under the claim the pass just took,
+    and a settled row joins `claims.superseded`. A row the pass no longer holds is not driven
+    (`claims.lost`). True with nothing asked when no retry pass drives the row: the reconcile
+    and the teardown make their own check at the row's step.
+    """
+    from app.services.wiring_claim import write_guard
+
+    if claims is None or row_id is None:
+        return True
+    async with write_guard(db, model, row_id, claims) as writable:
+        settled = writable and await settle()
+    if settled:
+        claims.superseded.add(row_id)
+    return writable and not settled
+
+
 async def _apply_one_port_action(
     db,
     action: str,
@@ -2903,7 +2927,9 @@ async def _apply_one_port_action(
     pass parked intended RELEASED since this pass planned it, issue #1496) returns the
     same way. The claim is per row and taken HERE, not at selection, because a selected
     batch is driven sequentially behind a per-switch login and the last row of a
-    batch can reach its driver call minutes after selection.
+    batch can reach its driver call minutes after selection. A disconnect is then checked
+    under that claim (`_claimed_release_is_due`, WIRE-LEDGER-16): one the port rule settles,
+    as the ledger stands then, makes no execution_run and no driver call.
 
     `clearance` (BB-PROT-3, BB-PROT-4) is the protected-port clearance the caller got
     for this action, switch, and pair; it is handed to `_run_driver_with_retry`, which
@@ -2920,6 +2946,7 @@ async def _apply_one_port_action(
         record_l1_connect,
         record_l1_failed,
         release_l1_connection,
+        settle_release_if_port_held,
     )
 
     # The direction this call drives (issue #1496): the claim requires the row to
@@ -2927,6 +2954,14 @@ async def _apply_one_port_action(
     intended = "ACTIVE" if action == "connect_ports" else "RELEASED"
     if claims is not None and not await claims.claim(
         db, L1ConnectionAssignment, retry_row_id, intended=intended
+    ):
+        return
+    if action == "disconnect_ports" and not await _claimed_release_is_due(
+        db,
+        L1ConnectionAssignment,
+        retry_row_id,
+        claims,
+        lambda: settle_release_if_port_held(db, res_uuid, switch_uuid, port_a, port_b),
     ):
         return
 
@@ -4458,7 +4493,12 @@ async def _apply_one_vlan_action(
     driver call, or a ledger write, and so does a row that no longer intends this
     action's direction (issue #1496). Taken here rather than at selection because a
     selected batch is driven sequentially behind a per-switch login. An add's claim is
-    sized for one more driver action (issue #1413).
+    sized for one more driver action (issue #1413). A removal is then checked under that
+    claim, as a disconnect is (`_claimed_release_is_due`), by the own-number rule alone
+    (`settle_removal_if_number_held`): it is settled with no driver call when an ACTIVE
+    membership on the port holds the number it names, while its row is on the allocation
+    it names. A membership in another number does not settle it: a removal touches only
+    the VLAN it names (docs/DRIVERS.md).
 
     Issue #1413: an add whose join lost to the release of its allocation is undone in
     this same session by _undo_lost_join (record_l2_membership_active then records the
@@ -4480,6 +4520,7 @@ async def _apply_one_vlan_action(
         record_l2_failed,
         record_l2_membership_active,
         release_l2_membership,
+        settle_removal_if_number_held,
         settle_undone_join,
     )
     from app.services.wiring_claim import ROW_DRIVER_ACTIONS, claim_budget
@@ -4493,6 +4534,17 @@ async def _apply_one_vlan_action(
     budget = claim_budget(ROW_DRIVER_ACTIONS + 1) if action == "add_to_vlan" else None
     if claims is not None and not await claims.claim(
         db, L2PortAssignment, retry_row_id, intended=intended, budget=budget
+    ):
+        return
+
+    async def _settle_removal() -> bool:
+        row = await db.get(L2PortAssignment, retry_row_id, populate_existing=True)
+        return row.vlan_assignment_id == vlan_assignment_id and (
+            await settle_removal_if_number_held(db, row, vlan_id)
+        )
+
+    if action == "remove_from_vlan" and not await _claimed_release_is_due(
+        db, L2PortAssignment, retry_row_id, claims, _settle_removal
     ):
         return
 
@@ -5383,10 +5435,10 @@ async def _apply_l3_adjacency(
     additions) is skipped entirely with one INFO log, no driver call. Since freeze
     is monotonic (never reverts), a reconcile that saw frozen at the start of this
     switch's processing still sees it frozen at record time, so
-    record_route_reconciled's OWN frozen re-check parks the row FAILED intended
-    RELEASED with its PRIOR pin intact (a superset of what a frozen partial drive
-    actually removed, which is safe: removing an already-removed route is
-    idempotent) rather than this function trying to compute a partial pin itself.
+    record_route_reconciled parks the row FAILED intended RELEASED with the prior
+    routes this function hands it (a superset of what is left, which is safe: removing
+    an already-removed route is idempotent). One that saw it frozen only at record time
+    hands it the full target, and the parked pin keeps the prior routes and those.
 
     `retry_row_ids` (issue #814) is passed ONLY by the retry channels, which call this
     per reservation and only ever with deprovisions/provisions (never reconciles): it
@@ -5795,16 +5847,14 @@ async def _apply_l3_adjacency(
 
             if direction == "reconcile":
                 if switch_ok:
-                    # Always pass the full target intent: freeze is monotonic (never
-                    # reverts), so if `frozen_now` caught the freeze at the top of this
-                    # switch's processing (skipping `add_routes`), record_route_reconciled's
-                    # OWN frozen re-check below will still see frozen and park FAILED
-                    # intended RELEASED regardless of what is passed here, ignoring this
-                    # value entirely and leaving the row's PRIOR pin in place for the
-                    # release channel to remove (a superset of what was actually driven,
-                    # which is safe: removing an already-removed route is idempotent). This
-                    # value is only actually used on the ordinary, unfrozen success path.
-                    new_pin = item.get("intent") or []
+                    # What the switch now holds is the full target intent, or, when
+                    # `frozen_now` caught the freeze at the top of this switch's
+                    # processing (skipping `add_routes`), no more than the prior pin. Freeze
+                    # is monotonic (never reverts), so the record then sees it too and parks
+                    # the pin FAILED intended RELEASED with these routes added to its own
+                    # (a superset of what is installed, which is safe: removing an
+                    # already-removed route is idempotent).
+                    new_pin = previous_routes if frozen_now else item.get("intent") or []
                     await record_route_reconciled(db, res_uuid, switch_id, new_pin, previous_routes)
                 else:
                     # Issue #1001: what may now be on the switch is the previous pin
@@ -6694,9 +6744,11 @@ async def _teardown_ledger_rows(
     # L1: disconnect every ACTIVE cross-connect pair, verbatim from the ledger. A driver
     # failure lands a FAILED intended-RELEASED row (release-side of _apply_one_port_action);
     # a moved-then-stranded pair is idempotently skipped by the pair_needs_release gate.
+    # Every layer reads its FAILED rows first, then its ACTIVE ones, as the reconcile does: a
+    # row recorded ACTIVE between the two reads is then in the second list, or in both.
     async with get_db_session() as db:
-        l1_rows = await active_assignments_for_reservation(db, res_str)
         l1_failed = await failed_assignments_for_reservation(db, res_str)
+        l1_rows = await active_assignments_for_reservation(db, res_str)
     release_by_switch: dict[str, list[tuple[str, str, str | None]]] = {}
     for row in l1_rows:
         phys = str(row.physical_connection_id) if row.physical_connection_id else None
@@ -6715,11 +6767,9 @@ async def _teardown_ledger_rows(
     # whose key is in the ACTIVE list read above is not parked. Before issue #2029 that
     # was the FAILED twin of an ACTIVE row of one key, which only a concurrent-insert
     # race created; since #2029 a key holds at most one live row
-    # (`uq_l1_live_per_res_switch_pair`), so the skip meets only a row written between
-    # the two reads after the ACTIVE row left ACTIVE (a build failure written by key after
-    # the freeze is a pending release instead, WIRE-LEDGER-17, which is not parked
-    # anyway). A row a retry pass holds a live claim on is left as it is (the holder's
-    # own record settles it, as before #1501):
+    # (`uq_l1_live_per_res_switch_pair`), so the skip meets only a row recorded ACTIVE
+    # between the two reads, which is disconnected with the ACTIVE ones. A row a retry
+    # pass holds a live claim on is left as it is (the holder's own record settles it):
     # the park runs only inside write_guard with an empty claim ledger, which locks the
     # row only while it is unclaimed, so a claim taken after the read is respected too.
     # Issue #1814: the park leaves the row held (`hold`) until this pass's release or
@@ -6770,8 +6820,8 @@ async def _teardown_ledger_rows(
     # deleted from every switch create_vlan defined it on (issue #442: supersession-guarded,
     # delete-failure is log-and-continue with accepted bounded lingering).
     async with get_db_session() as db:
-        l2_rows = await active_memberships_for_reservation(db, res_str)
         all_failed = await failed_memberships_for_reservation(db, res_str)
+        l2_rows = await active_memberships_for_reservation(db, res_str)
         l2_failed = [row for row in all_failed if row.intended == "ACTIVE"]
         # Issue #1413: a row that owes the removal of a lost join's add is removed here
         # too, from the released number it names (the frozen reservation's success then
@@ -6944,8 +6994,8 @@ async def _teardown_ledger_rows(
     # (a switch still serving another intended edge keeps its routes) is moot at terminal
     # time: the whole reservation ends, so every pinned switch is due for removal.
     async with get_db_session() as db:
-        l3_rows = await get_route_assignments(db, res_str)
         l3_failed = await failed_route_assignments_for_reservation(db, res_str)
+        l3_rows = await get_route_assignments(db, res_str)
     deprovisions: list[dict] = []
     for row in l3_rows:
         switch_id = str(row.device_id)

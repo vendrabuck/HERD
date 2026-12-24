@@ -58,6 +58,7 @@ from sqlalchemy.pool import StaticPool
 from tests import _ledger_live_key_fold_cases as fold
 from tests import _ledger_live_key_races as races
 from tests._ledger_live_key_index import drop_live_key_indexes
+from tests._wiring_state_row import give_state_row
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -372,6 +373,7 @@ async def test_a_refusal_that_is_not_a_unique_violation_is_raised_not_retried(la
     round runs."""
     key = races.Key(layer)
     await key.allocation(TestSessionLocal)
+    await give_state_row(TestSessionLocal, key.res)
     commits = []
 
     async def commit_refused():

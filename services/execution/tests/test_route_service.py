@@ -204,7 +204,7 @@ async def test_record_route_active_frozen_reuses_failed_row_keeps_pinned_routes(
     rid = uuid.uuid4()
     sid = uuid.uuid4()
     failed = await record_route_failed(db, rid, sid, ROUTES, 2, "boom", intended="ACTIVE")
-    db.add(ReservationWiringState(reservation_id=rid, frozen=True))
+    await db.merge(ReservationWiringState(reservation_id=rid, frozen=True))
     await db.commit()
 
     row = await record_route_active(db, rid, sid, EDITED_ROUTES)
@@ -244,22 +244,22 @@ async def test_record_route_reconciled_returns_none_when_no_active_row(db):
 
 
 async def test_record_route_reconciled_frozen_parks_failed_intended_released(db):
-    """A reconcile whose reservation froze mid-flight (the record-time race, the
-    #412-style re-check) is NOT advanced to the new set: it is parked FAILED
-    intended RELEASED with the PRIOR pin left in place for the release channel."""
+    """A reconcile whose reservation is frozen when it is recorded does not advance the
+    ACTIVE pin: the pin is parked FAILED intended RELEASED with its prior routes and those
+    the delta configured, so the release channel removes both."""
     from app.models.reservation_wiring_state import ReservationWiringState
     from app.services.route_service import FROZEN_PROVISION_PENDING_REMOVAL, record_route_reconciled
 
     rid = uuid.uuid4()
     sid = uuid.uuid4()
     await record_route_active(db, rid, sid, ROUTES)
-    db.add(ReservationWiringState(reservation_id=rid, frozen=True))
+    await db.merge(ReservationWiringState(reservation_id=rid, frozen=True))
     await db.commit()
 
     row = await record_route_reconciled(db, rid, sid, EDITED_ROUTES, ROUTES)
     assert row.status == "FAILED"
     assert row.intended == "RELEASED"
-    assert row.routes == ROUTES, "the PRIOR pin survives; the new set is never applied"
+    assert row.routes == ROUTES + EDITED_ROUTES
     assert row.last_error == FROZEN_PROVISION_PENDING_REMOVAL
 
 
