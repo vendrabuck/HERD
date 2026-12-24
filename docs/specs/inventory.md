@@ -2306,7 +2306,8 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`, `import_templates`); `services/common/herd_common/rehearsal.py` (`rehearsal_session`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_dry_run_writes_nothing`, `test_device_dry_run_report_matches_commit_row_for_row_and_writes_nothing`); `tests/integration/test_bulk_import_export.py` (`test_device_import_dry_run_writes_nothing`)
 - **INV-BULK-12.** A device row is reported `update` only when the device then holds
-  every value the row carries in the import's columns (issue #2336), a `field_data` key
+  every value the row carries in the import's columns (issue #2336), its `name` and
+  `template_name` read by INV-BULK-8 and INV-BULK-9, a `field_data` key
   sent null or empty excepted when its field has a default, which it then takes
   (INV-FIELD-2). A row whose
   `template_name` resolves to another template than the device's is rejected, dry run
