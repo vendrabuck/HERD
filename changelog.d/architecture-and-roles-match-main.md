@@ -1,0 +1,3 @@
+- Docs: `docs/ROLES.md` has a row for every route of all twelve services, adds the AI service, the configuration page, API tokens, topology templates, and topology versions, says where a regular user is held to the devices they can see (the device, port, connection, and calendar reads), and lists where the web UI and the API offer different things.
+- Docs: `docs/ARCHITECTURE.md` says where physical and cloud devices are kept apart (the booking, the topology editor, and AI generation, not the database), what `/health` answers, every way a reservation enters and leaves a status, and which of cabling's guards let a write through when another service does not answer.
+- Docs: The status lines of ADR 0001, 0003, 0018, and 0019 say which phases are built.

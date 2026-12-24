@@ -2,7 +2,8 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import toast from "react-hot-toast";
 import { ChevronRight, Wrench } from "lucide-react";
-import { useLogin, useLoginOptions } from "@/api/auth";
+import { useQueryClient } from "@tanstack/react-query";
+import { adoptSignInTokens, useLogin, useLoginOptions } from "@/api/auth";
 import { useConfigStatus } from "@/api/config";
 import { AuthorCredit } from "@/components/layout/AuthorCredit";
 import { HerdMark } from "@/components/layout/HerdMark";
@@ -29,7 +30,18 @@ const SSO_ERROR_TOAST_ID = "sso-error";
 export function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
+  const queryClient = useQueryClient();
   const login = useLogin();
+  // True while the page is mounted, as in OidcCompletePage: an answer to a
+  // sign-in that arrives after the page is gone is dropped, with no session,
+  // no navigation, and no message, since the tab may be signed in by then.
+  const alive = useRef(false);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
   const [form, setForm] = useState({ email: "", password: "" });
   const [adminOpen, setAdminOpen] = useState(false);
   const adminPanelId = useId();
@@ -87,11 +99,13 @@ export function LoginPage() {
     }
     try {
       const tokens = await login.mutateAsync(form);
+      if (!alive.current) return;
+      adoptSignInTokens(queryClient, tokens);
       navigate(returnPathFromState(location.state, tokenSubject(tokens.access_token)), {
         replace: true,
       });
     } catch (err) {
-      toast.error(loginErrorText(err));
+      if (alive.current) toast.error(loginErrorText(err));
     }
   };
 

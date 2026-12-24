@@ -13,7 +13,6 @@ import {
   OIDC_EXCHANGE_PATH,
   adoptSignInTokens,
   exchangeOidcHandoff,
-  useLogin,
   useLoginOptions,
 } from "@/api/auth";
 import { LOGIN_TIMEOUT_MS } from "@/api/client";
@@ -308,19 +307,6 @@ describe("adoptSignInTokens: one session path for password and single sign-on", 
       refreshToken: "R2",
       isAuthenticated: true,
     });
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["currentUser"] });
-  });
-
-  it("is what useLogin runs on success", async () => {
-    server.use(
-      http.post("/api/auth/login", () => HttpResponse.json({ access_token: "PA", refresh_token: "PR" })),
-    );
-    const client = newClient();
-    const invalidate = vi.spyOn(client, "invalidateQueries");
-    const { result } = renderHook(() => useLogin(), { wrapper: makeWrapper(client) });
-    result.current.mutate({ email: "u@test", password: "password" });
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(localStorage.getItem(ACCESS_TOKEN_KEY)).toBe("PA");
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["currentUser"] });
   });
 });
