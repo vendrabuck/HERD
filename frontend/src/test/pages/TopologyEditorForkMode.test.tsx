@@ -458,7 +458,7 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     await waitFor(() => expect(forkSaveHit).toBe(true));
   });
 
-  it("commit calls the fork save and the device PATCH, never the parent topology PUT", async () => {
+  it("a commit that changes no device calls the fork save alone: no device PATCH, never the parent topology PUT", async () => {
     let forkSaveHit = false;
     let parentPutHit = false;
     let devicePatchHit = false;
@@ -494,7 +494,8 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
 
     await waitFor(() => expect(forkSaveHit).toBe(true));
-    await waitFor(() => expect(devicePatchHit).toBe(true));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Commit to reservation" })).toBeEnabled());
+    expect(devicePatchHit).toBe(false);
     // The core promise of the epic: the parent topology PUT is gone from this path.
     expect(parentPutHit).toBe(false);
     // The save result is surfaced as a toast.
@@ -749,8 +750,7 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     const body = patchBodies[0] as { device_ids: string[] };
     expect(new Set(body.device_ids)).toEqual(new Set(["d-fork", "d-new"]));
 
-    // Nothing was removed, so the pre-save add already left the reservation's
-    // device set at exactly the canvas's: no redundant settle-PATCH after save.
+    // Nothing was taken off the canvas: no PATCH after the save.
     await waitFor(() => expect(toastCustom).toHaveBeenCalled());
     expect(patchCount).toBe(1);
   });
@@ -949,16 +949,25 @@ describe("TopologyEditorPage live-edit fork mode", () => {
   });
 
   it("PATCH-removes a device from the reservation only AFTER the fork save succeeds (issue #701)", async () => {
-    // The reservation still holds d-other, but it has been removed from the
-    // canvas: the prune semantics require the settle-PATCH to run after the
-    // save, never before, since it prunes wiring off the SAVED intended set.
+    // The canvas drew d-other and the person takes it off: the prune semantics
+    // require the PATCH to run after the save, never before, since it prunes
+    // wiring off the SAVED intended set.
     const calls: string[] = [];
     const patchBodies: unknown[] = [];
     let patchCount = 0;
     const reservationWithExtraDevice = { ...RESERVATION, device_ids: ["d-fork", "d-other"] };
 
     server.use(
-      ...baseHandlers(makeFork(), reservationWithExtraDevice),
+      ...baseHandlers(
+        makeFork({
+          canvas_data: {
+            nodes: [forkNode("fork-node", "d-fork"), forkNode("other-node", "d-other")],
+            edges: [],
+            selectedEdgeLayer: "L2",
+          },
+        }),
+        reservationWithExtraDevice,
+      ),
       http.post(`/api/reservations/${RES_ID}/fork/save`, () => {
         calls.push("save");
         return HttpResponse.json({
@@ -983,6 +992,9 @@ describe("TopologyEditorPage live-edit fork mode", () => {
     );
     await waitForCanvasReady();
 
+    act(() =>
+      useTopologyStore.setState((state) => ({ nodes: state.nodes.filter((n) => n.id !== "other-node") })),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
 
     await waitFor(() => expect(calls).toEqual(["save", "patch"]));
@@ -1898,48 +1910,12 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     );
   });
 
-  it.each([
-    [500, "confirmed"],
-    [503, "updated"],
-  ])("a %i for the device set after a successful fork save gets its own toast, distinct from a save failure", async (status, word) => {
-    server.use(
-      ...baseHandlers(makeFork()),
-      http.post(`/api/reservations/${RES_ID}/fork/save`, () =>
-        HttpResponse.json({
-          fork_id: "fork-1",
-          version_number: 2,
-          released: [],
-          built: [],
-          unchanged_count: 0,
-        }),
-      ),
-      http.patch(`/api/reservations/${RES_ID}`, () => HttpResponse.json({ detail: "boom" }, { status })),
-    );
-    renderPage();
-    await waitFor(() =>
-      expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
-    );
-    await waitForCanvasReady();
-
-    fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
-
-    // The canvas took no device off, so the message names none.
-    await waitFor(() =>
-      expect(errorTexts()).toEqual([
-        `Canvas saved, but the reservation's devices were not ${word}. boom. Commit again to retry.`,
-      ]),
-    );
-    // The fork-save toast still fired: the two failures are reported distinctly.
-    expect(toastCustom).toHaveBeenCalled();
-  });
-
   describe("a device taken off whose removal is refused after the save (issue #2240)", () => {
-    // The reservation holds d-other as well. The fork, as it was read, draws it by name,
-    // draws it with no name of its own (a canvas stored through the API), or does not
-    // draw it; without a name from the fork, inventory's batch names it.
-    type Drawn = "by name" | "without a name" | "not";
+    // The reservation holds d-other as well. The fork, as it was read, draws it by name
+    // or with no name of its own (a canvas stored through the API); then inventory's
+    // batch names it.
+    type Drawn = "by name" | "without a name";
     async function commitWithout(refusal: () => Response, drawnAs: Drawn) {
-      const drawn = drawnAs !== "not";
       const node = forkNode("other-node", "d-other");
       if (drawnAs === "by name") node.data.device.name = "leaf-other";
       else delete (node.data.device as { name?: string }).name;
@@ -1947,7 +1923,7 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
       const saves: unknown[] = [];
       const fork = makeFork({
         canvas_data: {
-          nodes: [forkNode("fork-node", "d-fork"), ...(drawn ? [node] : [])],
+          nodes: [forkNode("fork-node", "d-fork"), node],
           edges: [],
           selectedEdgeLayer: "L2",
         },
@@ -1974,13 +1950,11 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
         expect(useTopologyStore.getState().nodes.map((n) => n.id)).toContain("fork-node"),
       );
       await waitForCanvasReady();
-      if (drawn) {
-        act(() =>
-          useTopologyStore.setState((state) => ({
-            nodes: state.nodes.filter((n) => n.id !== "other-node"),
-          })),
-        );
-      }
+      act(() =>
+        useTopologyStore.setState((state) => ({
+          nodes: state.nodes.filter((n) => n.id !== "other-node"),
+        })),
+      );
       if (drawnAs !== "by name") {
         await waitFor(() => expect(batches).toEqual([["d-other"]]));
         // The answer is read before the click below.
@@ -2000,7 +1974,6 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     it.each<[string, Drawn]>([
       ["the canvas drew it when it opened", "by name"],
       ["the stored canvas holds only its id", "without a name"],
-      ["an earlier Commit already took it off", "not"],
     ])("names the device and the reason, and offers no retry that cannot succeed: %s", async (_name, drawn) => {
       await commitWithout(
         () => HttpResponse.json({ detail: "Cannot update a COMPLETED reservation" }, { status: 400 }),
@@ -2049,7 +2022,7 @@ describe("TopologyEditorPage handleCommitToReservation error branches", () => {
     await waitForCanvasReady();
     act(() => useTopologyStore.setState({ nodes: [] }));
     fireEvent.click(screen.getByRole("button", { name: "Commit to reservation" }));
-    expect(errorTexts()).toEqual([NO_DEVICE_COMMIT_TEXT]);
+    await waitFor(() => expect(errorTexts()).toEqual([NO_DEVICE_COMMIT_TEXT]));
     expect(sent).toEqual([]);
   });
 
