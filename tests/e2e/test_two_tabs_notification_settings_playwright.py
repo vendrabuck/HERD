@@ -1,14 +1,16 @@
 """Two browser sessions of one account each change one notification switch (issue #2385,
 INTEG-UI-5, INTEG-PREFS-5), in a real browser.
 
-In the first test both open the Settings page before either saves. Before the fix a save wrote every switch
-as the page had read it, so the second save put the first one's switch back. Every check
-reads the stored preferences back through the API; what a page shows after its save is
-asked of the page, since a save shows what is stored, the other session's change included.
+In the first test both open the Settings page before either saves. Before the fix a save
+wrote every switch as the page had read it, so the second save put the first one's switch
+back. In the second, one tab holds an unsaved change that the other tab stores and then
+takes back. Every check reads the stored preferences back through the API; what a page shows
+after its save is asked of the page, since a save shows what is stored, the other session's
+change included.
 
 The preferences are per-user server state shared with every other session of the admin,
-so each test puts the baseline back in a `finally`. Neither creates no device, reservation, or
-topology.
+so each test puts the baseline back in a `finally`. Neither creates a device, reservation,
+or topology.
 """
 
 import pytest
