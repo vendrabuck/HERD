@@ -16,6 +16,17 @@ describe("csvSafeCell", () => {
     },
   );
 
+  it.each(["'=1+1", "''=1+1", "' =1+1"])(
+    "prefixes one more quote onto %j, so its cell is not the one of the value after the quote (issue #2377)",
+    (value) => {
+      expect(csvSafeCell(value)).toBe(`'${value}`);
+    },
+  );
+
+  it("leaves an apostrophe after a space unchanged", () => {
+    expect(csvSafeCell(" '=1+1")).toBe(" '=1+1");
+  });
+
   it("leaves plain text unchanged", () => {
     expect(csvSafeCell("FW-3200")).toBe("FW-3200");
   });

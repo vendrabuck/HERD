@@ -150,6 +150,10 @@ export interface CanvasData {
   nodes: Node<CanvasNodeData>[];
   edges: Edge<LayerEdgeData>[];
   selectedEdgeLayer?: EdgeLayerType;
+  // On the autosaved draft of a reservation's fork only: the number of the saved version
+  // it was edited from, 0 for none (TOPO-UIFORK-17). A Commit and a restore store a
+  // canvas without it, a copy of a version, and so does a page of an older release.
+  draftOfVersion?: number;
 }
 
 export interface TopologyCreate {

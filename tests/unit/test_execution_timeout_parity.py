@@ -1,5 +1,6 @@
-"""Static pin: ai-orchestrator reads execution's configure bound from the same
-variable, with the same default, as execution itself (issue #2042, AI-COMMIT-16).
+"""Static pin: ai-orchestrator and inventory read execution's configure bound from the
+same variable, with the same default, as execution itself (issues #2042 and #2296,
+AI-COMMIT-16, CFG-APPLY-7).
 
 A commit's configuration push (services/ai-orchestrator/app/services/committer.py,
 `configure_push_timeout`) waits for execution's answer up to
@@ -8,11 +9,14 @@ driver call by its own `execution_timeout_seconds` (services/execution/app/confi
 read from `EXECUTION_TIMEOUT_SECONDS`. If the two services read different variables or
 start from different defaults, an operator who raises execution's bound leaves the push
 waiting for the old one, and a configure still running is cut off as `unknown` far more
-often than it should be.
+often than it should be. Inventory's two apply paths wait the same way
+(`apply_outcome.execute_timeout`), and its scheduler calls a claim stale only once its run
+must have ended (`apply_scheduler.stale_running_after`): with a lower bound than
+execution's it would take a run still going for one that never finished.
 
 No import of either service package (both name their package `app`): each config.py
-is read with `ast`, and docker-compose.yml as YAML. Pinned: both Settings classes
-declare `execution_timeout_seconds` with the same literal default, and both services'
+is read with `ast`, and docker-compose.yml as YAML. Pinned: the three Settings classes
+declare `execution_timeout_seconds` with the same literal default, and the services'
 base compose environment blocks pass it as exactly `${EXECUTION_TIMEOUT_SECONDS:-N}`
 with that same N. Limits: a default computed by an expression, or set through `Field`,
 is refused as unreadable rather than evaluated; the override file and `.env` are not
@@ -30,7 +34,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIELD = "execution_timeout_seconds"
 VARIABLE = "EXECUTION_TIMEOUT_SECONDS"
-SERVICES = ("execution", "ai-orchestrator")
+SERVICES = ("execution", "ai-orchestrator", "inventory")
 
 
 def _settings_default(service: str) -> int:
@@ -59,13 +63,11 @@ def _compose_default(service: str) -> int:
     return int(match.group(1))
 
 
-def test_both_services_default_the_configure_bound_alike():
+def test_every_service_defaults_the_configure_bound_alike():
     defaults = {service: _settings_default(service) for service in SERVICES}
-    assert defaults["execution"] == defaults["ai-orchestrator"], defaults
+    assert len(set(defaults.values())) == 1, defaults
 
 
-def test_both_services_read_the_same_variable_with_the_same_compose_default():
+def test_every_service_reads_the_same_variable_with_the_same_compose_default():
     defaults = {service: _compose_default(service) for service in SERVICES}
-    assert defaults["execution"] == defaults["ai-orchestrator"] == _settings_default("execution"), (
-        defaults
-    )
+    assert set(defaults.values()) == {_settings_default("execution")}, defaults

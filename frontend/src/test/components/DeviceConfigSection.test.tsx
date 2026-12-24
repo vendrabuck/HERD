@@ -453,6 +453,26 @@ describe("DeviceConfigSection", () => {
       );
     });
 
+    it.each([
+      ["timeout", "timed out after 30s", "Apply failed: timed out after 30s"],
+      [
+        "unknown",
+        "it is not known whether the configuration was applied",
+        "Apply not confirmed: it is not known whether the configuration was applied",
+      ],
+    ])("never says Applied for an apply that ended %s", async (status, error, text) => {
+      oneVersion();
+      server.use(
+        http.post(`${VERSION_URL}/apply`, () =>
+          HttpResponse.json({ version_id: "ver-1", run_id: null, status, error }),
+        ),
+      );
+      const { user, dialog } = await openApplyDialog();
+      await user.click(within(dialog).getByRole("button", { name: "Apply now" }));
+      await waitFor(() => expect(toastError).toHaveBeenCalledWith(text));
+      expect(toastSuccess).not.toHaveBeenCalled();
+    });
+
     it("shows the driver gate's sentence when Apply now is refused with 409", async () => {
       oneVersion();
       server.use(

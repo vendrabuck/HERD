@@ -538,3 +538,58 @@ async def test_a_device_the_topology_names_cannot_leave_a_pending_reservation(
             await admin_client.delete(f"/reservations/{reservation_id}")
         if topology_id is not None:
             await delete_topology_checked(admin_client, topology_id)
+
+
+async def test_a_device_added_again_joined_after_the_version_that_draws_it(
+    admin_client, fresh_devices
+):
+    """RES-VIEW-11 and TOPO-UIFORK-17 (issue #2320), across the two services: live edit
+    compares the time a device joined, stored by reservations, with the time a fork
+    version was saved, stored by cabling. A device booked before the fork joined before
+    its version. One removed and added again, with no wire to release, joined after it,
+    although that version, still the last one, draws the device and the draft does not."""
+    dut_a, dut_b = (d["id"] for d in await fresh_devices(2))
+    topology_id = reservation_id = None
+
+    def when(value: str) -> datetime:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+    async def read() -> tuple[dict, dict]:
+        reservation = await admin_client.get(f"/reservations/{reservation_id}")
+        fork = await admin_client.get(f"/reservations/{reservation_id}/fork")
+        assert (reservation.status_code, fork.status_code) == (200, 200), fork.text
+        joined = {d: when(at) for d, at in reservation.json()["device_added_at"].items()}
+        return joined, fork.json()
+
+    def drawn(canvas: dict) -> set[str]:
+        return {n["data"]["device"]["id"] for n in canvas["nodes"]}
+
+    try:
+        topology_id = await _create_topology(admin_client, _canvas([dut_a, dut_b], []))
+        reservation_id = (await _reserve(admin_client, [dut_a, dut_b], topology_id))["id"]
+        assert await _poll_active(admin_client, reservation_id), "reservation never activated"
+        joined, fork = await read()
+        saved = fork["versions"][0]
+        assert set(joined) == {dut_a, dut_b}
+        assert max(joined.values()) <= when(saved["created_at"])
+
+        for device_ids in ([dut_a], [dut_a, dut_b]):
+            resp = await admin_client.patch(
+                f"/reservations/{reservation_id}", json={"device_ids": device_ids}
+            )
+            assert resp.status_code == 200, resp.text
+
+        again, fork = await read()
+        assert [v["id"] for v in fork["versions"]] == [saved["id"]]
+        version = await admin_client.get(
+            f"/reservations/{reservation_id}/fork/versions/{saved['id']}"
+        )
+        assert drawn(version.json()["canvas_data"]) == {dut_a, dut_b}
+        assert drawn(fork["canvas_data"]) == {dut_a}
+        assert again[dut_a] == joined[dut_a]
+        assert again[dut_b] > when(saved["created_at"])
+    finally:
+        if reservation_id is not None:
+            await admin_client.delete(f"/reservations/{reservation_id}")
+        if topology_id is not None:
+            await delete_topology_checked(admin_client, topology_id)

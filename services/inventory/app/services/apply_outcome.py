@@ -25,12 +25,16 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
+import httpx
+from herd_common.configure_runs import CONFIGURE_NOT_STARTED_ERRORS
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 from herd_common.upstream_body import UpstreamBodyUnusable, is_uuid_text, read_json_body
-from sqlalchemy import update
+from sqlalchemy import or_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.models.device import Device
 from app.models.device_config_version import DeviceConfigVersion
 
@@ -39,6 +43,43 @@ logger = logging.getLogger(__name__)
 # Pinned (issues #720, #1094): tests match on these exact strings.
 MALFORMED_ANSWER_ERROR = "execution returned malformed JSON"
 NON_SUCCESS_ERROR = "execution returned non-success status"
+
+# The `error` of an apply whose outcome HERD does not know (issue #2296, CFG-APPLY-7): the
+# request may have reached execution, and nothing said how the run ended.
+OUTCOME_NOT_KNOWN_ERROR = (
+    "it is not known whether the configuration was applied ({why}); check the device before "
+    "applying again"
+)
+
+# The httpx errors raised before the request can have reached execution, so nothing was
+# applied. After any other one a run may have started.
+NOT_SENT_ERRORS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    httpx.UnsupportedProtocol,
+)
+
+# Execution answers when the run has ended. Beside the driver call it reads the caller's
+# grant (5 seconds), the device, and the template (10 each) and may install the driver's
+# dependencies (60). A download of the package can outlast this; the outcome is then not
+# known yet, never a failure.
+EXECUTE_ANSWER_MARGIN_SECONDS = 90
+
+# Allowed between the clocks of inventory and execution.
+CLOCK_ALLOWANCE_SECONDS = 30
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def execute_timeout() -> httpx.Timeout:
+    """How long both apply paths wait for execution (issue #2296)."""
+    return httpx.Timeout(
+        15.0, read=settings.execution_timeout_seconds + EXECUTE_ANSWER_MARGIN_SECONDS
+    )
+
 
 # A stored config nested deeper than the request bound (INV-COL-7) is refused by every
 # route that answers, compares, copies, or applies the config body, and by the
@@ -82,13 +123,14 @@ class ApplyOutcome:
     `succeeded` is the one success rule. `run_status` is the run's own status in
     lower case when execution named one (`success`, `failed`, `timeout`), else
     `failed`. `run_id` is null when the answer named none or named a non-UUID.
-    `error` is null on success.
+    `error` is null on success. `started_at` is the run's, null when not given.
     """
 
     succeeded: bool
     run_status: str
     run_id: uuid.UUID | None
     error: str | None
+    started_at: datetime | None = None
 
     @property
     def job_status(self) -> str:
@@ -98,6 +140,28 @@ class ApplyOutcome:
 
 def _parse_run_id(value: object) -> uuid.UUID | None:
     return uuid.UUID(value) if is_uuid_text(value) else None
+
+
+def _parse_started_at(value: object) -> datetime | None:
+    try:
+        started = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+    if started is not None and started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    return started
+
+
+def not_started(resp) -> bool:
+    """Whether execution answered that it did not start this configure and that the same
+    one may be sent again: the device is held by another one, or it came too late."""
+    if resp.status_code != 409:
+        return False
+    try:
+        detail = read_json_body(resp, expect=dict).get("detail")
+    except UpstreamBodyUnusable:
+        return False
+    return isinstance(detail, dict) and detail.get("error") in CONFIGURE_NOT_STARTED_ERRORS
 
 
 def judge_success_answer(resp) -> ApplyOutcome:
@@ -113,7 +177,8 @@ def judge_success_answer(resp) -> ApplyOutcome:
         return ApplyOutcome(False, "failed", run_id, NON_SUCCESS_ERROR)
     run_status = raw_status.lower()
     if run_status == "success":
-        return ApplyOutcome(True, "success", run_id, None)
+        started_at = _parse_started_at(data.get("started_at"))
+        return ApplyOutcome(True, "success", run_id, None, started_at)
     error = data.get("error")
     return ApplyOutcome(
         False, run_status, run_id, error if isinstance(error, str) and error else NON_SUCCESS_ERROR
@@ -121,13 +186,34 @@ def judge_success_answer(resp) -> ApplyOutcome:
 
 
 async def move_current_config_pointer(
-    db: AsyncSession, device_id: uuid.UUID, version_id: uuid.UUID
+    db: AsyncSession,
+    device_id: uuid.UUID,
+    version_id: uuid.UUID,
+    applied_at: datetime | None = None,
 ) -> None:
-    """Point the device at the version it now has applied. The caller commits."""
+    """Point the device at the version it now has applied. The caller commits.
+
+    `applied_at` is when the run started (now when execution did not say). Real configures
+    of a device never overlap (CFG-EXEC-22), so that order is the device's own, and an
+    outcome recorded late leaves the pointer of a newer apply where it is (issue #2296).
+    Two runs are compared by the one clock that wrote both times, execution's, so a time
+    within the allowance is stored as it is: cut to inventory's clock, the newer of two
+    could come before the older. A time further ahead is cut, since it would hold the
+    pointer until then, against every apply that succeeds meanwhile.
+    """
+    now = _utc_now()
+    latest = now + timedelta(seconds=CLOCK_ALLOWANCE_SECONDS)
+    applied_at = min((applied_at or now).astimezone(timezone.utc), latest)
     await db.execute(
         update(Device)
-        .where(Device.id == device_id)
-        .values(current_config_version_id=version_id)
+        .where(
+            Device.id == device_id,
+            or_(
+                Device.current_config_applied_at.is_(None),
+                Device.current_config_applied_at <= applied_at,
+            ),
+        )
+        .values(current_config_version_id=version_id, current_config_applied_at=applied_at)
         .execution_options(synchronize_session=False)
     )
 

@@ -58,11 +58,12 @@ reservation ownership) are numbered rules in section 8.
 | Concept | Meaning | Owner | Stored in |
 |---|---|---|---|
 | Config version | One numbered snapshot of a device's configuration: the config object, the connection type it was validated against, a free-text description, the author, an optional `restored_from_id`, and the id of the last run that applied it | inventory | `device_config_versions` (`DeviceConfigVersion` in `services/inventory/app/models/device_config_version.py`); `last_apply_run_id` is a bare execution id, no foreign key |
-| Current config pointer | `devices.current_config_version_id`, the version a successful apply last pushed for real, immediate or scheduled (a dry run never moves it); the config-version list answers it (CFG-VER-17) | inventory | `devices` |
+| Current config pointer | `devices.current_config_version_id`, the version a successful apply last pushed for real, immediate or scheduled (a dry run never moves it), beside `current_config_applied_at`, when that run started (CFG-APPLY-6); the config-version list answers it (CFG-VER-17) | inventory | `devices` |
 | Config schema registry | HERD's own JSON Schema for the `configure` input of three connection types | common | `CONFIG_SCHEMAS` in `services/common/herd_common/device_config.py` |
 | Published config schema | A schema a driver returns from its `config_schema()` classmethod, preferred over the registry | execution (captured), inventory (proxied) | `driver_cache.config_schema_json` (`DriverCache` in `services/execution/app/models/driver_cache.py`) |
 | Apply job | A scheduled push of one version to its device, optionally a dry run and optionally tied to a reservation | inventory | `device_config_apply_jobs` (`DeviceConfigApplyJob` in `services/inventory/app/models/device_config_apply_job.py`); `reservation_id` and `run_id` are bare ids of other services |
 | Execution run | One driver method call: device, driver and its SHA256, action, acting user, optional reservation, input, output, error, timing, status | execution | `execution_runs` (`ExecutionRun`); `device_id`, `driver_id`, `reservation_id`, `user_id` are bare ids |
+| Configure lease | The one real `configure` run a device is held for, and until when at most (CFG-EXEC-22) | execution | `configure_leases` (`ConfigureLease`), one row per device while it is held |
 | Command transcript | The per-command rows a driver records during one run | execution | `execution_command_log` (`ExecutionCommand`), cascading with its run |
 | Driver cache | The extracted package, its metadata, and its published schema, one row per driver, valid for one SHA256 | execution | `driver_cache` plus the directory under `DRIVER_CACHE_PATH` |
 | Driver metadata | `driver_metadata.json` capability flags; `supports_dry_run` matters here | execution | `driver_cache.metadata_json` |
@@ -78,10 +79,13 @@ no status.
 Apply job:
 
 - `pending`: waiting for its time or its turn (CFG-SCHED-2), re-queued by the stale
-  sweep, or put back because a fire-time check was not answered (CFG-STATE-9).
-- `running`: claimed by a scheduler and being fired.
+  sweep, put back because a fire-time check was not answered (CFG-STATE-9), or put back
+  because execution did not start its run (CFG-STATE-10).
+- `running`: claimed by a scheduler and being fired, or its run may still be going
+  (CFG-STATE-10).
 - `success`: execution answered a run whose status is `SUCCESS`.
-- `failed`: anything else went wrong.
+- `failed`: anything else went wrong, or how the run ended will never be known, which its
+  `error` then says (CFG-STATE-10).
 - `skipped`: the job's reservation was not active, its creator no longer had authority, or
   one of the two could not be checked within the bound (CFG-SCHED-11).
 - `cancelled`: cancelled by its creator or an admin while pending.
@@ -100,10 +104,11 @@ write their own runs, `provisioning-and-wiring.md` and `dynamic-resources.md`):
 | (none) | job `pending` | `POST /devices/{id}/config-versions/{vid}/schedule`; `POST /apply-jobs/{id}/confirm` (a new row) | CFG-JOB-1 to CFG-JOB-7; CFG-JOB-11 | nothing | CFG-STATE-1 |
 | job `pending` | job `running` | the apply scheduler (`fire_job`) | conditional update on `pending` and on the job's turn (CFG-SCHED-2) | nothing | CFG-STATE-2 |
 | job `pending` | job `cancelled` | `DELETE /apply-jobs/{id}` | creator or admin; conditional update on `pending` | nothing | CFG-STATE-3, CFG-STATE-4 |
-| job `running` | job `pending` | the stale sweep | `fired_at` null and claimed (`claimed_at`) over 300 seconds ago | nothing | CFG-STATE-5 |
+| job `running` | job `pending` | the stale sweep | `fired_at` null, the claim (`claimed_at`) stale, and execution has no run of it | nothing | CFG-STATE-5 |
+| job `running` | job `pending` | the apply scheduler | execution answered that it did not start the run; conditional update on `running` and this claim's `claimed_at` | nothing | CFG-STATE-10 |
 | job `running` | job `pending` | the apply scheduler | a fire-time check was not answered, within the bound; conditional update on `running` and this claim's `claimed_at` | nothing | CFG-STATE-9 |
 | job `running` | job `skipped` | the apply scheduler | reservation not active, creator not authorized, or either not answered within the bound; conditional update on `fired_at` null and on `running` with this claim's `claimed_at` | nothing | CFG-STATE-6, CFG-STATE-7 |
-| job `running` | job `success` or `failed` | the apply scheduler | the execute outcome; conditional update on `fired_at` null and on `running` with this claim's `claimed_at` | nothing | CFG-STATE-7 |
+| job `running` | job `success` or `failed` | the apply scheduler | the execute outcome; conditional update on `fired_at` null and on `running` with this claim's `claimed_at` | nothing | CFG-STATE-7, CFG-STATE-10 |
 | job `pending` (re-queued by the stale sweep while this claim was firing it, held by no claim since) | job `skipped`, `success`, or `failed` | the apply scheduler | the same write as the two rows above; conditional update on `fired_at` null and on `pending` with `claimed_at` null | nothing | CFG-STATE-7 |
 | job `running` | job `failed` | the scheduler loop after `fire_job` raised | conditional update on `running` and this claim's `claimed_at` | nothing | CFG-STATE-8 |
 | (none) | run `PENDING` | `run_driver_action` | the action gate passed | nothing | CFG-RUNSTATE-1 |
@@ -150,18 +155,28 @@ or `RUNNING`.
   guard as the claim (CFG-STATE-2), so exactly one of the two wins. A cancel that loses
   (the claim committed after the cancel read the row) changes nothing and answers 409
   `Job is '<status>', not cancellable` with the status it finds; a claim that loses
-  fires nothing. A 204 therefore means no claim fires the job after it; an execute call
-  already out for a claim the stale sweep re-queued is not stopped (CFG-STATE-7). \
+  fires nothing. A 204 therefore means the job's configuration is not sent after it, by a
+  scheduler that was paused under an earlier claim either: such a claim checks that it
+  still holds the job before it sends (CFG-STATE-7), and a send that leaves after that
+  check is one execution no longer starts (CFG-EXEC-23, issue #2301). \
   Enforced in: `services/inventory/app/routers/apply_jobs.py` (`cancel_apply_job`); `services/inventory/app/services/apply_scheduler.py` (`fire_job`) \
   Pinned by: `services/inventory/tests/test_device_configs.py` (`test_cancel_loses_to_a_claim_that_committed_after_its_read`, `test_cancelled_job_is_never_fired_by_a_later_claim`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_cancel_holds_the_row_first_claim_fires_nothing`, `test_claim_holds_the_row_first_cancel_answers_409`)
 - **CFG-STATE-5.** The claim writes `claimed_at`. Each scheduler tick first returns to
   `pending`, with `claimed_at` cleared, every `running` job whose `fired_at` is null and
-  whose `claimed_at` is more than `STALE_RUNNING_AFTER_SECONDS` (300) in the past. The
+  whose claim is stale, unless execution knows its run or could not be asked about it
+  (CFG-STATE-10). A claim is stale after `stale_running_after()` seconds: the 60 a claim
+  may start its run in (`START_WITHIN_SECONDS`, CFG-SCHED-8), the longest a configure run
+  may take (`herd_common.configure_runs.configure_run_bound_seconds`:
+  `EXECUTION_TIMEOUT_SECONDS` plus 260), and 30 for the difference between the clocks of
+  inventory and execution, 380 by default. So nothing a stale claim sent can still start
+  or still be running, and a job re-queued here was never run (one claimed by an inventory,
+  or sent to an execution, of a release before this rule may have been: its run has an id
+  of its own, so it is not found and the configuration is sent again). The
   age is measured from the claim, so a job claimed late (a backlog or an outage) is not
   re-queued while its claimer is still firing it; a job claimed before the column
   existed (inventory migration 0024) has it null and is measured from `scheduled_for`. \
-  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_resweep_stale_running`, `STALE_RUNNING_AFTER_SECONDS`, `fire_job`); `services/inventory/app/models/device_config_apply_job.py` (`DeviceConfigApplyJob`); `services/inventory/migrations/versions/0024_apply_job_claimed_at.py` (`upgrade`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_resweep_stale_running_requeues`, `test_resweep_leaves_fresh_running_alone`, `test_resweep_leaves_terminal_jobs_alone`, `test_claim_records_claimed_at`, `test_sweep_does_not_requeue_a_late_claimed_job_still_firing`, `test_sweep_requeues_a_job_claimed_past_the_threshold_and_clears_the_claim`, `test_sweep_leaves_a_recent_claim_alone_whatever_its_scheduled_time`, `test_sweep_requeues_only_running_jobs_that_never_finished`)
+  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_resweep_stale_running`, `stale_running_after`, `START_WITHIN_SECONDS`, `fire_job`); `services/inventory/app/services/apply_outcome.py` (`CLOCK_ALLOWANCE_SECONDS`); `services/inventory/app/models/device_config_apply_job.py` (`DeviceConfigApplyJob`); `services/inventory/migrations/versions/0024_apply_job_claimed_at.py` (`upgrade`) \
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_resweep_stale_running_requeues`, `test_resweep_leaves_fresh_running_alone`, `test_resweep_leaves_terminal_jobs_alone`, `test_claim_records_claimed_at`, `test_sweep_does_not_requeue_a_late_claimed_job_still_firing`, `test_sweep_requeues_a_job_claimed_past_the_threshold_and_clears_the_claim`, `test_sweep_leaves_a_recent_claim_alone_whatever_its_scheduled_time`, `test_sweep_requeues_only_running_jobs_that_never_finished`); `services/inventory/tests/test_apply_outcome_settled.py` (`test_the_wait_and_the_stale_threshold_follow_executions_own_bound`, `test_a_send_that_never_arrived_is_sent_again_once_it_can_no_longer_start`)
 - **CFG-STATE-6.** A claimed job becomes `skipped`, with its reason in `error` and
   `fired_at` set, when its reservation is not active (CFG-SCHED-5), when its creator
   fails the fire-time authority check (CFG-SCHED-6), or when either was not answered
@@ -174,28 +189,23 @@ or `RUNNING`.
   and `fired_at` written together. This write, and the `skipped` write of CFG-STATE-6,
   is one update conditional on `fired_at` being null and on either `status =
   'running'` with the `claimed_at` the claim wrote, or `status = 'pending'` with
-  `claimed_at` null. The second is the row the stale sweep (CFG-STATE-5) writes when it
-  re-queues a job whose fire is still out past 300 seconds and no claim holds it since
-  (nobody claimed it, or a claim that did put it back without sending anything,
-  CFG-STATE-9): the outcome is stored in full (the job row, the version's
-  `last_apply_run_id`, the device's current config pointer, CFG-SCHED-10), so the next
-  tick finds the job finished and does not fire it again. When the write changes no row
-  (another scheduler claimed the job since, or it already has an outcome), nothing of
-  the outcome is stored: the job row, the run id, and the pointer are left to the claim
-  that holds the job. What remains: a job another scheduler claims after the sweep
-  re-queued it, while the first execute call is still out, is applied once per claim,
-  and only the last claim's outcome is stored. That takes a second inventory process
-  (one process sweeps only between its batches, never while its own fire is out) and a
-  fire still out 300 seconds after its claim (the execute call's timeout is 30 seconds
-  per network operation, the reservation check's 5); each further claim needs the one
-  before it to be 300 seconds old again with nothing stored, so a fire that stays out
-  for T seconds lets the job be claimed again at most T / 300 times. A cancel answered
-  204 on the re-queued job does not stop the execute already out (CFG-STATE-4); the
-  job stays `cancelled` and that execute's outcome is not stored. The "version gone"
+  `claimed_at` null. The second is the row of a job the stale sweep (CFG-STATE-5)
+  re-queued and no claim holds since (nobody claimed it, or a claim that did put it back
+  without sending anything, CFG-STATE-9): the outcome is stored in full (the job row, the
+  version's `last_apply_run_id`, the device's current config pointer, CFG-SCHED-10), so
+  the next tick finds the job finished and does not fire it again. When the write changes
+  no row (another scheduler claimed the job since, or it already has an outcome), nothing
+  of the outcome is stored: the job row, the run id, and the pointer are left to the claim
+  that holds the job. Immediately before the send, after every check of CFG-SCHED-4, the
+  claim reads that it still holds its job (`running` under its `claimed_at`); when it does
+  not, it sends nothing and writes nothing (issue #2301). So a scheduler paused for longer
+  than a claim lasts does not send a configuration that was sent, or cancelled, since. A
+  pause between that read and the send is not seen by it; execution then refuses the send
+  as too late (CFG-EXEC-23). The "version gone"
   exit leaves no job row to write on a database that enforces the foreign key: a
   version's apply jobs are deleted with it (`ON DELETE CASCADE`). \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`fire_job`, `_finish`, `_finishable_by_this_claim`, `_post_internal_execute`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_success`, `test_fire_job_failed_when_execution_returns_500`, `test_fire_job_fails_when_version_was_deleted`, `test_fire_job_fails_when_driver_cannot_configure`, `test_each_job_status_write_moves_only_the_status_it_moves_from`, `test_a_terminal_write_for_a_job_no_longer_this_claims_stores_nothing`, `test_each_exit_without_a_reclaim_stores_its_outcome`, `test_a_job_the_sweep_requeued_during_its_execute_keeps_this_claims_outcome`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_a_job_the_sweep_requeued_during_its_execute_stores_the_outcome_once`, `test_a_job_reclaimed_during_its_execute_stores_nothing_of_the_first_outcome`)
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_success`, `test_fire_job_failed_when_execution_returns_500`, `test_fire_job_fails_when_version_was_deleted`, `test_fire_job_fails_when_driver_cannot_configure`, `test_each_job_status_write_moves_only_the_status_it_moves_from`, `test_a_terminal_write_for_a_job_no_longer_this_claims_stores_nothing`, `test_each_exit_without_a_reclaim_stores_its_outcome`, `test_a_job_the_sweep_requeued_during_its_execute_keeps_this_claims_outcome`); `services/inventory/tests/test_apply_job_put_back_live_pg.py` (`test_a_scheduler_that_paused_before_its_send_sends_only_under_its_claim`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_a_job_the_sweep_requeued_during_its_execute_stores_the_outcome_once`, `test_a_job_reclaimed_during_its_execute_stores_nothing_of_the_first_outcome`)
 - **CFG-STATE-8.** When `fire_job` raises, the loop closes that job's session (which
   rolls it back), then marks the job `failed` with `scheduler crash` and `fired_at` from
   a fresh session, with one update conditional on `status = 'running'` and on the
@@ -207,30 +217,48 @@ or `RUNNING`.
   and holds back the later applies of its device meanwhile (CFG-SCHED-2); `cancelled`, `success`,
   `failed`, and `skipped` are never changed, so a cancel answered 204 stays
   `cancelled`, CFG-STATE-4), and a job another scheduler claimed since is not touched.
-  A job whose execute call had answered keeps that answer when its terminal write was
-  stored before the crash (committed, including a commit whose acknowledgement was
-  lost); when the crash came before that write was stored (the terminal write or its
-  commit failed with nothing stored, a refused pointer move included), the job is
-  recorded `failed` with `scheduler crash`, although execution may have run the
-  configuration. A job the stale sweep re-queued during its fire is not `running`
-  under this claim, so a crash after its execute answered leaves it `pending` (the
-  terminal write, if it was made, was rolled back with the session), and the next tick
-  fires it again. \
+  A crash after execution answered is not recorded this way (issue #2296): execution knows
+  how the run ended, or that it started none, so when that cannot be stored (the terminal
+  write, a pointer move, the return to `pending`, or their commit failed) the error is logged, the job stays `running`, and CFG-STATE-10 reads the outcome
+  from the run again. A commit whose acknowledgement was lost keeps what it stored. \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_fire_jobs`, `_mark_failed_in_fresh_session`, `_held_by_this_claim`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_run_scheduler_loop_recovers_when_fire_job_crashes`, `test_mark_failed_in_fresh_session_records_failure`, `test_mark_failed_in_fresh_session_swallows_session_error`, `test_mark_failed_in_fresh_session_writes_only_the_named_job`, `test_each_job_status_write_moves_only_the_status_it_moves_from`, `test_a_job_cancelled_between_the_listing_and_a_claim_that_raises_stays_cancelled`, `test_a_batch_whose_first_job_raises_still_claims_and_fires_the_next`, `test_a_terminal_write_refused_at_its_flush_is_recorded_as_a_crash`); `services/inventory/tests/test_device_configs.py` (`test_a_cancel_answered_204_stays_cancelled_when_the_claim_then_raises`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_a_claim_that_fails_mid_batch_leaves_the_other_jobs_fired`, `test_a_first_claim_that_fails_holding_the_row_locks_stalls_nothing`); `services/inventory/tests/test_apply_job_put_back_live_pg.py` (`test_a_later_apply_waits_for_one_whose_claim_the_database_refused`)
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_run_scheduler_loop_recovers_when_fire_job_crashes`, `test_mark_failed_in_fresh_session_records_failure`, `test_mark_failed_in_fresh_session_swallows_session_error`, `test_mark_failed_in_fresh_session_writes_only_the_named_job`, `test_each_job_status_write_moves_only_the_status_it_moves_from`, `test_a_job_cancelled_between_the_listing_and_a_claim_that_raises_stays_cancelled`, `test_a_batch_whose_first_job_raises_still_claims_and_fires_the_next`, `test_a_terminal_write_refused_at_its_flush_leaves_the_job_to_be_settled`); `services/inventory/tests/test_device_configs.py` (`test_a_cancel_answered_204_stays_cancelled_when_the_claim_then_raises`); `services/inventory/tests/test_config_apply_races_live_pg.py` (`test_a_claim_that_fails_mid_batch_leaves_the_other_jobs_fired`, `test_a_first_claim_that_fails_holding_the_row_locks_stalls_nothing`); `services/inventory/tests/test_apply_job_put_back_live_pg.py` (`test_a_later_apply_waits_for_one_whose_claim_the_database_refused`)
 - **CFG-STATE-9.** A claimed job whose reservation or creator could not be checked goes
   back to `pending` while the bound of CFG-SCHED-11 lasts: one update conditional on
   `status = 'running'` and on this claim's `claimed_at` clears `claimed_at` and writes
   `check_unanswered_at` (this claim's time) and, the first time, `check_unanswered_since`
   (inventory migration 0027; both null for a job whose checks were always answered). It
   writes no `error` and no `fired_at`. Only the two checks before the call to execution
-  lead here, so this claim has sent nothing (an earlier claim the stale sweep took back
-  may have, CFG-STATE-7), and the next claim is an ordinary one (CFG-STATE-2). A job put back can be cancelled like any `pending` job; a cancel that
+  lead here, so this claim has sent nothing, and the next claim is an ordinary one (CFG-STATE-2). A job put back can be cancelled like any `pending` job; a cancel that
   arrives during a try finds it `running` and answers its 409 (CFG-STATE-4). When the
   update changes no row (the stale sweep re-queued the job, and perhaps another
   scheduler claimed it), the job is left as it is. \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_put_back`, `fire_job`); `services/inventory/app/models/device_config_apply_job.py` (`DeviceConfigApplyJob`); `services/inventory/migrations/versions/0027_apply_job_check_unanswered.py` (`upgrade`) \
   Pinned by: `services/inventory/tests/test_apply_scheduler_unanswered_checks.py` (`test_a_job_whose_check_is_not_answered_waits_and_then_fires_once`, `test_a_waiting_job_can_be_cancelled_and_then_never_fires`); `services/inventory/tests/test_apply_scheduler.py` (`test_each_job_status_write_moves_only_the_status_it_moves_from`, `test_fire_job_puts_the_job_back_when_the_authority_check_is_unreachable`); `services/inventory/tests/test_apply_job_put_back_live_pg.py` (`test_two_schedulers_put_a_job_back_and_then_fire_it_once`, `test_a_cancel_that_spans_a_claim_and_its_put_back_tells_the_truth`, `test_a_claim_another_scheduler_took_over_puts_nothing_back`)
+- **CFG-STATE-10.** A job whose run may still be going, or ended unheard, stays `running`
+  and is never recorded by a guess (issue #2296). That is a send with no answer (a read
+  timeout, a dropped connection; not one that never left inventory, CFG-APPLY-7), and an
+  answer of 500 or more for which execution does not say how the run ended when asked at
+  once. The run's id is one the claim chose (CFG-SCHED-8), so each tick, before the stale
+  sweep, asks execution how the run of every `running` job ended (`GET
+  /runs/{id}/internal`, internal token, 5 seconds; CFG-RUN-12):
+  a finished run is recorded as an answer would have been (CFG-STATE-7, CFG-SCHED-9,
+  CFG-SCHED-10); one still `PENDING` or `RUNNING` leaves the job as it is, until the claim
+  is stale, and then ends it `failed` with `it is not known whether the configuration was
+  applied (execution never finished the run); check the device before applying again`; a
+  404 (execution never had the run) leaves the job to the stale sweep, which sends it
+  again; an answer that is none of these leaves this job as it is, however old, and no
+  answer at all leaves every job not asked about yet as well. A stale job whose outcome is known and cannot be stored ends `failed` with
+  the same sentence and `its outcome could not be stored`. Until then the later applies of
+  the device wait (CFG-SCHED-2), and a cancel answers its 409. Another scheduler's job is
+  asked about like any other: both would record the same outcome, and one write stores it.
+  When execution answers that it did not start the run (`device_configure_in_progress`,
+  `configure_sent_too_late`), the job goes back to `pending`, if this claim still holds
+  it, with `claimed_at` cleared and nothing else written; it is tried at the next tick in
+  its turn, for as long as the device is busy, which one other configure can make it for
+  at most the bound of CFG-EXEC-22. \
+  Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_settle_sent_jobs`, `_read_run`, `_record_outcome`, `_requeue_not_started`, `_post_internal_execute`, `fire_job`); `services/inventory/app/services/apply_outcome.py` (`OUTCOME_NOT_KNOWN_ERROR`, `not_started`) \
+  Pinned by: `services/inventory/tests/test_apply_outcome_settled.py` (`test_a_job_ends_as_its_run_did_and_the_next_apply_waits_for_it`, `test_a_run_still_going_keeps_its_job_running_and_the_next_one_waiting`, `test_a_send_that_never_arrived_is_sent_again_once_it_can_no_longer_start`, `test_a_run_execution_never_finished_ends_its_job_as_not_known`, `test_a_job_waits_as_long_as_execution_does_not_say_how_its_run_ended`, `test_a_busy_device_keeps_the_job_in_its_turn`, `test_a_send_past_its_start_by_is_refused_and_tried_again`, `test_an_outcome_the_database_refused_is_read_from_the_run_again`, `test_a_refusal_the_database_would_not_record_is_never_a_failure`, `test_a_refusal_puts_back_only_the_job_its_own_claim_holds`, `test_a_run_that_cannot_be_read_holds_back_no_other_job`, `test_a_dry_run_is_settled_and_moves_no_pointer`); `services/inventory/tests/test_apply_scheduler_unanswered_checks.py` (`test_an_apply_execution_did_not_answer_is_never_repeated`)
 - **CFG-RUNSTATE-1.** `run_driver_action` writes the run row as `PENDING` only after the
   action gate (CFG-GATE-4) passed, and before it loads the driver. \
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `create_execution_run`) \
@@ -282,7 +310,7 @@ Inventory routes:
 | GET | `/devices/{id}/config-versions/{vid}` | any signed-in user (non-admins: visible devices only) | 200 | CFG-AUTH-1, CFG-AUTH-5, CFG-VER-7 |
 | POST | `/devices/{id}/config-versions` | admin, or a user with `manage` or an active reservation of the device | 201 | CFG-AUTH-3, CFG-AUTH-8, CFG-VER-1 to CFG-VER-5, CFG-VER-16, CFG-GATE-3 |
 | POST | `/devices/{id}/config-versions/{vid}/restore` | as create | 201 | CFG-AUTH-3, CFG-AUTH-8, CFG-VER-4, CFG-VER-9 to CFG-VER-13, CFG-VER-16 |
-| POST | `/devices/{id}/config-versions/{vid}/apply` | as create | 200 | CFG-AUTH-3, CFG-AUTH-8, CFG-GATE-2, CFG-APPLY-1 to CFG-APPLY-6 |
+| POST | `/devices/{id}/config-versions/{vid}/apply` | as create | 200 | CFG-AUTH-3, CFG-AUTH-8, CFG-GATE-2, CFG-APPLY-1 to CFG-APPLY-7 |
 | POST | `/devices/{id}/config-versions/{vid}/schedule` | as create | 201 | CFG-AUTH-3, CFG-AUTH-8, CFG-GATE-2, CFG-JOB-1 to CFG-JOB-7 |
 | GET | `/devices/{id}/apply-jobs` | any signed-in user (non-admins: visible devices only) | 200 | CFG-AUTH-5, CFG-JOB-8 |
 | GET | `/apply-jobs/{id}` | any signed-in user (non-admins: jobs of visible devices only) | 200 | CFG-AUTH-5, CFG-JOB-9 |
@@ -294,11 +322,11 @@ Execution routes:
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| POST | `/execute` | admin (any action); a user with a `manage` grant (`configure` only) | 201 | CFG-EXEC-1 to CFG-EXEC-5, CFG-EXEC-7 to CFG-EXEC-21, CFG-GATE-4, CFG-RUN-9 to CFG-RUN-11 |
+| POST | `/execute` | admin (any action); a user with a `manage` grant (`configure` only) | 201 | CFG-EXEC-1 to CFG-EXEC-5, CFG-EXEC-7 to CFG-EXEC-22, CFG-GATE-4, CFG-RUN-9 to CFG-RUN-11 |
 | GET | `/runs` | admin; a user, with the `reservation_id` of a reservation they own (runs on devices they may see) | 200 | CFG-RUN-1 to CFG-RUN-3, CFG-RUN-9, CFG-RUN-10 |
 | GET | `/runs/{id}` | admin | 200 | CFG-RUN-4, CFG-RUN-9, CFG-RUN-10 |
 | GET | `/runs/{id}/commands` | admin; a user who owns the run's reservation and may see the run's device | 200 | CFG-TX-5 |
-| POST | `/runs/{id}/retry` | admin | 200 | CFG-RUN-5 to CFG-RUN-7, CFG-RUN-9 to CFG-RUN-11, CFG-EXEC-19 to CFG-EXEC-21 |
+| POST | `/runs/{id}/retry` | admin | 200 | CFG-RUN-5 to CFG-RUN-7, CFG-RUN-9 to CFG-RUN-11, CFG-EXEC-19 to CFG-EXEC-22 |
 
 `GET /runs` takes `device_id`, `reservation_id`, `status`, `created_after`,
 `created_before`, `initiator` and `exclude_initiator` (each repeatable), `skip`
@@ -333,7 +361,8 @@ it (`operations-and-observability.md`, OPS-NATS-18 and OPS-NATS-19).
 | GET | `/devices/{id}/config-versions/latest/internal` (inventory) | `X-Internal-Token` | execution's wiring consumer, cabling's routing-intent validation | the highest-numbered version, `config` included | CFG-VER-14 |
 | GET | `/devices/{id}/apply-jobs/internal` (inventory) | `X-Internal-Token` | ai-orchestrator (purpose classification) | `{count, names}` | CFG-JOB-14 |
 | GET | `/drivers/{id}/config-schema?sha256&filename&connection_type` (execution) | `X-Internal-Token` | inventory (the schema proxy and config validation) | `{driver_id, sha256, has_schema, schema, source}` | CFG-SCHEMA-10, CFG-SCHEMA-14 |
-| POST | `/execute/internal` (execution) | `X-Internal-Token` | inventory's apply scheduler | the run | CFG-EXEC-6, CFG-EXEC-16, CFG-EXEC-18, CFG-GATE-4, CFG-RUN-9, CFG-RUN-11 |
+| POST | `/execute/internal` (execution) | `X-Internal-Token` | inventory's apply scheduler | the run | CFG-EXEC-6, CFG-EXEC-16, CFG-EXEC-18, CFG-EXEC-22, CFG-EXEC-23, CFG-GATE-4, CFG-RUN-9, CFG-RUN-11 |
+| GET | `/runs/{id}/internal` (execution) | `X-Internal-Token` | inventory's apply scheduler | `{id, status, error, started_at}` | CFG-RUN-12 |
 | POST | `/internal/validate-package` (execution) | `X-Internal-Token` | ai-orchestrator (recipe drafting) | the validation report | CFG-VAL-1 to CFG-VAL-9 |
 
 Execution's `POST /device-check` (an on-demand login, status, and logout of one device)
@@ -1106,20 +1135,21 @@ versions to the device immediately and sees whether the push worked.
 **Rules.**
 
 - **CFG-APPLY-1.** After the checks of CFG-AUTH-3 and CFG-GATE-2, inventory calls
-  execution `POST /execute` with the caller's own `Authorization` header and a 30 second
-  timeout, sending `device_id`, `action` `configure`, `user_id` (the caller), the
+  execution `POST /execute` with the caller's own `Authorization` header and the wait of
+  CFG-APPLY-7, sending `device_id`, `action` `configure`, `user_id` (the caller), the
   version's config as `method_kwargs`, and the version's id as `config_version_id` (the
   reference a retry reads the configuration back from, CFG-RUN-7); it sends no
   `dry_run` and no `reservation_id`. \
   Enforced in: `services/inventory/app/routers/device_configs.py` (`apply_config_version`) \
   Pinned by: `services/inventory/tests/test_device_configs.py` (`test_apply_calls_execution_with_method_kwargs`); `tests/e2e/test_device_config_apply_playwright.py` (`test_apply_now_answers_the_failed_run_and_records_it_on_the_version`)
 - **CFG-APPLY-2.** Every execution outcome answers 200
-  `{version_id, run_id, status, error}`: a transport error is `failed` with
-  `execution service unreachable (<ClassName>)`, and an execution status of 400 or more
+  `{version_id, run_id, status, error}`: a transport error before the request was sent is
+  `failed` with `execution service unreachable (<ClassName>)`, any other one and a status of
+  500 are `unknown` (CFG-APPLY-7), and any other execution status of 400 or more
   is `failed` with `execution answered HTTP <status>`, followed by `: <message>` only
   when the detail is an object carrying a non-empty string `message` (the structured
-  `driver_cannot_configure`, `device_has_no_driver`, and `device_field_data_withheld`
-  refusals). A plain string detail,
+  `driver_cannot_configure`, `device_has_no_driver`, `device_field_data_withheld`, and
+  `device_configure_in_progress` refusals). A plain string detail,
   a validation list, and a body that cannot be read (not JSON, nested past the decoder's
   recursion limit, or holding `NaN`, `Infinity`, or a lone surrogate, which no response
   can render again; issue #2033) are never relayed; the exception text
@@ -1158,9 +1188,32 @@ versions to the device immediately and sees whether the push worked.
   both paths: an immediate apply that succeeded and a scheduled job that succeeded and
   was not a dry run (CFG-SCHED-10). The config-version list answers it (CFG-VER-17);
   the latest-version internal read deliberately uses the highest number instead
-  (CFG-VER-7). \
-  Enforced in: `services/inventory/app/services/apply_outcome.py` (`move_current_config_pointer`); `services/inventory/app/routers/device_configs.py` (`apply_config_version`); `services/inventory/app/services/apply_scheduler.py` (`fire_job`) \
-  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_apply_success_flips_current_pointer`, `test_apply_failure_does_not_flip_current_pointer`); `services/inventory/tests/test_apply_scheduler.py` (`test_scheduled_apply_moves_pointer_only_on_a_real_success`)
+  (CFG-VER-7). The pointer follows the order of the runs, not of the writes: it moves only
+  when the run started at or after the one that set it (`devices.current_config_applied_at`,
+  execution's `started_at`, inventory's clock when an answer gives none; null, as on every
+  row from before inventory migration 0028, always moves). Both times are execution's, so
+  the order holds however its clock stands to inventory's within the 30 seconds they may
+  differ by (CFG-STATE-5), also for an outcome recorded late (issue #2296), as long as that
+  clock is not set back between the two (section 13). A time further ahead than those 30
+  seconds is stored as 30 seconds from now. So a clock that was ahead and is set back holds
+  the pointer for 30 seconds at most when it is then right, and for 60 when it is then 30
+  behind. \
+  Enforced in: `services/inventory/app/services/apply_outcome.py` (`move_current_config_pointer`, `CLOCK_ALLOWANCE_SECONDS`); `services/inventory/app/routers/device_configs.py` (`apply_config_version`); `services/inventory/app/services/apply_scheduler.py` (`fire_job`, `_record_outcome`) \
+  Pinned by: `services/inventory/tests/test_device_configs.py` (`test_apply_success_flips_current_pointer`, `test_apply_failure_does_not_flip_current_pointer`); `services/inventory/tests/test_apply_scheduler.py` (`test_scheduled_apply_moves_pointer_only_on_a_real_success`); `services/inventory/tests/test_apply_outcome_settled.py` (`test_an_outcome_learned_late_leaves_the_pointer_of_a_newer_apply`, `test_an_outcome_learned_late_is_ordered_whatever_executions_clock_says`, `test_a_start_time_ahead_of_the_clock_does_not_hold_the_pointer`)
+- **CFG-APPLY-7.** Both apply paths wait `EXECUTION_TIMEOUT_SECONDS`, the variable
+  execution bounds the driver call by, plus `EXECUTE_ANSWER_MARGIN_SECONDS` (90, which
+  covers execution's reads and an install of the driver's dependencies) for the answer,
+  120 seconds by default, and 15 to connect and to send (issue #2296). `failed` is said only when it
+  is known that nothing was applied or how the run ended, with one exception: a 2xx answer
+  that cannot be read is `failed` too (CFG-APPLY-3, CFG-SCHED-9). A connection that was refused or
+  not made in time (`NOT_SENT_ERRORS`) sent nothing. After any other transport error, and
+  after a 500, which says nothing about the run, the configuration may have been
+  applied: the immediate apply answers `status` `unknown`, `run_id` null, and `it is not
+  known whether the configuration was applied (<why>); check the device before applying
+  again`, moves no pointer, and nothing settles it later, since no row records an immediate
+  apply; a scheduled one is settled by CFG-STATE-10. \
+  Enforced in: `services/inventory/app/services/apply_outcome.py` (`execute_timeout`, `EXECUTE_ANSWER_MARGIN_SECONDS`, `NOT_SENT_ERRORS`, `OUTCOME_NOT_KNOWN_ERROR`); `services/inventory/app/routers/device_configs.py` (`apply_config_version`); `services/inventory/app/config.py` (`Settings`) \
+  Pinned by: `services/inventory/tests/test_router_edge_cases.py` (`test_an_apply_is_failed_only_when_nothing_was_applied`); `services/inventory/tests/test_apply_outcome_settled.py` (`test_the_wait_and_the_stale_threshold_follow_executions_own_bound`); `tests/unit/test_execution_timeout_parity.py` (`test_every_service_defaults_the_configure_bound_alike`, `test_every_service_reads_the_same_variable_with_the_same_compose_default`)
 
 **Out of scope.** What execution does with the call (8.8); the AI commit's own push to
 `POST /execute` (`ai-features.md`, AI-COMMIT-15).
@@ -1363,12 +1416,11 @@ re-checking at fire time that the job may still run.
   tick. A job that is not claimed stays as it is and is tried at a later tick. A dry run
   sends nothing to the device, so it neither waits for its turn nor is waited for. The
   order covers the jobs recorded at the claim: a schedule request whose own checks
-  outlast its `scheduled_for` can store a job after a later one was sent, and a claim
-  the stale sweep took back can still send its configuration (CFG-STATE-7). An immediate
+  outlast its `scheduled_for` can store a job after a later one was sent. An immediate
   apply has no turn: a scheduled apply that is still waiting is sent after it. Cancel
-  the waiting job first. The order is the order of sending: an apply that execution did
-  not answer in time is `failed` here and may still be running when the next is sent
-  (issue #2296). A tick lists its jobs in a session that ends before any claim, and
+  the waiting job first. The order of sending is the order on the device: a job whose run
+  may still be going is `running` (CFG-STATE-10), and execution starts no configure of a
+  device while another one runs (CFG-EXEC-22). A tick lists its jobs in a session that ends before any claim, and
   fires them one after another, each in a session of its own, so a job that raises (an
   aborted transaction, a dropped connection, row locks) never fails the claim of the
   next, or holds it up with a lock (issue #1834). \
@@ -1409,16 +1461,20 @@ re-checking at fire time that the job may still run.
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`fire_job`, `_finish`); `services/inventory/app/services/apply_outcome.py` (`stored_config_too_deep`, `STORED_CONFIG_TOO_DEEP_DETAIL`) \
   Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_fire_job_fails_when_version_was_deleted`, `test_fire_job_fails_a_version_stored_past_the_bound_without_calling_execution`)
 - **CFG-SCHED-8.** A job is fired with execution `POST /execute/internal`, the internal
-  token, and 30 seconds, sending `device_id`, `action` `configure`, `user_id` (the job's
+  token, and the wait of CFG-APPLY-7, sending `device_id`, `action` `configure`, `user_id` (the job's
   creator), the version's config as `method_kwargs`, `dry_run`, the job's
   `reservation_id` (null for a job tied to none), so the run carries the reservation and
   its owner can read the transcript (CFG-TX-5) and find the run in the reservation's run
-  list, and the job's version id as `config_version_id` (CFG-RUN-7). \
+  list, and the job's version id as `config_version_id` (CFG-RUN-7). It also sends `run_id`, the
+  id the run is written under, derived from the job and the claim's `claimed_at` so that the
+  run can be asked for without a stored id (CFG-STATE-10), and `start_by`, 60 seconds after
+  the claim, past which execution does not start the run (CFG-EXEC-23). \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_post_internal_execute`) \
-  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_post_internal_execute_sends_the_job_reservation_id`); `tests/e2e/test_device_config_apply_playwright.py` (`test_schedule_from_the_dialog_queues_a_job_the_scheduler_fires`, `test_dry_run_review_shows_the_transcript_and_confirm_queues_the_real_apply`)
+  Pinned by: `services/inventory/tests/test_apply_scheduler.py` (`test_post_internal_execute_sends_the_job_reservation_id`); `services/inventory/tests/test_apply_outcome_settled.py` (`test_each_claim_names_a_run_of_its_own`); `tests/e2e/test_device_config_apply_playwright.py` (`test_schedule_from_the_dialog_queues_a_job_the_scheduler_fires`, `test_dry_run_review_shows_the_transcript_and_confirm_queues_the_real_apply`)
 - **CFG-SCHED-9.** The job is `success` only for a 2xx JSON answer whose `status` is
-  `SUCCESS` in any case. Otherwise it is `failed` with
-  `execution service unreachable (<ClassName>)` (a transport error), the immediate
+  `SUCCESS` in any case. When how the run ended is not known, or execution did not start it, CFG-STATE-10 decides.
+  Otherwise it is `failed` with
+  `execution service unreachable (<ClassName>)` (the request was never sent, CFG-APPLY-7), the immediate
   apply's refusal text (400 or more, CFG-APPLY-2),
   `execution returned malformed JSON`, or the run's `error`, else
   `execution returned non-success status` (a missing or null status included). A run id
@@ -1449,9 +1505,9 @@ re-checking at fire time that the job may still run.
   answered at that try), with `fired_at` set. With 0 the first unanswered try ends it. A
   job that fired late keeps its `scheduled_for` beside its `fired_at`, and while it waits
   it reads `pending`. No dry run or confirmation expires: a job fires the version it names
-  whenever its turn comes and its checks pass. The call to execution is never repeated: a
-  transport error there ends the job `failed` (CFG-SCHED-9), since the call may have
-  reached the device. A job `skipped` before this rule keeps its row as it is. \
+  whenever its turn comes and its checks pass. A call to execution that may have started a
+  run is never repeated: only a job execution says it did not start, or has no run of once
+  the claim is stale, is sent again (CFG-STATE-10). A job `skipped` before this rule keeps its row as it is. \
   Enforced in: `services/inventory/app/services/apply_scheduler.py` (`_put_back`, `fire_job`, `RESERVATION_UNCHECKED_ERROR`, `CREATOR_UNCHECKED_ERROR`); `services/inventory/app/config.py` (`Settings`) \
   Pinned by: `services/inventory/tests/test_apply_scheduler_unanswered_checks.py` (`test_the_reasons_are_fixed_and_say_what_was_established`, `test_a_job_whose_check_is_not_answered_waits_and_then_fires_once`, `test_a_no_after_the_wait_skips_the_job_with_the_reason_the_service_gave`, `test_a_check_not_answered_within_the_bound_ends_the_job_with_that_reason`, `test_a_yes_after_the_bound_still_fires_the_job`, `test_a_bound_of_zero_keeps_no_job`, `test_without_an_internal_token_nobody_is_asked_and_the_job_waits`, `test_an_apply_execution_did_not_answer_is_never_repeated`, `test_an_apply_behind_one_that_ends_at_its_bound_has_its_own_wait`, `test_a_wait_outside_its_range_is_refused`, `test_a_wait_inside_its_range_is_taken`); `services/inventory/tests/test_apply_job_put_back_live_pg.py` (`test_two_schedulers_end_a_job_kept_past_the_bound_once`)
 
@@ -1787,6 +1843,40 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   BB-PROT-5). \
   Enforced in: `services/execution/app/services/execution_service.py` (`_assert_ports_unprotected`, `PROTECTED_PORTS_UNAVAILABLE_DETAIL`); `services/execution/app/services/wiring/upstream.py` (`fetch_protected_ports`, `ProtectedPortsUnavailable`) \
   Pinned by: `services/execution/tests/test_protected_port_manual.py` (`test_no_answer_from_cabling_is_503_with_nothing_run`, `test_a_removal_is_503_too_when_cabling_gives_no_answer`, `test_arguments_the_check_cannot_read_are_503_when_cabling_gives_no_answer`, `test_a_run_retry_is_503_when_cabling_gives_no_answer`)
+- **CFG-EXEC-22.** A device runs at most one real `configure` at a time, whoever sends it
+  (inventory's two apply paths, an AI commit, a manual execute, a run retry) and on
+  however many execution replicas (issue #2296). After the action gate and before the run
+  row, a `configure` that is not a dry run takes the device's row in `configure_leases`
+  (one upsert that takes a free or expired row; the holder is the run's id) or is refused
+  with 409 `{"error": "device_configure_in_progress", "message"}`, with no run row and no
+  driver load. The lease is removed when the run ends, however it ends, and when its row
+  could not be written. When the process dies, the request is cancelled (a driver call that
+  had begun runs on in its worker thread), the connection is lost while the lease is being
+  committed, or the database refuses the removal, the lease
+  ends at `held_until` and until then the refusal says another configuration is being
+  applied although none may be; nothing frees it sooner. `held_until` is
+  `configure_run_bound_seconds` after the lease was taken, `EXECUTION_TIMEOUT_SECONDS`
+  plus 260 (the download 120, the schema read 10, two installs 60 each, the child's start and kill 5, and 5 to spare), 290 seconds by default, never
+  extended. The driver call starts only while a whole call still ends inside the lease,
+  checked in the worker thread, and no database connection is held for its length;
+  otherwise the run is `FAILED` with `not sent to the device: preparing the driver took too long; apply the configuration again`. Nothing else reads
+  the table: a health poll, a device check, a wiring pass, a teardown, any other action,
+  and a dry run neither wait for a lease nor are refused by one. Not covered: an execution
+  process that stops between that last check and the start of the child, and what a device
+  still does after its driver call was killed at its timeout. \
+  Enforced in: `services/execution/app/services/configure_lease.py` (`device_lease`, `latest_start`, `start_by`, `CONFIGURE_IN_PROGRESS_DETAIL`, `CONFIGURE_LEASE_SPENT_ERROR`); `services/execution/app/services/execution_service.py` (`run_driver_action`, `_drive_run`); `services/execution/app/models/configure_lease.py` (`ConfigureLease`); `services/execution/migrations/versions/0034_configure_leases.py` (`upgrade`); `services/common/herd_common/configure_runs.py` (`configure_run_bound_seconds`, `CONFIGURE_PREPARATION_SECONDS`) \
+  Pinned by: `services/execution/tests/test_configure_lease.py` (`test_a_second_configure_of_a_busy_device_is_refused_before_anything`, `test_nothing_but_a_real_configure_meets_the_lease`, `test_the_device_is_free_when_the_run_ends`, `test_a_run_row_the_database_refused_leaves_the_device_free`, `test_a_cancelled_request_keeps_the_device_while_its_driver_call_runs`, `test_a_cancelled_holder_releases_nothing`, `test_a_lease_nobody_released_ends_at_its_bound`, `test_no_driver_call_starts_that_its_lease_could_not_cover`, `test_a_lease_covers_the_whole_bound_of_a_run`, `test_the_preparation_allowance_covers_its_parts`); `services/execution/tests/test_configure_lease_live_pg.py` (`test_of_many_contenders_exactly_one_configures_the_device`, `test_a_contender_that_meets_an_uncommitted_lease_waits_and_is_refused`, `test_a_release_frees_only_the_lease_of_its_own_run`, `test_no_connection_is_held_while_the_driver_call_runs`); `tests/integration/test_config_apply_flow.py` (`test_a_second_configure_of_a_busy_device_is_refused`)
+- **CFG-EXEC-23.** `POST /execute/internal` takes an optional `start_by`, a time with a
+  zone: a call decided after it, by execution's clock, is 409 `{"error":
+  "configure_sent_too_late", "message"}` with no run row, no lease, and no driver load, a
+  dry run too (issue #2301). It is judged after the device and template reads, and again by
+  the clock read that sets the lease's end. So a sender paused after its last look at its
+  claim, or an execution process paused before it took the lease, for however long, starts
+  nothing once that claim can be another's; a dry run, which takes no lease and changes no
+  device, is judged once. The clocks of inventory and execution
+  may differ by 30 seconds (CFG-STATE-5). `POST /execute` has no such field. \
+  Enforced in: `services/execution/app/schemas/execution.py` (`InternalExecuteRequest`); `services/execution/app/services/configure_lease.py` (`refuse_late`, `CONFIGURE_SENT_TOO_LATE_DETAIL`); `services/execution/app/services/execution_service.py` (`run_driver_action`) \
+  Pinned by: `services/execution/tests/test_configure_lease.py` (`test_a_send_past_its_start_by_starts_nothing`, `test_a_process_that_stopped_before_its_driver_call_starts_nothing`, `test_a_manual_execute_names_no_run_id`); `services/inventory/tests/test_apply_scheduler.py` (`test_post_internal_execute_sends_the_job_reservation_id`)
 
 **Out of scope.** The wiring consumer's driver calls (`provisioning-and-wiring.md`,
 WIRE-DRIVER-1 to WIRE-DRIVER-7) and the recipe calls (`dynamic-resources.md`); device
@@ -1984,6 +2074,14 @@ reservation can list the runs tagged with it.
   error, a driver's or a model's text, or a user id. \
   Enforced in: `services/execution/app/services/activity_events.py` (`INITIATOR_KINDS`, `activity_kind`, `stage_run_activity`); `services/execution/app/services/execution_service.py` (`create_execution_run`); `services/common/herd_common/activity.py` (`build_activity_event`, `ActivityKind`, `ACTIVITY_SUBJECT`) \
   Pinned by: `services/execution/tests/test_run_activity_events.py` (`test_every_initiator_of_the_constraint_is_classified`, `test_an_initiator_the_table_does_not_classify_writes_nothing`, `test_an_unclassified_initiator_leaves_no_run_pending_in_the_session`, `test_a_run_stages_one_event_exactly_when_its_initiator_is_counted`, `test_unknown_writes_no_run_and_no_event`, `test_a_configure_run_puts_none_of_its_configuration_in_the_event`, `test_occurred_at_is_the_one_clock_read_of_created_at`, `test_a_failed_commit_leaves_neither_the_run_nor_its_event`, `test_an_execute_stages_one_event`, `test_an_internal_execute_stages_one_scheduled_apply_event`, `test_a_retry_stages_one_retry_event_for_its_reservation`, `test_a_device_check_stages_no_event`); `services/execution/tests/test_health_poll_audit.py` (`test_poll_runs_are_audited_as_the_nil_user`); `services/execution/tests/test_recipe_step_audit.py` (`test_recipe_step_writes_one_run_matching_its_sandbox_call`); `services/execution/tests/test_run_initiator.py` (`test_every_run_writer_names_its_initiator`); `services/common/tests/test_activity.py` (`test_the_builder_writes_exactly_the_contract_keys`)
+- **CFG-RUN-12.** `POST /execute/internal` takes an optional `run_id`, the id the run row is
+  written under, and `GET /runs/{id}/internal` answers `{id, status, error, started_at}` of
+  a run to a caller with the internal token (500 and 403 as CFG-EXEC-6), or 404 `Execution
+  run not found` (issue #2296). So a service whose answer was lost asks how its run ended.
+  A caller that hangs up does not stop a run: it goes on and is recorded. `POST /execute`
+  takes no `run_id`. \
+  Enforced in: `services/execution/app/routers/executions.py` (`get_run_outcome_internal`, `internal_execute`); `services/execution/app/schemas/execution.py` (`InternalExecuteRequest`, `RunOutcomeResponse`) \
+  Pinned by: `services/execution/tests/test_configure_lease.py` (`test_a_run_is_written_and_found_under_the_id_its_sender_chose`, `test_the_outcome_read_needs_the_internal_token`, `test_a_manual_execute_names_no_run_id`)
 
 **Out of scope.** The wiring status and wiring retry routes, which are not run history
 (`provisioning-and-wiring.md`).
@@ -2104,8 +2202,10 @@ opened from the reservation assistant; clients `frontend/src/api/deviceConfig.ts
   Enforced in: `frontend/src/components/device-config/DeviceConfigSection.tsx` (`DeviceConfigSection`) \
   Pinned by: `frontend/src/test/components/DeviceConfigSection.test.tsx` (`keeps Compare disabled until exactly two versions are selected`)
 - **CFG-UI-4.** The Apply dialog applies now when its time is blank, showing
-  `Apply failed: <error>` for a `failed` answer and `Applied (run <first 8 characters>)`
-  otherwise, and schedules at the chosen local time when one is set. A refusal the server
+  `Apply failed: <error>` for an answer that is neither `success` nor `unknown`
+  (a run that ended `timeout` included), `Apply not confirmed: <error>` for `unknown`
+  (CFG-APPLY-7), and `Applied (run <first 8 characters>)` for `success` alone, and
+  schedules at the chosen local time when one is set. A refusal the server
   explains reaches the user in words, through the helpers in `frontend/src/lib/errors.ts`:
   the 409 `driver_cannot_configure` on Apply now or Schedule shows its `message` and the
   driver's name, a restore 409 shows its sentence and up to three blocking reservations,
@@ -2123,7 +2223,7 @@ opened from the reservation assistant; clients `frontend/src/api/deviceConfig.ts
   so the version may have been restored. Check the version list before trying again.`;
   after any failed Restore the version list is read again (issue #1813). \
   Enforced in: `frontend/src/components/device-config/DeviceConfigSection.tsx` (`DeviceConfigSection`, `CONFIG_RESTORE_ANSWER_LOST_TEXT`); `frontend/src/api/deviceConfig.ts` (`useRestoreDeviceConfigVersion`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`); `frontend/src/lib/errors.ts` (`configApplyErrorText`, `configRestoreErrorText`, `formatRestoreBlocked`); `frontend/src/lib/connectionSharing.ts` (`refusedByReservationLabel`) \
-  Pinned by: `frontend/src/test/components/DeviceConfigSection.test.tsx` (`applies now and shows the run id on success`, `shows the stored error for a failed apply answer`, `shows the driver gate's sentence when Apply now is refused with 409`, `shows the server's sentence when Apply now is refused with 403`, `schedules at the chosen time and sends it as ISO`, `shows the driver gate's sentence, not an object, when a schedule is refused`, `lists the blocking reservations when a restore is refused with 409, to a %s`, `shows the guard's sentence when a restore fails closed with 503`, `after %s it says the version may have been restored and reads the list again`, `a refusal (a 403 before the write) shows its text, not the lost-answer text, and reads the list again`, `shows a create refusal's string detail and a validation list as text (#1314)`); `frontend/src/test/lib/errors.test.ts` (`names each blocking reservation by purpose and owner, either one alone, with its short id for an admin only`, `lists an entry that holds only a status as another user's reservation, and skips one with nothing`, `says only another user's reservation for one the reader may not see, and the short id to an admin`, `shows at most three, then the count of the rest`, `falls back for any other shape, never returning an object`); `tests/e2e/test_device_config_apply_playwright.py` (`test_apply_now_answers_the_failed_run_and_records_it_on_the_version`, `test_schedule_from_the_dialog_queues_a_job_the_scheduler_fires`)
+  Pinned by: `frontend/src/test/components/DeviceConfigSection.test.tsx` (`applies now and shows the run id on success`, `shows the stored error for a failed apply answer`, `never says Applied for an apply that ended %s`, `shows the driver gate's sentence when Apply now is refused with 409`, `shows the server's sentence when Apply now is refused with 403`, `schedules at the chosen time and sends it as ISO`, `shows the driver gate's sentence, not an object, when a schedule is refused`, `lists the blocking reservations when a restore is refused with 409, to a %s`, `shows the guard's sentence when a restore fails closed with 503`, `after %s it says the version may have been restored and reads the list again`, `a refusal (a 403 before the write) shows its text, not the lost-answer text, and reads the list again`, `shows a create refusal's string detail and a validation list as text (#1314)`); `frontend/src/test/lib/errors.test.ts` (`names each blocking reservation by purpose and owner, either one alone, with its short id for an admin only`, `lists an entry that holds only a status as another user's reservation, and skips one with nothing`, `says only another user's reservation for one the reader may not see, and the short id to an admin`, `shows at most three, then the count of the rest`, `falls back for any other shape, never returning an object`); `tests/e2e/test_device_config_apply_playwright.py` (`test_apply_now_answers_the_failed_run_and_records_it_on_the_version`, `test_schedule_from_the_dialog_queues_a_job_the_scheduler_fires`, `test_apply_now_says_when_the_outcome_is_not_known`)
 - **CFG-UI-5.** The scheduled-applies panel reads one page of 50 jobs, the latest
   scheduled first, and refreshes it every 10 seconds, one request per poll and never a
   walk of every page; when the server's `total` is larger it says `Showing <rows> of
@@ -2986,6 +3086,8 @@ status.
 | 409 | `{"message": "Device has active reservations; restore blocked", "reservations": [...]}` | a restore while another user's reservation holds the device | CFG-VER-12 |
 | 409 | `Stored configuration is nested deeper than 63 levels and cannot be read or restored; create a new version to replace it` | a detail read, a diff, an internal latest read, or a restore of a version whose stored config nests past the bound | CFG-VER-3 |
 | 409 | `{"error": "device_field_data_withheld", "message"}` | any execution action on a device inventory answered with `field_data_withheld` true, and the device check | CFG-EXEC-17 |
+| 409 | `{"error": "device_configure_in_progress", "message"}` | a real `configure` of a device another one is configuring | CFG-EXEC-22 |
+| 409 | `{"error": "configure_sent_too_late", "message"}` | a `POST /execute/internal` past its `start_by` | CFG-EXEC-23 |
 | 409 | `Job is '<status>', not cancellable` | a cancel of a job that is not `pending`, or one the scheduler claimed first | CFG-JOB-10, CFG-STATE-4 |
 | 409 | `Could not allocate a config version number under concurrent writes; retry the request` | a create or restore that collided five times | CFG-VER-5 |
 | 409 | `Source job is not a dry-run; nothing to promote`, `Source dry-run is '<status>'; only successful dry-runs can be promoted` | a confirm of the wrong kind of job | CFG-JOB-11 |
@@ -3026,8 +3128,9 @@ status.
 | inventory to reservations | reservations | `GET /internal/by-device/{id}` (`X-Internal-Token`, 5 s) | the restore guard; a schedule's `reservation_id` | fail closed: 503 (CFG-VER-13, CFG-JOB-4) |
 | inventory to reservations | reservations | `POST /internal/names` (`X-Internal-Token`, 2 s in all) | the purpose and owner of the reservations that block a restore | fail open: the refusal stands and names none (CFG-VER-12) |
 | inventory to execution | execution | `GET /drivers/{id}/config-schema` (`X-Internal-Token`, 10 s) | the published schema | fail open: the registry applies (CFG-SCHEMA-7) |
-| inventory to execution | execution | `POST /execute` with the caller's token, 30 s | immediate apply | 200 with `status` `failed` and the error (CFG-APPLY-2) |
-| inventory to execution | execution | `POST /execute/internal` (`X-Internal-Token`, 30 s) | a scheduled job | the job is `failed` (CFG-SCHED-9) |
+| inventory to execution | execution | `POST /execute` with the caller's token, `EXECUTION_TIMEOUT_SECONDS` plus 90 s | immediate apply | 200 with `status` `failed` or `unknown` and the error (CFG-APPLY-2, CFG-APPLY-7) |
+| inventory to execution | execution | `POST /execute/internal` (`X-Internal-Token`, `EXECUTION_TIMEOUT_SECONDS` plus 90 s) | a scheduled job | never sent: the job is `failed` (CFG-SCHED-9); no answer: it stays `running` and its run is asked for (CFG-STATE-10) |
+| inventory to execution | execution | `GET /runs/{id}/internal` (`X-Internal-Token`, 5 s) | how the run of a `running` job ended | not known: the job stays as it is (CFG-STATE-10) |
 | execution to acl | acl | `POST /check` with the caller's token, 5 s | a non-admin `configure` | fail closed: 403 (CFG-EXEC-1) |
 | execution to reservations | reservations | `GET /{id}` with the caller's token, 5 s | run list and transcript ownership | fail closed: 403 (CFG-RUN-1, CFG-TX-5) |
 | execution to reservations | reservations | `GET /internal/by-device/{id}` (`X-Internal-Token`, 5 s) | a `POST /execute` that names a reservation | fail closed: 503 (CFG-EXEC-3) |
@@ -3051,7 +3154,7 @@ The calls other services make to this area are section 7 and, for ai-orchestrato
 | `APPLY_JOB_CHECK_RETRY_SECONDS` (inventory) | `600` | How long, from its first unanswered fire-time check, a due job is kept and tried again; the first unanswered try past that ends it (CFG-SCHED-11) |
 | `EXECUTION_SERVICE_URL`, `ACL_SERVICE_URL`, `RESERVATIONS_SERVICE_URL` (inventory) | the compose service names | Upstreams of section 10 |
 | `INTERNAL_API_TOKEN` (both) | empty | Inventory: empty makes no internal-token call: a request fails closed (CFG-AUTH-4, CFG-JOB-4), and a due job is kept, then skipped (CFG-SCHED-5, CFG-SCHED-11). Execution: empty answers 500 on its internal routes (CFG-EXEC-6) |
-| `EXECUTION_TIMEOUT_SECONDS` (execution) | `30` | Timeout of every non-`status` driver call (CFG-SBX-5) |
+| `EXECUTION_TIMEOUT_SECONDS` (execution, inventory) | `30` | Timeout of every non-`status` driver call (CFG-SBX-5) and the base of a configure lease (CFG-EXEC-22); inventory's wait for a configure and its stale threshold follow it (CFG-APPLY-7, CFG-STATE-5) |
 | `STATUS_CHECK_TIMEOUT_SECONDS` (execution) | `10` | Timeout of `status` and of schema extraction (CFG-SBX-5, CFG-SCHEMA-11) |
 | `DRIVER_RLIMIT_AS_BYTES`, `DRIVER_RLIMIT_CPU_SECONDS`, `DRIVER_RLIMIT_NOFILE`, `DRIVER_RLIMIT_NPROC` (execution) | `268435456`, `60`, `256`, `0` | The child's resource limits; 0 turns one off; `RLIMIT_NPROC` counts the uid's tasks across the whole host (CFG-SBX-4) |
 | `EXECUTION_PIDS_LIMIT` (compose, `execution`) | `1024` | The execution container's process limit, compose `pids_limit`, counted for that container alone; 0 or -1 removes it (CFG-SBX-4); the same value reaches the service as `execution_pids_limit`, read only by the startup line (CFG-SBX-11) |
@@ -3087,6 +3190,22 @@ None at present. (#1279 is resolved by CFG-LOAD-3.)
 
 ### Limits by decision
 
+- One configure at a time and outcomes that are not guessed (CFG-EXEC-22, CFG-EXEC-23,
+  CFG-STATE-10, issues #2296 and #2301) do not cover: an execution process that stops
+  between its last lease check and the start of the driver child, and goes on after the
+  lease ended; what a device still does after its driver call was killed at its timeout;
+  clocks of the inventory host and an execution host, or of two execution hosts, more than
+  30 seconds apart; the current config pointer when two applies of a device start closer
+  together than the clocks that timed them differ, which are those of two execution hosts,
+  or one host's before and after it was set back; an immediate apply that
+  answered `unknown`, or whose inventory process stopped before it stored the outcome,
+  which nothing settles, so the pointer stays on the version before it even when the run
+  succeeded; a manual execute, an AI commit, or a run retry that configures a device, which
+  never moves the pointer; a run whose driver call ended and whose result could not be
+  stored, which reads `FAILED` with `execution failed: <ClassName>` although the
+  configuration may be applied, or stays `RUNNING` when that could not be stored either; and
+  a scheduled apply that is out while inventory or execution is upgraded to the release with
+  these rules, which can be sent a second time (CFG-STATE-5).
 - The credential mask is a heuristic (the `config_redaction.py` module docstring,
   "Limits") (CFG-EXEC-8). Not masked: a secret under a key none of whose parts is a keyword and that the log
   pattern does not match (`pw`, `pass`, `otp`, `pin`, `privkey`, `keystring`, `hash`); a

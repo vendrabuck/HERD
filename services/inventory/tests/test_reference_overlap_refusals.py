@@ -23,14 +23,15 @@ sets null, INV-DEV-12):
 Two same-row overlaps are here too: a create whose device another request deletes
 between its commit and its read-back, and a PUT of a template, hypervisor, device,
 device group, or driver whose row is deleted before or after its commit; each answers
-the resource's 404 (issue #1829). So do every other read-back after a commit (a config
-version create or restore, a schedule, a dry-run confirm, a template, hypervisor,
-device group, or driver create, the internal status write) and a device deleted before
-its "No Pool" membership commits; a job whose device is deleted after the scheduler's
-claim is not fired. Each write that tells a duplicate apart (a device group create or
-update, a driver upload or update, a grant add, the "No Pool" membership, the startup
-seed) answers a duplicate only for a unique violation, and a grant add whose group is
-deleted answers the group's 404.
+the resource's 404 (issue #1829), and so does a device update that carries `field_data`
+when the device goes between its read of the device and its read of the template. So do
+every other read-back after a commit (a config version create or restore, a schedule, a
+dry-run confirm, a template, hypervisor, device group, or driver create, the internal
+status write) and a device deleted before its "No Pool" membership commits; a job whose
+device is deleted after the scheduler's claim is not fired. Each write that tells a
+duplicate apart (a device group create or update, a driver upload or update, a grant
+add, the "No Pool" membership, the startup seed) answers a duplicate only for a unique
+violation, and a grant add whose group is deleted answers the group's 404.
 
 The races here run through the real routes on a file-backed SQLite with foreign keys
 enforced, each sequenced at a fixed point: the other request's row is committed from a
@@ -42,6 +43,7 @@ same way with another SQLSTATE. The same races on two real PostgreSQL sessions a
 `test_reference_overlap_races_live_pg.py`.
 """
 
+import json
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -67,6 +69,7 @@ from app.services import (
     device_group_service,
     driver_service,
     hypervisor_service,
+    inventory_service,
     port_service,
     template_service,
 )
@@ -943,6 +946,75 @@ async def test_a_row_deleted_before_or_after_its_update_commits_answers_404(
     assert pending == []
     assert (resp.status_code, resp.json()) == (404, {"detail": detail})
     assert await _count(sessions, model, model.id == row_id) == 0
+
+
+@pytest.mark.parametrize("when", ["before the commit", "after the commit"])
+async def test_a_device_deleted_around_its_import_update_is_a_rejected_row(
+    client, sessions, device_template, when
+):
+    """Another request deletes the device an import row matched: the row is rejected
+    with the unknown device's detail, as a create row whose device is gone is, never
+    reported as an update of a device that does not exist; the next row is judged on
+    its own (INV-BULK-7, INV-BULK-12)."""
+    gone, kept = await _add(sessions, _device(device_template.id), _device(device_template.id))
+    rows = [
+        {"name": d.name, "template_name": device_template.name, "status": "OFFLINE"}
+        for d in (gone, kept)
+    ]
+    step = lambda: _delete_row(sessions, Device, gone.id)  # noqa: E731
+    guard = (
+        _before_the_first_commit(step)
+        if when == "before the commit"
+        else _after_the_first_commit(step)
+    )
+    with guard as pending:
+        resp = await client.post(
+            "/devices/import",
+            params={"format": "json"},
+            files={"file": ("d.json", json.dumps(rows).encode(), "application/json")},
+        )
+    assert pending == []
+    assert resp.status_code == 200, resp.text
+    assert [(r["identity"], r["action"], r["reason"]) for r in resp.json()["rows"]] == [
+        (gone.name, "reject", "Device not found"),
+        (kept.name, "update", None),
+    ]
+    assert await _count(sessions, Device, Device.id == gone.id) == 0
+    assert await _count(sessions, Device, Device.status == DeviceStatus.OFFLINE) == 1
+
+
+@pytest.mark.parametrize("through", ["route", "import"])
+async def test_a_device_deleted_between_an_updates_two_reads_is_the_unknown_device(
+    client, sessions, device_template, through
+):
+    """An update that carries `field_data` reads the device and then its template. The
+    device is deleted between the two: the second read must flush no change of the
+    device, or the lost row surfaces there, outside the update's own handling, as a 500
+    on the route and as a refusal by the database in an import row."""
+    (gone,) = await _add(sessions, _device(device_template.id))
+    real = inventory_service.get_device
+
+    async def read_then_delete(db, device_id):
+        device = await real(db, device_id)
+        await _delete_row(sessions, Device, gone.id)
+        return device
+
+    with patch.object(inventory_service, "get_device", read_then_delete):
+        if through == "route":
+            resp = await client.put(f"/devices/{gone.id}", json={"field_data": {}})
+            assert (resp.status_code, resp.json()) == (404, DEVICE_NOT_FOUND)
+        else:
+            row = {"name": gone.name, "template_name": device_template.name, "field_data": {}}
+            resp = await client.post(
+                "/devices/import",
+                params={"format": "json"},
+                files={"file": ("d.json", json.dumps([row]).encode(), "application/json")},
+            )
+            assert resp.status_code == 200, resp.text
+            assert [(r["action"], r["reason"]) for r in resp.json()["rows"]] == [
+                ("reject", "Device not found")
+            ]
+    assert await _count(sessions, Device) == 0
 
 
 # ---- every other read-back after a commit (CFG-VER-5, CFG-JOB-7, CFG-JOB-12, ...) ----

@@ -11,16 +11,19 @@ scheduler's bookkeeping.
 
 The scheduler refreshes its "which devices to poll" registry from
 inventory's /devices/health-config endpoint every
-`health_poll_registry_refresh_seconds` (default 300), so adding a
-poll_interval_seconds to a device or template takes effect within
-roughly five minutes without thrashing inventory. Between two reads it learns the
+`health_poll_registry_refresh_seconds` (default 300), so adding or changing a
+poll_interval_seconds on a device or template takes effect within
+roughly five minutes without thrashing inventory: each read also pulls closer the next
+poll of a registered device that is further away than its interval allows
+(`_pull_polls_closer`, issue #2276). Between two reads it learns the
 interval of a device whose row is due from the answer that says whether the device
 exists, so an old registry puts off no poll (issue #2216).
 
 Race safety mirrors `inventory.apply_scheduler`:
 SELECT ... FOR UPDATE SKIP LOCKED to fetch due rows, then a
 conditional UPDATE that pushes next_poll_at forward by a five-minute
-"claim window" before firing. If the poll crashes mid-flight, the
+"claim window" before firing, and writes that time to claimed_until too. If the
+poll crashes mid-flight, the
 window expires and the row becomes due again. The claim doubles as the
 multi-replica guard (issue #24): concurrent pollers against one schema
 each win a disjoint set of rows, so poller replicas scale horizontally.
@@ -66,13 +69,14 @@ from datetime import datetime, timedelta, timezone
 import httpx
 from fastapi import HTTPException
 from herd_common.outbox import enqueue_event
+from herd_common.timeutil import to_utc_instant
 from herd_common.upstream_body import (
     WRONG_FIELD,
     UpstreamBodyUnusable,
     is_uuid_text,
     read_json_body,
 )
-from sqlalchemy import and_, case, delete, or_, select, update
+from sqlalchemy import case, delete, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -108,7 +112,8 @@ SYSTEM_POLL_USER_ID = uuid.UUID(int=0)
 # becomes due again after the window expires.
 CLAIM_WINDOW = timedelta(minutes=5)
 
-# Rows one transaction of `_make_unregistered_rows_due` takes.
+# Rows one transaction of a registry refresh takes (`_make_unregistered_rows_due`,
+# `_pull_polls_closer`).
 MAKE_DUE_CHUNK = 500
 
 # Ids one locking statement of `_due_rows` names.
@@ -274,14 +279,15 @@ async def _refresh_registry_if_due(
     now: datetime,
     db: AsyncSession,
 ) -> None:
-    """Refresh the cached registry on the configured cadence, seed missing rows, and
-    make due the far-off rows of devices the registry does not list.
+    """Refresh the cached registry on the configured cadence, seed missing rows, make
+    due the far-off rows of devices the registry does not list, and pull closer the next
+    poll of a listed device that is further away than its interval allows.
 
     Updates _registry in place. Any device newly present in the registry
     without a device_health_status row gets a stub inserted with
     last_status='UNKNOWN' and next_poll_at=now, so it polls on the next tick. The
-    rows of devices outside the registry are `_make_unregistered_rows_due`'s. A failed
-    fetch changes no row.
+    rows of devices outside the registry are `_make_unregistered_rows_due`'s, the other
+    rows `_pull_polls_closer`'s. A failed fetch changes no row.
     """
     global _registry_last_refresh
     refresh_seconds = settings.health_poll_registry_refresh_seconds
@@ -298,6 +304,7 @@ async def _refresh_registry_if_due(
     _registry_last_refresh = now
     await _seed_missing_status_rows(db, fetched.keys(), now)
     await _make_unregistered_rows_due(db, fetched.keys(), now)
+    await _pull_polls_closer(db, fetched)
 
 
 async def _seed_missing_status_rows(
@@ -307,6 +314,10 @@ async def _seed_missing_status_rows(
 ) -> None:
     """Insert stub device_health_status rows for any device not yet tracked.
 
+    Only devices without a row are inserted: an insert that meets a row waits for a
+    transaction that is updating it, ON CONFLICT DO NOTHING or not, so naming every
+    registered device made the refresh wait for any booking.
+
     Uses Postgres ON CONFLICT DO NOTHING. On SQLite (test backend) the
     pg_insert form falls back to a plain INSERT and we catch IntegrityError
     per row instead. Either way, the contract is "this device now has a row
@@ -315,6 +326,10 @@ async def _seed_missing_status_rows(
     if not device_ids:
         return
     try:
+        have = set((await db.execute(select(DeviceHealthStatus.device_id))).scalars())
+        device_ids = [did for did in device_ids if did not in have]
+        if not device_ids:
+            return
         await db.execute(
             pg_insert(DeviceHealthStatus)
             .values([{"device_id": did, "next_poll_at": now} for did in device_ids])
@@ -374,6 +389,82 @@ async def _make_unregistered_rows_due(db: AsyncSession, registered, now: datetim
             "until the next refresh (%s)",
             type(exc).__name__,
             extra={"action": "health_rows_not_made_due", "error_class": type(exc).__name__},
+        )
+
+
+def _not_claimed(now: datetime):
+    """The row condition "no poll of this row is running at `now`" (OPS-POLL-5)."""
+    return or_(DeviceHealthStatus.claimed_until.is_(None), DeviceHealthStatus.claimed_until <= now)
+
+
+async def _pull_polls_closer(db: AsyncSession, intervals: dict[uuid.UUID, int]) -> None:
+    """Pull closer each registered row whose next poll is too far away (OPS-POLL-17).
+
+    Too far is further than a poll that ended now could put it: one effective interval,
+    or the longest backoff for the row's failure count. Such a row is given the time a
+    poll that ended now would give it, so a backoff is recomputed from the interval and
+    never dropped. The rule reads the row and the interval alone, not what the registry
+    held before, so it also finds a change made while this poller was down, and a row a
+    peer scheduled with an older registry. A row scheduled with the interval and the
+    settings in force is never too far, so a refresh with nothing changed writes nothing.
+
+    A row whose poll is running is left alone: that poll schedules the next one. Its
+    `next_poll_at` alone does not tell it from a row on a five-minute interval, hence
+    `claimed_until`.
+
+    Locks, chunks, and failures are as in `_make_unregistered_rows_due`: SKIP LOCKED, so
+    it never waits for a row lock; what is left is taken at the next refresh.
+    """
+
+    def _pulled(rows, now: datetime) -> dict[uuid.UUID, datetime]:
+        closer = {}
+        for device_id, next_poll_at, failures, tier in rows:
+            if device_id not in intervals:
+                continue
+            interval = _effective_interval(intervals[device_id], tier)
+            _, longest = _poll_wait(interval, failures)
+            if to_utc_instant(next_poll_at) > now + timedelta(seconds=longest):
+                closer[device_id] = _next_poll_at(interval, failures, now)
+        return closer
+
+    def _scheduled(now: datetime):
+        return (
+            select(
+                DeviceHealthStatus.device_id,
+                DeviceHealthStatus.next_poll_at,
+                DeviceHealthStatus.consecutive_failures,
+                DeviceHealthStatus.poll_tier,
+            )
+            .where(DeviceHealthStatus.next_poll_at > now)
+            .where(_not_claimed(now))
+        )
+
+    try:
+        # The step before may have failed and left its transaction open.
+        await db.rollback()
+        now = datetime.now(timezone.utc)
+        ids = list(_pulled(await db.execute(_scheduled(now)), now))
+        for start in range(0, len(ids), MAKE_DUE_CHUNK):
+            chunk = ids[start : start + MAKE_DUE_CHUNK]
+            now = datetime.now(timezone.utc)
+            locked = await db.execute(
+                _scheduled(now)
+                .where(DeviceHealthStatus.device_id.in_(chunk))
+                .with_for_update(skip_locked=True)
+            )
+            closer = _pulled(locked, now)
+            if closer:
+                await db.execute(
+                    update(DeviceHealthStatus),
+                    [{"device_id": d, "next_poll_at": at} for d, at in closer.items()],
+                )
+            await db.commit()
+    except Exception as exc:
+        logger.error(
+            "health_polls_not_pulled_closer: a shortened poll interval waits for the next "
+            "refresh (%s)",
+            type(exc).__name__,
+            extra={"action": "health_polls_not_pulled_closer", "error_class": type(exc).__name__},
         )
 
 
@@ -465,6 +556,10 @@ async def _due_rows(
 async def _claim_row(db: AsyncSession, device_id: uuid.UUID, now: datetime) -> bool:
     """Push next_poll_at by the claim window. Returns True iff we won the race.
 
+    `claimed_until` gets the same time and says that a poll is running: next_poll_at
+    alone looks like any row scheduled five minutes ahead. The poll clears it when it
+    writes its outcome; after a crash it has passed when the row comes due again.
+
     Conditional update: only succeed if next_poll_at is still in the
     past. If another scheduler beat us, rowcount is 0 and we skip the
     poll. The claim is the source of truth for "this scheduler owns this
@@ -477,7 +572,7 @@ async def _claim_row(db: AsyncSession, device_id: uuid.UUID, now: datetime) -> b
             DeviceHealthStatus.device_id == device_id,
             DeviceHealthStatus.next_poll_at <= now,
         )
-        .values(next_poll_at=claim_until)
+        .values(next_poll_at=claim_until, claimed_until=claim_until)
         .execution_options(synchronize_session=False)
     )
     await db.commit()
@@ -542,27 +637,20 @@ async def _remove_rows_of_absent_devices(
 async def _make_due_again(
     session_factory: async_sessionmaker[AsyncSession],
     taken: dict[uuid.UUID, tuple[datetime, datetime | None]],
-    put_off_until: datetime,
 ) -> None:
     """Give back the due time of rows this tick put off whose devices are polled (OPS-POLL-4).
 
     `taken` maps each device to its row's `next_poll_at` and `last_polled_at` when the
     tick took it. The old due time, not the present, keeps the row's place among the due
-    rows. The row must still hold the time the tick put there or, on the in-use tier, one
-    at most one in-use interval from now, as a booking writes: the booking saw the tick's
-    time and not the due one, and it never delays a row that is due (OPS-TIER-3). A row
-    polled since, one made due earlier still, and any other is left to its schedule.
-
-    Only that distance tells a booking's time from a peer's claim, which ends five
-    minutes after the peer's tick began. A claimed idle row is left to the peer. A claimed
-    in-use row is too while the in-use interval is shorter than what remains of the
-    claim; from 300 seconds on it never is, so the row passes and this tick can poll the
-    device a second time beside the peer's poll (issue #2278).
+    rows. Whatever moved the row meanwhile saw the tick's time and not the due one: a
+    booking (OPS-TIER-3) and a peer's registry refresh (OPS-POLL-17) both pull it to some
+    interval from now, and neither delays a row that is due. So the row gets its due time
+    back whatever time it holds, unless a peer has polled it since or is polling it now,
+    or it was made due earlier still.
 
     One statement and one commit per device, and a failure that stops nothing else, for
     the reasons `_remove_rows_of_absent_devices` gives; a row it fails on stays put off.
     """
-    in_use_interval = timedelta(seconds=settings.health_poll_in_use_interval_seconds)
     for device_id, (due, last_polled_at) in taken.items():
         try:
             async with session_factory() as db:
@@ -572,14 +660,7 @@ async def _make_due_again(
                         DeviceHealthStatus.device_id == device_id,
                         DeviceHealthStatus.next_poll_at > due,
                         DeviceHealthStatus.last_polled_at.is_not_distinct_from(last_polled_at),
-                        or_(
-                            DeviceHealthStatus.next_poll_at == put_off_until,
-                            and_(
-                                DeviceHealthStatus.poll_tier == TIER_IN_USE,
-                                DeviceHealthStatus.next_poll_at
-                                <= datetime.now(timezone.utc) + in_use_interval,
-                            ),
-                        ),
+                        _not_claimed(datetime.now(timezone.utc)),
                     )
                     .values(next_poll_at=due)
                     .execution_options(synchronize_session=False)
@@ -711,27 +792,28 @@ async def apply_reservation_event_tiers(session_factory, event_type: str, event_
         await apply_tier_transition(session_factory, event_data.get("device_ids", []), TIER_IDLE)
 
 
+def _poll_wait(interval_seconds: int, consecutive_failures: int) -> tuple[float, float]:
+    """The shortest and the longest wait, in seconds, from a poll to the next one.
+
+    Success and failures within the threshold both wait one interval. Failures past the
+    threshold scale up with a bounded exponential plus jitter of up to half the interval,
+    so an UNREACHABLE device does not generate a flood of ExecutionRun rows.
+    """
+    overflow = consecutive_failures - settings.health_poll_max_consecutive_failures
+    if overflow <= 0:
+        return interval_seconds, interval_seconds
+    capped = min(interval_seconds * (2**overflow), settings.health_poll_backoff_cap_seconds)
+    return capped, capped + interval_seconds / 2
+
+
 def _next_poll_at(
     interval_seconds: int,
     consecutive_failures: int,
     now: datetime,
 ) -> datetime:
-    """Compute next_poll_at after a poll. Backoff kicks in past the threshold.
-
-    Success and failures within threshold both schedule the next poll
-    at now + interval. Failures past the threshold scale up with a
-    bounded exponential plus jitter so an UNREACHABLE device does not
-    generate a flood of ExecutionRun rows.
-    """
-    threshold = settings.health_poll_max_consecutive_failures
-    if consecutive_failures <= threshold:
-        return now + timedelta(seconds=interval_seconds)
-    overflow = consecutive_failures - threshold
-    # 2 ** overflow scales fast; cap then add jitter up to half the interval.
-    raw = interval_seconds * (2**overflow)
-    capped = min(raw, settings.health_poll_backoff_cap_seconds)
-    jitter = random.uniform(0, interval_seconds / 2)
-    return now + timedelta(seconds=capped + jitter)
+    """The next poll of a row whose poll ended at `now` (OPS-POLL-9)."""
+    shortest, longest = _poll_wait(interval_seconds, consecutive_failures)
+    return now + timedelta(seconds=shortest + random.uniform(0, longest - shortest))
 
 
 def _decide_transition(
@@ -739,13 +821,16 @@ def _decide_transition(
     old_failures: int,
     new_failures: int,
     threshold: int,
+    failure_reported: bool,
 ) -> str | None:
-    """Return 'bad_news', 'recovery', or None.
+    """Return 'bad_news', 'recovery', or None (OPS-POLL-11).
 
     Emit-on-Nth-failure dedupe: bad_news fires only when failures cross
     the threshold from below (so a flap that never accumulates `threshold`
-    consecutive failures is silent). Recovery fires only when failures
-    reset from non-zero to zero.
+    consecutive failures is silent). Recovery fires only when a poll succeeds
+    after a failure that was reported (`failure_reported`, issue #2329). The count
+    does not say that: the threshold can have changed since, and notifications
+    can have been off.
 
     Edge case: if `health_poll_max_consecutive_failures` is lowered at
     runtime past a device that is already over it, no re-fire happens.
@@ -753,7 +838,7 @@ def _decide_transition(
     """
     if old_failures < threshold <= new_failures:
         return "bad_news"
-    if old_failures > 0 and new_failures == 0:
+    if failure_reported and new_failures == 0:
         return "recovery"
     return None
 
@@ -777,7 +862,8 @@ async def fire_poll(
     status. The device check (`POST /device-check`) reads the same predicate.
 
     If iter 2's notify path is enabled and the new consecutive_failures
-    count crosses the bad-news or recovery threshold, a health-transition
+    count crosses the bad-news threshold, or a poll succeeds after a failure
+    that was reported, a health-transition
     event (subject `herd.health.status_changed`) is staged into the outbox
     in the SAME transaction as the status update, so the event exists iff
     the status change committed (issue #21). The relay (main.py) publishes
@@ -910,21 +996,33 @@ async def fire_poll(
         row.next_poll_at = _next_poll_at(
             interval_seconds, row.consecutive_failures, datetime.now(timezone.utc)
         )
+        row.claimed_until = None
         new_failures = row.consecutive_failures
+        notify = settings.health_poll_notify_enabled
+        threshold = settings.health_poll_max_consecutive_failures
+        # A failure not begun cannot have been reported: a poller of an earlier release that
+        # ended the last one left the record as it was.
+        failure_reported = row.failure_reported if old_failures else False
+        if failure_reported is None:
+            # Last polled by a release that did not record it: judged once, by the count
+            # and the settings in force, which is what that release went by.
+            failure_reported = notify and 0 < threshold <= old_failures
 
         # ROADMAP #13 iter 2 + issue #21: stage a health-transition event on a
         # bad-news / recovery transition into the outbox, in the SAME
         # transaction as the status update. The bad_news threshold is the same
         # value that controls the failure backoff, so the event aligns with the
         # scheduler's existing "device is in trouble" signal; recovery fires on
-        # the first poll that resets failures to zero. The
+        # the first poll that succeeds after a bad_news. The
         # health_poll_notify_enabled flag still gates whether any event is
         # emitted at all.
-        if settings.health_poll_notify_enabled:
+        transition = None
+        if notify:
             transition = _decide_transition(
                 old_failures=old_failures,
                 new_failures=new_failures,
-                threshold=settings.health_poll_max_consecutive_failures,
+                threshold=threshold,
+                failure_reported=failure_reported,
             )
             if transition is not None:
                 device_name = device_data.get("name") if device_data else None
@@ -940,6 +1038,9 @@ async def fire_poll(
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 }
                 await enqueue_event(status_session, OutboxEvent, HEALTH_NATS_SUBJECT, payload)
+        # In the transaction that stages the bad_news, so it is true exactly when the
+        # event exists; a good poll ends the failure, whether or not a recovery is sent.
+        row.failure_reported = poll_failed and (failure_reported or transition == "bad_news")
 
         await status_session.commit()
 
@@ -1031,9 +1132,7 @@ async def run_tick(
         await _remove_rows_of_absent_devices(session_factory, answer.absent, deferred_until)
         learned = _usable_intervals(answer.intervals)
         _registry.update(learned)
-        await _make_due_again(
-            session_factory, {d: unregistered[d] for d in learned}, deferred_until
-        )
+        await _make_due_again(session_factory, {d: unregistered[d] for d in learned})
 
     intervals = {d: _registry[d] for d in due if d in _registry}
     stats["rows_due"] = len(due)
