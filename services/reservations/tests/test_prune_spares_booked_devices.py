@@ -485,6 +485,32 @@ async def test_a_debt_another_attempt_settled_is_not_pruned_again(client, fork):
     assert fork.drawn == {A, B, C}
 
 
+async def test_a_settled_device_is_left_out_of_an_attempt_at_what_is_still_owed(client, fork):
+    """As above, and the marker this sweep read names C too, whose debt stands. So there is
+    an attempt, and it must not name B: the edit that adds B during it voids nothing."""
+    rid = await _book(A, marker=sorted([B, C]))
+    real = svc._prune_removed_devices_from_fork_best_effort
+
+    async def add_b():
+        await _set_devices(client, rid, A, B)
+
+    async def after_b_was_settled(*args, **kwargs):
+        async with Session() as db:
+            row = (await db.execute(select(Reservation).where(Reservation.id == rid))).scalar_one()
+            row.pending_fork_prune_device_ids = [C]
+            await db.commit()
+        fork.before_a_prune = add_b
+        await real(*args, **kwargs)
+
+    with patch(
+        "app.tasks.expiration._prune_removed_devices_from_fork_best_effort",
+        new=after_b_was_settled,
+    ):
+        await _run_pending_prune_reconcile()
+    assert fork.asked == [[C]]
+    assert (await _held(rid), fork.drawn, await _owed(rid)) == ({A, B}, {A, B}, SQL_NULL)
+
+
 @pytest.fixture(params=["runs", "stands_still", "goes_back"])
 def clock(request, monkeypatch):
     """Two attempts within one tick of the clock, or after it was set back, are two

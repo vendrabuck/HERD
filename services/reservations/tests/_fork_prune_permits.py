@@ -72,8 +72,8 @@ class StandInFork:
             self._permit = "void"
             self.drawn -= released
             self.released.append(released)
-        answer = {"fork_id": str(uuid.uuid4()), "version_number": 1, "changed": False}
-        return httpx.Response(200, json=answer)
+        answer = {"fork_id": str(uuid.uuid4()), "version_number": 2, "changed": bool(released)}
+        return httpx.Response(200, json={**answer, "released": []})
 
     def draw(self, *device_ids) -> None:
         """A stored draft or a Commit that draws the devices, which voids the permit."""

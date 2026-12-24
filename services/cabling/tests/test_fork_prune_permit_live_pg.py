@@ -242,6 +242,24 @@ async def test_a_draft_that_began_at_a_void_permits_time_does_not_make_it_good_a
     assert await fork.stored() == before
 
 
+@pytest.mark.parametrize("stored_ahead", [timedelta(hours=-1), timedelta(hours=1)], ids=str)
+async def test_a_write_takes_its_own_time_unless_the_stored_one_is_later(fork, stored_ahead):
+    """The fork read answers `updated_at`, so it stays the time of the last write: of its
+    transaction, or one microsecond past a stored time that is ahead of the clock."""
+    async with fork.sessions() as db:
+        began = await db.scalar(select(func.now()))
+        await db.execute(update(ReservationFork).values(updated_at=began + stored_ahead))
+        await db.commit()
+    async with fork.sessions() as db:
+        began, row = (await db.execute(select(func.now(), ReservationFork))).one()
+        stored = row.updated_at
+        row.canvas_data = {**CANVAS, "viewport": {"x": 1, "y": 1, "zoom": 1}}
+        await db.commit()
+    async with fork.sessions() as db:
+        written = await db.scalar(select(ReservationFork.updated_at))
+    assert written == max(began, stored + timedelta(microseconds=1))
+
+
 @pytest.mark.parametrize("held", ["archived", "ahead"])
 async def test_a_permit_waits_for_a_writer_and_reads_what_it_committed(fork, held):
     """A permit asked for while another transaction holds the fork's row: of one that
