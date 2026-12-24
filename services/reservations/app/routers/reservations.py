@@ -46,6 +46,7 @@ from app.schemas.reservation import (
     BusyRun,
     BusyRunWithHolders,
     ConflictingDevice,
+    ConflictingDeviceWithoutTimes,
     DeviceAvailability,
     DeviceAvailabilityWithHolders,
     HeldDevicesResponse,
@@ -222,7 +223,7 @@ async def create_new_reservation(
     except ValueError as exc:
         return _refusal_response(exc, 422)
     except WindowConflict as exc:
-        return _window_conflict_response(exc)
+        return _window_conflict_response(exc, is_admin=_is_admin_role(role))
     except LookupError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except RuntimeError as exc:
@@ -455,21 +456,27 @@ def _refusal_response(exc: ValueError, status_code: int) -> JSONResponse:
     return JSONResponse(status_code=status_code, content={"detail": str(exc), **beside})
 
 
-def _window_conflict_response(exc: WindowConflict) -> JSONResponse:
+def _window_conflict_response(exc: WindowConflict, *, is_admin: bool) -> JSONResponse:
     """The 409 of a window conflict on create, PATCH-add, or the PATCH extension
     (RES-CONFLICT-6, issue #1939).
 
     `detail` is the refusal sentence, a string byte for byte as before, because the
     frontend's `detailText`, the v1 facade, and the AI commit read it as text;
     `conflicts` beside it says, per refused device, when it is free again and the runs
-    that hold it, with no holder identity for any caller.
+    that hold it, with no holder identity for any caller. An entry has those times for an
+    admin, and for a regular user when their own read of inventory answered the device;
+    otherwise it is the device's id alone.
     """
     conflicts = [
-        ConflictingDevice(
-            device_id=h.device_id,
-            free_at=h.free_at,
-            free_at_is_lower_bound=h.free_at_is_lower_bound,
-            busy=[BusyRun(start_time=r.start_time, end_time=r.end_time) for r in h.busy],
+        (
+            ConflictingDevice(
+                device_id=h.device_id,
+                free_at=h.free_at,
+                free_at_is_lower_bound=h.free_at_is_lower_bound,
+                busy=[BusyRun(start_time=r.start_time, end_time=r.end_time) for r in h.busy],
+            )
+            if is_admin or str(h.device_id) in exc.answered_device_ids
+            else ConflictingDeviceWithoutTimes(device_id=h.device_id)
         ).model_dump(mode="json")
         for h in exc.conflicts
     ]
@@ -524,6 +531,9 @@ async def get_availability(
         excluded = await _load_owned_or_admin(db, body.exclude_reservation_id, user_id, role)
         if excluded is None:
             raise HTTPException(status_code=404, detail="Reservation not found")
+        # The read below waits on inventory: no pooled database connection is held while
+        # it does.
+        await db.close()
     judged = await judged_devices_or_all_exclusive(body.device_ids, credentials.credentials)
     holds = await device_holds(
         db,
@@ -1092,7 +1102,7 @@ async def update_reservation_by_id(
     except ValueError as exc:
         return _refusal_response(exc, 400)
     except WindowConflict as exc:
-        return _window_conflict_response(exc)
+        return _window_conflict_response(exc, is_admin=_is_admin_role(role))
     except LookupError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except RuntimeError as exc:

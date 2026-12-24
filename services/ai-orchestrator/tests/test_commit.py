@@ -448,6 +448,18 @@ async def test_commit_relays_every_conflict_in_reservations_order(async_client):
     assert resp.json()["detail"]["conflicts"] == [_conflict_entry(), later]
 
 
+async def test_commit_relays_an_entry_of_the_device_id_alone_beside_one_with_times(async_client):
+    """Reservations gives no times of a device in an entry that holds its id alone; any
+    other key of it is not relayed, and the entry beside it keeps its times."""
+    alone = {"device_id": DEVICE_A, "owner_name": "mallory"}
+    resp = await _commit_against_reservations_answer(
+        async_client, 409, {"detail": _SENTENCE, "conflicts": [alone, _conflict_entry()]}
+    )
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["error"] == "reservation_window_conflict"
+    assert resp.json()["detail"]["conflicts"] == [{"device_id": DEVICE_A}, _conflict_entry()]
+
+
 @pytest.mark.parametrize(
     ("proposed", "refused"),
     [
@@ -530,6 +542,26 @@ async def test_commit_matches_a_device_spelled_another_way_as_the_same_uuid(
             {
                 "detail": _SENTENCE,
                 "conflicts": [_conflict_entry(busy=[{"start_time": "2030-01-07T10:00:00Z"}])],
+            },
+        ),
+        (
+            "some of the times and not the others",
+            {"detail": _SENTENCE, "conflicts": [{"device_id": DEVICE_B, "busy": []}]},
+        ),
+        (
+            "times that are null",
+            {
+                "detail": _SENTENCE,
+                "conflicts": [
+                    _conflict_entry(free_at=None, free_at_is_lower_bound=None, busy=None)
+                ],
+            },
+        ),
+        (
+            "the id alone of a device this commit did not propose",
+            {
+                "detail": _SENTENCE,
+                "conflicts": [{"device_id": "cccccccc-0000-4000-8000-000000000000"}],
             },
         ),
         (

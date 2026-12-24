@@ -6,9 +6,14 @@ can see now; only a device the change adds must be visible. Every test runs the 
 route against an inventory answered by respx under httpx that omits, as the real one
 does, each device a regular user cannot see. The reservation holds KEPT, which its owner
 can no longer see, and SEEN, which they can.
+
+The second half is the same reservation given a later end (RES-PATCH-4): each held
+device is judged by its own record, and a refusal has one entry per refused device, of
+one of the two shapes of RES-CONFLICT-6.
 """
 
 import json
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
@@ -29,6 +34,7 @@ from app.models.reservation import (
     TopologyType,
 )
 from app.routers.reservations import bearer_scheme
+from app.services import reservation_service as svc
 from app.services.reservation_service import INVENTORY_ANSWER_UNUSABLE
 from fastapi.security import HTTPAuthorizationCredentials
 from httpx import ASGITransport, AsyncClient
@@ -163,6 +169,11 @@ async def _insert(status=ACTIVE, names=None, instance=False, topology_id=None) -
 
 
 async def _patch(rid, device_ids, caller=OWNER, role="user", sessions=None, **fields):
+    body = {"device_ids": device_ids, **fields}
+    return await _call("PATCH", f"/{rid}", caller, role, sessions, json=body)
+
+
+async def _call(method, path, caller=OWNER, role="user", sessions=None, **request):
     async def _get_db():
         async with Session() as session:
             if sessions is not None:
@@ -179,7 +190,7 @@ async def _patch(rid, device_ids, caller=OWNER, role="user", sessions=None, **fi
         scheme="Bearer", credentials=f"{role}-jwt"
     )
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-        return await ac.patch(f"/{rid}", json={"device_ids": device_ids, **fields})
+        return await ac.request(method, path, **request)
 
 
 async def _stored(rid) -> dict[str, str | None]:
@@ -505,3 +516,363 @@ async def test_no_database_connection_is_held_while_the_callers_sight_is_read(in
     resp = await _patch(rid, [KEPT, SEEN, NEW], sessions=sessions)
     assert resp.status_code == 200, resp.text
     assert held == [("visible", False), ("batch", False)]
+
+
+# --- a later end: each held device is judged by its own record ---------------------------
+
+# Taken before the `inventory` fixture replaces it.
+REPORT_OVERLAPS = svc._report_overlaps_after_exclusive_flip
+H = timedelta(hours=1)
+USER, AS_ADMIN = (OWNER, "user"), (ADMIN, "admin")
+CALLERS = pytest.mark.parametrize(
+    "who", [USER, AS_ADMIN, (ADMIN, "superadmin")], ids=["owner", "admin", "superadmin"]
+)
+
+
+async def _end(rid) -> datetime:
+    async with Session() as s:
+        return svc.to_utc_instant((await s.get(Reservation, rid)).end_time)
+
+
+async def _book(device_id: str, start: datetime, end: datetime, request_id=None) -> uuid.UUID:
+    """Another user's PENDING booking of the device; with `request_id`, of a dynamic
+    request whose instance no result has attached yet."""
+    async with Session() as s:
+        row = Reservation(
+            user_id=OTHER,
+            owner_name="holder-name",
+            topology_type=TopologyType.PHYSICAL,
+            purpose="holder-purpose",
+            start_time=start,
+            end_time=end,
+            status=PENDING,
+        )
+        if request_id is None:
+            row.devices = [ReservationDevice(device_id=uuid.UUID(device_id), device_name="x")]
+        else:
+            row.dynamic_requests = [
+                ReservationDynamicRequest(id=request_id, template_id=uuid.uuid4())
+            ]
+        s.add(row)
+        await s.commit()
+        return row.id
+
+
+async def _extend(rid, who=USER, sessions=None, **fields):
+    """A PATCH that ends the reservation ten hours later than it does."""
+    later = (await _end(rid) + 10 * H).isoformat()
+    return await _call("PATCH", f"/{rid}", *who, sessions, json={"end_time": later, **fields})
+
+
+def _z(instant: datetime) -> str:
+    return instant.isoformat().replace("+00:00", "Z")
+
+
+def _with_times(device_id, start, end) -> dict:
+    return {
+        "device_id": device_id,
+        "free_at": _z(end),
+        "free_at_is_lower_bound": False,
+        "busy": [{"start_time": _z(start), "end_time": _z(end)}],
+    }
+
+
+def _assert_refused(resp, conflicts: list[dict]):
+    ids = [c["device_id"] for c in conflicts]
+    assert resp.status_code == 409, resp.text
+    assert resp.json() == {
+        "detail": f"Time conflict: devices {ids} already reserved in the extended window",
+        "conflicts": conflicts,
+    }
+
+
+BODIES = {
+    "end-alone": {},
+    "with-purpose": {"purpose": "longer"},
+    "same-set": {"device_ids": [KEPT, SEEN]},
+    "one-leaves": {"device_ids": [KEPT]},
+    "the-booked-one-leaves": {"device_ids": [SEEN]},
+    "one-joins": {"device_ids": [KEPT, SEEN, NEW]},
+}
+
+
+@EDITABLE
+@pytest.mark.parametrize("who", [USER, (OTHER, "user"), AS_ADMIN], ids=["owner", "other", "admin"])
+@pytest.mark.parametrize("exclusive", [False, True], ids=["shared", "exclusive"])
+@pytest.mark.parametrize("sight", [False, True], ids=["hidden", "seen"])
+@pytest.mark.parametrize("booked", [False, True], ids=["unbooked", "booked"])
+@pytest.mark.parametrize("body", BODIES.values(), ids=BODIES)
+async def test_a_later_end_is_refused_for_a_booked_exclusive_device_alone(
+    inventory, status, who, exclusive, sight, booked, body
+):
+    """The answer for every caller, sight, kind of device, and shape of the edit: the
+    verdict follows the device's own record, and a refusal's entry RES-CONFLICT-6."""
+    inventory.devices[KEPT]["exclusive"] = exclusive
+    if sight:
+        inventory.seen_by_owner.add(KEPT)
+    rid = await _insert(status)
+    old_end = await _end(rid)
+    start, end = old_end + 2 * H, old_end + 4 * H
+    if booked:
+        await _book(KEPT, start, end)
+    resp = await _extend(rid, who, **body)
+    if who[0] == OTHER:
+        assert (resp.status_code, resp.json()) == (404, {"detail": "Reservation not found"})
+        assert inventory.asked == []
+    elif booked and exclusive:
+        times = sight or who == AS_ADMIN
+        _assert_refused(resp, [_with_times(KEPT, start, end) if times else {"device_id": KEPT}])
+        assert "holder-" not in resp.text
+    else:
+        assert resp.status_code == 200, resp.text
+        assert await _end(rid) == old_end + 10 * H
+        return
+    assert await _end(rid) == old_end
+    assert set(await _stored(rid)) == {KEPT, SEEN}
+
+
+@EDITABLE
+@pytest.mark.parametrize("booked", [False, True], ids=["unbooked", "booked"])
+@pytest.mark.parametrize(
+    ("who", "record"),
+    [
+        (USER, "down"),
+        (USER, "gone"),
+        (USER, {"exclusive": "no"}),
+        (USER, {"request_id": "x"}),
+        # An admin's own read leaves out only a device that is gone.
+        (AS_ADMIN, "gone"),
+    ],
+    ids=["down", "gone", "exclusive-not-a-boolean", "request-id-not-an-id", "admin-gone"],
+)
+async def test_a_held_device_whose_record_cannot_be_read_is_judged_exclusive(
+    inventory, status, who, booked, record
+):
+    """KEPT is shared, and no read says so: the batch leaves it out and the read as the
+    system fails, finds nothing, or answers a record that cannot be used."""
+    inventory.devices[KEPT]["exclusive"] = False
+    if record == "down":
+        inventory.down = {"system"}
+    elif record == "gone":
+        del inventory.devices[KEPT]
+    else:
+        inventory.devices[KEPT].update(record)
+    rid = await _insert(status)
+    old_end = await _end(rid)
+    start, end = old_end + 2 * H, old_end + 4 * H
+    if not booked:
+        assert (await _extend(rid, who)).status_code == 200
+        return
+    await _book(KEPT, start, end)
+    resp = await _extend(rid, who)
+    _assert_refused(
+        resp, [_with_times(KEPT, start, end) if who == AS_ADMIN else {"device_id": KEPT}]
+    )
+    assert await _end(rid) == old_end
+
+
+@EDITABLE
+@CALLERS
+async def test_with_no_device_answer_a_later_end_judges_every_device_exclusive(
+    inventory, status, who
+):
+    """The batch itself fails, so the caller's own read answered no device: a regular
+    user reads no times, an admin all of them."""
+    for device in (KEPT, SEEN):
+        inventory.devices[device]["exclusive"] = False
+    inventory.down = {"batch"}
+    rid = await _insert(status)
+    old_end = await _end(rid)
+    start, end = old_end + 2 * H, old_end + 4 * H
+    await _book(SEEN, start, end)
+    resp = await _extend(rid, who)
+    _assert_refused(resp, [{"device_id": SEEN} if who == USER else _with_times(SEEN, start, end)])
+    assert inventory.asked == ["batch"]
+
+
+@pytest.mark.parametrize("kept", ["shared", "exclusive", "down", "gone"])
+async def test_one_hidden_device_leaves_the_verdict_on_another_as_it_is(inventory, kept):
+    """SEEN is shared and booked, KEPT hidden and free: neither is a reason to refuse,
+    whatever could be read of KEPT."""
+    inventory.devices[SEEN]["exclusive"] = False
+    inventory.devices[KEPT]["exclusive"] = kept == "exclusive"
+    if kept == "down":
+        inventory.down = {"system"}
+    if kept == "gone":
+        del inventory.devices[KEPT]
+    rid = await _insert()
+    old_end = await _end(rid)
+    await _book(SEEN, old_end + 2 * H, old_end + 4 * H)
+    resp = await _extend(rid)
+    assert resp.status_code == 200, resp.text
+    assert inventory.asked == ["batch", "system"]
+
+
+async def test_a_refusal_over_two_devices_has_an_entry_for_each(inventory):
+    rid = await _insert()
+    old_end = await _end(rid)
+    start, end = old_end + 2 * H, old_end + 4 * H
+    for device in (KEPT, SEEN):
+        await _book(device, start, end)
+    refused = (await _extend(rid)).json()["conflicts"]
+    assert sorted(refused, key=lambda c: c["device_id"]) == [
+        {"device_id": KEPT},
+        _with_times(SEEN, start, end),
+    ]
+    as_admin = (await _extend(rid, AS_ADMIN)).json()["conflicts"]
+    assert sorted(as_admin, key=lambda c: c["device_id"]) == [
+        _with_times(KEPT, start, end),
+        _with_times(SEEN, start, end),
+    ]
+
+
+async def test_a_hidden_instance_device_is_held_by_the_booking_that_requested_it(inventory):
+    """RES-CONFLICT-9 through the record read as the system: no ledger row names KEPT."""
+    request_id = uuid.uuid4()
+    inventory.devices[KEPT]["request_id"] = str(request_id)
+    rid = await _insert()
+    old_end = await _end(rid)
+    await _book(KEPT, old_end + 2 * H, old_end + 4 * H, request_id=request_id)
+    _assert_refused(await _extend(rid), [{"device_id": KEPT}])
+
+
+@pytest.mark.parametrize("flips", [False, True], ids=["stays-shared", "made-exclusive"])
+async def test_the_read_again_after_a_later_end_judges_a_hidden_device_by_its_record(
+    inventory, caplog, flips
+):
+    """RES-CONFLICT-10 for an extension that keeps a hidden shared device: it is read
+    again as it was read first, so it is reported when it became exclusive meanwhile and
+    nothing is logged when it did not."""
+    inventory.devices[KEPT]["exclusive"] = False
+    rid = await _insert()
+    old_end = await _end(rid)
+    other = await _book(KEPT, old_end + 2 * H, old_end + 4 * H)
+
+    async def flip(name):
+        inventory.devices[KEPT]["exclusive"] = flips and inventory.asked.count("system") > 1
+
+    inventory.on_read = flip
+    with (
+        patch(f"{SVC}._report_overlaps_after_exclusive_flip", new=REPORT_OVERLAPS),
+        caplog.at_level(logging.WARNING, logger=svc.logger.name),
+    ):
+        resp = await _extend(rid)
+    assert resp.status_code == 200, resp.text
+    assert inventory.asked == ["batch", "system"] * 2
+    assert [
+        (r.action, getattr(r, "other_reservation_id", None), getattr(r, "device_id", None))
+        for r in caplog.records
+    ] == ([("reservation_exclusive_hold_overlap", str(other), KEPT)] if flips else [])
+
+
+async def test_no_database_connection_is_held_while_the_held_devices_are_read(inventory):
+    held, sessions = [], []
+
+    async def note(name):
+        held.append((name, sessions[-1].in_transaction()))
+
+    inventory.on_read = note
+    rid = await _insert()
+    old_end = await _end(rid)
+    assert (await _extend(rid, sessions=sessions)).status_code == 200
+    assert held == [("batch", False), ("system", False)]
+    held.clear()
+    asked = await _call(
+        "POST",
+        "/availability",
+        *AS_ADMIN,
+        sessions,
+        json={
+            "device_ids": [KEPT, UNKNOWN],
+            "start_time": old_end.isoformat(),
+            "end_time": (old_end + H).isoformat(),
+            "exclude_reservation_id": str(rid),
+        },
+    )
+    assert asked.status_code == 200, asked.text
+    assert held == [("batch", False), ("system", False)]
+
+
+# The judge itself, `judged_devices_or_all_exclusive`, over what each read answers.
+JUDGED = [
+    # KEPT's kind, what fails, then: judged exclusive, answered, unread
+    ("shared", set(), {SEEN}, {SEEN}, set()),
+    ("exclusive", set(), {KEPT, SEEN}, {SEEN}, set()),
+    ("shared", {"system"}, {KEPT, SEEN}, {SEEN}, {KEPT}),
+    ("gone", set(), {KEPT, SEEN}, {SEEN}, {KEPT}),
+    ("shared", {"batch"}, {KEPT, SEEN}, set(), {KEPT, SEEN}),
+]
+
+
+@pytest.mark.parametrize(("kind", "down", "exclusive", "answered", "unread"), JUDGED)
+async def test_the_judge_reads_each_device_from_the_callers_answer_or_its_own_record(
+    inventory, kind, down, exclusive, answered, unread
+):
+    request_id = uuid.uuid4()
+    inventory.devices[KEPT].update(exclusive=kind == "exclusive", request_id=str(request_id))
+    if kind == "gone":
+        del inventory.devices[KEPT]
+    inventory.down = down
+    judged = await svc.judged_devices_or_all_exclusive(
+        [uuid.UUID(KEPT), uuid.UUID(SEEN)], "user-jwt"
+    )
+    assert judged == svc.JudgedDevices(
+        exclusive, {} if KEPT in unread else {KEPT: request_id}, answered, unread
+    )
+
+
+async def test_the_judge_takes_a_record_that_does_not_say_exclusive_as_exclusive(inventory):
+    """In either read: SEEN's record comes from the batch, KEPT's from the read as the
+    system."""
+    for device in (KEPT, SEEN):
+        del inventory.devices[device]["exclusive"]
+    judged = await svc.judged_devices_or_all_exclusive(
+        [uuid.UUID(KEPT), uuid.UUID(SEEN)], "user-jwt"
+    )
+    assert judged == svc.JudgedDevices({KEPT, SEEN}, {}, {SEEN}, set())
+
+
+async def test_a_batch_answer_with_an_unusable_record_judges_every_device_exclusive(inventory):
+    """A record in the batch's answer that cannot be used fails the batch: nothing more is
+    read, and a regular user's refusal has no times."""
+    for device in (KEPT, SEEN):
+        inventory.devices[device]["exclusive"] = False
+    inventory.devices[SEEN]["exclusive"] = "no"
+    rid = await _insert()
+    old_end = await _end(rid)
+    await _book(KEPT, old_end + 2 * H, old_end + 4 * H)
+    _assert_refused(await _extend(rid), [{"device_id": KEPT}])
+    assert inventory.asked == ["batch"]
+
+
+async def test_the_judge_asks_nothing_as_the_system_when_the_callers_read_answers(inventory):
+    judged = await svc.judged_devices_or_all_exclusive([uuid.UUID(SEEN)], "user-jwt")
+    assert judged == svc.JudgedDevices({SEEN}, {}, {SEEN}, set())
+    assert inventory.asked == ["batch"]
+
+
+# --- the neighbours of a later end, over the same hidden, shared, booked device ----------
+
+
+async def test_the_neighbouring_questions_about_a_hidden_booked_device(inventory):
+    """Availability refuses the question, the calendar leaves the reservation out, a
+    booking that names the device is refused, and a change of the set that keeps it reads
+    no booking."""
+    inventory.devices[KEPT]["exclusive"] = False
+    rid = await _insert()
+    old_end = await _end(rid)
+    window = {
+        "start_time": (old_end + H).isoformat(),
+        "end_time": (old_end + 5 * H).isoformat(),
+    }
+    await _book(KEPT, old_end - H, old_end + 4 * H)
+    asked = await _call("POST", "/availability", json={"device_ids": [KEPT], **window})
+    assert (asked.status_code, asked.json()) == (403, NO_ACCESS)
+    created = await _call("POST", "/", json={"device_ids": [KEPT], **window})
+    assert (created.status_code, created.json()) == (403, NO_ACCESS)
+    span = {"range_start": (old_end - 9 * H).isoformat(), "range_end": window["end_time"]}
+    calendar = await _call("GET", "/calendar", params=span)
+    assert (calendar.status_code, calendar.json()) == (200, [])
+    kept = await _patch(rid, [KEPT])
+    assert kept.status_code == 200, kept.text
+    assert set(await _stored(rid)) == {KEPT}

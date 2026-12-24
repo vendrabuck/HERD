@@ -299,14 +299,15 @@ def _window_conflicts(body: dict[str, Any], device_ids: set[str]) -> list[dict[s
 
     Reservations' window-conflict 409 (RES-CONFLICT-6) carries `conflicts` beside
     its string `detail`: one `{device_id, free_at, free_at_is_lower_bound, busy}`
-    per refused device, `busy` a list of `{start_time, end_time}`. The list is
-    taken only when it is non-empty and every entry has exactly the shape: a string
-    `device_id` that is a UUID naming one of this commit's own devices, times that
-    are strings naming an instant, and a boolean flag. Ids are compared as UUIDs, so
-    another spelling of the same id (upper case) still matches; the entry keeps
-    reservations' spelling. Each entry is rebuilt from those fields alone, so no
-    other key of the upstream body is relayed. Anything else is None, and the caller
-    keeps the plain text relay (AI-COMMIT-11).
+    per refused device, `busy` a list of `{start_time, end_time}`, or `{device_id}`
+    alone for a device it gives no times of. The list is taken only when it is
+    non-empty and every entry has exactly one of the two shapes: a string `device_id`
+    that is a UUID naming one of this commit's own devices, and either none of the
+    other three fields or times that are strings naming an instant and a boolean flag.
+    Ids are compared as UUIDs, so another spelling of the same id (upper case) still
+    matches; the entry keeps reservations' spelling. Each entry is rebuilt from those
+    fields alone, so no other key of the upstream body is relayed. Anything else is
+    None, and the caller keeps the plain text relay (AI-COMMIT-11).
     """
     own = {parsed for parsed in map(_as_uuid, device_ids) if parsed is not None}
     if not isinstance(body.get("detail"), str):
@@ -319,13 +320,16 @@ def _window_conflicts(body: dict[str, Any], device_ids: set[str]) -> list[dict[s
         if not isinstance(entry, dict):
             return None
         device_id = entry.get("device_id")
+        if not isinstance(device_id, str) or _as_uuid(device_id) not in own:
+            return None
+        if not entry.keys() & {"free_at", "free_at_is_lower_bound", "busy"}:
+            rebuilt.append({"device_id": device_id})
+            continue
         free_at = entry.get("free_at")
         lower_bound = entry.get("free_at_is_lower_bound")
         busy = entry.get("busy")
         if (
-            not isinstance(device_id, str)
-            or _as_uuid(device_id) not in own
-            or not _is_instant(free_at)
+            not _is_instant(free_at)
             or not isinstance(lower_bound, bool)
             or not isinstance(busy, list)
         ):

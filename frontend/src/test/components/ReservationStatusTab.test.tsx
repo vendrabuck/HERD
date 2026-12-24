@@ -517,4 +517,47 @@ describe("ReservationStatusTab extension availability (issue #1939)", () => {
     );
     expect(String(toastError.mock.calls.at(-1)?.[0])).not.toMatch(/eeeeeeee|Time conflict/);
   });
+
+  it("a refused extension's toast says Hidden device, with no time, for an entry that has none", async () => {
+    server.use(
+      names(),
+      http.post("/api/inventory/devices/batch", () => HttpResponse.json({ items: [] })),
+      http.post("/api/reservations/availability", () =>
+        HttpResponse.json(
+          { detail: "You do not have access to one or more requested devices" },
+          { status: 403 },
+        ),
+      ),
+      http.patch("/api/reservations/:id", () =>
+        HttpResponse.json(
+          {
+            detail: "Time conflict: devices ['eeeeeeee-hidden', 'd-2'] already reserved in the extended window",
+            conflicts: [
+              { device_id: "eeeeeeee-hidden" },
+              {
+                device_id: "d-2",
+                free_at: FREE_AT,
+                free_at_is_lower_bound: false,
+                busy: [{ start_time: "2026-06-02T03:00:00Z", end_time: FREE_AT }],
+              },
+            ],
+          },
+          { status: 409 },
+        ),
+      ),
+    );
+    const held = { ...BASE, device_ids: ["eeeeeeee-hidden", "d-2"] };
+    renderWithProviders(<ReservationStatusTab reservation={held} onUpdated={vi.fn()} />);
+    fireEvent.click(screen.getByText("Edit Schedule"));
+    fireEvent.change(screen.getByLabelText("End time"), { target: { value: laterLocal } });
+    await screen.findByText(/Could not check availability for this window\. You do not have access to one or more/);
+    fireEvent.click(screen.getByText("Save"));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        "Update refused: 2 devices are booked in this window\n" +
+          "Hidden device: busy in this window\n" +
+          `\u2068router-beta\u2069: busy in this window, ${FREE_FROM}`,
+      ),
+    );
+  });
 });

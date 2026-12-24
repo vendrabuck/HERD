@@ -19,7 +19,11 @@ services:
     # other machines can reach does not have to run with the public default; the
     # e2e suite reads the same variable. This override is excluded by
     # `make prod`, so production falls back to the random one-time password
-    # (issue #256).
+    # (issue #256). The config service signs in with this default only where the
+    # environment passes it, and stores it only where no password is stored: a
+    # generated one stays (OPS-CONFIG-39). DEVELOPMENT_DEFAULT in
+    # services/config/app/config_store.py is the same value;
+    # tests/unit/test_config_development_default.py compares them.
     environment:
       - CONFIG_ADMIN_PASSWORD=${CONFIG_ADMIN_PASSWORD:-admin123!}
     volumes:

@@ -5,13 +5,13 @@ from pathlib import Path
 import pytest
 from app.config_store import (
     ConfigAuthError,
-    change_password,
     is_configured,
     is_password_changed,
     load_auth,
     load_config,
     load_env_values,
     save_config,
+    store_chosen_record,
     verify_password,
 )
 from app.main import app
@@ -41,7 +41,7 @@ class TestConfigStore:
         assert verify_password("wrong-password") is False
 
     def test_change_password(self):
-        change_password("newpass123")
+        store_chosen_record("newpass123")
         assert verify_password("newpass123") is True
         assert verify_password(CFG_PASSWORD) is False
 
@@ -50,7 +50,7 @@ class TestConfigStore:
         # flag starts False and flips True on change (issue #256).
         monkeypatch.delenv("CONFIG_ADMIN_PASSWORD", raising=False)
         assert is_password_changed() is False
-        change_password("newpass123")
+        store_chosen_record("newpass123")
         assert is_password_changed() is True
 
     def test_load_auth_creates_file(self, tmp_config_dir):
@@ -561,6 +561,8 @@ class TestWriteSurfaceLockout:
             "/change-password", json={"new_password": "newpass123"}, headers=headers
         )
         assert changed.status_code == 200
+        # The change ends the session that made it and answers the one that goes on.
+        headers = {"Authorization": f"Bearer {changed.json()['token']}"}
         unlocked = await async_client.put(
             "/settings", json={"values": _REQUIRED_VALUES}, headers=headers
         )
@@ -828,24 +830,29 @@ class TestAuthFileNotAnObject:
         ids=[*(f"file_{k}" for k in _NON_OBJECT_AUTH), *(f"obj_{k}" for k in _NOT_ROTATED_OBJECTS)],
     )
     async def test_a_session_from_before_the_file_changed_cannot_write_or_apply(
-        self, payload, async_client, tmp_config_dir
+        self, payload, async_client, tmp_config_dir, monkeypatch
     ):
-        # A session issued against the good file outlives the file's change; the
-        # write surface reads the new file and answers 403, never 500 or 200.
+        # The write surface reads the new file on every request, never answering 500
+        # or 200. A file that is not an object cannot be held against the session: 503.
+        # One that keeps the session's hash and lost its flag: 403.
         headers = await _session_headers(async_client)
+        # No variable, so an unchanged record stands as it is (OPS-CONFIG-39).
+        monkeypatch.delenv("CONFIG_ADMIN_PASSWORD")
+        expected = (503, {"detail": STORE_UNUSABLE_DETAIL})
         with open(os.path.join(tmp_config_dir, "config.json"), "w") as f:
             json.dump(_REQUIRED_VALUES, f)
         config_before = load_config()
         if isinstance(payload, dict):
             # Keep a usable hash, so only password_changed is malformed.
             payload = {"password_hash": load_auth()["password_hash"], **payload}
+            expected = (403, {"detail": ROTATE_FIRST_DETAIL})
         _write_auth_json(tmp_config_dir, payload)
         put = await async_client.put(
             "/settings", json={"values": _REQUIRED_VALUES}, headers=headers
         )
-        assert (put.status_code, put.json()) == (403, {"detail": ROTATE_FIRST_DETAIL})
+        assert (put.status_code, put.json()) == expected
         apply = await async_client.post("/apply", headers=headers)
-        assert (apply.status_code, apply.json()) == (403, {"detail": ROTATE_FIRST_DETAIL})
+        assert (apply.status_code, apply.json()) == expected
         assert load_config() == config_before
 
     @pytest.mark.asyncio
@@ -950,16 +957,16 @@ class TestUnreadableFilesFailClosed:
         )
         login = await async_client.post("/login", json={"password": CFG_PASSWORD})
         assert (login.status_code, login.json()) == (401, {"detail": "Invalid password"})
-        put = await async_client.put(
-            "/settings", json={"values": _REQUIRED_VALUES}, headers=headers
-        )
-        assert (put.status_code, put.json()) == (403, {"detail": ROTATE_FIRST_DETAIL})
-        apply = await async_client.post("/apply", headers=headers)
-        assert (apply.status_code, apply.json()) == (403, {"detail": ROTATE_FIRST_DETAIL})
-        change = await async_client.post(
-            "/change-password", json={"new_password": "newpass123"}, headers=headers
-        )
-        assert (change.status_code, change.json()) == (503, {"detail": STORE_UNUSABLE_DETAIL})
+        # Every route a session opens: the session cannot be held against the file.
+        for method, route, body in [
+            ("GET", "/settings", None),
+            ("PUT", "/settings", {"values": _REQUIRED_VALUES}),
+            ("POST", "/apply", None),
+            ("GET", "/apply/last", None),
+            ("POST", "/change-password", {"new_password": "newpass123"}),
+        ]:
+            answer = await async_client.request(method, route, json=body, headers=headers)
+            assert (answer.status_code, answer.json()) == (503, {"detail": STORE_UNUSABLE_DETAIL})
         assert _snapshot(path) == ("<dir>" if content is None else content)
         assert not os.path.exists(os.path.join(tmp_config_dir, "config.json"))
 

@@ -4,6 +4,7 @@ import { isUnreadableAnswer } from "@/api/answerGuard";
 import { ownValue } from "@/lib/ownValue";
 import { isolated } from "@/lib/operatorText";
 import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
+import { HIDDEN_DEVICE_LABEL } from "@/lib/deviceLabels";
 
 /**
  * The raw `detail` of an axios error's response body, typed `unknown` on
@@ -241,14 +242,17 @@ export function structuredDetail<T>(
  * One refused device of a reservation window conflict (issue #1939,
  * RES-CONFLICT-6): when it is free again and the runs that hold it. No holder
  * is named, for any caller. `free_at` is exact unless `free_at_is_lower_bound`
- * says the device may stay held past it.
+ * says the device may stay held past it. An entry with no times holds the id
+ * alone: the device is busy in the window.
  */
-export interface WindowConflictDevice {
-  device_id: string;
-  free_at: string;
-  free_at_is_lower_bound: boolean;
-  busy: { start_time: string; end_time: string }[];
-}
+export type WindowConflictDevice = { device_id: string } & (
+  | {
+      free_at: string;
+      free_at_is_lower_bound: boolean;
+      busy: { start_time: string; end_time: string }[];
+    }
+  | { free_at?: undefined; free_at_is_lower_bound?: undefined; busy?: undefined }
+);
 
 /** The window-conflict 409 of create and both PATCH paths, read by `windowConflictDetail`. */
 export interface WindowConflictDetail {
@@ -263,6 +267,8 @@ export const isInstantString: FieldCheck = (value) =>
 
 const isBoolean: FieldCheck = (value) => typeof value === "boolean";
 
+const isAbsent: FieldCheck = (value) => value === undefined;
+
 /**
  * Narrows a failed create or PATCH to the window-conflict 409 (issue #1939,
  * RES-CONFLICT-6): `{detail: "<sentence>", conflicts: [{device_id, free_at,
@@ -271,9 +277,9 @@ const isBoolean: FieldCheck = (value) => typeof value === "boolean";
  * #1406 rule): `detail` a string, `conflicts` a non-empty list whose every
  * entry has a string `device_id`, `free_at` a string naming an instant,
  * `free_at_is_lower_bound` a boolean, and `busy` a list of runs whose two
- * times name instants. Anything else, an older server's plain 409, the v1
- * facade, any other status, is null, so the caller falls back to
- * `errorDetail`, which still shows the sentence.
+ * times name instants, or none of those three. Anything else, an older
+ * server's plain 409, the v1 facade, any other status, is null, so the caller
+ * falls back to `errorDetail`, which still shows the sentence.
  */
 export function windowConflictDetail(err: unknown): WindowConflictDetail | null {
   const response = (err as { response?: { status?: unknown; data?: unknown } } | null | undefined)
@@ -288,20 +294,24 @@ export function windowConflictDetail(err: unknown): WindowConflictDetail | null 
  * A window conflict's `conflicts` as the narrowers check it (issue #1939): a
  * non-empty list whose every entry has a string `device_id`, `free_at` a
  * string naming an instant, `free_at_is_lower_bound` a boolean, and `busy` a
- * list of runs whose two times name instants. Shared by `windowConflictDetail`
- * and the AI commit's `aiCommitWindowConflictDetail` (issue #2140).
+ * list of runs whose two times name instants, or none of those three fields.
+ * Shared by `windowConflictDetail` and the AI commit's
+ * `aiCommitWindowConflictDetail` (issue #2140).
  */
 const isWindowConflictList: FieldCheck = (list) =>
-  isListOf(list, (entry) =>
-    hasFields(entry, {
-      device_id: isString,
-      free_at: isInstantString,
-      free_at_is_lower_bound: isBoolean,
-      busy: (runs) =>
-        isListOf(runs, (run) =>
-          hasFields(run, { start_time: isInstantString, end_time: isInstantString }),
-        ),
-    }),
+  isListOf(
+    list,
+    (entry) =>
+      hasFields(entry, { device_id: isString }) &&
+      (hasFields(entry, { free_at: isAbsent, free_at_is_lower_bound: isAbsent, busy: isAbsent }) ||
+        hasFields(entry, {
+          free_at: isInstantString,
+          free_at_is_lower_bound: isBoolean,
+          busy: (runs) =>
+            isListOf(runs, (run) =>
+              hasFields(run, { start_time: isInstantString, end_time: isInstantString }),
+            ),
+        })),
   ) && (list as unknown[]).length > 0;
 
 /**
@@ -336,7 +346,8 @@ export type DeviceNameLookup = (deviceId: string) => string | undefined;
  * device of a window conflict, in the server's order (issue #1939). A name
  * `nameOf` answers is operator text and goes through `isolated`; a device it
  * answers no name for reads `Unknown device`, fixed words with no isolate,
- * never its id (issue #2140).
+ * never its id (issue #2140). An entry with no times ends after `busy in this
+ * window`, and reads `Hidden device` where there is no name.
  */
 export function windowConflictLines(
   conflicts: readonly WindowConflictDevice[],
@@ -344,6 +355,9 @@ export function windowConflictLines(
 ): string[] {
   return conflicts.map((c) => {
     const name = nameOf(c.device_id);
+    if (c.free_at === undefined) {
+      return `${name === undefined ? HIDDEN_DEVICE_LABEL : isolated(name)}: busy in this window`;
+    }
     const device = name === undefined ? UNKNOWN_DEVICE_LABEL : isolated(name);
     return `${device}: busy in this window, ${freeFromText(c.free_at, c.free_at_is_lower_bound)}`;
   });
@@ -856,6 +870,25 @@ export function configChangePasswordErrorText(err: unknown): string {
   const detail = responseDetail(err);
   if (status !== 422 || typeof detail !== "string") return CONFIG_CHANGE_PASSWORD_FALLBACK;
   return detailText(detail, CONFIG_CHANGE_PASSWORD_FALLBACK);
+}
+
+/**
+ * The config service's 403 for a save or an apply while the password is one nobody
+ * chose (OPS-CONFIG-9), as `require_password_rotated` in `services/config/app/main.py`
+ * words it; `tests/unit/test_config_development_default.py` holds the two equal.
+ */
+export const CONFIG_CHANGE_FIRST_DETAIL =
+  "Change the config password before modifying or applying configuration";
+
+/** True for that 403 alone, so any other refusal leaves the editor open. */
+export function configChangeFirst(err: unknown): boolean {
+  const status = (err as { response?: { status?: number } } | null | undefined)?.response?.status;
+  return status === 403 && responseDetail(err) === CONFIG_CHANGE_FIRST_DETAIL;
+}
+
+/** True for a 401: the config session has ended, so the page signs in again. */
+export function configSessionEnded(err: unknown): boolean {
+  return (err as { response?: { status?: number } } | null | undefined)?.response?.status === 401;
 }
 
 /**
