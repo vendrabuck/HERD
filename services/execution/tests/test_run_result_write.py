@@ -171,7 +171,8 @@ class _ClockLoop(asyncio.SelectorEventLoop):
 # How each try ends, and the seconds at which the tries begin and the trying ends.
 SCHEDULES = {
     "fails_at_once": (0, [0, 0, 0.5, 1.5, 3.5, 7.5, 15.5, 23.5, 31.5, 39.5, 47.5, 55.5], 55.5),
-    "fails_after_3_seconds": (3, [0, 3, 6.5, 10.5, 15.5, 22.5, 33.5, 44.5, 55.5], 58.5),
+    # The next one would begin at 60, with no time left.
+    "fails_slowly": (1.25, [0, 1.25, 3, 5.25, 8.5, 13.75, 23, 32.25, 41.5, 50.75], 52),
     "hangs": (3600, [0, 20, 40.5], 60),
 }
 
