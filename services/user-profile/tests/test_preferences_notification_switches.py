@@ -132,6 +132,23 @@ def _deep(levels: int) -> object:
     return value
 
 
+async def test_a_key_beside_the_switches_that_no_read_answers_stays_stored(client, session_factory):
+    """Only the answer leaves it out (OPS-PREF-10), so the merge must not start from it."""
+    deep = _deep(JSON_OBJECT_MAX_DEPTH)
+    await _store(session_factory, {"notifications": OPPOSITE, "deep": deep})
+    wanted = _with(OPPOSITE, "events", "a", True)
+    assert await _patch(client, {"events": {"a": True}}) == {"notifications": wanted}
+    async with session_factory() as session:
+        stored = await session.get(UserPreferences, USER_ID)
+        assert stored.extras == {"notifications": wanted, "deep": deep}
+
+
+async def test_a_patch_that_names_no_switch_stores_the_missing_defaults(client, session_factory):
+    await _store(session_factory, {"notifications": {"channels": {"b": True}}})
+    extras = await _patch(client, {})
+    assert extras == {"notifications": _with(DEFAULTS, "channels", "b", True)}
+
+
 # A value notifications cannot read makes it answer the defaults for all of them
 # (INTEG-PREFS-2): kept, it would do so after this save too. What it can read stays.
 @pytest.mark.parametrize(
