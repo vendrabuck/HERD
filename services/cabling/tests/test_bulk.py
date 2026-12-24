@@ -16,10 +16,14 @@ stands in for that header's absence.
 """
 
 import asyncio
+import collections
 import concurrent.futures
+import contextlib
+import copy
 import csv
 import functools
 import io
+import itertools
 import json
 import sys
 import threading
@@ -41,8 +45,10 @@ from app.services.bulk_service import (
 )
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import delete, event, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from tests import _topology_round_trip as lab
 
 ADMIN_ID = str(uuid.uuid4())
 ADMIN_PAYLOAD = {"sub": ADMIN_ID, "username": "admin", "role": "admin"}
@@ -685,18 +691,18 @@ async def _topology_state() -> list[tuple]:
 
 
 @pytest.mark.asyncio
-async def test_dry_run_duplicate_new_name_matches_commit_row_for_row(admin_client):
-    """The issue's repro: a file naming one NEW topology twice. The commit
-    creates it on the first row and updates it on the second, so the dry run
-    must report `create, update` too, not `create, create`. The file also
-    carries an update of an existing topology and an unresolvable row, and the
-    dry run writes nothing at all."""
+async def test_dry_run_sees_an_earlier_rows_create_as_the_commit_does(admin_client):
+    """A file whose second row is judged by what its first one creates: `Once` is
+    created, and `Once ` then differs only by a space from a stored name (issue
+    #2382). The dry run must reject it too, not report `create, create`. The file also
+    carries an update of an existing topology and an unresolvable row, and the dry run
+    writes nothing at all."""
     await _seed_connection()
     ghost = _canvas_with_names()
     ghost["nodes"].append({"id": "n3", "data": {"device": {"name": "ghost"}, "label": "ghost"}})
     items = [
-        {"name": "Twice", "canvas": _canvas_with_names()},
-        {"name": "Twice", "canvas": _isolated_nodes_canvas()},
+        {"name": "Once", "canvas": _canvas_with_names()},
+        {"name": "Once ", "canvas": _isolated_nodes_canvas()},
         {"name": "Existing", "canvas": _isolated_nodes_canvas()},
         {"name": "Ghost", "canvas": ghost},
     ]
@@ -709,28 +715,11 @@ async def test_dry_run_duplicate_new_name_matches_commit_row_for_row(admin_clien
 
     assert dry["dry_run"] is True
     assert real["dry_run"] is False
-    assert [r["action"] for r in dry["rows"]] == ["create", "update", "update", "reject"]
+    assert [r["action"] for r in dry["rows"]] == ["create", "reject", "update", "reject"]
+    assert dry["rows"][1]["reason"].startswith("no topology is named 'Once ', but one is")
     assert dry["rows"][3]["reason"] == "unresolved device names: ghost"
     assert _without_flag(dry) == _without_flag(real)
-    # The commit really did create then update: one "Twice", two versions.
-    async with TestSessionLocal() as session:
-        twice = (
-            (await session.execute(select(Topology).where(Topology.name == "Twice")))
-            .scalars()
-            .all()
-        )
-        assert len(twice) == 1
-        assert twice[0].canvas_data["edges"] == []
-        versions = (
-            (
-                await session.execute(
-                    select(TopologyVersion).where(TopologyVersion.topology_id == twice[0].id)
-                )
-            )
-            .scalars()
-            .all()
-        )
-        assert sorted(v.version_number for v in versions) == [1, 2]
+    assert await _topology_names(admin_client) == ["Existing", "Once"]
 
 
 @pytest.mark.asyncio
@@ -990,25 +979,26 @@ async def test_owned_match_preferred_over_older_foreign_topology(user_client):
 
 
 @pytest.mark.asyncio
-async def test_admin_owned_match_preferred_on_name_collision(admin_client):
-    """The owned-match preference applies to admins too: an admin importing
-    their own export updates their own row, not another user's older one."""
+async def test_an_admins_own_topology_is_not_preferred_over_another_of_its_name(admin_client):
+    """An admin may update both, so a row with no id cannot say which it means and
+    updates neither (issue #2382)."""
     await _seed_connection()
     foreign_canvas = _canvas_with_ids()
     foreign_tid = await _seed_topology(
         "SharedAdmin", OTHER_ID, foreign_canvas, created_at=datetime(2020, 1, 1)
     )
+    own_canvas = _canvas_with_ids()
     own_tid = await _seed_topology(
-        "SharedAdmin", ADMIN_ID, _canvas_with_ids(), created_at=datetime(2024, 1, 1)
+        "SharedAdmin", ADMIN_ID, own_canvas, created_at=datetime(2024, 1, 1)
     )
     with _resolver({"switch-a": DEV_A, "switch-b": DEV_B}):
         resp = await _import_json(
             admin_client, [{"name": "SharedAdmin", "canvas": _isolated_nodes_canvas()}]
         )
     report = resp.json()
-    assert report["updated"] == 1
-    assert report["rejected"] == 0
-    assert (await _stored_canvas(own_tid))["edges"] == []
+    assert (report["updated"], report["rejected"]) == (0, 1)
+    assert report["rows"][0]["reason"].startswith("more than one topology is named 'SharedAdmin'")
+    assert await _stored_canvas(own_tid) == own_canvas
     assert await _stored_canvas(foreign_tid) == foreign_canvas
 
 
@@ -1155,14 +1145,16 @@ async def test_csv_export_import_preserves_ports_through_fork_resolve(admin_clie
     before_wires = sorted((s.port_a, s.port_b) for s in before.specs)
     assert before_wires == [("eth0", "eth0"), ("eth1", "eth1")]
 
-    csv_body = (await admin_client.get("/topologies/export", params={"format": "csv"})).text
-    # Rename the source so the import creates a fresh topology from the CSV alone.
+    exported = (await admin_client.get("/topologies/export", params={"format": "csv"})).content
+    # Without its id, and with the source renamed, the row creates a fresh topology from
+    # the CSV alone.
+    csv_body = _without_ids(exported, "csv")
     await admin_client.put(f"/topologies/{tid}", json={"name": "Port Lab source"})
     with _resolver({"switch-a": DEV_A, "switch-b": DEV_B}):
         imported = await admin_client.post(
             "/topologies/import",
             params={"format": "csv"},
-            files={"file": ("t.csv", io.BytesIO(csv_body.encode()), "text/csv")},
+            files={"file": ("t.csv", io.BytesIO(csv_body), "text/csv")},
         )
     assert imported.status_code == 200, imported.text
     assert imported.json()["created"] == 1, imported.text
@@ -1783,7 +1775,7 @@ async def test_a_canvas_the_name_pass_cannot_read_is_a_rejected_row(user_client,
     with _resolver({}) as resolver:
         resp = await _import_json(user_client, items, dry_run=str(dry_run).lower())
     assert resp.status_code == 200, resp.text
-    assert resp.json()["rows"] == _rows_with_reject(bad_index, reason, identity="bad-lab")
+    assert resp.json()["rows"] == _rows_with_reject(bad_index, reason, identity="  bad-lab  ")
     resolver.assert_not_called()
     await _assert_good_rows_landed(user_client, dry_run)
 
@@ -1993,18 +1985,19 @@ async def test_a_topology_name_past_the_field_limit_is_read(user_client, dry_run
     ("name", "reason"),
     [
         ("n" * 100, None),
-        ("  " + "n" * 100 + "  ", None),
+        (" " + "n" * 99, None),
+        (" " + "n" * 100, "name: must be at most 100 characters"),
         ("n" * 101, "name: must be at most 100 characters"),
         ("m" * 255, "name: must be at most 100 characters"),
         ("o" * 256, "name: must be at most 100 characters"),
         ("a\x00b", "name: must not hold a NUL character"),
         ("\x00", "name: must not hold a NUL character"),
     ],
-    ids=["100", "100_padded", "101", "255", "256", "nul", "only_nul"],
+    ids=["100", "100_with_a_space", "100_and_a_space", "101", "255", "256", "nul", "only_nul"],
 )
 async def test_a_topology_name_is_held_to_the_topology_routes_bound(user_client, name, reason):
-    """The import's name bound is `TopologyCreate`'s: at most 100 characters once
-    stripped, and no NUL; past it the row is rejected with a reason naming the
+    """The import's name bound is `TopologyCreate`'s: at most 100 characters, a space
+    at either end counted, and no NUL; past it the row is rejected with a reason naming the
     field, and the other rows import."""
     resp = await _import_json(user_client, [{"name": name}, {"name": "other"}], dry_run="true")
     assert resp.status_code == 200, resp.text
@@ -2057,7 +2050,7 @@ async def test_a_cr_only_csv_with_edges_imports_its_wiring(admin_client):
     assert resp.status_code == 200, resp.text
     assert [(r["action"], r["identity"]) for r in resp.json()["rows"]] == [("create", "lab")]
     exported = await admin_client.get("/topologies/export", params={"format": "csv"})
-    assert exported.text.splitlines()[1] == "lab,switch-a,eth0,switch-b,eth0,L1"
+    assert exported.text.splitlines()[1].startswith("lab,switch-a,eth0,switch-b,eth0,L1,")
 
 
 @pytest.mark.asyncio
@@ -2402,3 +2395,717 @@ async def test_a_streamed_upload_with_no_length_is_held_to_the_exact_file_bound(
             }
         ]
     }
+
+
+# A row updates the topology it came from, or none (issue #2382) --------------------------
+#
+# The export carries each topology's id. `_import_as` and the table below go through the
+# real routes; every stored column of every topology and version is compared.
+
+
+@contextlib.asynccontextmanager
+async def _client_as(caller: str):
+    app.dependency_overrides[get_current_user_payload] = lambda: lab.CALLERS[caller]
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            with lab.lab_services():
+                yield ac
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+@pytest.mark.parametrize("caller", sorted(lab.CALLERS))
+async def test_an_export_of_names_an_import_could_confuse_changes_nothing_stored(caller, fmt):
+    """Every name three times, twice with one owner and once with another, each on a
+    canvas of its own: whoever imports the export back, each row is an update of its own
+    topology that writes nothing, or, for a topology the caller may not update, the
+    not_authorized reject."""
+    await lab.cable_every_pair(TestSessionLocal)
+    owners = {}
+    for n, (name, owner) in enumerate(
+        itertools.product(lab.NAMES, (lab.ONE, lab.ONE, lab.TWO)),
+    ):
+        first, second = list(itertools.permutations(lab.DEVICES, 2))[n % 12]
+        canvas = lab.pair_canvas(first, second, x=n)
+        owners[await lab.store(TestSessionLocal, name, owner, canvas)] = owner
+    async with _client_as(caller) as client:
+        rows = await lab.assert_round_trip_changes_nothing(client, TestSessionLocal, fmt)
+    who = lab.CALLERS[caller]
+    mine = [o for o in owners.values() if who["role"] == "admin" or o is who]
+    assert collections.Counter((r["action"], r["reason"]) for r in rows) == collections.Counter(
+        {("update", None): len(mine), ("reject", NOT_OWNED_REASON): len(owners) - len(mine)}
+    )
+    names = collections.Counter(name for name in lab.NAMES for _ in range(3) if name.strip())
+    assert collections.Counter(r["identity"] for r in rows if r["identity"]) == names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+@pytest.mark.parametrize("kind", sorted(lab.CANVASES))
+async def test_an_export_imported_back_changes_no_canvas_of_any_kind(kind, fmt):
+    """What a format leaves out (in a CSV: positions, a device with no line, a network
+    element; in both: the id of a device with no name) is not lost to an unchanged
+    import. Another user's reservation is never asked about, since nothing changes."""
+    await lab.cable_every_pair(TestSessionLocal)
+    await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.CANVASES[kind])
+    async with _client_as("one") as client:
+        with lab.lab_services() as lock:
+            rows = await lab.assert_round_trip_changes_nothing(client, TestSessionLocal, fmt)
+    lock.assert_not_awaited()
+    has_line = bool((lab.CANVASES[kind] or {}).get("edges"))
+    assert [(r["action"], r["identity"]) for r in rows] == (
+        [("update", "Lab")] if fmt == "json" or has_line else []
+    )
+
+
+_UNKNOWN_ID = str(uuid.uuid4())
+
+
+def _taken(name):
+    return (
+        f"no topology here has this row's id, but one is named {name!r}; remove the id to "
+        "update that one by its name, or give the new topology another name"
+    )
+
+
+def _ambiguous(name):
+    return (
+        f"more than one topology is named {name!r}, and this row has no id to say which one it "
+        "is; add its id, which an export writes"
+    )
+
+
+def _outer_space(name, stored):
+    return (
+        f"no topology is named {name!r}, but one is named {stored!r}, and the names differ only "
+        "by a space at the start or end; correct the name, or give a new topology another name"
+    )
+
+
+def _anothers_name(stored, name):
+    return (
+        f"the id is that of the topology named {stored!r}, not {name!r}; correct the name to "
+        "update that topology, or remove the id"
+    )
+
+
+# What is stored (name, owner), who imports, the row (the index of the stored topology its
+# id is, "unknown", or None for no id; and its name), and what the row does: the index of
+# the topology it updates, "create", or its reason. `csv` holds the outcome where a CSV row
+# differs.
+_L1, _L2, _S1, _S2 = ("Lab", "one"), ("Lab", "two"), ("Lab ", "one"), ("Lab ", "two")
+_ROW_TABLE = [
+    # The row has the id of a stored topology.
+    ("id_own", [_L1], "one", (0, "Lab"), 0, None),
+    ("id_first_of_two", [_L1, _L1], "one", (0, "Lab"), 0, None),
+    ("id_second_of_two", [_L1, _L1], "one", (1, "Lab"), 1, None),
+    ("id_own_beside_anothers", [_L2, _L1], "one", (1, "Lab"), 1, None),
+    ("id_spaced_name", [_L1, _S1], "one", (1, "Lab "), 1, None),
+    ("id_admin", [_L1, _L2], "admin", (1, "Lab"), 1, None),
+    ("id_blank_name", [("  ", "one")], "one", (0, "  "), 0, None),
+    ("id_anothers", [_L2], "one", (0, "Lab"), NOT_OWNED_REASON, None),
+    ("id_anothers_beside_own", [_L2, _L1], "one", (0, "Lab"), NOT_OWNED_REASON, None),
+    ("id_anothers_other_name", [_L2], "one", (0, "Mine"), NOT_OWNED_REASON, None),
+    ("id_other_name", [_L1], "one", (0, "New"), _anothers_name("Lab", "New"), None),
+    ("id_spaced_other_name", [_L1], "one", (0, "Lab "), _anothers_name("Lab", "Lab "), None),
+    ("id_no_name", [_L1], "one", (0, ""), "missing required field: name", None),
+    # No topology has the row's id.
+    ("unknown_new", [], "one", ("unknown", "Lab"), "create", None),
+    ("unknown_new_spaced", [], "one", ("unknown", "Lab "), "create", None),
+    ("unknown_beside_spaced", [_S1], "one", ("unknown", "Lab"), "create", None),
+    ("unknown_own_name", [_L1], "one", ("unknown", "Lab"), _taken("Lab"), None),
+    ("unknown_admin", [_L2], "admin", ("unknown", "Lab"), _taken("Lab"), None),
+    ("unknown_two", [_L1, _L1], "one", ("unknown", "Lab"), _taken("Lab"), None),
+    ("unknown_anothers_name", [_L2], "one", ("unknown", "Lab"), NOT_OWNED_REASON, None),
+    ("unknown_spaced", [_L1], "one", ("unknown", "Lab "), _outer_space("Lab ", "Lab"), None),
+    ("unknown_blank", [], "one", ("unknown", "  "), "missing required field: name", None),
+    # The row has no id.
+    ("name_new", [], "one", (None, "Lab"), "create", None),
+    ("name_new_spaced", [], "one", (None, " Lab"), "create", None),
+    ("name_other_case", [_L1], "one", (None, "lab"), "create", None),
+    ("name_beside_spaced", [_S1], "one", (None, "Lab"), "create", None),
+    ("name_own", [_L1], "one", (None, "Lab"), 0, None),
+    ("name_own_spaced", [_L1, _S1], "one", (None, "Lab "), 1, None),
+    ("name_own_blank", [(" ", "one"), ("  ", "one")], "one", (None, "  "), 1, None),
+    ("name_admin", [_L2], "admin", (None, "Lab"), 0, None),
+    ("name_own_beside_anothers", [_L2, _L1], "one", (None, "Lab"), 1, _ambiguous("Lab")),
+    ("name_own_beside_three", [_L2, _L2, _L2, _L1], "one", (None, "Lab"), 3, _ambiguous("Lab")),
+    ("name_two_own", [_L1, _L1], "one", (None, "Lab"), _ambiguous("Lab"), None),
+    ("name_admin_two_owners", [_L1, _L2], "admin", (None, "Lab"), _ambiguous("Lab"), None),
+    ("name_anothers", [_L2], "one", (None, "Lab"), NOT_OWNED_REASON, None),
+    ("name_anothers_two", [_L2, _L2], "one", (None, "Lab"), NOT_OWNED_REASON, None),
+    ("name_spaced", [_L1], "one", (None, "Lab "), _outer_space("Lab ", "Lab"), None),
+    ("name_spaced_both_ends", [_L1], "one", (None, "\tLab "), _outer_space("\tLab ", "Lab"), None),
+    ("name_spaced_anothers", [_L2], "one", (None, "Lab "), _outer_space("Lab ", "Lab"), None),
+    ("name_own_beside_spaced_two", [_S2, _S2, _L1], "one", (None, "Lab"), 2, None),
+    ("name_blank", [], "one", (None, " "), "missing required field: name", None),
+]
+
+
+def _row_file(fmt: str, rows: list[tuple[str | None, str]]) -> bytes:
+    """A file of one topology per `(id, name)`, each a line from `led` to `led `, which no
+    stored canvas of the table holds."""
+    if fmt == "json":
+        canvas = lab.pair_canvas("led", "led ")
+        return json.dumps([{"id": i, "name": name, "canvas": canvas} for i, name in rows]).encode()
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow([*_CSV_HEADER.split(","), "topology_id"])
+    for i, name in rows:
+        writer.writerow([name, "led", "p", "led ", "p", "L1", i])
+    return out.getvalue().encode()
+
+
+def _device_names(canvas: dict) -> list[str]:
+    return [node["data"]["device"]["name"] for node in canvas["nodes"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+@pytest.mark.parametrize(
+    ("in_store", "caller", "row", "outcome", "outcome_csv"),
+    [pytest.param(*case[1:], id=case[0]) for case in _ROW_TABLE],
+)
+async def test_a_row_updates_the_topology_it_names_and_no_other(
+    in_store, caller, row, outcome, outcome_csv, fmt
+):
+    """The table: the row's report, dry run and commit alike, and every stored column of
+    every topology but the one the row updates what it was."""
+    await lab.cable_every_pair(TestSessionLocal)
+    ids = [
+        await lab.store(
+            TestSessionLocal, name, lab.CALLERS[owner], lab.pair_canvas("sw-a", "sw-b", x=n)
+        )
+        for n, (name, owner) in enumerate(in_store)
+    ]
+    which, name = row
+    row_id = {None: None, "unknown": _UNKNOWN_ID}.get(which) if which not in (0, 1) else ids[which]
+    outcome = outcome_csv if fmt == "csv" and outcome_csv is not None else outcome
+    action = "update" if isinstance(outcome, int) else outcome
+    reason = None if action in ("update", "create") else outcome
+    before = await lab.stored(TestSessionLocal)
+    async with _client_as(caller) as client:
+        content = _row_file(fmt, [(row_id, name)])
+        dry = await lab.import_file(client, content, fmt, True)
+        assert await lab.stored(TestSessionLocal) == before
+        assert await lab.import_file(client, content, fmt, False) == dry
+    [reported] = dry
+    assert (reported["action"], reported["reason"]) == (
+        ("reject", reason) if reason else (action, None)
+    )
+    assert reported["identity"] == (name if name.strip() else None)
+
+    after = await lab.stored(TestSessionLocal)
+    new = {i: row for i, row in after.items() if i not in before}
+    changed = [n for n, i in enumerate(ids) if after[i] != before[i]]
+    assert changed == ([outcome] if action == "update" else [])
+    assert [(t["name"], str(t["created_by"])) for t in new.values()] == (
+        [(name, lab.CALLERS[caller]["sub"])] if action == "create" else []
+    )
+    for written in [after[ids[n]] for n in changed] + list(new.values()):
+        assert written["name"] == written["versions"][-1]["name"] == name
+        assert _device_names(written["canvas_data"]) == ["led", "led "]
+        assert len(written["versions"]) == (2 if changed else 1)
+
+
+def _same_name(name):
+    return (
+        f"another topology in this file is also named {name!r}, and this one has no id to tell "
+        "them apart; add its id, which an export writes, or give it another name"
+    )
+
+
+_SAME_ID = (
+    "more than one topology in this file has this id; keep the id on the topology it belongs "
+    "to and remove it from the others"
+)
+_OTHER_UNKNOWN_ID = str(uuid.uuid4())
+
+
+def _loose_lines(name):
+    return (
+        f"other lines of this file are also named {name!r} and have no valid topology_id, so "
+        "they may belong to this topology; give every line the topology_id of its topology, or "
+        "another name"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+@pytest.mark.parametrize(
+    ("rows", "outcomes"),
+    [
+        ([("own", "Lab"), ("own", "Copy")], [_SAME_ID, _SAME_ID]),
+        ([("OWN", "Lab"), ("own", "Copy")], [_SAME_ID, _SAME_ID]),
+        ([("own", "Lab"), (None, "Lab")], ["update", _same_name("Lab")]),
+        ([(None, "Lab"), ("own", "Lab")], [_same_name("Lab"), "update"]),
+        (
+            [("own", "Lab"), ("own", "Copy"), (None, "Lab")],
+            [_SAME_ID, _SAME_ID, _same_name("Lab")],
+        ),
+        ([("own", "Lab"), (_UNKNOWN_ID, "Lab")], ["update", _taken("Lab")]),
+        ([(None, "New"), (_UNKNOWN_ID, "New")], [_same_name("New"), "create"]),
+        ([(_UNKNOWN_ID, "New"), (_OTHER_UNKNOWN_ID, "New")], ["create", "create"]),
+        ([(_UNKNOWN_ID, "New"), (_OTHER_UNKNOWN_ID, "New ")], ["create", "create"]),
+        ([(None, "New"), (None, "New ")], ["create", _outer_space("New ", "New")]),
+        ([(_UNKNOWN_ID, "New"), (None, "New ")], ["create", _outer_space("New ", "New")]),
+        ([(None, "New"), (_UNKNOWN_ID, "New ")], ["create", "create"]),
+        ([(None, "New "), (None, "New")], ["create", "create"]),
+    ],
+    ids=[
+        "one_id_two_names",
+        "one_id_spelled_two_ways",
+        "an_id_and_none",
+        "none_and_an_id",
+        "one_id_two_names_and_none",
+        "an_id_and_an_unknown_one",
+        "none_and_an_unknown_id",
+        "two_unknown_ids",
+        "two_unknown_ids_apart_by_a_space",
+        "none_apart_by_a_space",
+        "an_unknown_id_and_none_apart_by_a_space",
+        "none_and_an_unknown_id_apart_by_a_space",
+        "none_apart_by_a_space_spaced_first",
+    ],
+)
+async def test_two_topologies_of_one_file_never_write_the_same_one(rows, outcomes, fmt):
+    await lab.cable_every_pair(TestSessionLocal)
+    own = await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    named = {"own": own, "OWN": own.upper()}
+    if fmt == "csv":
+        # The lines with no id may belong to the topology of their name that has one.
+        loose = {name for i, name in rows if i is None}
+        outcomes = [
+            _loose_lines(name)
+            if i is not None and name in loose and outcome != _SAME_ID
+            else outcome
+            for (i, name), outcome in zip(rows, outcomes, strict=True)
+        ]
+    content = _row_file(fmt, [(named.get(i, i), name) for i, name in rows])
+    before = await lab.stored(TestSessionLocal)
+    async with _client_as("one") as client:
+        dry = await lab.import_file(client, content, fmt, True)
+        assert await lab.stored(TestSessionLocal) == before
+        assert await lab.import_file(client, content, fmt, False) == dry
+    assert [r["reason"] or r["action"] for r in dry] == outcomes
+    after = await lab.stored(TestSessionLocal)
+    assert (after[own] != before[own]) == ("update" in outcomes)
+    created = sorted(t["name"] for i, t in after.items() if i != own)
+    assert created == sorted(
+        n for (_, n), outcome in zip(rows, outcomes, strict=True) if outcome == "create"
+    )
+    assert max(len(t["versions"]) for t in after.values()) <= 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_a_superadmin_updates_another_users_topology_and_is_named_as_its_editor(fmt):
+    await lab.cable_every_pair(TestSessionLocal)
+    tid = await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    with patch.dict(lab.CALLERS, {"super": lab.SUPERADMIN}):
+        async with _client_as("super") as client:
+            [row] = await lab.import_file(client, _row_file(fmt, [(tid, "Lab")]), fmt, False)
+    assert (row["action"], row["reason"]) == ("update", None)
+    after = (await lab.stored(TestSessionLocal))[tid]
+    assert (str(after["created_by"]), str(after["modified_by"])) == (
+        lab.ONE["sub"],
+        lab.SUPERADMIN["sub"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_export_lists_topologies_of_one_name_by_id():
+    ids = [uuid.UUID(int=n) for n in (30, 10, 20)]
+    async with TestSessionLocal() as session:
+        for tid in ids:
+            session.add(Topology(id=tid, name="Lab", created_by=uuid.uuid4(), owner_name="o"))
+            await session.commit()
+    async with _client_as("one") as client:
+        exported = json.loads(await lab.export_file(client, "json"))
+    assert [item["id"] for item in exported["items"]] == [str(tid) for tid in sorted(ids)]
+
+
+@pytest.mark.asyncio
+async def test_a_row_that_fails_in_its_write_leaves_nothing_for_the_next_row_to_store():
+    """The first row's update raises after the topology was changed in the session; the
+    second row's create commits, and only itself."""
+    await lab.cable_every_pair(TestSessionLocal)
+    tid = await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    before = await lab.stored(TestSessionLocal)
+    fail = AsyncMock(side_effect=RuntimeError("boom"))
+    async with _client_as("one") as client:
+        with patch("app.services.bulk_service.commit_with_new_version", new=fail):
+            rows = await lab.import_file(
+                client, _row_file("json", [(tid, "Lab"), (None, "New")]), "json", False
+            )
+    assert [(r["action"], r["reason"]) for r in rows] == [
+        ("reject", "row could not be imported: RuntimeError"),
+        ("create", None),
+    ]
+    after = await lab.stored(TestSessionLocal)
+    assert after[tid] == before[tid]
+    assert len(after) == 2
+
+
+@pytest.mark.asyncio
+async def test_what_a_row_holds_is_judged_before_what_its_file_holds():
+    """Two rows of one name with no id, one with a canvas that has no shape: each is told
+    its own trouble, and the good one still counts the bad one's name."""
+    good = {"name": "New", "canvas": lab.pair_canvas("sw-a", "sw-b")}
+    async with _client_as("one") as client:
+        rows = await lab.import_file(client, [good, {"name": "New", "canvas": 7}], "json", False)
+    assert [r["reason"] for r in rows] == [_same_name("New"), "canvas: must be an object"]
+    assert await lab.stored(TestSessionLocal) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["New", "Lab"])
+async def test_a_json_file_with_one_name_twice_and_no_id_writes_neither(name):
+    """A CSV cannot hold this: its lines of one name are one topology."""
+    await lab.cable_every_pair(TestSessionLocal)
+    await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    before = await lab.stored(TestSessionLocal)
+    content = _row_file("json", [(None, name), (None, name)])
+    async with _client_as("one") as client:
+        for dry_run in (True, False):
+            rows = await lab.import_file(client, content, "json", dry_run)
+            assert [(r["action"], r["reason"]) for r in rows] == [("reject", _same_name(name))] * 2
+    assert await lab.stored(TestSessionLocal) == before
+
+
+_NOT_AN_ID = (
+    "id: must be a topology id as an export writes it; without one, the row is matched by its name"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fmt", "bad"),
+    [
+        *(("json", bad) for bad in ("", "Lab", 7, 0, False, [], {}, _UNKNOWN_ID[:-1], "\x00")),
+        *(("csv", bad) for bad in ("Lab", "7", _UNKNOWN_ID[:-1], "'=1")),
+    ],
+)
+async def test_an_id_that_is_not_one_rejects_its_row(fmt, bad):
+    """The row is never matched by its name instead, and no part of the value is echoed."""
+    await lab.cable_every_pair(TestSessionLocal)
+    await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    before = await lab.stored(TestSessionLocal)
+    async with _client_as("one") as client:
+        rows = await lab.import_file(client, _row_file(fmt, [(bad, "Lab")]), fmt, False)
+    assert rows == [{"row": 0, "action": "reject", "identity": "Lab", "reason": _NOT_AN_ID}]
+    assert await lab.stored(TestSessionLocal) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_a_file_from_another_herd_creates_each_topology_once(fmt):
+    """Ids this instance does not have: every topology is created, the ones that share a
+    name too, and a second import of the same file changes nothing here."""
+    await lab.cable_every_pair(TestSessionLocal)
+    names = ("Lab", "Lab", "Lab ", " Lab", "Other")
+    pairs = list(itertools.permutations(lab.DEVICES, 2))
+    for name, (a, b) in zip(names, pairs, strict=False):
+        await lab.store(TestSessionLocal, name, lab.ONE, lab.pair_canvas(a, b))
+    async with _client_as("two") as client:
+        exported = await lab.export_file(client, fmt)
+        async with TestSessionLocal() as session:
+            await session.execute(delete(TopologyVersion))
+            await session.execute(delete(Topology))
+            await session.commit()
+        dry = await lab.import_file(client, exported, fmt, True)
+        assert await lab.import_file(client, exported, fmt, False) == dry
+        assert [r["action"] for r in dry] == ["create"] * 5
+        created = await lab.stored(TestSessionLocal)
+        assert sorted(
+            (t["name"], *_device_names(t["canvas_data"])) for t in created.values()
+        ) == sorted((name, a, b) for name, (a, b) in zip(names, pairs, strict=False))
+
+        again = await lab.import_file(client, exported, fmt, False)
+        assert sorted((r["action"], r["reason"]) for r in again) == sorted(
+            ("reject", _taken(name)) for name in names
+        )
+        assert await lab.stored(TestSessionLocal) == created
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "outcome", "statements"),
+    [
+        ("Lab", _taken("Lab"), 20 * 2),
+        ("Lab ", _outer_space("Lab ", "Lab"), 20 * 3),
+        ("New", "create", 2 + 19),
+        ("New ", "create", 3 + 19 * 2),
+    ],
+)
+async def test_a_row_reads_at_most_two_topologies_of_its_name(name, outcome, statements):
+    """Thousands of topologies may share a name, here or in one file. Whether a row finds
+    twenty of its name stored, or as many as the file's earlier rows created, it sends at
+    most three queries on topologies (by its id, by its name unless an earlier row created
+    one of it, and by its name less the spaces at its ends when it has any) and reads at
+    most two of them. Counted, never timed."""
+    await lab.cable_every_pair(TestSessionLocal)
+    for _ in range(20):
+        await lab.store(TestSessionLocal, "Lab", lab.ONE, None)
+    content = _row_file("json", [(str(uuid.uuid4()), name) for _ in range(20)])
+    seen = collections.Counter()
+
+    def note_statement(_conn, _cursor, statement, *_rest):
+        seen["statements"] += statement.startswith("SELECT") and "FROM topologies" in statement
+
+    def note_topology(_topology, _context):
+        # Counted, not kept: a topology kept alive is not read from the database again.
+        seen["topologies"] += 1
+
+    event.listen(test_engine.sync_engine, "before_cursor_execute", note_statement)
+    event.listen(Topology, "load", note_topology)
+    try:
+        async with _client_as("one") as client:
+            rows = await lab.import_file(client, content, "json", False)
+    finally:
+        event.remove(Topology, "load", note_topology)
+        event.remove(test_engine.sync_engine, "before_cursor_execute", note_statement)
+    assert [r["reason"] or r["action"] for r in rows] == [outcome] * 20
+    assert seen["statements"] == statements
+    assert seen["topologies"] <= 2 * len(rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_a_file_never_overwrites_a_topology_that_took_the_name_since(fmt):
+    """`Lab` is exported and deleted, and another `Lab` is drawn: the row came from the
+    first, so it does not touch the second."""
+    await lab.cable_every_pair(TestSessionLocal)
+    old = await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    async with _client_as("one") as client:
+        exported = await lab.export_file(client, fmt)
+        async with TestSessionLocal() as session:
+            await session.delete(await session.get(Topology, uuid.UUID(old)))
+            await session.commit()
+        await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("led", "led "))
+        before = await lab.stored(TestSessionLocal)
+        [row] = await lab.import_file(client, exported, fmt, False)
+    assert (row["action"], row["reason"]) == ("reject", _taken("Lab"))
+    assert await lab.stored(TestSessionLocal) == before
+
+
+def _without_ids(content: bytes, fmt: str) -> bytes:
+    """The file as an older release wrote it."""
+    if fmt == "json":
+        items = json.loads(content)["items"]
+        return json.dumps([{k: v for k, v in i.items() if k != "id"} for i in items]).encode()
+    rows = list(csv.reader(io.StringIO(content.decode(), newline="")))
+    out = io.StringIO()
+    csv.writer(out).writerows(row[:-1] for row in rows)
+    return out.getvalue().encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+@pytest.mark.parametrize("caller", sorted(lab.CALLERS))
+async def test_an_export_of_an_older_release_changes_nothing_stored(caller, fmt):
+    """No ids: a name one topology has is matched by it, and the rows of a shared name are
+    rejected, in a CSV as one row that holds the lines of both."""
+    await lab.cable_every_pair(TestSessionLocal)
+    stored = [("Lab", lab.ONE), ("Lab", lab.TWO), ("Lab ", lab.ONE), ("Own", lab.ONE)]
+    for n, (name, owner) in enumerate(stored):
+        canvas = lab.pair_canvas(*list(itertools.permutations(lab.DEVICES, 2))[n])
+        await lab.store(TestSessionLocal, name, owner, canvas)
+    before = await lab.stored(TestSessionLocal)
+    async with _client_as(caller) as client:
+        content = _without_ids(await lab.export_file(client, fmt), fmt)
+        rows = await lab.import_file(client, content, fmt, True)
+        assert await lab.import_file(client, content, fmt, False) == rows
+    assert await lab.stored(TestSessionLocal) == before
+    shared = _same_name("Lab") if fmt == "json" else _ambiguous("Lab")
+    rest = NOT_OWNED_REASON if caller == "two" else "update"
+    assert sorted((r["identity"], r["reason"] or r["action"]) for r in rows) == sorted(
+        [("Lab", shared)] * (2 if fmt == "json" else 1) + [("Lab ", rest), ("Own", rest)]
+    )
+
+
+# What a CSV row says of a topology (issue #2382) ----------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_csv_whose_lines_were_sorted_changes_nothing():
+    await lab.cable_every_pair(TestSessionLocal)
+    canvas = copy.deepcopy(lab.CANVASES["lines drawn more than once"])
+    await lab.store(TestSessionLocal, "Lab", lab.ONE, canvas)
+    before = await lab.stored(TestSessionLocal)
+    async with _client_as("one") as client:
+        header, *lines = (await lab.export_file(client, "csv")).splitlines(keepends=True)
+        assert len(lines) == 3
+        turned = b"".join([header, *reversed(lines)])
+        [row] = await lab.import_file(client, turned, "csv", False)
+    assert row["action"] == "update"
+    assert await lab.stored(TestSessionLocal) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["Lab,sw-b,p,sw-a,p,L1"],
+        ["Lab,sw-a,p ,sw-b,p,L1"],
+        ["Lab,sw-a,p,sw-b,p ,L1"],
+        ["Lab,sw-a,,sw-b,p,L1"],
+        ["Lab,sw-a,p,sw-b,p,L2"],
+        ["Lab,sw-a,p,led,p,L1"],
+        ["Lab,sw-a,p,sw-b,p,L1", "Lab,sw-a,p,sw-b,p,L1"],
+        ["Lab,sw-a,p,sw-b,p,L1", "Lab,led,,,,"],
+        ["Lab,,,,,"],
+    ],
+    ids=[
+        "turned_around",
+        "source_port",
+        "target_port",
+        "no_source_port",
+        "layer",
+        "device",
+        "a_line_more",
+        "a_lone_device_more",
+        "no_line",
+    ],
+)
+async def test_a_csv_that_says_something_else_rewires_its_topology(lines):
+    await lab.cable_every_pair(TestSessionLocal)
+    own = await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    header = f"{_CSV_HEADER},topology_id"
+    content = "\n".join([header, *(f"{line},{own}" for line in lines)]).encode()
+    async with _client_as("one") as client:
+        [row] = await lab.import_file(client, content, "csv", False)
+    assert row["action"] == "update"
+    after = (await lab.stored(TestSessionLocal))[own]
+    assert len(after["versions"]) == 2
+    edges = [
+        [
+            next(n for n in after["canvas_data"]["nodes"] if n["id"] == e[end])["data"]["label"]
+            for end in ("source", "target")
+        ]
+        for e in after["canvas_data"]["edges"]
+    ]
+    assert edges == [
+        [cells[1], cells[3]] for cells in (line.split(",") for line in lines) if cells[3]
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other_id", ["", "3f"], ids=["no_id", "a_broken_id"])
+async def test_a_csv_topology_is_never_written_without_its_lines_that_have_no_id(other_id):
+    """The id on the first line only, as a spreadsheet may leave it: the topology keeps
+    both of its lines, and both rows of the report are rejected."""
+    await lab.cable_every_pair(TestSessionLocal)
+    canvas = lab.pair_canvas("sw-a", "sw-b")
+    canvas["nodes"].append(lab.device_node("n3", "led"))
+    canvas["edges"].append(lab.edge("e2", "n2", "n3"))
+    own = await lab.store(TestSessionLocal, "Lab", lab.ONE, canvas)
+    before = await lab.stored(TestSessionLocal)
+    lines = [
+        f"{_CSV_HEADER},topology_id",
+        f"Lab,sw-a,p,sw-b,p,L1,{own}",
+        f"Lab,sw-b,p,led,p,L1,{other_id}",
+    ]
+    async with _client_as("one") as client:
+        for dry_run in (True, False):
+            rows = await lab.import_file(client, "\n".join(lines).encode(), "csv", dry_run)
+            assert [r["reason"] for r in rows] == [
+                _loose_lines("Lab"),
+                _NOT_AN_ID if other_id else _same_name("Lab"),
+            ]
+    assert await lab.stored(TestSessionLocal) == before
+
+
+@pytest.mark.asyncio
+async def test_csv_lines_with_no_name_are_told_so_and_not_that_they_share_one():
+    """One line with an id and one with a broken id, neither with a name."""
+    await lab.cable_every_pair(TestSessionLocal)
+    own = await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    before = await lab.stored(TestSessionLocal)
+    async with _client_as("one") as client:
+        rows = await lab.import_file(
+            client, _row_file("csv", [(own, ""), ("3f", "")]), "csv", False
+        )
+    assert [r["reason"] for r in rows] == ["missing required field: name", _NOT_AN_ID]
+    assert await lab.stored(TestSessionLocal) == before
+
+
+@pytest.mark.asyncio
+async def test_the_lines_of_one_id_are_one_topology_however_it_is_spelled():
+    """Upper case, lower case, and spaces around the cell, as a spreadsheet may leave
+    them; a line with no name and no id belongs to no topology and is left out."""
+    await lab.cable_every_pair(TestSessionLocal)
+    canvas = lab.pair_canvas("sw-a", "sw-b")
+    canvas["edges"] += [lab.edge("e2", "n1", "n2", ("p ", "p")), lab.edge("e3", "n2", "n1")]
+    own = await lab.store(TestSessionLocal, "Lab", lab.ONE, canvas)
+    before = await lab.stored(TestSessionLocal)
+    lines = [
+        f"{_CSV_HEADER},topology_id",
+        f"Lab,sw-a,p,sw-b,p,L1,{own}",
+        f"Lab,sw-a,p ,sw-b,p,L1,{own.upper()}",
+        ",led,p,sw-b,p,L1,",
+        f"Lab,sw-b,p,sw-a,p,L1, {own} ",
+    ]
+    async with _client_as("one") as client:
+        rows = await lab.import_file(client, "\n".join(lines).encode(), "csv", False)
+    assert rows == [{"row": 0, "action": "update", "identity": "Lab", "reason": None}]
+    assert await lab.stored(TestSessionLocal) == before
+
+
+@pytest.mark.asyncio
+async def test_a_csv_device_name_with_a_stray_space_is_unresolved():
+    """The cell is the name, so `sw-a ` is never taken for the device `sw-a`."""
+    await lab.cable_every_pair(TestSessionLocal)
+    async with _client_as("one") as client:
+        content = f"{_CSV_HEADER}\nLab,sw-a ,p,sw-b,p,L1\n".encode()
+        [row] = await lab.import_file(client, content, "csv", False)
+    assert (row["action"], row["reason"]) == ("reject", "unresolved device names: 'sw-a '")
+    assert await lab.stored(TestSessionLocal) == {}
+
+
+@pytest.mark.asyncio
+async def test_a_reason_quotes_only_the_names_with_a_blank_at_an_end():
+    """In both reasons that list names: the devices not found, and the lines refused."""
+    async with _client_as("one") as client:
+        content = f"{_CSV_HEADER}\nLab,ghost,p,\u00a0ghost,p,L1\nLab,ghost\t,p,a b,p,L1\n"
+        [missing] = await lab.import_file(client, content.encode(), "csv", False)
+        content = f"{_CSV_HEADER}\nLab,led ,p,led,p,L1\nLab,led,p,sw-a,p,L1\n"
+        [refused] = await lab.import_file(client, content.encode(), "csv", False)
+    assert missing["reason"] == "unresolved device names: a b, ghost, 'ghost\\t', '\\xa0ghost'"
+    assert refused["reason"] == (
+        "topology validation failed: no_port_path('led ' to led), no_port_path(led to sw-a)"
+    )
+    assert await lab.stored(TestSessionLocal) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_a_device_name_that_another_device_took_points_the_topology_at_it(fmt):
+    """A device deleted and registered again under its name: importing the export joins
+    the topology to the new one. That is a change, with a version."""
+    await lab.cable_every_pair(TestSessionLocal)
+    canvas = lab.pair_canvas("sw-a", "sw-b")
+    canvas["nodes"][0]["data"]["device"]["id"] = str(uuid.uuid4())
+    own = await lab.store(TestSessionLocal, "Lab", lab.ONE, canvas)
+    async with _client_as("one") as client:
+        exported = await lab.export_file(client, fmt)
+        [row] = await lab.import_file(client, exported, fmt, False)
+    assert row["action"] == "update"
+    after = (await lab.stored(TestSessionLocal))[own]
+    assert after["canvas_data"]["nodes"][0]["data"]["device"]["id"] == lab.DEVICES["sw-a"]
+    assert len(after["versions"]) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_a_row_replaces_a_stored_canvas_no_export_could_hold(fmt):
+    await lab.cable_every_pair(TestSessionLocal)
+    own = await lab.store(TestSessionLocal, "Lab", lab.ONE, {"nodes": ["bad"], "edges": []})
+    async with _client_as("one") as client:
+        [row] = await lab.import_file(client, _row_file(fmt, [(own, "Lab")]), fmt, False)
+    assert (row["action"], row["reason"]) == ("update", None)
+    after = (await lab.stored(TestSessionLocal))[own]
+    assert _device_names(after["canvas_data"]) == ["led", "led "]
