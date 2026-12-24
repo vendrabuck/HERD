@@ -38,6 +38,7 @@ import {
   parseTopologySort,
   serializeTopologyFilter,
   type TopologyFilterState,
+  type TopologySavedFilter,
   type TopologyOwnerFilter,
   type TopologySortField,
 } from "@/lib/topologyFilters";
@@ -254,15 +255,18 @@ export function TopologyPage() {
   const [userOwner, setUserOwner] = useState<TopologyOwnerFilter | null>(null);
   const owner = userOwner ?? stored.owner;
 
-  // Every persisted write carries the whole object, so whichever lands last
-  // holds every field.
+  // Every write names the one stored field the person changed: a save changes no
+  // other (issue #2271).
   const latestRef = useRef<TopologyFilterState>({ search: appliedSearch, owner });
   useEffect(() => {
     latestRef.current = { search: appliedSearch, owner };
   }, [appliedSearch, owner]);
-  const persistFilters = (patch: Partial<TopologyFilterState>) => {
+  const persistFilters = (
+    patch: Partial<TopologyFilterState>,
+    changed: keyof TopologySavedFilter,
+  ) => {
     latestRef.current = { ...latestRef.current, ...patch };
-    setSavedFilter("topologies", serializeTopologyFilter(latestRef.current));
+    setSavedFilter("topologies", serializeTopologyFilter(latestRef.current), [changed]);
   };
 
   useEffect(() => {
@@ -275,7 +279,7 @@ export function TopologyPage() {
     const timer = setTimeout(() => {
       setDebouncedSearch(userSearch);
       setSkip(0);
-      persistFilters({ search: userSearch });
+      persistFilters({ search: userSearch }, "search");
     }, 300);
     return () => clearTimeout(timer);
     // persistFilters is excluded: it is a new function at every render.
@@ -286,7 +290,7 @@ export function TopologyPage() {
     const next: TopologyOwnerFilter = value === "mine" ? "mine" : "all";
     setUserOwner(next);
     setSkip(0);
-    persistFilters({ owner: next });
+    persistFilters({ owner: next }, "owner");
   };
   const clearFilters = () => {
     setUserSearch("");
@@ -295,7 +299,7 @@ export function TopologyPage() {
     setSkip(0);
     // Every field is the person's choice, also over preferences not read yet.
     latestRef.current = { search: "", owner: "all" };
-    setSavedFilter("topologies", serializeTopologyFilter(latestRef.current), true);
+    setSavedFilter("topologies", serializeTopologyFilter(latestRef.current), "all");
   };
   const trimmedSearch = appliedSearch.trim();
   const filtersApplied = trimmedSearch !== "" || owner !== "all";

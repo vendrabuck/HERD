@@ -8,10 +8,11 @@ import { createQueryClient } from "@/lib/createQueryClient";
 
 // Issue #2253: nothing is saved over preferences that were never read. The real
 // layout, pages, store, and API client run here against a preferences service
-// kept in memory that merges a PATCH one level deep, as user-profile does
-// (OPS-PREF-3), so what a save destroys on the server is what these tests see.
+// kept in memory that merges a PATCH as user-profile does (OPS-PREF-3 and
+// OPS-PREF-14), so what a save destroys on the server is what these tests see.
 // Every page that saves filters is one row of PAGES and runs every test below.
-// Issue #2273: an emptied search box is such a change too.
+// Issue #2273: an emptied search box is such a change too. Issue #2271: nor is
+// anything saved over a value another tab stored since this one read.
 
 vi.mock("react-hot-toast", () => ({ default: { success: vi.fn(), error: vi.fn() } }));
 
@@ -24,6 +25,7 @@ import { useAuthStore } from "@/stores/authStore";
 import { usePreferencesStore } from "@/stores/preferencesStore";
 
 const TEMPLATE = "11111111-aaaa-bbbb-cccc-000000000001";
+const OTHER_TEMPLATE = "11111111-aaaa-bbbb-cccc-000000000002";
 const DATES = { created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-02T00:00:00Z" };
 const NOTICE = "Could not load your saved list settings.";
 const NOTE =
@@ -45,6 +47,9 @@ interface FilterPage {
   /** A filter to change: its label, the value picked, its saved key. */
   change: [label: string, value: string, field: string];
   searchLabel: string;
+  /** Every select of the filter panel: its label, saved key, the value it is read
+   * with, another value to pick, and the value that clears it. */
+  selects: [label: string, field: string, read: string, picked: string, cleared: string][];
   /** A row of the page's list that a search finds by `name`. */
   row: (name: string) => object;
 }
@@ -60,6 +65,11 @@ const PAGES: FilterPage[] = [
     savedParams: { search: "router", template_id: TEMPLATE, topology_type: "CLOUD" },
     change: ["Status", "OFFLINE", "status"],
     searchLabel: "Search devices",
+    selects: [
+      ["Status", "status", "RESERVED", "OFFLINE", ""],
+      ["Template", "template_id", TEMPLATE, OTHER_TEMPLATE, ""],
+      ["Topology", "topology_type", "CLOUD", "PHYSICAL", ""],
+    ],
     row: (name) => ({
       id: `id-${name}`,
       name,
@@ -81,6 +91,11 @@ const PAGES: FilterPage[] = [
     savedParams: { search: "lab", purpose_category: "training" },
     change: ["Status", "FAILED", "status"],
     searchLabel: "Search reservations",
+    selects: [
+      ["Status", "status", "ACTIVE", "FAILED", ""],
+      ["Category", "purpose_category", "training", "qa_regression", ""],
+      ["Period", "period", "past", "current", ""],
+    ],
     row: (name) => ({
       id: `id-${name}`,
       user_id: "me-1",
@@ -104,6 +119,7 @@ const PAGES: FilterPage[] = [
     savedParams: { search: "edge" },
     change: ["Owner", "mine", "owner"],
     searchLabel: "Search topologies",
+    selects: [["Owner", "owner", "mine", "mine", "all"]],
     row: (name) => ({
       id: `id-${name}`,
       name,
@@ -147,10 +163,22 @@ function servePreferences(stored: Stored, mode: ReadMode) {
       return HttpResponse.json({ user_id: "me-1", updated_at: "", ...prefs.stored });
     }),
     http.patch("/api/user-profile/preferences", async ({ request }) => {
-      const body = (await request.json()) as Partial<Stored>;
+      const body = (await request.json()) as Partial<Stored> & {
+        saved_filter_fields?: Record<string, string[]>;
+      };
       prefs.patches.push(body);
+      const filters = { ...body.saved_filters };
+      for (const [key, names] of Object.entries(body.saved_filter_fields ?? {})) {
+        const sent = filters[key] as Record<string, unknown>;
+        const kept = { ...(prefs.stored.saved_filters[key] as Record<string, unknown>) };
+        for (const name of names) {
+          if (name in sent) kept[name] = sent[name];
+          else delete kept[name];
+        }
+        filters[key] = kept;
+      }
       prefs.stored = {
-        saved_filters: { ...prefs.stored.saved_filters, ...body.saved_filters },
+        saved_filters: { ...prefs.stored.saved_filters, ...filters },
         page_sizes: { ...prefs.stored.page_sizes, ...body.page_sizes },
         extras: { ...prefs.stored.extras, ...body.extras },
       };
@@ -194,14 +222,17 @@ function serveLists(page: FilterPage) {
     http.get("/api/notifications/notifications", () => HttpResponse.json({ items: [], total: 0 })),
     http.get("/api/inventory/templates", () =>
       HttpResponse.json({
-        items: [{ id: TEMPLATE, name: "Switch", template_type: "device", vendor: "", model: "" }],
-        total: 1,
+        items: [
+          { id: TEMPLATE, name: "Switch", template_type: "device", vendor: "", model: "" },
+          { id: OTHER_TEMPLATE, name: "Router", template_type: "device", vendor: "", model: "" },
+        ],
+        total: 2,
         skip: 0,
         limit: 500,
       }),
     ),
     http.get("/api/reservations/purpose-categories", () =>
-      HttpResponse.json({ categories: ["training"] }),
+      HttpResponse.json({ categories: ["training", "qa_regression"] }),
     ),
     ...PAGES.map(list),
   );
@@ -296,7 +327,12 @@ describe.each(PAGES)("$name: a change made while the preferences are not read (i
       await waitFor(() => expect(prefs.patches).toHaveLength(1));
       await settle();
       expect(prefs.patches).toEqual([
-        { saved_filters: { [page.prefKey]: merged }, page_sizes: {}, extras: {} },
+        {
+          saved_filters: { [page.prefKey]: merged },
+          saved_filter_fields: { [page.prefKey]: [field] },
+          page_sizes: {},
+          extras: {},
+        },
       ]);
       expect(prefs.stored).toEqual({
         ...before,
@@ -502,6 +538,7 @@ async function expectAtRestWith(run: StoppedRun, from: number, search: string) {
   const saved = { ...page.saved, search };
   expect(prefs.patches.at(-1)).toEqual({
     saved_filters: { [page.prefKey]: saved },
+    saved_filter_fields: { [page.prefKey]: ["search"] },
     page_sizes: {},
     extras: {},
   });
@@ -789,11 +826,76 @@ describe("the notice that the preferences could not be read, and the read tried 
     await letReadSucceed(prefs);
     await waitFor(() => expect(prefs.patches).toHaveLength(1));
     const sort = { "sort:topologies": { sortBy: "name", sortDir: "asc" } };
-    expect(prefs.patches).toEqual([{ saved_filters: {}, page_sizes: { inventory: 100 }, extras: sort }]);
+    expect(prefs.patches).toEqual([
+      { saved_filters: {}, saved_filter_fields: {}, page_sizes: { inventory: 100 }, extras: sort },
+    ]);
     expect(prefs.stored).toEqual({
       ...before,
       page_sizes: { inventory: 100 },
       extras: { ...before.extras, ...sort },
     });
+  });
+});
+
+describe.each(PAGES)("$name: another tab saved newer filters since this one read (issue #2271)", (page) => {
+  /** What this tab reads: a value of its own in every control. */
+  const read = {
+    search: page.saved.search,
+    ...Object.fromEntries(page.selects.map(([, field, value]) => [field, value])),
+  };
+  /** What the other tab has stored since: every field differs from what this tab holds. */
+  const newer: Record<string, string> = Object.fromEntries(
+    Object.keys(read).map((field) => [field, `newer-${field}`]),
+  );
+
+  /** Opens the page with `first` stored, lets it read that, then stores `newer` behind its back. */
+  async function openThenStoreNewer(first: Record<string, string> = read) {
+    const prefs = servePreferences({ ...storedFor(page), saved_filters: { [page.prefKey]: first } }, "ok");
+    serveLists(page);
+    open(page);
+    await waitFor(() => expect(control(page.searchLabel).value).toBe(first.search));
+    await settle();
+    expect(prefs.patches).toEqual([]);
+    prefs.stored = { ...prefs.stored, saved_filters: { [page.prefKey]: newer } };
+    return prefs;
+  }
+  const storedNow = (prefs: ReturnType<typeof servePreferences>) =>
+    prefs.stored.saved_filters[page.prefKey];
+  const without = (field: string) =>
+    Object.fromEntries(Object.entries(newer).filter(([key]) => key !== field));
+
+  it.each(page.selects)("a %s picked here is saved, and nothing else", async (label, field, _read, picked) => {
+    const { [field]: _own, ...rest } = read as Record<string, string>;
+    const prefs = await openThenStoreNewer({ ...rest, search: page.saved.search });
+    pick(label, picked);
+    await settle();
+    expect(prefs.patches).toHaveLength(1);
+    expect(storedNow(prefs)).toEqual({ ...newer, [field]: picked });
+  });
+
+  it.each(page.selects)(
+    "a %s cleared here is removed, and nothing else",
+    async (label, field, _read, _picked, cleared) => {
+      const prefs = await openThenStoreNewer();
+      pick(label, cleared);
+      await settle();
+      expect(prefs.patches).toHaveLength(1);
+      expect(storedNow(prefs)).toEqual(without(field));
+    },
+  );
+
+  it.each(["typed", ""])("a search of %j is saved, and nothing else", async (text) => {
+    const prefs = await openThenStoreNewer();
+    fireEvent.change(control(page.searchLabel), { target: { value: text } });
+    await settle();
+    expect(prefs.patches).toHaveLength(1);
+    expect(storedNow(prefs)).toEqual({ ...newer, search: text });
+  });
+
+  it("Clear filters clears the newer values too", async () => {
+    const prefs = await openThenStoreNewer();
+    fireEvent.click((await screen.findAllByRole("button", { name: "Clear filters" }))[0]);
+    await settle();
+    expect(storedNow(prefs)).toEqual({ search: "" });
   });
 });
