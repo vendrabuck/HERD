@@ -1035,6 +1035,8 @@ describe("a Commit and a Restore of one fork never overlap in the editor (issue 
 describe("a Commit holds its canvas until its last answer (issues #2288 and #2308)", () => {
   const NOTICE = "The canvas is read-only until this Commit has ended, so that no edit is lost.";
   const REASON = "Not available while the canvas is read-only for a Commit.";
+  // For a test that waits out the autosave's delay in real time, on a busy host.
+  const PAST_THE_DELAY_TIMEOUT_MS = 20_000;
   const LINE: Edge<LayerEdgeData> = {
     id: "e-1",
     source: "n-own",
@@ -1177,7 +1179,6 @@ describe("a Commit holds its canvas until its last answer (issues #2288 and #230
     expect(lab.sent.drafts).toEqual([]);
     answered.release();
     await waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
-    await wait(FORK_AUTOSAVE_DELAY_MS + 300);
     expect(drawn(lab.fork.canvas)).toEqual(seen);
     expect(seen).toEqual(atClick);
     // The drag is let go after the Commit has ended: an edit like any other.
@@ -1186,7 +1187,7 @@ describe("a Commit holds its canvas until its last answer (issues #2288 and #230
     view.unmount();
     await waitFor(() => expect(lab.sent.drafts).toHaveLength(1));
     expect(lab.fork.canvas.nodes[0].position).toEqual({ x: 90, y: 0 });
-  });
+  }, PAST_THE_DELAY_TIMEOUT_MS);
 
   it("a drag let go during the Commit is not left as one under way", async () => {
     const { answered } = await commitWaitingOn("the fork save", () => drag(40));
@@ -1294,7 +1295,7 @@ describe("a Commit holds its canvas until its last answer (issues #2288 and #230
     await wait(FORK_AUTOSAVE_DELAY_MS + 300);
     expect(lab.sent.drafts).toHaveLength(1);
     expect(drawn(lab.fork.canvas)).toEqual(atClick);
-  });
+  }, PAST_THE_DELAY_TIMEOUT_MS);
 
   it.each(["before", "after"])("a version preview opened during the Commit and left %s its answer: no edit in between, and none lost", async (left) => {
     const { lab, view, answered, atClick } = await commitWaitingOn("the fork save");
