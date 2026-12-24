@@ -18,6 +18,12 @@ export interface Preferences {
 
 export interface PreferencesPatch {
   saved_filters?: Record<string, unknown>;
+  /**
+   * For a page named here, the only fields of its `saved_filters` object the PATCH
+   * changes; one the object lacks is removed. A page not named is replaced whole, which is
+   * also what a service older than this field does with every page (OPS-PREF-14).
+   */
+  saved_filter_fields?: Record<string, string[]>;
   page_sizes?: Record<string, number>;
   extras?: Record<string, unknown>;
 }

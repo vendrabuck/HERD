@@ -99,7 +99,16 @@ async def patch_preferences_endpoint(
     payload: dict = Depends(get_current_user_payload),
 ):
     user_id = _caller_id(payload)
-    return _answer(await patch(db, user_id, body.saved_filters, body.page_sizes, body.extras))
+    return _answer(
+        await patch(
+            db,
+            user_id,
+            body.saved_filters,
+            body.page_sizes,
+            body.extras,
+            body.saved_filter_fields,
+        )
+    )
 
 
 @router.delete("/preferences", response_model=PreferencesResponse)
