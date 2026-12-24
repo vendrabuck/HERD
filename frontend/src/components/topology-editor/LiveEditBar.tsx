@@ -50,6 +50,10 @@ const AUTOSAVE_LABEL: Record<ForkAutosaveStatus, string> = {
   error: "Draft save failed",
 };
 
+// The canvas takes no edit during a Commit (TOPO-UIFORK-18), and this says so.
+export const COMMIT_HOLDS_CANVAS_TEXT =
+  "The canvas is read-only until this Commit has ended, so that no edit is lost.";
+
 function restoreUnsettledText(versionNumber: number): string {
   return `v${versionNumber} may already be stored as the draft, so this canvas is read-only and cannot be committed. Reload the page to see the stored draft, or restore v${versionNumber} again.`;
 }
@@ -114,6 +118,12 @@ export function LiveEditBar({
             Edits autosave as drafts; committing saves a fork version and
             leaves the master topology untouched.
           </p>
+          {/* The live region stands before its text comes, so the text is announced. */}
+          <div aria-live="polite">
+            {isCommitting && (
+              <p className="text-xs font-medium text-gray-900 mt-1">{COMMIT_HOLDS_CANVAS_TEXT}</p>
+            )}
+          </div>
           {unsettledRestore !== null && (
             <p className="text-xs text-red-600 mt-1" role="alert">
               {restoreUnsettledText(unsettledRestore)}

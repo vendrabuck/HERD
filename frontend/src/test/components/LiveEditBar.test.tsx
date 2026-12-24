@@ -1,7 +1,7 @@
 import { render, screen, fireEvent } from "@testing-library/react";
 import { describe, it, expect, vi } from "vitest";
 
-import { LiveEditBar } from "@/components/topology-editor/LiveEditBar";
+import { COMMIT_HOLDS_CANVAS_TEXT, LiveEditBar } from "@/components/topology-editor/LiveEditBar";
 
 function makeBar(overrides: Partial<Parameters<typeof LiveEditBar>[0]> = {}) {
   const onCommit = vi.fn();
@@ -60,6 +60,27 @@ describe("LiveEditBar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(onCommit).not.toHaveBeenCalled();
     expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it("says the canvas is read-only for as long as a Commit is out, in a live region that stands before (issue #2288)", () => {
+    const bar = (isCommitting: boolean) => (
+      <LiveEditBar
+        deviceCount={1}
+        invalidEdgeCount={0}
+        isCommitting={isCommitting}
+        forkLoaded
+        reservationStatus="loaded"
+        onCommit={vi.fn()}
+        onCancel={vi.fn()}
+      />
+    );
+    const { container, rerender } = render(bar(false));
+    const region = container.querySelector('div[aria-live="polite"]');
+    expect(region).toBeEmptyDOMElement();
+    rerender(bar(true));
+    expect(region).toHaveTextContent(COMMIT_HOLDS_CANVAS_TEXT);
+    rerender(bar(false));
+    expect(region).toBeEmptyDOMElement();
   });
 
   it("disables commit and reads 'Restoring version...' while a restore is under way (issue #2241)", () => {
