@@ -641,6 +641,51 @@ describe("SettingsPage saves only the switches that were changed", () => {
     ]);
   });
 
+  it("gives up a save that waits on a token refresh at the same bound", async () => {
+    useAuthStore.getState().setTokens("access-1", "refresh-1");
+    let refreshes = 0;
+    let answerRefresh!: () => void;
+    const refreshed = new Promise<void>((resolve) => (answerRefresh = resolve));
+    server.use(
+      http.post("/api/auth/refresh", async () => {
+        refreshes += 1;
+        await refreshed;
+        return HttpResponse.json({ access_token: "access-2", refresh_token: "refresh-2" });
+      }),
+    );
+    let expire!: () => void;
+    const held = new Promise<void>((resolve) => (expire = resolve));
+    server.use(
+      http.put("/api/notifications/notifications/preferences", async ({ request }) => {
+        sent.push((await request.json()) as Switches);
+        await held;
+        return HttpResponse.json({ detail: "Token expired" }, { status: 401 });
+      }),
+    );
+    click("Email");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await vi.waitFor(() => expect(sent).toHaveLength(1));
+      await act(() => vi.advanceTimersByTimeAsync(PREFERENCES_TIMEOUT_MS - 5000));
+      expire();
+      await vi.waitFor(() => expect(refreshes).toBe(1));
+      expect(screen.getByLabelText("Email")).toBeDisabled();
+      // The refresh has a limit of its own, which starts here and ends later.
+      await act(() => vi.advanceTimersByTimeAsync(5100));
+      expect(screen.getByLabelText("Email")).toBeEnabled();
+      expect(screen.getByLabelText("Email")).toBeChecked();
+      // A token that comes after the save was given up does not send it again.
+      answerRefresh();
+      await vi.waitFor(() => expect(useAuthStore.getState().accessToken).toBe("access-2"));
+      await act(() => vi.advanceTimersByTimeAsync(100));
+    } finally {
+      vi.useRealTimers();
+      useAuthStore.getState().clearAuth();
+    }
+    expect(sent).toHaveLength(1);
+  });
+
   it("a save made offline fails at once and is never sent later", async () => {
     // The browser fails a request made offline; what is counted here is a request made later.
     refuse = () => HttpResponse.error();
