@@ -1193,9 +1193,11 @@ versions to the device immediately and sees whether the push worked.
   execution's `started_at`, inventory's clock when an answer gives none; null, as on every
   row from before inventory migration 0028, always moves). Both times are execution's, so
   the order holds however its clock stands to inventory's within the 30 seconds they may
-  differ by (CFG-STATE-5), also for an outcome recorded late (issue #2296). A time further
-  ahead than those 30 seconds is stored as 30 seconds from now, so it holds the pointer no
-  longer than that. \
+  differ by (CFG-STATE-5), also for an outcome recorded late (issue #2296), as long as that
+  clock is not set back between the two (section 13). A time further ahead than those 30
+  seconds is stored as 30 seconds from now. So a clock that was ahead and is set back holds
+  the pointer for 30 seconds at most when it is then right, and for 60 when it is then 30
+  behind. \
   Enforced in: `services/inventory/app/services/apply_outcome.py` (`move_current_config_pointer`, `CLOCK_ALLOWANCE_SECONDS`); `services/inventory/app/routers/device_configs.py` (`apply_config_version`); `services/inventory/app/services/apply_scheduler.py` (`fire_job`, `_record_outcome`) \
   Pinned by: `services/inventory/tests/test_device_configs.py` (`test_apply_success_flips_current_pointer`, `test_apply_failure_does_not_flip_current_pointer`); `services/inventory/tests/test_apply_scheduler.py` (`test_scheduled_apply_moves_pointer_only_on_a_real_success`); `services/inventory/tests/test_apply_outcome_settled.py` (`test_an_outcome_learned_late_leaves_the_pointer_of_a_newer_apply`, `test_an_outcome_learned_late_is_ordered_whatever_executions_clock_says`, `test_a_start_time_ahead_of_the_clock_does_not_hold_the_pointer`)
 - **CFG-APPLY-7.** Both apply paths wait `EXECUTION_TIMEOUT_SECONDS`, the variable
@@ -3196,8 +3198,10 @@ None at present. (#1279 is resolved by CFG-LOAD-3.)
   30 seconds apart; the current config pointer when two applies of a device start closer
   together than the clocks that timed them differ, which are those of two execution hosts,
   or one host's before and after it was set back; an immediate apply that
-  answered `unknown`, which nothing settles, so the pointer stays on the version before it
-  even when the run succeeded; a run whose driver call ended and whose result could not be
+  answered `unknown`, or whose inventory process stopped before it stored the outcome,
+  which nothing settles, so the pointer stays on the version before it even when the run
+  succeeded; a manual execute, an AI commit, or a run retry that configures a device, which
+  never moves the pointer; a run whose driver call ended and whose result could not be
   stored, which reads `FAILED` with `execution failed: <ClassName>` although the
   configuration may be applied, or stays `RUNNING` when that could not be stored either; and
   a scheduled apply that is out while inventory or execution is upgraded to the release with
