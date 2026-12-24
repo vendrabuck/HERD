@@ -24,9 +24,11 @@ export interface ForkAutosaveController {
   // while the canvas it refused is the one on screen; null otherwise. A refusal is
   // not retried by the debounce: the next edit sends the next PUT.
   refusal: string | null;
-  // Mark the current canvas as already persisted (call after an explicit save)
-  // so the unmount flush does not re-PUT a draft the reconcile already captured.
-  markClean: () => void;
+  // An explicit save stored `sent`, the canvas it carried: that one is the baseline, so
+  // it is not sent again as a draft. Never the canvas on screen, which may have been
+  // edited since: such an edit is still unsaved, and goes out as any other
+  // (issue #2288).
+  markClean: (sent: CanvasData) => void;
   // Fire the pending debounced PUT immediately (and cancel its timer) if the
   // canvas has diverged from the last-saved baseline; a no-op otherwise. Call
   // this before anything hijacks the canvas out from under the debounce (a
@@ -154,6 +156,22 @@ export function useForkAutosave(params: {
     latestRef.current = { id: reservationId, signature, canvas };
   }, [reservationId, signature, canvas]);
 
+  // The pending debounce timer's handle, mirrored outside the effect so flush()
+  // (an imperative call, not a render-time effect) can cancel it directly.
+  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Bumped to arm the debounce for a canvas that did not change just now.
+  const [owedDrafts, setOwedDrafts] = useState(0);
+
+  // THE way a canvas that was sent and taken becomes the baseline. When it is not the
+  // canvas held now, that one is still owed: its timer is armed again if it has none left
+  // (its draft went out, and an older canvas was stored after it).
+  const recordStored = useCallback((stored: string) => {
+    lastSavedRef.current = stored;
+    if (stored !== latestRef.current.signature && timeoutRef.current === null) {
+      setOwedDrafts((n) => n + 1);
+    }
+  }, []);
+
   // Sends one draft PUT and settles it: the baseline and status on success,
   // the validation callback under the rules above. Shared by the debounce and
   // flush(); the unmount flush stays fire-and-forget.
@@ -164,7 +182,7 @@ export function useForkAutosave(params: {
     setStatus("saving");
     const settled: Promise<void> = putForkCanvas(target.id, target.canvas)
       .then((result) => {
-        lastSavedRef.current = target.signature;
+        recordStored(target.signature);
         setStatus("saved");
         setRefused(null);
         if (
@@ -187,7 +205,7 @@ export function useForkAutosave(params: {
         inFlightRef.current.delete(settled);
       });
     inFlightRef.current.add(settled);
-  }, [editedAs]);
+  }, [editedAs, recordStored]);
 
   // Seed the baseline when autosave is enabled and holds none: the first time, and
   // after `forgetBaseline`. Kept while disabled, see the hook's own comment.
@@ -199,10 +217,6 @@ export function useForkAutosave(params: {
       setStatus("idle");
     }
   }, [enabled, signature]);
-
-  // The pending debounce timer's handle, mirrored outside the effect so flush()
-  // (an imperative call, not a render-time effect) can cancel it directly.
-  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Debounced draft PUT. Every canvas change reschedules the timer; it fires only
   // after `delay` ms of quiet, PUTting the latest canvas.
@@ -219,7 +233,8 @@ export function useForkAutosave(params: {
     const handle = setTimeout(() => {
       timeoutRef.current = null;
       const target = latestRef.current;
-      if (!target.id) return;
+      // Stored meanwhile, by a Commit of it say: nothing is owed.
+      if (!target.id || target.signature === lastSavedRef.current) return;
       putDraft({ id: target.id, signature: target.signature, canvas: target.canvas });
     }, delay);
     timeoutRef.current = handle;
@@ -228,7 +243,7 @@ export function useForkAutosave(params: {
       clearTimeout(handle);
       if (timeoutRef.current === handle) timeoutRef.current = null;
     };
-  }, [signature, enabled, reservationId, delay, putDraft]);
+  }, [signature, enabled, reservationId, delay, putDraft, owedDrafts]);
 
   // Flush an unsaved draft on unmount (navigate-away). Fire-and-forget: cleanup
   // cannot await, but the loose PUT is idempotent and never appends a version.
@@ -244,9 +259,9 @@ export function useForkAutosave(params: {
     };
   }, [editedAs]);
 
-  const markClean = () => {
+  const markClean = (sent: CanvasData) => {
     if (!enabledRef.current) return;
-    lastSavedRef.current = latestRef.current.signature;
+    recordStored(canvasSignature(sent));
     setStatus("saved");
   };
 

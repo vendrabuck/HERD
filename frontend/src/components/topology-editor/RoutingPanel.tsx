@@ -26,7 +26,15 @@ export interface RoutingPanelProps {
   // including both blocking and informational (l3_duplicate_route) entries;
   // this panel does its own row matching via `matchRouteProblems`.
   problems: ResolvedRouteProblem[];
+  // Whether the canvas takes an edit now, asked when an import has loaded: a Commit, a
+  // restore, or a version preview may have begun since Import was pressed, or this panel
+  // may be gone.
+  takesEdits?: () => boolean;
 }
+
+const IMPORT_REFUSED_TEXT =
+  "The routes were not imported, because the canvas is read-only. Import them again once it is editable.";
+const alwaysTakesEdits = () => true;
 
 interface DraftRoute {
   destination: string;
@@ -152,7 +160,7 @@ function ReasonLine({
  * empty destination/interface straight to the store, the exact shape the
  * server refuses as 422 `l3_intent_malformed`.
  */
-export function RoutingPanel({ node, problems }: RoutingPanelProps) {
+export function RoutingPanel({ node, problems, takesEdits = alwaysTakesEdits }: RoutingPanelProps) {
   const setNodeL3Routes = useTopologyStore((s) => s.setNodeL3Routes);
   const deviceId = node.data.device.id;
   // Issue #1784: the heading names the node as the canvas draws it.
@@ -260,6 +268,10 @@ export function RoutingPanel({ node, problems }: RoutingPanelProps) {
     const imported = normalizeConfigRoutes(result.data?.config);
     if (imported.length === 0) {
       toast.error("Latest config version has no routes");
+      return;
+    }
+    if (!takesEdits()) {
+      toast.error(IMPORT_REFUSED_TEXT);
       return;
     }
     if (routes.length > 0) {
