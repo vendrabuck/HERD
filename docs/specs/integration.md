@@ -1018,7 +1018,7 @@ not set up.
   key is in `DEFAULT_EVENT_TYPES`, so it is on unless the user stored it off, including
   for a user whose stored preferences predate the key (INTEG-PREFS-1). \
   Enforced in: `services/notifications/app/services/event_router.py` (`_render_failed`, `_reservation_label`, `_RENDERERS`); `services/notifications/app/schemas/preferences.py` (`DEFAULT_EVENT_TYPES`, `with_defaults`) \
-  Pinned by: `services/notifications/tests/test_event_router.py` (`test_failed_event_notifies_the_owner`, `test_failed_event_text_carries_no_upstream_error_text`, `test_failed_event_without_reservation_id_still_notifies`, `test_failed_event_without_user_id_is_skipped`); `services/notifications/tests/test_preferences.py` (`test_stored_preferences_predating_the_key_receive_it_on`, `test_explicit_opt_out_of_failed_is_kept`); `services/notifications/tests/test_preferences_client.py` (`test_preferences_predating_reservation_failed_read_it_as_on`); `services/notifications/tests/test_nats_consumer.py` (`test_handle_event_delivers_failed_under_preferences_predating_the_key`, `test_handle_event_failed_respects_opt_out`); `services/notifications/tests/test_router.py` (`test_put_preferences_predating_failed_writes_it_on`, `test_get_preferences_predating_failed_reads_it_on`); `tests/integration/test_reservation_failed_notification.py` (`test_failed_reservation_notifies_owner_in_app`)
+  Pinned by: `services/notifications/tests/test_event_router.py` (`test_failed_event_notifies_the_owner`, `test_failed_event_text_carries_no_upstream_error_text`, `test_failed_event_without_reservation_id_still_notifies`, `test_failed_event_without_user_id_is_skipped`); `services/notifications/tests/test_preferences.py` (`test_stored_preferences_predating_the_key_receive_it_on`, `test_explicit_opt_out_of_failed_is_kept`); `services/notifications/tests/test_preferences_client.py` (`test_preferences_predating_reservation_failed_read_it_as_on`); `services/notifications/tests/test_nats_consumer.py` (`test_handle_event_delivers_failed_under_preferences_predating_the_key`, `test_handle_event_failed_respects_opt_out`); `services/notifications/tests/test_router.py` (`test_get_preferences_predating_failed_reads_it_on`); `services/notifications/tests/test_preferences_through_user_profile.py` (`test_put_preferences_predating_failed_writes_it_on`); `tests/integration/test_reservation_failed_notification.py` (`test_failed_reservation_notifies_owner_in_app`)
 - **INTEG-ROUTE-7.** The end time in the `reservation.created`, `reservation.updated`,
   and `reservation.expiring_soon` bodies is the UTC instant the payload's ISO 8601
   `end_time` names, written `YYYY-MM-DD HH:MM UTC` with seconds and fractions dropped,
@@ -1243,23 +1243,36 @@ they hear about; everything is on in the app by default and off everywhere else.
   Pinned by: `services/notifications/tests/test_preferences.py` (`test_non_dict_string_falls_back`, `test_non_dict_list_falls_back`, `test_malformed_channels_falls_back`, `test_malformed_events_falls_back`)
 - **INTEG-PREFS-3.** The read and write proxy fail closed: a transport error answers 503
   `user-profile unreachable`, any user-profile status of 400 or above answers 503
-  `user-profile error: <status>`, and a read whose body cannot be used answers 503
-  `user-profile answer could not be read` (issue #2256). A body is usable only when it is a
-  JSON object whose `extras` is an object, which user-profile always answers; any other,
-  one without `extras` included, is never read as nothing stored, so a write after such a
-  read sends nothing and the stored choices stay. \
-  Enforced in: `services/notifications/app/routers/notifications.py` (`_fetch_prefs_via_jwt`, `put_preferences`, `PREFERENCES_UNREADABLE_DETAIL`); `services/notifications/app/services/preferences_client.py` (`read_stored_preferences`); `services/common/herd_common/internal_client.py` (`call_service`, `internal_client_lifespan`) \
-  Pinned by: `services/notifications/tests/test_router.py` (`test_get_preferences_returns_503_on_transport_error`, `test_get_preferences_returns_503_on_upstream_4xx`, `test_put_preferences_returns_503_on_transport_error`, `test_put_preferences_returns_503_on_upstream_4xx`); `services/notifications/tests/test_peer_answers_that_cannot_be_used.py` (`test_the_proxy_answers_503_and_writes_nothing`, `test_a_user_with_nothing_stored_still_reads_the_defaults`)
-- **INTEG-PREFS-4.** A write reads the current preferences, merges the body's `events`
-  key by key, sends the result to user-profile as a `PATCH` of
-  `extras.notifications`, drops the caller's cached entry, and answers the merged
-  preferences. \
-  Enforced in: `services/notifications/app/routers/notifications.py` (`put_preferences`) \
-  Pinned by: `services/notifications/tests/test_router.py` (`test_put_preferences_writes_merged_payload`); `tests/integration/test_notification_channels_flow.py` (`test_channel_preferences_round_trip`)
-- **INTEG-PREFS-5.** A write's `channels`, when present, replaces the stored channels as
-  a whole object, so a channel the body omits is reset to its default rather than kept. \
+  `user-profile error: <status>`, and an answer to a read or a write whose body cannot be
+  used gives 503 `user-profile answer could not be read` (issue #2256). A body is usable only
+  when it is a JSON object whose `extras` is an object, which user-profile always answers;
+  any other, one without `extras` included, is never read as nothing stored. A write reads
+  nothing first (INTEG-PREFS-4), so no failed read can make it store the defaults. A write
+  that times out, or whose answer cannot be used, may have been stored; sending it again
+  stores the same switches. \
+  Enforced in: `services/notifications/app/routers/notifications.py` (`_fetch_prefs_via_jwt`, `put_preferences`, `_preferences_in`, `PREFERENCES_UNREADABLE_DETAIL`); `services/notifications/app/services/preferences_client.py` (`read_stored_preferences`); `services/common/herd_common/internal_client.py` (`call_service`, `internal_client_lifespan`) \
+  Pinned by: `services/notifications/tests/test_router.py` (`test_get_preferences_returns_503_on_transport_error`, `test_get_preferences_returns_503_on_upstream_4xx`, `test_put_preferences_returns_503_on_transport_error`, `test_put_preferences_returns_503_on_upstream_4xx`); `services/notifications/tests/test_peer_answers_that_cannot_be_used.py` (`test_the_proxy_answers_503`, `test_a_user_with_nothing_stored_still_reads_the_defaults`)
+- **INTEG-PREFS-4.** A write is merged where the row is locked (issue #2385): this service
+  sends user-profile one `PATCH` that names the switches the body holds and the default of
+  every switch, reads nothing first, and answers the preferences user-profile then holds,
+  another save's choices included. user-profile keeps every stored switch the body does not
+  name, and stores the default of one that is neither stored nor named (OPS-PREF-17), so of
+  two writes sent at the same moment both are stored, and of two that name the same switch
+  the later one stands. The caller's cached entry is dropped whatever the outcome. A
+  user-profile older than issue #2385 ignores the switches: the write is answered 200 with
+  the preferences as they were, and stores nothing (docs/OPERATIONS.md has the upgrade order). \
+  Enforced in: `services/notifications/app/routers/notifications.py` (`put_preferences`); `services/user-profile/app/services/preferences_service.py` (`_merge_switches`) \
+  Pinned by: `services/notifications/tests/test_router.py` (`test_put_preferences_sends_the_switches_the_body_names`, `test_put_preferences_answers_what_user_profile_stored`, `test_put_preferences_drops_the_callers_cached_entry`); `services/notifications/tests/test_preferences_through_user_profile.py` (`test_two_saves_from_one_old_copy_are_both_stored`, `test_a_save_over_stored_settings_no_read_answers_takes_effect`); `tests/integration/test_notification_settings_two_sessions.py` (`test_each_of_two_saves_keeps_what_the_other_stored`, `test_saves_sent_at_the_same_moment_all_land`); `tests/integration/test_notification_channels_flow.py` (`test_channel_preferences_round_trip`)
+- **INTEG-PREFS-5.** A write changes only the channels and events its body names, whatever
+  else is stored: a channel or an event left out, or a `channels` or `events` that is null,
+  empty, or left out, keeps what is stored. A name in `channels` that is no channel is
+  ignored; a name in `events` is stored whether or not HERD sends such an event. A channel
+  or an event whose value does not read as a boolean, null included, is a 422 and stores
+  nothing. A body that names
+  every channel is answered and stored as it was before issue #2385; one whose `channels`
+  named some, or no known one, used to reset the others to their defaults. \
   Enforced in: `services/notifications/app/routers/notifications.py` (`put_preferences`); `services/notifications/app/schemas/preferences.py` (`NotificationPreferencesUpdate`) \
-  Pinned by: `services/notifications/tests/test_router.py` (`test_put_preferences_channels_replace_the_stored_object_whole`, `test_put_preferences_without_channels_keeps_stored_channels`)
+  Pinned by: `services/notifications/tests/test_router.py` (`test_put_preferences_sends_the_switches_the_body_names`, `test_a_channel_that_is_no_boolean_is_a_422_before_any_call`); `services/notifications/tests/test_preferences_through_user_profile.py` (`test_a_caller_that_sends_every_switch_stores_exactly_what_it_sent`, `test_a_caller_that_sends_every_channel_and_no_event`, `test_a_save_that_names_no_switch_changes_no_choice`, `test_a_name_that_is_no_channel_is_ignored_and_one_that_is_no_event_is_stored`)
 - **INTEG-PREFS-6.** Only a usable 200 (INTEG-PREFS-3) from user-profile is cached, for
   `PREFERENCES_CACHE_TTL_SECONDS`. The defaults a failed consumer-side fetch answers
   (INTEG-PREFS-7) cover only the event that hit the failure; they are returned as
@@ -1440,17 +1453,31 @@ kinds on the Settings page.
   (off unless stored on), and one toggle per event kind for the eight kinds that have a
   preference of their own (`Reservation failed` since #1077, `Wiring not set up` for
   `reservation.wiring_refused`, which also governs `reservation.wiring_unblocked`,
-  INTEG-PREFS-11), each on unless stored off; Save sends all channels and events and toasts `Preferences saved` or
-  `Failed to save preferences`. When the preferences read fails, the Notifications
-  section shows `Could not load your notification preferences.` with the server's reason
+  INTEG-PREFS-11), each on unless stored off. Save sends the switches the user changed on
+  the page since it last showed them as stored, and no others (issue #2385): a switch set
+  and set back is no change, and a change is over once an answer shows it as stored, whoever
+  stored it, so it does not come back when another tab then stores the other value. An
+  answer the page cannot use ends no change; leaving the page drops them all. While the
+  save is out the switches and Save are disabled. A save that succeeds toasts `Preferences
+  saved`, and the page shows what is stored then, what another tab stored included, with no
+  change left to save. A save with no answer after 15 s (`PREFERENCES_TIMEOUT_MS`, the
+  bound of the list settings save) is given up, and one made while the browser is offline
+  fails at once and is not sent later. A save refused with a 4xx toasts the server's reason,
+  or `Failed to save preferences` when it gives none; any other failure, a 503 included
+  (INTEG-PREFS-3), may follow a save that was stored, and toasts `No usable answer came back,
+  so your changes may or may not have been saved. Save again to be sure.` After any failure
+  the changes stay for the next Save and the page reads the preferences again, which ends
+  those that were stored after all.
+  A tab opened before the upgrade sends every switch until it is reloaded. When the
+  preferences read fails, the Notifications section shows `Could not load your notification preferences.` with the server's reason
   and Retry, and no toggles and no Save, so a save never replaces the stored choices with
   the defaults; a failed profile read shows `Could not load your profile.` with Retry
   instead of `Loading profile...` (issue #1320). Preferences answered with the web app's
   HTML page or with JSON that is not an object count as a failed read. When a refresh of
   preferences already shown fails, the toggles stay and `Could not refresh your
   notification preferences.` with Retry shows above them. \
-  Enforced in: `frontend/src/pages/SettingsPage.tsx` (`SettingsPage`, `EVENT_LABELS`, `OUTBOUND_CHANNELS`, `handleSave`) \
-  Pinned by: `frontend/src/test/pages/SettingsPage.test.tsx` (`shows a loading state then renders all event toggles`, `shows the failed event on by default and sends an opt-out explicitly`, `shows the wiring refusal event on by default and sends an opt-out explicitly`, `renders outbound channel toggles defaulting off`, `toggling and saving sends the new payload to the API`, `toasts an error when the save call fails`); `tests/e2e/test_settings_page.py` (`test_settings_event_toggle_round_trip`, `test_settings_email_channel_round_trip`, `test_settings_shows_failed_event_toggle_checked_by_default`); `frontend/src/test/pages/pageLoadFailureForms.test.tsx` (`Retry loads the stored preferences, not the defaults`, `a failed profile load shows its load error instead of loading forever`, `SettingsPage: preferences answered with HTML show the alert and no form or Save`, `SettingsPage: preferences answered with a JSON list show the alert and no form`, `keeps the record on screen and says the refresh failed, with Retry`)
+  Enforced in: `frontend/src/pages/SettingsPage.tsx` (`SettingsPage`, `EVENT_LABELS`, `OUTBOUND_CHANNELS`, `handleSave`, `saveFailureText`); `frontend/src/hooks/useUnsavedSwitches.ts` (`useUnsavedSwitches`); `frontend/src/lib/notificationChanges.ts` (`UnsavedSwitches`, `afterClick`, `afterRead`); `frontend/src/api/notifications.ts` (`updateNotificationPreferences`, `useUpdateNotificationPreferences`); `frontend/src/lib/removalOutcome.ts` (`removalFailureText`, `REFUSES_WITH_4XX_ONLY`) \
+  Pinned by: `frontend/src/test/pages/SettingsPage.test.tsx` (`shows a loading state then renders all event toggles`, `shows the failed event on by default and sends an opt-out explicitly`, `shows the wiring refusal event on by default and sends an opt-out explicitly`, `renders outbound channel toggles defaulting off`, `toggling and saving sends the new payload to the API`, `toasts an error when the save call fails`, `keeps, and then shows, what another tab stored, and never sends a saved change again`, `keeps a change whose save failed, and sends the same change when tried again`, `reads the settings again after a failed save, which may have been stored`, `does not send a choice that another tab stored as well`, `a change read back as stored is over: %s, then turned it off`, `keeps a change over reads that show the other value, whatever else they bring`, `keeps a change over an answer the page cannot use`, `drops the unsaved changes when the page is left`, `shows what a save answers, when that is not what it sent, and has nothing left to save`, `does not send a switch set and set back, whatever another tab stores after`, `holds every switch while a save is out`, `a save that is %s says what is known, and keeps its change`, `gives up a save with no answer after the bound, and follows what is stored from then on`, `a save made offline fails at once and is never sent later`, `a read answered before the save does not replace what the save stored`); `frontend/src/test/lib/notificationChanges.test.ts` (`with %s, only the other value is a change`, `a change to %s outlives a read of the other value, not one of its own`, `a read ends the changes it shows as stored and keeps the others, in both groups`, `an answer the page cannot use (%j) shows nothing as stored`); `tests/e2e/test_two_tabs_notification_settings_playwright.py` (`test_two_tabs_that_change_different_switches_keep_both`, `test_a_change_the_page_showed_as_stored_is_not_sent_when_another_tab_undoes_it`); `tests/e2e/test_settings_page.py` (`test_settings_event_toggle_round_trip`, `test_settings_email_channel_round_trip`, `test_settings_shows_failed_event_toggle_checked_by_default`); `frontend/src/test/pages/pageLoadFailureForms.test.tsx` (`Retry loads the stored preferences, not the defaults`, `a failed profile load shows its load error instead of loading forever`, `SettingsPage: preferences answered with HTML show the alert and no form or Save`, `SettingsPage: preferences answered with a JSON list show the alert and no form`, `keeps the record on screen and says the refresh failed, with Retry`)
 - **INTEG-UI-10.** A bell action (Delete, marking a notification read by clicking it, Mark
   all read) that the server refuses or that gets no usable answer says so in the open
   panel, in a `role="alert"` line under its header, and the list and the unread count are
@@ -1651,7 +1678,7 @@ page's Webhook toggle, which is the unrelated notification channel (section 8.13
 | 503 | `Reservations service unavailable` | reservations unreachable or slower than 10 seconds, or a 2xx body the facade cannot use | INTEG-FACADE-14, INTEG-FACADE-16 |
 | 503 | `user-profile unreachable` | user-profile unreachable on a preferences read or write | INTEG-PREFS-3 |
 | 503 | `user-profile error: <status>` | user-profile answered 400 or above | INTEG-PREFS-3 |
-| 503 | `user-profile answer could not be read` | user-profile answered a preferences read, a write's own read included, with a body that cannot be used | INTEG-PREFS-3 |
+| 503 | `user-profile answer could not be read` | user-profile answered a preferences read or write with a body that cannot be used | INTEG-PREFS-3 |
 
 Event outcomes. Neither consumer answers a caller; the outcome is the acknowledgement and
 the log action.
@@ -1721,10 +1748,10 @@ calls in notifications; the 20-item bell list and its 30 second unread poll.
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/integration/tests/` (`test_facade.py`, `test_webhooks.py`, `test_webhook_destinations.py`, `test_webhook_signing_keys.py`, `test_signing_key_migration.py`, `test_delete_started_at_migration.py`, `test_webhooks_router_direct.py`, `test_webhook_form_parity.py`, `test_nats_consumer.py`, `test_nats_consumer_lifecycle.py`, `test_nats_consumer_heartbeat.py`, `test_version.py`, `test_config_ack_wait.py`); `services/notifications/tests/` (every file); `services/common/tests/test_durable_consumer_runtime.py` (the shared consumer runtime); `tests/unit/test_consumer_heartbeat_wiring.py`; the frontend tests named in sections 8.13 and 8.14 (vitest with MSW) | In-memory SQLite, except `test_webhook_signing_keys.py`, which uses a file-backed SQLite database with a connection per session because its fan-out tests run two deliveries at once; upstreams and NATS stubbed; SQLite enforces the cascade of INTEG-HOOK-8 only in the one test that turns on `PRAGMA foreign_keys` |
-| Functional (through the service API) | the httpx-against-the-app tests in `test_facade.py`, `test_webhooks.py`, `test_webhook_signing_keys.py`, and `services/notifications/tests/test_router.py`; `services/notifications/tests/test_functional_dispatch_path.py`; each service's `test_nats_connect_real_client.py` (the real NATS client against a closed port, then a listener on it, with `/health` asked through the app while the start is retried) | The facade's upstream is a stubbed transport; the secrets service is the in-memory `FakeSecretsService` of `services/integration/tests/conftest.py` |
-| Integration (running stack) | `tests/integration/test_v1_facade.py`, `test_webhooks_flow.py`, `test_webhook_slow_receiver_live.py`, `test_notifications_flow.py`, `test_notification_channels_flow.py`, `test_reservation_failed_notification.py`, `test_health_alerting_flow.py`, `test_nats_consumer_configs_live.py`, `test_consumer_start_retry_live.py`; `tests/contract/test_openapi_schema.py` | The health tests publish the event straight to `HERD_HEALTH` with a fresh `event_id` rather than driving the poller. The slow-receiver test binds a peer consumer and flakes on a stack other sessions use. `test_webhooks_flow.py` (`test_the_webhooks_page_calls_answer_no_signing_key`) walks the Webhooks page's calls in its order |
+| Functional (through the service API) | the httpx-against-the-app tests in `test_facade.py`, `test_webhooks.py`, `test_webhook_signing_keys.py`, and `services/notifications/tests/test_router.py`; `services/notifications/tests/test_preferences_through_user_profile.py` (this service and a real user-profile in a process of its own); `services/notifications/tests/test_functional_dispatch_path.py`; each service's `test_nats_connect_real_client.py` (the real NATS client against a closed port, then a listener on it, with `/health` asked through the app while the start is retried) | The facade's upstream is a stubbed transport; the secrets service is the in-memory `FakeSecretsService` of `services/integration/tests/conftest.py` |
+| Integration (running stack) | `tests/integration/test_v1_facade.py`, `test_webhooks_flow.py`, `test_webhook_slow_receiver_live.py`, `test_notifications_flow.py`, `test_notification_channels_flow.py`, `test_notification_settings_two_sessions.py`, `test_reservation_failed_notification.py`, `test_health_alerting_flow.py`, `test_nats_consumer_configs_live.py`, `test_consumer_start_retry_live.py`; `tests/contract/test_openapi_schema.py` | The health tests publish the event straight to `HERD_HEALTH` with a fresh `event_id` rather than driving the poller. The slow-receiver test binds a peer consumer and flakes on a stack other sessions use. `test_webhooks_flow.py` (`test_the_webhooks_page_calls_answer_no_signing_key`) walks the Webhooks page's calls in its order |
 | Stress and load | `tests/load/locustfile.py` (`NotificationUser`: unread count, list, preference reads and writes) | Nothing loads the facade, webhook fan-out, or the consumers |
-| Browser end-to-end | `tests/e2e/test_notifications_bell.py`, `tests/e2e/test_settings_page.py`, `tests/e2e/test_webhooks_playwright.py` | `tests/e2e/test_flows_effects_playwright.py` (`test_notification_round_trip`) clicks mark read; nothing clicks a notification's delete in a browser; the facade has no interface; the webhooks e2e drives no delivery, so its deliveries view is read empty or as the stack has it |
+| Browser end-to-end | `tests/e2e/test_notifications_bell.py`, `tests/e2e/test_settings_page.py`, `tests/e2e/test_two_tabs_notification_settings_playwright.py`, `tests/e2e/test_webhooks_playwright.py` | `tests/e2e/test_flows_effects_playwright.py` (`test_notification_round_trip`) clicks mark read; nothing clicks a notification's delete in a browser; the facade has no interface; the webhooks e2e drives no delivery, so its deliveries view is read empty or as the stack has it |
 
 Not run for this document: nothing here was checked against a running stack. The unit,
 functional, integration, contract, load, and browser suites were read, not run; only

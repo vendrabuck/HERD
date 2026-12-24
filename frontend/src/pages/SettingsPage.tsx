@@ -1,16 +1,29 @@
-import { useState } from "react";
 import toast from "react-hot-toast";
 import { useCurrentUser, useUpdateMyProfile } from "@/api/auth";
 import { ProfileForm } from "@/components/profile/ProfileForm";
 import { profileSaveErrorText } from "@/lib/errors";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
+import { REFUSES_WITH_4XX_ONLY, removalFailureText } from "@/lib/removalOutcome";
 import type { ProfileUpdate } from "@/types/auth.types";
 import {
   useNotificationPreferences,
   useUpdateNotificationPreferences,
-  type NotificationChannels,
 } from "@/api/notifications";
+import { useUnsavedSwitches } from "@/hooks/useUnsavedSwitches";
+
+/**
+ * What a failed save of the notification settings says. Notifications answers 503 also when
+ * user-profile stored the save and its answer was lost (INTEG-PREFS-3), so only a 4xx says
+ * that nothing was stored.
+ */
+const saveFailureText = (err: unknown) =>
+  removalFailureText(
+    err,
+    "No usable answer came back, so your changes may or may not have been saved. Save again to be sure.",
+    "Failed to save preferences",
+    REFUSES_WITH_4XX_ONLY,
+  );
 
 const EVENT_LABELS: Array<{ key: string; label: string }> = [
   { key: "reservation.created", label: "Reservation confirmed" },
@@ -36,13 +49,6 @@ const OUTBOUND_CHANNELS: Array<{
   { key: "chat", label: "Chat", hint: "Post notifications to the configured chat channel." },
   { key: "webhook", label: "Webhook", hint: "POST notifications to the configured webhook." },
 ];
-
-const DEFAULT_CHANNELS: NotificationChannels = {
-  in_app: true,
-  email: false,
-  chat: false,
-  webhook: false,
-};
 
 /**
  * The caller's own profile (issue #1252): name, contact email, phone. A save
@@ -105,34 +111,15 @@ export function SettingsPage() {
   const prefsState = loadState(prefsQuery, undefined, isPlainObject);
   const update = useUpdateNotificationPreferences();
 
-  const [overrides, setOverrides] = useState<{
-    channels?: Partial<NotificationChannels>;
-    events?: Record<string, boolean>;
-  }>({});
-
-  const channels: NotificationChannels = {
-    ...DEFAULT_CHANNELS,
-    ...(prefs?.channels ?? {}),
-    ...(overrides.channels ?? {}),
-  };
-  const events = overrides.events ?? prefs?.events ?? {};
-
-  const setChannel = (key: keyof NotificationChannels, value: boolean) =>
-    setOverrides((prev) => ({
-      ...prev,
-      channels: { ...(prev.channels ?? {}), [key]: value },
-    }));
+  const { changes, shown, set, saved } = useUnsavedSwitches(prefs);
 
   const handleSave = async () => {
     try {
-      await update.mutateAsync({
-        channels,
-        events,
-      });
-      setOverrides({});
+      await update.mutateAsync(changes);
+      saved();
       toast.success("Preferences saved");
-    } catch {
-      toast.error("Failed to save preferences");
+    } catch (err) {
+      toast.error(saveFailureText(err));
     }
   };
 
@@ -177,8 +164,9 @@ export function SettingsPage() {
                 <label className="flex items-center gap-2 text-sm">
                   <input
                     type="checkbox"
-                    checked={channels.in_app}
-                    onChange={(e) => setChannel("in_app", e.target.checked)}
+                    checked={shown("channels", "in_app")}
+                    disabled={update.isPending}
+                    onChange={(e) => set("channels", "in_app", e.target.checked)}
                   />
                   <span>Show in-app notifications</span>
                 </label>
@@ -201,8 +189,9 @@ export function SettingsPage() {
                       <label className="flex items-center gap-2 text-sm">
                         <input
                           type="checkbox"
-                          checked={channels[key]}
-                          onChange={(e) => setChannel(key, e.target.checked)}
+                          checked={shown("channels", key)}
+                          disabled={update.isPending}
+                          onChange={(e) => set("channels", key, e.target.checked)}
                         />
                         <span>{label}</span>
                       </label>
@@ -219,13 +208,9 @@ export function SettingsPage() {
                     <label key={key} className="flex items-center gap-2 text-sm">
                       <input
                         type="checkbox"
-                        checked={events[key] ?? true}
-                        onChange={(e) =>
-                          setOverrides((prev) => ({
-                            ...prev,
-                            events: { ...(prev.events ?? events), [key]: e.target.checked },
-                          }))
-                        }
+                        checked={shown("events", key)}
+                        disabled={update.isPending}
+                        onChange={(e) => set("events", key, e.target.checked)}
                       />
                       <span>{label}</span>
                     </label>

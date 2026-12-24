@@ -192,7 +192,7 @@ describe.each(Object.keys(ACCOUNT_CHANGES))("a save of the Settings page out dur
       fireEvent.click(screen.getByLabelText(/show in-app notifications/i));
       fireEvent.click(saves().at(-1)!);
       await screen.findByText("Preferences saved");
-      expect(writes.at(-1)).toMatchObject({ by: "carol", body: { channels: { in_app: false, email: false }, events: {} } });
+      expect(writes.at(-1)).toEqual({ by: "carol", what: "notifications", body: { channels: { in_app: false }, events: {} } });
     },
   );
 });

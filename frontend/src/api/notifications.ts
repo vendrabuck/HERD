@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import apiClient from "./client";
+import apiClient, { withClientTimeout } from "./client";
+import { PREFERENCES_TIMEOUT_MS } from "./userProfile";
 
 export interface Notification {
   id: string;
@@ -30,8 +31,9 @@ export interface NotificationPreferences {
   events: Record<string, boolean>;
 }
 
+/** A save changes the channels and events it names and no others (INTEG-PREFS-5). */
 export interface NotificationPreferencesUpdate {
-  channels?: NotificationChannels;
+  channels?: Partial<NotificationChannels>;
   events?: Record<string, boolean>;
 }
 
@@ -97,9 +99,12 @@ export async function fetchNotificationPreferences(): Promise<NotificationPrefer
 export async function updateNotificationPreferences(
   body: NotificationPreferencesUpdate,
 ): Promise<NotificationPreferences> {
-  const resp = await apiClient.put<NotificationPreferences>(
-    "/notifications/notifications/preferences",
-    body,
+  // Bounded like the list settings save, which writes the same row: the Settings page holds
+  // its switches until this ends.
+  const resp = await withClientTimeout(PREFERENCES_TIMEOUT_MS, (signal) =>
+    apiClient.put<NotificationPreferences>("/notifications/notifications/preferences", body, {
+      signal,
+    }),
   );
   return resp.data;
 }
@@ -169,9 +174,11 @@ export function useDeleteNotification() {
   });
 }
 
+const PREFERENCES_KEY = ["notifications", "preferences"];
+
 export function useNotificationPreferences() {
   return useQuery({
-    queryKey: ["notifications", "preferences"],
+    queryKey: PREFERENCES_KEY,
     queryFn: fetchNotificationPreferences,
   });
 }
@@ -180,8 +187,19 @@ export function useUpdateNotificationPreferences() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: updateNotificationPreferences,
-    onSuccess: (data) => {
-      queryClient.setQueryData(["notifications", "preferences"], data);
+    // Never paused for the network: a paused save would hold the page without end and go
+    // out later, unasked, over what another tab stored meanwhile.
+    networkMode: "always",
+    onSuccess: async (data) => {
+      // A read still out may have been answered before the save: it must not replace
+      // what the save says is stored.
+      await queryClient.cancelQueries({ queryKey: PREFERENCES_KEY });
+      queryClient.setQueryData(PREFERENCES_KEY, data);
+    },
+    // A failure with no usable answer may follow a save that was stored: the page reads
+    // what is stored again, without making the message wait.
+    onError: () => {
+      void queryClient.invalidateQueries({ queryKey: PREFERENCES_KEY });
     },
   });
 }

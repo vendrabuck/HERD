@@ -2,12 +2,19 @@ import uuid
 
 from fastapi import HTTPException
 from herd_common.json_depth import answerable_object
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.preferences import UserPreferences
-from app.schemas.preferences import _validate_blob, _validate_page_sizes
+from app.schemas.preferences import (
+    NotificationSwitchesPatch,
+    _validate_blob,
+    _validate_page_sizes,
+)
+
+_BOOL = TypeAdapter(bool)
 
 
 async def _select_prefs(db: AsyncSession, user_id: uuid.UUID) -> UserPreferences | None:
@@ -93,9 +100,12 @@ async def patch(
     page_sizes: dict | None,
     extras: dict | None,
     saved_filter_fields: dict[str, list[str]] | None = None,
+    notification_switches: NotificationSwitchesPatch | None = None,
 ) -> UserPreferences:
     """Shallow-merge each supplied dict into the stored one; of a page named in
-    `saved_filter_fields`, change only the fields named (`_merge_filters`).
+    `saved_filter_fields`, change only the fields named (`_merge_filters`), and of
+    `extras.notifications` only the switches in `notification_switches`
+    (`_merge_switches`).
 
     The request schema caps only the INCOMING dict; the caps must also hold on
     the MERGED result, or repeated patches grow one JSONB row without bound
@@ -107,6 +117,10 @@ async def patch(
     merged_filters = _merge_filters(prefs.saved_filters, saved_filters, saved_filter_fields)
     merged_sizes = _merge(prefs.page_sizes, page_sizes)
     merged_extras = _merge(prefs.extras, extras)
+    if notification_switches is not None:
+        merged_extras = _merge_switches(
+            prefs.extras if merged_extras is None else merged_extras, notification_switches
+        )
     try:
         _validate_blob(merged_filters, "saved_filters")
         _validate_page_sizes(merged_sizes)
@@ -159,6 +173,38 @@ def _merge_filters(
                 fields.pop(name, None)
         merged[page] = fields
     return merged
+
+
+def _merge_switches(extras: dict, sent: NotificationSwitchesPatch) -> dict:
+    """`extras` with the changed switches put into its `notifications`, every other stored
+    switch kept, and a switch that is neither set to its default (OPS-PREF-17).
+
+    A stored value no notifications read can take (not an object, a switch that is no
+    boolean, or one no read answers, OPS-PREF-10) counts as not stored: kept, it would
+    make every read answer the defaults, the switches saved here included.
+    """
+    answered, _ = answerable_object(extras)
+    stored = answered.get("notifications")
+    merged = dict(stored) if isinstance(stored, dict) else {}
+    for group in ("channels", "events"):
+        merged[group] = {
+            **getattr(sent.defaults, group),
+            **_readable_switches(merged.get(group)),
+            **getattr(sent.changed, group),
+        }
+    return {**extras, "notifications": merged}
+
+
+def _readable_switches(stored: object) -> dict[str, bool]:
+    """The stored switches as notifications reads them: pydantic's bool, so a stored "on"
+    or 1 is a choice too."""
+    switches = {}
+    for name, value in stored.items() if isinstance(stored, dict) else ():
+        try:
+            switches[name] = _BOOL.validate_python(value)
+        except ValidationError:
+            continue
+    return switches
 
 
 async def reset(db: AsyncSession, user_id: uuid.UUID) -> UserPreferences:
