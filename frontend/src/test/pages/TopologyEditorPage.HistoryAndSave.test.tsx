@@ -1014,6 +1014,10 @@ describe("TopologyEditorPage first booking (newcomer path)", () => {
     const created = { id: "res-created-1", device_ids: ["d-1"], status: "PENDING" };
     let body: Record<string, unknown> | null = null;
     server.use(
+      // The device is saved, so Reserve Topology has nothing to ask (TOPO-UI-9).
+      http.get(`/api/cabling/topologies/${TOPO_ID}`, () =>
+        HttpResponse.json({ ...PARENT_TOPOLOGY, canvas_data: { nodes: [deviceNode("n-dev", "d-1")], edges: [] } }),
+      ),
       ...baseHandlers(),
       http.post("/api/reservations/", async ({ request }) => {
         body = (await request.json()) as Record<string, unknown>;
@@ -1872,8 +1876,7 @@ describe("TopologyEditorPage a Save answered after a canvas landed (issue #1887)
             { detail: { message: LOCK_TEXT, reservations: [{ id: "r1", status: "ACTIVE", end_time: null }] } },
             { status: 409 },
           ),
-        // A structured detail is not shown as text: the failed Save's fallback.
-        errors: ["Failed to save topology"],
+        errors: [LOCK_TEXT],
         successes: [],
       },
     ],

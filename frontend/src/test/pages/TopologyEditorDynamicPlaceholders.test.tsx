@@ -152,6 +152,13 @@ async function renderPageWithCanvas(nodes: Node<CanvasNodeData>[]) {
   return view;
 }
 
+// The device is saved, so Reserve Topology has nothing to ask (TOPO-UI-9).
+function storedWithDevice() {
+  return http.get(`/api/cabling/topologies/${TOPO_ID}`, () =>
+    HttpResponse.json({ ...PARENT_TOPOLOGY, canvas_data: { nodes: [deviceNode("n-dev", "d-1")], edges: [] } }),
+  );
+}
+
 function dropDynamicTemplate(payload: string) {
   fireEvent.drop(screen.getByTestId("react-flow"), {
     dataTransfer: {
@@ -248,6 +255,7 @@ describe("TopologyEditorPage dynamic placeholders", () => {
   it("reserving sends device_ids plus dynamic_requests expanded count-per-template", async () => {
     let body: Record<string, unknown> | null = null;
     server.use(
+      storedWithDevice(),
       ...baseHandlers(),
       http.post("/api/reservations/", async ({ request }) => {
         body = (await request.json()) as Record<string, unknown>;
@@ -288,6 +296,7 @@ describe("TopologyEditorPage dynamic placeholders", () => {
   it("omits dynamic_requests entirely when the canvas has no placeholders", async () => {
     let body: Record<string, unknown> | null = null;
     server.use(
+      storedWithDevice(),
       ...baseHandlers(),
       http.post("/api/reservations/", async ({ request }) => {
         body = (await request.json()) as Record<string, unknown>;
