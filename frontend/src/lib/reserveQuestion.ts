@@ -38,7 +38,16 @@ export function clonedToReserveText(name: string, hadPlaceholders: boolean): str
   );
 }
 
-/** The clone was made and its save failed: it holds the saved topology, not this canvas. */
-export function clonedWithoutCanvasText(name: string): string {
-  return `Topology cloned as ${isolated(name)}, but this canvas could not be saved in it. The clone holds the topology as it was last saved. Your changes are still on this canvas.`;
+/**
+ * The clone was made and its save failed. A lost answer may hide a save that was stored, so
+ * both canvases the clone may hold are named. `isCanvasHere`: the person is still in the
+ * editor whose canvas was to be saved.
+ */
+export function clonedWithoutCanvasText(name: string, isCanvasHere: boolean): string {
+  return (
+    `Topology cloned as ${isolated(name)}, but saving the canvas in it was not confirmed. The clone holds either that canvas or the topology as it was last saved. ` +
+    (isCanvasHere
+      ? "Open it in another tab to see before you clone again: this page still has the canvas."
+      : "Open it to see before you clone again.")
+  );
 }

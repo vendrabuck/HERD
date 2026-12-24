@@ -178,15 +178,16 @@ function serve(stored: CanvasData | null = STORED) {
       return HttpResponse.json({ id: "res-new", device_ids: [], status: "PENDING" });
     }),
   );
+  const store = (id: string, canvas: CanvasData) => {
+    topologies[id] = { ...topologies[id], revision: topologies[id].revision + 1, canvas_data: canvas };
+  };
   return {
     sent,
     answer,
     stored: (id = TOPO_ID) => topologies[id],
+    store,
     // Another tab or person saves the topology.
-    savedElsewhere: (canvas: CanvasData) => {
-      const now = topologies[TOPO_ID];
-      topologies[TOPO_ID] = { ...now, revision: now.revision + 1, canvas_data: canvas };
-    },
+    savedElsewhere: (canvas: CanvasData) => store(TOPO_ID, canvas),
   };
 }
 
@@ -631,6 +632,27 @@ describe("a person who may not save the topology (TOPO-EDIT-1, issue #2343)", ()
     expect(screen.getByTestId("path")).toHaveTextContent("/elsewhere");
   });
 
+  it("a person who left the editor before the clone's save failed is told of the clone, not of a page they left", async () => {
+    signInAs("u-other");
+    const lab = serve();
+    await open();
+    addDevice();
+    const put = held();
+    lab.answer.put = async () => {
+      await put.until;
+      return HttpResponse.error();
+    };
+    pressReserve();
+    fireEvent.click(within(cloneQuestion()!).getByRole("button", { name: "Clone topology" }));
+    await waitFor(() => expect(lab.sent.puts).toHaveLength(1));
+    fireEvent.click(screen.getByRole("link", { name: "Elsewhere" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Leave" }));
+    expect(await screen.findByText("another page")).toBeInTheDocument();
+    put.release();
+    await waitFor(() => expect(errors()).toHaveLength(2));
+    expect(errors()[1]).toMatch(/^Topology cloned as \u2068Shared lab \(copy\)\u2069, .* Open it to see before you clone again\.$/);
+  });
+
   it("a clone that fails says why and changes nothing", async () => {
     signInAs("u-other");
     const lab = serve();
@@ -645,20 +667,27 @@ describe("a person who may not save the topology (TOPO-EDIT-1, issue #2343)", ()
     expect(screen.getByTestId("path")).toHaveTextContent(`/topology/${TOPO_ID}`);
   });
 
-  it("a clone that could not take the canvas says what it holds, and the canvas stays", async () => {
+  it.each([
+    ["the save was not stored", false],
+    ["the save was stored and its answer lost", true],
+  ])("a clone whose save failed is named, with what it may hold, and the canvas stays: %s", async (_label, wasStored) => {
     signInAs("u-other");
     const lab = serve();
     await open();
     addDevice();
-    lab.answer.put = async () => HttpResponse.error();
+    lab.answer.put = async () => {
+      if (wasStored) lab.store(CLONE_ID, lab.sent.puts[0].canvas_data);
+      return HttpResponse.error();
+    };
     pressReserve();
     fireEvent.click(within(cloneQuestion()!).getByRole("button", { name: "Clone topology" }));
     await waitFor(() =>
       expect(errors()).toEqual([
         "Failed to save topology",
-        "Topology cloned as \u2068Shared lab (copy)\u2069, but this canvas could not be saved in it. The clone holds the topology as it was last saved. Your changes are still on this canvas.",
+        "Topology cloned as \u2068Shared lab (copy)\u2069, but saving the canvas in it was not confirmed. The clone holds either that canvas or the topology as it was last saved. Open it in another tab to see before you clone again: this page still has the canvas.",
       ]),
     );
+    expect(deviceIdsOf(lab.stored(CLONE_ID).canvas_data)).toEqual(wasStored ? ["d-a", "d-b", "d-c"] : ["d-a", "d-b"]);
     expect(cloneQuestion()).toBeNull();
     expect(screen.getByTestId("path")).toHaveTextContent(`/topology/${TOPO_ID}`);
     expect(store().nodes.map((n) => n.id)).toContain("n-c");

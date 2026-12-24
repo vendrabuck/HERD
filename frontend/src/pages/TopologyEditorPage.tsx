@@ -1940,7 +1940,7 @@ function TopologyEditorInner() {
       });
     } catch {
       setReserveStep("closed");
-      toastErrorUntilDismissed(clonedWithoutCanvasText(name), { className: BREAK_ANYWHERE_CLASS });
+      toastErrorUntilDismissed(clonedWithoutCanvasText(name, ownsCanvas()), { className: BREAK_ANYWHERE_CLASS });
       return;
     }
     if (!ownsCanvas()) return;
