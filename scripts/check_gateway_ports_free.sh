@@ -15,9 +15,10 @@
 # holder otherwise, and 2 on a usage error, when the own project name is empty
 # (the caller could not resolve it), when a port is not a number from 1 to
 # 65535, or when Docker cannot be asked. The retry
-# text (default "run 'make up'", or the `make stack-up` command when
-# HERD_STACK_PORT_BASE is set) is what the message tells the user to do once
-# the ports are free. HERD_GATE_PROJECT, when set, names the gate project THIS
+# text (when it is not given or empty: "run 'make up'", or the `make stack-up` command
+# when HERD_STACK_PORT_BASE is set) is what the message tells the user to do once
+# the ports are free; the Makefile passes the command that was refused, so `make prod`
+# and each gate name themselves. HERD_GATE_PROJECT, when set, names the gate project THIS
 # checkout's `make gate-down` purges; a holder of exactly that name is called
 # this checkout's gate stack, and any other `*-gate` holder another checkout's,
 # for which the message gives the exact compose command `make gate-down` runs
@@ -67,7 +68,7 @@ if [ "${1:-}" = "--list" ]; then
 fi
 
 if [ "$#" -lt 1 ]; then
-    echo "usage: $0 [--list] <own compose project> [<retry command>]" >&2
+    echo "usage: $0 [--list] <own compose project> [<retry text>]" >&2
     exit 2
 fi
 own=$1

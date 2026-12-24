@@ -936,8 +936,21 @@ seed-manual:  ## Add the user manual's sample data to a running seeded stack (af
 
 # -- Gate stack helpers (internal, used by master, everything, and gate-down) --
 
+# The gate a person ran, for the guard's "then run 'make ...'" remedy (issue #2326). The
+# guard runs in a make below that one (`make everything-withsummary` reaches it through
+# the summary script and two more makes), so the outermost make (MAKELEVEL 0) takes the
+# name from its own goals, whatever the environment holds, and every make under it
+# inherits it. Only names in GATE_TARGETS are ever taken, so nothing else from the
+# environment reaches the recipe. Variables given on the command line are not repeated.
+# It is empty when `make _master-stack-up` is run by itself; that refusal names it.
+GATE_TARGETS := master master-clean everything everything-noload everything-withsummary
+override HERD_GATE_GOAL := $(or $(filter $(GATE_TARGETS),$(if $(filter-out 0,$(MAKELEVEL)),$(HERD_GATE_GOAL))),$(filter $(GATE_TARGETS),$(MAKECMDGOALS)))
+export HERD_GATE_GOAL
+
+# HERD_STACK_PORT_BASE is cleared: only `make stack-up` has a base, and one left in the
+# environment would end a gate's refusal with the `make stack-up` line.
 _assert-gate-ports-free:
-	@HERD_GATE_PROJECT="$(GATE_PROJECT)" HERD_GATEWAY_HOST="$(GATEWAY_HOST)" HERD_GATEWAY_URL_HINT="$(GATEWAY_URL_HINT)" HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)" HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)" sh scripts/check_gateway_ports_free.sh "$(GATE_PROJECT)" "rerun the gate"
+	@HERD_STACK_PORT_BASE= HERD_GATE_PROJECT="$(GATE_PROJECT)" HERD_GATEWAY_HOST="$(GATEWAY_HOST)" HERD_GATEWAY_URL_HINT="$(GATEWAY_URL_HINT)" HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)" HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)" sh scripts/check_gateway_ports_free.sh "$(GATE_PROJECT)" "run 'make $(or $(HERD_GATE_GOAL),_master-stack-up)'"
 
 # GATE_NO_CACHE=1 (set by master-clean) builds the gate project's images with
 # --no-cache first; `up --build` then reuses those fresh layers.
@@ -1147,9 +1160,14 @@ stack-down:  ## Remove an extra stack: its containers, volumes, networks, and bu
 # cannot answer (the name comes back empty) the guard fails closed (exit 2).
 # HERD_STACK_PORT_BASE is empty except under `stack-up`, where the port settings a
 # refusal otherwise names are set from the base, so the refusal names another base.
+# START_RETRY is what the refusal says to run once the ports are free (issue #2326): the
+# start goal that was given, so `make prod` never sends its reader to `make up`, which
+# starts another stack. It is empty under STACK, where the script names that stack's own
+# `make stack-up` command from the project and the base.
+START_RETRY := $(if $(strip $(STACK)),,run 'make $(or $(filter up dev prod,$(MAKECMDGOALS)),up)')
 _assert-gateway-ports-free:
 	@own=$$($(COMPOSE_OWN_PROJECT_CMD)); \
-		HERD_STACK_PORT_BASE="$(STACK_PORT_BASE)" HERD_GATE_PROJECT="$(GATE_PROJECT)" HERD_GATEWAY_HOST="$(GATEWAY_HOST)" HERD_GATEWAY_URL_HINT="$(GATEWAY_URL_HINT)" HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)" HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)" sh scripts/check_gateway_ports_free.sh "$$own"
+		HERD_STACK_PORT_BASE="$(STACK_PORT_BASE)" HERD_GATE_PROJECT="$(GATE_PROJECT)" HERD_GATEWAY_HOST="$(GATEWAY_HOST)" HERD_GATEWAY_URL_HINT="$(GATEWAY_URL_HINT)" HERD_GATEWAY_HTTP_PORT="$(GATEWAY_HTTP_PORT)" HERD_GATEWAY_HTTPS_PORT="$(GATEWAY_HTTPS_PORT)" sh scripts/check_gateway_ports_free.sh "$$own" "$(START_RETRY)"
 
 # Refuses `make up`/`dev`/`prod`/`stack-up` and the gate's `_master-stack-up` when
 # an init file compose mounts into the postgres container (POSTGRES_INIT_FILES) is

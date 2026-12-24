@@ -1146,6 +1146,19 @@ def test_stack_up_is_refused_while_another_stack_holds_its_ports(tmp_path):
 
 
 @pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
+def test_a_stack_up_refusal_names_that_stacks_own_command(tmp_path):
+    """Beside a gate on the same ports the remedy ends in this stack's own `make
+    stack-up`, not in `make up`, which starts another stack (issue #2326)."""
+    root = _checkout(tmp_path)
+    env, calls = _stub_docker(tmp_path, publish={"20443": [("herd-y-gate", "herd-y-gate-t-1")]})
+    result = _make(root, env, "STACK=herd-x", "STACK_PORT_BASE=20000", "stack-up")
+    assert result.returncode != 0
+    assert "then run 'make stack-up STACK=herd-x STACK_PORT_BASE=20000' here." in result.stdout
+    assert "'make up'" not in result.stdout
+    assert _compose_calls(calls) == []
+
+
+@pytest.mark.skipif(not HAS_MAKE, reason="make is not installed")
 def test_stack_down_removes_exactly_the_project_and_proves_it(tmp_path):
     root = _checkout(tmp_path)
     env, calls = _stub_docker(
