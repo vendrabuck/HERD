@@ -312,6 +312,7 @@ describe("SettingsPage saves only the switches that were changed", () => {
   // What the next saves answer instead of storing what they name.
   let refuse: (() => Response) | null;
   let client: QueryClient;
+  let view: ReturnType<typeof render>;
 
   // The service's side: a save is merged switch by switch, and answers what is stored.
   const storeFromAnotherTab = (body: Partial<Switches>) => {
@@ -341,7 +342,7 @@ describe("SettingsPage saves only the switches that were changed", () => {
     client = createQueryClient({
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
-    renderWithProviders(<SettingsPage />, client);
+    view = renderWithProviders(<SettingsPage />, client);
     await screen.findByRole("button", { name: "Save" });
   });
 
@@ -407,6 +408,28 @@ describe("SettingsPage saves only the switches that were changed", () => {
     expect(screen.getByLabelText("Reservation updated")).toBeChecked();
   });
 
+  it("shows what a save answers, when that is not what it sent, and has nothing left to save", async () => {
+    // Another tab's save was stored between this one and its answer.
+    server.use(
+      http.put(
+        "/api/notifications/notifications/preferences",
+        async ({ request }) => {
+          sent.push((await request.json()) as Switches);
+          return HttpResponse.json(stored);
+        },
+        { once: true },
+      ),
+    );
+    click("Email");
+    await save();
+    expect(screen.getByLabelText("Email")).not.toBeChecked();
+    await save();
+    expect(sent).toEqual([
+      { channels: { email: true }, events: {} },
+      { channels: {}, events: {} },
+    ]);
+  });
+
   it("keeps a change whose save failed, and sends the same change when tried again", async () => {
     click("Email");
     refuse = () => HttpResponse.json({ detail: "user-profile unreachable" }, { status: 503 });
@@ -447,6 +470,74 @@ describe("SettingsPage saves only the switches that were changed", () => {
     await save();
     expect(sent).toEqual([{ channels: {}, events: {} }]);
     expect(screen.getByLabelText("Email")).not.toBeChecked();
+  });
+
+  // The page reads the change back as stored, by another tab's save or by its own save whose
+  // answer was lost. From then on it is not this page's change (INTEG-UI-5).
+  it.each([
+    ["another tab stored it", async () => storeFromAnotherTab({ channels: { email: true } })],
+    [
+      "this page's own save stored it and failed to say so",
+      async () => {
+        refuse = () => {
+          storeFromAnotherTab({ channels: { email: true } });
+          return HttpResponse.json({ detail: "user-profile unreachable" }, { status: 503 });
+        };
+        await save(toastError);
+        refuse = null;
+      },
+    ],
+  ])("a change read back as stored is over: %s, then turned it off", async (_how, storeIt) => {
+    click("Email");
+    await storeIt();
+    await readAgain();
+    expect(screen.getByLabelText("Email")).toBeChecked();
+    storeFromAnotherTab({ channels: { email: false } });
+    await readAgain();
+    expect(screen.getByLabelText("Email")).not.toBeChecked();
+    click("Chat");
+    await save();
+    expect(sent.at(-1)).toEqual({ channels: { chat: true }, events: {} });
+    expect(stored.channels).toEqual({ in_app: true, email: false, chat: true, webhook: false });
+  });
+
+  it("keeps a change over reads that show the other value, whatever else they bring", async () => {
+    click("Email");
+    storeFromAnotherTab({ channels: { chat: true } });
+    await readAgain();
+    storeFromAnotherTab({ channels: { chat: false } });
+    await readAgain();
+    expect(screen.getByLabelText("Email")).toBeChecked();
+    await save();
+    expect(sent).toEqual([{ channels: { email: true }, events: {} }]);
+  });
+
+  it("keeps a change over an answer the page cannot use", async () => {
+    // Read as a settings object, the web app's HTML would show every switch at its default,
+    // and "Reservation updated" on is one.
+    click("Reservation updated");
+    server.use(
+      http.get(
+        "/api/notifications/notifications/preferences",
+        () => HttpResponse.json(["not", "settings"]),
+        { once: true },
+      ),
+    );
+    await readAgain();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load your notification preferences.");
+    await readAgain();
+    expect(await screen.findByLabelText("Reservation updated")).toBeChecked();
+    await save();
+    expect(sent).toEqual([{ channels: {}, events: { "reservation.updated": true } }]);
+  });
+
+  it("drops the unsaved changes when the page is left", async () => {
+    click("Email");
+    view.unmount();
+    renderWithProviders(<SettingsPage />, client);
+    expect(await screen.findByLabelText("Email")).not.toBeChecked();
+    await save();
+    expect(sent).toEqual([{ channels: {}, events: {} }]);
   });
 
   it("does not send a switch set and set back, whatever another tab stores after", async () => {

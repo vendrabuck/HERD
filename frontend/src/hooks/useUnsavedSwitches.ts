@@ -1,26 +1,30 @@
 import { useState } from "react";
 import type { NotificationPreferences } from "@/api/notifications";
 import {
-  NO_NOTIFICATION_CHANGES,
-  realChanges,
-  storedSwitch,
+  afterClick,
+  afterRead,
+  nothingUnsaved,
+  shownSwitch,
   type NotificationChanges,
 } from "@/lib/notificationChanges";
 
 /**
- * The switches of the Settings page changed and not saved yet, never a copy of the stored
- * ones: a save names these alone, so it leaves what another tab stored (INTEG-UI-5).
+ * The Settings page's unsaved switches (`UnsavedSwitches`) over the newest answer `prefs`.
+ * They live as long as the page is open.
  */
 export function useUnsavedSwitches(prefs: NotificationPreferences | undefined) {
-  const [changes, setChanges] = useState(NO_NOTIFICATION_CHANGES);
+  const [held, setHeld] = useState(() => nothingUnsaved(prefs));
+  // Adjusted during render when the answer changes (React's pattern for state derived from
+  // a changed value), so the page never shows, or saves, a change that is over.
+  const unsaved = afterRead(held, prefs);
+  if (unsaved !== held) setHeld(unsaved);
   return {
     /** What a save sends. */
-    changes: realChanges(changes, prefs),
-    /** What the page shows for a switch: the change made here, or what is stored. */
-    shown: (group: keyof NotificationChanges, name: string) =>
-      changes[group][name] ?? storedSwitch(prefs, group, name),
+    changes: unsaved.changes,
+    shown: (group: keyof NotificationChanges, name: string) => shownSwitch(unsaved, group, name),
     set: (group: keyof NotificationChanges, name: string, value: boolean) =>
-      setChanges((now) => realChanges({ ...now, [group]: { ...now[group], [name]: value } }, prefs)),
-    saved: () => setChanges(NO_NOTIFICATION_CHANGES),
+      setHeld((now) => afterClick(now, group, name, value)),
+    /** The save was answered: what was sent is no change any more, whatever is stored now. */
+    saved: () => setHeld((now) => nothingUnsaved(now.stored)),
   };
 }
