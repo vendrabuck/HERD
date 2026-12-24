@@ -65,6 +65,10 @@
       "/runs/{run_id}/commands"
     ],
     [
+      "GET",
+      "/runs/{run_id}/internal"
+    ],
+    [
       "POST",
       "/runs/{run_id}/retry"
     ],
@@ -211,6 +215,27 @@
       ],
       "type": "object"
     },
+    "InternalExecuteRequest": {
+      "properties": {
+        "action": "string",
+        "config_version_id": "anyOf",
+        "device_id": "string",
+        "dry_run": "boolean",
+        "method_kwargs": "anyOf",
+        "port_a": "anyOf",
+        "port_b": "anyOf",
+        "reservation_id": "anyOf",
+        "run_id": "anyOf",
+        "start_by": "anyOf",
+        "user_id": "string"
+      },
+      "required": [
+        "action",
+        "device_id",
+        "user_id"
+      ],
+      "type": "object"
+    },
     "ManualExecuteRequest": {
       "properties": {
         "action": "string",
@@ -264,6 +289,19 @@
       "properties": {},
       "required": [],
       "type": "string"
+    },
+    "RunOutcomeResponse": {
+      "properties": {
+        "error": "anyOf",
+        "id": "string",
+        "started_at": "anyOf",
+        "status": "string"
+      },
+      "required": [
+        "id",
+        "status"
+      ],
+      "type": "object"
     },
     "SchemaReport": {
       "properties": {
