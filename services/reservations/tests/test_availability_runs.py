@@ -333,7 +333,12 @@ async def test_a_device_named_busy_whose_windows_are_gone_by_the_span_read_is_fr
             conflicts = await _check_conflicts(s, [gone, moved, held], T0, T0 + H)
             with pytest.raises(WindowConflict) as refused:
                 await _assert_no_window_conflicts(
-                    s, [gone, moved, held], T0, T0 + H, exclusive_device_ids=None
+                    s,
+                    [gone, moved, held],
+                    T0,
+                    T0 + H,
+                    exclusive_device_ids=None,
+                    answered_device_ids=set(),
                 )
     answers = {h.device_id: (h.free, h.busy, h.free_at, h.free_at_is_lower_bound) for h in holds}
     assert answers == {

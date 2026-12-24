@@ -347,6 +347,13 @@ class ConflictingDevice(BaseModel):
     busy: list[BusyRun]
 
 
+class ConflictingDeviceWithoutTimes(BaseModel):
+    """The entry of a refused device that is given no booked times (RES-CONFLICT-6): its id
+    alone."""
+
+    device_id: uuid.UUID
+
+
 class PurposeCategoryUpdate(BaseModel):
     """Body of PATCH /{reservation_id}/purpose-category (issue #646 phase 1).
 

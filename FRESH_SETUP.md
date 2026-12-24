@@ -154,7 +154,7 @@ Log in with the superadmin credentials you set in `.env`.
 
 For demo users, devices, cabling, and topologies to look around in, run `make seed` against the running stack (it needs uv). It can be run again: rows that exist are kept.
 
-The configuration page, behind the wrench icon on the sign-in page, has a password of its own, `CONFIG_ADMIN_PASSWORD`. Left blank, it is a random password in the config service's log under `make prod`, and the fixed test password in `docker-compose.override.yml` under `make up`, so set a value on any `make up` stack that other machines can reach.
+The configuration page, behind the wrench icon on the sign-in page, has a password of its own, `CONFIG_ADMIN_PASSWORD`. Left blank, it is a random password in the config service's log under `make prod`, and the fixed test password in `docker-compose.override.yml` under `make up`, so set a value on any `make up` stack that other machines can reach. The test password signs in only on a stack that passes it, and it never replaces a stored password. A password you choose stays, whichever way you start the stack; [docs/OPERATIONS.md](docs/OPERATIONS.md#option-b-use-the-config-ui) says when a later `CONFIG_ADMIN_PASSWORD` takes effect.
 
 ## 7. Local development setup (optional)
 

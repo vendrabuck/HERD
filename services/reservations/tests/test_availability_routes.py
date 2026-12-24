@@ -31,7 +31,7 @@ from app.models.reservation import (
     ReservationStatus,
     TopologyType,
 )
-from app.services.reservation_service import ReservationStatusChanged
+from app.services.reservation_service import DevicesNotAnswered, ReservationStatusChanged
 from sqlalchemy import select
 
 from tests._harness import TestSessionLocal
@@ -322,20 +322,22 @@ async def test_every_device_is_judged_exclusive_when_inventory_cannot_say(as_use
     }
 
 
-async def test_a_device_missing_from_inventorys_answer_makes_every_device_exclusive(as_admin):
-    """Inventory's batch leaves out an id it has no device for, which is an answer that
-    cannot say; every requested device is then judged exclusive (RES-PATCH-4's rule),
-    the shared one included, and the unknown id is answered with no runs."""
+async def test_a_device_missing_from_inventorys_answer_is_judged_exclusive_alone(as_admin):
+    """Inventory's batch leaves out an id it has no device for, and the read as the
+    system finds none either: that id is judged exclusive and answered with no runs,
+    and the shared device beside it by its own record (RES-PATCH-4's rule)."""
     unknown = str(uuid.uuid4())
     await _insert(ReservationStatus.PENDING, [SHARED], T, T + H)
     with patch(
         f"{SVC}._fetch_devices",
-        new=AsyncMock(side_effect=ValueError(f"Device {unknown} not found in inventory")),
+        new=AsyncMock(
+            side_effect=DevicesNotAnswered([uuid.UUID(unknown)], [_device(SHARED, exclusive=False)])
+        ),
     ):
         resp = await _availability(as_admin, [SHARED, unknown], T, T + H)
     assert resp.status_code == 200, resp.text
     assert [(d["device_id"], d["exclusive"], d["free"]) for d in resp.json()["devices"]] == [
-        (SHARED, True, False),
+        (SHARED, False, True),
         (unknown, True, True),
     ]
 
