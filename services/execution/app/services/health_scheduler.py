@@ -821,13 +821,16 @@ def _decide_transition(
     old_failures: int,
     new_failures: int,
     threshold: int,
+    failure_reported: bool,
 ) -> str | None:
-    """Return 'bad_news', 'recovery', or None.
+    """Return 'bad_news', 'recovery', or None (OPS-POLL-11).
 
     Emit-on-Nth-failure dedupe: bad_news fires only when failures cross
     the threshold from below (so a flap that never accumulates `threshold`
-    consecutive failures is silent). Recovery fires only when failures
-    reset from non-zero to zero.
+    consecutive failures is silent). Recovery fires only when a poll succeeds
+    after a failure that was reported (`failure_reported`, issue #2329). The count
+    does not say that: the threshold can have changed since, and notifications
+    can have been off.
 
     Edge case: if `health_poll_max_consecutive_failures` is lowered at
     runtime past a device that is already over it, no re-fire happens.
@@ -835,7 +838,7 @@ def _decide_transition(
     """
     if old_failures < threshold <= new_failures:
         return "bad_news"
-    if old_failures > 0 and new_failures == 0:
+    if failure_reported and new_failures == 0:
         return "recovery"
     return None
 
@@ -859,7 +862,8 @@ async def fire_poll(
     status. The device check (`POST /device-check`) reads the same predicate.
 
     If iter 2's notify path is enabled and the new consecutive_failures
-    count crosses the bad-news or recovery threshold, a health-transition
+    count crosses the bad-news threshold, or a poll succeeds after a failure
+    that was reported, a health-transition
     event (subject `herd.health.status_changed`) is staged into the outbox
     in the SAME transaction as the status update, so the event exists iff
     the status change committed (issue #21). The relay (main.py) publishes
@@ -994,20 +998,29 @@ async def fire_poll(
         )
         row.claimed_until = None
         new_failures = row.consecutive_failures
+        notify = settings.health_poll_notify_enabled
+        threshold = settings.health_poll_max_consecutive_failures
+        failure_reported = row.failure_reported
+        if failure_reported is None:
+            # Last polled by a release that did not record it: judged once, by the count
+            # and the settings in force, which is what that release went by.
+            failure_reported = notify and 0 < threshold <= old_failures
 
         # ROADMAP #13 iter 2 + issue #21: stage a health-transition event on a
         # bad-news / recovery transition into the outbox, in the SAME
         # transaction as the status update. The bad_news threshold is the same
         # value that controls the failure backoff, so the event aligns with the
         # scheduler's existing "device is in trouble" signal; recovery fires on
-        # the first poll that resets failures to zero. The
+        # the first poll that succeeds after a bad_news. The
         # health_poll_notify_enabled flag still gates whether any event is
         # emitted at all.
-        if settings.health_poll_notify_enabled:
+        transition = None
+        if notify:
             transition = _decide_transition(
                 old_failures=old_failures,
                 new_failures=new_failures,
-                threshold=settings.health_poll_max_consecutive_failures,
+                threshold=threshold,
+                failure_reported=failure_reported,
             )
             if transition is not None:
                 device_name = device_data.get("name") if device_data else None
@@ -1023,6 +1036,9 @@ async def fire_poll(
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 }
                 await enqueue_event(status_session, OutboxEvent, HEALTH_NATS_SUBJECT, payload)
+        # In the transaction that stages the bad_news, so it is true exactly when the
+        # event exists; a good poll ends the failure, whether or not a recovery is sent.
+        row.failure_reported = poll_failed and (failure_reported or transition == "bad_news")
 
         await status_session.commit()
 

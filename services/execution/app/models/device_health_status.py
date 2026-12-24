@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Uuid, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Uuid, false, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.config import settings
@@ -25,6 +25,12 @@ class DeviceHealthStatus(Base):
     )
     consecutive_failures: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
+    )
+    # Whether a bad_news event was staged for the failure the row is in (issue #2329), so
+    # that a recovery is sent only for a failure people were told about. NULL on a row no
+    # poll has written since the column was added: the next poll settles it.
+    failure_reported: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True, default=False, server_default=false()
     )
     next_poll_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

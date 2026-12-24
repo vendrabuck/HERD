@@ -111,7 +111,7 @@
     <ul class="list">
       <li><b>It backs off, it doesn't spam.</b> The first three failures in a row (<code>HEALTH_POLL_MAX_CONSECUTIVE_FAILURES</code>) keep the normal interval. From the fourth on, the wait doubles with each further failure, up to an hour (<code>HEALTH_POLL_BACKOFF_CAP_SECONDS</code>, 3600) plus a random part of at most half the interval, so one dead box doesn't fill the run history with identical errors.</li>
       <li><b>The right people get told, once.</b> When a device reaches three failed polls in a row, HERD notifies all admins and anyone with an <span class="badge active">ACTIVE</span> reservation on that device. It says so once: further failures of the same outage send nothing more.</li>
-      <li><b>Recovery is an event too.</b> The first good poll after any failed one also notifies, so you're not left wondering whether it's still down. That holds for a single failed poll too: a device that fails once and then answers sends a recovery notification with no alert before it.</li>
+      <li><b>Recovery is an event too.</b> The first good poll after an outage that HERD told you about also notifies, so you're not left wondering whether it's still down. A device that misses one or two polls and then answers sends nothing at all.</li>
     </ul>
     <div class="callout tip">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg></span>

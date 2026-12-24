@@ -499,7 +499,7 @@ async def test_a_failed_registry_read_pulls_nothing(inventory):
 
 async def test_the_device_health_list_shows_the_closer_poll(inventory):
     """Functional: the tick, then `GET /device-health` as an admin reads it. The claim is
-    the scheduler's own bookkeeping and is not in the answer."""
+    the scheduler's own bookkeeping and is not in the answer, nor is `failure_reported`."""
     device = await _add(DAY_SECONDS, last_status="HEALTHY")
     inventory.intervals[device] = 60
     await Poller(TestSessionLocal, []).tick()
@@ -521,4 +521,11 @@ async def test_the_device_health_list_shows_the_closer_poll(inventory):
     (item,) = resp.json()["items"]
     assert _seconds(datetime.fromisoformat(item["next_poll_at"])) == 60
     assert item["last_status"] == "HEALTHY"
-    assert "claimed_until" not in item
+    assert set(item) == {
+        "device_id",
+        "last_polled_at",
+        "last_status",
+        "last_run_id",
+        "consecutive_failures",
+        "next_poll_at",
+    }
