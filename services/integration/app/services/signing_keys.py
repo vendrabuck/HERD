@@ -46,7 +46,7 @@ import uuid
 
 import httpx
 from herd_common.internal_client import InternalTokenAuth, call_service
-from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
+from herd_common.upstream_body import UpstreamBodyUnusable, is_uuid_text, read_json_body
 
 from app.config import settings
 
@@ -196,11 +196,9 @@ async def store_signing_key(subscription_id: uuid.UUID, key: str) -> uuid.UUID:
         failure = SigningKeyStoreError(exc.reason)
     if failure is not None:
         raise failure
-    try:
-        return uuid.UUID(str(created.get("id")))
-    except ValueError:
-        failure = SigningKeyStoreError("no usable id")
-    raise failure
+    if not is_uuid_text(created.get("id")):
+        raise SigningKeyStoreError("no usable id")
+    return uuid.UUID(created["id"])
 
 
 def _is_secret_not_found(resp: httpx.Response) -> bool:

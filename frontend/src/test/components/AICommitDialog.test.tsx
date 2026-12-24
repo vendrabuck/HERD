@@ -251,6 +251,20 @@ describe("AICommitDialog", () => {
     );
   });
 
+  it("keeps a 502's words until dismissed, since they say what may be booked and where to look (issue #2260)", async () => {
+    const detail =
+      "The reservation may have been booked: no clear answer came from reservations, and the booking may still be running.";
+    server.use(http.post("/api/ai/commit", () => HttpResponse.json({ detail }, { status: 502 })));
+    const { onClose } = renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    const [body, options] = toastError.mock.calls[0];
+    expect(options).toEqual({ duration: Infinity });
+    const { container } = render(<>{(body as (t: { id: string }) => ReactNode)({ id: "toast-1" })}</>);
+    expect(container.textContent).toContain(`Commit failed: ${detail}`);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   // Issue #2140: a device lost to another booking is named as the proposal
   // names it; the reservations sentence, which names it by id, is not shown.
   const windowConflict = (deviceIds: string[]) =>

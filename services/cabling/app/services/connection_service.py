@@ -14,7 +14,11 @@ from app.schemas.connection import (
     ConnectionCreate,
     ConnectionResponse,
 )
-from app.services.device_group_guard import DeviceNotFoundError, fetch_device_group_ids
+from app.services.device_group_guard import (
+    DeviceGroupsUnreadableError,
+    DeviceNotFoundError,
+    fetch_device_group_ids,
+)
 from app.services.link_sharing import (
     CHAIN_CHANGED_MESSAGE,
     apply_sharing,
@@ -90,7 +94,7 @@ async def _resolve_group_cache_for_batch(
 
     The caller (create_connections_bulk) treats a resolved None anywhere in
     the returned cache as fail-CLOSED for the whole batch: unlike the
-    single-create path, which stays fail-open, a bulk write is a larger
+    single-create path, which stays fail-open on a failed call, a bulk write is a larger
     deliberate action, so refusing it costs the admin one retry, versus
     silently creating up to 200 cables that violate the device-group policy
     because one transient inventory blip suppressed the boundary check for
@@ -110,6 +114,9 @@ async def _resolve_group_cache_for_batch(
     for device_id, result in zip(device_ids, results, strict=True):
         if isinstance(result, DeviceNotFoundError):
             cache[device_id] = _DEVICE_NOT_FOUND
+        elif isinstance(result, DeviceGroupsUnreadableError):
+            # Already logged by its reason; unverifiable, so the batch is the 503.
+            cache[device_id] = None
         elif isinstance(result, BaseException):
             # fetch_device_group_ids already swallows transport/non-404 errors
             # internally and returns None; a BaseException surfacing here
@@ -134,7 +141,9 @@ async def _enforce_device_group_boundary(
 
     Allows the connection when either device is ungrouped (no boundary to
     enforce) or shares at least one group. Fail-open if inventory cannot be
-    reached, so an inventory hiccup does not block admin cabling. A device
+    reached or answers an error, so an inventory hiccup does not block admin
+    cabling. A group list that came in a body that cannot be used is a 503 and
+    nothing is created (TOPO-BOUND-3). A device
     that inventory confirms does not exist (404) is always a hard reject on
     this path: existence, unlike group membership, is not an optional boundary.
     No-op unless enforcement is enabled (matching the pre-existing gate; the
@@ -161,6 +170,14 @@ async def _enforce_device_group_boundary(
         # device's id (issue #2152); the caller sent the id it stands for.
         side = "A" if exc.device_id == body.device_a_id else "B"
         raise HTTPException(status_code=422, detail=f"Device {side} does not exist") from exc
+    except DeviceGroupsUnreadableError:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Could not verify device-group membership; the connection was not "
+                "created. Retry the request."
+            ),
+        ) from None
     if a_groups is None or b_groups is None:
         logger.warning(
             "device_group_boundary_unverified",
@@ -270,7 +287,7 @@ async def create_connections_bulk(
     its own. If membership could not be verified for ANY device in the batch,
     the whole request is aborted with 503 and nothing is created or
     committed: see that helper's docstring for why bulk fails closed here
-    while the single-create path still fails open.
+    while the single-create path fails open on a failed call.
     """
     group_cache: GroupCache = {}
     if settings.enforce_device_group_boundaries:

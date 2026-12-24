@@ -1,6 +1,6 @@
 """Every read of another HERD service's JSON body in inventory takes its documented
-failure path on a body it cannot use (issue #2032); auth's answers are INV-GRP's own
-tests (`test_device_groups.py`).
+failure path on a body it cannot use (issue #2032); auth's group lists for a request are
+INV-GRP's own tests (`test_device_groups.py`).
 
 The space per site: a body nested past the decoder's recursion limit, a body that is not
 JSON, each wrong top-level type, and a wrong-typed field. Each bad body that can hold text
@@ -400,7 +400,8 @@ def _config_writes(lab) -> dict:
 
 
 def _answer_flags(peers, body: bytes) -> None:
-    peers.update({"/check": body, "/internal/active": body})
+    """Acl and reservations answer `body`; auth answers for an active account."""
+    peers.update({"/check": body, "/internal/active": body, "/internal/users/": b"[]"})
 
 
 @pytest.mark.asyncio
@@ -426,6 +427,26 @@ async def test_a_due_jobs_creator_check_is_not_known_on_an_unusable_flag_answer(
     job = SimpleNamespace(created_by=uuid.UUID(A), device_id=uuid.UUID(B))
     with pytest.raises(AuthorityNotKnown):
         await apply_scheduler._creator_still_authorized(job)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body,_reason", _with_fields(NOT_A_LIST, [MARKER], [{"name": MARKER}], [{"id": MARKER}])
+)
+async def test_a_due_jobs_creator_check_is_not_known_on_an_unusable_account_answer(
+    peers, caplog, body, _reason
+):
+    """Auth's answer about the creator's account, with acl and reservations both saying
+    yes: not known, and no log line holds what auth sent."""
+    caplog.set_level("INFO")
+    _answer_flags(peers, json.dumps({"allowed": True, "owns_active": True}).encode())
+    peers["/internal/users/"] = body
+    job = SimpleNamespace(created_by=uuid.UUID(A), device_id=uuid.UUID(B))
+    with pytest.raises(AuthorityNotKnown):
+        await apply_scheduler._creator_still_authorized(job)
+    [line] = [r for r in caplog.records if r.getMessage() == "account_state_unusable"]
+    assert line.reason == _reason
+    assert MARKER not in caplog.text
 
 
 @pytest.mark.asyncio

@@ -19,6 +19,9 @@ it can ask again:
 - `user_has_manage_or_owns_active_reservation_internal` serves a background job
   that can ask again. It raises `AuthorityNotKnown` (issue #2254), so "nobody
   answered" is never taken for "not authorized", nor for a yes.
+
+The job's creator is not there to present a token, so the background variant
+first asks auth whether the account is active, and says yes only for an active one.
 """
 
 from __future__ import annotations
@@ -28,7 +31,12 @@ import logging
 import httpx
 
 from herd_common.internal_client import ForwardedAuth, InternalTokenAuth, call_service
-from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -181,10 +189,53 @@ async def _explicit_acl_manage_internal(
     return _json_flag(resp, "allowed")
 
 
+async def _account_is_active(
+    user_id: str,
+    auth_service_url: str,
+    internal_api_token: str,
+) -> bool | None:
+    """Ask the auth service whether the account is active now; None when it did
+    not answer.
+
+    Reads `GET /internal/users/{user_id}/groups`, the route acl reads an absent
+    user's groups from: 200 with a list of groups, possibly empty, for an active
+    account, and 404 for one that is inactive or does not exist. Any other
+    status, or a 200 whose body is not such a list, is not an answer, the
+    reading acl gives it, and is logged by its status or a fixed reason.
+    """
+    if not internal_api_token:
+        return None
+    try:
+        resp = await call_service(
+            auth_service_url.rstrip("/"),
+            "GET",
+            f"/internal/users/{user_id}/groups",
+            timeout=_ACL_HTTP_TIMEOUT_SECONDS,
+            auth=InternalTokenAuth(token=internal_api_token),
+        )
+    except httpx.HTTPError as exc:
+        logger.info("account_state_unreachable", extra={"error": type(exc).__name__})
+        return None
+    if resp.status_code == 404:
+        return False
+    if resp.status_code != 200:
+        logger.info("account_state_unusable", extra={"reason": f"status {resp.status_code}"})
+        return None
+    try:
+        rows = read_json_body(resp, expect=list)
+        if not all(isinstance(row, dict) and is_uuid_text(row.get("id")) for row in rows):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
+        logger.info("account_state_unusable", extra={"reason": exc.reason})
+        return None
+    return True
+
+
 async def user_has_manage_or_owns_active_reservation_internal(
     *,
     user_id: str,
     device_id: str,
+    auth_service_url: str,
     acl_service_url: str,
     reservations_service_url: str,
     internal_api_token: str,
@@ -193,15 +244,26 @@ async def user_has_manage_or_owns_active_reservation_internal(
     (issue #704), for a background job with no user JWT to forward: a scheduled
     job re-checking its creator's authority holds only the job's created_by.
 
-    True when the user has an explicit `manage` grant (ACL's POST
-    /internal/check) OR owns an ACTIVE reservation containing the device
-    (reservations' GET /internal/active). False only when both peers answered
-    no. Otherwise raises `AuthorityNotKnown` (issue #2254): a yes on either leg
-    decides whatever the other did, and without a yes one unanswered leg leaves
-    the question open.
+    True when the account is active (`_account_is_active`) and the user has one
+    of two grounds: an explicit `manage` grant (ACL's POST /internal/check), or
+    an ACTIVE reservation of their own containing the device (reservations' GET
+    /internal/active).
+
+    The account comes first. Not active is False, and nobody else is asked. When
+    auth did not say, this raises `AuthorityNotKnown` (issue #2254) without
+    asking further, since no other answer could be a yes.
+
+    For an active account, a yes on either leg decides whatever the other did,
+    False needs a no from both, and without a yes one unanswered leg leaves the
+    question open: `AuthorityNotKnown`.
     """
     user_id_str = str(user_id)
     device_id_str = str(device_id)
+    active = await _account_is_active(user_id_str, auth_service_url, internal_api_token)
+    if active is None:
+        raise AuthorityNotKnown
+    if not active:
+        return False
     granted = await _explicit_acl_manage_internal(
         user_id_str, device_id_str, acl_service_url, internal_api_token
     )

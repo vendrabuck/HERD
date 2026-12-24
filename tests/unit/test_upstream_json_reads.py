@@ -1,17 +1,22 @@
-"""Peer JSON bodies are read only through the shared helper (issues #1577, #2032).
+"""Peer JSON bodies are read only through the shared helper (issues #1577, #2032, #2256).
 
 Every body a service reads from another HERD service goes through
-`herd_common.upstream_body.read_json_body`, which turns a body that does not parse
-(not JSON, not UTF-8, an integer past the digit limit, or nested past the decoder's
-recursion limit) or is of the wrong top-level type into ONE exception,
-`UpstreamBodyUnusable`, so each site maps one type to its documented failure. A
-bare `resp.json()` catches only what its author thought of: before the helper, sites
-caught nothing, `ValueError` only (which misses `RecursionError`), or everything.
+`herd_common.upstream_body.read_json_body` (a relay's through `read_relayed_body`, which
+calls it), which turns a body that does not parse (not JSON, not UTF-8, an integer past
+the digit limit, or nested past the decoder's recursion limit) or is of the wrong
+top-level type into ONE exception, `UpstreamBodyUnusable`, so each site maps one type to
+its documented failure. A bare `resp.json()` catches only what its author thought of:
+before the helper, sites caught nothing, `ValueError` only (which misses
+`RecursionError`), or everything.
 
 Pure AST, no imports of the scanned code: the scan reads every `*.py` file under the
-`app/` directory of four services, and of the shared package `herd_common`, and flags
+`app/` directory of every service, and of the shared package `herd_common`. The services
+are read from the tree, every directory of `services/` with a `pyproject.toml`, so a new
+one is scanned from its first commit. The one service left out is named in `EXCLUDED`
+with its reason: config, which imports nothing of `herd_common` (a test fails when that
+stops being true). The scan flags
 
-- in all five, any attribute named `json`, called or not (`resp.json()`,
+- in all of them, any attribute named `json`, called or not (`resp.json()`,
   `getter = resp.json`);
 - in reservations, which parses no other JSON text, every `json.loads` and `json.load`:
   an attribute `loads` or `load` of a name an import statement in the file binds to the
@@ -19,16 +24,16 @@ Pure AST, no imports of the scanned code: the scan reads every `*.py` file under
   `json` itself), and a call, by its bare name, of `loads` or `load` imported from `json`,
   bare, under an alias (`from json import loads as parse` then `parse(...)`), or under a
   name the function is assigned to (`parse = json.loads` then `parse(...)`);
-- in execution, inventory, and `herd_common`, which also parse driver output, stored text,
-  event data, and import files, those same calls only when an argument holds an attribute
-  named `text` or `content` (`json.loads(resp.text)`, `json.loads(resp.content.decode())`).
+- in every other one but ai-orchestrator, since they may also parse text that is no
+  peer's answer (driver output, stored or decrypted text, event data, import files, a
+  webhook test sink's body, an OIDC provider's document), those same calls only when an
+  argument holds an attribute named `text` or `content` (`json.loads(resp.text)`,
+  `json.loads(resp.content.decode())`).
 
 An import anywhere in the file binds the name for the whole file, a function-local
-one included, and so does an assignment. Reservations, execution, and inventory must have
-no finding, and `herd_common` one: the reader's own `resp.json(...)`. No file of
-ai-orchestrator may have one either: `AI_ORCHESTRATOR_NOT_MOVED`, which would name a file
-and the most findings it may have, is empty, so a new bare read fails in every file of
-that service.
+one included, and so does an assignment. Every scanned service must have no finding, and
+`herd_common` one: the reader's own `resp.json(...)`. `AI_ORCHESTRATOR_NOT_MOVED`, which
+would name a file and the most findings it may have, is empty.
 
 Limits. The scan reads the source; it does not run it:
 
@@ -39,20 +44,22 @@ Limits. The scan reads the source; it does not run it:
   assignment to a name, or assigned from a name that was itself assigned (`a = json.loads`,
   `b = a`, `b(...)`); `ast.literal_eval(resp.text)`; an attribute reached through
   `getattr(resp, "json")`; a star import (`from json import *`);
-- not caught in execution, inventory, and `herd_common`: `json.loads` of a body put in a name first
-  (`raw = resp.text`, then `json.loads(raw)`), or read by another attribute;
+- not caught outside reservations: `json.loads` of a body put in a name first
+  (`raw = resp.text`, then `json.loads(raw)`), or read by another attribute or method
+  (`await resp.aread()`, `resp.aiter_raw()`);
 - not caught in ai-orchestrator: any `json.loads`, since the service parses model text
   held in attributes named `text`;
 - not looked for: another JSON library (`orjson`, `ujson`, `simplejson`),
   `json.JSONDecoder`, and pydantic's `model_validate_json` or
   `TypeAdapter.validate_json`; whether a site checks the fields it uses; what it logs;
-- a false positive: an attribute named `json` that is not an upstream answer, such
-  as an honest `await request.json()` on the incoming request, is flagged too (no
-  route in the four services reads its body that way today); and, in execution,
-  inventory, and `herd_common`, a `json.loads` of any other object's attribute named
-  `text` or `content`, such as an uploaded file's (`json.loads(upload.content)`) or a
-  row's (`json.loads(row.text)`); none does so today;
-- the other services are not scanned.
+- a false positive: an attribute named `json` that is not another HERD service's answer,
+  such as an honest `await request.json()` on the incoming request, or `resp.json()` on
+  the answer of an OIDC provider or a webhook receiver, is flagged too (no scanned
+  service does either today); and, in every service scanned that way, a `json.loads` of
+  any other object's attribute named `text` or `content`, such as an uploaded file's
+  (`json.loads(upload.content)`) or a row's (`json.loads(row.text)`); none does so today;
+- files outside `app/` (a service's `conftest.py`, its migrations, its tests), `drivers/`,
+  and `scripts/` are not scanned.
 """
 
 import ast
@@ -69,13 +76,27 @@ LOADS_OF_A_BODY = "of a body"
 NO_LOADS = "none"
 BODY_ATTRIBUTES = {"text", "content"}
 
-SCANNED = {
-    "reservations": EVERY_LOADS,
-    "execution": LOADS_OF_A_BODY,
-    "inventory": LOADS_OF_A_BODY,
-    "ai-orchestrator": NO_LOADS,
-    "common": LOADS_OF_A_BODY,
+# Every scanned service not named here is held to LOADS_OF_A_BODY.
+LOADS_RULE = {"reservations": EVERY_LOADS, "ai-orchestrator": NO_LOADS}
+
+# The services the scan leaves out, each with the reason.
+EXCLUDED = {
+    "config": (
+        "imports nothing of herd_common by design, so it cannot use the reader, and asks "
+        "no HERD service: its one call is to the restarter, over a unix socket"
+    ),
 }
+
+
+def _services(root: Path = REPO_ROOT) -> list[str]:
+    """Every directory of `services/` that is a package of its own."""
+    return sorted(path.parent.name for path in (root / "services").glob("*/pyproject.toml"))
+
+
+def _scanned(root: Path = REPO_ROOT) -> list[str]:
+    return [service for service in _services(root) if service not in EXCLUDED]
+
+
 # The one bare read there is: the shared reader's own.
 THE_READER = {"services/common/herd_common/upstream_body.py": 1}
 
@@ -154,19 +175,36 @@ def _violations(source: str, loads: str = EVERY_LOADS) -> list[tuple[int, str]]:
     return found
 
 
-def _findings(service: str) -> dict[str, list[tuple[int, str]]]:
+def _files(service: str, root: Path) -> list[Path]:
     package = "herd_common" if service == "common" else "app"
-    root = REPO_ROOT / "services" / service / package
-    files = sorted(root.rglob("*.py"))
-    assert files, f"nothing to scan under {root}"
+    files = sorted((root / "services" / service / package).rglob("*.py"))
+    assert files, f"nothing to scan under services/{service}/{package}"
+    return files
+
+
+def _findings(service: str, root: Path = REPO_ROOT) -> dict[str, list[tuple[int, str]]]:
+    rule = LOADS_RULE.get(service, LOADS_OF_A_BODY)
     found = {
-        str(path.relative_to(REPO_ROOT)): _violations(path.read_text(), SCANNED[service])
-        for path in files
+        str(path.relative_to(root)): _violations(path.read_text(), rule)
+        for path in _files(service, root)
     }
     return {path: hits for path, hits in found.items() if hits}
 
 
-@pytest.mark.parametrize("service", list(SCANNED))
+def _imports_herd_common(source: str) -> bool:
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            modules = [node.module or ""]
+        else:
+            continue
+        if any(module.split(".")[0] == "herd_common" for module in modules):
+            return True
+    return False
+
+
+@pytest.mark.parametrize("service", _scanned())
 def test_a_peers_json_is_read_only_through_the_shared_helper(service):
     problems = [
         f"{path}:{line}: {what}"
@@ -177,10 +215,69 @@ def test_a_peers_json_is_read_only_through_the_shared_helper(service):
     assert not problems, (
         "read an upstream answer's body with "
         "herd_common.upstream_body.read_json_body(resp, expect=...), and map "
-        "UpstreamBodyUnusable to the site's documented failure (issues #1577, #2032); a "
+        "UpstreamBodyUnusable to the site's documented failure (issues #1577, #2256); a "
         "file of AI_ORCHESTRATOR_NOT_MOVED is listed whole when it has one more than its "
         "number:\n" + "\n".join(problems)
     )
+
+
+def test_the_scan_covers_every_service_and_leaves_out_only_config():
+    """The list comes from the tree, so what is pinned here is that it finds the services
+    there are, and that each one left out still has its reason."""
+    assert set(_scanned()) >= {
+        *("acl", "ai-orchestrator", "auth", "cabling", "common", "execution", "integration"),
+        *("inventory", "notifications", "reservations", "secrets", "user-profile"),
+    }
+    assert set(EXCLUDED) == {"config"} <= set(_services())
+    assert set(LOADS_RULE) <= set(_scanned())
+    for service in EXCLUDED:
+        importers = [
+            str(path.relative_to(REPO_ROOT))
+            for path in _files(service, REPO_ROOT)
+            if _imports_herd_common(path.read_text())
+        ]
+        assert importers == [], f"{service} imports herd_common: take it out of EXCLUDED"
+
+
+def test_a_service_added_to_the_tree_is_scanned(tmp_path):
+    """Both directions, on a tree of its own: a bare read in a service nobody named is
+    found, its honest parses are not, and the service left out is not read."""
+    sources = {
+        "newcomer": "import json\nbody = resp.json()\nother = json.loads(resp.text)\n",
+        "honest": (
+            "import json\nfrom herd_common.upstream_body import read_json_body\n"
+            "body = read_json_body(resp, expect=dict)\n"
+            "event = json.loads(message.data.decode())\nrow = json.loads(plaintext.decode())\n"
+        ),
+        "config": "body = resp.json()\n",
+    }
+    for service, source in sources.items():
+        app = tmp_path / "services" / service / "app" / "services"
+        app.mkdir(parents=True)
+        (app / "client.py").write_text(source)
+        (tmp_path / "services" / service / "pyproject.toml").write_text("")
+    (tmp_path / "services" / "not_a_package").mkdir()
+
+    assert _scanned(tmp_path) == ["honest", "newcomer"]
+    assert _findings("newcomer", tmp_path) == {
+        "services/newcomer/app/services/client.py": [
+            (2, "an attribute named json"),
+            (3, "json.loads"),
+        ]
+    }
+    assert _findings("honest", tmp_path) == {}
+
+
+def test_what_counts_as_an_import_of_herd_common():
+    for source in (
+        "import herd_common",
+        "from herd_common import auth",
+        "def f():\n    from herd_common.auth import x",
+        "import os, herd_common.acl as acl",
+    ):
+        assert _imports_herd_common(source), source
+    for source in ("import herd_common_like", "from .herd_common import x", "x = 'herd_common'"):
+        assert not _imports_herd_common(source), source
 
 
 def test_every_file_not_moved_still_exists():
@@ -189,9 +286,10 @@ def test_every_file_not_moved_still_exists():
     assert gone == []
 
 
-def test_execution_and_inventory_may_parse_text_that_is_no_peers_body():
+def test_a_service_may_parse_text_that_is_no_peers_body():
     """`LOADS_OF_A_BODY` in both directions: a parse of an answer's body is flagged, an
-    honest parse of driver output or an import file is not, and `.json` always is."""
+    honest parse of driver output, an import file, an event, an OIDC provider's document,
+    or decrypted text is not, and `.json` always is."""
     broken = [
         "data = resp.json()",
         "import json\njson.loads(resp.text)",
@@ -209,6 +307,10 @@ def test_execution_and_inventory_may_parse_text_that_is_no_peers_body():
     honest = [
         "import json\njson.loads(result.stdout)",
         "import json\njson.loads(raw.decode('utf-8'))",
+        "import json\njson.loads(data.decode())",
+        "import json\njson.loads(plaintext.decode())",
+        "import json\nasync def f(r):\n    b = bytearray()\n    async for c in r.aiter_raw():\n"
+        "        b += c\n    return json.loads(b)",
         "import json\njson.loads(path.read_text(encoding='utf-8'))",
         "from json import loads\nloads(line)",
         "import json\nparse = json.loads",
