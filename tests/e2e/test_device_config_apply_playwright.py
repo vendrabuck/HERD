@@ -323,6 +323,42 @@ def test_apply_now_answers_the_failed_run_and_records_it_on_the_version(pw_page)
         _teardown(pw_page, seed, None)
 
 
+def test_apply_now_says_when_the_outcome_is_not_known(pw_page):
+    """CFG-UI-4 and CFG-APPLY-7 (issue #2296): an `unknown` answer never reads as applied.
+
+    The answer is given by the test: on a running stack it takes an execution that stops
+    answering in the middle of a push. Nothing reaches inventory's apply route."""
+    pw_login(pw_page)
+    error = (
+        "it is not known whether the configuration was applied (no answer from execution, "
+        "ReadTimeout); check the device before applying again"
+    )
+    seed: dict = {}
+    try:
+        seed = _seed(pw_page, uuid.uuid4().hex[:8])
+        device_id = seed["device_id"]
+        version = _create_version(pw_page, device_id)
+        apply_path = f"/inventory/devices/{device_id}/config-versions/{version['id']}/apply"
+        pw_page.route(
+            re.compile(f".*{re.escape(apply_path)}$"),
+            lambda route: route.fulfill(
+                json={
+                    "version_id": version["id"],
+                    "run_id": None,
+                    "status": "unknown",
+                    "error": error,
+                }
+            ),
+        )
+        _open_device(pw_page, device_id)
+        dialog = _open_apply_dialog(pw_page)
+        dialog.get_by_role("button", name="Apply now", exact=True).click()
+        expect(pw_page.get_by_text(f"Apply not confirmed: {error}", exact=True)).to_be_visible()
+        expect(pw_page.get_by_text("Applied (run", exact=False)).to_have_count(0)
+    finally:
+        _teardown(pw_page, seed, None)
+
+
 def test_schedule_from_the_dialog_queues_a_job_the_scheduler_fires(pw_page):
     """Schedule stores a pending real job at the chosen time; the scheduler fires it.
 

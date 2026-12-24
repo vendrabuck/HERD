@@ -481,6 +481,9 @@ services:
       APPLY_SCHEDULER_INTERVAL_SECONDS: ${APPLY_SCHEDULER_INTERVAL_SECONDS:-30}
       APPLY_JOB_MAX_HORIZON_DAYS: ${APPLY_JOB_MAX_HORIZON_DAYS:-30}
       APPLY_JOB_CHECK_RETRY_SECONDS: ${APPLY_JOB_CHECK_RETRY_SECONDS:-600}
+      # Execution's bound on a configure's driver call, read here too (issue #2296): both
+      # apply paths wait that long plus a margin, and a claim is stale only after it.
+      EXECUTION_TIMEOUT_SECONDS: ${EXECUTION_TIMEOUT_SECONDS:-30}
       MINIO_ENDPOINT: ${MINIO_ENDPOINT:-}
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-}
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-}

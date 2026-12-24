@@ -31,6 +31,7 @@ from app.services.apply_scheduler import (
     _ReservationNotKnown,
     _resweep_stale_running,
     fire_job,
+    stale_running_after,
 )
 from herd_common.enums import TopologyType
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH
@@ -784,6 +785,8 @@ async def test_reservation_active_answer_not_an_object_is_not_known(monkeypatch,
 
 def _make_job():
     return DeviceConfigApplyJob(
+        id=uuid.uuid4(),
+        claimed_at=datetime.now(timezone.utc),
         device_id=uuid.uuid4(),
         version_id=uuid.uuid4(),
         scheduled_for=datetime.now(timezone.utc),
@@ -802,7 +805,7 @@ async def test_post_internal_execute_http_error(monkeypatch):
         "app.services.apply_scheduler.settings.internal_api_token", "token", raising=False
     )
     client = _RaisingGetClient(httpx.ConnectError("execution down"))
-    status, run_id, error = await _post_internal_execute(client, _make_job(), {"vlan": 1})
+    status, run_id, error, _ = await _post_internal_execute(client, _make_job(), {"vlan": 1})
     assert status == "failed"
     assert run_id is None
     # Class name only (issue #1093): the exception text never reaches the row.
@@ -819,7 +822,10 @@ async def test_post_internal_execute_error_body_not_json(monkeypatch):
         async def post(self, url, json=None, headers=None, timeout=None):
             return _MalformedJSONResponse(503)
 
-    status, run_id, error = await _post_internal_execute(_Client(), _make_job(), {})
+        async def get(self, url, headers=None, timeout=None):
+            return FakeResponse(404, {})  # execution has no such run: it was never started
+
+    status, run_id, error, _ = await _post_internal_execute(_Client(), _make_job(), {})
     assert status == "failed"
     assert error == "execution answered HTTP 503"
 
@@ -848,7 +854,7 @@ async def test_post_internal_execute_refusal_stores_herd_text_only(monkeypatch, 
         async def post(self, url, json=None, headers=None, timeout=None):
             return httpx.Response(409, json=body)
 
-    status, run_id, error = await _post_internal_execute(_Client(), _make_job(), {})
+    status, run_id, error, _ = await _post_internal_execute(_Client(), _make_job(), {})
     assert status == "failed"
     assert run_id is None
     assert error == (expected or "execution answered HTTP 409")
@@ -864,7 +870,7 @@ async def test_post_internal_execute_success_body_not_json(monkeypatch):
         async def post(self, url, json=None, headers=None, timeout=None):
             return _MalformedJSONResponse(200)
 
-    status, run_id, error = await _post_internal_execute(_Client(), _make_job(), {})
+    status, run_id, error, _ = await _post_internal_execute(_Client(), _make_job(), {})
     assert status == "failed"
     assert "malformed JSON" in error
 
@@ -879,7 +885,7 @@ async def test_post_internal_execute_malformed_run_id_degrades_to_none(monkeypat
             "/execute/internal": FakeResponse(200, {"id": "not-a-uuid", "status": "SUCCESS"}),
         }
     )
-    status, run_id, error = await _post_internal_execute(client, _make_job(), {})
+    status, run_id, error, _ = await _post_internal_execute(client, _make_job(), {})
     assert status == "success"
     assert run_id is None
 
@@ -896,7 +902,7 @@ async def test_post_internal_execute_non_success_status(monkeypatch):
             ),
         }
     )
-    status, run_id, error = await _post_internal_execute(client, _make_job(), {})
+    status, run_id, error, _ = await _post_internal_execute(client, _make_job(), {})
     assert status == "failed"
     assert error == "device unreachable"
 
@@ -911,7 +917,7 @@ async def test_post_internal_execute_missing_status_records_failed(monkeypatch):
     )
     run_id = "33333333-3333-3333-3333-333333333333"
     client = FakeClient(post_responses={"/execute/internal": FakeResponse(200, {"id": run_id})})
-    status, got_run_id, error = await _post_internal_execute(client, _make_job(), {})
+    status, got_run_id, error, _ = await _post_internal_execute(client, _make_job(), {})
     assert status == "failed"
     assert got_run_id == uuid.UUID(run_id)
     assert error == "execution returned non-success status"
@@ -926,7 +932,7 @@ async def test_post_internal_execute_null_status_records_failed(monkeypatch):
     client = FakeClient(
         post_responses={"/execute/internal": FakeResponse(200, {"id": None, "status": None})}
     )
-    status, got_run_id, error = await _post_internal_execute(client, _make_job(), {})
+    status, got_run_id, error, _ = await _post_internal_execute(client, _make_job(), {})
     assert status == "failed"
     assert got_run_id is None
     assert error == "execution returned non-success status"
@@ -973,7 +979,7 @@ async def test_run_scheduler_loop_fires_due_jobs(monkeypatch):
 
     fired: list[uuid.UUID] = []
 
-    async def fake_resweep(db, now):
+    async def fake_resweep(db, now, **_):
         return 0
 
     async def fake_fire(db, job, client, *, claimed_at):
@@ -1010,7 +1016,7 @@ async def test_run_scheduler_loop_recovers_when_fire_job_crashes(monkeypatch):
 
     recorded: list[uuid.UUID] = []
 
-    async def fake_resweep(db, now):
+    async def fake_resweep(db, now, **_):
         return 0
 
     async def crashing_fire(db, job, client, *, claimed_at):
@@ -1044,9 +1050,7 @@ async def test_run_scheduler_loop_backs_off_on_db_failure_then_recovers(monkeypa
     """A failing tick (simulated DB outage) is caught by the outer except,
     backoff fires, and the next tick proceeds normally. Validates that the
     loop does not crash or busy-loop on transient DB errors."""
-    real_sleep = (
-        asyncio.sleep
-    )  # capture before monkeypatching, used inside fake_sleep + polling loop
+    real_sleep = asyncio.sleep  # captured before monkeypatching, used inside fake_sleep
     call_count = {"n": 0}
     sleeps: list[float] = []
 
@@ -1056,11 +1060,15 @@ async def test_run_scheduler_loop_backs_off_on_db_failure_then_recovers(monkeypa
             raise ConnectionError("simulated DB outage")
         return []
 
-    async def fake_resweep(db, now):
+    async def fake_resweep(db, now, **_):
         return None
+
+    slept_twice = asyncio.Event()
 
     async def fake_sleep(seconds):
         sleeps.append(seconds)
+        if len(sleeps) >= 2:
+            slept_twice.set()
         await real_sleep(0)
 
     monkeypatch.setattr(apply_scheduler, "_due_jobs", fake_due_jobs)
@@ -1069,12 +1077,9 @@ async def test_run_scheduler_loop_backs_off_on_db_failure_then_recovers(monkeypa
 
     task = asyncio.create_task(apply_scheduler.run_scheduler_loop(TestSessionLocal))
 
-    # Wait for both sleeps to be recorded (one per tick). Polling on call_count
-    # would cancel between the second _due_jobs return and the second sleep.
-    for _ in range(100):
-        await real_sleep(0)
-        if len(sleeps) >= 2:
-            break
+    # Both sleeps recorded (one per tick). Waiting on call_count would cancel between
+    # the second _due_jobs return and the second sleep.
+    await asyncio.wait_for(slept_twice.wait(), 30)
 
     task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
@@ -1239,7 +1244,7 @@ async def test_sweep_requeues_a_job_claimed_past_the_threshold_and_clears_the_cl
         now = datetime.now(timezone.utc)
         _, job = await _seed_version_and_job(db, scheduled_for=now - timedelta(minutes=1))
         job.status = "running"
-        job.claimed_at = now - timedelta(minutes=6)
+        job.claimed_at = now - timedelta(seconds=stale_running_after() + 1)
         await db.commit()
 
         affected = await _resweep_stale_running(db, now)
@@ -1255,7 +1260,7 @@ async def test_sweep_leaves_a_recent_claim_alone_whatever_its_scheduled_time():
         now = datetime.now(timezone.utc)
         _, job = await _seed_version_and_job(db, scheduled_for=now - timedelta(days=2))
         job.status = "running"
-        job.claimed_at = now - timedelta(minutes=4)
+        job.claimed_at = now - timedelta(seconds=stale_running_after() - 1)
         await db.commit()
 
         assert await _resweep_stale_running(db, now) == 0
@@ -1318,6 +1323,7 @@ async def test_post_internal_execute_non_object_json_records_failed(monkeypatch,
         "failed",
         None,
         "execution returned malformed JSON",
+        None,
     )
 
 
@@ -1353,6 +1359,10 @@ async def test_post_internal_execute_sends_the_job_reservation_id(monkeypatch, t
         "dry_run": dry_run,
         "reservation_id": str(reservation_id) if tied else None,
         "config_version_id": str(job.version_id),
+        # The run's id is this claim's, so its outcome can be asked for (CFG-STATE-10),
+        # and execution starts it within a minute of the claim or never (CFG-EXEC-23).
+        "run_id": str(apply_scheduler._run_id(job.id, job.claimed_at)),
+        "start_by": (job.claimed_at + timedelta(seconds=60)).isoformat(),
     }
 
 
@@ -1684,10 +1694,11 @@ async def test_a_batch_whose_first_job_raises_still_claims_and_fires_the_next(
 
 
 @pytest.mark.asyncio
-async def test_a_terminal_write_refused_at_its_flush_is_recorded_as_a_crash(monkeypatch):
+async def test_a_terminal_write_refused_at_its_flush_leaves_the_job_to_be_settled(monkeypatch):
     """A terminal write the database refuses inside a flush rolls the job's session
-    back. The crash is still recorded (the job is not left running for the stale
-    sweep to fire again), and nothing of the refused outcome is stored."""
+    back. The run has ended and execution knows how, so the job is not recorded as a
+    crash (issue #2296): it stays `running` for `_settle_sent_jobs`, and nothing of the
+    refused outcome is stored."""
     _patch_creator_authorized(monkeypatch)
     async with TestSessionLocal() as db:
         device, version, job = await _seed_device_version_and_job(
@@ -1695,7 +1706,7 @@ async def test_a_terminal_write_refused_at_its_flush_is_recorded_as_a_crash(monk
         )
         device_id, version_id, job_id = device.id, version.id, job.id
 
-    async def refused_pointer_move(db, device_id, version_id):
+    async def refused_pointer_move(db, device_id, version_id, applied_at):
         # An ORM change the database refuses (NOT NULL) when the commit flushes it.
         (await db.get(Device, device_id)).name = None
 
@@ -1708,8 +1719,8 @@ async def test_a_terminal_write_refused_at_its_flush_is_recorded_as_a_crash(monk
     )
 
     status, claimed, fired, error = await _job_row(job_id)
-    assert (status, error) == ("failed", "scheduler crash")
-    assert claimed is not None and fired is not None
+    assert (status, error) == ("running", None)
+    assert claimed is not None and fired is None
     async with TestSessionLocal() as s:
         stored = await s.get(DeviceConfigApplyJob, job_id)
         assert stored.run_id is None

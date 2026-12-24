@@ -1101,7 +1101,7 @@ async def test_sweep_counters_and_detail_apply_to_run_row(db, monkeypatch):
     assert deactivated.deactivated_by_sync is True
 
 
-def test_tally_apply_to_writes_deactivation_counters_and_stays_non_degrading():
+def test_tally_counts_deactivations_and_stays_non_degrading():
     tally = ldap_sync_service._Tally()
     tally.record_deactivated(uuid.uuid4(), "a@company.local")
     tally.record_reactivated(uuid.uuid4(), "b@company.local")
@@ -1110,10 +1110,8 @@ def test_tally_apply_to_writes_deactivation_counters_and_stays_non_degrading():
     # it is the feature's normal, intended outcome.
     assert tally.degraded is False
 
-    run = LdapSyncRun(trigger="manual", status="running")
-    tally.apply_to(run)
-    assert run.users_deactivated == 1
-    assert run.users_reactivated == 1
+    counts = tally.counts()
+    assert (counts["users_deactivated"], counts["users_reactivated"]) == (1, 1)
 
 
 @pytest.mark.asyncio
@@ -1270,12 +1268,12 @@ async def test_execute_run_cancelled_with_broken_finalize_commit_still_raises_ca
     run row was stranded at status "running" forever.
 
     This test stalls _reconcile_mapping exactly like the sibling
-    cancellation test above, but ALSO makes db.commit raise the one time it
-    is called after cancellation (the finally's finalize commit; nothing
-    else commits between task creation and cancellation, since the
-    CancelledError arm calls db.rollback(), not commit). The awaiting
-    caller must still observe CancelledError, not the commit's
-    RuntimeError, and the commit failure must be logged.
+    cancellation test above, but ALSO makes db.commit raise each time it
+    is called after cancellation (the finally's finalize commit and its one
+    retry, IAM-RUN-7; nothing else commits between task creation and
+    cancellation, since the CancelledError arm calls db.rollback(), not
+    commit). The awaiting caller must still observe CancelledError, not the
+    commit's RuntimeError, and the commit failure must be logged.
     """
     import logging
 
@@ -1296,9 +1294,11 @@ async def test_execute_run_cancelled_with_broken_finalize_commit_still_raises_ca
         await asyncio.Event().wait()
 
     monkeypatch.setattr(ldap_sync_service, "_reconcile_mapping", stalled_reconcile)
+    # A pause past the window: the retry that comes at once is the only one.
+    monkeypatch.setattr(ldap_sync_service, "OUTCOME_PAUSE_SECONDS", 3600)
 
     # create_run's own commit must succeed normally; only commits AFTER
-    # this point (i.e. only the finally's finalize commit, in this stalled
+    # this point (i.e. only the finally's finalize commits, in this stalled
     # scenario) should raise.
     run = await ldap_sync_service.create_run(db, "manual")
     run_id = run.id
@@ -1320,8 +1320,8 @@ async def test_execute_run_cancelled_with_broken_finalize_commit_still_raises_ca
 
     # The caller saw CancelledError (asserted above by pytest.raises), not
     # the commit's RuntimeError, and the finalize commit was attempted
-    # exactly once and its failure was logged with exc_info.
-    assert commit_calls["n"] == 1
+    # twice and its failure was logged once, with exc_info.
+    assert commit_calls["n"] == 2
     logged = [r for r in caplog.records if "LDAP sync run finalize commit failed" in r.getMessage()]
     assert len(logged) == 1
     assert logged[0].exc_info is not None
