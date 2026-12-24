@@ -1,0 +1,1 @@
+- Docs: the bug priority scale says which lost data is never below `P1`: data HERD had stored. An edit that is never stored while the page says it was is ranked by the table, `P2` when it takes uncommon timing.
