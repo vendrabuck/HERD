@@ -102,7 +102,9 @@ def test_a_failed_devices_read_shows_an_error_and_retry_shows_the_templates(pw_p
         # The alert waits for the report, for the request, and for its one automatic retry.
         alert = card.get_by_role("alert")
         expect(alert).to_contain_text(FAILED_TEXT, timeout=WAIT_MS)
-        assert any(kept in body and deleted in body for body in refused), refused
+        # Read together: a report of more than 500 devices asks in several requests.
+        asked = " ".join(refused)
+        assert kept in asked and deleted in asked, refused
         expect(card.get_by_role("table")).to_have_count(0)
         expect(card).not_to_contain_text("Unknown")
         expect(csv).to_be_disabled()

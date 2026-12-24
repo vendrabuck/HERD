@@ -850,6 +850,7 @@ describe("ReportingPage By Template and the read of the report's devices (issue 
   it.each([
     ["no items list", {}],
     ["an items list of null", { items: [null] }],
+    ["a device with no id", { items: [{ name: "fw-edge-01", template_name: "FW-3200" }] }],
     ["a device with no template field", { items: [{ id: "dev-fw-1", name: "fw-edge-01" }] }],
     ["a device name that is not text", { items: [{ ...DEVICE_FW1, name: 7 }] }],
     ["a template name that is not text", { items: [{ ...DEVICE_FW1, template_name: 7 }] }],
@@ -862,6 +863,21 @@ describe("ReportingPage By Template and the read of the report's devices (issue 
     );
     expect(within(card).queryByRole("table")).not.toBeInTheDocument();
     expect(csvButton(card)).toBeDisabled();
+
+    // The error stays while its Retry is out, and says that it is.
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    answerBatch(async () => {
+      await held;
+      return items(DEVICE_FW1, DEVICE_FW2);
+    });
+    fireEvent.click(within(card).getByRole("button", { name: RETRY_NAME }));
+    expect(await within(card).findByRole("button", { name: "Retrying..." })).toBeInTheDocument();
+    release();
+    expect(await within(card).findByText("FW-3200")).toBeInTheDocument();
+    expect(within(card).queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("keeps the table and its CSV under a refresh notice when a later read fails", async () => {
@@ -890,13 +906,14 @@ describe("ReportingPage By Template and the read of the report's devices (issue 
   it("tells a deleted device, one with no template, and a blank template name apart, on the page and in the CSV", async () => {
     report = {
       ...REPORT,
+      // Not in the order of the hours, which is the order of the card's rows.
       by_device: [
-        { device_id: "dev-fw-1", reservation_count: 1, hours: 50 },
-        { device_id: "dev-gone-1", reservation_count: 2, hours: 20 },
-        { device_id: "dev-gone-2", reservation_count: 1, hours: 20 },
-        { device_id: "dev-none", reservation_count: 3, hours: 30 },
-        { device_id: "dev-blank", reservation_count: 4, hours: 10 },
         { device_id: "dev-namesake", reservation_count: 5, hours: 5 },
+        { device_id: "dev-blank", reservation_count: 4, hours: 10 },
+        { device_id: "dev-gone-1", reservation_count: 2, hours: 20 },
+        { device_id: "dev-none", reservation_count: 3, hours: 30 },
+        { device_id: "dev-fw-1", reservation_count: 1, hours: 50 },
+        { device_id: "dev-gone-2", reservation_count: 1, hours: 20 },
       ],
     };
     answerBatch(() =>
@@ -918,9 +935,10 @@ describe("ReportingPage By Template and the read of the report's devices (issue 
       ["Unnamed template", "10.0", "4"],
       ["Deleted devices", "5.0", "5"],
     ]);
-    // The words are gray, a name is not.
+    // The words are gray, a name is not; words for several devices have no id to show.
     const [words, name] = within(card).getAllByText("Deleted devices");
     expect(words).toHaveClass("text-gray-500");
+    expect(words).not.toHaveAttribute("title");
     expect(name).not.toHaveClass("text-gray-500");
     expect(await downloadedCsv(card)).toEqual([
       "template_name,hours,reservation_count",
@@ -935,6 +953,8 @@ describe("ReportingPage By Template and the read of the report's devices (issue 
       ?.parentElement as HTMLElement;
     expect(within(byDevice).getByText("No template")).toBeInTheDocument();
     expect(within(byDevice).getByText("Unnamed template")).toBeInTheDocument();
+    // Its one `Deleted devices` is the namesake's template: a deleted device has no line.
+    expect(within(byDevice).getAllByText("Deleted devices")).toHaveLength(1);
   });
 
   it("puts every hour under Deleted devices when the read is answered with no device", async () => {
