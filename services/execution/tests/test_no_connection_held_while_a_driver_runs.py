@@ -396,19 +396,27 @@ def test_every_result_of_a_driver_call_goes_through_the_one_writer():
     """`update_execution_run` gives up at its first failure, so it is for the writes before
     a driver has answered (CFG-EXEC-25): anywhere else it is a result that a lost connection
     loses. Every function that writes a run's row and then starts a driver stores what came
-    of it with `store_run_result`. Names only: a writer called by another name is not seen."""
-    writes, starts, stores = set(), set(), set()
+    of it with `store_run_result`. All of them go through one statement. Names only: a
+    writer called by another name is not seen."""
+    statements, writes, starts, stores = [], set(), set(), set()
     for path in sorted(APP.rglob("*.py")):
         for fn in ast.walk(ast.parse(path.read_text(), filename=str(path))):
             if not isinstance(fn, ast.AsyncFunctionDef):
                 continue
-            called = {_name(call) for call in _own_calls(fn)}
+            calls = _own_calls(fn)
+            called = {_name(call) for call in calls}
+            statements += [
+                fn.name
+                for call in calls
+                if _name(call) == "update" and "ExecutionRun" in map(ast.unparse, call.args)
+            ]
             if "update_execution_run" in called:
                 writes.add(fn.name)
             if "store_run_result" in called:
                 stores.add(fn.name)
             if "create_execution_run" in called and called & DRIVER_CALLS:
                 starts.add(fn.name)
+    assert statements == ["_move_unfinished"]
     # `_drive_run` is given its row, and writes to it before its call too.
     assert writes == {"_drive_run", "store_run_result"}
     assert "_apply_one_port_action" in starts
