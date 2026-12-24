@@ -48,6 +48,12 @@ sets `search_path` on its own engine
 engine, before it yields. Without the connect argument the database's own search_path
 decides, and a same-named table in a schema it names first (`public`) takes every read
 and write while the suite still passes.
+
+Where a suite commits (#2245). The gate names the database of its own running stack, so
+a row committed to a service's schema is a row that service's background selects may
+return and act on. A suite that needs committed rows commits them in a schema of its
+own: `async with scratch_schema(PG_DSN, Base.metadata, "<label>") as name`. No service
+reads that schema, also when the run is killed and the schema stays behind.
 """
 
 from __future__ import annotations
@@ -55,7 +61,9 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-from collections.abc import Callable, Mapping
+import uuid
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 DSN_VARIABLE = "HERD_TEST_PG_DSN"
@@ -217,3 +225,50 @@ async def assert_connected_schema(engine, schema: str) -> None:
         raise AssertionError(
             SCHEMA_MISMATCH.format(current=current, expected=schema, search_path=search_path)
         )
+
+
+SCRATCH_PREFIX = "scratch_"
+_SCRATCH_LABEL = re.compile(r"[a-z][a-z0-9_]{0,39}")
+# How long the drop waits for a connection the test left open before it fails.
+SCRATCH_LOCK_TIMEOUT = "30s"
+
+
+@asynccontextmanager
+async def scratch_schema(dsn: str, metadata, label: str) -> AsyncIterator[str]:
+    """Create a schema of the caller's own, fill it with `metadata`'s tables, yield its
+    name (`scratch_<label>_<12 hex digits>`), and drop it with everything in it after,
+    also when the body raised.
+
+    The caller builds its engines with that name as their `search_path`. A process that
+    is killed leaves the schema behind; `DROP SCHEMA "<name>" CASCADE` removes it.
+
+    Raises ValueError, before it connects, for a label that is not a plain lower-case
+    name, for metadata that holds no table, and for metadata that names a schema: such
+    a table would be made, and written, in that schema and not in this one."""
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    if not _SCRATCH_LABEL.fullmatch(label):
+        raise ValueError(f"a scratch schema's label is a plain lower-case name, not {label!r}")
+    if not metadata.tables:
+        raise ValueError("the metadata holds no table: import the models first")
+    placed = {t.schema for t in metadata.tables.values()} | {metadata.schema}
+    if placed != {None}:
+        named = sorted(schema for schema in placed if schema is not None)
+        raise ValueError(f"the metadata names the schema {', '.join(named)}: run with DB_SCHEMA=''")
+
+    name = f"{SCRATCH_PREFIX}{label}_{uuid.uuid4().hex[:12]}"
+    settings = {"search_path": name, "lock_timeout": SCRATCH_LOCK_TIMEOUT}
+    engine = create_async_engine(dsn, connect_args={"server_settings": settings})
+    try:
+        # One transaction: a run killed inside it leaves nothing.
+        async with engine.begin() as conn:
+            await conn.execute(text(f'CREATE SCHEMA "{name}"'))
+            await conn.run_sync(metadata.create_all, checkfirst=False)
+        try:
+            yield name
+        finally:
+            async with engine.begin() as conn:
+                await conn.execute(text(f'DROP SCHEMA "{name}" CASCADE'))
+    finally:
+        await engine.dispose()
