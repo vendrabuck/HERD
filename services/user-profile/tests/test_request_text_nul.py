@@ -18,6 +18,7 @@ from app.models.preferences import UserPreferences
 from app.routers.preferences import get_current_user_payload
 from herd_common.column_text import (
     JSONB_COLUMN,
+    NOT_STORED,
     classification_problems,
     column_coverage_problems,
     nul_text_refusal,
@@ -32,6 +33,10 @@ CLASSIFICATION = {
     f"{model}.{field}": (JSONB_COLUMN, f"user_preferences.{field}")
     for model in ("PreferencesReplaceRequest", "PreferencesPatchRequest")
     for field in ("saved_filters", "page_sizes", "extras")
+} | {
+    # Page and field names, only compared with the keys of saved_filters.
+    f"PreferencesPatchRequest.saved_filter_fields{leaf}": (NOT_STORED, "names what changes")
+    for leaf in ("{key}", "{value}[]")
 }
 
 
