@@ -68,8 +68,9 @@ export async function fetchLastRestart(signal?: AbortSignal): Promise<LastRestar
 
 // -- Queries --
 
-export function useConfigStatus() {
+export function useConfigStatus(enabled = true) {
   return useQuery<ConfigStatus>({
+    enabled,
     queryKey: ["configStatus"],
     queryFn: async () => {
       const { data } = await configClient.get("/status");
@@ -114,18 +115,24 @@ export function useConfigLogin() {
       return data as { token: string; password_changed: boolean };
     },
     onSuccess: (data) => {
-      setConfigToken(data.token);
+      setConfigToken(data.token, data.password_changed);
     },
   });
 }
 
+// A change ends every session opened before it, the one that made it included; the
+// answer carries the token this page goes on with (OPS-CONFIG-40).
 export function useChangeConfigPassword() {
+  const setConfigToken = useConfigStore((s) => s.setConfigToken);
   return useMutation({
     mutationFn: async (newPassword: string) => {
       const { data } = await configClient.post("/change-password", {
         new_password: newPassword,
       });
-      return data;
+      return data as { message: string; token: string };
+    },
+    onSuccess: (data) => {
+      setConfigToken(data.token, true);
     },
   });
 }

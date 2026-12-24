@@ -292,7 +292,9 @@ describe("ConfigPage change password (issue #1452)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Change Password" }));
   }
 
-  function capturePosts(respond: () => Response = () => HttpResponse.json({ message: "Password changed" })) {
+  function capturePosts(
+    respond: () => Response = () => HttpResponse.json({ message: "Password changed", token: "ct2" }),
+  ) {
     const posted: string[] = [];
     server.use(
       http.post("/api/config/change-password", async ({ request }) => {
@@ -602,10 +604,15 @@ describe("ConfigPage Save and Restart outcome (issue #1433)", () => {
       HttpResponse.json(body, { status }),
     );
     await clickSaveAndRestart(calls);
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Failed to save or restart"));
+    // The server's own sentence, as Save shows it.
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(body.detail));
     expect(calls.last).toBe(2);
     expect(panel()).toBeNull();
-    expect(screen.getByRole("button", { name: "Save and Restart" })).toBeEnabled();
+    if (status === 403) {
+      expect(await screen.findByRole("heading", { name: "Change Config Password" })).toBeInTheDocument();
+    } else {
+      expect(screen.getByRole("button", { name: "Save and Restart" })).toBeEnabled();
+    }
   });
 
   it("fails without an apply when the save is refused, names the settings, and leaves the earlier run's labelled panel", async () => {
@@ -629,14 +636,17 @@ describe("ConfigPage Save and Restart outcome (issue #1433)", () => {
     expect(panelHeading()).toBe(lastHeading(OLD_FINISHED));
   });
 
-  it("fails with the generic text, and no apply, when the save fails without a refusal list", async () => {
+  it.each([
+    ["the server's sentence", { detail: "Internal Server Error" }, "Internal Server Error"],
+    ["the generic text when it gave none", {}, "Failed to save or restart"],
+  ])("fails with %s, and no apply, when the save fails without a refusal list", async (_name, body, text) => {
     const opened = stack({
       lasts: [NO_RUN],
       apply: () => HttpResponse.json(GOOD),
-      save: () => HttpResponse.json({ detail: "Internal Server Error" }, { status: 500 }),
+      save: () => HttpResponse.json(body, { status: 500 }),
     });
     await clickSaveAndRestart(opened.calls);
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Failed to save or restart"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith(text));
     expect(opened.calls.apply).toBe(0);
   });
 

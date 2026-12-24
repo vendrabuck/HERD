@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -5,6 +7,8 @@ from datetime import datetime, timedelta, timezone
 import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from app import config_store
 
 
 def _load_session_secret() -> str:
@@ -32,9 +36,37 @@ _EXPIRE_MINUTES = 30
 _bearer = HTTPBearer()
 
 
-def create_session_token() -> str:
+SESSION_ENDED_DETAIL = "This session has ended; sign in again"
+
+
+def _record_mark(auth: dict) -> str | None:
+    """What ties a session to the stored password record: a keyed digest of its hash.
+
+    Every stored password has a hash of its own (bcrypt salts each one), so a new
+    record never has an earlier one's mark. Keyed with the session secret, so a
+    token tells its holder nothing about the hash. None for a record with no hash.
+    """
+    hashed = auth.get("password_hash")
+    if not isinstance(hashed, str):
+        return None
+    message = b"config-session-record:" + hashed.encode("utf-8", "surrogatepass")
+    return hmac.new(_CONFIG_SESSION_SECRET.encode(), message, hashlib.sha256).hexdigest()
+
+
+def session_holds(session: dict, auth: dict) -> bool:
+    """Whether `session` was opened with, or made, the record `auth`."""
+    mark = _record_mark(auth)
+    held = session.get("rec")
+    if mark is None or not isinstance(held, str):
+        return False
+    return hmac.compare_digest(held.encode("utf-8", "surrogatepass"), mark.encode())
+
+
+def create_session_token(auth: dict) -> str:
+    """A session for the stored record `auth`; it ends when that record is replaced."""
     payload = {
         "sub": "config-admin",
+        "rec": _record_mark(auth),
         "exp": datetime.now(timezone.utc) + timedelta(minutes=_EXPIRE_MINUTES),
         "iat": datetime.now(timezone.utc),
     }
@@ -53,4 +85,12 @@ def _verify_token(token: str) -> dict:
 async def require_config_session(
     credentials: HTTPAuthorizationCredentials = Depends(_bearer),
 ) -> dict:
-    return _verify_token(credentials.credentials)
+    """The session's claims, when its token verifies and its record is the stored one.
+
+    The token is verified first, so nothing without a valid one reaches the file.
+    An auth file that cannot be read is a 503 (main.py), never a pass.
+    """
+    session = _verify_token(credentials.credentials)
+    if not session_holds(session, config_store.load_auth()):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, SESSION_ENDED_DETAIL)
+    return session
