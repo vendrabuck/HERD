@@ -609,12 +609,12 @@ function TopologyEditorInner() {
   });
   const isHistoryViewActive = forkPreview.isActive;
   // A restore is replacing the stored draft, or may have replaced it and no answer said
-  // so: nothing of the canvas held here may be sent over it. The server cannot refuse
-  // it, since a draft and a Commit name no revision (TOPO-UIFORK-6, TOPO-UIFORK-15).
+  // so: nothing of the canvas held here may be sent over it. The server would take it as
+  // the newer one (TOPO-UIFORK-6, TOPO-UIFORK-15).
   const isHeldByRestore = forkPreview.isRestoring || forkPreview.unsettledRestore !== null;
   // A Commit sends the canvas it was pressed with, some of it only after its device change
-  // has answered, and names no revision. An edit made meanwhile could be stored as a draft
-  // that the Commit then replaces, so none can be made until its last answer
+  // has answered. An edit made meanwhile could be stored as a draft first, and the Commit
+  // then refused as the older canvas, so none can be made until its last answer
   // (TOPO-UIFORK-18, issues #2288 and #2308). The autosave goes on, since an edit made
   // just before the click is still owed if the Commit fails or the page is left: any draft
   // it sends holds the canvas the Commit sends.

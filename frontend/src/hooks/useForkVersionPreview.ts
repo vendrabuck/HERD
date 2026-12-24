@@ -107,8 +107,8 @@ export interface UseForkVersionPreviewResult {
   isRestoring: boolean;
   // The number of the version whose restore was sent and got no answer that says what
   // became of it, until a later restore lands; null otherwise. The stored draft may be
-  // that version, and a draft or a Commit names no revision the server could refuse it
-  // by, so callers send nothing of the canvas held here (TOPO-UIFORK-15).
+  // that version, and the server would take a draft or a Commit sent now as the newer one,
+  // so callers send nothing of the canvas held here (TOPO-UIFORK-15).
   unsettledRestore: number | null;
 }
 

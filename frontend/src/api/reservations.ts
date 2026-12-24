@@ -954,8 +954,8 @@ export function useReservationFork(
 
 /**
  * The fork as the live editor opens it: read by this mount of the page, and never a copy
- * from before it (TOPO-UIFORK-16). A draft PUT and a Commit name no revision, so an edit
- * of an older copy would be stored over the draft with no refusal.
+ * from before it (TOPO-UIFORK-16). A draft PUT and a Commit do not say which stored draft
+ * they were made from, so an edit of an older copy would be stored over it with no refusal.
  *
  * The query is this mount's own, so neither a cached answer nor a read that an earlier
  * visit left under way can stand in for it. The first read waits for that visit's writes,

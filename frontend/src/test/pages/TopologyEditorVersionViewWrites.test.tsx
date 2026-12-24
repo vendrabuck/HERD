@@ -1761,6 +1761,21 @@ describe("the newest canvas of this page stays, whatever order its writes are st
     expect(flowProps.current).toMatchObject({ nodesDraggable: true });
   });
 
+  it("a restore asked for again after a lost answer is the newer one, so the first cannot land after it", async () => {
+    const lab = serve();
+    await open("live");
+    lab.answer.restore = timedOut;
+    await confirmForkRestore();
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    lab.answer.restore = async () => {};
+    await confirmForkRestore();
+    await waitFor(() => expect(onScreen()).toEqual(idsOf(V1_CANVAS)));
+    await committed();
+    const [first, second] = lab.sent.forkWrites;
+    expect([first.kind, second.kind]).toEqual(["restore", "restore"]);
+    expect(lab.storedLate(first)).toBe(false);
+  });
+
   it("a restore the server gave up as too late stored nothing: the page says so and the canvas stays editable", async () => {
     const lab = serve();
     await open("live");

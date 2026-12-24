@@ -326,6 +326,9 @@ async def test_a_save_that_tries_again_holds_the_row_before_its_mark(fork, sessi
         if len(turns) == 2:
             await gate.stop_here()
 
+    # The session has a mark already: adding its first one would lock the fork's row too,
+    # through the foreign key.
+    assert (await fork.write("draft", 1)).status_code == 200
     monkeypatch.setattr(version_service, "commit_in_time", lose_the_first)
     monkeypatch.setattr(fork_save_service, "take_turn", turn)
     save = asyncio.create_task(fork.write("save", 5))
