@@ -103,7 +103,7 @@ async def test_a_topology_answer_it_cannot_read_is_a_502_that_says_what_may_be_l
     assert resp.json() == {
         "detail": (
             "Failed to create topology: cabling's answer could not be read. Nothing was "
-            "booked; an empty topology with this name may be left in your topologies."
+            'booked; an empty topology named "AI proposal test" may be left in your topologies.'
         )
     }
     assert called == ["devices", "ports", "create"]
@@ -171,8 +171,8 @@ async def test_a_wiring_check_it_cannot_read_is_a_503_and_books_nothing(case):
 # What the commit says by what became of the topology's delete (AI-COMMIT-11).
 _BOOKED = (
     "The reservation was booked, but reservations' answer could not be read. The "
-    "reservation and its topology were kept; look for them on the Reservations page before "
-    "you commit again."
+    'reservation and its topology "AI proposal test" were kept; look for them on the '
+    "Reservations page before you commit again."
 )
 _NOT_BOOKED = (
     "Failed to create reservation: reservations' answer could not be read. Nothing was "
@@ -180,8 +180,8 @@ _NOT_BOOKED = (
 )
 _MAYBE_BOOKED = (
     "The reservation may have been booked: reservations' answer could not be read, and "
-    "HERD could not check. A topology with this name may be left; look on the Reservations "
-    "page before you commit again."
+    'HERD could not check. A topology named "AI proposal test" may be left; look on the '
+    "Reservations page before you commit again."
 )
 _UNAPPLIED = " No device configuration was applied."
 _HELD = {"detail": {"error": "topology_in_use", "reservation_ids": [RESERVATION_ID]}}

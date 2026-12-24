@@ -3,9 +3,11 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { ReactNode } from "react";
+import type { InternalAxiosRequestConfig } from "axios";
 import { describe, it, expect } from "vitest";
 
 import { server } from "../mocks/server";
+import apiClient from "@/api/client";
 import { useAICommit, useAIGenerate, useAIStatus } from "@/api/ai";
 import type { AICommitRequest } from "@/types/ai.types";
 
@@ -42,6 +44,25 @@ describe("useAIStatus", () => {
 // topology, and its message sends the person to the Reservations page.
 describe("useAICommit", () => {
   const COMMITTED = { topology_id: "t", reservation_id: "r", config_results: [] };
+
+  // Issue #2358: a commit may take minutes, and the page must not be the first to stop.
+  it("waits for a commit without a limit of its own", async () => {
+    const sent: InternalAxiosRequestConfig[] = [];
+    const watch = apiClient.interceptors.request.use((config) => {
+      sent.push(config);
+      return config;
+    });
+    try {
+      server.use(http.post("/api/ai/commit", () => HttpResponse.json(COMMITTED)));
+      const { result } = renderHook(() => useAICommit(), { wrapper });
+      await act(() => result.current.mutateAsync({} as AICommitRequest));
+    } finally {
+      apiClient.interceptors.request.eject(watch);
+    }
+    expect(sent.map(({ url, timeout, signal }) => ({ url, timeout, signal }))).toEqual([
+      { url: "/ai/commit", timeout: 0, signal: undefined },
+    ]);
+  });
 
   it.each([
     ["succeeds", () => HttpResponse.json(COMMITTED)],

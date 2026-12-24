@@ -16,7 +16,9 @@ inventory answers the caller for each of its devices. Then:
   5. POST /reservations/ for the proposal's devices, tagged with topology_id.
 
 If step 3 or 4 fails, or step 5 is refused or never sent, the topology is deleted to roll
-back so the user does not end up with a dangling empty topology. A booking that may still
+back so the user does not end up with a dangling empty topology; when that delete does not
+succeed, the answer says after the refusal that the topology may be left, by its name
+(`_rolled_back`, issue #2322). A booking that may still
 be running, because its request was sent and no answer came, sends no delete: the delete
 could take the topology of a reservation about to be made (issue #2260). When reservations
 ended the create and its answer does not say how, the delete is sent, and what became of it
@@ -67,6 +69,25 @@ from app.services.refusal_text import SENTENCE_MAX_LENGTH, bounded, refusal_sent
 logger = logging.getLogger(__name__)
 
 HTTP_TIMEOUT = 15.0
+
+# Issue #2358 (AI-COMMIT-12): the longest reservations may take to answer the commit's
+# create, from the bounds it sets on its own requests, each counted once at its timeout,
+# and the wait for a connection where many are made at once. A create whose window starts now
+# does more after its own commit, so this counts a booking that starts now, whatever the
+# window. tests/unit/test_booking_wait_parity.py compares each value with reservations' code
+# and fails on a request the create makes that is not counted, within the limits its docstring
+# gives.
+#
+# One request of the create to inventory or cabling, but for the topology check.
+BOOKING_REQUEST_SECONDS = 10.0
+# Cabling's check of the topology, which has its own bound in reservations.
+BOOKING_TOPOLOGY_CHECK_SECONDS = 20.0
+# The waits between the attempts to mark the devices reserved, and between those to create
+# the reservation's copy of the topology: one attempt more than there are waits.
+BOOKING_RETRY_WAITS_SECONDS = (0.5, 1.0)
+# For what has no bound of its own in reservations: the locks on the devices, which another
+# booking holds only while it checks and commits, the database, and a slow connect.
+BOOKING_MARGIN_SECONDS = 30.0
 
 # Issue #2016 (AI-COMMIT-6): the most seconds every port read of one commit, taken
 # together, may take; each read has its own HTTP_TIMEOUT. The reads are one per device
@@ -131,6 +152,31 @@ def configure_push_timeout() -> httpx.Timeout:
     )
 
 
+def booking_bound_seconds() -> float:
+    """The longest reservations' own requests of one create may take together, each counted
+    once at its timeout: 133 seconds.
+
+    Before its commit: the devices the caller may see, the devices, and the topology check.
+    After it, for a window that starts now: the devices marked reserved and the copy of the
+    topology, each with its attempts and waits, and the devices read again: the batch, and
+    then each device the batch left out (one the caller can no longer see, or one deleted).
+    Those are asked for at once, up to 200 of them, so one may wait for a connection as long
+    as a request may take, and then takes that long itself.
+    """
+    before = 2 * BOOKING_REQUEST_SECONDS + BOOKING_TOPOLOGY_CHECK_SECONDS
+    attempts = len(BOOKING_RETRY_WAITS_SECONDS) + 1
+    retried = attempts * BOOKING_REQUEST_SECONDS + sum(BOOKING_RETRY_WAITS_SECONDS)
+    again = BOOKING_REQUEST_SECONDS + 2 * BOOKING_REQUEST_SECONDS
+    return before + 2 * retried + again
+
+
+def booking_timeout() -> httpx.Timeout:
+    """The client timeout of the booking (AI-COMMIT-12): the commit's HTTP_TIMEOUT to
+    connect, write, and take a pooled connection, and `booking_bound_seconds` plus
+    BOOKING_MARGIN_SECONDS to read the answer."""
+    return httpx.Timeout(HTTP_TIMEOUT, read=booking_bound_seconds() + BOOKING_MARGIN_SECONDS)
+
+
 # The canvas a commit builds is larger than the commit request that describes it (a
 # node carries generated ids and fixed keys for each proposed device, an edge for each
 # proposed link), so it is measured before anything is written (issue #1466): cabling
@@ -176,12 +222,6 @@ class BookingMayBeRunning(CommitError):
     """The booking was sent and nothing says that reservations has finished with it, so the
     topology is kept (issue #2260): cabling's delete guard cannot see a reservation that is
     not committed yet."""
-
-
-class BookingNotSent(CommitError):
-    """The booking's request never left, so nothing was booked. The topology is deleted, and
-    the answer says so when it could not be: cabling asks reservations before a delete and
-    refuses one it cannot check (TOPO-DEL-3), and reservations was just out of reach."""
 
 
 # Issues #2197 and #2224 (AI-COMMIT-21): what stands in for a refusal's text that holds an
@@ -620,9 +660,10 @@ async def _build_canvas_data(
 
 # Issue #2220: a create that went through, answered with a body its id cannot be read from.
 # The topology has no id here, so it cannot be deleted, and the text says it may be left.
+# `name` in this and the texts below is the topology's name as the commit's request gave it.
 TOPOLOGY_ANSWER_UNREADABLE_TEXT = (
     "Failed to create topology: cabling's answer could not be read. Nothing was booked; an "
-    "empty topology with this name may be left in your topologies."
+    'empty topology named "{name}" may be left in your topologies.'
 )
 
 # Issue #2259: a topology create with no answer, by whether its request was sent.
@@ -632,7 +673,7 @@ TOPOLOGY_NOT_SENT_TEXT = (
 )
 TOPOLOGY_NO_ANSWER_TEXT = (
     "Failed to create topology: no answer came from cabling. Nothing was booked; an empty "
-    "topology with this name may be left in your topologies."
+    'topology named "{name}" may be left in your topologies.'
 )
 
 # A booking reservations ended with an answer that does not say how (AI-COMMIT-11), by what
@@ -640,8 +681,8 @@ TOPOLOGY_NO_ANSWER_TEXT = (
 # topology (TOPO-DEL-2). `answer` is one of the two texts after them. With no reservation id
 # there is no push to make, in any of the three.
 BOOKED_TEXT = (
-    "The reservation was booked, but {answer}. The reservation and its topology were kept; "
-    "look for them on the Reservations page before you commit again."
+    'The reservation was booked, but {answer}. The reservation and its topology "{name}" '
+    "were kept; look for them on the Reservations page before you commit again."
 )
 NOT_BOOKED_TEXT = (
     "Failed to create reservation: {answer}. Nothing was booked and nothing was kept; you "
@@ -649,7 +690,7 @@ NOT_BOOKED_TEXT = (
 )
 MAYBE_BOOKED_TEXT = (
     "The reservation may have been booked: {answer}, and HERD could not check. A topology "
-    "with this name may be left; look on the Reservations page before you commit again."
+    'named "{name}" may be left; look on the Reservations page before you commit again.'
 )
 BOOKING_ANSWER_UNREADABLE = "reservations' answer could not be read"
 BOOKING_ANSWER_ERROR = "reservations answered with an error (HTTP 500)"
@@ -662,17 +703,22 @@ BOOKING_NOT_SENT_TEXT = (
     "Failed to create reservation: reservations could not be reached. Nothing was booked; "
     "you can commit again."
 )
-TOPOLOGY_LEFT_TEXT = (
-    " The new topology could not be deleted and may be left in your topologies; you can "
-    "delete it there."
-)
 BOOKING_NO_ANSWER_TEXT = (
     "The reservation may have been booked: no clear answer came from reservations, and the "
-    "booking may still be running. The topology was kept. Wait a minute, then look on the "
-    "Reservations page before you commit again; if the reservation is not there, you can "
-    "delete the topology."
+    'booking may still be running. The topology "{name}" was kept. Wait a minute, then look '
+    "on the Reservations page before you commit again; if the reservation is not there, you "
+    "can delete the topology."
 )
 NO_CONFIG_APPLIED_TEXT = " No device configuration was applied."
+
+# Issue #2322 (AI-COMMIT-13): what follows a refusal whose rollback did not delete the
+# topology. The commit dialog keeps a toast that holds the words from "could not" to
+# "topologies" until it is dismissed (`TOPOLOGY_LEFT_WORDS`,
+# frontend/src/lib/aiCommitFailure.ts; tests/unit/test_ai_commit_failure_words_parity.py).
+TOPOLOGY_LEFT_TEXT = (
+    'The new topology "{name}" could not be deleted and may be left in your topologies; you '
+    "can delete it there."
+)
 
 
 def _answered_id(resp: httpx.Response) -> str:
@@ -692,7 +738,8 @@ async def _create_topology(client: httpx.AsyncClient, headers: dict[str, str], n
         logger.warning("ai_commit_topology_no_answer", extra={"error_class": type(exc).__name__})
         not_sent = isinstance(exc, PUSH_NOT_SENT_ERRORS)
         raise CommitError(
-            502, TOPOLOGY_NOT_SENT_TEXT if not_sent else TOPOLOGY_NO_ANSWER_TEXT
+            502,
+            TOPOLOGY_NOT_SENT_TEXT if not_sent else TOPOLOGY_NO_ANSWER_TEXT.format(name=name),
         ) from exc
     if not resp.is_success:
         raise _refused("Failed to create topology", resp, _refusal_body(resp))
@@ -703,7 +750,7 @@ async def _create_topology(client: httpx.AsyncClient, headers: dict[str, str], n
             "ai_commit_topology_answer_unreadable",
             extra={"status_code": resp.status_code, "reason": exc.reason},
         )
-        raise CommitError(502, TOPOLOGY_ANSWER_UNREADABLE_TEXT) from exc
+        raise CommitError(502, TOPOLOGY_ANSWER_UNREADABLE_TEXT.format(name=name)) from exc
 
 
 async def _update_topology_canvas(
@@ -884,6 +931,33 @@ async def _delete_topology(
     return resp
 
 
+def _was_deleted(resp: httpx.Response | None) -> bool:
+    """True for the one answer that says the topology is gone: 204, the delete's success."""
+    return resp is not None and resp.status_code == 204
+
+
+async def _rolled_back(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    topology_id: str,
+    topology_name: str,
+    refusal: CommitError,
+) -> CommitError:
+    """Send the topology's delete and return what the commit answers: the refusal as it is
+    when the topology was deleted, else the refusal and then TOPOLOGY_LEFT_TEXT (issue
+    #2322, AI-COMMIT-13). A structured refusal keeps its fields and gets the sentence as
+    `topology_left`; a text is cut so that the two together stay within the length a reader
+    is shown."""
+    if _was_deleted(await _delete_topology(client, headers, topology_id)):
+        return refusal
+    left = TOPOLOGY_LEFT_TEXT.format(name=topology_name)
+    if isinstance(refusal.message, dict):
+        return CommitError(refusal.status_code, {**refusal.message, "topology_left": left})
+    reason = bounded(refusal.message, SENTENCE_MAX_LENGTH - len(left) - 2)
+    stop = "" if reason.endswith((".", "!", "?")) else "."
+    return CommitError(refusal.status_code, f"{reason}{stop} {left}")
+
+
 def _reservation_holds_topology(resp: httpx.Response) -> bool:
     """True for the one refusal of a topology delete that says a reservation holds the
     topology: 409 with `detail.error` `topology_in_use` (TOPO-DEL-2)."""
@@ -1049,9 +1123,10 @@ async def _create_reservation(
     """Book the reservation: reservations' answer to a create it ended without refusing it,
     a success or a 500, which the caller reads outside the rollback (`_booked_id`).
 
-    Raises BookingNotSent when the request was never sent, and CommitError when reservations
-    refused it (any other status but a 5xx, and 503, which it answers for a booking it could
-    not make): no live reservation was or will be made. Raises BookingMayBeRunning when the
+    Waits for the answer as long as `booking_timeout` says (issue #2358). Raises CommitError
+    when the request was never sent, and when reservations refused it (any other status but
+    a 5xx, and 503, which it answers for a booking it could not make): no live reservation
+    was or will be made. Raises BookingMayBeRunning when the
     request may have been sent and no answer came, or a 5xx reservations itself does not
     send: the create may still commit.
     """
@@ -1064,13 +1139,13 @@ async def _create_reservation(
         "end_time": req.end_time.isoformat(),
     }
     try:
-        resp = await client.post(url, json=body, headers=headers)
+        resp = await client.post(url, json=body, headers=headers, timeout=booking_timeout())
     except PUSH_NOT_SENT_ERRORS as exc:
         logger.warning(
             "ai_commit_booking_not_sent",
             extra={"topology_id": topology_id, "error_class": type(exc).__name__},
         )
-        raise BookingNotSent(502, BOOKING_NOT_SENT_TEXT) from exc
+        raise CommitError(502, BOOKING_NOT_SENT_TEXT) from exc
     except Exception as exc:
         logger.warning(
             "ai_commit_booking_no_answer",
@@ -1090,7 +1165,9 @@ async def _create_reservation(
 
 def _booking_may_be_running(req: CommitRequest) -> BookingMayBeRunning:
     unapplied = NO_CONFIG_APPLIED_TEXT if req.apply_configs else ""
-    return BookingMayBeRunning(502, BOOKING_NO_ANSWER_TEXT + unapplied)
+    return BookingMayBeRunning(
+        502, BOOKING_NO_ANSWER_TEXT.format(name=req.topology_name) + unapplied
+    )
 
 
 async def _booked_id(
@@ -1098,7 +1175,7 @@ async def _booked_id(
     headers: dict[str, str],
     resp: httpx.Response,
     topology_id: str,
-    applies_configs: bool,
+    req: CommitRequest,
 ) -> str:
     """The id of the reservation a create booked, or the 502 for an answer it cannot be
     read from: a success whose body holds no id, or a 500, which the create may have ended
@@ -1119,13 +1196,15 @@ async def _booked_id(
     else:
         answer, reason = BOOKING_ANSWER_ERROR, "server_error"
     deleted = await _delete_topology(client, headers, topology_id)
-    unapplied = NO_CONFIG_APPLIED_TEXT if applies_configs else ""
+    unapplied = NO_CONFIG_APPLIED_TEXT if req.apply_configs else ""
+    name = req.topology_name
     if deleted is not None and _reservation_holds_topology(deleted):
-        outcome, text = "booked", BOOKED_TEXT.format(answer=answer) + unapplied
-    elif deleted is not None and deleted.status_code == 204:
+        outcome, text = "booked", BOOKED_TEXT.format(answer=answer, name=name) + unapplied
+    elif _was_deleted(deleted):
         outcome, text = "not_booked", NOT_BOOKED_TEXT.format(answer=answer)
     else:
-        outcome, text = "unknown", MAYBE_BOOKED_TEXT.format(answer=answer) + unapplied
+        outcome = "unknown"
+        text = MAYBE_BOOKED_TEXT.format(answer=answer, name=name) + unapplied
     logger.warning(
         "ai_commit_booking_answer_unreadable",
         extra={
@@ -1318,7 +1397,8 @@ async def commit_proposal(
     ports, the canvas's size) has passed by then. If topology creation succeeds
     but the canvas save or the wireability validate fails, or the reservation
     create is refused or never sent, the topology is deleted to roll back so the
-    user does not end up with a dangling empty topology; a booking that may still
+    user does not end up with a dangling empty topology, and the answer says so
+    when it could not be (`_rolled_back`); a booking that may still
     be running keeps it (issue #2260), and one that ended without saying how is told
     by what became of the delete (`_booked_id`). All upstream calls carry the user's JWT so
     existing RBAC rules apply (device visibility, admin-only config apply, etc.).
@@ -1365,27 +1445,23 @@ async def commit_proposal(
             booked = await _create_reservation(client, headers, req, topology_id)
         except BookingMayBeRunning:
             raise
-        except BookingNotSent as exc:
-            deleted = await _delete_topology(client, headers, topology_id)
-            if deleted is not None and deleted.status_code == 204:
-                raise
-            raise CommitError(exc.status_code, exc.message + TOPOLOGY_LEFT_TEXT) from exc
-        except CommitError:
+        except CommitError as exc:
             # Canvas save or wireability validate failed, or nothing was booked:
             # delete the empty topology so the user does not end up with a
-            # dangling stub. This rollback is best-effort and swallows errors
-            # so a delete failure does not mask the root cause.
-            await _delete_topology(client, headers, topology_id)
-            raise
+            # dangling stub. A delete that fails comes after the root cause in
+            # the answer and never in its place.
+            raise await _rolled_back(client, headers, topology_id, req.topology_name, exc)
         except Exception as e:
             # Never the booking's own request, whose errors `_create_reservation` judges.
-            await _delete_topology(client, headers, topology_id)
             logger.exception("ai_commit_unexpected_failure")
-            raise CommitError(502, f"Unexpected upstream failure ({type(e).__name__})") from e
+            failure = CommitError(502, f"Unexpected upstream failure ({type(e).__name__})")
+            raise await _rolled_back(
+                client, headers, topology_id, req.topology_name, failure
+            ) from e
 
         # Reservations ended the create: no failure from here on is a reason to delete the
         # topology. Only `_booked_id` sends the delete, when it cannot read the answer.
-        reservation_id = await _booked_id(client, headers, booked, topology_id, req.apply_configs)
+        reservation_id = await _booked_id(client, headers, booked, topology_id, req)
 
         config_results: list[DeviceConfigResult] = []
         if req.apply_configs:
