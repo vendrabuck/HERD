@@ -1334,7 +1334,10 @@ route `POST /commit` (body `CommitRequest`); the flow in
   waits of 0.5 and 1), the copy of the topology (the same), the devices again (10), and
   each device that read left out, because the caller can no longer see it or it was deleted
   (RES-CONFLICT-10; 20). Those are asked for all at once, up to 200 of them, on a client that
-  opens 100 connections, so each may wait 10 for a connection and then take 10. A
+  opens 100 connections, so each may wait 10 for a connection and then take 10. These are
+  sums of time limits and not a hard limit: a client gives the connect and each read of an
+  answer its timeout apart, so a connect that is slow as well, or an answer that comes in
+  pieces, takes longer. A
   later start takes fewer steps and is given the same wait, since reservations decides which
   it is. A create that takes longer than the wait is still told as one that may have been
   booked. With every step at its own bound and each request counted once at its timeout, as

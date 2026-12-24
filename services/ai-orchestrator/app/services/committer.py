@@ -153,7 +153,8 @@ def configure_push_timeout() -> httpx.Timeout:
 
 
 def booking_bound_seconds() -> float:
-    """The longest reservations' own requests of one create may take together: 133 seconds.
+    """The longest reservations' own requests of one create may take together, each counted
+    once at its timeout: 133 seconds.
 
     Before its commit: the devices the caller may see, the devices, and the topology check.
     After it, for a window that starts now: the devices marked reserved and the copy of the

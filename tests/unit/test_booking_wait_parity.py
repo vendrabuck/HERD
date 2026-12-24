@@ -27,7 +27,8 @@ tables below say:
   `LOOPS` and `AT_ONCE`. In `AT_ONCE`, where the round only starts the requests, nothing is
   awaited but the request and one `gather`, neither of them in a round, and nothing is entered
   with `async with` but the client, so one request waits for another only for a
-  connection;
+  connection; and the client is given none of `POOL_ARGUMENTS`, so its connections are as many
+  as httpx's default;
 - only `RETRIED` name `retry_with_backoff`, with the attempts and the waits of the
   committer's constants; nothing reached names `sleep`; and no definition on the way but the
   route has a decorator.
@@ -45,8 +46,9 @@ accident. A commit with pushes may take longer: they alone may take
 It also fails on some changes that make no create take longer, and its message says so: a
 step renamed or moved into a definition of its own, a second call that excludes the first or
 runs beside it, a timeout made shorter or written in another way than those above, requests
-started together by something other than `gather`, a sleep of nothing, a definition that only
-shares its name with something the create uses.
+started together by something other than `gather`, a limit of the time they take together, a
+client in `AT_ONCE` given httpx's own default limits, a sleep of nothing, a definition that
+only shares its name with something the create uses.
 
 Limits, what it does not see:
 
@@ -55,16 +57,21 @@ Limits, what it does not see:
   first (`send = client.post`) in a function that does not name `AsyncClient`; and one httpx
   repeats by itself (a redirect it follows, a transport's own retries);
 - a function called through a variable: it is counted where it is named, not where it is
-  called. `HANDED_ON`, the read again that the overlap report is given, is followed;
+  called. `HANDED_ON`, the read again that the overlap report is given, is followed. In
+  `AT_ONCE`, requests handed to another function, which may await them one after another,
+  inside the `gather`;
 - which way a create takes: how often the loops in `LOOPS` go round (the status batch sends
   again only for a release, never for the write a create retries), that two calls in `CALLS`
   exclude each other, and the code of `retry_with_backoff` beyond its defaults;
 - the way through a create that fails to mark the devices reserved: it makes the same attempts
   and then one release, less than the copy of the topology and the read again it leaves out;
 - any other wait: the locks and the database, for which the margin is. Each request is counted
-  once at its timeout, though httpx gives the connect, the write, and each read that long: the
-  margin covers a slow one. Only for `AT_ONCE` is the wait for a connection counted too, once
-  at the same timeout, after which httpx gives the request up;
+  once at its timeout, though httpx gives the connect, the write, and each read that long. The
+  margin is for a slow connect; an answer that comes in pieces, each within the timeout, has no
+  limit at all, here or in reservations. Only for `AT_ONCE` is the wait for a connection
+  counted too, once at the same timeout. With its default limits httpx then gives the request
+  up; with a pool no larger than the idle connections it may keep, each connection that comes
+  free starts that wait again, and the requests take turns for as long as they are many;
 - the commit's judgment of its configurations, processor time before its first write.
 """
 
@@ -137,6 +144,8 @@ CALLS = {
 LOOPS = {"_validate_dynamic_requests", "_fetch_dynamic_templates", "_update_device_statuses"}
 # One request for each device, all started together.
 AT_ONCE = {"_fetch_devices_best_effort"}
+# What gives a client a pool of its own; None is `**` and a name that cannot be read here.
+POOL_ARGUMENTS = {"limits", "transport", "mounts", None}
 RETRIED = {"create_reservation", "_create_reservation_fork_best_effort"}
 LONGEST_WITHOUT_PUSHES_SECONDS = 300.0
 
@@ -419,6 +428,9 @@ def _judge_at_once(definitions: Definitions) -> None:
             f"{name} gathers {len(gathers)} times, and not once, or its requests wait for more "
             f"than a connection: {[ast.unparse(n) for n in waits]}"
         )
+        clients = [n for n in nodes if isinstance(n, ast.Call) and "AsyncClient" in _used(n.func)]
+        pools = [ast.unparse(n) for n in clients if POOL_ARGUMENTS & {k.arg for k in n.keywords}]
+        assert not pools, _told(f"{name} opens a client with a pool of its own: {pools}")
 
 
 JUDGES = (
@@ -520,6 +532,24 @@ ALL = "return await asyncio.gather(*[fetch_one(one) for one in ids])"
         (
             "create_reservation",
             EACH_DEVICE.format(one=f"async with FEW_AT_ONCE: {ONE}", all=ALL),
+        ),
+        ("create_reservation", EACH_DEVICE.format(one=f"await turn(); {ONE}", all=ALL)),
+        (
+            "create_reservation",
+            EACH_DEVICE.format(
+                one=ONE,
+                all="asked = [fetch_one(one) for one in ids]; await asyncio.gather(*asked[:9]); "
+                "return await asyncio.gather(*asked[9:])",
+            ),
+        ),
+        *(
+            (
+                "create_reservation",
+                EACH_DEVICE.format(one=ONE, all=ALL).replace(
+                    "AsyncClient()", f"AsyncClient({own})"
+                ),
+            )
+            for own in ("limits=FEW", "transport=FEW", "mounts=FEW", "**FEW")
         ),
     ],
 )
