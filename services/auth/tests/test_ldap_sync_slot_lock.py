@@ -925,16 +925,22 @@ async def test_every_try_bounds_its_idle_time_on_postgres_before_it_writes(
     _assert_outcome(await _stored(), "success")
 
 
-@pytest.mark.parametrize("character", ["\x00", "\ud800"], ids=["nul", "surrogate"])
+@pytest.mark.parametrize(
+    "character", ["\x00", "\ud800", "\udfff"], ids=["nul", "first-surrogate", "last-surrogate"]
+)
 async def test_an_error_text_no_column_takes_is_stored_with_its_escape(directory, character):
+    """Those characters and no other: the rest of the text, the ones beside them in the
+    code's ranges and a line break included, is stored as it is."""
+    kept = "caf\u00e9 \x01\n\ud7ff\ue000 text"
+
     async def during(_name):
-        raise RuntimeError(f"bad {character}{character} caf\u00e9 text")
+        raise RuntimeError(f"bad {character}{character} {kept}")
 
     await directory.seed(1)
     directory.during = during
     run = await _run()
     escape = f"\\u{ord(character):04x}"
-    assert (run.status, run.error) == ("failed", f"bad {escape}{escape} caf\u00e9 text")
+    assert (run.status, run.error) == ("failed", f"bad {escape}{escape} {kept}")
 
 
 async def test_a_rollback_that_is_never_answered_is_given_up(
