@@ -68,6 +68,8 @@ const UNREADABLE: [string, JsonBodyType][] = [
   ["a status with no word", { ...snapshot("HEALTHY"), last_status: "BROKEN" }],
   ["a status named like an inherited member", { ...snapshot("HEALTHY"), last_status: "toString" }],
   ["a poll time that is no time", snapshot("HEALTHY", "yesterday")],
+  ["an empty poll time", snapshot("HEALTHY", "")],
+  ["a poll time that is a number", { ...snapshot("HEALTHY"), last_polled_at: 5 }],
   ["no poll time field", { device_id: "d1", last_status: "HEALTHY" }],
 ];
 
@@ -78,7 +80,8 @@ function expectNoStatus() {
 
 describe("DeviceHealthBadge", () => {
   it("renders Healthy in green when status is HEALTHY", async () => {
-    answerHealth(snapshot("HEALTHY", "2026-05-26T10:00:00Z"));
+    // The form the server sends: UTC, to the microsecond.
+    answerHealth(snapshot("HEALTHY", "2026-05-26T10:00:00.123456Z"));
     renderBadge();
     const badge = await screen.findByText("Healthy");
     expect(badge.className).toContain("bg-green-100");

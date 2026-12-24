@@ -20,7 +20,9 @@ function isSnapshot(data: DeviceHealthSnapshot): boolean {
   return (
     isPlainObject(data) &&
     ownValue(STATUS_LABELS, data.last_status) !== undefined &&
-    (data.last_polled_at === null || !Number.isNaN(Date.parse(data.last_polled_at)))
+    (data.last_polled_at === null ||
+      (typeof data.last_polled_at === "string" &&
+        !Number.isNaN(Date.parse(data.last_polled_at))))
   );
 }
 
