@@ -16,6 +16,7 @@ import { resetOnSignOut } from "@/queryClient";
 import type { User } from "@/types/auth.types";
 import { APP_VERSION } from "@/lib/appVersion";
 import { flushPending } from "../flushPending";
+import { ALICE, ALICE_NEXT, CAROL, sentBy, signIn, startSignedOut } from "../fixtures/accountChange";
 
 function user(overrides: Partial<User> = {}): User {
   return {
@@ -282,29 +283,49 @@ describe("AppLayout", () => {
     stopReset();
   });
 
-  it("reads the preferences again when the signed-in user becomes another one", async () => {
-    let reads = 0;
+  // Issue #2274: who is signed in is known from the access token, so `/auth/me` is not
+  // waited for, whatever becomes of it, and another account's token reads anew.
+  const ME: [string, () => Response | Promise<Response>][] = [
+    ["answers", () => HttpResponse.json(user())],
+    ["fails", () => HttpResponse.json({ detail: "auth is down" }, { status: 503 })],
+    ["never answers", () => new Promise(() => {})],
+  ];
+  it.each(ME)("reads the preferences of each account signed in, once, when /auth/me %s", async (_how, me) => {
+    const readers: (string | null)[] = [];
     server.use(
-      http.get("/api/auth/me", () => HttpResponse.json(user())),
-      http.get("/api/user-profile/preferences", () => {
-        reads += 1;
+      http.get("/api/auth/me", me),
+      http.get("/api/user-profile/preferences", ({ request }) => {
+        readers.push(sentBy(request));
         return HttpResponse.json({ saved_filters: {}, page_sizes: {}, extras: {} });
       }),
     );
     const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+    const stopReset = resetOnSignOut(client);
+    const loaded = () => waitFor(() => expect(usePreferencesStore.getState().loaded).toBe(true));
     usePreferencesStore.getState().clear();
+    signIn(ALICE, "RA");
     renderLayout("/inventory", client);
-    await waitFor(() => expect(usePreferencesStore.getState().loaded).toBe(true));
-    expect(reads).toBe(1);
+    await loaded();
+    // New tokens of the same account, then another account with no moment of nobody.
+    signIn(ALICE_NEXT, "RA2");
+    await flushPending();
+    expect(readers).toEqual(["alice"]);
+    signIn(CAROL, "RC");
+    await loaded();
+    expect(readers).toEqual(["alice", "carol"]);
 
-    // The user goes from one account to the next with no moment of nobody.
-    act(() => {
-      usePreferencesStore.getState().clear();
-      client.setQueryData(["currentUser"], user({ id: "u-2", username: "bob", full_name: "bob" }));
-    });
-    await screen.findByText("bob");
-    await waitFor(() => expect(usePreferencesStore.getState().loaded).toBe(true));
-    expect(reads).toBe(2);
+    // A token whose account cannot be read is no other token's account.
+    signIn("unreadable-1", "R1");
+    await loaded();
+    signIn("unreadable-2", "R2");
+    await loaded();
+    expect(readers).toHaveLength(4);
+
+    act(() => useAuthStore.getState().clearAuth());
+    await flushPending();
+    expect(readers).toHaveLength(4);
+    stopReset();
+    startSignedOut();
   });
 
   it("disables the Logout button while the logout request is pending", async () => {

@@ -1,5 +1,6 @@
 """Inventory saved filters that load after mount (issues #982 and #985) or do not load
-(issues #2253 and #2273), in a real browser.
+(issues #2253 and #2273), and a change of them while `/auth/me` fails (issue #2274), in
+a real browser.
 
 On a full load of /inventory the page renders before the user's preferences
 arrive. A saved search that then arrives must apply to the list at once, and a
@@ -53,9 +54,9 @@ def _is_page_list_request(request) -> bool:
 def _wait_until_held(page, held: list) -> None:
     """Wait for the page's preferences GET to reach the route handler.
 
-    The app sends that GET only after `/auth/me` has answered, while the Inventory
-    page renders its filters and its first list request without waiting for either,
-    so the filters can be visible a moment before the GET exists. Asserting on
+    The app's layout sends that GET, while the Inventory page renders its filters and
+    its first list request without waiting for it, so the filters can be visible a
+    moment before the GET reaches the handler. Asserting on
     `held` straight after the filters appear raced that round trip (a nightly
     failure on 2026-11-12); this polls for up to five seconds instead.
     """
@@ -405,3 +406,67 @@ def test_a_search_erased_after_a_failed_preferences_read_stays_erased(pw_page):
         restored = _read_inventory_pref(pw_page)
         if restored != baseline:
             pytest.fail(f"inventory preference not restored: {restored!r} != {baseline!r}")
+
+
+def _restore_inventory_pref(page, baseline: dict) -> None:
+    """Store `baseline` again and check it; the page's own writes are refused by then."""
+    pw_api(
+        page,
+        "PATCH",
+        "/user-profile/preferences",
+        json={"saved_filters": {"inventory": baseline}},
+        allow_errors=True,
+    )
+    restored = _read_inventory_pref(page)
+    if restored != baseline:
+        pytest.fail(f"inventory preference not restored: {restored!r} != {baseline!r}")
+
+
+def test_a_filter_change_is_saved_while_auth_me_fails(pw_page):
+    """Issue #2274: `/auth/me` fails, and the saved filters are read and saved all the same.
+
+    The access token says who is signed in, so the list opens with the saved filters and a
+    change of one is saved with nothing to say. `/auth/me` fails from the page's load to
+    the end, which the header without the person's name shows.
+    """
+    pw_login(pw_page)
+    saved = {"search": f"e2e-2274-{uuid.uuid4().hex[:10]}", "topology_type": "CLOUD"}
+    both = {**saved, "status": "MAINTENANCE"}
+    baseline = _read_inventory_pref(pw_page)
+    failed: list = []
+
+    def misdirect_me(route):
+        failed.append(route.request)
+        route.continue_(url=f"{HOST_BASE_URL}/api/auth/no-such-route-2274")
+
+    try:
+        pw_api(
+            pw_page,
+            "PATCH",
+            "/user-profile/preferences",
+            json={"saved_filters": {"inventory": saved}},
+        )
+        assert _read_inventory_pref(pw_page) == saved
+
+        pw_page.route("**/api/auth/me", misdirect_me)
+        with pw_page.expect_response(
+            lambda r: urlparse(r.request.url).path.endswith("/api/auth/me") and r.status == 404
+        ):
+            pw_page.goto(f"{HOST_BASE_URL}/inventory")
+        expect(pw_page.get_by_placeholder("Search devices by name...")).to_have_value(
+            saved["search"]
+        )
+        status_select = pw_page.get_by_label("Status", exact=True)
+        with pw_page.expect_response(
+            lambda r: pw_prefs_patch_carries(r, "inventory", both) and r.status == 200
+        ):
+            status_select.select_option("MAINTENANCE")
+        assert _read_inventory_pref(pw_page) == both
+        expect(pw_page.get_by_text("list settings")).to_have_count(0)
+        # No answer of `/auth/me` ever reached the page: an admin has this menu.
+        expect(pw_page.get_by_role("button", name="Administration")).to_have_count(0)
+        assert failed
+    finally:
+        # The restore below must be the last preference write: refuse the page's own.
+        pw_refuse_preference_writes(pw_page)
+        _restore_inventory_pref(pw_page, baseline)
