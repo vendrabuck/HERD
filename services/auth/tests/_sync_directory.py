@@ -37,13 +37,15 @@ def _dn(name: str) -> str:
 
 class SyncDirectory:
     """`calls` is every directory call in order: "group0", "group1", ..., "listing".
-    `during`, when set, is awaited inside each with its name."""
+    `during`, when set, is awaited inside each with its name. `listed` is the emails the
+    listing answers with."""
 
     def __init__(self, monkeypatch, sessions) -> None:
         self._sessions = sessions
         self._mapped = 0
         self.calls: list[str] = []
         self.during: Callable[[str], Awaitable[None]] | None = None
+        self.listed = {"back@company.local", "admin-off@company.local"}
         monkeypatch.setattr(settings, "ldap_sync_deactivation_enabled", True)
         monkeypatch.setattr(settings, "ldap_disabled_filter", "")
         monkeypatch.setattr(ldap_service, "fetch_group", self._fetch_group)
@@ -74,7 +76,7 @@ class SyncDirectory:
 
     async def _present_emails(self, *, run_holder=None):
         await self._called("listing")
-        return ldap_service.PresentEmails({"back@company.local", "admin-off@company.local"})
+        return ldap_service.PresentEmails(set(self.listed))
 
     async def seed(self, mapped_groups: int) -> None:
         self._mapped = mapped_groups
