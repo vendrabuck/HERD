@@ -5,13 +5,13 @@ from pathlib import Path
 import pytest
 from app.config_store import (
     ConfigAuthError,
-    change_password,
     is_configured,
     is_password_changed,
     load_auth,
     load_config,
     load_env_values,
     save_config,
+    store_chosen_record,
     verify_password,
 )
 from app.main import app
@@ -41,7 +41,7 @@ class TestConfigStore:
         assert verify_password("wrong-password") is False
 
     def test_change_password(self):
-        change_password("newpass123")
+        store_chosen_record("newpass123")
         assert verify_password("newpass123") is True
         assert verify_password(CFG_PASSWORD) is False
 
@@ -50,7 +50,7 @@ class TestConfigStore:
         # flag starts False and flips True on change (issue #256).
         monkeypatch.delenv("CONFIG_ADMIN_PASSWORD", raising=False)
         assert is_password_changed() is False
-        change_password("newpass123")
+        store_chosen_record("newpass123")
         assert is_password_changed() is True
 
     def test_load_auth_creates_file(self, tmp_config_dir):

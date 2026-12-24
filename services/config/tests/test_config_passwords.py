@@ -21,7 +21,7 @@ from pathlib import Path
 import bcrypt
 import pytest
 from app import config_store
-from app.config_store import change_password, verify_password
+from app.config_store import store_chosen_record, verify_password
 from app.main import app
 from httpx import ASGITransport, AsyncClient
 
@@ -219,7 +219,7 @@ def test_an_operator_password_over_72_bytes_seeds_and_verifies(monkeypatch):
     assert verify_password(long_password) is True
     assert verify_password(long_password[:72]) is True
     assert verify_password(long_password[:71]) is False
-    change_password("short-pass-1")
+    store_chosen_record("short-pass-1")
     assert verify_password(long_password) is False
 
 
@@ -354,7 +354,7 @@ def test_a_change_password_that_is_refused_keeps_the_file_and_blames_nothing(
     path = Path(tmp_config_dir) / "config_auth.json"
     before = path.read_bytes()
     with caplog.at_level(logging.DEBUG), pytest.raises(config_store.InvalidPassword) as err:
-        change_password(password)
+        store_chosen_record(password)
     assert str(err.value) == detail
     assert path.read_bytes() == before
     assert _unusable_records(caplog) == []

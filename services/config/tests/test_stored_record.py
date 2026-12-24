@@ -467,7 +467,7 @@ def test_a_new_record_is_for_the_services_user_alone_and_a_replaced_one_keeps_it
     config_store.load_auth()
     assert stat.S_IMODE(os.stat(config_store.AUTH_FILE).st_mode) == 0o600
     os.chmod(config_store.AUTH_FILE, 0o644)
-    config_store.change_password(PAGE)
+    config_store.store_chosen_record(PAGE)
     assert stat.S_IMODE(os.stat(config_store.AUTH_FILE).st_mode) == 0o644
 
 

@@ -473,7 +473,7 @@ class SessionEnded(Exception):
     """The record a config session was opened with is not the stored one."""
 
 
-def change_password(
+def store_chosen_record(
     new_password: str, session_holds: Callable[[dict], bool] = lambda _auth: True
 ) -> dict:
     """Store a new password, mark it rotated, and answer the new record.

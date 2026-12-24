@@ -23,7 +23,6 @@ from app.config_store import (
     InvalidPassword,
     SessionEnded,
     bootstrap_from_env,
-    change_password,
     data_dir_remedy,
     data_dir_writable,
     is_configured,
@@ -34,6 +33,7 @@ from app.config_store import (
     save_config,
     settle_stored_record,
     signed_in_record,
+    store_chosen_record,
 )
 from app.docker_ctl import IN_PROGRESS_ERROR, restart_services
 from app.exact_paths import answer_exact_paths
@@ -129,7 +129,7 @@ class LoginRequest(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     # Only the type is checked here. Which strings may become the password is
-    # config_store.new_password_problem, judged by change_password itself: a
+    # config_store.new_password_problem, judged by store_chosen_record itself: a
     # pydantic refusal would echo the password in the 422, and a lone surrogate
     # in that echo cannot be rendered at all (issue #1428).
     new_password: str
@@ -213,7 +213,7 @@ async def change_password_endpoint(
     session: dict = Depends(require_config_session),
 ):
     try:
-        record = change_password(req.new_password, lambda auth: session_holds(session, auth))
+        record = store_chosen_record(req.new_password, lambda auth: session_holds(session, auth))
     except InvalidPassword as exc:
         # A fixed detail, never the submitted value.
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from None
