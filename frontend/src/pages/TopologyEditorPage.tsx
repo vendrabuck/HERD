@@ -1856,7 +1856,13 @@ function TopologyEditorInner() {
     // the nodes of the canvas this Save sent; after a landing neither is the
     // canvas on screen, so the route problems are left as the landing set them.
     if (!adopted) return false;
+    // Not awaited: it can take as long as inventory takes, and Save and reserve opens
+    // the form on this answer (issue #2343).
+    void checkSavedRoutes(id);
+    return true;
+  };
 
+  const checkSavedRoutes = async (topologyId: string) => {
     // ADR 0014 phase 2 (issue #34), E5: a plain topology save never gates on
     // routing intent (only a fork save/create does), so this is the only
     // place a standalone topology's `data.l3` problems ever surface. Fires
@@ -1867,7 +1873,7 @@ function TopologyEditorInner() {
     // must not make the save itself look like it failed.
     if (canvasHasL3Intent(persistableCanvas.nodes)) {
       try {
-        const result = await validateTopology(id);
+        const result = await validateTopology(topologyId);
         // Review fix F4: resolve against persistableCanvas.nodes, the exact
         // canvas this validate call sent, not whatever `nodes` holds by the
         // time this promise settles.
@@ -1898,7 +1904,6 @@ function TopologyEditorInner() {
     } else {
       setRouteProblems([]);
     }
-    return true;
   };
 
   // Issue #2343 (TOPO-UI-9): a booking takes its devices from the form and its lines and

@@ -126,12 +126,13 @@ function serve(stored: CanvasData | null = STORED) {
     canvas_data: canvas,
   });
   const topologies: Record<string, ReturnType<typeof row>> = { [TOPO_ID]: row(TOPO_ID, "Shared lab", stored, 1, OWNER) };
-  const sent = { puts: [] as Put[], bookings: [] as Record<string, unknown>[], clones: [] as { name: string }[], reads: 0 };
+  const sent = { puts: [] as Put[], bookings: [] as Record<string, unknown>[], clones: [] as { name: string }[], reads: 0, validations: 0 };
   // Settled before each answer; a Response is the answer. Replaced by the tests.
   const answer = {
     put: async (): Promise<Response | void> => {},
     read: async (): Promise<Response | void> => {},
     clone: async (): Promise<Response | void> => {},
+    validate: async (): Promise<Response | void> => {},
   };
   server.use(
     http.get("/api/ai/status", () => HttpResponse.json({ enabled: true })),
@@ -163,9 +164,13 @@ function serve(stored: CanvasData | null = STORED) {
       topologies[id] = { ...now, revision: now.revision + 1, canvas_data: body.canvas_data };
       return HttpResponse.json(topologies[id]);
     }),
-    http.post("/api/cabling/topologies/:id/validate", () =>
-      HttpResponse.json({ valid: true, invalid_edges: [], device_ids: [], invalid_routes: [] }),
-    ),
+    http.post("/api/cabling/topologies/:id/validate", async () => {
+      sent.validations += 1;
+      return (
+        (await answer.validate()) ??
+        HttpResponse.json({ valid: true, invalid_edges: [], device_ids: [], invalid_routes: [] })
+      );
+    }),
     http.post("/api/cabling/topologies/:id/clone", async ({ params, request }) => {
       const body = (await request.json()) as { name: string };
       sent.clones.push(body);
@@ -383,6 +388,27 @@ describe("Reserve Topology asks before it books a canvas that is not the saved o
     expect(lab.sent.bookings[0].device_ids).toEqual(["d-a", "d-b", "d-c"]);
     expect(deviceIdsOf(lab.stored().canvas_data)).toEqual(["d-a", "d-b", "d-c"]);
     expect(lab.sent.puts).toHaveLength(1);
+  });
+
+  it("Save and reserve does not wait for the check of the saved routes, which still names a bad one", async () => {
+    const lab = serve();
+    await open();
+    addDevice();
+    const check = held();
+    lab.answer.validate = async () => {
+      await check.until;
+      const bad = { node_id: "n-b", device_id: "d-b", index: 0, destination: "10.0.0.0/24", reason: "l3_interface_missing" };
+      return HttpResponse.json({ valid: false, invalid_edges: [], device_ids: [], invalid_routes: [bad] });
+    };
+    pressReserve();
+    fireEvent.click(within(question()!).getByRole("button", { name: "Save and reserve" }));
+    await waitFor(() => expect(lab.sent.validations).toBe(1));
+    await waitFor(() => expect(form()).toBeInTheDocument());
+    expect(question()).toBeNull();
+    expect(errors()).toEqual([]);
+    check.release();
+    await waitFor(() => expect(errors()).toEqual([expect.stringMatching(/^Routing intent has 1 problem: /)]));
+    expect(form()).toBeInTheDocument();
   });
 
   it.each([
