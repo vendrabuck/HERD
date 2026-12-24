@@ -16,6 +16,7 @@ import uuid
 import httpx
 from herd_common.internal_client import InternalTokenAuth, call_service
 from herd_common.ttl_cache import SingletonTTLCache, Uncached
+from herd_common.upstream_body import UpstreamBodyUnusable, is_uuid_text, read_json_body
 
 from app.config import settings
 
@@ -25,6 +26,13 @@ logger = logging.getLogger(__name__)
 # only the calls that took 10 seconds read an upstream timeout setting).
 ADMIN_LIST_TIMEOUT_SECONDS = 5.0
 HOLDERS_FETCH_TIMEOUT_SECONDS = 5.0
+
+
+def _user_ids(resp: httpx.Response) -> list[uuid.UUID]:
+    """The user ids of a 200 answer that is a list, in its order; an entry that is not a
+    UUID string is skipped, so one bad entry does not cost the others their message.
+    Raises `UpstreamBodyUnusable` for a body that is not a list."""
+    return [uuid.UUID(i) for i in read_json_body(resp, expect=list) if is_uuid_text(i)]
 
 
 class AdminListClient:
@@ -91,26 +99,13 @@ class AdminListClient:
             )
             return Uncached([])
         try:
-            data = resp.json()
-        except ValueError:
+            return _user_ids(resp)
+        except UpstreamBodyUnusable as exc:
             logger.warning(
-                "auth /internal/admins returned malformed JSON",
-                extra={"action": "admin_fetch_malformed"},
+                "auth /internal/admins returned an unusable body",
+                extra={"action": "admin_fetch_malformed", "reason": exc.reason},
             )
             return Uncached([])
-        if not isinstance(data, list):
-            logger.warning(
-                "auth /internal/admins returned a body that is not a list",
-                extra={"action": "admin_fetch_malformed"},
-            )
-            return Uncached([])
-        out: list[uuid.UUID] = []
-        for item in data:
-            try:
-                out.append(uuid.UUID(str(item)))
-            except (ValueError, TypeError):
-                continue
-        return out
 
     def invalidate(self) -> None:
         self._cache.invalidate()
@@ -155,17 +150,17 @@ async def _fetch_active_reservation_holders(device_id: uuid.UUID) -> list[uuid.U
         )
         return []
     try:
-        data = resp.json()
-    except ValueError:
-        logger.warning("reservations /internal/active-users returned malformed JSON")
+        return _user_ids(resp)
+    except UpstreamBodyUnusable as exc:
+        logger.warning(
+            "reservations /internal/active-users returned an unusable body",
+            extra={
+                "action": "holders_fetch_malformed",
+                "device_id": str(device_id),
+                "reason": exc.reason,
+            },
+        )
         return []
-    out: list[uuid.UUID] = []
-    for item in data:
-        try:
-            out.append(uuid.UUID(str(item)))
-        except (ValueError, TypeError):
-            continue
-    return out
 
 
 _admin_client: AdminListClient | None = None

@@ -23,7 +23,7 @@ from app.services.device_visibility import (
     dynamic_templates_exist,
     resolve_visible_dynamic_hypervisor_ids,
 )
-from app.services.field_redaction import redact_template_sections
+from app.services.field_redaction import answerable_sections, redact_template_sections
 from app.services.live_ledger import RECIPE_HOLD_BUSY_DETAIL, hold_recipe, is_lock_timeout
 from app.services.template_service import (
     create_template,
@@ -43,9 +43,14 @@ def _template_to_response(template: DeviceTemplate, *, redact: bool) -> Template
 
     ``redact`` is required at every call site: a non-admin read passes True so
     each password field's default is masked (INV-RED-5); admin-only and
-    internal reads pass False and return the sections as stored.
+    internal reads pass False and return the sections as stored. A stored value
+    that is not a list of objects, which this response cannot carry, is answered
+    as no sections (INV-TPL-34).
     """
-    sections = redact_template_sections(template.sections) if redact else template.sections
+    if redact:
+        sections = redact_template_sections(template.sections)
+    else:
+        sections = answerable_sections(template.sections)
     return TemplateResponse(
         id=template.id,
         name=template.name,
