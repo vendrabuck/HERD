@@ -10,6 +10,7 @@ import {
   aiCommitWindowConflictDetail,
   bookedInWindowText,
   errorDetail,
+  responseStatus,
   windowConflictLines,
 } from "@/lib/errors";
 import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
@@ -211,7 +212,11 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
         );
       } else {
         const detail = errorDetail(err, "");
-        toast.error(detail ? `Commit failed: ${detail}` : "Commit failed");
+        const text = detail ? `Commit failed: ${detail}` : "Commit failed";
+        // Issue #2260: a commit's 502 says what may be booked or left, and where to look,
+        // in more words than four seconds are enough for.
+        if (detail && responseStatus(err) === 502) toastErrorUntilDismissed(text);
+        else toast.error(text);
       }
     }
   };
