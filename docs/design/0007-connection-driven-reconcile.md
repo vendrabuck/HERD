@@ -393,9 +393,15 @@ ledger had not changed.
   that drive goes the other way the version is not stamped and the event is applied again
   (issue #1481 lists the windows this closes on L1; L2 and L3 are as they were). Every L1
   release goes through one check of the port's other rows (WIRE-LEDGER-16).
+- **After an upgrade.** A migration makes the version of every live reservation due, and the
+  wiring lag sweep applies each one's current wiring once, at its own pace and under its own
+  locks (WIRE-LAG-5). The migration drives nothing. In the same transaction the L1 ledger's
+  rows and their times follow the connects execution recorded, since WIRE-LEDGER-16 orders
+  two rows on a port by time (WIRE-LEDGER-22).
 - **The other half, in cabling.** The hops are paired by the line they serve, and a save
   used to leave the old line's id on the cables it kept. Cabling now answers each row under
   its line's present key (ADR 0006, amendment of the same date).
 
 **Rules.** `docs/specs/provisioning-and-wiring.md` WIRE-ORDER-4, WIRE-ORDER-5, WIRE-ORDER-6,
-WIRE-ORDER-8, WIRE-PAIR-1, WIRE-PAIR-6, WIRE-CLAIM-11, WIRE-STALE-5, and WIRE-LEDGER-16.
+WIRE-ORDER-8, WIRE-PAIR-1, WIRE-PAIR-6, WIRE-CLAIM-11, WIRE-STALE-5, WIRE-LEDGER-16,
+WIRE-LEDGER-22, and WIRE-LAG-5.

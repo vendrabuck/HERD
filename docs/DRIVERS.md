@@ -584,6 +584,9 @@ class Driver:
     def connect_ports(self, port_a: str, port_b: str) -> dict:
         """Make a physical connection between two ports on the switch.
 
+        On a port that is already in another connection it replaces that connection,
+        or fails; it never adds a second one.
+
         Args:
             port_a: name of the first switch port (e.g. "1/1/1")
             port_b: name of the second switch port (e.g. "1/1/2")
