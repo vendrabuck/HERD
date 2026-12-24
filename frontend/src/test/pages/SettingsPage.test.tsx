@@ -473,6 +473,27 @@ describe("SettingsPage saves only the switches that were changed", () => {
     expect(sent.at(-1)).toEqual({ channels: { email: false }, events: {} });
   });
 
+  it("a failed save says so and frees the switches while the read after it is still out", async () => {
+    let answer!: () => void;
+    const held = new Promise<void>((resolve) => (answer = resolve));
+    let reads = 0;
+    server.use(
+      http.get("/api/notifications/notifications/preferences", async () => {
+        reads += 1;
+        await held;
+        return HttpResponse.json(stored);
+      }),
+    );
+    click("Email");
+    refuse = () => HttpResponse.json({ detail: "user-profile unreachable" }, { status: 503 });
+    await save(toastKept);
+    await waitFor(() => expect(reads).toBe(1));
+    expect(client.isFetching()).toBeGreaterThan(0);
+    expect(screen.getByLabelText("Email")).toBeEnabled();
+    answer();
+    await aTurnLater();
+  });
+
   it("does not send a choice that another tab stored as well", async () => {
     click("Email");
     storeFromAnotherTab({ channels: { email: true } });
