@@ -94,9 +94,20 @@ class _Actors:
         self.sweeps_sessions = async_sessionmaker(
             self._engines["the_sweep"], expire_on_commit=False, class_=_StopsHoldingTheRow
         )
+        self._started: list[asyncio.Task] = []
+
+    def start(self, call) -> asyncio.Task:
+        task = asyncio.create_task(call)
+        self._started.append(task)
+        return task
 
     async def dispose(self):
+        """Ends what a failed test left open: a transaction that still holds a row would
+        keep the scratch schema from being dropped."""
         _StopsHoldingTheRow.gate = None
+        for task in self._started:
+            task.cancel()
+        await asyncio.gather(*self._started, return_exceptions=True)
         for engine in self._engines.values():
             await engine.dispose()
 
@@ -213,9 +224,9 @@ async def test_a_sweep_that_read_the_marker_waits_for_an_open_add_and_spares_the
         patch(f"{SVC}._devices_due_a_prune", new=judge),
         patch(f"{SVC}._void_fork_prune_permits", new=void),
     ):
-        sweep = asyncio.create_task(actors.sweep())
+        sweep = actors.start(actors.sweep())
         await asyncio.wait_for(judging.reached.wait(), LIMIT)
-        add = asyncio.create_task(actors.add(rid, a, b))
+        add = actors.start(actors.add(rid, a, b))
         await asyncio.wait_for(adding.reached.wait(), LIMIT)
         # The add holds the row and has committed nothing.
         assert await actors.held(rid) == {str(a)}
@@ -238,9 +249,9 @@ async def test_an_add_waits_for_the_sweeps_judgment_and_voids_the_prune_that_fol
     with patch(f"{SVC}._cabling_fork_call", new=fork):
         # The attempt's stamp is an UPDATE of its own; the judgment is the first FOR UPDATE.
         _StopsHoldingTheRow.gate = row_locked
-        sweep = asyncio.create_task(actors.sweep())
+        sweep = actors.start(actors.sweep())
         await asyncio.wait_for(row_locked.reached.wait(), LIMIT)
-        add = asyncio.create_task(actors.add(rid, a, b))
+        add = actors.start(actors.add(rid, a, b))
         await actors.wait_until_it_waits_for_a_lock("the_add", add)
 
         async def the_add_commits_first():
