@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Uuid, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Uuid, false, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.config import settings
@@ -26,12 +26,22 @@ class DeviceHealthStatus(Base):
     consecutive_failures: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
+    # Whether a bad_news event was staged for the failure the row is in (issue #2329), so
+    # that a recovery is sent only for a failure people were told about. NULL on a row no
+    # poll has written since the column was added: the next poll settles it.
+    failure_reported: Mapped[bool | None] = mapped_column(
+        Boolean, nullable=True, default=False, server_default=false()
+    )
     next_poll_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
         server_default=func.now(),
         index=True,
     )
+    # The claim of the poll that is running (issue #2276): the time `_claim_row` also
+    # writes to next_poll_at, cleared when the poll writes its outcome. A poll that dies
+    # leaves it to pass by itself, as `claimed_until` of the wiring ledgers does.
+    claimed_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Polling tier (issue #24): "idle" or "in_use", flipped by consumed
     # reservation lifecycle events. Persisted (not derived at poll time)
     # because the events are acked exactly once and never replay, so an

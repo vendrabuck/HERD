@@ -287,6 +287,33 @@ async def test_list_devices_with_filters():
 
 
 @pytest.mark.asyncio
+async def test_a_literal_search_narrows_within_the_other_filters():
+    """issue #2291: the trimmed, literal search is one more AND: a device the visible set
+    leaves out is not listed or counted, and spaces alone leave the set as it was."""
+    async with TestSessionLocal() as db:
+        template = await _create_template(db)
+        ids = {}
+        for name in ("lab_1", "lab-1", "lab_12"):
+            device = await create_device(
+                db,
+                DeviceCreate(
+                    name=name,
+                    template_id=template.id,
+                    topology_type=TopologyType.PHYSICAL,
+                    field_data={"model": "PA-440"},
+                ),
+            )
+            ids[name] = device.id
+        visible = {ids["lab_1"], ids["lab-1"]}
+
+        devices, total = await list_devices(db, visible_device_ids=visible, search=" lab_1 ")
+        assert ([d.name for d in devices], total) == (["lab_1"], 1)
+
+        devices, total = await list_devices(db, visible_device_ids=visible, search="  ")
+        assert ({d.name for d in devices}, total) == ({"lab_1", "lab-1"}, 2)
+
+
+@pytest.mark.asyncio
 async def test_list_devices_visible_device_ids_filter():
     """visible_device_ids restricts results to only those device IDs."""
     async with TestSessionLocal() as db:

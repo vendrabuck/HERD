@@ -1437,8 +1437,9 @@ HERD_LOAD_RESULTS_DIR ?= $(or $(TMPDIR),/tmp)/herd-load-results
 
 # test-load judges every row of tests/load/p95_budgets.json against the run's p95
 # (`--p95-budgets`, see the locustfile): a row over its budget, or a budgeted row
-# with no requests, fails the run like a request error does. The run shape (20
-# users, 5 a second, one minute) is the one the budgets were derived from.
+# with no requests, fails the run like a request error does; one with 1 to 20
+# requests is judged on its median from 5 up and otherwise only reported. The run
+# shape (20 users, 5 a second, one minute) is the one the budgets were derived from.
 test-load:  ## Run headless locust load test, judged against the p95 budgets (needs a running stack)
 	cd tests/load && uv run locust -f locustfile.py --host $(LOAD_HOST) --headless -u 20 -r 5 --run-time 1m --csv "$(HERD_LOAD_RESULTS_DIR)/load" --p95-budgets p95_budgets.json; rc=$$?; echo "Load stats and the p95 budget verdict: $(HERD_LOAD_RESULTS_DIR)/load_stats.csv, $(HERD_LOAD_RESULTS_DIR)/load_p95_budgets.txt"; exit $$rc
 
@@ -1978,7 +1979,7 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
 	[ "$$sig" = 0 ]
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (seventy-two today,
+# Postgres-live suites: every services/*/tests/*_live_pg.py (seventy-six today,
 # in auth, common, cabling, execution, reservations, inventory, secrets, integration,
 # notifications, and user-profile), each run from its own service directory. They prove what the
 # SQLite engine every unit suite uses cannot: advisory locks, row locks and SKIP
@@ -2111,9 +2112,9 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # writes nothing to the gate's database: each test creates a database of its own
 # (herd_upgrade_<random>), runs init.sql and a real or a test chain there, and drops
 # it WITH (FORCE) after, so it needs CREATEDB too.
-# The other reservations suites but the activity ledger's, two inventory suites (the
-# config apply races and the reference overlaps), and execution's driver text suite
-# commit only in scratch schemas they drop after (issue #2245,
+# The other reservations suites but the activity ledger's, three inventory suites (the
+# config apply races, the reference overlaps, and the bulk round trip), and execution's
+# driver text suite commit only in scratch schemas they drop after (issue #2245,
 # herd_common.pg_live_suite.scratch_schema), so the stack's own sweep, relays, and
 # schedulers select none of their rows. tests/unit/test_pg_live_service_schemas.py
 # lists every suite that works in a service's schema, and why.
@@ -2177,6 +2178,8 @@ _gate-pg-live-tests:
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_request_column_bounds_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_configure_lease_live_pg.py -v -p no:randomly) && \
+	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_ledger_port_width_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_driver_cache_unchecked_entries_live_pg.py -v -p no:randomly) && \
@@ -2208,6 +2211,10 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_health_row_removal_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_health_first_poll_live_pg.py -v -p no:randomly) && \
+	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_health_shortened_interval_live_pg.py -v -p no:randomly) && \
+	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_health_row_columns_migration_live_pg.py -v -p no:randomly) && \
 	(cd services/notifications && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_notification_title_width_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
@@ -2246,6 +2253,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_apply_job_put_back_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_bulk_import_reasons_live_pg.py -v -p no:randomly) && \
+	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_bulk_round_trip_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_device_status_batch_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \

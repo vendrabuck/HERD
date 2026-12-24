@@ -8,8 +8,8 @@ columns, through the production code over its own sessions:
     `uuid` order Postgres compares by, so every nameless membership is asked for once,
     each instance device among them is named, and the pass ends;
   - a device edit leaves a kept device's row as it was (its name and its `added_at`),
-    deletes the departed one, and stores a name as wide as the column in a multi-byte
-    script.
+    answers both devices' join times, deletes the departed one, and stores a name as wide
+    as the column in a multi-byte script.
 
 Every test runs in a scratch schema of its own that already holds strangers' reservations
 (`tests/_scratch_ledger.py`, issues #2245 and #819), two of them live, booked with an
@@ -33,7 +33,7 @@ from app.models.reservation import (
     ReservationStatus,
     TopologyType,
 )
-from app.schemas.reservation import ReservationUpdate
+from app.schemas.reservation import ReservationResponse, ReservationUpdate
 from app.services import reservation_service as svc
 from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import select
@@ -152,11 +152,16 @@ async def test_an_edit_keeps_a_kept_devices_row_and_stores_the_widest_name(sessi
         patch.object(svc, "_prune_removed_devices_from_fork_best_effort", new=AsyncMock()),
     ):
         async with sessions() as db:
-            await svc.update_reservation(
-                db, rid, owner, ReservationUpdate(device_ids=[kept, added]), token="t"
+            answer = ReservationResponse.model_validate(
+                await svc.update_reservation(
+                    db, rid, owner, ReservationUpdate(device_ids=[kept, added]), token="t"
+                )
             )
 
     after = await _memberships(sessions, owner, mine=True)
     assert set(after) == {(rid, kept), (rid, added)}
     assert after[(rid, kept)] == before[(rid, kept)]
     assert after[(rid, added)][0] == widest
+    # The edit's own answer has each join time, the added device's the later (RES-VIEW-11).
+    assert answer.device_added_at == {d: at for (_rid, d), (_name, at) in after.items()}
+    assert answer.device_added_at[added] > answer.device_added_at[kept]

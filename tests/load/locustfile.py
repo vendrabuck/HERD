@@ -489,10 +489,10 @@ class ReservationEditor(HerdUser):
     answer is a failure. Few are refused: the other users book from the first page of
     the device list, and this one takes its devices from past it when there are any.
 
-    It is always exactly one user, not a task of ReservationUser, because a row needs at
-    least 21 requests in every run (tests/load/p95_budgets.py): one user on one loop
-    makes about the same number of edits in each run, while a randomly picked task does
-    not."""
+    It is always exactly one user, not a task of ReservationUser, because a row's p95 is
+    judged only in a run with at least 21 requests of it (tests/load/p95_budgets.py): one
+    user on one loop makes about the same number of edits in each run, while a randomly
+    picked task does not."""
 
     fixed_count = 1
     wait_time = between(1, 2)
@@ -630,7 +630,8 @@ class InventoryBrowser(HerdUser):
     weight = 5
     wait_time = between(1, 2)
 
-    # A budgeted row needs 21 requests in every run (tests/load/p95_budgets.py). The
+    # A budgeted row's p95 is judged only in a run with 21 requests of it or more, and
+    # five runs in a row with fewer fail the unit tests (tests/load/p95_budgets.py). The
     # default 20 users hold five of these since ReservationEditor took a place (issue
     # #2230), so the weights of get_device_detail and list_topologies carry their rows.
 
@@ -1587,11 +1588,13 @@ class LargeCanvasSaver(HerdUser):
 # every row of that table is judged against the p95 locust kept for the whole run
 # (tests/load/p95_budgets.py has the rules and derives the table). A row over its
 # budget, or a budgeted row that recorded no requests, logs an error naming it and
-# sets the exit code to 1; a row with no budget is logged and passes. The verdict,
-# every row with its requests, p95, and budget, is also written next to the `--csv`
-# files as `<prefix>_p95_budgets.txt` when the run has a `--csv` prefix. Without the
-# option (the OIDC sign-in run, `make test-load-ui`, a hand-run locust) nothing is
-# judged. Request failures fail the run as before, whatever the budgets say: this
+# sets the exit code to 1, as does one with 5 to 20 requests and a median over its
+# budget; any other budgeted row with 1 to 20 requests, which is not judged, and a
+# row with no budget are logged and pass. The verdict, every row with its requests,
+# p95, and budget, is also written next to the `--csv` files as
+# `<prefix>_p95_budgets.txt` when the run has a `--csv` prefix. Without the option
+# (the OIDC sign-in run, `make test-load-ui`, a hand-run locust) nothing is judged.
+# Request failures fail the run as before, whatever the budgets say: this
 # listener only ever sets the exit code to 1, never to 0.
 P95_BUDGETS_OPTION = "--p95-budgets"
 

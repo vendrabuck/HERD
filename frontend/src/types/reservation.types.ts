@@ -128,6 +128,11 @@ export interface Reservation {
   // name is not known. Read through `useDeviceNames`' `kept`. Optional so fixtures
   // and older servers' answers stay valid.
   device_names?: Record<string, string>;
+  // When each device joined the reservation, by device id (issue #2320, RES-VIEW-11):
+  // only while it is ACTIVE, else `{}`, and empty on another user's reservation as
+  // `device_names` is. Optional for the same reason; a Commit takes a missing time as
+  // not known.
+  device_added_at?: Record<string, string>;
 }
 
 // A port of the reservation's own devices that another active booking holds.

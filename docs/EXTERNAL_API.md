@@ -138,6 +138,9 @@ a retry without an exclusive device can book a second reservation. The `{id}` in
 `/api/v1/reservations/{id}` path must be a UUID; any other value is answered `422`
 by the facade itself and never reaches reservations.
 
+Write each path exactly as it is given here: `/api/v1/reservations/`, with a slash at its
+end, is not a route and answers `404` `Not Found`.
+
 A request body, path, or query that does not have the documented shape (a field
 missing, a value of the wrong type, a body that is not JSON) is answered `422` with a
 validation list, by the facade or by the reservations service behind it:
@@ -500,7 +503,7 @@ Example `device.health_transition` (issue #831):
 `transition_kind` says what a `device.health_transition` event means. `bad_news` is sent
 once, when the number of failed polls in a row reaches
 `HEALTH_POLL_MAX_CONSECUTIVE_FAILURES` (3 by default); `recovery` is sent when a poll
-succeeds after at least one failed poll, also when no `bad_news` was sent before it.
+succeeds after a failure for which `bad_news` was sent, and for no other failure.
 `old_status` and `new_status` are the results of the last two polls (`HEALTHY`,
 `DEGRADED`, `UNREACHABLE`, or `UNKNOWN` before the first), so a `bad_news` event
 usually names a failing status in both: decide on `transition_kind`, not on a change

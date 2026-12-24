@@ -33,6 +33,10 @@ class Settings(HerdBaseSettings):
     # after failed ticks), so one such wait never uses it up. 0 keeps no job: the first
     # unanswered try ends it.
     apply_job_check_retry_seconds: Annotated[int, Field(ge=0, le=86400)] = 600
+    # Execution's bound on a configure's driver call, read here from the same variable
+    # (issue #2296): how long both apply paths wait for the answer, and when a claim is
+    # stale, follow it (apply_outcome.execute_timeout, apply_scheduler.stale_running_after).
+    execution_timeout_seconds: int = 30
     minio_endpoint: str = ""
     minio_access_key: str = ""
     minio_secret_key: str = ""

@@ -238,6 +238,9 @@ function serveLists(page: FilterPage) {
     ),
     http.get("/api/notifications/notifications/unread-count", () => HttpResponse.json({ count: 0 })),
     http.get("/api/notifications/notifications", () => HttpResponse.json({ items: [], total: 0 })),
+    // The layout asks whether the AI feature is on; left unanswered, the read is still out
+    // when a test waits for the page to settle.
+    http.get("/api/ai/status", () => HttpResponse.json({ enabled: false })),
     http.get("/api/inventory/templates", () =>
       HttpResponse.json({
         items: [

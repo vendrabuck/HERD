@@ -5,6 +5,8 @@ non-string pass-through, the inverse importer helper, and round-trip identity
 for both a neutralized value and a legitimately apostrophe-led one.
 """
 
+import itertools
+
 import pytest
 from herd_common.csv_safety import csv_safe_cell, csv_unsafe_cell
 
@@ -107,3 +109,23 @@ def test_round_trip_identity_for_quoted_name():
 def test_round_trip_identity_for_plain_text():
     original = "ordinary-topology-name"
     assert csv_unsafe_cell(csv_safe_cell(original)) == original
+
+
+@pytest.mark.parametrize(
+    "value, cell",
+    [("'=x", "''=x"), ("''=x", "'''=x"), ("' =x", "'' =x"), (" '=x", " '=x"), ("'x", "'x")],
+)
+def test_apostrophes_before_a_trigger_get_one_more(value, cell):
+    """`'=x` left as it is would be the cell `=x` is written as (issue #2377). An
+    apostrophe after a space, or before no trigger, leaves the value alone."""
+    assert csv_safe_cell(value) == cell
+    assert csv_unsafe_cell(cell) == value
+
+
+def test_no_two_values_share_a_cell_and_every_value_comes_back():
+    """Every text of up to five characters over an apostrophe, a space, a trigger, and
+    a plain character: there are as many cells as values, and each reads back."""
+    values = ["".join(t) for n in range(6) for t in itertools.product("' =x", repeat=n)]
+    cells = [csv_safe_cell(value) for value in values]
+    assert len(set(cells)) == len(values)
+    assert [csv_unsafe_cell(cell) for cell in cells] == values

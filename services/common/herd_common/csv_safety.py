@@ -16,10 +16,17 @@ applications treat a leading ``'`` as a text-cell marker and never evaluate
 what follows, and the character is not shown to the user. ``csv_unsafe_cell``
 is the exact inverse, used by an importer that reads HERD's own CSV export
 back in, so an exported value round-trips to the original byte-for-byte:
-strip exactly one leading single quote, but only when the remainder still
-begins with a trigger character, so a value that legitimately starts with an
+strip exactly one leading single quote, but only when the remainder is a value
+``csv_safe_cell`` quotes, so a value that legitimately starts with an
 apostrophe (for example a name like ``'quoted``) is read back unchanged
 rather than losing its quote.
+
+APOSTROPHE-LED DECISION (issue #2377): a value that is one or more apostrophes
+and then a text the rule quotes (``'=1+1``) is quoted too, although a spreadsheet
+reads it as text already. Written as it is, it would be the same cell as the value
+``=1+1``, and an import of the export would read both as ``=1+1`` and write one
+device's or template's values over the other's. Quoted, it is ``''=1+1``: no two
+values share a cell.
 
 LEADING-WHITESPACE DECISION: a value that starts with one or more ASCII
 space characters and then a trigger (for example ``" =1+1"``) is treated as
@@ -50,23 +57,26 @@ from typing import Any
 _TRIGGER_CHARS = ("=", "+", "-", "@", "\t", "\r")
 
 
-def _leading_trigger(value: str) -> bool:
-    """True if `value`, ignoring any leading ASCII spaces, starts with a trigger."""
-    stripped = value.lstrip(" ")
-    return bool(stripped) and stripped[0] in _TRIGGER_CHARS
+def _is_quoted(value: str) -> bool:
+    """True if `csv_safe_cell` quotes `value`: ignoring its leading apostrophes, and
+    then any ASCII spaces, it starts with a trigger. One more leading apostrophe never
+    changes the answer, which is what makes a quoted cell differ from every unquoted
+    one."""
+    return value.lstrip("'").lstrip(" ").startswith(_TRIGGER_CHARS)
 
 
 def csv_safe_cell(value: Any) -> Any:
     """Neutralize a text cell that would otherwise open as a spreadsheet formula.
 
-    A string whose first non-space character is a formula trigger is
-    returned with a single quote prefixed to its original (unstripped)
-    value. Every other string, and every non-string value (``int``,
-    ``float``, ``bool``, ``None``), is returned unchanged.
+    A string whose first non-space character is a formula trigger, or that is
+    apostrophes followed by such a string, is returned with a single quote
+    prefixed to its original (unstripped) value. Every other string, and every
+    non-string value (``int``, ``float``, ``bool``, ``None``), is returned
+    unchanged.
     """
     if not isinstance(value, str):
         return value
-    if _leading_trigger(value):
+    if _is_quoted(value):
         return "'" + value
     return value
 
@@ -74,17 +84,16 @@ def csv_safe_cell(value: Any) -> Any:
 def csv_unsafe_cell(value: Any) -> Any:
     """Invert `csv_safe_cell` when reading a HERD-exported CSV back in.
 
-    Strips exactly one leading single quote, but only when the character
-    after it (ignoring leading spaces) is a formula trigger, i.e. only when
-    the quote is one `csv_safe_cell` could have added. A value that starts
-    with a single quote for its own reason (an apostrophe-led name) has no
-    trigger character after the quote and is returned unchanged, so it is
-    never mangled by an import.
+    Strips exactly one leading single quote, but only when what follows it is a
+    value `csv_safe_cell` quotes, i.e. only when the quote is one it could have
+    added. A value that starts with a single quote for its own reason (an
+    apostrophe-led name) has no trigger character after its quotes and is
+    returned unchanged, so it is never mangled by an import.
     """
     if not isinstance(value, str) or not value.startswith("'"):
         return value
     rest = value[1:]
-    if _leading_trigger(rest):
+    if _is_quoted(rest):
         return rest
     return value
 

@@ -2578,7 +2578,9 @@ three `/api/auth/oidc/` routes (single sign-on, ADR 0016) answer 404 unless
 bearer token, and the callback and the exchange act only for a browser holding the
 one-time cookie the previous step set. `PATCH /api/reservations/{id}`
 applies to a reservation the caller owns, and for an admin or superadmin to any user's
-reservation (issue #2164); a regular user who does not own it gets 404. An admin or
+reservation (issue #2164); a regular user who does not own it gets 404. A device a
+regular user adds must be visible to them, else 403; a device already on the reservation
+may stay or be taken off whether or not they can still see it (issue #2281). An admin or
 superadmin who adds devices to another user's reservation may add only devices that
 user can see. An owner who is an active admin or superadmin sees every device by role,
 so nothing is judged. For any other owner, an added device outside their visibility is
@@ -2633,6 +2635,9 @@ routes. The calendar answers it as null on every reservation the caller does not
 unless the caller is an admin or superadmin. It names only ports on the reservation's
 own devices. Only the owner is notified of a refusal (RES-FORK-23), through their own
 notifications.
+A reservation's `device_added_at` (when each device joined it, issue #2320, RES-VIEW-11)
+has the same readers on the same routes, and `PATCH /{reservation_id}`, but only while the
+reservation is `ACTIVE`; in any other status every route answers it empty.
 A reservation's `device_names` (the name each device had when it joined, issue #2150,
 RES-VIEW-10) is read by the reservation's owner and by admins and superadmins, and only
 once the reservation is `COMPLETED`, `CANCELLED`, or `FAILED`: in any other status every

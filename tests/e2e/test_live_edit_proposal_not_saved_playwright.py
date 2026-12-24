@@ -212,15 +212,17 @@ def test_a_booked_device_stored_as_proposed_keeps_its_wire_through_a_commit(pw_p
         page.goto(f"{HOST_BASE_URL}/topology/{topology_id}?reservationId={rid}")
         wait_canvas_ready(page)
         commit = page.get_by_role("button", name="Commit to reservation", exact=True)
+        # No device changes, so the fork save is the Commit's only request (TOPO-UIFORK-17).
         with page.expect_response(
-            lambda r: r.request.method == "PATCH" and r.url.endswith(f"/reservations/{rid}"),
+            lambda r: (
+                r.request.method == "POST" and r.url.endswith(f"/reservations/{rid}/fork/save")
+            ),
             timeout=WAIT_MS,
-        ) as settled:
+        ) as saved:
             commit.click(timeout=WAIT_MS)
-        # The PATCH is the Commit's last request: the fork save before it has answered.
-        assert _wires(api, rid) == wires
-        assert settled.value.status == 200, settled.value.text()
+        assert saved.value.status == 200, saved.value.text()
         expect(commit).to_be_enabled(timeout=WAIT_MS)
+        assert _wires(api, rid) == wires
         reservation = api.call("GET", f"/reservations/{rid}").json()
         assert sorted(reservation["device_ids"]) == sorted(booked)
         stored = api.call("GET", f"/reservations/{rid}/fork").json()["canvas_data"]
