@@ -538,9 +538,10 @@ The steps, in this order (the paragraphs below say more about each):
    `gh workflow run nightly.yml --repo vendrabuck/HERD --ref main`. The refresh then stores
    it with the others. Without it a row that is busy by now is still thin in its newest
    five runs, and its budget would be given up for nothing; one full run ends the thin
-   runs in a row, and the budget stays. The first refresh after 2026-12-23 needs this step:
-   no nightly up to that day ran `ReservationEditor` (issue #2230), which carries
-   `GET /api/reservations/`.
+   runs in a row, and the budget stays. For example, no nightly up to 2026-12-23 ran
+   `ReservationEditor` (issue #2230), which carries `GET /api/reservations/`: from those
+   alone the row stays thin, and with the first one that ran it (51510972046 of 2026-12-24,
+   80 requests of the row) it keeps its budget.
 2. Run the command above, and read the lines it prints.
 3. Run `uv run pytest tests/unit/test_load_p95_budgets.py`, and settle what it names in
    `tests/load/p95_budgets.py`: a row whose request was removed on purpose goes into
