@@ -660,6 +660,11 @@ async def _import_device_rows(
             _RowName(name=name)
 
             template_name = _text_cell(raw_row, "template_name")
+            # The name as written first: a stored name may have an outer space, or be
+            # nothing but spaces (the API keeps both), and an export writes it as
+            # stored. Trimmed only when no template has it as written.
+            if raw_row.get("template_name") in template_ids_by_name:
+                template_name = raw_row["template_name"]
             if not template_name:
                 report.rows.append(
                     RowResult(

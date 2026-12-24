@@ -2284,13 +2284,16 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_import_existing_device_is_update`, `test_template_reexport_reimport_is_noop_update`, `test_a_device_import_report_is_exact_and_each_row_names_its_device`, `test_a_template_import_report_is_exact_and_each_cell_lands`)
 - **INV-BULK-9.** A device row without a name, without a template name, or naming a
   template that does not exist is rejected with that reason, and so is a new device row
-  without a topology type (`missing required field: topology_type`). A new device's
+  without a topology type (`missing required field: topology_type`). The template name is
+  looked up as written, in its own case, and, when no template has it so, trimmed: the
+  API stores a name's outer spaces, and a name of nothing but spaces, and the export
+  writes them. A new device's
   status is `AVAILABLE` when the row's is absent, null, or empty; any other value that
   is not a status is a schema error, 0 and false included. A schema error
   rejects the row with each failing field and its message (`<field>: <message>`), never
   the row's input values. No reason is the text of an exception (INV-BULK-28). \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_missing_name_is_rejected`, `test_one_bad_row_does_not_abort_batch`, `test_device_import_create_without_topology_type_names_the_field`, `test_device_import_schema_error_reason_names_field_and_omits_input`, `test_a_device_import_report_is_exact_and_each_row_names_its_device`, `test_a_new_device_whose_status_is_not_a_status_is_rejected`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_devices_missing_template_name_rejected`)
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_missing_name_is_rejected`, `test_one_bad_row_does_not_abort_batch`, `test_device_import_create_without_topology_type_names_the_field`, `test_device_import_schema_error_reason_names_field_and_omits_input`, `test_a_device_import_report_is_exact_and_each_row_names_its_device`, `test_a_new_device_whose_status_is_not_a_status_is_rejected`, `test_an_export_names_the_template_a_device_is_on_whatever_its_outer_spaces`, `test_a_row_names_the_template_with_its_name_as_written_then_trimmed`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_devices_missing_template_name_rejected`)
 - **INV-BULK-10.** A device row goes through the same create or update functions as the
   interactive routes, so their rules (INV-DEV-1 to INV-DEV-3, INV-FIELD-1 to
   INV-FIELD-7, INV-POLL-1) reject it on a committed import. \

@@ -891,6 +891,101 @@ async def test_a_two_column_csv_that_names_another_template_is_rejected(client):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
 @pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_an_export_names_the_template_a_device_is_on_whatever_its_outer_spaces(
+    client, fmt, dry_run
+):
+    """The API stores a template name with an outer space as sent, and the export writes
+    it so, one of nothing but spaces included. The import reads the name as written
+    first, so the export of a device on `Twin ` is an update beside a template `Twin`; a
+    name no template has as written is still trimmed."""
+    for index, name in enumerate(["Twin", "Twin ", " Lone", "  "]):
+        template = await _create_template(client, name=name)
+        await _create_device(client, template["id"], name=f"FW-{index}")
+    exported = await client.get("/devices/export", params={"format": fmt})
+    assert exported.status_code == 200, exported.text
+    resp = await client.post(
+        "/devices/import",
+        params={"format": fmt, "dry_run": "true" if dry_run else "false"},
+        files={"file": (f"d.{fmt}", io.BytesIO(exported.content), "text/plain")},
+    )
+    assert resp.status_code == 200, resp.text
+    assert [(r["identity"], r["action"], r["reason"]) for r in resp.json()["rows"]] == [
+        ("FW-0", "update", None),
+        ("FW-1", "update", None),
+        ("FW-2", "update", None),
+        ("FW-3", "update", None),
+    ]
+    trimmed = [{"name": "FW-0", "template_name": "  Twin "}]
+    report = await _import_rows(client, trimmed, fmt, dry_run)
+    assert [(r["action"], r["reason"]) for r in report["rows"]] == [("update", None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_a_row_names_the_template_with_its_name_as_written_then_trimmed(client, fmt, dry_run):
+    """Beside `Twin`, `Twin `, and ` Lone`, each way to write a name finds one template
+    or none, on a new device and on an existing one, and a row that finds another
+    template than the device's is rejected with both names as stored (issue #2336)."""
+    on = {}
+    for name in ["Twin", "Twin ", " Lone"]:
+        template = await _create_template(client, name=name)
+        on[name] = f"on {name.strip()} {len(on)}"
+        await _create_device(client, template["id"], name=on[name])
+    finds = {
+        "Twin": "Twin",
+        "Twin ": "Twin ",
+        " Twin": "Twin",
+        " Twin ": "Twin",
+        " Lone": " Lone",
+        "Lone": None,
+        "twin": None,
+        "  ": None,
+    }
+    items, expected, created = [], [], {}
+    for index, (written, found) in enumerate(finds.items()):
+        trimmed = written.strip()
+        missing = (
+            f"template not found by name: {trimmed!r}"
+            if trimmed
+            else "missing required field: template_name"
+        )
+        new = f"new {index}"
+        items.append(
+            {
+                "name": new,
+                "template_name": written,
+                "topology_type": "PHYSICAL",
+                "field_data": {"model": "X"},
+            }
+        )
+        expected.append((new, "create", None) if found else (new, "reject", missing))
+        if found:
+            created[new] = found
+        for stored, device in on.items():
+            items.append({"name": device, "template_name": written})
+            if found is None:
+                expected.append((device, "reject", missing))
+            elif found == stored:
+                expected.append((device, "update", None))
+            else:
+                moved = (
+                    f"the device is on template '{stored}' and the row names '{found}'; "
+                    "an import cannot move a device to another template"
+                )
+                expected.append((device, "reject", moved))
+    report = await _import_rows(client, items, fmt, dry_run)
+    assert [(r["identity"], r["action"], r["reason"]) for r in report["rows"]] == expected
+    devices = (await client.get("/devices")).json()["items"]
+    assert {d["name"]: d["template_name"] for d in devices} == {
+        **{device: stored for stored, device in on.items()},
+        **({} if dry_run else created),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
+@pytest.mark.parametrize("fmt", ["json", "csv"])
 @pytest.mark.parametrize(
     "column, value",
     [
