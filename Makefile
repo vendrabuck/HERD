@@ -1979,7 +1979,7 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
 	[ "$$sig" = 0 ]
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (seventy-six today,
+# Postgres-live suites: every services/*/tests/*_live_pg.py (seventy-seven today,
 # in auth, common, cabling, execution, reservations, inventory, secrets, integration,
 # notifications, and user-profile), each run from its own service directory. They prove what the
 # SQLite engine every unit suite uses cannot: advisory locks, row locks and SKIP
@@ -2112,9 +2112,9 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # writes nothing to the gate's database: each test creates a database of its own
 # (herd_upgrade_<random>), runs init.sql and a real or a test chain there, and drops
 # it WITH (FORCE) after, so it needs CREATEDB too.
-# The other reservations suites but the activity ledger's, two inventory suites (the
-# config apply races and the reference overlaps), and execution's driver text suite
-# commit only in scratch schemas they drop after (issue #2245,
+# The other reservations suites but the activity ledger's, three inventory suites (the
+# config apply races, the reference overlaps, and the bulk round trip), and execution's
+# driver text suite commit only in scratch schemas they drop after (issue #2245,
 # herd_common.pg_live_suite.scratch_schema), so the stack's own sweep, relays, and
 # schedulers select none of their rows. tests/unit/test_pg_live_service_schemas.py
 # lists every suite that works in a service's schema, and why.
@@ -2255,6 +2255,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_apply_job_put_back_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_bulk_import_reasons_live_pg.py -v -p no:randomly) && \
+	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_bulk_round_trip_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_device_status_batch_live_pg.py -v -p no:randomly) && \
 	(cd services/inventory && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
