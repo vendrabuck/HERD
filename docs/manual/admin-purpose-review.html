@@ -48,7 +48,7 @@
   <main class="main">
     <span class="kicker admin">Admin track · Setup F</span>
     <h1 class="title">Purpose review</h1>
-    <p class="dek">Reservations owners rarely bother filling in a purpose category by hand for every booking. Purpose review is where the AI's guesses at the end of a reservation wait for a human to accept, override, or dismiss them before they count toward the numbers leadership sees.</p>
+    <p class="dek">Reservation owners rarely bother filling in a purpose category by hand for every booking. Purpose review is where the AI's guesses at the end of a reservation wait for a human to accept, override, or dismiss them before they count toward the numbers leadership sees.</p>
 
     <div class="lost">
       <div class="h"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3"/><path d="M12 17h.01"/><circle cx="12" cy="12" r="10"/></svg> The shape of this</div>
@@ -57,7 +57,7 @@
 
     <h2 class="sec" id="where">Finding it</h2>
     <p class="sectitle">Where it lives</p>
-    <p>Go to <b>Administration, Purpose Review</b> (<code>/admin/purpose-review</code>). It is admin only. The page depends on your admin having turned on AI purpose classification (<code>AI_PURPOSE_CLASSIFICATION_ENABLED</code>) and having a working AI provider configured; if either is off, nothing ever lands here because the classifier described below never runs. Manual, hand-picked categories keep working from the reservation create and detail modals regardless; see <a href="user-reservations.html#create">Reservations</a>, and an admin can ask for a suggestion on one finished reservation from its detail modal with <a href="user-reservations.html#detail">Classify now</a>.</p>
+    <p>Go to <b>Administration, Purpose Review</b> (<code>/admin/purpose-review</code>). It is admin only. The page depends on AI purpose classification being on (<code>AI_PURPOSE_CLASSIFICATION_ENABLED</code>, <code>false</code> by default) and on a working AI provider; if either is missing, nothing new lands here because the classifier described below never runs. Manual, hand-picked categories keep working from the reservation create and detail modals regardless; see <a href="user-reservations.html#create">Reservations</a>, and an admin can ask for a suggestion on one finished reservation from its detail modal with <a href="user-reservations.html#detail">Classify now</a>.</p>
 
     <h2 class="sec" id="states">Step one</h2>
     <p class="sectitle">The three states</p>
@@ -116,7 +116,7 @@
 
     <div class="callout calm">
       <span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg></span>
-      <div><p>Marking a reservation eligible does not classify it instantly: it joins the same background queue everything else uses, so suggestions from a large backfill trickle in over the next several sweep ticks rather than appearing all at once.</p></div>
+      <div><p>Marking a reservation eligible does not classify it instantly: it joins the same background queue everything else uses, which by default takes up to 20 reservations a minute, so suggestions from a large backfill trickle in rather than appearing all at once.</p></div>
     </div>
 
     <div class="foot">

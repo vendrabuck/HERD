@@ -6,9 +6,9 @@ drive a real device through HERD's own UI.
 
 This is a checked-in, license-free lab of two real network operating systems,
 run as Docker containers on the local host: no external Proxmox host, no
-paid license, no separate lab reservation. It is phase 0 of the
-emulated-gear test tier sketched in `docs/design/0010-emulated-gear-test-tier.md`
-(status Proposed): the tier between HERD's deterministic mock drivers
+paid license, no separate lab reservation. It is the base of the
+emulated-gear test tier of `docs/design/0010-emulated-gear-test-tier.md`
+(shipped, phases 0 to 3b): the tier between HERD's deterministic mock drivers
 (`drivers/mock_l1`, `mock_l2`, `mock_l3`, `mock_hypervisor`) and real hardware
 in a physical lab.
 
@@ -472,8 +472,8 @@ cannot drift:
   suites read them from the environment, not from `.env`.
 
 Local gates (decided 2026-09-12): `make everything` runs the dialect tier as
-a phase of its own recipe, after the live LDAP auth phase and before frontend
-coverage; that phase boots the lab if it is not already up and tears down
+a phase of its own recipe, after the live LDAP and live OIDC auth phases and before
+frontend coverage; that phase boots the lab if it is not already up and tears down
 only what it started, the same as a standalone `make nos-test-dialect` call.
 `make master` does not run it, and stays untouched. The feature tier is
 nightly-only either way: neither local gate runs `make nos-test-feature`,
@@ -492,7 +492,8 @@ A factory-fresh SR Linux node's candidate-mode config prompt reads:
 --{ [FACTORY] + candidate private private-admin }--
 ```
 
-netmiko 4.7.0's `nokia_srl.check_config_mode` regex expects the mode marker
+netmiko's `nokia_srl.check_config_mode` regex (4.8.0, the version `uv.lock` pins,
+included) expects the mode marker
 immediately after `--{` (one of a fixed set of space/asterisk/plus
 combinations); the `[FACTORY]` token breaks that match, so
 `send_config_set` fails with `Failed to enter configuration mode.` before a

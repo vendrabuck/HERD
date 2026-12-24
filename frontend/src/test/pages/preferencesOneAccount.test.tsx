@@ -11,7 +11,9 @@ import { createQueryClient } from "@/lib/createQueryClient";
 // client run here against a preferences service kept in memory: one record per
 // account, chosen by the token of each request, a PATCH merged one level deep.
 
-vi.mock("react-hot-toast", () => ({ default: { success: vi.fn(), error: vi.fn() } }));
+vi.mock("react-hot-toast", () => ({
+  default: { success: vi.fn(), error: vi.fn(), remove: vi.fn() },
+}));
 
 import { server } from "../mocks/server";
 import { fakeJwt } from "../fixtures/jwt";
@@ -95,6 +97,8 @@ function serve(aliceMode: ReadMode) {
     /** Answers carol's sign-in, once the login form was submitted. */
     answerSignIn: () => {},
     refreshes: 0,
+    /** Whose requests `/thing` got. */
+    things: [] as string[],
   };
   const by = (request: Request) =>
     tokenSubject((request.headers.get("Authorization") ?? "").replace("Bearer ", "")) ?? "nobody";
@@ -116,12 +120,13 @@ function serve(aliceMode: ReadMode) {
       prefs.refreshes += 1;
       return HttpResponse.json({ access_token: CAROL, refresh_token: "RC" });
     }),
-    // Refuses alice's token only, so the retry after a refresh gets an answer.
-    http.get("/api/thing", ({ request }) =>
-      by(request) === "alice"
+    // Refuses alice's token only.
+    http.get("/api/thing", ({ request }) => {
+      prefs.things.push(by(request));
+      return by(request) === "alice"
         ? HttpResponse.json({ detail: "expired" }, { status: 401 })
-        : HttpResponse.json({}),
-    ),
+        : HttpResponse.json({});
+    }),
     http.get("/api/auth/me", ({ request }) =>
       HttpResponse.json({ id: by(request), role: "admin", username: by(request), email: "a@b.c" }),
     ),
@@ -305,17 +310,10 @@ afterEach(() => {
 const signedInAsAlice = () => act(() => useAuthStore.getState().setTokens(ALICE, "RA"));
 
 /** Every way the signed-in account of a tab changes; `arrive` signs alice in, `change` carol. */
-const CHANGES: Record<string, { arrive: () => Promise<void>; change: () => Promise<void> }> = {
-  "a sign-in answered after another tab signed in": {
-    arrive: async () => {
-      renderApp("/login");
-      await submitLogin();
-      await settle();
-      otherTabStores(ALICE, "RA");
-    },
-    // The login page is long gone; its request is still out.
-    change: async () => {},
-  },
+const CHANGES: Record<
+  string,
+  { arrive: () => Promise<void>; change: (prefs: ReturnType<typeof serve>) => Promise<void> }
+> = {
   "a sign-out and a sign-in": {
     arrive: async () => {
       signedInAsAlice();
@@ -339,10 +337,15 @@ const CHANGES: Record<string, { arrive: () => Promise<void>; change: () => Promi
       signedInAsAlice();
       renderApp("/inventory");
     },
-    change: async () => {
-      await act(async () => {
-        await apiClient.get("/thing");
-      });
+    // The request is alice's: it is not sent again for carol, and nothing that
+    // waited for it goes on (IAM-UI-2).
+    change: async (prefs) => {
+      const goesOn = vi.fn();
+      apiClient.get("/thing").then(goesOn, goesOn);
+      await settle();
+      expect(prefs.refreshes).toBe(1);
+      expect(prefs.things).toEqual(["alice"]);
+      expect(goesOn).not.toHaveBeenCalled();
     },
   },
   "storage cleared by another tab, then a sign-in": {
@@ -374,7 +377,7 @@ describe.each(Object.entries(CHANGES))(
         expect(patchesBefore).toBe(mode === "read" ? 1 : 0);
         const alices = structuredClone(prefs.stored.alice);
 
-        await path.change();
+        await path.change(prefs);
         await act(async () => prefs.answerSignIn());
         await expectReadAnew(page, prefs, patchesBefore);
         expect(prefs.stored.alice).toEqual(alices);
@@ -382,6 +385,25 @@ describe.each(Object.entries(CHANGES))(
     );
   },
 );
+
+it("a sign-in answered after its page is gone leaves the signed-in account as it is", async () => {
+  const page = PAGES[0];
+  const prefs = serve("read");
+  renderApp("/login");
+  await submitLogin();
+  await settle();
+  otherTabStores(ALICE, "RA");
+  await screen.findByText("alice");
+  await aliceWorksOn(page, prefs, "read");
+
+  await act(async () => prefs.answerSignIn());
+  await settle();
+  expect(useAuthStore.getState().accessToken).toBe(ALICE);
+  expect(localStorage.getItem("access_token")).toBe(ALICE);
+  expect(screen.getByText("alice")).toBeInTheDocument();
+  expect(control(page.searchLabel).value).toBe("alice-typed");
+  expect(prefs.reads).toEqual(["alice"]);
+});
 
 describe.each(PAGES)("$name, open while the signed-in account changes (issue #2253)", (page) => {
   it("starts anew with the new account's stored filters", async () => {

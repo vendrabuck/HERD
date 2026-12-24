@@ -16,6 +16,14 @@ inside the auth service; every other service still trusts the claim in whatever 
 presented, so a demotion there takes effect only once that token expires and a new one
 is issued with the lower role.
 
+The web UI and the API do not always offer the same thing. Where they differ, this page
+describes the API, because the API decides, and "Where the web UI and the API differ"
+below lists the differences.
+
+The configuration page (`/config`) is outside the role system: it has one password of its
+own, `CONFIG_ADMIN_PASSWORD`, and no HERD role opens it or is needed for it (see
+"Configuration service" below).
+
 ---
 
 ## Roles at a Glance
@@ -23,16 +31,20 @@ is issued with the lower role.
 | Capability | User | Admin | Superadmin |
 |---|:---:|:---:|:---:|
 | Register and log in | yes | yes | yes |
-| Browse device inventory | yes | yes | yes |
-| Browse templates and drivers | yes | yes | yes |
+| Browse device inventory | devices they can see | yes | yes |
+| Browse templates and drivers | yes (dynamic templates: only those visible to them) | yes | yes |
 | Build topology diagrams | yes | yes | yes |
 | Create and cancel reservations | yes | yes | yes |
 | List every user's reservations (`GET /reservations/?all=true`) | | yes | yes |
 | Cancel any user's reservation | | yes | yes |
 | Edit (devices, end time, purpose, topology) or release any user's reservation | | yes | yes |
-| View reservation calendar | yes | yes | yes |
-| Ask whether devices are free over a window (`POST /reservations/availability`) | yes | yes | yes |
-| View backend connections | yes | yes | yes |
+| Declare or clear a long-running test on a reservation | owner | owner | owner |
+| View reservation calendar | reservations whose every device they can see | yes | yes |
+| Ask whether devices are free over a window (`POST /reservations/availability`) | devices they can see | yes | yes |
+| View backend connections | those with an end on a device they can see | yes | yes |
+| Generate a topology with AI and commit the proposal (when an AI provider is configured) | yes | yes | yes |
+| Use the AI assistant on a reservation (when an AI provider is configured) | owner | owner | owner |
+| Suggest a template's vendor and model with AI | | yes | yes |
 | Create, update, delete templates | | yes | yes |
 | Upload, update, delete drivers | | yes | yes |
 | Draft recipes with AI (gated by AI_RECIPE_AUTHORING_ENABLED) | | yes | yes |
@@ -44,8 +56,10 @@ is issued with the lower role.
 | Create backend connections (cabling) | | yes | yes |
 | Share a chain of switch-to-switch connections, or make it exclusive | | yes | yes |
 | Delete backend connections | | yes | yes |
-| Create topologies | yes | yes | yes |
-| Update, delete topologies (creator or admin) | creator | yes | yes |
+| Create and clone topologies | yes | yes | yes |
+| Update, delete topologies, and restore a version (creator or admin) | creator | yes | yes |
+| Create and use topology templates | yes | yes | yes |
+| Update, delete topology templates (creator or admin) | creator | yes | yes |
 | Bulk export and import devices and templates | | yes | yes |
 | Bulk export and import topologies | yes (import updates: creator only) | yes | yes |
 | List user groups (no member details) | yes | yes | yes |
@@ -53,20 +67,33 @@ is issued with the lower role.
 | Create, update, delete groups | | yes | yes |
 | Add and remove group members | | yes | yes |
 | Bulk add and remove group members | | yes | yes |
-| Check ACL permissions | yes | yes | yes |
+| Check ACL permissions | their own | any user's | any user's |
 | Create, view, delete ACL grants | | yes | yes |
+| List secrets and read their metadata | with a `view` or `manage` grant | yes | yes |
+| Reveal a secret's value | with a `manage` grant | yes | yes |
+| Create, update, delete secrets, and rotate the encryption key | | yes | yes |
+| Read a device's configuration versions and apply jobs | devices they can see | yes | yes |
+| Create, restore, or schedule a device configuration, and confirm a dry run | with a `manage` grant, or while their own active reservation holds the device | yes | yes |
+| Apply a device configuration immediately | with a `manage` grant | yes | yes |
 | Create, update, delete device groups | | yes | yes |
 | Manage device group devices and permissions | | yes | yes |
 | View execution runs (unscoped) | | yes | yes |
 | View execution runs for an owned reservation (runs on devices the user can see) | yes | yes | yes |
-| Execute drivers and retry failed runs | | yes | yes |
+| Execute drivers | `configure` only, with a `manage` grant on the device | yes | yes |
+| Retry failed execution runs | | yes | yes |
 | Re-drive an ended reservation's pinned release wiring rows | | yes | yes |
 | View device health snapshot (single device; users: devices they can see) | yes | yes | yes |
 | List device health snapshots (all devices) | | yes | yes |
 | Set `poll_interval_seconds` on a device or template | | yes | yes |
 | Set a reservation's purpose category | creator | yes | yes |
 | Review, accept, dismiss, backfill, or trigger AI purpose suggestions | | yes | yes |
+| View the utilization report | | yes | yes |
+| Register, pause, and delete outbound webhooks | | yes | yes |
+| Create, list, and revoke API tokens (never above the caller's own role) | | yes | yes |
+| Map directory groups and run the directory sync | | yes | yes |
 | List all user accounts | | yes | yes |
+| Edit an account's name, contact email, and phone | their own | any | any |
+| Activate or deactivate an account (never deactivate their own or the superadmin's) | | yes | yes |
 | Promote a user to admin | | | yes |
 | Demote an admin to user | | | yes |
 | Rewrite the single sign-on issuer of every linked account, list one single sign-on account's relink candidates, or relink it to a named identity | | | yes |
@@ -80,22 +107,26 @@ is issued with the lower role.
 All accounts created through `POST /api/auth/register` receive the `user` role automatically.
 
 A user can:
-- Browse the device inventory with optional filters (type, topology, availability status)
+- Browse the devices they can see (see Device Group Management below), with optional filters (type, topology, availability status)
 - Drag devices onto the topology canvas and build L1/L2/L3 connection diagrams
-- Create reservations for one or more devices over a chosen time window
-- Cancel or early-release their own reservations
-- View existing backend cabling connections (read-only)
+- Save a topology as a template, and start a topology from any template
+- Create reservations for one or more devices they can see, over a chosen time window
+- Edit, cancel, or early-release their own reservations, and edit the live topology of an active one
+- Generate a topology with AI, and use the AI Assistant on their own reservations, when an AI provider is configured
+- Read a device's configuration history, and create, restore, or schedule a configuration while their own active reservation holds the device or a grant lets them manage it
+- View backend cabling connections with an end on a device they can see (read-only)
 - Check ACL permissions on resources (own permissions)
 - List resources accessible to them via ACL grants
 - Edit their own profile (name, contact email, phone) on Settings
 
 A user cannot:
-- Add, modify, or remove devices from the inventory
+- Add, modify, or remove devices, ports, templates, or drivers
 - Create, remove, or change the sharing of backend cabling connections
 - Create, update, or delete user groups
 - Add or remove group members
 - Create, view, or delete ACL grants
 - View or manage other users' accounts
+- Open any page of the Administration menu, or the Reporting page
 
 ### Admin
 
@@ -114,12 +145,18 @@ The `admin` role is granted by the superadmin. An admin has all user capabilitie
 - Create, view, and delete ACL grants (`POST/GET/DELETE /api/acl/grants`)
 - Create, update, and delete device groups (`POST/PUT/DELETE /api/inventory/device-groups`)
 - Manage device group devices and permissions (bulk add/remove endpoints)
+- Create, update, and delete ports, templates, drivers, and hypervisors
+- Create, update, delete, and reveal secrets, and rotate the encryption key (`/api/secrets`)
+- Register, pause, and delete outbound webhooks (`/api/v1/webhooks`)
+- Create, list, and revoke API tokens (`/api/auth/tokens`), for a principal and a role no higher than their own
+- Map directory groups to HERD groups and run the directory sync (`/api/auth/admin/ldap-sync`)
+- Read the utilization report (`GET /api/reservations/reports/utilization`) and work the Purpose Review queue
 - View execution runs (`GET /api/execution/runs`, `GET /api/execution/runs/{id}`)
 - Manually execute driver actions (`POST /api/execution/execute`)
 - Retry failed execution runs (`POST /api/execution/runs/{id}/retry`)
 - Re-drive the pinned release wiring rows of an ended reservation (`POST /api/execution/reservations/{id}/wiring/redrive-pinned-releases`, issue #1199)
 - Edit, cancel, and release any user's reservation, in the statuses its owner may: its devices, end time, and purpose text (`PATCH /api/reservations/{id}`), its topology fork (the `/fork` routes, from the editor's Edit topology), wiring retry, cancel, and early release (issue #2164). The reservation stays its owner's: the row's `modified_by` names the admin, and the owner is notified as for their own change. A device added to another user's reservation must be one that user can see; an owner who is an admin or superadmin sees every device (RES-PATCH-7). The long-running declaration and the AI Assistant stay the owner's alone, and `GET /api/reservations/{id}` still answers only the owner; the page reads another user's reservation for an admin through the all-reservations list with the exact `id` filter.
-- List all registered user accounts (`GET /api/auth/users`)
+- List all registered user accounts (`GET /api/auth/users`), edit any account's profile, and activate or deactivate an account
 
 Backend connections represent physical cables or virtual links between devices.
 These are created by admins after a topology has been agreed and are not something
@@ -153,8 +190,9 @@ or removed through the API.
 The superadmin has all admin capabilities plus:
 
 - Set any user's role to `user` or `admin` (`PUT /api/auth/users/{id}/role`)
+- Create an API token with the superadmin role, or for the superadmin account (`POST /api/auth/tokens`)
 - Recover single sign-on accounts (issue #1399, API only): rewrite the issuer of every
-  linked identity under one issuer (`POST /api/auth/admin/federated-identities/rewrite-issuer`)
+  linked identity under one issuer (`POST /api/auth/admin/federated-identities/rewrite-issuer`),
   relink one `oidc` account to a named identity
   (`PUT /api/auth/users/{id}/federated-identity`), and list the relink candidates its
   refused sign-ins left (`GET /api/auth/users/{id}/federated-identity/candidates`); see
@@ -168,10 +206,11 @@ requires direct database access, which is intentional.
 ## Setup: Creating the Superadmin
 
 Set the following three environment variables before starting the stack for the
-first time. All three must be non-empty for the account to be created, and
-the password must pass the registration password rules (8 to 72 characters, no
-NUL character); a value that breaks one creates no account, and auth logs one
-ERROR naming the rule.
+first time. All three must be non-empty for the account to be created, the email must
+pass the registration email rule, with an exception for a local domain name such as
+`admin@localhost` ([ENV_VARS.md](ENV_VARS.md#auth)), and the password must pass the
+registration password rules (8 to 72 characters, no NUL character); a value that breaks
+one creates no account, and auth logs one ERROR naming the rule.
 
 ```
 SUPERADMIN_EMAIL=superadmin@example.com
@@ -216,8 +255,11 @@ GET /api/auth/users
 Authorization: Bearer <admin-token>
 ```
 
-Returns an array of all user accounts with their current role.
-Available to admin and superadmin roles.
+Returns a page of user accounts with their current role: `items`, `total`, `skip`, and
+`limit` (default 50, at most 500). The lists of groups, grants, devices, device groups,
+templates, drivers, hypervisors, topologies, and execution runs answer the same shape; the
+lists of ports, secrets, and API tokens are plain arrays. Available to admin and
+superadmin roles.
 
 ### Promote a user to admin
 
@@ -246,6 +288,25 @@ Rules enforced by the API:
 - The superadmin cannot be deactivated by anyone through the API
   (`POST /users/{id}/deactivate` answers 400); `activate` has no such
   carve-out, so an inactive superadmin row is always recoverable in one call.
+- Nobody can deactivate their own account (409). An admin may deactivate another admin.
+
+### API tokens (admin or superadmin)
+
+```
+POST   /api/auth/tokens
+GET    /api/auth/tokens
+DELETE /api/auth/tokens/{token_id}
+Authorization: Bearer <admin-token>
+```
+
+An API token lets a machine act as an existing account (its principal), with a role that
+is at most the principal's. The caller may mint only up to their own rank: a role or a
+principal above it is refused with 403 `Cannot mint a token whose role or principal
+exceeds your own role`, so only the superadmin mints a superadmin token. The raw token is
+in the create answer and is never shown again. Any admin lists and revokes every token,
+whoever created it. `POST /api/auth/tokens/exchange` takes the raw token, needs no login,
+and answers a short-lived access token carrying the lower of the token's role and the
+account's current one; every failure is the same 401 `Invalid or expired token`.
 
 ### Rewrite the single sign-on issuer (superadmin, any auth mode)
 
@@ -321,7 +382,7 @@ GET /api/auth/groups
 Authorization: Bearer <any-authenticated-token>
 ```
 
-Returns an array of all groups with id, name, description, created_by, created_at.
+Returns a page of groups with id, name, description, created_by, created_at.
 
 ### Get group details (with members)
 
@@ -419,7 +480,22 @@ Returns `{"removed": 1, "not_found": 1}`.
 ### Default "Not Grouped" group
 
 A group named "Not Grouped" is automatically created on auth service startup.
-All new users are auto-assigned to this group on registration.
+A new account is auto-assigned to this group, whether it is registered or created at a
+first directory or single sign-on login or by the directory sync. The superadmin of a first
+startup is not: that account is created before the group is. Adding a user to any other
+group takes them out of it; removing them from their last group does not put them back.
+
+### Read a user's groups
+
+```
+GET  /api/auth/groups/user/{user_id}
+POST /api/auth/groups/users/groups
+Authorization: Bearer <any-authenticated-token>
+```
+
+The groups of one user, or of many (`{"user_ids": [...]}`, at most 500, answered as a map by
+user id). Open to any signed-in account, for any user id (IAM-GROUP-10 in
+`docs/specs/identity-and-access.md`). An unknown id answers an empty list.
 
 ---
 
@@ -469,16 +545,23 @@ The secrets service (`/api/secrets`) gates on the `secret` resource type:
 | `GET /api/secrets/secrets` | empty list | listed | listed | all |
 | `GET /api/secrets/secrets/{id}` | 404 | metadata | metadata | metadata |
 | `GET /api/secrets/secrets/{id}/value` | 404 | 403 | plaintext | plaintext |
-| create, update, delete, `POST /keys/rotate` | 403 | 403 | 403 | allowed |
+| create, update, delete, `POST /api/secrets/keys/rotate` | 403 | 403 | 403 | allowed |
+
+An admin here is an admin or a superadmin; the ACL service is not asked about them. For
+anyone else a grant that cannot be read counts as no grant, so the list is empty and the
+reads answer 404 while the ACL service is out. The Secrets page of the Administration menu
+is admin-only and never shows a stored value: the reveal is API only, and a non-admin's
+grants have no page.
 
 A caller with no grant gets 404 (existence is not confirmed); a `view` caller
 requesting plaintext gets 403. `GET /api/secrets/internal/secrets/{id}/value`
 is service-to-service only (`X-Internal-Token`; 403 on a missing or wrong
 token), as are the internal create and delete a service uses for the secrets it
 manages. A secret a service manages (a webhook signing key, `managed_by` set) is
-listed and read as metadata like any other, but its reveal, update, and delete
-answer 409 to an admin and a `manage` holder alike; a caller without `manage` gets the
-404 or 403 above.
+listed and read as metadata like any other, but nobody reveals, changes, or removes it
+here: its reveal answers 409 to an admin and to a `manage` holder, and its update and
+delete answer 409 to an admin. The refusals in the table come first, so a caller without
+`manage` still gets the 404 or 403 above, and a non-admin's update or delete is 403.
 
 ### Delete a grant
 
@@ -505,7 +588,7 @@ Content-Type: application/json
 ```
 
 Resolves the user's group memberships via the auth service, then checks for a
-matching grant. Returns `{"allowed": true}` or `{"allowed": false}`. When the auth
+matching grant. Returns `allowed`, true or false, and `grants`, the matching grants. When the auth
 service does not answer, it returns 503 `Could not read the user's groups, so the
 permission was not checked. Retry the request.` instead of a `false` nobody
 established; the batch check and the resource list below do the same (issue #2254).
@@ -580,9 +663,14 @@ question.
 This matches the iter-2 precedent on `GET /api/execution/runs`, where reservation
 ownership opened a path previously gated to admins. The trade-off is explicit:
 during a user's own active reservation window, that user is treated as effectively
-administering their reserved devices. Admins who want to keep AI-driven writes
-off-limits for specific devices can revoke device visibility from the topology so
-the device cannot be reserved in the first place.
+administering their reserved devices. Admins who want to keep these writes, the AI
+assistant's included, off-limits for specific devices can take the device out of the
+device groups the user's groups hold, so that it cannot be reserved in the first place.
+
+A restore has one more check, which holds for every role: while another user's reservation
+in `PENDING`, `PENDING_PROVISION`, or `ACTIVE` holds the device, it is refused with 409
+`Device has active reservations; restore blocked`, and with 503 when the reservations
+service cannot answer. The caller's own reservation never blocks it.
 
 The immediate apply (`POST /devices/{id}/config-versions/{vid}/apply`) is NOT widened
 (issue #1092): it forwards the caller's token to execution `POST /execute`, which admits a
@@ -672,6 +760,16 @@ group contains a set of devices and a set of user group permissions. A user can 
 a device if any of their user groups has permission on a device group containing that device.
 Admins see all devices regardless of group assignments.
 
+What a non-admin gets for a device follows from that, on every device read:
+
+- `GET /api/inventory/devices` lists only visible devices, and of those only the devices
+  under test (a device whose driver is a `Management` one): a visible switch is not listed.
+- `GET /api/inventory/devices/{id}` and the port reads answer a hidden device exactly as an
+  unknown one (404), and `POST /api/inventory/devices/batch` leaves a hidden id out. These
+  three do answer a visible switch.
+- The value of a `password` field is masked in all of them.
+- When the auth service cannot answer the caller's groups, the read is refused with 503.
+
 ### List device groups
 
 ```
@@ -679,7 +777,7 @@ GET /api/inventory/device-groups
 Authorization: Bearer <admin-token>
 ```
 
-Returns an array of device groups with id, name, description, device_count, user_group_count.
+Returns a page of device groups with id, name, description, device_count, user_group_count.
 
 ### Get device group detail
 
@@ -778,14 +876,27 @@ GET /api/inventory/device-groups/visible-devices?user_id=<uuid>
 Authorization: Bearer <any-authenticated-token>
 ```
 
-Resolves the user's group memberships via the auth service, then returns all device
-IDs accessible through device group permissions, plus the instance devices the user's
-own live reservations hold (see "Instance devices of your own reservation" below).
+Resolves the user's group memberships via the auth service, then returns
+`{"device_ids": [...]}`: all device IDs accessible through device group permissions, plus
+the instance devices the user's own live reservations hold (see "Instance devices of your
+own reservation" below). The answer is by group membership whatever the named user's role,
+so for an admin it is not the whole inventory, which an admin sees all the same.
 
 This endpoint is self-service: a non-admin caller may only query its own `user_id`.
 A request whose `user_id` does not match the caller's token returns 403. Admins and
 superadmins may introspect any user's visible devices. This is the same rule the
 acl permission-query endpoints enforce.
+
+### Get the device groups of a device
+
+```
+GET /api/inventory/device-groups/device/{device_id}
+Authorization: Bearer <any-authenticated-token>
+```
+
+The device groups a device is in, each with the user groups that hold a permission on it.
+A non-admin gets it only for a device they can see; a hidden device answers the same 404 an
+unknown id does.
 
 ### Default "No Pool" group
 
@@ -887,6 +998,11 @@ create: a device template keeps a non-Hypervisor driver and no hypervisor, and a
 template keeps a Hypervisor recipe driver and a hypervisor. A violation answers HTTP 422
 with the create path's message (for example `Device templates must have a driver`).
 
+The driver or the hypervisor of a dynamic template cannot be changed, and none of its
+`password` fields removed, renamed, or retyped, while an instance device of it exists
+(409). The driver and hypervisor changes also ask the execution service whether it still
+tracks an instance of the template: 409 while it does, 503 when it cannot say.
+
 ### Delete a template
 
 ```
@@ -894,7 +1010,9 @@ DELETE /api/inventory/templates/{template_id}
 Authorization: Bearer <admin-token>
 ```
 
-Returns HTTP 204. Blocked if devices or ports reference the template (409).
+Returns HTTP 204. Blocked if devices or ports reference the template (409). A dynamic
+template is also blocked while the execution service still tracks an instance of it (409),
+and when it cannot say (503).
 
 ---
 
@@ -926,6 +1044,17 @@ Authorization: Bearer <any-authenticated-token>
 ```
 
 Returns the driver file as a binary download.
+
+### Get a driver's config schema
+
+```
+GET /api/inventory/drivers/{driver_id}/config-schema
+Authorization: Bearer <any-authenticated-token>
+```
+
+The schema a device configuration is checked against: the driver's own when it publishes
+one, else HERD's built-in one for its connection type, named by `source` (`driver`,
+`registry`, or `none`).
 
 ### Upload a new driver
 
@@ -1064,7 +1193,8 @@ DELETE /api/inventory/hypervisors/{hypervisor_id}
 Authorization: Bearer <admin-token>
 ```
 
-Returns HTTP 204. Blocked (409) while any template still references the hypervisor.
+Returns HTTP 204. Blocked (409) while any template still references the hypervisor, or
+while the execution service still tracks an instance on it; 503 when it cannot say.
 
 ### Get a hypervisor (internal)
 
@@ -1093,8 +1223,10 @@ secret, and fails closed with 503 when inventory is unreachable. Internal-token 
 
 ## Port Management (Admin Operations)
 
-Ports are children of devices, typed by a port template. Any authenticated user can
-view ports. Creating, updating, and deleting ports requires admin or superadmin role.
+Ports are children of devices, typed by a port template. An authenticated user can view
+the ports of a device they can see; the ports of a hidden device answer the same 404 an
+unknown one does, and a non-admin reads the value of a `password` field masked. Creating,
+updating, and deleting ports requires admin or superadmin role.
 
 ### List ports for a device
 
@@ -1167,8 +1299,8 @@ Query parameters (issue #958), all optional: `skip`, `limit` (1 to 500, default 
 `search` (case-insensitive substring on the name, at most 255 characters, surrounding
 whitespace ignored, blank means no filter), `owner` (`all` default, or `mine` for the
 caller's own topologies, by the JWT `sub`), `sort_by` (`name`, `owner_name`,
-`created_at`, `updated_at`; default `updated_at`) and `sort_dir` (`asc`, `desc`; default
-`desc`). An unknown `owner`, `sort_by`, or `sort_dir` is a 422. `total` counts the
+`created_at`, `updated_at`; default `updated_at`), `sort_dir` (`asc`, `desc`; default
+`desc`), and `id` (repeatable, at most 100: only these topologies). An unknown `owner`, `sort_by`, or `sort_dir` is a 422. `total` counts the
 filtered set. Text fields sort case-insensitively in byte order with a missing owner
 name treated as empty, the same on SQLite and Postgres, and every order ends with an id
 tiebreak so pages never overlap. The filters only narrow the list: every role still
@@ -1278,7 +1410,7 @@ no canvas answers the same. The owner repairs the topology with a PUT that sends
 canvas and names that `current_revision` as `expected_revision`, or deletes it. This
 route answers three 409s, told apart by `detail`: the precondition's is an object with
 `"error": "topology_changed"`, the canvas edit lock's (another user's live reservation
-holds the topology) is an object with `message` and `reservations` and no `error` (each
+holds the topology, and the caller is not an admin) is an object with `message` and `reservations` and no `error` (each
 entry `id`, `status`, `end_time`, `purpose`, and `owner_name` for a reservation the caller
 may see, and `status` only for a holder they may not; issue #2153), and
 the unreadable canvas's is a string.
@@ -1304,6 +1436,40 @@ deleted. There is no force flag and no cascade; cancel the reservations or let t
 first. The canvas edit lock on a reserved topology uses the same lookup but keeps failing
 open. Known limit: a reservation created between the check and the delete's commit can
 still reference a deleted topology.
+
+### Clone a topology, and read or restore its versions
+
+```
+POST /api/cabling/topologies/{topology_id}/clone                          # any authenticated user
+GET  /api/cabling/topologies/{topology_id}/versions                       # any authenticated user
+GET  /api/cabling/topologies/{topology_id}/versions/{version_id}          # any authenticated user
+GET  /api/cabling/topologies/{topology_id}/versions/diff?a=<id>&b=<id>    # any authenticated user
+POST /api/cabling/topologies/{topology_id}/versions/{version_id}/restore  # creator or admin
+Authorization: Bearer <token>
+```
+
+The clone belongs to the caller. A restore writes the live topology, so it is the
+creator's or an admin's (403 otherwise), and it is refused with 409 `Topology has active
+reservations; restore blocked` while any live reservation references the topology, the
+caller's own included and for every role; like the edit lock it goes through when the
+reservations service does not answer.
+
+### Topology templates
+
+```
+GET    /api/cabling/templates                                  # any authenticated user
+GET    /api/cabling/templates/{template_id}                    # any authenticated user
+POST   /api/cabling/templates                                  # any authenticated user
+POST   /api/cabling/templates/from-topology/{topology_id}      # any authenticated user
+POST   /api/cabling/templates/{template_id}/instantiate        # any authenticated user
+PUT    /api/cabling/templates/{template_id}                    # creator or admin
+DELETE /api/cabling/templates/{template_id}                    # creator or admin
+Authorization: Bearer <token>
+```
+
+A topology template is a canvas whose devices are replaced by roles. Everyone reads and
+uses every template; only its creator, an admin, or a superadmin changes or deletes it
+(403 otherwise). Template names are unique (409).
 
 ---
 
@@ -1337,9 +1503,9 @@ be `ACTIVE`; a fork is editable only while its reservation is live, and either
 returns `409` otherwise. A save chooses each link's path around the ports other active
 reservations hold, and a save for which every path is held returns `409` with the
 conflicting ports and the blocking reservation. Each conflict also carries the holder's
-`owner_name`, `start_time`, and `end_time` when the caller may see that reservation
-under the calendar's rule (an admin sees every holder; a non-admin sees their own, or a
-holder all of whose devices are visible to them), and no name or window otherwise. Since
+`purpose`, `owner_name`, `start_time`, and `end_time` when the caller may see that
+reservation under the calendar's rule (an admin sees every holder; a non-admin sees their
+own, or a holder all of whose devices are visible to them), and none of the four otherwise. Since
 the 2026-09-04 fork endpoint-membership fix, a save (or the activation snapshot)
 naming a canvas endpoint device outside the reservation's own device set also
 returns `409` (`fork_device_not_member`, naming the offending device ids);
@@ -1477,6 +1643,9 @@ PATCH /api/reservations/{reservation_id}/purpose-category
 Authorization: Bearer <token>   # owner or admin
 ```
 
+A user who is neither gets 403 `Only the reservation owner or an admin may set its purpose
+category`.
+
 Phase 2's AI suggestions wait for an admin on the Purpose Review page
 (`/admin/purpose-review`) rather than applying automatically. All five
 endpoints below are admin-only:
@@ -1494,6 +1663,63 @@ See [AI_PURPOSE_CLASSIFICATION.md](AI_PURPOSE_CLASSIFICATION.md) for the
 ai-orchestrator endpoints (`POST /api/ai/classify-purpose/preview`,
 `POST /api/ai/internal/classify-purpose`) that produce the suggestions this
 page reviews.
+
+---
+
+## AI Service
+
+```
+GET  /api/ai/status                                    # open
+GET  /api/ai/quota                                     # any authenticated user, own usage
+POST /api/ai/generate                                  # any authenticated user
+POST /api/ai/commit                                    # any authenticated user
+POST /api/ai/reservations/{id}/assistant               # reservation owner
+POST /api/ai/reservations/{id}/assistant/stream        # reservation owner
+POST /api/ai/classify-purpose/preview                  # any authenticated user
+POST /api/ai/templates/suggest-identity                # admin or superadmin
+GET  /api/ai/usage                                     # admin or superadmin
+POST /api/ai/recipes/draft                             # admin or superadmin
+GET  /api/ai/recipes/draft/{draft_id}                  # admin or superadmin
+POST /api/ai/recipes/draft/{draft_id}/refine           # admin or superadmin
+```
+
+For a proposal, a commit, and a conversation the AI service has no right of its own: it
+reads and writes the other services with the caller's token, so a proposal names only what
+the caller can see and a commit is judged as the caller's own booking. A device configuration in a commit is pushed through
+`POST /api/execution/execute`, so a user who holds no `manage` grant on the device gets
+that device's push refused; the topology and the reservation stay.
+
+A conversation with the assistant belongs to the reservation's owner, for every role: it
+opens with a read of the reservation that answers only its owner, so an admin gets 404 on
+another user's reservation, and a conversation id that is not the caller's own is 404 too.
+
+The recipe routes answer 403 unless `AI_RECIPE_AUTHORING_ENABLED` is on, for admins too,
+and the classification routes answer 403 unless `AI_PURPOSE_CLASSIFICATION_ENABLED` is on.
+Every route that calls the model answers 503 while no provider is configured, and 429 once
+the caller's daily token quota (`AI_DAILY_TOKEN_QUOTA`, when one is set) is spent.
+
+---
+
+## Configuration service
+
+```
+GET  /api/config/status            # open
+GET  /api/config/schema            # open
+POST /api/config/login             # open; the configuration password
+POST /api/config/change-password   # configuration session
+GET  /api/config/settings          # configuration session
+GET  /api/config/apply/last        # configuration session
+PUT  /api/config/settings          # configuration session, password changed
+POST /api/config/apply             # configuration session, password changed
+```
+
+The configuration page does not use HERD accounts. It has one password, taken from
+`CONFIG_ADMIN_PASSWORD` or generated and logged on its first use, and a login with it answers a
+session token good for 30 minutes on these routes only. A HERD access token does not open
+them, a superadmin's included, and a configuration session opens nothing else. While the
+password is still a generated one, saving settings and applying them answer 403 until it is
+changed. Whoever holds the password can change the sign-in method and every other setting
+on that page, so treat it as you treat the superadmin's.
 
 ---
 
@@ -1538,6 +1764,9 @@ and `exclude_initiator` (each repeatable; what started the run, one of `user`,
 `api_token`, `scheduled_apply`, `retry`, `health_poll`, `device_check`, `wiring`,
 `dynamic_instance`, `unknown`; any other value is 422), `skip`, and `limit` (default
 50, at most 500).
+
+The web UI has no page for this list, for the run detail, or for the manual execute, the
+run retry, and the re-drive below; they are API only.
 
 Auth: admin or superadmin can list with any combination of filters (including
 the unscoped form with no `reservation_id`). Non-admin callers must supply a
@@ -1590,7 +1819,8 @@ Content-Type: application/json
 }
 ```
 
-Returns HTTP 201 with the execution run result.
+Returns HTTP 201 with the execution run result. `user_id` is required by the body and not
+used: the run is recorded under the caller.
 
 Admins may execute any action. A non-admin may call this endpoint only when the action is `configure` and the caller holds an ACL `manage` grant on the target device; any other non-admin call is rejected 403 (`Admin access required`, or `Admin access or device manage grant required` when the grant is missing).
 
@@ -1616,7 +1846,7 @@ POST /api/execution/reservations/{reservation_id}/wiring/redrive-pinned-releases
 Authorization: Bearer <admin-token>
 ```
 
-For a reservation that has ended (its wiring frozen), drives once each FAILED release row (a disconnect, a VLAN leave, or a route removal) whose reason pins a broken driver package or a missing template of the row's own switch, rows no retry channel drives (issue #1199). Answers 200 with `{reservation_id, results}`, each result carrying the row's identity and an `outcome` of `released`, `superseded`, `still_failed`, or `in_progress`, and an empty list when no row qualifies; 409 when the reservation's wiring is not frozen; 503 when an inventory read fails; 401 without a token and 403 for a user. Two calls at once never drive one row twice: the second reports it `in_progress`.
+For a reservation that has ended (its wiring frozen), drives once each FAILED release row (a disconnect, a VLAN leave, or a route removal) whose reason pins a broken driver package, a missing template of the row's own switch, or a switch whose stored field data inventory withheld in part, rows no retry channel drives (issue #1199). Answers 200 with `{reservation_id, results}`, each result carrying the row's identity and an `outcome` of `released`, `superseded`, `still_failed`, or `in_progress`, and an empty list when no row qualifies; 409 when the reservation's wiring is not frozen; 503 when an inventory read fails; 401 without a token and 403 for a user. Two calls at once never drive one row twice: the second reports it `in_progress`.
 
 ### Trigger device status check (internal)
 
@@ -1634,7 +1864,8 @@ Content-Type: application/json
 Runs `login`, then `status`, then `logout` on the device and answers the status
 run's id and output with a verdict: the status run's own status and error, or
 `FAILED` with `device reported unreachable` when that run ended `SUCCESS` but its
-answer says the device is unreachable. It is an API surface for operators and
+answer says the device is unreachable. A failed `login` ends the check there: the answer
+is `FAILED` with the login run's id and error. It is an API surface for operators and
 callers holding the internal token; no HERD service calls it today, and the
 scheduled health poll runs the same sequence itself without going through it.
 
@@ -1852,10 +2083,13 @@ Content-Type: application/json
 { "device_ids": ["uuid-1", "uuid-2"] }
 ```
 
-Feeds cabling's Layer 3 routing-intent validation pass (issue #34), which needs
-each L3-carrying switch node's `connection_type` and has no acting user to
-forward. Deliberately thinner than the public `/devices/batch` above: only id,
-name, connection_type, and status, no field_data, driver, or template detail.
+For callers with no acting user to forward: cabling's Layer 3 routing-intent validation pass
+(issue #34), which needs each L3-carrying switch node's `connection_type`; cabling's reads of
+the names and types of the devices at the ends of a cable; execution's names of the switches
+in a wiring status; and execution's health scheduler, which reads the poll interval of a
+device its list does not have yet. Deliberately thinner than the public `/devices/batch`: only
+id, name, connection_type, status, and `resolved_poll_interval_seconds`, no field_data,
+driver, or template detail.
 Unknown ids are omitted from the response rather than erroring.
 
 ### Materialize a dynamic instance (internal, ADR 0004)
@@ -1899,8 +2133,9 @@ devices stay admin-managed through the endpoints above).
 ## Backend Connection Management (Admin Operations)
 
 Backend connections are physical cables or virtual links between device ports.
-They are managed by administrators and are not exposed to end-users as raw data.
-The topology canvas reflects them, but users cannot create or delete them.
+They are managed by administrators. A user reads the ones with an end on a device they can
+see, on the topology canvas and on a device's ports, but cannot create, change, or delete
+them.
 
 ### List connections
 
@@ -1978,6 +2213,12 @@ The body may also carry `sharing`, `exclusive` (the default) or `shared`; every
 connection answer carries the field. A new exclusive cable at a device that has no driver
 (a patch panel, for example) and already carries a shared cable is refused with 409.
 
+`POST /api/cabling/connections/bulk` (admin or superadmin) creates up to 200 connections in
+one request (`{"items": [...]}`) and answers 200 with a report per row: a refused row does
+not stop the others. Each row is judged by the same rules, except that a row with `sharing`
+`shared` is refused: a shared connection is created on its own. When the device-group check cannot
+be made, the whole request is refused with 503 and nothing is created.
+
 ### Remove a connection
 
 ```
@@ -2014,6 +2255,19 @@ protected ports for execution (see Manually execute a driver action).
 
 ## API Reference by Role
 
+What the cells mean:
+
+- `yes`: any caller holding the role; a note after it narrows what they get.
+- Empty: the role is refused with 403.
+- `open`: no access token is needed.
+- `internal`: service to service. Only the `X-Internal-Token` header opens the route, so
+  no role does: a missing header is refused with 401, 403, or 422 and a wrong value with
+  403 (401 at user-profile).
+
+Every route of every service is in the table, with three exceptions: the per-service
+`/version` routes, which share the last row, the generated API documents (`/docs`,
+`/redoc`, and `/openapi.json`, open), and the test-only webhook sink described below it.
+
 | Endpoint | Method | User | Admin | Superadmin |
 |---|---|:---:|:---:|:---:|
 | `/api/auth/register` | POST | open | open | open |
@@ -2035,14 +2289,14 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/auth/groups/{id}/members/{uid}` | DELETE | | yes | yes |
 | `/api/auth/groups/{id}/members/bulk` | POST | | yes | yes |
 | `/api/auth/groups/{id}/members/bulk-remove` | POST | | yes | yes |
-| `/api/auth/groups/user/{user_id}` | GET | yes | yes | yes |
-| `/api/auth/groups/users/groups` | POST | yes | yes | yes |
+| `/api/auth/groups/user/{user_id}` | GET | yes (any user's) | yes | yes |
+| `/api/auth/groups/users/groups` | POST | yes (any users') | yes | yes |
 | `/api/auth/users` | GET | | yes | yes |
-| `/api/auth/users/{id}/role` | PUT | | | yes |
+| `/api/auth/users/{id}/role` | PUT | | | yes (not their own account's or a superadmin's) |
 | `/api/auth/users/{id}/federated-identity` | PUT | | | yes |
 | `/api/auth/users/{id}/federated-identity/candidates` | GET | | | yes |
 | `/api/auth/users/{id}/activate` | POST | | yes | yes |
-| `/api/auth/users/{id}/deactivate` | POST | | yes | yes |
+| `/api/auth/users/{id}/deactivate` | POST | | yes (not their own or the superadmin) | yes (not their own or the superadmin) |
 | `/api/auth/users/{id}/profile` | PATCH | yes (own id only) | yes | yes |
 | `/api/auth/admin/federated-identities/rewrite-issuer` | POST | | | yes |
 | `/api/auth/admin/ldap-sync/status` | GET | | yes | yes |
@@ -2052,24 +2306,42 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/auth/admin/ldap-sync/run` | POST | | yes | yes |
 | `/api/auth/admin/ldap-sync/runs` | GET | | yes | yes |
 | `/api/auth/admin/ldap-sync/runs/{id}` | GET | | yes | yes |
-| `/api/inventory/templates` | GET | yes | yes | yes |
-| `/api/inventory/templates/{id}` | GET | yes | yes | yes |
+| `/api/auth/tokens` | POST | | yes (role and principal up to admin) | yes |
+| `/api/auth/tokens` | GET | | yes | yes |
+| `/api/auth/tokens/{id}` | DELETE | | yes | yes |
+| `/api/auth/tokens/exchange` | POST | open | open | open |
+| `/api/auth/internal/admins` | GET | internal | internal | internal |
+| `/api/auth/internal/users/{id}/contact` | GET | internal | internal | internal |
+| `/api/auth/internal/users/{id}/groups` | GET | internal | internal | internal |
+| `/api/inventory/templates` | GET | yes (dynamic templates only when visible) | yes | yes |
+| `/api/inventory/templates/{id}` | GET | yes (a dynamic template only when visible) | yes | yes |
 | `/api/inventory/templates` | POST | | yes | yes |
 | `/api/inventory/templates/{id}` | PUT | | yes | yes |
 | `/api/inventory/templates/{id}` | DELETE | | yes | yes |
+| `/api/inventory/templates/export` | GET | | yes | yes |
+| `/api/inventory/templates/import` | POST | | yes | yes |
+| `/api/inventory/templates/{id}/internal` | GET | internal | internal | internal |
+| `/api/inventory/templates/{id}/recipe-hold/{hypervisor_id}/internal` | GET | internal | internal | internal |
 | `/api/inventory/drivers` | GET | yes | yes | yes |
 | `/api/inventory/drivers/{id}` | GET | yes | yes | yes |
 | `/api/inventory/drivers/{id}/download` | GET | yes | yes | yes |
+| `/api/inventory/drivers/{id}/config-schema` | GET | yes | yes | yes |
 | `/api/inventory/drivers` | POST | | yes | yes |
 | `/api/inventory/drivers/{id}` | PUT | | yes | yes |
 | `/api/inventory/drivers/{id}/file` | PUT | | yes | yes |
 | `/api/inventory/drivers/{id}` | DELETE | | yes | yes |
-| `/api/inventory/devices` | GET | yes | yes | yes |
-| `/api/inventory/devices/{id}` | GET | yes | yes | yes |
-| `/api/inventory/devices/batch` | POST | yes | yes | yes |
+| `/api/inventory/devices` | GET | yes (visible devices under test only) | yes | yes |
+| `/api/inventory/devices/{id}` | GET | yes (device visible) | yes | yes |
+| `/api/inventory/devices/batch` | POST | yes (hidden devices left out) | yes | yes |
 | `/api/inventory/devices` | POST | | yes | yes |
 | `/api/inventory/devices/{id}` | PUT | | yes | yes |
 | `/api/inventory/devices/{id}` | DELETE | | yes | yes |
+| `/api/inventory/devices/export` | GET | | yes | yes |
+| `/api/inventory/devices/import` | POST | | yes | yes |
+| `/api/inventory/devices/{id}/internal` | GET | internal | internal | internal |
+| `/api/inventory/internal/devices/batch` | POST | internal | internal | internal |
+| `/api/inventory/devices/resolve-by-name` | POST | internal | internal | internal |
+| `/api/inventory/devices/health-config` | GET | internal | internal | internal |
 | `/api/inventory/devices/{id}/status` | POST | internal | internal | internal |
 | `/api/inventory/devices/status/batch` | POST | internal | internal | internal |
 | `/api/inventory/devices/internal` | POST | internal | internal | internal |
@@ -2082,10 +2354,10 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/inventory/hypervisors/{id}` | DELETE | | yes | yes |
 | `/api/inventory/hypervisors/{id}/internal` | GET | internal | internal | internal |
 | `/api/inventory/hypervisors/by-secret/{id}/internal` | GET | internal | internal | internal |
-| `/api/inventory/devices/{id}/ports` | GET | yes | yes | yes |
+| `/api/inventory/devices/{id}/ports` | GET | yes (device visible) | yes | yes |
 | `/api/inventory/devices/{id}/ports` | POST | | yes | yes |
 | `/api/inventory/devices/{id}/ports/bulk` | POST | | yes | yes |
-| `/api/inventory/ports/{id}` | GET | yes | yes | yes |
+| `/api/inventory/ports/{id}` | GET | yes (port's device visible) | yes | yes |
 | `/api/inventory/ports/{id}` | PUT | | yes | yes |
 | `/api/inventory/ports/{id}` | DELETE | | yes | yes |
 | `/api/inventory/device-groups` | GET | | yes | yes |
@@ -2098,6 +2370,7 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/inventory/device-groups/{id}/permissions/bulk` | POST | | yes | yes |
 | `/api/inventory/device-groups/{id}/permissions/bulk-remove` | POST | | yes | yes |
 | `/api/inventory/device-groups/visible-devices` | GET | yes (own `user_id` only) | yes | yes |
+| `/api/inventory/device-groups/device/{device_id}` | GET | yes (device visible) | yes | yes |
 | `/api/inventory/devices/{id}/config-versions` | GET | yes (device visible) | yes | yes |
 | `/api/inventory/devices/{id}/config-versions/diff` | GET | yes (device visible) | yes | yes |
 | `/api/inventory/devices/{id}/config-versions/{vid}` | GET | yes (device visible) | yes | yes |
@@ -2111,9 +2384,10 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/inventory/apply-jobs/{id}` | GET | yes (job's device visible) | yes | yes |
 | `/api/inventory/apply-jobs/{id}/confirm` | POST | yes (`manage` or active-reservation owner) | yes | yes |
 | `/api/inventory/apply-jobs/{id}` | DELETE | yes (job creator only) | yes | yes |
-| `/api/reservations/` | POST | yes | yes | yes |
+| `/api/reservations/` | POST | yes (visible devices only) | yes | yes |
 | `/api/reservations/` | GET | yes (own only) | own, or all with `all=true` | own, or all with `all=true` |
-| `/api/reservations/calendar` | GET | yes | yes | yes |
+| `/api/reservations/calendar` | GET | yes (reservations whose every device is visible) | yes | yes |
+| `/api/reservations/availability` | POST | yes (visible devices only) | yes | yes |
 | `/api/reservations/{id}` | GET | yes (owner only) | yes (owner only) | yes (owner only) |
 | `/api/reservations/{id}` | PATCH | yes (owner only) | any reservation, PENDING or ACTIVE; adds to another user's only devices the owner can see | any reservation, PENDING or ACTIVE; adds to another user's only devices the owner can see |
 | `/api/reservations/{id}/owner-device-access` | GET | owner only; answers only that nothing is judged | owner or admin; another regular user's reservation answers the device ids its owner can see | owner or admin; another regular user's reservation answers the device ids its owner can see |
@@ -2130,6 +2404,13 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/reservations/{id}/wiring-status` | GET | owner only, any status | owner or admin, any status | owner or admin, any status |
 | `/api/reservations/{id}/wiring/retry` | POST | owner only, not PENDING/PENDING_PROVISION | owner or admin, not PENDING/PENDING_PROVISION | owner or admin, not PENDING/PENDING_PROVISION |
 | `/api/reservations/internal/{id}/provision-result` | POST | internal | internal | internal |
+| `/api/reservations/internal/{id}` | GET | internal | internal | internal |
+| `/api/reservations/internal/active` | GET | internal | internal | internal |
+| `/api/reservations/internal/active-users` | GET | internal | internal | internal |
+| `/api/reservations/internal/held-devices` | GET | internal | internal | internal |
+| `/api/reservations/internal/by-topology/{topology_id}` | GET | internal | internal | internal |
+| `/api/reservations/internal/by-device/{device_id}` | GET | internal | internal | internal |
+| `/api/reservations/internal/names` | POST | internal | internal | internal |
 | `/api/reservations/purpose-categories` | GET | yes | yes | yes |
 | `/api/reservations/{id}/purpose-category` | PATCH | owner only, any status | owner or admin, any status | owner or admin, any status |
 | `/api/reservations/admin/purpose-review` | GET | | yes | yes |
@@ -2139,9 +2420,10 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/reservations/admin/purpose/backfill` | POST | | yes | yes |
 | `/api/reservations/reports/utilization` | GET | | yes | yes |
 | `/api/reservations/reports/utilization.csv` | GET | | yes | yes |
-| `/api/cabling/connections` | GET | yes | yes | yes |
-| `/api/cabling/connections/{id}` | GET | yes | yes | yes |
+| `/api/cabling/connections` | GET | yes (an end on a visible device; no `notes`) | yes | yes |
+| `/api/cabling/connections/{id}` | GET | yes (an end on a visible device; no `notes`) | yes | yes |
 | `/api/cabling/connections` | POST | | yes | yes |
+| `/api/cabling/connections/bulk` | POST | | yes | yes |
 | `/api/cabling/connections/{id}` | DELETE | | yes | yes |
 | `/api/cabling/connections/{id}` | PATCH | | yes | yes |
 | `/api/cabling/connections/{id}/sharing-chain` | GET | | yes | yes |
@@ -2155,25 +2437,83 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/cabling/topologies/{id}` | DELETE | creator | yes | yes |
 | `/api/cabling/topologies/export` | GET | yes | yes | yes |
 | `/api/cabling/topologies/import` | POST | create yes; update creator, per row; filtered to visible devices | yes | yes |
+| `/api/cabling/topologies/{id}/clone` | POST | yes | yes | yes |
+| `/api/cabling/topologies/{id}/versions` | GET | yes | yes | yes |
+| `/api/cabling/topologies/{id}/versions/diff` | GET | yes | yes | yes |
+| `/api/cabling/topologies/{id}/versions/{vid}` | GET | yes | yes | yes |
+| `/api/cabling/topologies/{id}/versions/{vid}/restore` | POST | creator | yes | yes |
+| `/api/cabling/templates` | GET | yes | yes | yes |
+| `/api/cabling/templates` | POST | yes | yes | yes |
+| `/api/cabling/templates/{id}` | GET | yes | yes | yes |
+| `/api/cabling/templates/{id}` | PUT | creator | yes | yes |
+| `/api/cabling/templates/{id}` | DELETE | creator | yes | yes |
+| `/api/cabling/templates/from-topology/{topology_id}` | POST | yes | yes | yes |
+| `/api/cabling/templates/{id}/instantiate` | POST | yes | yes | yes |
+| `/api/cabling/topologies/{id}/validate/internal` | POST | internal | internal | internal |
+| `/api/cabling/connections/internal` | GET | internal | internal | internal |
+| `/api/cabling/connections/internal/by-port` | GET | internal | internal | internal |
+| `/api/cabling/fabric/internal` | GET | internal | internal | internal |
 | `/api/cabling/internal/forks` | POST | internal | internal | internal |
+| `/api/cabling/internal/forks` | GET | internal | internal | internal |
+| `/api/cabling/internal/forks/devices/batch` | POST | internal | internal | internal |
+| `/api/cabling/internal/forks/{reservation_id}` | GET | internal | internal | internal |
+| `/api/cabling/internal/forks/{reservation_id}/canvas` | PUT | internal | internal | internal |
+| `/api/cabling/internal/forks/{reservation_id}/save` | POST | internal | internal | internal |
+| `/api/cabling/internal/forks/{reservation_id}/validate` | POST | internal | internal | internal |
+| `/api/cabling/internal/forks/{reservation_id}/prune-devices` | POST | internal | internal | internal |
+| `/api/cabling/internal/forks/{reservation_id}/archive` | POST | internal | internal | internal |
+| `/api/cabling/internal/forks/{reservation_id}/versions/{vid}` | GET | internal | internal | internal |
+| `/api/cabling/internal/forks/{reservation_id}/versions/{vid}/restore` | POST | internal | internal | internal |
 | `/api/cabling/internal/forks/by-device/{device_id}` | GET | internal | internal | internal |
 | `/api/cabling/internal/protected-ports` | GET | internal | internal | internal |
 | `/api/acl/grants` | GET | | yes | yes |
 | `/api/acl/grants/{id}` | GET | | yes | yes |
 | `/api/acl/grants` | POST | | yes | yes |
 | `/api/acl/grants/{id}` | DELETE | | yes | yes |
-| `/api/acl/check` | POST | yes | yes | yes |
-| `/api/acl/check/batch` | POST | yes | yes | yes |
-| `/api/acl/resources` | GET | yes | yes | yes |
+| `/api/acl/check` | POST | yes (own `user_id` only) | yes | yes |
+| `/api/acl/check/batch` | POST | yes (own `user_id` only) | yes | yes |
+| `/api/acl/resources` | GET | yes (own `user_id` only) | yes | yes |
+| `/api/acl/internal/check` | POST | internal | internal | internal |
+| `/api/secrets/secrets` | GET | yes (secrets with a `view` or `manage` grant) | yes | yes |
+| `/api/secrets/secrets/{id}` | GET | yes (`view` or `manage` grant) | yes | yes |
+| `/api/secrets/secrets/{id}/value` | GET | yes (`manage` grant) | yes | yes |
+| `/api/secrets/secrets` | POST | | yes | yes |
+| `/api/secrets/secrets/{id}` | PUT | | yes | yes |
+| `/api/secrets/secrets/{id}` | DELETE | | yes | yes |
+| `/api/secrets/keys/rotate` | POST | | yes | yes |
+| `/api/secrets/internal/secrets` | POST | internal | internal | internal |
+| `/api/secrets/internal/secrets/{id}` | DELETE | internal | internal | internal |
+| `/api/secrets/internal/secrets/{id}/value` | GET | internal | internal | internal |
+| `/api/secrets/internal/secrets/by-name/{name}/value` | GET | internal | internal | internal |
 | `/api/execution/runs` | GET | yes (owner, with `reservation_id`) | yes | yes |
 | `/api/execution/runs/{id}` | GET | | yes | yes |
 | `/api/execution/runs/{id}/commands` | GET | yes (owner of the run's reservation, device visible) | yes | yes |
 | `/api/execution/execute` | POST | yes (`configure` only, with device `manage` grant) | yes | yes |
 | `/api/execution/runs/{id}/retry` | POST | | yes | yes |
+| `/api/execution/reservations/{id}/wiring/redrive-pinned-releases` | POST | | yes | yes |
+| `/api/execution/execute/internal` | POST | internal | internal | internal |
 | `/api/execution/device-check` | POST | internal | internal | internal |
 | `/api/execution/internal/wiring/unreleased-ports` | POST | internal | internal | internal |
+| `/api/execution/internal/reservations/{id}/wiring-status` | GET | internal | internal | internal |
+| `/api/execution/internal/reservations/{id}/wiring/retry` | POST | internal | internal | internal |
+| `/api/execution/internal/dynamic-instances/live-count` | GET | internal | internal | internal |
+| `/api/execution/internal/validate-package` | POST | internal | internal | internal |
+| `/api/execution/drivers/{id}/config-schema` | GET | internal | internal | internal |
 | `/api/execution/device-health/{device_id}` | GET | yes (device visible; any other device answers as unpolled) | yes | yes |
 | `/api/execution/device-health` | GET | | yes | yes |
+| `/api/ai/status` | GET | open | open | open |
+| `/api/ai/quota` | GET | yes (own) | yes (own) | yes (own) |
+| `/api/ai/generate` | POST | yes | yes | yes |
+| `/api/ai/commit` | POST | yes (as the caller) | yes | yes |
+| `/api/ai/reservations/{id}/assistant` | POST | owner of the reservation only | owner of the reservation only | owner of the reservation only |
+| `/api/ai/reservations/{id}/assistant/stream` | POST | owner of the reservation only | owner of the reservation only | owner of the reservation only |
+| `/api/ai/classify-purpose/preview` | POST | yes (403 while the feature is off) | yes (403 while the feature is off) | yes (403 while the feature is off) |
+| `/api/ai/internal/classify-purpose` | POST | internal | internal | internal |
+| `/api/ai/templates/suggest-identity` | POST | | yes | yes |
+| `/api/ai/usage` | GET | | yes | yes |
+| `/api/ai/recipes/draft` | POST | | yes (403 while the feature is off) | yes (403 while the feature is off) |
+| `/api/ai/recipes/draft/{id}` | GET | | yes (403 while the feature is off) | yes (403 while the feature is off) |
+| `/api/ai/recipes/draft/{id}/refine` | POST | | yes (403 while the feature is off) | yes (403 while the feature is off) |
 | `/api/v1/reservations` | POST | yes (as the caller) | yes | yes |
 | `/api/v1/reservations` | GET | yes (as the caller) | yes | yes |
 | `/api/v1/reservations/{id}` | GET | yes (as the caller) | yes | yes |
@@ -2193,6 +2533,19 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/notifications/notifications/{id}` | DELETE | yes (own rows) | yes (own rows) | yes (own rows) |
 | `/api/notifications/notifications/preferences` | GET | yes (own) | yes (own) | yes (own) |
 | `/api/notifications/notifications/preferences` | PUT | yes (own) | yes (own) | yes (own) |
+| `/api/user-profile/preferences` | GET | yes (own) | yes (own) | yes (own) |
+| `/api/user-profile/preferences` | PUT | yes (own) | yes (own) | yes (own) |
+| `/api/user-profile/preferences` | PATCH | yes (own) | yes (own) | yes (own) |
+| `/api/user-profile/preferences` | DELETE | yes (own) | yes (own) | yes (own) |
+| `/api/user-profile/preferences/internal` | GET | internal | internal | internal |
+| `/api/config/status` | GET | open | open | open |
+| `/api/config/schema` | GET | open | open | open |
+| `/api/config/login` | POST | open | open | open |
+| `/api/config/change-password` | POST | configuration session | configuration session | configuration session |
+| `/api/config/settings` | GET | configuration session | configuration session | configuration session |
+| `/api/config/settings` | PUT | configuration session, password changed | configuration session, password changed | configuration session, password changed |
+| `/api/config/apply` | POST | configuration session, password changed | configuration session, password changed | configuration session, password changed |
+| `/api/config/apply/last` | GET | configuration session | configuration session | configuration session |
 | `/api/auth/health` | GET | open | open | open |
 | `/api/inventory/health` | GET | open | open | open |
 | `/api/reservations/health` | GET | open | open | open |
@@ -2200,6 +2553,11 @@ protected ports for execution (see Manually execute a driver action).
 | `/api/acl/health` | GET | open | open | open |
 | `/api/execution/health` | GET | open | open | open |
 | `/api/user-profile/health` | GET | open | open | open |
+| `/api/ai/health` | GET | open | open | open |
+| `/api/notifications/health` | GET | open | open | open |
+| `/api/v1/health` | GET | open | open | open |
+| `/api/secrets/health` | GET | open | open | open |
+| `/api/config/health` | GET | open | open | open |
 | `/api/<service>/version` | GET | open | open | open |
 
 `GET /version` (issue #846) is unauthenticated on all 12 services, exactly like `/health`,
@@ -2263,13 +2621,14 @@ the purpose review LIST does not carry it, and only the review's accept and dism
 answers do.
 `GET /api/reservations/{id}/activity` (issue #1944) answers reserved and active
 device-hours through HERD to the owner or any admin, the fork routes' rule; anyone else
-gets the 404 an unknown id gets. No field names a user or ranks devices, and no list or
-the calendar carries the figures.
+gets the 404 an unknown id gets. No field names a user or ranks devices. `GET /api/reservations/`
+puts the two totals on each row it lists as `activity`, so an admin's `all=true` list shows
+them for every user's; every other route, the calendar included, answers `activity` as null.
 A reservation's `wiring_refusal` (why an `ACTIVE` reservation has no wiring, RES-FORK-21)
 is answered with the reservation to whoever that route answers. Its owner reads it on
 the detail (`GET /{reservation_id}` answers no one else, not even an admin) and on
 their own list. An admin also reads another user's on `GET /?all=true`,
-`PATCH /{reservation_id}/purpose-category`, and the purpose review's accept and dismiss
+`PATCH /{reservation_id}`, `PATCH /{reservation_id}/purpose-category`, and the purpose review's accept and dismiss
 routes. The calendar answers it as null on every reservation the caller does not own
 unless the caller is an admin or superadmin. It names only ports on the reservation's
 own devices. Only the owner is notified of a refusal (RES-FORK-23), through their own
@@ -2335,6 +2694,32 @@ integration's own delivery worker posting to `http://integration:8000/webhooks/e
 it refuses with 403 any request carrying `X-Forwarded-For` or `X-Real-Ip`, the headers
 Traefik adds to every request it forwards, so it answers only callers inside the stack
 network; the hit count is admin or superadmin only, like the subscription routes.
+
+---
+
+## Where the web UI and the API differ
+
+The web UI offers a control the API then refuses:
+
+- The device page shows New version, Restore, and Apply under Configuration history to
+  everyone who can open the device. The service answers 403 to a user without the right
+  (see "Reservation-owner widening for device-config writes" above).
+- The topology editor opens any topology for any user, with its Save button. Only the
+  creator, an admin, or a superadmin can save (403 otherwise). Deleting is offered only to
+  them.
+- The new-template form opens at its own address (`/templates/new`) for any user, though
+  only an admin is shown the button that leads there; its Save is refused with 403.
+
+The API offers something the web UI has no control for:
+
+- activating and deactivating an account, and the three single sign-on recovery routes;
+- the execution run list and detail, the manual execute, the run retry, and the re-drive of
+  pinned releases;
+- revealing a secret's value;
+- the ACL permission checks and the list of resources a grant opens;
+- creating a topology template from a canvas, and changing one (the UI saves a topology as
+  a template, uses it, and deletes it);
+- the caller's AI token quota and the AI usage report.
 
 ---
 

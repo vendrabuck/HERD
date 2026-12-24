@@ -119,6 +119,8 @@ Device groups control which devices non-admin users can see.
 
 Each move in either list is saved at once; there is no separate Save.
 
+The button between the lists says how many items it moves (`Move 2`). Only ticked items the list shows are moved: a search that hides a ticked item unticks it, so move what you ticked before you search for the next one. The list says how many it unticked, under its search box.
+
 To restrict a user group: remove its permission from the device group, not the user from the user group.
 
 ## User groups
@@ -129,7 +131,7 @@ User groups do the opposite: they collect users so you can grant many of them ac
 - The `Not Grouped` group is seeded; new registrations auto-join. When a user is added to any other group, they're auto-removed from `Not Grouped`.
 - Admins and superadmins can CRUD groups and bulk-manage members. A bulk add that names any user id with no account adds nobody and answers 404 `Users not found: <ids>` (issue #1009).
 
-Setup is symmetrical to device groups: **Administration > User Groups > Create User Group**, a name, **Create**, then move people from "Available Users" to "Members" on the group's page; each move is saved at once.
+Setup is symmetrical to device groups: **Administration > User Groups > Create User Group**, a name, **Create**, then move people from "Available Users" to "Members" on the group's page; each move is saved at once. The move button and the search work as in the device group lists above.
 
 ## Promoting and demoting users
 
