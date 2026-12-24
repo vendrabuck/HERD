@@ -178,9 +178,11 @@ If anything during the commit fails after the topology is created:
 - Wireability check fails (an unwireable edge, or cabling could not answer): topology deleted, error surfaced.
 - Reservation create is refused: topology deleted, error surfaced.
 - Reservations could not be reached: nothing was booked, and the topology's delete is sent.
-  Cabling checks with reservations before a delete and refuses one it cannot check, so while
-  reservations is down the topology is left, and the 502 says so.
-- Reservation create gets no answer (a timeout, a dropped connection): the booking may still be
+- In each of these four, when the delete does not succeed, the error is followed by a sentence
+  that names the topology and says that it may be left (#2322). A structured refusal carries
+  it as `topology_left`. While reservations is down this is the usual answer, since cabling
+  checks with reservations before a delete and refuses one it cannot check.
+- Reservation create gets no answer (no answer within 163 seconds, or a dropped connection): the booking may still be
   running, so no delete is sent (#2260). The topology is kept, and the 502 says that the
   reservation may have been booked and to look on the Reservations page after a minute. If no
   reservation appears there, or it reads FAILED, delete the topology.
@@ -190,6 +192,10 @@ If anything during the commit fails after the topology is created:
   refused it for a reservation: the reservation was booked, and both are kept. The topology was deleted: nothing was booked.
   Anything else: the reservation may have been booked.
 - Config apply fails (per-device): **no rollback**; the topology and reservation persist, the failure is recorded in the response.
+
+The commit waits 163 seconds for the booking: 133 seconds, what the time limits of reservations' own requests add up to for a window that starts now, and 30 more (#2358). Its other requests wait 15 seconds each, and a configuration push its own time.
+
+The commit runs to its end whether or not the page is still waiting. When the page gets no answer it can use (a dropped connection, a proxy that gave up), the dialog says that the outcome is not known and to look on the Reservations and Topologies pages before you commit again (#2321).
 
 If the initial topology creation fails, nothing is rolled back. When cabling gave no answer to it, the 502 says that an empty topology with that name may be left (#2259).
 

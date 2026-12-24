@@ -42,9 +42,9 @@ _INTERNAL = "http://internal-host:8000 went away"
 _UNAPPLIED = " No device configuration was applied."
 _MAY_BE_RUNNING = (
     "The reservation may have been booked: no clear answer came from reservations, and the "
-    "booking may still be running. The topology was kept. Wait a minute, then look on the "
-    "Reservations page before you commit again; if the reservation is not there, you can "
-    "delete the topology."
+    'booking may still be running. The topology "AI proposal test" was kept. Wait a minute, '
+    "then look on the Reservations page before you commit again; if the reservation is not "
+    "there, you can delete the topology."
 )
 
 
@@ -150,8 +150,8 @@ async def test_a_booking_that_was_never_sent_is_rolled_back(caplog, error, delet
             "booked; you can commit again."
         )
         + (
-            " The new topology could not be deleted and may be left in your topologies; you "
-            "can delete it there."
+            ' The new topology "AI proposal test" could not be deleted and may be left in '
+            "your topologies; you can delete it there."
             if left
             else ""
         )
@@ -199,8 +199,8 @@ AFTER_A_500 = {
     "booked": (
         _HELD,
         "The reservation was booked, but reservations answered with an error (HTTP 500). The "
-        "reservation and its topology were kept; look for them on the Reservations page "
-        "before you commit again." + _UNAPPLIED,
+        'reservation and its topology "AI proposal test" were kept; look for them on the '
+        "Reservations page before you commit again." + _UNAPPLIED,
     ),
     "not_booked": (
         (204, None),
@@ -210,8 +210,8 @@ AFTER_A_500 = {
     "unknown": (
         (503, {"detail": "Could not verify topology is not in use"}),
         "The reservation may have been booked: reservations answered with an error (HTTP "
-        "500), and HERD could not check. A topology with this name may be left; look on the "
-        "Reservations page before you commit again." + _UNAPPLIED,
+        '500), and HERD could not check. A topology named "AI proposal test" may be left; '
+        "look on the Reservations page before you commit again." + _UNAPPLIED,
     ),
 }
 
@@ -326,7 +326,7 @@ async def test_a_topology_create_with_no_answer_is_a_worded_502(caplog, error):
             "and nothing was booked; you can commit again."
             if error in UNSENT
             else "Failed to create topology: no answer came from cabling. Nothing was booked; "
-            "an empty topology with this name may be left in your topologies."
+            'an empty topology named "AI proposal test" may be left in your topologies.'
         )
     }
     assert called == ["devices", "ports", "create"]
