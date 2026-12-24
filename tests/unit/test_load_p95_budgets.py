@@ -186,12 +186,12 @@ def test_the_failure_lines_name_the_row_its_p95_and_its_budget():
     )
 
 
-def test_a_thin_run_of_a_budgeted_row_is_said_and_counted_and_never_fails():
+def test_a_thin_run_with_one_slow_request_is_said_and_counted_and_passes():
     """Issue #2304: the nightly 51368605738 failed on 14 requests of a budgeted row, whose
-    p95 was one request's time."""
+    p95 was one request's time; their median was 23 ms."""
     thin, gone = "GET /api/reservations/", "POST /api/auth/login"
     table = _table({KEY: 250, thin: 250, gone: 1200})
-    verdict = pb.evaluate(table, {KEY: Row(80, 40), thin: Row(14, 267), gone: Row(103, 700)})
+    verdict = pb.evaluate(table, {KEY: Row(80, 40), thin: Row(14, 267, 23), gone: Row(103, 700)})
     assert not verdict.failed
     assert verdict.failure_lines() == []
     assert verdict.note_lines() == [
@@ -202,7 +202,7 @@ def test_a_thin_run_of_a_budgeted_row_is_said_and_counted_and_never_fails():
         "1 not judged (under 21 requests); 0 rows with no budget"
     )
     # A thin row beside one that recorded nothing: that one still fails the run.
-    verdict = pb.evaluate(table, {KEY: Row(80, 40), thin: Row(14, 267)})
+    verdict = pb.evaluate(table, {KEY: Row(80, 40), thin: Row(14, 267, 23)})
     assert verdict.failed
     assert [key for key, _ in verdict.no_requests] == [gone]
     assert [key for key, _, _ in verdict.not_judged] == [thin]
