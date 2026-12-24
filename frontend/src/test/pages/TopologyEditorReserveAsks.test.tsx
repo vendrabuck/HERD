@@ -638,6 +638,8 @@ describe("a person who may not save the topology (TOPO-EDIT-1, issue #2343)", ()
   it.each([
     ["holds a device still marked as proposed", { ...STORED, nodes: [...STORED.nodes, deviceNode("n-p", "d-p", { isProposal: true })] }],
     ["was emptied", { nodes: [], edges: [] }],
+    ["has a line with no path, which disables Reserve", { ...STORED, edges: [line("e-ab", "n-a", "n-b", { pathValid: false })] }],
+    ["has a line on an uncabled port, which disables Reserve", { ...STORED, edges: [line("e-ab", "n-a", "n-b", { portsCabled: false })] }],
   ])("is not told to reload when that would not help: the saved topology %s", async (_label, canvas: CanvasData) => {
     signInAs("u-other");
     const lab = serve();
@@ -648,6 +650,15 @@ describe("a person who may not save the topology (TOPO-EDIT-1, issue #2343)", ()
     await waitFor(() => expect(cloneQuestion()).not.toBeNull());
     expect(cloneQuestion()).toHaveAccessibleDescription(/then reserve the clone\.$/);
     expect(lab.sent.bookings).toEqual([]);
+  });
+
+  it("is told to reload when the only line with no path is a proposed one, which the load leaves out", async () => {
+    signInAs("u-other");
+    serve({ ...STORED, edges: [...STORED.edges, line("e-p", "n-a", "n-b", { pathValid: false, isProposal: true })] });
+    await open();
+    addDevice();
+    pressReserve();
+    expect(cloneQuestion()).toHaveAccessibleDescription(/To reserve the saved one instead, reload the page first\.$/);
   });
 
   it("reserves an unchanged canvas with no question", async () => {

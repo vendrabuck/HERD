@@ -330,6 +330,11 @@ function ChipPurpose({ purpose }: { purpose: string | null | undefined }) {
   );
 }
 
+// A line drawn red, which disables Reserve and Commit.
+function isInvalidLine(edge: Edge<LayerEdgeData>): boolean {
+  return !isAnnotationEdge(edge.data) && resolveEdgeStroke(edge.data).isInvalid;
+}
+
 function TopologyEditorInner() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -781,10 +786,7 @@ function TopologyEditorInner() {
   // BundledEdge actually render as red. Read from the canvas a save sends: a
   // line drawn to a proposed device blocks nothing until Modify (issue #2228).
   const invalidEdges = useMemo(
-    () =>
-      persistableCanvas.edges.filter(
-        (e) => !isAnnotationEdge(e.data) && resolveEdgeStroke(e.data).isInvalid,
-      ),
+    () => persistableCanvas.edges.filter(isInvalidLine),
     [persistableCanvas.edges],
   );
   const hasInvalidEdges = invalidEdges.length > 0;
@@ -1923,6 +1925,12 @@ function TopologyEditorInner() {
     const stored = canvasIsBookable() || (await saveNaming(baseRevisionRef.current));
     setReserveStep(stored ? "form" : "closed");
   };
+
+  // Whether the clone question also says to reload: not when the Reserve button's own test
+  // of a line (`isInvalidLine`) finds one in the stored canvas.
+  const reloadHelps = () =>
+    isReservableAsSaved(topology?.canvas_data) &&
+    !(topology?.canvas_data?.edges ?? []).some(isInvalidLine);
 
   // The way on for a person who may not save: a topology of their own holding this
   // canvas. Cabling's clone copies the stored canvas, so this one is saved over it.
@@ -3097,7 +3105,7 @@ function TopologyEditorInner() {
         <ReserveQuestionDialog
           open={reserveStep === "question"}
           maySave={maySaveTopology}
-          reloadHelps={reserveStep === "question" && isReservableAsSaved(topology?.canvas_data)}
+          reloadHelps={reserveStep === "question" && reloadHelps()}
           saving={updateTopology.isPending}
           onSave={handleSaveAndReserve}
           onClone={handleCloneToReserve}
