@@ -19,8 +19,9 @@ import json
 import math
 import threading
 import uuid
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from app.config import settings
 from app.database import Base, get_db
@@ -464,14 +465,26 @@ async def test_an_import_row_with_a_bad_canvas_is_rejected_and_the_rest_imports(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "device_id", [5, True, ["x"], {"id": "x"}], ids=["int", "true", "list", "object"]
+    "device_id",
+    [5, int("1" * 32), True, ["x"], {"id": "x"}, "not-a-uuid"],
+    ids=["int", "int_of_32_digits", "true", "list", "object", "not_a_uuid"],
 )
-async def test_a_resolved_device_id_that_is_not_a_string_refuses_the_import(
+async def test_a_resolved_device_id_that_is_not_a_uuid_refuses_the_import(
     client, caplog, device_id
 ):
-    """Name resolution writes inventory's answer into `data.device.id`, which the
-    shape check requires to be a string: an answer holding anything else is the
-    503 of a resolution that could not be used, and nothing is stored."""
+    """Name resolution writes inventory's answer into `data.device.id`: an answer
+    holding anything but UUID strings and nulls is the 503 of a resolution that could
+    not be used, and nothing is stored, the row that names no device included."""
+    answer = httpx.Response(
+        200,
+        json={"resolved": {"sw-ok": str(uuid.uuid4()), "sw": device_id}},
+        request=httpx.Request("POST", "http://inventory:8000/devices/resolve-by-name"),
+    )
+    inventory = MagicMock()
+    inventory.return_value.__aenter__ = AsyncMock(
+        return_value=MagicMock(post=AsyncMock(return_value=answer))
+    )
+    inventory.return_value.__aexit__ = AsyncMock(return_value=False)
     raw = json.dumps(
         [
             {
@@ -486,10 +499,7 @@ async def test_a_resolved_device_id_that_is_not_a_string_refuses_the_import(
             "app.services.bulk_service.resolve_caller_visibility",
             new=AsyncMock(return_value=None),
         ),
-        patch(
-            "app.services.bulk_service.resolve_device_names",
-            new=AsyncMock(return_value={"sw-ok": str(uuid.uuid4()), "sw": device_id}),
-        ),
+        patch("app.services.device_resolver.httpx.AsyncClient", inventory),
     ):
         resp = await _import(client, raw)
     assert resp.status_code == 503
@@ -497,7 +507,7 @@ async def test_a_resolved_device_id_that_is_not_a_string_refuses_the_import(
         "detail": "Could not resolve device names; the import was not processed. Retry the request."
     }
     assert [r.getMessage() for r in caplog.records if r.name == "app.services.bulk_service"] == [
-        "import_device_name_resolve_unusable reason=device_id_not_a_string"
+        "import_device_name_resolve_unusable reason=wrong_field"
     ]
     async with TestSessionLocal() as db:
         assert (await db.execute(select(Topology.name))).scalars().all() == []

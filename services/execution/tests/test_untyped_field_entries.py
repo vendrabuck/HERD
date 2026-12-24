@@ -37,6 +37,7 @@ from app.services.execution_service import (
     extract_password_keys,
     redact_context_for_logging,
 )
+from app.services.nats_consumer import _build_recipe_context
 
 MASK = "***REDACTED***"
 UNTYPED_VALUE = "untyped-stored-value"
@@ -316,3 +317,96 @@ def test_any_other_set_operation_matches_every_member_in_any_case():
     ):
         assert not isinstance(plain, PasswordKeys)
         assert withheld_context_keys(SPELLINGS, plain) == set(SPELLINGS)
+
+
+# Stored `sections` that do not name the template's fields (INV-TPL-34), as inventory's
+# internal template read may answer them, or a body without the key.
+UNNAMED_SECTIONS = {
+    "missing": {},
+    "null": {"sections": None},
+    "empty": {"sections": []},
+    "no fields": {"sections": [{"name": "S"}]},
+    "field without a key": {"sections": [{"name": "S", "fields": [{"type": "string"}]}]},
+    "a good section beside a bad one": {
+        "sections": [{"name": "S", "fields": [{"key": "host", "type": "string"}]}, {"name": "T"}]
+    },
+}
+
+
+@pytest.mark.parametrize("template_type", ["device", "dynamic", "port", None])
+@pytest.mark.parametrize("shape", list(UNNAMED_SECTIONS))
+def test_every_field_entry_is_withheld_when_the_template_does_not_name_its_fields(
+    shape, template_type
+):
+    """On every template type each field entry is masked in the stored input and absent
+    from the child's environment, while the driver's own context keeps every value and
+    the builder's entries are carried."""
+    field_data = {"host": "stored-host", "admin_password": "stored-pw", "mgmt": "stored-mgmt"}
+    context = build_context({"name": "d", "field_data": field_data}, uuid.uuid4(), uuid.uuid4())
+    before = dict(context)
+    template = {"template_type": template_type, **UNNAMED_SECTIONS[shape]}
+    keys = extract_password_keys(template, context)
+    assert keys == {"HERD_host", "HERD_admin_password", "HERD_mgmt"}
+    stored = redact_context_for_logging(context, keys)
+    env = context_to_env_vars(context, exclude=keys)
+    for key in field_data:
+        assert stored[f"HERD_{key}"] == MASK
+        assert f"HERD_{key.upper()}" not in env
+    assert not any("stored-" in value for value in env.values())
+    for key in context.written:
+        assert stored[key] == context[key]
+        assert key.upper() in env
+    assert dict(context) == before
+    assert {k: context[f"HERD_{k}"] for k in field_data} == field_data
+
+
+def test_a_dynamic_template_with_no_password_field_withholds_no_entry():
+    """The other direction: a template that names its fields, none of them a password."""
+    context = build_context(
+        {"name": "d", "field_data": {"host": "h", "mgmt": "m"}}, uuid.uuid4(), uuid.uuid4()
+    )
+    template = {
+        "template_type": "dynamic",
+        "sections": [{"name": "S", "fields": [{"key": "host", "type": "string"}]}],
+    }
+    assert extract_password_keys(template, context) == set()
+
+
+# Sections beside which `_build_recipe_context` reads one good field, `host`.
+SKIPPED_SECTIONS = {
+    "a section that is no object": "T",
+    "a null section": None,
+    "a section without fields": {"name": "T"},
+    "fields null": {"name": "T", "fields": None},
+    "fields an object": {"name": "T", "fields": {"key": "x"}},
+    "a field that is no object": {"name": "T", "fields": ["x", None]},
+    "a field without a key": {"name": "T", "fields": [{"default": "x"}]},
+}
+
+
+def _recipe_context(template: dict):
+    return _build_recipe_context(template, {"endpoint": "https://hv.test"}, {}, "r", "s", "u")
+
+
+@pytest.mark.parametrize("shape", list(SKIPPED_SECTIONS))
+def test_a_recipes_context_skips_a_malformed_section_or_field_and_keeps_the_good_ones(shape):
+    good = {"name": "S", "fields": [{"key": "host", "type": "string", "default": "h"}]}
+    beside = {"name": "U", "fields": [None, {"key": "cpu", "type": "number", "default": 2}]}
+    sections = [good, SKIPPED_SECTIONS[shape], beside]
+    context, _ = _recipe_context({"sections": sections})
+    assert (context["HERD_host"], context["HERD_cpu"]) == ("h", 2)
+    assert set(context) == set(context.written) | {"HERD_host", "HERD_cpu"}
+
+
+@pytest.mark.parametrize("shape", list(UNNAMED_SECTIONS))
+def test_a_recipes_context_is_built_from_a_template_that_does_not_name_its_fields(shape):
+    context, secret_keys = _recipe_context(UNNAMED_SECTIONS[shape])
+    good = {"HERD_host"} if shape == "a good section beside a bad one" else set()
+    assert set(context) == set(context.written) | good
+    assert secret_keys == set()
+
+
+@pytest.mark.parametrize("sections", [None, "text", 7, {"fields": [{"key": "x"}]}])
+def test_a_recipes_context_reads_no_field_from_sections_that_are_no_list(sections):
+    context, _ = _recipe_context({"sections": sections})
+    assert set(context) == set(context.written)

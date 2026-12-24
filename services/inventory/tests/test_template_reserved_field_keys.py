@@ -17,6 +17,7 @@ import io
 import json
 import logging
 import uuid
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -148,17 +149,20 @@ def _schema_refusal(resp) -> str:
     return item["msg"]
 
 
+_FROM_KEYS = object()
+
+
 async def _stored_template(
     client,
     template_type: str,
     keys: tuple[str, ...],
-    sections: list[dict] | None = None,
+    sections: Any = _FROM_KEYS,
     template_id: uuid.UUID | None = None,
 ) -> str:
     """A template stored with `keys` (or `sections`) as written, as one saved before
     the rule was."""
     body = await _create_body(client, template_type, keys)
-    if sections is not None:
+    if sections is not _FROM_KEYS:
         body["sections"] = sections
     row = DeviceTemplate(
         id=template_id or uuid.uuid4(),
@@ -508,15 +512,18 @@ async def test_startup_report_never_raises_on_a_database_error(caplog):
 
 
 @pytest.mark.asyncio
-async def test_a_malformed_stored_template_is_skipped_and_the_check_goes_on(client, caplog):
-    """A template whose stored sections cannot be read as sections of fields is named
-    by id with the error's class name; the templates before and after it (the check
-    reads them in id order) are still reported."""
-    stored = (
-        _sections("device_id"),
-        [{"name": "S", "fields": "not-a-list"}],
-        _sections("user_id"),
-    )
+@pytest.mark.parametrize(
+    "malformed",
+    [None, [], [{"name": "S", "fields": "not-a-list"}], ["not-a-list"]],
+    ids=["null", "empty", "fields no list", "section no object"],
+)
+async def test_a_malformed_stored_template_is_skipped_and_the_check_goes_on(
+    client, caplog, malformed
+):
+    """A template whose stored sections do not name its fields (INV-TPL-34) is named by
+    id; the templates before and after it (the check reads them in id order) are still
+    reported."""
+    stored = (_sections("device_id"), malformed, _sections("user_id"))
     ids = [
         await _stored_template(
             client, "device", (), sections=sections, template_id=uuid.UUID(int=n)
@@ -535,7 +542,8 @@ async def test_a_malformed_stored_template_is_skipped_and_the_check_goes_on(clie
     }
     [skipped] = [r for r in mine if r.action == "template_field_keys_unreadable"]
     assert skipped.getMessage() == (
-        f"Stored field key check skipped template {bad} (AttributeError)"
+        f"Stored field key check skipped template {bad} "
+        "(its stored sections do not name its fields)"
     )
     assert "not-a-list" not in caplog.text
 

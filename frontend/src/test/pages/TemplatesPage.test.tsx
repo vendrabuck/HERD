@@ -140,6 +140,35 @@ describe("TemplatesPage type filter", () => {
   });
 });
 
+describe("TemplatesPage field count", () => {
+  it("counts no field for a stored section without fields, and lists every template", () => {
+    const sections = [{ name: "S" }, { name: "T", fields: null }, ...SECTIONS];
+    mockUsePaginatedTemplates.mockReturnValue({
+      data: {
+        items: [
+          { ...DYNAMIC_TEMPLATE, sections: [{ name: "S" }] },
+          { ...DEVICE_TEMPLATE, sections },
+        ],
+        total: 2,
+        skip: 0,
+        limit: 50,
+      },
+      isLoading: false,
+      isError: false,
+    });
+    renderPage();
+    const counts = ["Ubuntu VM", "Edge Router"].map((name) => {
+      const cells = screen.getByText(name).closest("tr")!.querySelectorAll("td");
+      return Array.from(cells, (cell) => cell.textContent).filter((text) => /^\d+$/.test(text!));
+    });
+    // Each row's sections, then its fields.
+    expect(counts).toEqual([
+      ["1", "0"],
+      ["3", "1"],
+    ]);
+  });
+});
+
 describe("TemplatesPage copy", () => {
   it("copies a dynamic template with template_type, driver_id, and hypervisor_id (issue #473)", async () => {
     renderPage();

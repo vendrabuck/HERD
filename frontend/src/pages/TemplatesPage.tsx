@@ -20,7 +20,7 @@ import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
 function fieldCount(template: DeviceTemplate): number {
-  return template.sections.reduce((sum, s) => sum + s.fields.length, 0);
+  return template.sections.reduce((sum, s) => sum + (s.fields?.length ?? 0), 0);
 }
 
 function CopyIcon() {

@@ -6,7 +6,8 @@ GET /internal/users/{id}/contact. Results are cached in-process with a short
 TTL to avoid hammering auth from the consumer loop, mirroring the cache shape
 of `PreferencesClient`.
 
-A lookup failure (auth unreachable, non-200, missing user) returns None; the
+A lookup failure (auth unreachable, non-200, a body without a string email and
+username, missing user) returns None; the
 calling dispatcher logs and skips its channel without blocking the others.
 Only a 404 (unknown or deactivated user) is an answer and is cached; every
 other failure returns `Uncached(None)`, so the next event asks auth again
@@ -20,6 +21,7 @@ from dataclasses import dataclass
 import httpx
 from herd_common.internal_client import InternalTokenAuth, call_service
 from herd_common.ttl_cache import TTLCache, Uncached
+from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 
 from app.config import settings
 
@@ -95,18 +97,21 @@ class ContactClient:
             )
             return Uncached(None)
         try:
-            data = resp.json()
-            return UserContact(
-                user_id=user_id,
-                email=str(data["email"]),
-                username=str(data["username"]),
-            )
-        except (ValueError, KeyError, TypeError):
+            data = read_json_body(resp, expect=dict)
+            email, username = data.get("email"), data.get("username")
+            if not isinstance(email, str) or not isinstance(username, str):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+        except UpstreamBodyUnusable as exc:
             logger.warning(
-                "auth /internal/users/{id}/contact returned malformed JSON",
-                extra={"action": "contact_fetch_malformed", "user_id": str(user_id)},
+                "auth /internal/users/{id}/contact returned an unusable body",
+                extra={
+                    "action": "contact_fetch_malformed",
+                    "user_id": str(user_id),
+                    "reason": exc.reason,
+                },
             )
             return Uncached(None)
+        return UserContact(user_id=user_id, email=email, username=username)
 
     def invalidate(self, user_id: uuid.UUID) -> None:
         self._cache.invalidate(user_id)
