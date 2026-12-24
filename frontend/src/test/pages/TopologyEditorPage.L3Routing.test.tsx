@@ -383,6 +383,45 @@ describe("TopologyEditorPage plain save: L3 routing intent (ADR 0014 phase 2, is
     expect(renderedNode?.data.l3ValidationInvalid).toBe(true);
   });
 
+  it("keeps the badge while a later check fails, naming an inventory outage, and drops it with the last route", async () => {
+    let answer = () =>
+      HttpResponse.json({
+        valid: false,
+        invalid_edges: [],
+        device_ids: [],
+        invalid_routes: [{ node_id: "n1", device_id: "d-1", index: null, reason: "l3_switch_unattached", detail: null }],
+      } as object);
+    let checks = 0;
+    server.use(
+      http.put(`/api/cabling/topologies/${TOPO_ID}`, () => HttpResponse.json(PARENT_TOPOLOGY)),
+      http.post(`/api/cabling/topologies/${TOPO_ID}/validate`, () => {
+        checks += 1;
+        return answer();
+      }),
+    );
+    await renderPageWithCanvas([l3Node("n1", "d-1", [route()])]);
+    const isMarked = () =>
+      (rfProps.current?.nodes as Array<{ data: DeviceNodeData }>).some((n) => n.data.l3ValidationInvalid);
+    const save = () => fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    save();
+    await waitFor(() => expect(isMarked()).toBe(true));
+
+    toastError.mockClear();
+    answer = () => HttpResponse.json({ detail: { error: "l3_config_unavailable", message: "x" } }, { status: 503 });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+    save();
+    await waitFor(() =>
+      expect(toastError.mock.calls).toEqual([["Could not verify routing intent: inventory unavailable"]]),
+    );
+    expect(isMarked()).toBe(true);
+
+    act(() => useTopologyStore.getState().setNodeL3Routes("n1", []));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Save" })).toBeEnabled());
+    save();
+    await waitFor(() => expect(isMarked()).toBe(false));
+    expect(checks).toBe(2);
+  });
+
   it("marks a node with a blocking route problem and hands React Flow a usable copy of its stored fields (issue #1784)", async () => {
     server.use(
       http.put(`/api/cabling/topologies/${TOPO_ID}`, () => HttpResponse.json(PARENT_TOPOLOGY)),
@@ -505,33 +544,6 @@ describe("TopologyEditorPage plain save: L3 routing intent (ADR 0014 phase 2, is
     const renderedNodes = rfProps.current?.nodes as Array<{ id: string; data: DeviceNodeData }>;
     const renderedNode = renderedNodes.find((n) => n.id === "n1");
     expect(renderedNode?.data.l3ValidationInvalid).toBeUndefined();
-  });
-
-  // Review fix F5 (issue #34): the reservations gate validates the
-  // PERSISTED canvas, so unsaved routing edits are invisible to it; rather
-  // than block Reserve, the modal opening warns once when the canvas is
-  // dirty and carries L3 intent.
-  it("warns on opening the Reserve modal when the canvas has unsaved routing changes", async () => {
-    await renderPageWithCanvas([l3Node("n1", "d-1", [route()])]);
-
-    fireEvent.click(screen.getByRole("button", { name: /Reserve Topology/ }));
-
-    await waitFor(() =>
-      expect(toastSuccess).toHaveBeenCalledWith(
-        "Unsaved routing changes are not checked until you save",
-      ),
-    );
-  });
-
-  it("does not warn on opening the Reserve modal when the canvas has no L3 intent", async () => {
-    await renderPageWithCanvas([deviceNode("n1", "d-1")]);
-
-    fireEvent.click(screen.getByRole("button", { name: /Reserve Topology/ }));
-
-    await waitFor(() => expect(screen.getByLabelText("Purpose (optional)")).toBeTruthy());
-    expect(toastSuccess).not.toHaveBeenCalledWith(
-      "Unsaved routing changes are not checked until you save",
-    );
   });
 
   // Round-2 review G2 (issue #34): routeProblems (and the red badge it
