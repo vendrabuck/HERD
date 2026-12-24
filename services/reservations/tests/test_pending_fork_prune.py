@@ -42,7 +42,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from app.config import settings
-from app.database import Base, engine, get_db
+from app.database import AsyncSessionLocal, Base, engine, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.models.reservation import Reservation, ReservationStatus, TopologyType
@@ -302,11 +302,18 @@ async def test_wrapper_partial_clear_keeps_concurrently_added_ids():
     """Clearing after a converged prune removes only the ids that prune covered: an
     id a concurrent PATCH unioned in meanwhile survives for the sweep."""
     pruned, concurrent = uuid.uuid4(), uuid.uuid4()
-    rid = await _insert(ReservationStatus.ACTIVE, pending=[str(pruned), str(concurrent)])
+    rid = await _insert(ReservationStatus.ACTIVE, pending=[str(pruned)])
+
+    async def while_an_edit_commits(*_args, **_kwargs):
+        async with AsyncSessionLocal() as db:
+            row = await db.get(Reservation, rid)
+            row.pending_fork_prune_device_ids = [str(pruned), str(concurrent)]
+            await db.commit()
+        return _prune_resp(200, _changed_false_body())
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=GivingPermits(AsyncMock(return_value=_prune_resp(200, _changed_false_body()))),
+        new=GivingPermits(AsyncMock(side_effect=while_an_edit_commits)),
     ):
         await _prune_removed_devices_from_fork_best_effort(rid, [pruned], attempts=1)
 
@@ -734,7 +741,7 @@ async def test_non_uuid_entries_are_cleared_and_every_valid_entry_is_kept_and_pr
     entries here are a non-UUID string, a number, and a JSON null. The first
     tick's cabling is down, so what remains after it is exactly what the bad-entry
     clear left; the second tick converges and both rows leave the selection."""
-    v1, v2, v3 = (str(uuid.uuid4()) for _ in range(3))
+    v1, v2, v3 = sorted(str(uuid.uuid4()) for _ in range(3))
     mixed = await _insert(ReservationStatus.ACTIVE, pending=["not-a-uuid", v1, 7, None, v2])
     valid_only = await _insert(ReservationStatus.ACTIVE, pending=[v3])
     await _set_updated_at(mixed, NOW - timedelta(minutes=2))

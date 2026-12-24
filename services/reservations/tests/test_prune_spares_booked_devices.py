@@ -671,6 +671,69 @@ async def test_of_two_attempts_under_way_only_the_last_to_begin_clears(client, f
     assert (fork.refused_as_void, fork.drawn) == (1, {A, B, C})
 
 
+@pytest.fixture
+async def full_batch(fork):
+    """Twenty other reservations whose prune keeps failing, so every tick has a full batch
+    without the test's own. `taken` counts the calls the stand-in fork gets."""
+    others = {str(await _book(str(uuid.uuid4()), marker=[str(uuid.uuid4())])) for _ in range(20)}
+    taken = []
+
+    async def cabling(method, path, json_body=None, **_kwargs):
+        if path.split("/")[3] in others:
+            raise OSError("this fork cannot be pruned")
+        taken.append(path)
+        return await fork(method, path, json_body=json_body)
+
+    with patch(f"{SVC}._cabling_fork_call", new=cabling):
+        yield taken
+
+
+async def test_a_removal_settles_all_that_is_owed_so_no_stream_of_edits_can_hold_it_back(
+    client, fork, full_batch
+):
+    """Each edit's own attempt sends its row to the back of the rotation, so an edit before
+    every tick would keep the sweep from C for good if the attempt left C out."""
+    rid = await _book(A, B, marker=[C])
+    # The first edit's own prune fails, as C's did before it.
+    fork.how = "refused"
+    await _set_devices(client, rid, A)
+    assert (fork.drawn, await _owed(rid)) == ({A, B, C}, sorted([B, C]))
+    full_batch.clear()
+    await _run_pending_prune_reconcile()
+    assert full_batch == [], "the sweep took the row: the batch was not full"
+    fork.how = "ok"
+    fork.asked.clear()
+    new = str(uuid.uuid4())
+    await _set_devices(client, rid, A, new)
+    await _set_devices(client, rid, A)
+    assert fork.asked == [sorted([B, C, new])]
+    assert (fork.drawn, await _owed(rid)) == ({A}, SQL_NULL)
+
+
+async def test_adding_owed_devices_back_holds_the_rest_no_longer_than_there_are_some(
+    client, fork, full_batch
+):
+    """Each add sends the row to the back and tries nothing. Two devices added back, 21
+    marked rows: C is pruned within (2 + 1) * 2 ticks (RES-FORK-17)."""
+    other = str(uuid.uuid4())
+    fork.draw(other)
+    rid = await _book(A, B, other, C)
+    fork.how = "refused"
+    await _set_devices(client, rid, A)
+    fork.how = "ok"
+    held, ticks = [A], []
+    for back in (B, other, None, None, None, None):
+        if back is not None:
+            held.append(back)
+            await _set_devices(client, rid, *held)
+        full_batch.clear()
+        await _run_pending_prune_reconcile()
+        ticks.append(bool(full_batch))
+    assert (True in ticks, fork.drawn) == (True, {A, B, other})
+    assert ticks.index(True) >= 2, "the adds held nothing back: the batch was not full"
+    assert await _owed(rid) == SQL_NULL
+
+
 async def test_the_sweep_settles_a_marker_that_names_a_held_device(client, fork, caplog):
     """As a release before this one could store it."""
     rid = await _book(A, B, marker=[B])

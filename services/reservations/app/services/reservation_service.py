@@ -1612,11 +1612,14 @@ def _next_prune_stamp(stored: datetime | None) -> datetime:
 async def _begin_prune_attempt(
     reservation_id: uuid.UUID, device_ids: list[uuid.UUID]
 ) -> tuple[datetime | None, list[uuid.UUID]]:
-    """Make this the reservation's one attempt under way (RES-FORK-26). Returns its stamp
-    and which of the given devices the marker still names, both under the row lock.
+    """Make this the reservation's newest attempt (RES-FORK-26). Returns its stamp and
+    every device the marker names, both under the row lock.
 
     A device the marker no longer names was settled by another attempt or added again
-    since the caller read it. With none left there is no attempt, and nothing is written.
+    since the caller read it. With none of the given ones left there is no attempt, and
+    nothing is written. Otherwise the attempt is at the whole marker, not only at the given
+    devices: its stamp sends the row to the back of the reconciler's rotation, so what it
+    left out could wait for as long as edits go on (RES-FORK-17).
     """
     async with AsyncSessionLocal() as db:
         row = (
@@ -1630,8 +1633,7 @@ async def _begin_prune_attempt(
             )
         ).one_or_none()
         marked = _marked_device_ids(row[0]) if row is not None else set()
-        owed = [d for d in device_ids if d in marked]
-        if not owed:
+        if marked.isdisjoint(device_ids):
             return None, []
         stamp = _next_prune_stamp(row[1])
         await db.execute(
@@ -1645,7 +1647,7 @@ async def _begin_prune_attempt(
             .execution_options(synchronize_session=False)
         )
         await db.commit()
-    return stamp, owed
+    return stamp, sorted(marked)
 
 
 def _prune_stamp_stands(stored: datetime | None, stamp: datetime) -> bool:
@@ -1721,8 +1723,8 @@ async def _prune_removed_devices_from_fork(
     A device the reservation holds is never pruned (RES-FORK-26, issue #2379), however
     late the prune is carried out. The steps, in this order:
 
-    1. the attempt stamps the reservation, and leaves out a device the marker no longer
-       names (`_begin_prune_attempt`);
+    1. the attempt stamps the reservation, and takes every device the marker names; when
+       none of the given ones is among them it ends (`_begin_prune_attempt`);
     2. cabling gives a permit, which voids every earlier one (TOPO-PRUNE-5);
     3. the devices the reservation holds are read under its row lock and left out, and
        the attempt ends here when its stamp no longer stands (`_devices_due_a_prune`);
@@ -1747,8 +1749,8 @@ async def _prune_removed_devices_from_fork(
     staged all the same. A pure release builds nothing and checks no port claims, so a
     concurrent draft can no longer 409 the release (issue #462's no-outage trigger).
 
-    Returns the outcome, the ids it settles, which are the given ones less those steps 1
-    and 3 left out, and the attempt's stamp (None when step 1 left nothing to do). The
+    Returns the outcome, the ids it settles, which are the marker's less those step 3 left
+    out, and the attempt's stamp (None when step 1 left nothing to do). The
     outcome is _PRUNE_OUTCOME_CONVERGED or _PRUNE_OUTCOME_NO_FORK
     (cabling's own "no fork", `_says_no_fork`: PENDING, or Case A before lazy-create, or a
     failed activation-time fork create). A 409 is ARCHIVED-only for this endpoint and
