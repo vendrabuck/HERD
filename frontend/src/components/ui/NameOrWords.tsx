@@ -1,13 +1,18 @@
 import type { NameLabel } from "@/lib/nameLabels";
 
-interface NameOrWordsProps {
+type NameOrWordsProps = {
   label: NameLabel;
-  /** What the id is of, as the tooltip says it: `Group id <id>`. */
-  kind: string;
-  id: string;
   /** The words report a problem the reader should fix: amber, not gray. */
   warning?: boolean;
-}
+} & (
+  | {
+      /** What the id is of, as the tooltip says it: `Group id <id>`. */
+      kind: string;
+      id: string;
+    }
+  /** Words that stand for several things at once (`Deleted devices`) have no id. */
+  | { kind?: undefined; id?: undefined }
+);
 
 /**
  * A thing's name, or the fixed words that stand where it belongs (issue #2152).
@@ -20,7 +25,7 @@ export function NameOrWords({ label, kind, id, warning = false }: NameOrWordsPro
   return (
     <span
       className={`${warning ? "text-amber-600" : "text-gray-500"} font-normal`}
-      title={`${kind} id ${id}`}
+      title={id === undefined ? undefined : `${kind} id ${id}`}
     >
       {label.text}
     </span>
