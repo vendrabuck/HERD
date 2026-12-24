@@ -253,6 +253,26 @@ def _show_on(run: ExecutionRun, values: dict) -> ExecutionRun:
     return run
 
 
+async def _move_unfinished(db: AsyncSession, run_id: uuid.UUID, values: dict) -> bool:
+    """THE statement that writes a run's status: a compare-and-swap on
+    `UNFINISHED_RUN_STATUSES`, committed. False when no unfinished run has this id."""
+    moved = await db.execute(
+        update(ExecutionRun)
+        .where(ExecutionRun.id == run_id, ExecutionRun.status.in_(UNFINISHED_RUN_STATUSES))
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
+    return moved.rowcount == 1
+
+
+async def _read_stored(db: AsyncSession, run_id: uuid.UUID) -> ExecutionRun | None:
+    """The run as the database holds it now; the session is left in no transaction."""
+    stored = await db.get(ExecutionRun, run_id, populate_existing=True)
+    await end_read_transaction(db)
+    return stored
+
+
 async def update_execution_run(
     db: AsyncSession, run: ExecutionRun, status: str, **fields
 ) -> ExecutionRun:
@@ -265,17 +285,9 @@ async def update_execution_run(
     """
     run_id = run.id
     values = _run_values(status, **fields)
-    moved = await db.execute(
-        update(ExecutionRun)
-        .where(ExecutionRun.id == run_id, ExecutionRun.status.in_(UNFINISHED_RUN_STATUSES))
-        .values(**values)
-        .execution_options(synchronize_session=False)
-    )
-    await db.commit()
-    if moved.rowcount == 1:
+    if await _move_unfinished(db, run_id, values):
         return _show_on(run, values)
-    stored = await db.get(ExecutionRun, run_id, populate_existing=True)
-    await end_read_transaction(db)
+    stored = await _read_stored(db, run_id)
     if stored is None:
         raise RunRowGone(str(run_id))
     logger.warning(
@@ -1091,21 +1103,13 @@ async def _fail_run_unexpected(db: AsyncSession, run_id: uuid.UUID, exc: Excepti
     )
     try:
         await db.rollback()
-        await db.execute(
-            update(ExecutionRun)
-            .where(
-                ExecutionRun.id == run_id,
-                ExecutionRun.status.in_(UNFINISHED_RUN_STATUSES),
-            )
-            .values(
-                status="FAILED",
-                error=f"{UNEXPECTED_FAILURE_PREFIX}: {type(exc).__name__}",
-                completed_at=datetime.now(timezone.utc),
-            )
+        values = _run_values(
+            "FAILED",
+            error=f"{UNEXPECTED_FAILURE_PREFIX}: {type(exc).__name__}",
+            completed_at=datetime.now(timezone.utc),
         )
-        await db.commit()
-        run = await db.get(ExecutionRun, run_id, populate_existing=True)
-        await end_read_transaction(db)
+        await _move_unfinished(db, run_id, values)
+        run = await _read_stored(db, run_id)
     except Exception:
         logger.exception("Could not record run %s as FAILED", run_id)
         raise exc
