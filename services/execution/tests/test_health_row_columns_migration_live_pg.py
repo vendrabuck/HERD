@@ -2,9 +2,9 @@
 `failure_reported` to `device_health_status` (issues #2276 and #2329, OPS-POLL-5,
 OPS-POLL-11), on a table that already holds rows.
 
-In a scratch schema of its own, created and committed for the test and dropped after, so
-no service, relay, or poller reads a row of it. Its tables are built from the models and
-the health table is cut back to the 0030 shape, with a row of each kind an upgrade meets:
+In a scratch schema of its own (`herd_common.pg_live_suite.scratch_schema`), so no
+service, relay, or poller reads a row of it. Its tables are built from the models and the
+health table is cut back to the 0030 shape, with a row of each kind an upgrade meets:
 
 - the upgrade leaves both columns NULL on every existing row and changes no other
   column; a row inserted after it without naming them gets NULL and false;
@@ -29,7 +29,7 @@ from alembic.operations import Operations
 from app.config import settings
 from app.database import Base
 from app.models.outbox import OutboxEvent
-from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -47,7 +47,6 @@ def _fail_when_pg_live_cannot_run():
         pytest.fail(_PG.failure)
 
 
-EXECUTION_SCHEMA = "execution"
 _VERSIONS = Path(__file__).resolve().parent.parent / "migrations" / "versions"
 OLD_COLUMNS = (
     "device_id, last_polled_at, last_status, last_run_id, consecutive_failures, "
@@ -110,51 +109,44 @@ async def _insert(engine, failures: int, status: str) -> uuid.UUID:
 async def test_the_upgrade_keeps_what_was_reported_and_round_trips(monkeypatch):
     monkeypatch.setattr(settings, "health_poll_max_consecutive_failures", 3)
     monkeypatch.setattr(settings, "health_poll_notify_enabled", True)
-    scratch = f"health_columns_{uuid.uuid4().hex[:12]}"
-    execution = _engine(EXECUTION_SCHEMA)
-    await assert_connected_schema(execution, EXECUTION_SCHEMA)
-    async with execution.begin() as conn:
-        await conn.execute(text(f'CREATE SCHEMA "{scratch}"'))
-    engine = _engine(scratch)
-    try:
-        await assert_connected_schema(engine, scratch)
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-        await _run(engine, REPORTED.downgrade, CLAIMED.downgrade)
-        never = await _insert(engine, 0, "UNKNOWN")
-        healthy = await _insert(engine, 0, "HEALTHY")
-        short = await _insert(engine, 2, "UNREACHABLE")
-        reported = await _insert(engine, 5, "UNREACHABLE")
-        before = await _read(engine, OLD_COLUMNS)
+    async with scratch_schema(PG_DSN, Base.metadata, "health_columns") as schema:
+        engine = _engine(schema)
+        try:
+            await assert_connected_schema(engine, schema)
+            await _run(engine, REPORTED.downgrade, CLAIMED.downgrade)
+            never = await _insert(engine, 0, "UNKNOWN")
+            healthy = await _insert(engine, 0, "HEALTHY")
+            short = await _insert(engine, 2, "UNREACHABLE")
+            reported = await _insert(engine, 5, "UNREACHABLE")
+            before = await _read(engine, OLD_COLUMNS)
 
-        await _run(engine, CLAIMED.upgrade, REPORTED.upgrade)
-        assert await _read(engine, OLD_COLUMNS) == before
-        assert await _read(engine, "claimed_until, failure_reported") == [(None, None)] * 4
-        added = await _insert(engine, 0, "UNKNOWN")
-        claims = dict(await _read(engine, "device_id, claimed_until"))
-        assert set(claims.values()) == {None}
-        flags = dict(await _read(engine, "device_id, failure_reported"))
-        assert flags == {added: False, never: None, healthy: None, short: None, reported: None}
+            await _run(engine, CLAIMED.upgrade, REPORTED.upgrade)
+            assert await _read(engine, OLD_COLUMNS) == before
+            assert await _read(engine, "claimed_until, failure_reported") == [(None, None)] * 4
+            added = await _insert(engine, 0, "UNKNOWN")
+            claims = dict(await _read(engine, "device_id, claimed_until"))
+            assert set(claims.values()) == {None}
+            flags = dict(await _read(engine, "device_id, failure_reported"))
+            assert flags == {added: False, never: None, healthy: None, short: None, reported: None}
 
-        sf = async_sessionmaker(engine, expire_on_commit=False)
-        poller = Poller(sf, [])
-        for device_id in (never, healthy, short, reported, added):
-            await poller.module.fire_poll(sf, device_id, 60)
-        async with sf() as db:
-            events = (await db.execute(select(OutboxEvent))).scalars().all()
-        assert [(e.payload["device_id"], e.payload["transition_kind"]) for e in events] == [
-            (str(reported), "recovery")
-        ]
-        assert {flag for _, flag in await _read(engine, "device_id, failure_reported")} == {False}
+            sf = async_sessionmaker(engine, expire_on_commit=False)
+            poller = Poller(sf, [])
+            for device_id in (never, healthy, short, reported, added):
+                await poller.module.fire_poll(sf, device_id, 60)
+            async with sf() as db:
+                events = (await db.execute(select(OutboxEvent))).scalars().all()
+            assert [(e.payload["device_id"], e.payload["transition_kind"]) for e in events] == [
+                (str(reported), "recovery")
+            ]
+            assert {flag for _, flag in await _read(engine, "device_id, failure_reported")} == {
+                False
+            }
 
-        after = await _read(engine, OLD_COLUMNS)
-        await _run(engine, REPORTED.downgrade, CLAIMED.downgrade)
-        assert await _read(engine, OLD_COLUMNS) == after
-        assert len((await _read(engine, "*"))[0]) == len(OLD_COLUMNS.split(","))
-        await _run(engine, CLAIMED.upgrade, REPORTED.upgrade)
-        assert await _read(engine, "claimed_until, failure_reported") == [(None, None)] * 5
-    finally:
-        await engine.dispose()
-        async with execution.begin() as conn:
-            await conn.execute(text(f'DROP SCHEMA IF EXISTS "{scratch}" CASCADE'))
-        await execution.dispose()
+            after = await _read(engine, OLD_COLUMNS)
+            await _run(engine, REPORTED.downgrade, CLAIMED.downgrade)
+            assert await _read(engine, OLD_COLUMNS) == after
+            assert len((await _read(engine, "*"))[0]) == len(OLD_COLUMNS.split(","))
+            await _run(engine, CLAIMED.upgrade, REPORTED.upgrade)
+            assert await _read(engine, "claimed_until, failure_reported") == [(None, None)] * 5
+        finally:
+            await engine.dispose()

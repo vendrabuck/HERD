@@ -19,10 +19,9 @@ UPDATE. Here, on Postgres:
   - more rows than one chunk.
 
 Used ledger (issue #819 and docs/specs/TESTING.md): every test runs in a scratch schema
-of its own, created and committed for the test and dropped after, whose tables are built
-from the models, so no service, relay, or poller reads a row of it. It already holds
-other devices' rows, registered and not, near, claimed, and in backoff, asserted
-unchanged. The pollers' clock is the test's, and no sleep decides an outcome;
+of its own (`herd_common.pg_live_suite.scratch_schema`), so no service, relay, or poller
+reads a row of it. It already holds other devices' rows, registered and not, near,
+claimed, and in backoff, asserted unchanged. The pollers' clock is the test's, and no sleep decides an outcome;
 WAIT_SECONDS only bounds a wait that would otherwise never end.
 
 Env contract identical to the other execution live-pg suites (HERD_TEST_PG_DSN,
@@ -43,7 +42,7 @@ from app.config import settings
 from app.database import Base
 from app.models.device_health_status import DeviceHealthStatus
 from app.services.health_scheduler import CLAIM_WINDOW, TIER_IN_USE
-from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.sql.dml import Update
@@ -63,7 +62,6 @@ def _fail_when_pg_live_cannot_run():
         pytest.fail(_PG.failure)
 
 
-EXECUTION_SCHEMA = "execution"
 WAIT_SECONDS = 30.0
 REFRESH = timedelta(seconds=300)
 DAY = timedelta(seconds=DAY_SECONDS)
@@ -135,17 +133,10 @@ def _booking(device_id: uuid.UUID, **values):
 
 @pytest.fixture
 async def world(monkeypatch):
-    schema = f"shortened_{uuid.uuid4().hex[:12]}"
-    execution = _engine(EXECUTION_SCHEMA)
-    await assert_connected_schema(execution, EXECUTION_SCHEMA)
-    async with execution.begin() as conn:
-        await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
     inventory = FakeInventory()
-    world = _World(schema, inventory)
-    try:
+    async with scratch_schema(PG_DSN, Base.metadata, "shortened") as schema:
+        world = _World(schema, inventory)
         await assert_connected_schema(world.engine, schema)
-        async with world.engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
         inventory.patch(monkeypatch)
         monkeypatch.setattr(settings, "internal_api_token", TOKEN)
         monkeypatch.setattr(settings, "health_poll_registry_refresh_seconds", REFRESH.seconds)
@@ -158,14 +149,12 @@ async def world(monkeypatch):
         await world.add(START + timedelta(seconds=250), interval=60, consecutive_failures=5)
         await world.add(START + REFRESH, interval=None)
         before = await world.rows()
-        yield world
-        rows = await world.rows()
-        assert {d: rows.get(d) for d in before} == before
-    finally:
-        await world.engine.dispose()
-        async with execution.begin() as conn:
-            await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
-        await execution.dispose()
+        try:
+            yield world
+            rows = await world.rows()
+            assert {d: rows.get(d) for d in before} == before
+        finally:
+            await world.engine.dispose()
 
 
 @pytest.mark.parametrize("pulls", [True, False], ids=["moves_the_poll", "keeps_the_time"])
