@@ -9,6 +9,7 @@ from herd_common.auth import caller_id as _caller_id
 from herd_common.auth import log_unusable_key, make_auth_dependencies
 from herd_common.internal_client import ForwardedAuth, call_service
 from herd_common.jwt_codec import decode_access_token
+from herd_common.upstream_body import UpstreamBodyUnusable
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -21,6 +22,7 @@ from app.schemas.notification import (
 )
 from app.schemas.preferences import NotificationPreferences, NotificationPreferencesUpdate
 from app.services import notification_service
+from app.services.preferences_client import get_preferences_client, read_stored_preferences
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +65,8 @@ def get_bearer_credentials(
 router = APIRouter(tags=["notifications"])
 
 PREFERENCES_TOO_LARGE_DETAIL = "The merged notification preferences are too large to store"
+# A 200 from user-profile whose body cannot be used (INTEG-PREFS-3, issue #2256).
+PREFERENCES_UNREADABLE_DETAIL = "user-profile answer could not be read"
 
 
 def _forwarded_auth(credentials: HTTPAuthorizationCredentials) -> ForwardedAuth:
@@ -169,8 +173,6 @@ async def put_preferences(
     if resp.status_code >= 400:
         raise HTTPException(status_code=503, detail=f"user-profile error: {resp.status_code}")
 
-    from app.services.preferences_client import get_preferences_client
-
     get_preferences_client().invalidate(_caller_id(payload))
     return merged
 
@@ -192,6 +194,12 @@ async def _fetch_prefs_via_jwt(
 
     if resp.status_code >= 400:
         raise HTTPException(status_code=503, detail=f"user-profile error: {resp.status_code}")
-    body = resp.json()
-    stored = (body.get("extras") or {}).get("notifications")
-    return NotificationPreferences.with_defaults(stored)
+    try:
+        return read_stored_preferences(resp)
+    except UpstreamBodyUnusable as exc:
+        logger.warning(
+            "user-profile answered the preferences read with an unusable body (%s)",
+            exc.reason,
+            extra={"action": "prefs_read_malformed", "reason": exc.reason},
+        )
+        raise HTTPException(status_code=503, detail=PREFERENCES_UNREADABLE_DETAIL) from None

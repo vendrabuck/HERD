@@ -1,0 +1,1 @@
+- Fixed: An AI commit whose topology create gets no answer from cabling answers a worded 502 instead of a 500. It says that nothing was created when the request was never sent, and that an empty topology with that name may be left when it may have been (AI-COMMIT-8, #2259).
