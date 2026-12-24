@@ -1943,9 +1943,17 @@ def _asleep_in(pid: int) -> dict[str, str]:
     return threads if asleep else {}
 
 
+def _ended(pid: int) -> bool:
+    try:
+        return _process_state(pid)[0] in ("Z", "X")
+    except OSError:
+        return True
+
+
 def _see_signal_handled(pid: int, send: Callable[[], None], what: str) -> None:
     """Calls `send`, which leads to a signal the process has a handler for, and waits
-    until the handler has run. The process must sleep where nothing but a signal wakes it
+    until the handler has run, or until the process has ended (a defect the caller's own
+    assertions then name). The process must sleep where nothing but a signal wakes it
     until the test lets it go on (a shell in `wait` on a held step, the runner in `wait` on
     the gate or in its drain), so its count of voluntary context switches rising, and
     every thread asleep again where it was, is the handler run to its end; a handler that
@@ -1959,7 +1967,10 @@ def _see_signal_handled(pid: int, send: Callable[[], None], what: str) -> None:
     wait_until(asleep, f"process {pid} to sleep before the signal: {what}")
     switches = _process_state(pid)[1]
     send()
-    wait_until(lambda: _asleep_in(pid) == before and _process_state(pid)[1] > switches, what)
+    wait_until(
+        lambda: _ended(pid) or (_asleep_in(pid) == before and _process_state(pid)[1] > switches),
+        what,
+    )
 
 
 @contextlib.contextmanager
@@ -5999,7 +6010,9 @@ def test_a_failing_suite_fails_the_phase_by_name_and_loses_no_other_suite_s_outp
 def test_a_hung_suite_fails_the_phase_by_name_at_its_bound(processes, shell):
     # One suite never ends; with the bound at one second the script stops it, names it,
     # and its target fails with 124 while the others finish and print. Only the hung suite
-    # keeps that second: the others finish however long the host takes to run them.
+    # keeps that second: the others finish however long the host takes to run them. Its
+    # second runs from its start, so on a slow host it can end before the hung suite has
+    # printed its session's header; the summary's note on it is due only when it had.
     run = _GatePhase(
         processes,
         shell,
@@ -6015,9 +6028,14 @@ def test_a_hung_suite_fails_the_phase_by_name_at_its_bound(processes, shell):
     )
     assert sorted(run.suites("end")) == sorted(_SUITES - {"services/execution"})
     assert not _marked_processes(processes.token)
+    # The others ran under the bound `_ONE_BOUND` gives them, or the race is back.
+    others = [s for s in run.steps() if s.startswith("parent ") and "--seconds 1800 " in s]
+    assert sorted(s.split(" ", 2)[1] for s in others) == sorted(_SUITES - {"services/execution"})
     lines = _phase_summary(text).splitlines()
     assert lines[2].startswith("Failing target: coverage-execution (Makefile:"), lines
-    assert "1 pytest session(s) with no result line" in counts_and_notes("\n".join(lines), _BACKEND)
+    if run.suites("hold"):
+        noted = counts_and_notes("\n".join(lines), _BACKEND)
+        assert "1 pytest session(s) with no result line" in noted
 
 
 @_needs_make
