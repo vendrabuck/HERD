@@ -1981,14 +1981,18 @@ in section 5 (`services/acl/app/routers/grants.py`).
 - **IAM-ACL-9.** The user's groups come from auth's `GET /groups/user/{user_id}` with the
   caller's own token. A 401 from auth (the caller's account is inactive or gone, or its
   token refused) counts as no groups. When auth did not answer (a transport error, any
-  other status than 200, or a body that is not a list of objects with a UUID `id`), the
+  other status than 200, or a 200 whose body cannot be used), the
   check, the batch check, and the resource list answer 503 `Could not read the user's
   groups, so the permission was not checked. Retry the request.`, never "not allowed" and
-  never a yes (issue #2254); before, they answered as for a user in no group. Every
+  never a yes (issue #2254); before, they answered as for a user in no group. A body is
+  usable only when it is a JSON list of objects each with a UUID `id` in the canonical
+  spelling: one that is not JSON, is nested too deep, is of another type, or holds one
+  group without such an id (a number, null) leaves the groups not known, and is logged by
+  the reader's fixed reason, never its text (issue #2256). Every
   caller in HERD reads a status other than 200 as no grant (IAM-HELPER-1, and secrets'
   read of the resource list), so what those callers allow did not change. \
   Enforced in: `services/acl/app/services/auth_client.py` (`fetch_user_groups`, `_read_groups`, `GroupsUnavailable`, `groups_unavailable`, `GROUPS_UNAVAILABLE_DETAIL`); `services/acl/app/routers/grants.py` (`_groups_of`); `services/acl/app/services/grant_service.py` (`check_permission`); `services/common/herd_common/internal_client.py` (`call_service`, `internal_client_lifespan`) \
-  Pinned by: `services/acl/tests/test_auth_client.py` (`test_an_account_auth_refuses_has_no_groups`, `test_any_other_status_is_not_an_answer`, `test_a_transport_failure_is_not_an_answer`, `test_a_body_that_cannot_be_read_is_not_an_answer`); `services/acl/tests/test_internal.py` (`test_a_route_that_cannot_read_the_groups_answers_503`, `test_an_account_auth_refuses_is_a_real_no`, `test_the_groups_auth_names_decide`); `services/acl/tests/test_grants.py` (`test_check_fetch_user_groups_returns_empty_allows_false`)
+  Pinned by: `services/acl/tests/test_auth_client.py` (`test_an_account_auth_refuses_has_no_groups`, `test_any_other_status_is_not_an_answer`, `test_a_transport_failure_is_not_an_answer`, `test_a_body_that_cannot_be_read_is_not_an_answer`); `services/acl/tests/test_auth_answers_that_cannot_be_used.py` (`test_a_body_that_cannot_be_used_is_not_known`, `test_every_route_answers_503_on_such_a_body`, `test_the_same_grant_is_answered_from_a_usable_body`); `services/acl/tests/test_internal.py` (`test_a_route_that_cannot_read_the_groups_answers_503`, `test_an_account_auth_refuses_is_a_real_no`, `test_the_groups_auth_names_decide`); `services/acl/tests/test_grants.py` (`test_check_fetch_user_groups_returns_empty_allows_false`)
 - **IAM-ACL-10.** A batch check takes at most 500 resource ids and answers a result for
   every id, keyed by its string form; each id is allowed exactly when a check of that id
   would be (IAM-ACL-7), and it reads the grants of the asked-for ids only. \
@@ -2006,12 +2010,12 @@ in section 5 (`services/acl/app/routers/grants.py`).
   Pinned by: `services/acl/tests/test_grant_service_unit.py` (`test_get_accessible_resources_deduplicates`); `services/acl/tests/test_grant_query_predicates.py` (`test_accessible_resources_leave_out_a_row_one_column_away`, `test_accessible_resources_count_a_manage_grant_for_view_and_manage_only`, `test_resources_route_leaves_out_a_row_one_column_away`, `test_resources_route_counts_a_manage_grant_for_view_and_manage_only`); `services/acl/tests/test_permission_and_type_values.py` (`test_each_route_answers_each_accepted_value_through_its_grant`, `test_each_route_refuses_a_permission_outside_the_set`, `test_each_route_refuses_a_resource_type_outside_the_set`, `test_each_route_refuses_both_values_with_one_item_each`); `tests/integration/test_acl_flow.py` (`test_resource_list_refuses_a_value_the_check_refuses`)
 - **IAM-ACL-12.** The internal check evaluates the same way but resolves groups through
   auth's internal groups route, which answers 404 for an unknown or inactive account:
-  no groups, so `allowed` is false. When auth did not answer (IAM-ACL-9), or no internal
-  token is configured, it answers a 503 (IAM-ACL-9's, or IAM-INTERNAL-2's), so its caller,
+  no groups, so `allowed` is false. When auth did not answer, a body IAM-ACL-9 cannot use
+  included, or no internal token is configured, it answers a 503 (IAM-ACL-9's, or IAM-INTERNAL-2's), so its caller,
   inventory's apply scheduler, can tell "not authorized" from "not known" (issue #2254;
   CFG-AUTH-7 in [device-configuration.md](device-configuration.md)). \
   Enforced in: `services/acl/app/routers/internal.py` (`check_permission_internal`); `services/acl/app/services/auth_client.py` (`fetch_user_groups_internal`, `_read_groups`); `services/common/herd_common/internal_client.py` (`call_service`, `internal_client_lifespan`) \
-  Pinned by: `services/acl/tests/test_internal.py` (`test_internal_check_allowed`, `test_internal_check_denied_no_grant`, `test_a_route_that_cannot_read_the_groups_answers_503`, `test_an_account_auth_refuses_is_a_real_no`, `test_the_groups_auth_names_decide`, `test_internal_check_503_when_token_not_configured`); `services/acl/tests/test_grant_query_predicates.py` (`test_check_routes_refuse_a_row_one_column_away`, `test_check_routes_answer_only_the_matching_row`); `services/acl/tests/test_auth_client.py` (`test_an_account_auth_refuses_has_no_groups`, `test_any_other_status_is_not_an_answer`, `test_a_transport_failure_is_not_an_answer`, `test_a_body_that_cannot_be_read_is_not_an_answer`, `test_fetch_user_groups_internal_without_a_token_asks_nobody`); `tests/integration/test_config_apply_flow.py` (`test_a_scheduled_apply_follows_its_creators_grant_at_the_due_time`)
+  Pinned by: `services/acl/tests/test_internal.py` (`test_internal_check_allowed`, `test_internal_check_denied_no_grant`, `test_a_route_that_cannot_read_the_groups_answers_503`, `test_an_account_auth_refuses_is_a_real_no`, `test_the_groups_auth_names_decide`, `test_internal_check_503_when_token_not_configured`); `services/acl/tests/test_grant_query_predicates.py` (`test_check_routes_refuse_a_row_one_column_away`, `test_check_routes_answer_only_the_matching_row`); `services/acl/tests/test_auth_client.py` (`test_an_account_auth_refuses_has_no_groups`, `test_any_other_status_is_not_an_answer`, `test_a_transport_failure_is_not_an_answer`, `test_a_body_that_cannot_be_read_is_not_an_answer`, `test_fetch_user_groups_internal_without_a_token_asks_nobody`); `services/acl/tests/test_auth_answers_that_cannot_be_used.py` (`test_a_body_that_cannot_be_used_is_not_known`, `test_every_route_answers_503_on_such_a_body`); `tests/integration/test_config_apply_flow.py` (`test_a_scheduled_apply_follows_its_creators_grant_at_the_due_time`)
 - **IAM-ACL-13.** Deleting a grant takes effect on the next check. \
   Enforced in: `services/acl/app/services/grant_service.py` (`delete_grant`) \
   Pinned by: `services/acl/tests/test_grants.py` (`test_delete_grant_then_check_denied`); `tests/integration/test_acl_flow.py` (`test_delete_grant_denies_access`)
@@ -3235,8 +3239,8 @@ Calls into this area are in section 7 and the forwarded-JWT group routes noted u
 | Out (auth) | LDAP directory | search and bind at login | password check, identity | Fail closed: 401 when the directory refuses the login (IAM-LDAP-5), 503 when it cannot be asked (IAM-LDAP-12) |
 | Out (auth) | LDAP directory | base search of the group DN | mapping validation | Fail closed: 503 when it cannot be asked, 422 when it proves absence (IAM-MAP-3) |
 | Out (auth) | LDAP directory | group fetch, member resolution, paged email enumeration | sync and sweep | Fail closed per group (IAM-SYNC-2) and for the whole sweep (IAM-SWEEP-5); the run ends `partial` |
-| Out (acl) | auth | `GET /groups/user/{user_id}` (caller's JWT, `AUTH_TIMEOUT_SECONDS`, 10 s by default) | group set for a check | 503, never a yes; a 401 from auth is no groups (IAM-ACL-9) |
-| Out (acl) | auth | `GET /internal/users/{user_id}/groups` (internal token, `AUTH_TIMEOUT_SECONDS`, 10 s by default) | group set for the internal check | 503, never a yes; a 404 from auth is no groups (IAM-ACL-12) |
+| Out (acl) | auth | `GET /groups/user/{user_id}` (caller's JWT, `AUTH_TIMEOUT_SECONDS`, 10 s by default) | group set for a check | 503, never a yes, an unusable 200 included; a 401 from auth is no groups (IAM-ACL-9) |
+| Out (acl) | auth | `GET /internal/users/{user_id}/groups` (internal token, `AUTH_TIMEOUT_SECONDS`, 10 s by default) | group set for the internal check | 503, never a yes, an unusable 200 included; a 404 from auth is no groups (IAM-ACL-12) |
 | Out (`herd_common`) | acl | `POST /check` (caller's JWT, 5 s) | explicit grant | Fail closed: false (IAM-HELPER-1) |
 | Out (`herd_common`) | acl | `POST /internal/check` (internal token, 5 s) | explicit grant without a user token | Not known: raised to the caller unless reservations says yes (IAM-HELPER-4) |
 | Out (`herd_common`) | reservations | `GET /internal/active` (internal token, 5 s) | reservation-owner pass | Fail closed: false (IAM-HELPER-3); in the no-user variant not known (IAM-HELPER-4) |

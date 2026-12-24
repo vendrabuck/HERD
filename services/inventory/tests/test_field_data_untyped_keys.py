@@ -379,13 +379,13 @@ async def test_admin_and_internal_reads_return_every_stored_value_in_clear():
     assert internal == {"dev": _stored(DEVICE_KEYS), "inst": _stored(DYNAMIC_KEYS)}
 
 
-def test_a_row_with_no_template_masks_every_non_empty_value():
-    assert field_redaction.redact_row_field_data(None, {"a": "x", "b": "", "c": None}) == {
-        "a": MASK,
-        "b": "",
-        "c": None,
-    }
-    assert field_redaction.redact_row_field_data(None, None) == {}
+def test_a_row_with_no_template_is_answered_with_no_value():
+    """INV-RED-6: with no template nothing says which key is a password field's."""
+    assert field_redaction.redact_row_field_data(None, {"a": "x", "b": "", "c": None}) == (
+        {},
+        True,
+    )
+    assert field_redaction.redact_row_field_data(None, None) == ({}, False)
 
 
 @pytest.mark.asyncio
@@ -905,11 +905,10 @@ def test_a_recipe_attribute_either_fold_joins_to_a_password_key_is_masked(case):
         sections=[{"name": "S", "fields": [{"key": field, "label": "P", "type": "password"}]}],
     )
     stored = {field: "1234", spelling: "5678", "mgmt": "10.0.0.9"}
-    assert field_redaction.redact_row_field_data(template, stored) == {
-        field: MASK,
-        spelling: MASK,
-        "mgmt": "10.0.0.9",
-    }
+    assert field_redaction.redact_row_field_data(template, stored) == (
+        {field: MASK, spelling: MASK, "mgmt": "10.0.0.9"},
+        False,
+    )
 
 
 @pytest.mark.parametrize("field_type", [None, "secret", "password"])
@@ -923,10 +922,10 @@ def test_a_field_whose_type_is_missing_or_unknown_is_masked_like_a_password(fiel
             {"name": "S", "fields": [field, {"key": "host", "label": "H", "type": "string"}]}
         ],
     )
-    assert field_redaction.redact_row_field_data(template, {"token": "v", "host": "h"}) == {
-        "token": MASK,
-        "host": "h",
-    }
+    assert field_redaction.redact_row_field_data(template, {"token": "v", "host": "h"}) == (
+        {"token": MASK, "host": "h"},
+        False,
+    )
 
 
 def test_the_known_non_password_types_are_the_template_schemas_other_types():
