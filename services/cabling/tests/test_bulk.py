@@ -45,7 +45,7 @@ from app.services.bulk_service import (
 )
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete, select
+from sqlalchemy import delete, event, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from tests import _topology_round_trip as lab
@@ -2532,6 +2532,7 @@ _ROW_TABLE = [
     ("name_own_blank", [(" ", "one"), ("  ", "one")], "one", (None, "  "), 1, None),
     ("name_admin", [_L2], "admin", (None, "Lab"), 0, None),
     ("name_own_beside_anothers", [_L2, _L1], "one", (None, "Lab"), 1, _ambiguous("Lab")),
+    ("name_own_beside_three", [_L2, _L2, _L2, _L1], "one", (None, "Lab"), 3, _ambiguous("Lab")),
     ("name_two_own", [_L1, _L1], "one", (None, "Lab"), _ambiguous("Lab"), None),
     ("name_admin_two_owners", [_L1, _L2], "admin", (None, "Lab"), _ambiguous("Lab"), None),
     ("name_anothers", [_L2], "one", (None, "Lab"), NOT_OWNED_REASON, None),
@@ -2624,6 +2625,14 @@ _SAME_ID = (
 _OTHER_UNKNOWN_ID = str(uuid.uuid4())
 
 
+def _loose_lines(name):
+    return (
+        f"other lines of this file are also named {name!r} and have no valid topology_id, so "
+        "they may belong to this topology; give every line the topology_id of its topology, or "
+        "another name"
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fmt", ["json", "csv"])
 @pytest.mark.parametrize(
@@ -2633,11 +2642,17 @@ _OTHER_UNKNOWN_ID = str(uuid.uuid4())
         ([("OWN", "Lab"), ("own", "Copy")], [_SAME_ID, _SAME_ID]),
         ([("own", "Lab"), (None, "Lab")], ["update", _same_name("Lab")]),
         ([(None, "Lab"), ("own", "Lab")], [_same_name("Lab"), "update"]),
+        (
+            [("own", "Lab"), ("own", "Copy"), (None, "Lab")],
+            [_SAME_ID, _SAME_ID, _same_name("Lab")],
+        ),
         ([("own", "Lab"), (_UNKNOWN_ID, "Lab")], ["update", _taken("Lab")]),
         ([(None, "New"), (_UNKNOWN_ID, "New")], [_same_name("New"), "create"]),
         ([(_UNKNOWN_ID, "New"), (_OTHER_UNKNOWN_ID, "New")], ["create", "create"]),
         ([(_UNKNOWN_ID, "New"), (_OTHER_UNKNOWN_ID, "New ")], ["create", "create"]),
         ([(None, "New"), (None, "New ")], ["create", _outer_space("New ", "New")]),
+        ([(_UNKNOWN_ID, "New"), (None, "New ")], ["create", _outer_space("New ", "New")]),
+        ([(None, "New"), (_UNKNOWN_ID, "New ")], ["create", "create"]),
         ([(None, "New "), (None, "New")], ["create", "create"]),
     ],
     ids=[
@@ -2645,11 +2660,14 @@ _OTHER_UNKNOWN_ID = str(uuid.uuid4())
         "one_id_spelled_two_ways",
         "an_id_and_none",
         "none_and_an_id",
+        "one_id_two_names_and_none",
         "an_id_and_an_unknown_one",
         "none_and_an_unknown_id",
         "two_unknown_ids",
         "two_unknown_ids_apart_by_a_space",
         "none_apart_by_a_space",
+        "an_unknown_id_and_none_apart_by_a_space",
+        "none_and_an_unknown_id_apart_by_a_space",
         "none_apart_by_a_space_spaced_first",
     ],
 )
@@ -2657,6 +2675,15 @@ async def test_two_topologies_of_one_file_never_write_the_same_one(rows, outcome
     await lab.cable_every_pair(TestSessionLocal)
     own = await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
     named = {"own": own, "OWN": own.upper()}
+    if fmt == "csv":
+        # The lines with no id may belong to the topology of their name that has one.
+        loose = {name for i, name in rows if i is None}
+        outcomes = [
+            _loose_lines(name)
+            if i is not None and name in loose and outcome != _SAME_ID
+            else outcome
+            for (i, name), outcome in zip(rows, outcomes, strict=True)
+        ]
     content = _row_file(fmt, [(named.get(i, i), name) for i, name in rows])
     before = await lab.stored(TestSessionLocal)
     async with _client_as("one") as client:
@@ -2805,6 +2832,48 @@ async def test_a_file_from_another_herd_creates_each_topology_once(fmt):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "outcome", "statements"),
+    [
+        ("Lab", _taken("Lab"), 20 * 2),
+        ("Lab ", _outer_space("Lab ", "Lab"), 20 * 3),
+        ("New", "create", 2 + 19),
+        ("New ", "create", 3 + 19 * 2),
+    ],
+)
+async def test_a_row_reads_at_most_two_topologies_of_its_name(name, outcome, statements):
+    """Thousands of topologies may share a name, here or in one file. Whether a row finds
+    twenty of its name stored, or as many as the file's earlier rows created, it sends at
+    most three queries on topologies (by its id, by its name unless an earlier row created
+    one of it, and by its name less the spaces at its ends when it has any) and reads at
+    most two of them. Counted, never timed."""
+    await lab.cable_every_pair(TestSessionLocal)
+    for _ in range(20):
+        await lab.store(TestSessionLocal, "Lab", lab.ONE, None)
+    content = _row_file("json", [(str(uuid.uuid4()), name) for _ in range(20)])
+    seen = collections.Counter()
+
+    def note_statement(_conn, _cursor, statement, *_rest):
+        seen["statements"] += statement.startswith("SELECT") and "FROM topologies" in statement
+
+    def note_topology(_topology, _context):
+        # Counted, not kept: a topology kept alive is not read from the database again.
+        seen["topologies"] += 1
+
+    event.listen(test_engine.sync_engine, "before_cursor_execute", note_statement)
+    event.listen(Topology, "load", note_topology)
+    try:
+        async with _client_as("one") as client:
+            rows = await lab.import_file(client, content, "json", False)
+    finally:
+        event.remove(Topology, "load", note_topology)
+        event.remove(test_engine.sync_engine, "before_cursor_execute", note_statement)
+    assert [r["reason"] or r["action"] for r in rows] == [outcome] * 20
+    assert seen["statements"] == statements
+    assert seen["topologies"] <= 2 * len(rows)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fmt", ["json", "csv"])
 async def test_a_file_never_overwrites_a_topology_that_took_the_name_since(fmt):
     """`Lab` is exported and deleted, and another `Lab` is drawn: the row came from the
@@ -2925,6 +2994,46 @@ async def test_a_csv_that_says_something_else_rewires_its_topology(lines):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("other_id", ["", "3f"], ids=["no_id", "a_broken_id"])
+async def test_a_csv_topology_is_never_written_without_its_lines_that_have_no_id(other_id):
+    """The id on the first line only, as a spreadsheet may leave it: the topology keeps
+    both of its lines, and both rows of the report are rejected."""
+    await lab.cable_every_pair(TestSessionLocal)
+    canvas = lab.pair_canvas("sw-a", "sw-b")
+    canvas["nodes"].append(lab.device_node("n3", "led"))
+    canvas["edges"].append(lab.edge("e2", "n2", "n3"))
+    own = await lab.store(TestSessionLocal, "Lab", lab.ONE, canvas)
+    before = await lab.stored(TestSessionLocal)
+    lines = [
+        f"{_CSV_HEADER},topology_id",
+        f"Lab,sw-a,p,sw-b,p,L1,{own}",
+        f"Lab,sw-b,p,led,p,L1,{other_id}",
+    ]
+    async with _client_as("one") as client:
+        for dry_run in (True, False):
+            rows = await lab.import_file(client, "\n".join(lines).encode(), "csv", dry_run)
+            assert [r["reason"] for r in rows] == [
+                _loose_lines("Lab"),
+                _NOT_AN_ID if other_id else _same_name("Lab"),
+            ]
+    assert await lab.stored(TestSessionLocal) == before
+
+
+@pytest.mark.asyncio
+async def test_csv_lines_with_no_name_are_told_so_and_not_that_they_share_one():
+    """One line with an id and one with a broken id, neither with a name."""
+    await lab.cable_every_pair(TestSessionLocal)
+    own = await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    before = await lab.stored(TestSessionLocal)
+    async with _client_as("one") as client:
+        rows = await lab.import_file(
+            client, _row_file("csv", [(own, ""), ("3f", "")]), "csv", False
+        )
+    assert [r["reason"] for r in rows] == ["missing required field: name", _NOT_AN_ID]
+    assert await lab.stored(TestSessionLocal) == before
+
+
+@pytest.mark.asyncio
 async def test_the_lines_of_one_id_are_one_topology_however_it_is_spelled():
     """Upper case, lower case, and spaces around the cell, as a spreadsheet may leave
     them; a line with no name and no id belongs to no topology and is left out."""
@@ -2953,7 +3062,22 @@ async def test_a_csv_device_name_with_a_stray_space_is_unresolved():
     async with _client_as("one") as client:
         content = f"{_CSV_HEADER}\nLab,sw-a ,p,sw-b,p,L1\n".encode()
         [row] = await lab.import_file(client, content, "csv", False)
-    assert (row["action"], row["reason"]) == ("reject", "unresolved device names: sw-a ")
+    assert (row["action"], row["reason"]) == ("reject", "unresolved device names: 'sw-a '")
+    assert await lab.stored(TestSessionLocal) == {}
+
+
+@pytest.mark.asyncio
+async def test_a_reason_quotes_only_the_names_with_a_blank_at_an_end():
+    """In both reasons that list names: the devices not found, and the lines refused."""
+    async with _client_as("one") as client:
+        content = f"{_CSV_HEADER}\nLab,ghost,p,\u00a0ghost,p,L1\nLab,ghost\t,p,a b,p,L1\n"
+        [missing] = await lab.import_file(client, content.encode(), "csv", False)
+        content = f"{_CSV_HEADER}\nLab,led ,p,led,p,L1\nLab,led,p,sw-a,p,L1\n"
+        [refused] = await lab.import_file(client, content.encode(), "csv", False)
+    assert missing["reason"] == "unresolved device names: a b, ghost, 'ghost\\t', '\\xa0ghost'"
+    assert refused["reason"] == (
+        "topology validation failed: no_port_path('led ' to led), no_port_path(led to sw-a)"
+    )
     assert await lab.stored(TestSessionLocal) == {}
 
 

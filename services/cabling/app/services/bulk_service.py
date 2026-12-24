@@ -137,6 +137,10 @@ NAME_REPEATED_REASON = (
     "another topology in this file is also named {name!r}, and this one has no id to tell them "
     "apart; add its id, which an export writes, or give it another name"
 )
+LINES_WITHOUT_ID_REASON = (
+    "other lines of this file are also named {name!r} and have no valid topology_id, so they may "
+    "belong to this topology; give every line the topology_id of its topology, or another name"
+)
 NAME_AMBIGUOUS_REASON = (
     "more than one topology is named {name!r}, and this row has no id to say which one it is; "
     "add its id, which an export writes"
@@ -165,6 +169,13 @@ IMPORT_RESOLVE_UNAVAILABLE_DETAIL = (
 )
 
 
+def _shown_name(name: str) -> str:
+    """A name from the file in a reason that lists several: quoted when it has a blank at
+    either end, which nobody could see otherwise (issue #2382: `sw-a ` is not `sw-a`). A
+    reason about one topology's name always quotes it."""
+    return name if name == name.strip() else repr(name)
+
+
 def _topology_id(value: Any) -> uuid.UUID | None:
     """The topology id a file gives, or None when the value is not one. It comes from
     outside: it only ever selects a topology, which `_row_target` then holds to the same
@@ -183,19 +194,27 @@ def _identity(name: Any) -> str | None:
     return name if isinstance(name, str) and name.strip() else None
 
 
-def _file_refusals(records: list[Any]) -> list[str | None]:
+def _file_refusals(records: list[Any], fmt: str) -> list[str | None]:
     """For each record, why the file itself leaves open which topology it names, else
     None: another record has the same id, or the record has no id and another has the
-    same name. So no two rows of a file ever write one topology. Every record counts,
-    one that is rejected for another reason too."""
+    same name. So no two rows of a file ever write one topology. In a CSV a record with an
+    id is refused too when lines of its name have none: they may be its own, and it would
+    be written without them. Every record counts, one that is rejected for another reason
+    too."""
     fields = [rec if isinstance(rec, dict) else {} for rec in records]
     ids = [_topology_id(rec.get("id")) for rec in fields]
     names = [rec["name"] if isinstance(rec.get("name"), str) else None for rec in fields]
     id_count, name_count = Counter(ids), Counter(names)
+    loose = {n for i, n in zip(ids, names, strict=True) if i is None} if fmt == "csv" else set()
     refusals: list[str | None] = []
     for topology_id, name in zip(ids, names, strict=True):
         if topology_id is not None:
-            refusals.append(ID_REPEATED_REASON if id_count[topology_id] > 1 else None)
+            if id_count[topology_id] > 1:
+                refusals.append(ID_REPEATED_REASON)
+            elif name and name in loose:
+                refusals.append(LINES_WITHOUT_ID_REASON.format(name=name))
+            else:
+                refusals.append(None)
         elif name and name_count[name] > 1:
             refusals.append(NAME_REPEATED_REASON.format(name=name))
         else:
@@ -303,8 +322,9 @@ def _node_names(canvas: dict[str, Any]) -> dict[str, str]:
         name = (
             (data.get("element") or {}).get("label") if element else _node_device(node).get("name")
         )
-        shown = (name or "").strip() or (data.get("label") or "").strip()
-        names[node.get("id")] = shown or ("unnamed element" if element else "unnamed device")
+        written = next((n for n in (name, data.get("label")) if n and n.strip()), None)
+        nameless = "unnamed element" if element else "unnamed device"
+        names[node.get("id")] = _shown_name(written) if written else nameless
     return names
 
 
@@ -699,7 +719,7 @@ def _read_import(raw: bytes, fmt: str) -> tuple[list[Any], list[str | None], set
         raise HTTPException(status_code=422, detail="format must be 'csv' or 'json'")
     reasons = [
         _record_shape_reason(rec) or refusal
-        for rec, refusal in zip(records, _file_refusals(records), strict=True)
+        for rec, refusal in zip(records, _file_refusals(records, fmt), strict=True)
     ]
     all_names: set[str] = set()
     for rec, reason in zip(records, reasons, strict=True):
@@ -772,7 +792,7 @@ async def _row_target(
     fmt: str,
     actor_id: uuid.UUID,
     is_admin: bool,
-    created: set[uuid.UUID],
+    created: set[str],
 ) -> tuple[Topology | None, str | None]:
     """The topology the row updates, or why it is rejected; neither when the row creates
     one (issue #2382, TOPO-BULK-14, TOPO-BULK-15, TOPO-BULK-25).
@@ -780,13 +800,16 @@ async def _row_target(
     By its id: the topology that has it, when the actor may update it and the row gives
     it its own name. An id no topology has (a file from another HERD, or a topology
     deleted since) says the row came from none of these, so the row never updates one
-    that has its name; it creates one, unless the name is taken. `created` holds what
-    earlier rows of this file created, which takes no name from a row whose id tells it
-    apart.
+    that has its name; it creates one, unless the name is taken. `created` holds the names
+    earlier rows of this file created a topology under. No other topology had such a name
+    then, or the row had been rejected, so a row whose id tells it apart from those does
+    not look the name up again.
 
     By its name when the row has no id: the one topology of exactly that name that the
     actor may update. A CSV row with no id is held to one topology of the name at all,
-    since the lines of two that share it have become one row.
+    since the lines of two that share it have become one row. Two topologies of the name,
+    the actor's own first, are enough to tell all of this, so no more are read: HERD may
+    hold thousands of one name.
 
     An id that is not the actor's to update is rejected, never treated as unknown: the
     export holds every user's topologies, and an unchanged one must create nothing. That
@@ -807,15 +830,14 @@ async def _row_target(
                 return None, NAME_IS_ANOTHERS_REASON.format(stored=found.name, name=name)
             return found, None
 
-    trimmed = name.strip()
-    named = list(
-        (await db.execute(select(Topology).where(Topology.name.in_({name, trimmed}))))
-        .scalars()
-        .all()
-    )
-    if topology_id is not None:
-        named = [t for t in named if t.id not in created]
-    exact = [t for t in named if t.name == name]
+    def stored_before(wanted: str) -> bool:
+        return topology_id is None or wanted not in created
+
+    exact: list[Topology] = []
+    if stored_before(name):
+        own_first = (Topology.created_by == actor_id).desc()
+        query = select(Topology).where(Topology.name == name).order_by(own_first).limit(2)
+        exact = list((await db.execute(query)).scalars().all())
     updatable = [t for t in exact if may_update(t)]
     if updatable:
         if topology_id is not None:
@@ -825,9 +847,13 @@ async def _row_target(
         return updatable[0], None
     if exact:
         return None, _NOT_OWNED_TOPOLOGY_REASON
+    trimmed = name.strip()
     if not trimmed:
         return None, MISSING_NAME_REASON
-    if named:
+    if trimmed == name or not stored_before(trimmed):
+        return None, None
+    query = select(Topology.id).where(Topology.name == trimmed).limit(1)
+    if (await db.execute(query)).first() is not None:
         return None, NAME_DIFFERS_BY_OUTER_SPACE_REASON.format(name=name, stored=trimmed)
     return None, None
 
@@ -851,8 +877,8 @@ async def _import_topology_rows(
     from app.services.topology_validation import run_full_topology_validation
 
     report = _empty_report(False)
-    # The topologies earlier rows created (`_row_target`).
-    created: set[uuid.UUID] = set()
+    # The names earlier rows created a topology under (`_row_target`).
+    created: set[str] = set()
 
     for index, (rec, file_reason) in enumerate(zip(records, reasons, strict=True)):
         name = (rec.get("name") if isinstance(rec, dict) else None) or ""
@@ -885,7 +911,8 @@ async def _import_topology_rows(
                         row=index,
                         action="reject",
                         identity=identity,
-                        reason="unresolved device names: " + ", ".join(sorted(set(unresolved))),
+                        reason="unresolved device names: "
+                        + ", ".join(map(_shown_name, sorted(set(unresolved)))),
                     )
                 )
                 continue
@@ -949,7 +976,7 @@ async def _import_topology_rows(
                 )
                 db.add(snapshot)
                 await db.commit()
-                created.add(topology.id)
+                created.add(name)
                 report.rows.append(RowResult(row=index, action="create", identity=identity))
                 continue
 
