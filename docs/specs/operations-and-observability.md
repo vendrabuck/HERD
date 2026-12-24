@@ -4240,7 +4240,7 @@ fixed set (OPS-VALID-7).
   is. The scan finds a call with a `json=` or non-`None` `json_body=` keyword; an
   httpx method, `client.request`, `client.stream`, `client.build_request`, or
   `httpx.Request` with a body keyword or a `**` splat; and a call to one of HERD's own
-  forwarders (`call_service`, `_cabling_fork_call`, `_execution_wiring_call`, the
+  forwarders (`call_service`, `_cabling_fork_call`, `_cabling_canvas_write`, `_execution_wiring_call`, the
   facade's `_forward`) with a body by keyword or by position. Each call site is keyed
   by its function and its receiver (the method and the URL or path as written, with an
   ordinal for a repeat), never by its line, so a second body call in a classified
