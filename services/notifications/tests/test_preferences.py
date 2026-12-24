@@ -44,8 +44,8 @@ class TestWithDefaults:
 
 
 # Every event key that existed before issue #1077 added reservation.failed. A
-# user who saved preferences then has exactly these keys stored, because the
-# PUT proxy writes the merged defaults back (INTEG-PREFS-4).
+# user who saved preferences then has exactly these keys stored, because a save
+# stores the default of every switch not stored yet (INTEG-PREFS-4).
 _PRE_1077_STORED = {
     "channels": {"in_app": True, "email": False, "chat": False, "webhook": False},
     "events": {

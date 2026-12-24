@@ -22,7 +22,9 @@ from app.routers.notifications import (
     mark_all_read,
     mark_read,
 )
+from app.schemas.preferences import DEFAULT_EVENT_TYPES
 from app.services import notification_service
+from app.services.preferences_client import PreferencesClient, set_preferences_client
 from fastapi import HTTPException
 from fastapi.security import HTTPAuthorizationCredentials
 from herd_common.internal_client import internal_client_lifespan
@@ -281,34 +283,6 @@ async def test_get_preferences_proxies_user_profile(user_client):
     assert request.extensions["timeout"] == _phases(10.0)
 
 
-async def test_put_preferences_writes_merged_payload(user_client):
-    upstream_get = {
-        "user_id": str(_user_id),
-        "saved_filters": {},
-        "page_sizes": {},
-        "extras": {"notifications": {"channels": {"in_app": True}, "events": {}}},
-        "updated_at": "2026-04-20T00:00:00+00:00",
-    }
-    async with _user_profile(get=_answer(200, upstream_get), patch=_answer(200, {})) as seen:
-        resp = await user_client.put(
-            "/notifications/preferences",
-            json={"events": {"reservation.completed": False}},
-        )
-
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["events"]["reservation.completed"] is False
-    assert data["events"]["reservation.created"] is True
-    get_request, patch_request = seen
-    assert get_request.method == "GET"
-    assert patch_request.method == "PATCH"
-    assert str(patch_request.url) == "http://user-profile:8000/preferences"
-    assert patch_request.headers["authorization"] == f"Bearer token-{_user_id}"
-    assert patch_request.extensions["timeout"] == _phases(10.0)
-    notif = json.loads(patch_request.content)["extras"]["notifications"]
-    assert notif["events"]["reservation.completed"] is False
-
-
 def _prefs_upstream(stored: dict) -> dict:
     return {
         "user_id": str(_user_id),
@@ -319,73 +293,103 @@ def _prefs_upstream(stored: dict) -> dict:
     }
 
 
-async def _put_prefs_against(user_client, stored: dict, body: dict):
-    """PUT body against a user-profile stub holding `stored`; return (resp, written)."""
-    async with _user_profile(
-        get=_answer(200, _prefs_upstream(stored)), patch=_answer(200, {})
-    ) as seen:
+_CHANNEL_DEFAULTS = {"in_app": True, "email": False, "chat": False, "webhook": False}
+_ALL_OFF = {"channels": dict.fromkeys(_CHANNEL_DEFAULTS, False), "events": {}}
+
+
+# What a body names is what is sent as changed (INTEG-PREFS-5): never a channel it leaves
+# out, whose default would then be stored over the user's own choice.
+@pytest.mark.parametrize(
+    ("body", "channels", "events"),
+    [
+        ({}, {}, {}),
+        ({"channels": None, "events": None}, {}, {}),
+        ({"channels": {}, "events": {}}, {}, {}),
+        *(({"channels": {n: v}}, {n: v}, {}) for n in _CHANNEL_DEFAULTS for v in (True, False)),
+        ({"channels": _CHANNEL_DEFAULTS}, _CHANNEL_DEFAULTS, {}),
+        ({"channels": {"pager": True}}, {}, {}),
+        ({"events": {"reservation.failed": False}}, {}, {"reservation.failed": False}),
+        ({"events": {"no.such_event": True}}, {}, {"no.such_event": True}),
+        ({"channels": {"chat": True}, "events": {"a": False}}, {"chat": True}, {"a": False}),
+    ],
+)
+async def test_put_preferences_sends_the_switches_the_body_names(
+    user_client, body, channels, events
+):
+    async with _user_profile(patch=_answer(200, _prefs_upstream(_ALL_OFF))) as seen:
         resp = await user_client.put("/notifications/preferences", json=body)
-    [written] = [json.loads(r.content) for r in seen if r.method == "PATCH"]
-    return resp, written["extras"]["notifications"]
 
-
-@pytest.mark.asyncio
-async def test_put_preferences_channels_replace_the_stored_object_whole(user_client):
-    """INTEG-PREFS-5 (issue #1081): a body naming only some channels resets the rest.
-
-    `events` merges key by key, but `channels` is replaced as a whole object, so a
-    channel the body omits goes back to its default (in_app on, outbound off)
-    rather than keeping the stored value.
-    """
-    stored = {
-        "channels": {"in_app": False, "email": True, "chat": True, "webhook": True},
-        "events": {"reservation.completed": False},
-    }
-    resp, written = await _put_prefs_against(user_client, stored, {"channels": {"email": True}})
     assert resp.status_code == 200
-    expected_channels = {"in_app": True, "email": True, "chat": False, "webhook": False}
-    assert resp.json()["channels"] == expected_channels
-    assert written["channels"] == expected_channels
-    # events untouched by a channels-only body: the stored opt-out survives.
-    assert written["events"]["reservation.completed"] is False
-
-
-@pytest.mark.asyncio
-async def test_put_preferences_without_channels_keeps_stored_channels(user_client):
-    stored = {
-        "channels": {"in_app": False, "email": True, "chat": True, "webhook": False},
-        "events": {},
+    # One PATCH to user-profile as the caller, and no read before it, within
+    # USER_PROFILE_TIMEOUT_SECONDS (10 by default) a phase.
+    [request] = seen
+    assert request.method == "PATCH"
+    assert str(request.url) == "http://user-profile:8000/preferences"
+    assert request.headers["authorization"] == f"Bearer token-{_user_id}"
+    assert "x-internal-token" not in request.headers
+    assert request.extensions["timeout"] == _phases(10.0)
+    assert json.loads(request.content) == {
+        "notification_switches": {
+            "changed": {"channels": channels, "events": events},
+            "defaults": {
+                "channels": _CHANNEL_DEFAULTS,
+                "events": dict.fromkeys(DEFAULT_EVENT_TYPES, True),
+            },
+        }
     }
-    resp, written = await _put_prefs_against(
-        user_client, stored, {"events": {"reservation.created": False}}
-    )
+
+
+async def test_put_preferences_answers_what_user_profile_stored(user_client):
+    """Another save's choices included, and never the body put over an older copy."""
+    stored = {"channels": {"email": True}, "events": {"reservation.created": False}}
+    async with _user_profile(patch=_answer(200, _prefs_upstream(stored))):
+        resp = await user_client.put(
+            "/notifications/preferences", json={"events": {"reservation.failed": False}}
+        )
     assert resp.status_code == 200
-    assert written["channels"] == stored["channels"]
-    assert written["events"]["reservation.created"] is False
-
-
-@pytest.mark.asyncio
-async def test_put_preferences_predating_failed_writes_it_on(user_client):
-    """Issue #1077: a save over preferences that predate reservation.failed stores it on."""
-    stored = {
-        "channels": {"in_app": True},
-        "events": {
-            "reservation.created": True,
-            "reservation.updated": False,
-            "reservation.cancelled": True,
-            "reservation.completed": False,
-            "device.health_transition": False,
-            "reservation.expiring_soon": True,
-        },
+    assert resp.json() == {
+        "channels": {**_CHANNEL_DEFAULTS, "email": True},
+        "events": {**dict.fromkeys(DEFAULT_EVENT_TYPES, True), "reservation.created": False},
     }
-    resp, written = await _put_prefs_against(
-        user_client, stored, {"events": {"reservation.updated": True}}
-    )
-    assert resp.status_code == 200
-    assert resp.json()["events"]["reservation.failed"] is True
-    assert written["events"]["reservation.failed"] is True
-    assert written["events"]["reservation.updated"] is True
-    assert written["events"]["reservation.completed"] is False
+
+
+@pytest.mark.parametrize("value", [None, "text", 5, []])
+async def test_a_channel_that_is_no_boolean_is_a_422_before_any_call(user_client, value):
+    async with _user_profile() as seen:
+        resp = await user_client.put(
+            "/notifications/preferences", json={"channels": {"email": value}}
+        )
+    assert resp.status_code == 422
+    assert [item["loc"] for item in resp.json()["detail"]] == [["body", "channels", "email"]]
+    assert seen == []
+
+
+# A save that got no usable answer may have been stored, so it drops the entry too.
+@pytest.mark.parametrize(
+    ("patch", "status"),
+    [
+        (_answer(200, _prefs_upstream(_ALL_OFF)), 200),
+        (_answer(200, []), 503),
+        (_answer(500, {}), 503),
+        (_raise(httpx.ReadTimeout("user-profile slow")), 503),
+    ],
+    ids=["stored", "unusable-answer", "error", "timeout"],
+)
+async def test_put_preferences_drops_the_callers_cached_entry(user_client, patch, status):
+    client = PreferencesClient(base_url="http://user-profile:8000", internal_token="t")
+    set_preferences_client(client)
+    try:
+        async with _user_profile(get=_answer(200, _prefs_upstream({}))) as seen:
+            for user_id in (_user_id, _other_user_id):
+                assert (await client.get(user_id)).channel_enabled("in_app") is True
+            assert len(seen) == 2
+        async with _user_profile(patch=patch, get=_answer(200, _prefs_upstream(_ALL_OFF))):
+            resp = await user_client.put("/notifications/preferences", json={})
+            assert resp.status_code == status
+            assert (await client.get(_user_id)).channel_enabled("in_app") is False
+            assert (await client.get(_other_user_id)).channel_enabled("in_app") is True
+    finally:
+        set_preferences_client(None)
 
 
 async def test_get_preferences_predating_failed_reads_it_on(user_client):
@@ -656,8 +660,7 @@ async def test_get_preferences_returns_503_on_upstream_4xx(user_client):
     ids=["connect-error", "read-timeout", "pool-timeout"],
 )
 async def test_put_preferences_returns_503_on_transport_error(user_client, exc):
-    stored = {"extras": {"notifications": {"channels": {"in_app": True}, "events": {}}}}
-    async with _user_profile(get=_answer(200, stored), patch=_raise(exc)):
+    async with _user_profile(patch=_raise(exc)):
         resp = await user_client.put(
             "/notifications/preferences", json={"events": {"reservation.completed": False}}
         )
@@ -666,8 +669,7 @@ async def test_put_preferences_returns_503_on_transport_error(user_client, exc):
 
 
 async def test_put_preferences_returns_503_on_upstream_4xx(user_client):
-    stored = {"extras": {"notifications": {"channels": {"in_app": True}, "events": {}}}}
-    async with _user_profile(get=_answer(200, stored), patch=_answer(500, {})):
+    async with _user_profile(patch=_answer(500, {})):
         resp = await user_client.put(
             "/notifications/preferences", json={"events": {"reservation.completed": False}}
         )
@@ -676,14 +678,11 @@ async def test_put_preferences_returns_503_on_upstream_4xx(user_client):
 
 
 async def test_put_preferences_relays_a_user_profile_413_as_413(user_client):
-    """Issue #1466: user-profile refusing the merged preferences for their size is the
+    """Issue #1466: user-profile refusing the update for its size is the
     client's error, not user-profile being down: the answer is 413, never 503."""
     from app.routers.notifications import PREFERENCES_TOO_LARGE_DETAIL
 
-    async with _user_profile(
-        get=_answer(200, _prefs_upstream({"channels": {"in_app": True}, "events": {}})),
-        patch=_answer(413, {"detail": "too large"}),
-    ):
+    async with _user_profile(patch=_answer(413, {"detail": "too large"})):
         resp = await user_client.put(
             "/notifications/preferences", json={"events": {"reservation.completed": False}}
         )
