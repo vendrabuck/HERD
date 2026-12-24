@@ -1016,6 +1016,8 @@ function TopologyEditorInner() {
   // Save was out: a Save cabling handled before a Restore whose canvas then
   // landed answers an older revision than the canvas on screen (TOPO-UI-37).
   const canvasLandingRef = useRef(0);
+  // The newest check of the saved routes (`checkSavedRoutes`).
+  const routeCheckRef = useRef(0);
   // The refused Save's dialog: open while set, holding the revision cabling
   // answered as stored, which Overwrite names.
   const [topologyChanged, setTopologyChanged] = useState<{ currentRevision: number } | null>(null);
@@ -1865,6 +1867,11 @@ function TopologyEditorInner() {
   };
 
   const checkSavedRoutes = async (topologyId: string) => {
+    // The answer is about the canvas this Save stored, so it says and marks nothing once
+    // a newer Save was stored or a landing (a Restore, a Reload) replaced that canvas.
+    const check = ++routeCheckRef.current;
+    const landing = canvasLandingRef.current;
+    const isCurrent = () => routeCheckRef.current === check && canvasLandingRef.current === landing;
     // ADR 0014 phase 2 (issue #34), E5: a plain topology save never gates on
     // routing intent (only a fork save/create does), so this is the only
     // place a standalone topology's `data.l3` problems ever surface. Fires
@@ -1876,6 +1883,7 @@ function TopologyEditorInner() {
     if (canvasHasL3Intent(persistableCanvas.nodes)) {
       try {
         const result = await validateTopology(topologyId);
+        if (!isCurrent()) return;
         // Review fix F4: resolve against persistableCanvas.nodes, the exact
         // canvas this validate call sent, not whatever `nodes` holds by the
         // time this promise settles.
@@ -1899,7 +1907,7 @@ function TopologyEditorInner() {
         // problems it named still apply. The one case worth naming (ADR
         // 0014 Decision 5): the inventory-outage 503 the L3 pass fails
         // closed with.
-        if (forkL3ConfigUnavailableDetail(err)) {
+        if (isCurrent() && forkL3ConfigUnavailableDetail(err)) {
           toast.error("Could not verify routing intent: inventory unavailable");
         }
       }

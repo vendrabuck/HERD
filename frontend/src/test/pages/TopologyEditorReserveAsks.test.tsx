@@ -24,11 +24,15 @@ vi.mock("react-hot-toast", () => ({
   }),
 }));
 
+const canvasProps = vi.hoisted(() => ({ nodes: [] as { id: string; data: object }[] }));
 vi.mock("@xyflow/react", async () => {
   const actual = await vi.importActual<typeof import("@xyflow/react")>("@xyflow/react");
   return {
     ...actual,
-    ReactFlow: (props: { children?: React.ReactNode }) => <div data-testid="react-flow">{props.children}</div>,
+    ReactFlow: (props: { nodes: { id: string; data: object }[]; children?: React.ReactNode }) => {
+      canvasProps.nodes = props.nodes;
+      return <div data-testid="react-flow">{props.children}</div>;
+    },
     Background: () => null,
     Controls: () => null,
     MiniMap: () => null,
@@ -228,6 +232,9 @@ const question = () => screen.queryByRole("dialog", { name: "Save before you res
 const cloneQuestion = () => screen.queryByRole("dialog", { name: "You cannot save this topology" });
 // By role: the closed AI commit dialog holds a start time of its own.
 const form = () => screen.queryByRole("dialog", { name: "Create Reservation" });
+// The nodes drawn with the red mark of a bad route.
+const marked = () =>
+  canvasProps.nodes.filter((n) => (n.data as { l3ValidationInvalid?: boolean }).l3ValidationInvalid).map((n) => n.id);
 const errors = () => toastError.mock.calls.map(([message]) => toastText(message));
 const deviceIdsOf = (canvas: CanvasData | null) =>
   (canvas?.nodes ?? []).flatMap((n) => (n.data as { device?: { id: string } }).device?.id ?? []);
@@ -388,6 +395,84 @@ describe("Reserve Topology asks before it books a canvas that is not the saved o
     expect(lab.sent.bookings[0].device_ids).toEqual(["d-a", "d-b", "d-c"]);
     expect(deviceIdsOf(lab.stored().canvas_data)).toEqual(["d-a", "d-b", "d-c"]);
     expect(lab.sent.puts).toHaveLength(1);
+  });
+
+  const replacements: [string, (lab: ReturnType<typeof serve>) => Promise<void>][] = [
+    [
+      "a newer save took the route away",
+      async (lab) => {
+        act(() => store().setNodeL3Routes("n-b", []));
+        fireEvent.click(button("Save"));
+        await waitFor(() => expect(lab.sent.puts).toHaveLength(2));
+        await waitFor(() => expect(button("Save")).toBeEnabled());
+      },
+    ],
+    [
+      "the topology saved elsewhere was loaded",
+      async (lab) => {
+        lab.savedElsewhere(THEIRS);
+        fireEvent.click(button("Save"));
+        const changed = await screen.findByRole("dialog", { name: "Topology changed" });
+        fireEvent.click(within(changed).getByRole("button", { name: "Reload" }));
+        await waitFor(() => expect(store().nodes.map((n) => n.id)).not.toContain("n-c"));
+      },
+    ],
+  ];
+  it.each(replacements)("a route check answered after its canvas was replaced says nothing: %s", async (_label, replace) => {
+    const lab = serve();
+    await open();
+    addDevice();
+    const check = held();
+    lab.answer.validate = async () => {
+      await check.until;
+      const bad = { node_id: "n-b", device_id: "d-b", index: 0, destination: "10.0.0.0/24", reason: "l3_interface_missing" };
+      return HttpResponse.json({ valid: false, invalid_edges: [], device_ids: [], invalid_routes: [bad] });
+    };
+    pressReserve();
+    fireEvent.click(within(question()!).getByRole("button", { name: "Save and reserve" }));
+    await waitFor(() => expect(form()).toBeInTheDocument());
+    await waitFor(() => expect(lab.sent.validations).toBe(1));
+    fireEvent.click(button("Cancel"));
+    await replace(lab);
+    check.release();
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(errors()).toEqual([]);
+    expect(marked()).toEqual([]);
+  });
+
+  it.each([
+    ["names a route, first", [0, 1], false],
+    ["names a route, last", [1, 0], false],
+    ["says inventory is unavailable, first", [0, 1], true],
+    ["says inventory is unavailable, last", [1, 0], true],
+  ])("of two saves whose route checks are both out, only the newer one's answer counts, once: the older %s", async (_label, order, outage) => {
+    const lab = serve();
+    await open();
+    const checks = [held(), held()];
+    lab.answer.validate = async () => {
+      const mine = lab.sent.validations - 1;
+      await checks[mine].until;
+      if (outage && mine === 0) {
+        return HttpResponse.json({ detail: { error: "l3_config_unavailable", message: "x" } }, { status: 503 });
+      }
+      const bad = { node_id: ["n-b", "n-c"][mine], device_id: ["d-b", "d-c"][mine], index: 0, destination: "10.0.0.0/24", reason: "l3_interface_missing" };
+      return HttpResponse.json({ valid: false, invalid_edges: [], device_ids: [], invalid_routes: [bad] });
+    };
+    const save = async (nth: number) => {
+      await waitFor(() => expect(button("Save")).toBeEnabled());
+      fireEvent.click(button("Save"));
+      await waitFor(() => expect(lab.sent.validations).toBe(nth));
+    };
+    await save(1);
+    addDevice();
+    act(() => store().setNodeL3Routes("n-c", [ROUTE]));
+    await save(2);
+    for (const nth of order) {
+      checks[nth].release();
+      await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    }
+    await waitFor(() => expect(errors()).toEqual([expect.stringMatching(/^Routing intent has 1 problem: .*name-d-c/)]));
+    expect(marked()).toEqual(["n-c"]);
   });
 
   it("Save and reserve does not wait for the check of the saved routes, which still names a bad one", async () => {
