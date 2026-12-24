@@ -814,11 +814,12 @@ async def test_a_cancellation_wins_over_a_last_write_that_never_goes_through(
     assert lock.events == ["try-lock", "unlock", "closed"]
 
 
+@pytest.mark.parametrize("stopped_by", ["lost-lock", "exception"])
 async def test_a_cancellation_in_a_rollback_wins_over_a_last_write_that_fails(
-    directory, timeline, last_write, monkeypatch, caplog
+    directory, timeline, last_write, monkeypatch, caplog, stopped_by
 ):
-    """The run stopped by a lost lock is cancelled in its rollback, and then no write
-    goes through: the caller still sees the cancellation."""
+    """The run stopped by a lost lock or an exception is cancelled in its rollback, and
+    then no write goes through: the caller still sees the cancellation."""
     real_rollback, rollbacks = AsyncSession.rollback, []
 
     async def rollback(session):
@@ -828,8 +829,14 @@ async def test_a_cancellation_in_a_rollback_wins_over_a_last_write_that_fails(
         if len(rollbacks) == 1:
             raise asyncio.CancelledError
 
+    async def client_bug(*_args, **_kwargs):
+        raise RuntimeError("client bug")
+
     await directory.seed(1)
-    timeline.lose_at, timeline.answer = 0, _not_held
+    if stopped_by == "lost-lock":
+        timeline.lose_at, timeline.answer = 0, _not_held
+    else:
+        monkeypatch.setattr(ldap_sync_service, "_reconcile_mapping", client_bug)
     last_write.gives_up_after(2, ConnectionError("gone"))
     monkeypatch.setattr(AsyncSession, "rollback", rollback)
     with pytest.raises(asyncio.CancelledError):
@@ -837,6 +844,44 @@ async def test_a_cancellation_in_a_rollback_wins_over_a_last_write_that_fails(
             await _run()
     (failed,) = _run_log(caplog, "ldap_sync_run_finalize_commit_failed")
     assert (failed.status, failed.tries) == ("failed", 2)
+
+
+async def test_a_cancellation_in_the_rollback_between_two_tries_reaches_the_caller(
+    directory, last_write, monkeypatch
+):
+    """Swallowed, it would let the interval loop go on while the shutdown waits for it."""
+    real_rollback, rollbacks = AsyncSession.rollback, []
+
+    async def rollback(session):
+        await real_rollback(session)
+        if last_write.over and not rollbacks:
+            rollbacks.append(session)
+            raise asyncio.CancelledError
+
+    await directory.seed(2)
+    last_write.answers = [ConnectionError("gone")]
+    monkeypatch.setattr(AsyncSession, "rollback", rollback)
+    with pytest.raises(asyncio.CancelledError):
+        async with asyncio.timeout(30):
+            await _run()
+    assert last_write.commits == 2 and len(rollbacks) == 1
+    _assert_outcome(await _stored(), "success")
+
+
+async def test_a_try_does_not_go_on_past_the_window(directory, last_write, monkeypatch, caplog):
+    async def no_answer(_session, _commit) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(ldap_sync_service, "OUTCOME_TRY_SECONDS", 3600)
+    monkeypatch.setattr(ldap_sync_service, "OUTCOME_WINDOW_SECONDS", 0.2)
+    await directory.seed(1)
+    last_write.answers = [no_answer, AssertionError("one try too many")]
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(30):
+            await _run()
+    (failed,) = _run_log(caplog, "ldap_sync_run_finalize_commit_failed")
+    # The window ended the try. Ended by the 30 seconds above it would be a cancellation.
+    assert (failed.tries, failed.exc_info[0]) == (1, TimeoutError)
 
 
 async def test_a_rollback_that_is_never_answered_is_given_up(
@@ -860,7 +905,10 @@ async def test_a_rollback_that_is_never_answered_is_given_up(
     assert (run.status, run.error) == ("failed", LOST_TEXT)
 
 
-async def test_a_row_the_reaper_has_ended_is_not_changed(directory, last_write, caplog):
+@pytest.mark.parametrize("ends", ["success", "failed"])
+async def test_a_row_the_reaper_has_ended_is_not_changed(directory, last_write, caplog, ends):
+    """Also when the run itself ended `failed`, the status the reaper writes: so ends a run
+    that lost its lock, the one another replica's reap can reach."""
     caplog.set_level(logging.INFO, logger=ldap_sync_service.__name__)
 
     async def reaped():
@@ -871,6 +919,8 @@ async def test_a_row_the_reaper_has_ended_is_not_changed(directory, last_write, 
                 )
             )
             assert await ldap_sync_service.reap_stale_running_runs(db) == 1
+        if ends == "failed":
+            raise RuntimeError("client bug")
 
     await directory.seed(2)
     last_write.at_the_end = reaped
@@ -882,9 +932,13 @@ async def test_a_row_the_reaper_has_ended_is_not_changed(directory, last_write, 
         assert (row.members_added, row.detail) == (0, {})
     (ended,) = _run_log(caplog, "ldap_sync_run_already_ended")
     assert (ended.levelname, ended.row_status) == ("WARNING", "failed")
-    _assert_logged(ended, run, "success")
     (finished,) = _run_log(caplog, "ldap_sync_run_finished")
-    _assert_logged(finished, run, "success")
+    for record in (ended, finished):
+        assert (record.run_id, record.status) == (str(run.id), ends)
+        assert (record.members_added, record.users_deactivated) == (2, 1)
+        assert (record.users_reactivated, record.users_provisioned) == (1, 0)
+        assert (record.members_removed, record.members_skipped) == (0, 0)
+        assert not hasattr(record, "error"), "its text is on the row or in the run's own line"
 
 
 @pytest.mark.parametrize("fails", [0, 1])
