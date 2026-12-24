@@ -24,11 +24,15 @@ Asserted in every case: the row ends CANCELLED, exactly one `reservation.cancell
 is staged, a `reservation.updated` exists only when the PATCH returned, and the
 added device is never left with RESERVED as its last write.
 
-Env contract and gate-ledger scoping are identical to
-test_reservation_status_cas_live_pg.py (issue #819): every test owns a random user
-and random device ids, snapshots every other reservation before and after, and
-deletes its own rows and outbox events in a finally. Rows end an hour ahead so a
-live sweeper never touches them.
+An edit of the device set also re-reads the row's status under its row lock before that
+compare-and-swap, and either check alone closes this race: these tests stay green when one
+of the two is removed and fail when both are. The compare-and-swap alone is pinned by
+test_reservation_patch_hold.py (test_patch_route_answers_409_when_the_status_guard_loses).
+
+Env contract and scoping are identical to test_reservation_status_cas_live_pg.py: every
+test runs in a scratch schema of its own that already holds strangers' reservations
+(issues #2245 and #819), owns a random user and random device ids, and compares every
+other reservation before and after.
 """
 
 from __future__ import annotations
@@ -48,19 +52,13 @@ from app.services.reservation_service import (
     cancel_reservation,
     update_reservation,
 )
-from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
-from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from herd_common.pg_live_suite import pg_live_target
+from sqlalchemy import select
+
+from tests._scratch_ledger import scratch_ledger
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
-
-_CONNECT_ARGS = {"server_settings": {"search_path": "reservations"}}
-
-
-def _make_engine():
-    return create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
-
 
 pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
 
@@ -81,22 +79,19 @@ SLOW_SECONDS = 0.4
 
 
 @pytest.fixture
-async def pg_engine():
-    engine = _make_engine()
-    await assert_connected_schema(engine, "reservations")
-    yield engine
-    await engine.dispose()
+async def ledger():
+    async with scratch_ledger(PG_DSN, "patch_race") as made:
+        yield made
 
 
 @pytest.fixture
-def session_factory(pg_engine):
-    # expire_on_commit=False mirrors herd_common.database.make_database.
-    return async_sessionmaker(pg_engine, expire_on_commit=False)
+def session_factory(ledger):
+    return ledger.sessions
 
 
 @pytest.fixture
 async def scope(session_factory):
-    """Per-test ownership: a random user and device set, cleaned up in the finally.
+    """Per-test ownership: a random user and device set.
 
     Yields an object carrying the ids, a `foreign_snapshot()` for the untouched-rows
     assertion, and `events()` scoped to this test's reservations.
@@ -138,26 +133,7 @@ async def scope(session_factory):
             return [r for r in rows if r.payload.get("reservation_id") in mine]
 
     sc = Scope()
-    before = await sc.foreign_snapshot()
-    try:
-        yield sc, before
-    finally:
-        mine = [str(i) for i in await sc.my_ids()]
-        async with session_factory() as s:
-            if mine:
-                await s.execute(
-                    text("DELETE FROM reservation_devices WHERE reservation_id = ANY(:ids)"),
-                    {"ids": [uuid.UUID(i) for i in mine]},
-                )
-                await s.execute(
-                    text("DELETE FROM outbox WHERE payload->>'reservation_id' = ANY(:ids)"),
-                    {"ids": mine},
-                )
-                await s.execute(
-                    text("DELETE FROM reservations WHERE id = ANY(:ids)"),
-                    {"ids": [uuid.UUID(i) for i in mine]},
-                )
-            await s.commit()
+    yield sc, await sc.foreign_snapshot()
 
 
 def _device(device_id):
