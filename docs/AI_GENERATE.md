@@ -182,7 +182,7 @@ If anything during the commit fails after the topology is created:
   that names the topology and says that it may be left (#2322). A structured refusal carries
   it as `topology_left`. While reservations is down this is the usual answer, since cabling
   checks with reservations before a delete and refuses one it cannot check.
-- Reservation create gets no answer (no answer within 143 seconds, or a dropped connection): the booking may still be
+- Reservation create gets no answer (no answer within 163 seconds, or a dropped connection): the booking may still be
   running, so no delete is sent (#2260). The topology is kept, and the 502 says that the
   reservation may have been booked and to look on the Reservations page after a minute. If no
   reservation appears there, or it reads FAILED, delete the topology.
@@ -193,7 +193,7 @@ If anything during the commit fails after the topology is created:
   Anything else: the reservation may have been booked.
 - Config apply fails (per-device): **no rollback**; the topology and reservation persist, the failure is recorded in the response.
 
-The commit waits 143 seconds for the booking: 113 seconds, what the time limits of reservations' own requests add up to for a window that starts now, and 30 more (#2358). Its other requests wait 15 seconds each, and a configuration push its own time.
+The commit waits 163 seconds for the booking: 133 seconds, what the time limits of reservations' own requests add up to for a window that starts now, and 30 more (#2358). Its other requests wait 15 seconds each, and a configuration push its own time.
 
 The commit runs to its end whether or not the page is still waiting. When the page gets no answer it can use (a dropped connection, a proxy that gave up), the dialog says that the outcome is not known and to look on the Reservations and Topologies pages before you commit again (#2321).
 

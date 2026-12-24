@@ -21,11 +21,11 @@ SLACK_S = 2.0
 
 
 def test_the_wait_is_the_sum_of_what_reservations_may_take_and_a_margin():
-    """10 + 10 + 20 before its commit; 31.5 + 31.5 + 10 after it, for a window that starts
-    now; 30 for the locks on the devices."""
-    assert committer.booking_bound_seconds() == 113.0
+    """10 + 10 + 20 before its commit; 31.5 + 31.5 + 10 + 20 after it, for a window that
+    starts now; 30 for the locks on the devices."""
+    assert committer.booking_bound_seconds() == 133.0
     timeout = committer.booking_timeout()
-    assert timeout.read == 143.0
+    assert timeout.read == 163.0
     assert (timeout.connect, timeout.write, timeout.pool) == (15.0,) * 3
 
 
@@ -33,7 +33,7 @@ async def test_only_the_booking_waits_longer_than_the_commits_other_requests():
     sent: dict[str, httpx.Request] = {}
     await commit({"book": (500, None)}, sent=sent)
     refused = {step: request.extensions["timeout"] for step, request in sent.items()}
-    assert refused.pop("book") == {"connect": 15.0, "read": 143.0, "write": 15.0, "pool": 15.0}
+    assert refused.pop("book") == {"connect": 15.0, "read": 163.0, "write": 15.0, "pool": 15.0}
     assert set(refused) == {"devices", "ports", "create", "save", "validate", "rollback"}
     assert all(set(timeout.values()) == {15.0} for timeout in refused.values()), refused
 
@@ -112,4 +112,4 @@ async def test_a_booking_past_its_bound_is_one_that_may_have_been_made(monkeypat
 def test_the_bound_counts_one_attempt_more_than_there_are_waits(monkeypatch, attempts):
     monkeypatch.setattr(committer, "BOOKING_RETRY_WAITS_SECONDS", (1.0,) * (attempts - 1))
     each = attempts * 10.0 + (attempts - 1) * 1.0
-    assert committer.booking_bound_seconds() == 40.0 + 2 * each + 10.0
+    assert committer.booking_bound_seconds() == 40.0 + 2 * each + 30.0

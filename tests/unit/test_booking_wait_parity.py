@@ -24,7 +24,11 @@ tables below say:
 - `CALLS`: how often each definition on the way from the route to a request names the next one,
   itself and a function written inside it included;
 - a loop or a comprehension round a request, or round a step of that way, stands only in
-  `LOOPS`; only `RETRIED` name `retry_with_backoff`, with the attempts and the waits of the
+  `LOOPS` and `AT_ONCE`. In `AT_ONCE`, where the round only starts the requests, nothing is
+  awaited but the request and one `gather`, neither of them in a round, and nothing is entered
+  with `async with` but the client, so one request waits for another only for a
+  connection;
+- only `RETRIED` name `retry_with_backoff`, with the attempts and the waits of the
   committer's constants; nothing reached names `sleep`; and no definition on the way but the
   route has a decorator.
 
@@ -40,8 +44,9 @@ accident. A commit with pushes may take longer: they alone may take
 
 It also fails on some changes that make no create take longer, and its message says so: a
 step renamed or moved into a definition of its own, a second call that excludes the first or
-runs beside it, a timeout made shorter or written in another way than those above, a sleep of
-nothing, a definition that only shares its name with something the create uses.
+runs beside it, a timeout made shorter or written in another way than those above, requests
+started together by something other than `gather`, a sleep of nothing, a definition that only
+shares its name with something the create uses.
 
 Limits, what it does not see:
 
@@ -58,7 +63,8 @@ Limits, what it does not see:
   and then one release, less than the copy of the topology and the read again it leaves out;
 - any other wait: the locks and the database, for which the margin is. Each request is counted
   once at its timeout, though httpx gives the connect, the write, and each read that long: the
-  margin covers a slow one;
+  margin covers a slow one. Only for `AT_ONCE` is the wait for a connection counted too, once
+  at the same timeout, after which httpx gives the request up;
 - the commit's judgment of its configurations, processor time before its first write.
 """
 
@@ -85,6 +91,10 @@ BOOKING_REQUESTS = {
     "_validate_topology_connectivity": "BOOKING_TOPOLOGY_CHECK_SECONDS",
     "_update_device_statuses": "BOOKING_REQUEST_SECONDS",
     "_create_reservation_fork": "BOOKING_REQUEST_SECONDS",
+    # Each device the read again's batch left out, one hidden from the caller or deleted since
+    # the create's first read. That first read refuses a create that names one, so these are
+    # reached from the read again alone.
+    "_fetch_devices_best_effort": "BOOKING_REQUEST_SECONDS",
 }
 DYNAMIC_ONLY = {"_fetch_dynamic_templates", "_fetch_hypervisor_internal"}
 REQUEST_VERBS = {"get", "post", "put", "patch", "delete", "request", "send", "stream"}
@@ -116,12 +126,17 @@ CALLS = {
     "_lost_activation_race": {"_revert_flipped_devices_best_effort": 1},
     "_revert_flipped_devices_best_effort": {"_update_device_statuses": 1},
     "_create_reservation_fork_best_effort": {"_create_reservation_fork": 1, "_one_try": 1},
-    "_exclusive_read_with_token": {"_fetch_devices": 1, "read": 1},
+    "_exclusive_read_with_token": {"judged_devices_or_all_exclusive": 1, "read": 1},
+    "judged_devices_or_all_exclusive": {"_fetch_devices": 1, "_judged_as_system": 1},
+    "_judged_as_system": {"_fetch_devices_best_effort": 1},
+    "_fetch_devices_best_effort": {"fetch_one": 1},
     "_report_overlaps_after_exclusive_flip": {"_report_overlaps": 1, "read_exclusive": 1},
     "_report_overlaps": {"read_exclusive": 1},
 }
 # The hypervisors of dynamic requests, and the status batch.
 LOOPS = {"_validate_dynamic_requests", "_fetch_dynamic_templates", "_update_device_statuses"}
+# One request for each device, all started together.
+AT_ONCE = {"_fetch_devices_best_effort"}
 RETRIED = {"create_reservation", "_create_reservation_fork_best_effort"}
 LONGEST_WITHOUT_PUSHES_SECONDS = 300.0
 
@@ -384,12 +399,36 @@ def _judge_repeats(definitions: Definitions) -> None:
             found["loop"].add(name)
         if name in way - {ROUTE} and any(getattr(n, "decorator_list", None) for n in nodes):
             found["are decorated"].add(name)
-    expected = {"retry": RETRIED, "sleep": set(), "loop": LOOPS, "are decorated": set()}
+    loops = LOOPS | AT_ONCE
+    expected = {"retry": RETRIED, "sleep": set(), "loop": loops, "are decorated": set()}
     for what, names in expected.items():
         assert found[what] == names, _told(f"{sorted(found[what])} {what}, not {sorted(names)}")
 
 
-JUDGES = (_judge_requests, _judge_timeouts, _judge_retries, _judge_calls, _judge_repeats)
+def _judge_at_once(definitions: Definitions) -> None:
+    for name in AT_ONCE:
+        _path, function = _one(definitions, name)
+        nodes, requests = list(ast.walk(function)), _requests(function)
+        awaited = [n.value for n in nodes if isinstance(n, ast.Await)]
+        gathers = [n for n in awaited if "gather" in _used(getattr(n, "func", n))]
+        entered = [i.context_expr for n in nodes if isinstance(n, ast.AsyncWith) for i in n.items]
+        waits = [n for n in awaited if n not in gathers and n not in requests]
+        waits += [n for n in entered if "AsyncClient" not in _used(n) and n not in requests]
+        waits += [n for r in _repeated(function) for n in ast.walk(r) if isinstance(n, ast.Await)]
+        assert len(gathers) == 1 and not waits, _told(
+            f"{name} gathers {len(gathers)} times, and not once, or its requests wait for more "
+            f"than a connection: {[ast.unparse(n) for n in waits]}"
+        )
+
+
+JUDGES = (
+    _judge_requests,
+    _judge_timeouts,
+    _judge_retries,
+    _judge_calls,
+    _judge_repeats,
+    _judge_at_once,
+)
 
 
 def test_every_request_of_the_create_is_one_the_wait_counts():
@@ -412,6 +451,10 @@ def test_nothing_on_the_way_repeats_or_sleeps_but_the_steps_named_for_it():
     _judge_repeats(_definitions())
 
 
+def test_the_requests_counted_as_made_at_once_are():
+    _judge_at_once(_definitions())
+
+
 def _with(name: str, code: str) -> Definitions:
     """The definitions with `code` put first in the function `name`, and anything it defines
     at its own top level put beside it."""
@@ -428,6 +471,16 @@ def _with(name: str, code: str) -> Definitions:
 
 
 ASK = "call_service(url, 'GET', '/', timeout=10.0, auth=auth)"
+# The read of each device by itself, with how one is asked for and how all are.
+EACH_DEVICE = """
+async def _fetch_devices_best_effort(ids):
+    async with httpx.AsyncClient() as client:
+        async def fetch_one(one):
+            {one}
+        {all}
+"""
+ONE = "return await client.get(url, timeout=10.0)"
+ALL = "return await asyncio.gather(*[fetch_one(one) for one in ids])"
 
 
 @pytest.mark.parametrize(
@@ -450,6 +503,24 @@ ASK = "call_service(url, 'GET', '/', timeout=10.0, auth=auth)"
         ("create_reservation", "await retry_with_backoff(more)"),
         ("_create_reservation_fork_best_effort", "await _one_try()"),
         ("_report_overlaps", "await read_exclusive(ids)"),
+        # The devices one by one before the read that refuses a create naming a hidden one.
+        ("create_reservation", "await _judged_as_system(data.device_ids)"),
+        ("create_reservation", "await judged_devices_or_all_exclusive(data.device_ids, token)"),
+        ("judged_devices_or_all_exclusive", "await _judged_as_system(device_ids)"),
+        (
+            "create_reservation",
+            EACH_DEVICE.format(one=ONE, all="return [await fetch_one(one) for one in ids]"),
+        ),
+        (
+            "create_reservation",
+            EACH_DEVICE.format(
+                one=ONE, all="for some in ids: await asyncio.gather(*map(fetch_one, some))"
+            ),
+        ),
+        (
+            "create_reservation",
+            EACH_DEVICE.format(one=f"async with FEW_AT_ONCE: {ONE}", all=ALL),
+        ),
     ],
 )
 def test_a_create_that_asks_or_waits_once_more_is_found(name, code):
@@ -470,6 +541,14 @@ def test_a_create_that_asks_or_waits_once_more_is_found(name, code):
         ("create_reservation", "note(data)\ndef note(data):\n    return data.get('timeout')"),
         ("_fetch_devices", "ids = [str(d) for d in device_ids]"),
         ("_fetch_devices", "'''Ask again with call_service, in a loop.'''"),
+        ("create_reservation", EACH_DEVICE.format(one=ONE, all=ALL)),
+        (
+            "create_reservation",
+            EACH_DEVICE.format(
+                one=ONE,
+                all="asked = [fetch_one(one) for one in ids]; return await asyncio.gather(*asked)",
+            ),
+        ),
     ],
 )
 def test_a_create_that_takes_no_longer_passes(name, code):
@@ -495,9 +574,13 @@ def test_the_commit_sends_no_dynamic_request():
 
 
 def test_the_wait_is_the_sum_of_the_steps_of_the_longest_way_through_the_create():
-    """The visible devices, the devices, the check; the two retried steps; the devices again.
-    `CALLS` counts the read again twice, on two ways through the create that exclude each
-    other (a later start returns after its own)."""
+    """The visible devices, the devices, the check; the two retried steps; the devices again,
+    and then each one that read left out. `CALLS` counts the read again twice, on two ways
+    through the create that exclude each other (a later start returns after its own).
+
+    The devices left out are asked for at once, up to 200 of them, on a client that opens 100
+    connections: a request waits for a connection as long as its timeout at most, and then has
+    its timeout, however many there are."""
     committer = _constants(COMMITTER)
     request = committer["BOOKING_REQUEST_SECONDS"]
     waits = committer["BOOKING_RETRY_WAITS_SECONDS"]
@@ -509,6 +592,8 @@ def test_the_wait_is_the_sum_of_the_steps_of_the_longest_way_through_the_create(
         + retried  # the devices marked reserved
         + retried  # the copy of the topology
         + request  # the devices again
+        + request  # a connection for each device that read left out
+        + request  # each of those devices, all at once
     )
     assert _booking_bound() == longest
     assert committer["BOOKING_MARGIN_SECONDS"] >= request
