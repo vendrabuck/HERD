@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
+from herd_common.api_pages import add_api_pages
 from herd_common.background_tasks import await_stopped_task, log_task_crash
 from herd_common.consumer_schema_gate import (
     start_consumer_when_schema_ready,
@@ -194,7 +195,11 @@ app = FastAPI(
     description="Lab equipment reservation management for HERD",
     version=service_version("herd-reservations"),
     lifespan=lifespan,
+    openapi_url=None,
 )
+
+# The description and its pages, which work under the gateway's prefix (issue #2335).
+add_api_pages(app)
 
 add_cors_middleware(app, settings.cors_origins)
 

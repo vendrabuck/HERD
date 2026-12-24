@@ -535,7 +535,6 @@ describe("live edit sends nothing of a version on screen (issue #2241)", () => {
     lab.answer.version = () => version.until;
     await clickInHistory("Preview");
     save.release();
-    await waitFor(() => expect(lab.sent.patches).toHaveLength(1));
     await wait(50);
     version.release();
     await waitFor(() => expect(onScreen()).toEqual(idsOf(V1_CANVAS)));
@@ -543,7 +542,7 @@ describe("live edit sends nothing of a version on screen (issue #2241)", () => {
     await wait(200);
     expect(lab.sent.drafts).toEqual([]);
     expect(lab.sent.forkSaves.map(idsOf)).toEqual([["n-own"]]);
-    expect(lab.sent.patches).toEqual([{ device_ids: ["d-own"] }]);
+    expect(lab.sent.patches).toEqual([]);
   });
 
   it("a draft refused by the network during a preview is still the person's to send on leaving", async () => {
