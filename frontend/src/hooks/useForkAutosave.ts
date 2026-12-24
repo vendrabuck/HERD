@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { putForkCanvas } from "@/api/reservations";
 import { errorDetail, responseStatus } from "@/lib/errors";
+import { canvasSignature, isForkCanvasSuperseded } from "@/lib/forkWriteOrder";
 import { isSignedInAs } from "@/lib/signedInAccount";
 import { useAuthStore } from "@/stores/authStore";
 import type { ForkCanvasDraftResult } from "@/types/reservation.types";
@@ -45,46 +46,6 @@ export interface ForkAutosaveController {
   // server any more, and the canvas shown when autosave is next enabled is the
   // baseline.
   forgetBaseline: () => void;
-}
-
-// What the editor writes onto a line by itself after every load, never from a
-// user's edit: the page's pathfind effect stores each line's fresh path answer
-// (`updateEdgePathStatuses` in the topology store). A line's other data is set
-// when the line is drawn or edited.
-const EDGE_COMPUTED_FIELDS = ["pathValid", "pathHopCount"] as const;
-
-function edgeContentData(data: unknown): unknown {
-  if (typeof data !== "object" || data === null || Array.isArray(data)) return data;
-  if (!EDGE_COMPUTED_FIELDS.some((key) => key in data)) return data;
-  const { pathValid: _pathValid, pathHopCount: _pathHopCount, ...rest } = data as Record<string, unknown>;
-  return rest;
-}
-
-// A content-only signature of the canvas: the fields that define the wiring,
-// stripped of React Flow's transient per-render churn (selection, drag flags,
-// measured dimensions) and of the path answer the editor stores on each line
-// after loading (EDGE_COMPUTED_FIELDS). Two canvases with the same signature are
-// the same draft, so selection, hover, and the pathfind answer that lands after
-// live edit opens never trigger a draft PUT: opening live edit writes nothing.
-// A PUT sent for a real edit still carries the canvas whole, path answers
-// included.
-function canvasSignature(canvas: CanvasData): string {
-  const nodes = (canvas.nodes ?? []).map((n) => ({
-    id: n.id,
-    type: n.type,
-    position: n.position,
-    data: n.data,
-  }));
-  const edges = (canvas.edges ?? []).map((e) => ({
-    id: e.id,
-    source: e.source,
-    target: e.target,
-    sourceHandle: e.sourceHandle ?? null,
-    targetHandle: e.targetHandle ?? null,
-    type: e.type,
-    data: edgeContentData(e.data),
-  }));
-  return JSON.stringify({ nodes, edges, selectedEdgeLayer: canvas.selectedEdgeLayer });
 }
 
 /**
@@ -162,15 +123,20 @@ export function useForkAutosave(params: {
   // Bumped to arm the debounce for a canvas that did not change just now.
   const [owedDrafts, setOwedDrafts] = useState(0);
 
-  // THE way a canvas that was sent and taken becomes the baseline. When it is not the
-  // canvas held now, that one is still owed: its timer is armed again if it has none left
-  // (its draft went out, and an older canvas was stored after it).
-  const recordStored = useCallback((stored: string) => {
-    lastSavedRef.current = stored;
-    if (stored !== latestRef.current.signature && timeoutRef.current === null) {
-      setOwedDrafts((n) => n + 1);
-    }
+  // The canvas held now is still owed: its timer is armed again if it has none left.
+  const armOwedDraft = useCallback(() => {
+    if (timeoutRef.current === null) setOwedDrafts((n) => n + 1);
   }, []);
+  // THE way a canvas that was sent and taken becomes the baseline. When it is not the
+  // canvas held now, that one is still owed (its draft went out, and the answer to an
+  // older one came after it).
+  const recordStored = useCallback(
+    (stored: string) => {
+      lastSavedRef.current = stored;
+      if (stored !== latestRef.current.signature) armOwedDraft();
+    },
+    [armOwedDraft],
+  );
 
   // Sends one draft PUT and settles it: the baseline and status on success,
   // the validation callback under the rules above. Shared by the debounce and
@@ -194,6 +160,15 @@ export function useForkAutosave(params: {
         }
       })
       .catch((err: unknown) => {
+        if (isForkCanvasSuperseded(err)) {
+          // A newer canvas of this page is stored, so this one is not wanted, and nothing
+          // is said. The page may not know that of the canvas held now (the answer to its
+          // Commit was lost, say): it is then still owed.
+          const held = latestRef.current.signature;
+          if (held === lastSavedRef.current) setStatus("saved");
+          else armOwedDraft();
+          return;
+        }
         setStatus("error");
         setRefused(
           responseStatus(err) === 403
@@ -205,7 +180,7 @@ export function useForkAutosave(params: {
         inFlightRef.current.delete(settled);
       });
     inFlightRef.current.add(settled);
-  }, [editedAs, recordStored]);
+  }, [editedAs, recordStored, armOwedDraft]);
 
   // Seed the baseline when autosave is enabled and holds none: the first time, and
   // after `forgetBaseline`. Kept while disabled, see the hook's own comment.

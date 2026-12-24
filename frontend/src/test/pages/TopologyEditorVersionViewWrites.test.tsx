@@ -123,6 +123,12 @@ interface Put {
   expected_revision: number;
 }
 
+interface ForkWrite {
+  kind: "draft" | "save" | "restore";
+  canvas: CanvasData;
+  order?: { session_id: string; number: number };
+}
+
 function held() {
   let release!: () => void;
   const until = new Promise<void>((resolve) => (release = resolve));
@@ -138,6 +144,7 @@ function serve() {
     patches: [] as { device_ids: string[] }[],
     restores: 0,
     forkReads: 0,
+    forkWrites: [] as ForkWrite[],
   };
   // Settled before each answer; a Response is the answer. Replaced by the tests.
   const answer = {
@@ -150,8 +157,29 @@ function serve() {
     patch: async (): Promise<Response | void> => {},
     reservationRead: async (): Promise<Response | void> => {},
   };
-  // The stored draft of the fork. A write stores its canvas as it is answered.
+  // The stored draft of the fork. A write stores its canvas as it is answered, unless a
+  // newer one of its session is stored: cabling's rule (TOPO-ORDER-1).
   const fork = { canvas: OWN };
+  const marks = new Map<string, number>();
+  const store = ({ canvas, order }: ForkWrite): Response | undefined => {
+    if (order) {
+      if (order.number < (marks.get(order.session_id) ?? 0)) {
+        return HttpResponse.json(
+          { detail: { error: "fork_canvas_superseded", message: "a newer canvas is stored" } },
+          { status: 409 },
+        );
+      }
+      marks.set(order.session_id, order.number);
+    }
+    fork.canvas = canvas;
+    return undefined;
+  };
+  const arrived = async (kind: ForkWrite["kind"], request: Request, restored?: CanvasData) => {
+    const body = (await request.json()) as { canvas_data: CanvasData; write_order?: ForkWrite["order"] };
+    const write = { kind, canvas: restored ?? body.canvas_data, order: body.write_order };
+    sent.forkWrites.push(write);
+    return write;
+  };
   const forkAnswer = () =>
     HttpResponse.json({
       id: "fork-1",
@@ -236,25 +264,25 @@ function serve() {
     }),
     http.get(`/api/reservations/${RES_ID}/fork/versions/:version`, readVersion),
     http.put(`/api/reservations/${RES_ID}/fork/canvas`, async ({ request }) => {
-      sent.drafts.push(((await request.json()) as { canvas_data: CanvasData }).canvas_data);
+      const write = await arrived("draft", request);
+      sent.drafts.push(write.canvas);
       sent.log.push("draft");
-      const other = await answer.draft();
+      const other = (await answer.draft()) ?? store(write);
       sent.log.push("draft answered");
-      if (!other) fork.canvas = sent.drafts[sent.drafts.length - 1];
       return other ?? HttpResponse.json({ id: "fork-1", valid: true, invalid_edges: [], draft_restored_from_id: null });
     }),
     http.post(`/api/reservations/${RES_ID}/fork/save`, async ({ request }) => {
-      sent.forkSaves.push(((await request.json()) as { canvas_data: CanvasData }).canvas_data);
-      const other = await answer.forkSave();
+      const write = await arrived("save", request);
+      sent.forkSaves.push(write.canvas);
+      const other = (await answer.forkSave()) ?? store(write);
       if (other) return other;
-      fork.canvas = sent.forkSaves[sent.forkSaves.length - 1];
       return HttpResponse.json({ fork_id: "fork-1", version_number: 3, released: [], built: [], unchanged_count: 0 });
     }),
-    http.post(`/api/reservations/${RES_ID}/fork/versions/:version/restore`, async ({ params }) => {
+    http.post(`/api/reservations/${RES_ID}/fork/versions/:version/restore`, async ({ params, request }) => {
       sent.restores += 1;
       sent.log.push("restore");
-      const other = await answer.restore();
-      if (!other) fork.canvas = versions.find((v) => v.id === params.version)!.canvas_data;
+      const write = await arrived("restore", request, versions.find((v) => v.id === params.version)!.canvas_data);
+      const other = (await answer.restore()) ?? store(write);
       return other ?? HttpResponse.json({ id: "fork-1", valid: true, invalid_edges: [], draft_restored_from_id: "v-1" });
     }),
   );
@@ -269,6 +297,8 @@ function serve() {
     answer,
     fork,
     forkAnswer,
+    // A write whose answer the page did not get, or got as a failure, is stored after all.
+    storedLate: (write: ForkWrite) => store(write) === undefined,
     // Another person saves the topology: this page's next Save is refused.
     someoneElseSaves: () => {
       topology = { ...topology, revision: topology.revision + 1, canvas_data: THEIRS };
@@ -1566,6 +1596,184 @@ describe("a Commit holds its canvas until its last answer (issues #2288 and #230
 // The invariant: the live editor never lets a person edit, autosave, or Commit from a copy
 // of the fork that this mount of the page did not read from the server. The cache is one
 // tab's, kept between the two visits: coming back without a reload.
+// Issues #2425 and #2426: the page numbers its canvases, and the server refuses the older one
+// of a page (`store` above is its rule). What the page sends, and what it says and does when
+// an answer is lost or a canvas is refused, are the page's own.
+describe("the newest canvas of this page stays, whatever order its writes are stored in", () => {
+  const MAY_BE_STORED =
+    "No usable answer came back, so this Commit may still be stored. Your canvas is unchanged. Commit again to make sure it is stored.";
+  const LONG_MS = 20_000;
+  const AUTOSAVED = { timeout: FORK_AUTOSAVE_DELAY_MS + 3000 };
+  const xOf = (canvas: CanvasData) => canvas.nodes[0].position.x;
+  const errorsShown = () => toastError.mock.calls.map(([message]) => toastText(message));
+  const commit = () => fireEvent.click(button("Commit to reservation"));
+  const committed = () => waitFor(() => expect(button("Commit to reservation")).toBeEnabled());
+  const numbers = (lab: ReturnType<typeof serve>) => lab.sent.forkWrites.map((w) => w.order!.number);
+  const timedOut = async () =>
+    HttpResponse.json({ detail: "Failed to contact cabling service: ReadTimeout" }, { status: 503 });
+
+  it("a Commit answered 503 and stored late does not replace the draft made since, and the page said it may be stored", async () => {
+    const lab = serve();
+    const view = await open("live");
+    lab.answer.forkSave = timedOut;
+    commit();
+    await waitFor(() => expect(errorsShown()).toEqual([MAY_BE_STORED]));
+    expect(toastError.mock.calls[0][1]).toMatchObject({ duration: Infinity });
+    await committed();
+    moveOwnNode(51);
+    await waitFor(() => expect(xOf(lab.fork.canvas)).toBe(51), AUTOSAVED);
+    await screen.findByText("Draft saved");
+    expect(lab.storedLate(lab.sent.forkWrites[0])).toBe(false);
+    view.unmount();
+    await wait(50);
+    expect(xOf(lab.fork.canvas)).toBe(51);
+    expect(lab.sent.forkWrites.map((w) => w.kind)).toEqual(["save", "draft"]);
+  }, LONG_MS);
+
+  it("the note that a Commit may be stored goes when the next Commit starts", async () => {
+    const lab = serve();
+    await open("live");
+    lab.answer.forkSave = timedOut;
+    commit();
+    await waitFor(() => expect(errorsShown()).toEqual([MAY_BE_STORED]));
+    const { id } = toastError.mock.calls[0][1] as { id: string };
+    await committed();
+    toastDismiss.mockClear();
+    lab.answer.forkSave = async () => {};
+    commit();
+    await waitFor(() => expect(toastDismiss).toHaveBeenCalledWith(id));
+    await committed();
+    // The same canvas again: the number of the first one, so both are taken.
+    const [first, second] = lab.sent.forkWrites;
+    expect(second.order).toEqual(first.order);
+  });
+
+  it.each([true, false])(
+    "a draft still on its way at the click of Commit is refused after it, without a word (the Commit's answer arrives: %s)",
+    async (answers) => {
+      const lab = serve();
+      await open("live");
+      const onItsWay = held();
+      lab.answer.draft = () => onItsWay.until;
+      moveOwnNode(31);
+      await waitFor(() => expect(lab.sent.drafts).toHaveLength(1), AUTOSAVED);
+      moveOwnNode(62);
+      if (!answers) {
+        lab.answer.forkSave = async () => {
+          expect(lab.storedLate(lab.sent.forkWrites[1])).toBe(true);
+          return timedOut();
+        };
+      }
+      commit();
+      await waitFor(() => expect(lab.sent.forkSaves).toHaveLength(1));
+      await committed();
+      const said = answers ? [] : [MAY_BE_STORED];
+      lab.answer.draft = async () => {};
+      onItsWay.release();
+      await waitFor(() => expect(lab.sent.log).toContain("draft answered"));
+      await screen.findByText("Draft saved", undefined, AUTOSAVED);
+      expect(xOf(lab.fork.canvas)).toBe(62);
+      expect(errorsShown()).toEqual(said);
+      expect(screen.queryByText(/Draft not saved/)).toBeNull();
+      await wait(FORK_AUTOSAVE_DELAY_MS + 300);
+      // A canvas the page was told is stored is not sent again; one it was not is.
+      expect(lab.sent.drafts.map(xOf)).toEqual(answers ? [31] : [31, 62]);
+      expect(xOf(lab.fork.canvas)).toBe(62);
+    },
+    LONG_MS,
+  );
+
+  it("a draft of the Commit's own canvas sent while the Commit is out carries its number, so the Commit is taken after it", async () => {
+    const lab = serve();
+    await open("live");
+    const answered = held();
+    lab.answer.forkSave = () => answered.until;
+    moveOwnNode(40);
+    commit();
+    await waitFor(() => expect(lab.sent.drafts).toHaveLength(1), AUTOSAVED);
+    const [save, draft] = lab.sent.forkWrites;
+    expect([save.kind, draft.kind]).toEqual(["save", "draft"]);
+    expect(draft.order).toEqual(save.order);
+    answered.release();
+    await committed();
+    expect(errorsShown()).toEqual([]);
+    expect(xOf(lab.fork.canvas)).toBe(40);
+  }, LONG_MS);
+
+  it("the numbers go on when the editor is left and opened again, so a write from before is still the older one", async () => {
+    const lab = serve();
+    const client = newClient();
+    const view = await open("live", client);
+    moveOwnNode(10);
+    lab.answer.draft = timedOut;
+    view.unmount();
+    await waitFor(() => expect(lab.sent.log).toContain("draft answered"));
+    lab.answer.draft = async () => {};
+    await open("live", client);
+    moveOwnNode(20);
+    await waitFor(() => expect(xOf(lab.fork.canvas)).toBe(20), AUTOSAVED);
+    expect(lab.storedLate(lab.sent.forkWrites[0])).toBe(false);
+    expect(xOf(lab.fork.canvas)).toBe(20);
+  }, LONG_MS);
+
+  it("a restore is newer than every canvas sent before it and older than every one after", async () => {
+    const lab = serve();
+    await open("live");
+    moveOwnNode(10);
+    await confirmForkRestore();
+    await waitFor(() => expect(onScreen()).toEqual(idsOf(V1_CANVAS)));
+    commit();
+    await waitFor(() => expect(lab.sent.forkSaves).toHaveLength(1));
+    await committed();
+    expect(lab.sent.forkWrites.map((w) => w.kind)).toEqual(["draft", "restore", "save"]);
+    const [draft, restore, save] = numbers(lab);
+    expect(restore).toBeGreaterThan(draft);
+    expect(save).toBeGreaterThan(restore);
+    expect(new Set(lab.sent.forkWrites.map((w) => w.order!.session_id)).size).toBe(1);
+  });
+
+  const refusal = (status: number, detail: unknown) => async () => HttpResponse.json({ detail }, { status });
+  it.each([
+    ["no answer", async () => HttpResponse.error(), MAY_BE_STORED],
+    ["a 500", refusal(500, "Internal Server Error"), MAY_BE_STORED],
+    ["a gateway's 502", async () => new HttpResponse("Bad Gateway", { status: 502 }), MAY_BE_STORED],
+    ["a gateway's 504", async () => new HttpResponse("", { status: 504 }), MAY_BE_STORED],
+    ["a 503 in words", timedOut, MAY_BE_STORED],
+    [
+      "a 503 that says nothing was stored",
+      refusal(503, { error: "fork_write_expired", message: "Too late, nothing was stored." }),
+      "Too late, nothing was stored.",
+    ],
+    [
+      "a 503 of path choice",
+      refusal(503, { error: "device_types_unavailable", message: "Nothing was changed." }),
+      "Nothing was changed.",
+    ],
+    ["a 409", refusal(409, "Fork is archived and cannot be edited"), "Fork is archived and cannot be edited"],
+    ["an older canvas", refusal(409, { error: "fork_canvas_superseded", message: "A newer one is stored." }), "A newer one is stored."],
+  ])("a Commit that failed with %s says what may have become of it", async (_what, answer: () => Promise<Response>, says) => {
+    const lab = serve();
+    await open("live");
+    lab.answer.forkSave = answer;
+    commit();
+    await waitFor(() => expect(errorsShown()).toEqual([says]));
+    await committed();
+    expect(flowProps.current).toMatchObject({ nodesDraggable: true });
+  });
+
+  it("a restore the server gave up as too late stored nothing: the page says so and the canvas stays editable", async () => {
+    const lab = serve();
+    await open("live");
+    lab.answer.restore = refusal(503, { error: "fork_write_expired", message: "Too late, nothing was stored." });
+    await confirmForkRestore();
+    await waitFor(() => expect(errorsShown()).toEqual(["Too late, nothing was stored."]));
+    await committed();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(flowProps.current).toMatchObject({ nodesDraggable: true });
+    expect(onScreen()).toEqual(["n-own"]);
+  });
+});
+
 describe("the live editor opened again works on the draft read then, never on an older copy (issue #2241)", () => {
   const addDevice = () => act(() => store().addDeviceNode(deviceNode("n-new", "d-new")));
   const unavailable = { status: 503 };

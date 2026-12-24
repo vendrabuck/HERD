@@ -20,6 +20,11 @@ export const OFFLINE_COMMIT_TEXT =
   "Nothing was committed, because the browser is offline. Your canvas is unchanged. Commit again once you are back online.";
 export const OFFLINE_COMMIT_TOAST_ID = "offline-commit";
 
+/** A Commit whose fork save got no answer that says what became of it (TOPO-UIFORK-19). */
+export const COMMIT_MAY_BE_STORED_TEXT =
+  "No usable answer came back, so this Commit may still be stored. Your canvas is unchanged. Commit again to make sure it is stored.";
+export const COMMIT_MAY_BE_STORED_TOAST_ID = "commit-may-be-stored";
+
 /** A Commit whose reservation could not be read, or not read again: nothing was sent. */
 export const RESERVATION_UNREAD_COMMIT_TEXT =
   "Could not load this reservation, so nothing was committed; reload the page to try again";

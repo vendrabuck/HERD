@@ -9,6 +9,7 @@ import { rejectOnAbort, withClientTimeout } from "@/api/client";
 import {
   FORK_RESTORE_TIMEOUT_MS,
   fetchForkVersion,
+  forkWriteMayBeStored,
   forkVersionKey,
   trackForkWrite,
   useForkVersion,
@@ -22,7 +23,6 @@ import { splitProposalItems } from "@/lib/canvasNodes";
 import { previewCanvasOf } from "@/lib/canvasPersist";
 import { toastLeftOutProposal } from "@/lib/leftOutProposal";
 import { errorDetail } from "@/lib/errors";
-import { REFUSES_WITH_4XX_ONLY } from "@/lib/removalOutcome";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 
 export type ForkHistoryViewMode = "idle" | "preview" | "diff";
@@ -342,7 +342,7 @@ export function useForkVersionPreview({
       } catch (err: unknown) {
         // `useRestoreForkVersion`'s onError has shown the failure, by the same rule.
         setIsRestoring(false);
-        if (REFUSES_WITH_4XX_ONLY(err)) setUnsettledRestore(version.version_number);
+        if (forkWriteMayBeStored(err)) setUnsettledRestore(version.version_number);
         return;
       }
       onDraftReplaced?.(splitProposalItems(detail.canvas_data, held).nodes);

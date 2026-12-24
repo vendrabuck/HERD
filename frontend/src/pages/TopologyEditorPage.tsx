@@ -44,6 +44,7 @@ import {
   forkConflictDetail,
   forkDeviceNotMemberDetail,
   forkL3ConfigUnavailableDetail,
+  forkWriteMayBeStored,
   forkL3IntentInvalidDetail,
   forkL3IntentMalformedDetail,
 } from "@/api/reservations";
@@ -59,6 +60,8 @@ import {
 import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
 import {
   COMMITTED_CANVAS_UNREAD_TEXT,
+  COMMIT_MAY_BE_STORED_TEXT,
+  COMMIT_MAY_BE_STORED_TOAST_ID,
   COMMIT_WITHOUT_NEW_DEVICES_TEXT,
   NO_DEVICE_COMMIT_TEXT,
   OFFLINE_COMMIT_TEXT,
@@ -2014,6 +2017,7 @@ function TopologyEditorInner() {
       canvasLabels.get(deviceId) ?? takenOffNames.nameOf(deviceId);
     dismissDeviceSetAfterSave();
     toast.dismiss(OFFLINE_COMMIT_TOAST_ID);
+    toast.dismiss(COMMIT_MAY_BE_STORED_TOAST_ID);
     setIsCommitting(true);
     // The PATCH names the whole set, so each one starts from the set as it is booked
     // now: a device added elsewhere since the page read the reservation stays (#2320).
@@ -2098,8 +2102,10 @@ function TopologyEditorInner() {
         // shape the server refused outright (the panel should make this
         // impossible to produce, so it is surfaced rather than swallowed); an
         // l3_config_unavailable 503 means the gate itself could not run.
+        // With no answer, or one that does not say what became of the save, the
+        // server may still store it (TOPO-UIFORK-19).
         // Any other error (a plain 409 for a non-ACTIVE or ARCHIVED fork, a
-        // transport failure) toasts generically.
+        // save the server gave up as too late) toasts generically.
         const conflict = forkConflictDetail(err);
         const notMember = forkDeviceNotMemberDetail(err);
         const l3Invalid = forkL3IntentInvalidDetail(err);
@@ -2134,6 +2140,10 @@ function TopologyEditorInner() {
           );
         } else if (l3Unavailable) {
           toast.error("Could not verify routing intent: inventory unavailable");
+        } else if (forkWriteMayBeStored(err)) {
+          toastErrorUntilDismissed(COMMIT_MAY_BE_STORED_TEXT, {
+            id: COMMIT_MAY_BE_STORED_TOAST_ID,
+          });
         } else {
           // Issue #1406: a structured body none of the narrowers above
           // accepted (a port-claim 409 whose fields are not in shape among

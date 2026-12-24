@@ -123,7 +123,7 @@ interface TopologyState {
   // "empty intent is no intent" rule, so a canvas that never had any routes
   // touched looks identical to one that had its last route removed). A node
   // change on either branch always produces a new `data` object, which is
-  // what useForkAutosave's `canvasSignature` (a JSON content signature built
+  // what the fork autosave's `canvasSignature` (a JSON content signature built
   // over each node's `data`, not a reference/identity comparison) picks up,
   // so this marks the canvas dirty the same way every other node/edge edit
   // does with no separate dirty flag needed.

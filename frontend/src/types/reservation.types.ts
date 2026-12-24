@@ -417,6 +417,15 @@ export interface ForkConnectionDelta {
   edge_key: string | null;
 }
 
+/**
+ * `write_order` of a fork's draft PUT, save, and restore: the place of one canvas among
+ * those one page load sends to the fork (TOPO-ORDER-1).
+ */
+export interface ForkWriteOrder {
+  session_id: string;
+  number: number;
+}
+
 // POST /reservations/{id}/fork/save: the reconcile result. The parent topology's
 // history is untouched; the released/built delta and the new fork version are the
 // only durable effects.

@@ -58,7 +58,9 @@ import {
   wiringRowsInFlight,
   type WiringPollContext,
 } from "@/lib/statusPolling";
+import { nextForkWriteOrder } from "@/lib/forkWriteOrder";
 import {
+  detailText,
   errorDetail,
   hasFields,
   isInstantString,
@@ -67,6 +69,7 @@ import {
   isOptionalString,
   isString,
   isStringList,
+  responseDetail,
   structuredDetail,
 } from "@/lib/errors";
 import { appendReservationListFilters } from "@/lib/reservationFilters";
@@ -899,6 +902,7 @@ export async function putForkCanvas(
     reservationId,
     apiClient.put<ForkCanvasDraftResult>(`/reservations/${reservationId}/fork/canvas`, {
       canvas_data: canvasData,
+      write_order: nextForkWriteOrder(reservationId, canvasData),
     }),
   );
   return resp.data;
@@ -911,7 +915,7 @@ export async function saveReservationFork(
 ): Promise<ForkSaveResult> {
   const resp = await apiClient.post<ForkSaveResult>(
     `/reservations/${reservationId}/fork/save`,
-    { canvas_data: canvasData },
+    { canvas_data: canvasData, write_order: nextForkWriteOrder(reservationId, canvasData) },
   );
   return resp.data;
 }
@@ -1035,7 +1039,7 @@ export async function restoreForkVersion(
     Promise.race([
       apiClient.post<ForkVersionRestoreResult>(
         `/reservations/${reservationId}/fork/versions/${versionId}/restore`,
-        undefined,
+        { write_order: nextForkWriteOrder(reservationId, null) },
         { signal: bound },
       ),
       rejectOnAbort(bound),
@@ -1080,11 +1084,17 @@ export function useRestoreForkVersion(reservationId: string) {
     },
     // The route answers 503 for a cabling 5xx or a lost cabling answer, both
     // of which may follow a restore cabling made, so only a 4xx means the
-    // draft is unchanged (REFUSES_WITH_4XX_ONLY, issue #1782). The fork is
+    // draft is unchanged (REFUSES_WITH_4XX_ONLY, issue #1782), or a 503 that
+    // says so (forkWriteMayBeStored). The fork is
     // read again whatever the failure, without making the message wait, so
     // the panel's restored-draft chip shows what is stored.
     onError: (err) => {
-      toastRemovalFailure(err, FORK_RESTORE_ANSWER_LOST_TEXT, "Failed to restore version", REFUSES_WITH_4XX_ONLY);
+      toastRemovalFailure(
+        err,
+        FORK_RESTORE_ANSWER_LOST_TEXT,
+        (refused) => structuredMessage(refused) ?? errorDetail(refused, "Failed to restore version"),
+        forkWriteMayBeStored,
+      );
       readAgainWithoutWaiting(queryClient, { queryKey: forkKey(reservationId) });
     },
   });
@@ -1330,6 +1340,26 @@ export function forkDeviceNotMemberDetail(err: unknown): ForkDeviceNotMemberDeta
     409,
     (d) => d.error === "fork_device_not_member" && isStringList(d.device_ids),
   );
+}
+
+/**
+ * Whether a failed Commit or restore may be stored all the same, now or in a moment: any
+ * failure but a 4xx, and but a 503 that carries an `error` of its own, which the server
+ * gives only when it stored nothing.
+ */
+export function forkWriteMayBeStored(err: unknown): boolean {
+  return (
+    REFUSES_WITH_4XX_ONLY(err) &&
+    structuredDetail(err, 503, (d) => typeof d.error === "string") === null
+  );
+}
+
+/** The `message` of a structured refusal, or null when it has none to show. */
+function structuredMessage(err: unknown): string | null {
+  const detail = responseDetail(err);
+  if (!detail || typeof detail !== "object" || Array.isArray(detail)) return null;
+  const { message } = detail as { message?: unknown };
+  return typeof message === "string" ? detailText(message, "") || null : null;
 }
 
 // Narrow an axios error's response detail to the structured fork-save L3
