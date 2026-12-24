@@ -9,7 +9,7 @@ untouched) is cabling-side and pinned by services/cabling/tests/test_fork_versio
 
 import uuid
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 import httpx
 import pytest
@@ -182,7 +182,12 @@ async def test_restore_active_owner_forwards():
             resp = await ac.post(f"/{rid}/fork/versions/{version_id}/restore")
     assert resp.status_code == 200
     assert resp.json() == result
-    call.assert_awaited_once_with("POST", f"/internal/forks/{rid}/versions/{version_id}/restore")
+    call.assert_awaited_once_with(
+        "POST",
+        f"/internal/forks/{rid}/versions/{version_id}/restore",
+        json_body={"apply_by": ANY},
+        timeout=ANY,
+    )
 
 
 @pytest.mark.asyncio

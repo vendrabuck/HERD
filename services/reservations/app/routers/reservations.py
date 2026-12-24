@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 import httpx
@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, s
 from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from herd_common.column_text import ColumnText
+from herd_common.fork_write_order import FORK_WRITE_EXPIRED_ERROR, WriteOrder
 from herd_common.internal_auth import internal_token_matches
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH
 from herd_common.reservation_names import (
@@ -86,7 +87,9 @@ from app.services.reporting_service import (
     rollup_by_group,
 )
 from app.services.reservation_service import (
-    _FORK_SAVE_TIMEOUT_SECONDS,
+    FORK_DRAFT_APPLY_SECONDS,
+    FORK_SAVE_APPLY_SECONDS,
+    FORK_WRITE_MARGIN_SECONDS,
     OWNER_CANNOT_SEE_ADDED_DEVICES,
     OWNER_VISIBILITY_UNAVAILABLE,
     PURPOSE_CATEGORY_NONE,
@@ -1344,9 +1347,15 @@ _WIRING_RETRY_ALLOWED_STATUSES = frozenset(
 
 
 class ForkCanvasBody(BaseModel):
-    """Body for PUT /{id}/fork/canvas: the loose draft canvas (matches cabling)."""
+    """Body for PUT /{id}/fork/canvas: the loose draft canvas (matches cabling).
+
+    `write_order`, here and on the save and the restore, is the place of this canvas among
+    those one page session sends (TOPO-ORDER-1). It is passed on to cabling and read by
+    nothing here; a body without it is stored as the last writer's.
+    """
 
     canvas_data: dict[str, Any]
+    write_order: WriteOrder | None = None
 
 
 class ForkSaveBody(BaseModel):
@@ -1357,6 +1366,13 @@ class ForkSaveBody(BaseModel):
     """
 
     canvas_data: dict[str, Any]
+    write_order: WriteOrder | None = None
+
+
+class ForkRestoreBody(BaseModel):
+    """Optional body for POST /{id}/fork/versions/{version_id}/restore."""
+
+    write_order: WriteOrder | None = None
 
 
 async def _load_owned_or_admin(
@@ -1422,6 +1438,38 @@ def _relay_success_body(resp: httpx.Response, *, unreadable_detail: str, max_dep
         raise HTTPException(status_code=503, detail=unreadable_detail) from None
 
 
+async def _cabling_canvas_write(
+    method: str,
+    path: str,
+    json_body: dict,
+    *,
+    write_order: WriteOrder | None,
+    apply_within: float,
+) -> httpx.Response:
+    """Forward one write of a fork's canvas, THE way a draft, a save, and a restore reach
+    cabling (issue #2425, RES-FORK-26).
+
+    It carries the caller's `write_order`, when there is one, and `apply_by`, the moment
+    its commit must start by, and this service waits `FORK_WRITE_MARGIN_SECONDS` longer
+    than that. So a write that is answered here as failed for running out of time is not
+    stored afterwards.
+    """
+    apply_by = datetime.now(timezone.utc) + timedelta(seconds=apply_within)
+    limits: dict[str, Any] = {"apply_by": apply_by.isoformat()}
+    if write_order is not None:
+        limits["write_order"] = write_order.model_dump(mode="json")
+    return await _cabling_fork_call(
+        method,
+        path,
+        json_body={**json_body, **limits},
+        timeout=apply_within + FORK_WRITE_MARGIN_SECONDS,
+    )
+
+
+def _is_expired_write(detail: Any) -> bool:
+    return isinstance(detail, dict) and detail.get("error") == FORK_WRITE_EXPIRED_ERROR
+
+
 def _relay_cabling_fork_response(
     resp: httpx.Response, *, unreadable_detail: str = CABLING_UNAVAILABLE
 ) -> Any:
@@ -1444,6 +1492,9 @@ def _relay_cabling_fork_response(
     A 2xx whose body does not parse (issue #1577), or nests deeper than
     `FORK_ANSWER_MAX_DEPTH` levels (issue #2033), answers 503 `unreadable_detail`;
     the save route passes its own wording, since its save most likely committed.
+
+    Cabling's 409 for a canvas write past its `apply_by` becomes a 503 with the same detail
+    (RES-FORK-26): the caller asked for nothing wrong, and may ask again.
     """
     if resp.status_code >= 500:
         detail = _cabling_detail(resp, fallback=None)
@@ -1452,9 +1503,10 @@ def _relay_cabling_fork_response(
             detail=detail if detail is not None else CABLING_UNAVAILABLE,
         )
     if resp.status_code >= 400:
+        detail = _cabling_detail(resp, fallback=CABLING_REQUEST_FAILED)
         raise HTTPException(
-            status_code=resp.status_code,
-            detail=_cabling_detail(resp, fallback=CABLING_REQUEST_FAILED),
+            status_code=503 if _is_expired_write(detail) else resp.status_code,
+            detail=detail,
         )
     return _relay_success_body(
         resp, unreadable_detail=unreadable_detail, max_depth=FORK_ANSWER_MAX_DEPTH
@@ -1607,10 +1659,12 @@ async def update_reservation_fork_canvas(
         raise HTTPException(status_code=503, detail=OWNER_VISIBILITY_UNAVAILABLE) from None
 
     try:
-        resp = await _cabling_fork_call(
+        resp = await _cabling_canvas_write(
             "PUT",
             f"/internal/forks/{reservation_id}/canvas",
-            json_body={"canvas_data": body.canvas_data},
+            {"canvas_data": body.canvas_data},
+            write_order=body.write_order,
+            apply_within=FORK_DRAFT_APPLY_SECONDS,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=unavailable_detail(exc))
@@ -1769,15 +1823,16 @@ async def save_reservation_fork(
         raise HTTPException(status_code=409, detail=FORK_SAVE_REQUIRES_ACTIVE)
 
     try:
-        resp = await _cabling_fork_call(
+        resp = await _cabling_canvas_write(
             "POST",
             f"/internal/forks/{reservation_id}/save",
-            json_body={
+            {
                 "canvas_data": body.canvas_data,
                 "created_by": str(user_id),
                 "member_device_ids": [str(d) for d in reservation.device_ids],
             },
-            timeout=_FORK_SAVE_TIMEOUT_SECONDS,
+            write_order=body.write_order,
+            apply_within=FORK_SAVE_APPLY_SECONDS,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=unavailable_detail(exc))
@@ -1930,6 +1985,7 @@ async def get_reservation_fork_version(
 async def restore_reservation_fork_version(
     reservation_id: uuid.UUID,
     version_id: uuid.UUID,
+    body: ForkRestoreBody | None = None,
     db: AsyncSession = Depends(get_db),
     payload: dict = Depends(get_current_user_payload),
 ):
@@ -1957,8 +2013,12 @@ async def restore_reservation_fork_version(
         raise HTTPException(status_code=409, detail=FORK_RESTORE_REQUIRES_ACTIVE)
 
     try:
-        resp = await _cabling_fork_call(
-            "POST", f"/internal/forks/{reservation_id}/versions/{version_id}/restore"
+        resp = await _cabling_canvas_write(
+            "POST",
+            f"/internal/forks/{reservation_id}/versions/{version_id}/restore",
+            {},
+            write_order=body.write_order if body else None,
+            apply_within=FORK_DRAFT_APPLY_SECONDS,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=unavailable_detail(exc))

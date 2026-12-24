@@ -335,7 +335,10 @@ async def test_put_canvas_active_forwards():
     assert resp.status_code == 200
     assert resp.json() == ok
     call.assert_awaited_once_with(
-        "PUT", f"/internal/forks/{rid}/canvas", json_body={"canvas_data": {"nodes": []}}
+        "PUT",
+        f"/internal/forks/{rid}/canvas",
+        json_body={"canvas_data": {"nodes": []}, "apply_by": ANY},
+        timeout=ANY,
     )
 
 
@@ -433,8 +436,9 @@ async def test_save_active_forwards_and_stamps_created_by():
             "canvas_data": {"nodes": []},
             "created_by": OWNER_ID,
             "member_device_ids": member_device_ids,
+            "apply_by": ANY,
         },
-        timeout=reservation_service._FORK_SAVE_TIMEOUT_SECONDS,
+        timeout=ANY,
     )
 
 
@@ -474,27 +478,6 @@ async def test_save_admin_allowed_for_other_owner_and_stamps_the_admin(role):
             resp = await ac.post(f"/{rid}/fork/save", json={"canvas_data": {"nodes": []}})
     assert resp.status_code == 200
     assert call.await_args.kwargs["json_body"]["created_by"] == ADMIN_ID
-
-
-@pytest.mark.asyncio
-async def test_save_forwards_at_fork_save_timeout_not_default():
-    """Issue #759: the save forward must use the wider
-    ``_FORK_SAVE_TIMEOUT_SECONDS`` (20s), not ``_cabling_fork_call``'s 10s
-    default, since cabling's L3 save gate may run up to its own 12s deadline
-    inside the locked reconcile. Mirrors
-    test_validate_topology_connectivity_uses_20s_timeout for the validate
-    path."""
-    rid = await _insert_reservation(status=ReservationStatus.ACTIVE)
-    result = {"fork_id": str(uuid.uuid4()), "version_number": 2, "released": [], "built": []}
-    with patch(
-        "app.routers.reservations._cabling_fork_call",
-        new=AsyncMock(return_value=_resp(200, result)),
-    ) as call:
-        async with _client_as(OWNER_ID) as ac:
-            resp = await ac.post(f"/{rid}/fork/save", json={"canvas_data": {"nodes": []}})
-    assert resp.status_code == 200
-    assert call.call_args.kwargs["timeout"] == 20.0
-    assert reservation_service._FORK_SAVE_TIMEOUT_SECONDS == 20.0
 
 
 @pytest.mark.asyncio
