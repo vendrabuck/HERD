@@ -11,10 +11,11 @@ columns, through the production code over its own sessions:
     answers both devices' join times, deletes the departed one, and stores a name as wide
     as the column in a multi-byte script.
 
-Runs on the gate's used ledger (issue #819): the sweep reads every live reservation, so
-inventory is a stub that calls only this suite's devices instances, and every membership of
-another reservation is compared before and after. Own rows, under a random user, are deleted
-in a finally.
+Every test runs in a scratch schema of its own that already holds strangers' reservations
+(`tests/_scratch_ledger.py`, issues #2245 and #819), two of them live, booked with an
+instance, and nameless, so the sweep reads them too: inventory is a stub that calls only this
+suite's devices instances, and every membership of another reservation is compared before
+and after. Own rows are under a random user.
 """
 
 from __future__ import annotations
@@ -34,9 +35,10 @@ from app.models.reservation import (
 )
 from app.schemas.reservation import ReservationResponse, ReservationUpdate
 from app.services import reservation_service as svc
-from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
-from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from herd_common.pg_live_suite import pg_live_target
+from sqlalchemy import select
+
+from tests._scratch_ledger import scratch_ledger
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -52,12 +54,8 @@ def _fail_when_pg_live_cannot_run():
 
 @pytest.fixture
 async def sessions():
-    engine = create_async_engine(
-        PG_DSN, connect_args={"server_settings": {"search_path": "reservations"}}
-    )
-    await assert_connected_schema(engine, "reservations")
-    yield async_sessionmaker(engine, expire_on_commit=False)
-    await engine.dispose()
+    async with scratch_ledger(PG_DSN, "kept_names") as ledger:
+        yield ledger.sessions
 
 
 async def _memberships(sessions, owner: uuid.UUID, *, mine: bool) -> dict:
@@ -80,20 +78,8 @@ async def _memberships(sessions, owner: uuid.UUID, *, mine: bool) -> dict:
 async def owner(sessions):
     user_id = uuid.uuid4()
     foreign = await _memberships(sessions, user_id, mine=False)
-    try:
-        yield user_id
-        assert await _memberships(sessions, user_id, mine=False) == foreign
-    finally:
-        async with sessions() as db:
-            await db.execute(
-                text(
-                    "DELETE FROM outbox WHERE payload->>'reservation_id' IN "
-                    "(SELECT id::text FROM reservations WHERE user_id = :u)"
-                ),
-                {"u": user_id},
-            )
-            await db.execute(text("DELETE FROM reservations WHERE user_id = :u"), {"u": user_id})
-            await db.commit()
+    yield user_id
+    assert await _memberships(sessions, user_id, mine=False) == foreign
 
 
 async def _book(sessions, owner, names: dict[uuid.UUID, str | None]) -> uuid.UUID:

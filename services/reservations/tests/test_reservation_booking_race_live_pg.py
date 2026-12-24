@@ -57,10 +57,10 @@ The one exception is by decision (issue #1965, RES-CONFLICT-10): a writer that r
 device shared before an admin made it exclusive can still commit over another
 writer's window; that case asserts the pair is reported, naming both rows.
 
-Gate-ledger scoping follows test_reservation_patch_race_live_pg.py (issue #819): random
-owners and device ids, bystander rows of the same devices seeded and asserted untouched,
-every other reservation snapshotted before and after, own rows and outbox events deleted
-in a finally. Rows start 30 hours ahead so a live sweeper never activates them.
+Scoping follows test_reservation_patch_race_live_pg.py: every test runs in a scratch
+schema of its own that already holds strangers' reservations (issues #2245 and #819),
+with random owners and device ids, bystander rows of the same devices seeded and asserted
+untouched, and every other reservation compared before and after.
 """
 
 from __future__ import annotations
@@ -91,23 +91,15 @@ from app.services.reservation_service import (
     create_reservation,
     update_reservation,
 )
-from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
+from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import and_, select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.orm import aliased
+
+from tests._scratch_ledger import scratch_ledger
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
-
-_CONNECT_ARGS = {"server_settings": {"search_path": "reservations"}}
-
-
-def _make_engine(application_name: str | None = None):
-    settings = dict(_CONNECT_ARGS["server_settings"])
-    if application_name:
-        settings["application_name"] = application_name
-    return create_async_engine(PG_DSN, connect_args={"server_settings": settings})
-
 
 pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
 
@@ -130,25 +122,18 @@ EDITED_REFUSAL = "Reservation was changed by another edit during the update; not
 
 
 @pytest.fixture
-async def pg_engine():
-    engine = _make_engine()
-    await assert_connected_schema(engine, "reservations")
-    yield engine
-    await engine.dispose()
-
-
-@pytest.fixture
-def session_factory(pg_engine):
-    # expire_on_commit=False mirrors herd_common.database.make_database.
-    return async_sessionmaker(pg_engine, expire_on_commit=False)
+async def ledger():
+    async with scratch_ledger(PG_DSN, "booking_race") as made:
+        yield made
 
 
 class Scope:
     """Random owners and devices of one test; a bystander owner whose rows share the
     devices and must come through every case untouched."""
 
-    def __init__(self, session_factory):
-        self.sessions = session_factory
+    def __init__(self, ledger):
+        self.ledger = ledger
+        self.sessions = ledger.sessions
         self.owners = [uuid.uuid4() for _ in range(6)]
         self.bystander = uuid.uuid4()
         self.devices = [uuid.uuid4() for _ in range(3)]
@@ -219,18 +204,6 @@ class Scope:
             for r in rows
         }
 
-    async def my_ids(self):
-        async with self.sessions() as s:
-            return list(
-                (
-                    await s.execute(
-                        select(Reservation.id).where(Reservation.user_id.in_(self.everyone))
-                    )
-                )
-                .scalars()
-                .all()
-            )
-
     async def wipe_owned(self):
         """Delete the owners' rows (not the bystander's) between runs of one test."""
         async with self.sessions() as s:
@@ -291,20 +264,14 @@ async def _delete(s, ids):
 
 
 @pytest.fixture
-async def scope(session_factory):
-    sc = Scope(session_factory)
+async def scope(ledger):
+    sc = Scope(ledger)
     foreign_before = await sc.snapshot(sc.everyone, exclude=True)
     await sc.seed_bystanders()
     bystanders_before = await sc.snapshot([sc.bystander], exclude=False)
-    try:
-        yield sc
-        assert await sc.snapshot([sc.bystander], exclude=False) == bystanders_before
-        assert await sc.snapshot(sc.everyone, exclude=True) == foreign_before
-    finally:
-        mine = await sc.my_ids()
-        async with session_factory() as s:
-            await _delete(s, mine)
-            await s.commit()
+    yield sc
+    assert await sc.snapshot([sc.bystander], exclude=False) == bystanders_before
+    assert await sc.snapshot(sc.everyone, exclude=True) == foreign_before
 
 
 def _inventory(ids, token):
@@ -467,7 +434,7 @@ async def _staged_many(sc, first, others, gate):
         await asyncio.wait_for(gate.reached.wait(), WAIT_SECONDS)
         for call in others:
             tag = f"booking-race-second-{uuid.uuid4().hex}"
-            engine = _make_engine(application_name=tag)
+            engine = sc.ledger.engine(application_name=tag)
             engines.append(engine)
             task = asyncio.create_task(
                 _run(async_sessionmaker(engine, expire_on_commit=False), call)
@@ -1112,7 +1079,7 @@ async def test_a_report_whose_lookup_fails_leaves_the_writers_session_usable(sco
         await db.execute(text("SELECT 1 / 0"))
 
     tag = f"booking-race-report-{uuid.uuid4().hex}"
-    engine = _make_engine(application_name=tag)
+    engine = sc.ledger.engine(application_name=tag)
     try:
         with (
             _patched(),

@@ -194,6 +194,7 @@ HERD_COMMON_SITES = {
     ("schema_init.py", "_upgrade", "_alembic_upgrade_head"): "at start only",
     ("schema_init.py", "_alembic_upgrade_head", "alembic.command"): "at start only",
     ("pg_live_suite.py", "_probe_once._probe", "create_async_engine"): "test suites only",
+    ("pg_live_suite.py", "scratch_schema", "create_async_engine"): "test suites only",
 }
 _DEFAULTED = re.compile(r"\$\{(?P<var>[A-Z_]+):-(?P<default>[^}$]*)\}")
 
