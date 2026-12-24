@@ -2,12 +2,16 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildForkDiffOverlayCanvas,
-  canvasHasChanges,
   canvasHasUnsavedEdits,
   diffForkCanvases,
   edgeIdentityKey,
 } from "@/lib/forkDiff";
 import type { CanvasData, L3RouteIntent } from "@/types/topology.types";
+
+// Whether the diff finds anything between the two.
+function diffFinds(...sides: Parameters<typeof diffForkCanvases>): boolean {
+  return Object.values(diffForkCanvases(...sides)).some((found: unknown[]) => found.length > 0);
+}
 
 function node(id: string, label = id): CanvasData["nodes"][number] {
   return {
@@ -252,7 +256,7 @@ describe("diffForkCanvases: routingChangedNodes (E6, issue #34)", () => {
   it("a stored switch with no type reads the same before and after the load types it", () => {
     const stored = canvas([node("a"), { ...l3Node("b", [route()]), type: undefined }], []);
     const loaded = canvas([node("a"), l3Node("b", [route()])], []);
-    expect(canvasHasChanges(stored, loaded)).toBe(false);
+    expect(diffFinds(stored, loaded)).toBe(false);
     expect(diffForkCanvases(stored, loaded).routingChangedNodes).toEqual([]);
   });
 
@@ -261,7 +265,7 @@ describe("diffForkCanvases: routingChangedNodes (E6, issue #34)", () => {
     const edited = canvas([l3Node("b", [route({ interface: "eth9" })])], []);
     const diff = diffForkCanvases(stored, edited);
     expect(diff.routingChangedNodes.map((c) => [c.node.id, c.added, c.removed])).toEqual([["b", 1, 1]]);
-    expect(canvasHasChanges(stored, edited)).toBe(true);
+    expect(diffFinds(stored, edited)).toBe(true);
   });
 
   it("routes on a network element or a node with no device object are not a device's routes", () => {
@@ -282,7 +286,7 @@ describe("diffForkCanvases: routingChangedNodes (E6, issue #34)", () => {
       [],
     );
     expect(diffForkCanvases(withRoutes, without).routingChangedNodes).toEqual([]);
-    expect(canvasHasChanges(withRoutes, without)).toBe(false);
+    expect(diffFinds(withRoutes, without)).toBe(false);
   });
 
   it("distinguishes routes that differ only by virtual_router", () => {
@@ -295,7 +299,7 @@ describe("diffForkCanvases: routingChangedNodes (E6, issue #34)", () => {
   });
 });
 
-describe("canvasHasChanges: the diff behind the unsaved-routing warning (issue #1342)", () => {
+describe("diffForkCanvases: what counts as a change", () => {
   const saved = canvas(
     [node("a"), l3Node("b", [route()])],
     [edge("e1", "a", "b", "eth1", "eth2")],
@@ -314,19 +318,19 @@ describe("canvasHasChanges: the diff behind the unsaved-routing warning (issue #
     ["a line redrawn with a new id on the same ports", false, canvas(saved.nodes, [edge("e5", "a", "b", "eth1", "eth2")])],
     ["a node moved and relabelled", false, canvas([{ ...node("a", "renamed"), position: { x: 40, y: 80 } }, saved.nodes[1]], saved.edges)],
   ] as const)("%s: has changes %s", (_label, expected, after) => {
-    expect(canvasHasChanges(saved, after)).toBe(expected);
+    expect(diffFinds(saved, after)).toBe(expected);
   });
 
   it("the same routes in another order are no change", () => {
     const r1 = route();
     const r2 = route({ destination: "10.9.0.0/24" });
-    expect(canvasHasChanges(canvas([l3Node("b", [r1, r2])], []), canvas([l3Node("b", [r2, r1])], []))).toBe(false);
+    expect(diffFinds(canvas([l3Node("b", [r1, r2])], []), canvas([l3Node("b", [r2, r1])], []))).toBe(false);
   });
 
   it("a canvas never saved (null) has changes once it holds a node, and none while empty", () => {
-    expect(canvasHasChanges(null, canvas([], []))).toBe(false);
-    expect(canvasHasChanges(undefined, canvas([node("a")], []))).toBe(true);
-    expect(canvasHasChanges(saved, null)).toBe(true);
+    expect(diffFinds(null, canvas([], []))).toBe(false);
+    expect(diffFinds(undefined, canvas([node("a")], []))).toBe(true);
+    expect(diffFinds(saved, null)).toBe(true);
   });
 });
 
@@ -389,7 +393,7 @@ describe("canvasHasUnsavedEdits: the plain editor's unsaved-changes guard (issue
 
   it("one of two copies of a route removed is unsaved, though the route set is the same", () => {
     const twice = withNodes([saved.nodes[0], l3NodeAt([r1, r2, r2]), el]);
-    expect(canvasHasChanges(twice, saved)).toBe(false);
+    expect(diffFinds(twice, saved)).toBe(false);
     expect(canvasHasUnsavedEdits(twice, saved)).toBe(true);
   });
 
@@ -408,15 +412,15 @@ describe("canvasHasUnsavedEdits: the plain editor's unsaved-changes guard (issue
     const storedWithGhosts: CanvasData = { nodes: [...saved.nodes, ghost], edges: [...saved.edges, ghostLine], selectedEdgeLayer: "L2" };
     expect(canvasHasUnsavedEdits(saved, storedWithGhosts)).toBe(false);
     expect(canvasHasUnsavedEdits(storedWithGhosts, saved)).toBe(false);
-    expect(canvasHasChanges(saved, storedWithGhosts)).toBe(false);
-    expect(canvasHasChanges(storedWithGhosts, saved)).toBe(false);
+    expect(diffFinds(saved, storedWithGhosts)).toBe(false);
+    expect(diffFinds(storedWithGhosts, saved)).toBe(false);
     const modified: CanvasData = {
       ...storedWithGhosts,
       nodes: [...saved.nodes, withData(ghost, { isProposal: false })],
       edges: [...saved.edges, withData(ghostLine, { isProposal: false })],
     };
     expect(canvasHasUnsavedEdits(storedWithGhosts, modified)).toBe(true);
-    expect(canvasHasChanges(storedWithGhosts, modified)).toBe(true);
+    expect(diffFinds(storedWithGhosts, modified)).toBe(true);
   });
 
   it("a stored proposed device the reservation holds is the ordinary device on the other side (issue #2228)", () => {
@@ -481,13 +485,13 @@ describe("canvasHasUnsavedEdits: the plain editor's unsaved-changes guard (issue
     const untyped = { ...sw, type: undefined } as unknown as CanvasData["nodes"][number];
     const storedUntyped = withNodes([saved.nodes[0], untyped, el]);
     expect(canvasHasUnsavedEdits(storedUntyped, saved)).toBe(false);
-    expect(canvasHasChanges(storedUntyped, saved)).toBe(false);
+    expect(diffFinds(storedUntyped, saved)).toBe(false);
     const edited = withNodes([saved.nodes[0], l3NodeAt([r1]), el]);
     expect(canvasHasUnsavedEdits(storedUntyped, edited)).toBe(true);
-    expect(canvasHasChanges(storedUntyped, edited)).toBe(true);
+    expect(diffFinds(storedUntyped, edited)).toBe(true);
   });
 
-  it("treats a null canvas as empty, as canvasHasChanges does", () => {
+  it("treats a null canvas as empty, as diffForkCanvases does", () => {
     expect(canvasHasUnsavedEdits(null, { nodes: [], edges: [] })).toBe(false);
     expect(canvasHasUnsavedEdits(undefined, undefined)).toBe(false);
     expect(canvasHasUnsavedEdits(null, saved)).toBe(true);
