@@ -6,6 +6,7 @@ import {
   groupLabel,
   listedDeviceLabel,
   ownerLabel,
+  deviceTemplateLabel,
   resolvedDeviceLabel,
   resolvedGroupLabel,
   secretLabel,
@@ -53,6 +54,12 @@ describe("names from other sources", () => {
     expect(resolvedDeviceLabel("d")).toEqual({ text: "d", named: true });
     expect(resolvedDeviceLabel(null)).toEqual(words("Unknown device"));
     expect(resolvedDeviceLabel(" ")).toEqual(words("Unnamed device"));
+  });
+  it("the template of a device in an answer that holds every device", () => {
+    expect(deviceTemplateLabel({ template_name: "t" })).toEqual({ text: "t", named: true });
+    expect(deviceTemplateLabel({ template_name: null })).toEqual(words("No template"));
+    expect(deviceTemplateLabel({ template_name: " " })).toEqual(words("Unnamed template"));
+    expect(deviceTemplateLabel(undefined)).toEqual(words("Deleted devices"));
   });
   it("a device from an admin's whole listing", () => {
     expect(listedDeviceLabel(ID, { data: new Map([[ID, "d"]]), isError: false })).toEqual({ text: "d", named: true });

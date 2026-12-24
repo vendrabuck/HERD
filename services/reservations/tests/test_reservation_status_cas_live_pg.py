@@ -42,19 +42,13 @@ Env contract identical to services/cabling/tests/test_fork_restore_save_race_liv
     HERD_TEST_PG_REQUIRED   "1" (or any value not in ("", "0")) turns either skip
                             into an error at setup (herd_common.pg_live_suite).
 
-Gate-ledger scoping (issue #819). The gate runs this suite against its ALREADY-USED
-database, so every test scopes to the reservations it created (a random user_id and
-random device ids; nothing else references them), snapshots every OTHER reservation
-row before and after and asserts nothing about them changed, and deletes its own rows
-and outbox events in a finally. The sweep's whole-table select is deliberately NOT
-run: `_complete_expired_rows` is called with this test's own row only. Rows are given
-an end_time an hour ahead so a live reservations service's sweeper (the gate stack
-runs one every few seconds) never touches them; the auto-complete step does not look
-at the clock, it completes whatever rows it is handed.
-
-The engine pins search_path to the reservations schema: the models are mapped
-schema-less by the SQLite-oriented conftest, and `outbox` exists in several service
-schemas, so the database-level search_path would be ambiguous.
+Every test runs in a scratch schema of its own (`tests/_scratch_ledger.py`, issue #2245):
+the running stack whose database the gate names selects nothing this suite commits,
+whatever its times and statuses. The schema holds strangers' reservations first (issue
+#819); each test compares the id and status of every reservation it does not own before
+and after, and the ledger compares the strangers' rows whole. The sweep's whole-table
+select is not run: `_complete_expired_rows` is called with this test's own row only, and
+completes whatever rows it is handed.
 """
 
 from __future__ import annotations
@@ -77,19 +71,14 @@ from app.services.reservation_service import (
     release_reservation,
 )
 from app.tasks.expiration import _complete_expired_rows
-from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
+from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from tests._scratch_ledger import ScratchLedger, scratch_ledger
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
-
-_CONNECT_ARGS = {"server_settings": {"search_path": "reservations"}}
-
-
-def _make_engine():
-    return create_async_engine(PG_DSN, connect_args=_CONNECT_ARGS)
-
 
 pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
 
@@ -112,22 +101,19 @@ FLIP_SECONDS = 0.4
 
 
 @pytest.fixture
-async def pg_engine():
-    engine = _make_engine()
-    await assert_connected_schema(engine, "reservations")
-    yield engine
-    await engine.dispose()
+async def ledger():
+    async with scratch_ledger(PG_DSN, "status_cas") as made:
+        yield made
 
 
 @pytest.fixture
-def session_factory(pg_engine):
-    # expire_on_commit=False mirrors herd_common.database.make_database.
-    return async_sessionmaker(pg_engine, expire_on_commit=False)
+def session_factory(ledger):
+    return ledger.sessions
 
 
 @pytest.fixture
 async def scope(session_factory):
-    """Per-test ownership: a random user and device set, cleaned up in the finally.
+    """Per-test ownership: a random user and device set.
 
     Yields an object carrying the ids, a `foreign_snapshot()` for the untouched-rows
     assertion, and `events()` scoped to this test's reservations.
@@ -169,26 +155,7 @@ async def scope(session_factory):
             return [r for r in rows if r.payload.get("reservation_id") in mine]
 
     sc = Scope()
-    before = await sc.foreign_snapshot()
-    try:
-        yield sc, before
-    finally:
-        mine = [str(i) for i in await sc.my_ids()]
-        async with session_factory() as s:
-            if mine:
-                await s.execute(
-                    text("DELETE FROM reservation_devices WHERE reservation_id = ANY(:ids)"),
-                    {"ids": [uuid.UUID(i) for i in mine]},
-                )
-                await s.execute(
-                    text("DELETE FROM outbox WHERE payload->>'reservation_id' = ANY(:ids)"),
-                    {"ids": mine},
-                )
-                await s.execute(
-                    text("DELETE FROM reservations WHERE id = ANY(:ids)"),
-                    {"ids": [uuid.UUID(i) for i in mine]},
-                )
-            await s.commit()
+    yield sc, await sc.foreign_snapshot()
 
 
 def _devices(ids):
@@ -413,17 +380,8 @@ async def test_auto_complete_versus_release_stages_exactly_one_terminal_event(
 _WAIT_SECONDS = 5.0
 
 
-def _tagged_factory(tag: str):
-    engine = create_async_engine(
-        PG_DSN,
-        connect_args={
-            "server_settings": {
-                "search_path": "reservations",
-                "application_name": tag,
-                "lock_timeout": "5000",
-            }
-        },
-    )
+def _tagged_factory(ledger: ScratchLedger, tag: str):
+    engine = ledger.engine(application_name=tag, lock_timeout="5000")
     return engine, async_sessionmaker(engine, expire_on_commit=False)
 
 
@@ -514,7 +472,7 @@ def _gated_enqueue(subject: str):
 
 
 async def test_a_declaration_waiting_on_a_release_answers_409_and_writes_nothing(
-    session_factory, scope
+    ledger, session_factory, scope
 ):
     from app.services.reservation_service import LongRunningStatusRefused, declare_long_running
 
@@ -523,7 +481,7 @@ async def test_a_declaration_waiting_on_a_release_answers_409_and_writes_nothing
     rid = await _insert_active(session_factory, sc.user_id)
     gated, inside, go, passed = _gated_enqueue("herd.reservations.completed")
     tag = f"lr-declare-{uuid.uuid4().hex[:8]}"
-    declare_engine, declare_factory = _tagged_factory(tag)
+    declare_engine, declare_factory = _tagged_factory(ledger, tag)
     inv = Inventory(flip_seconds=0)
     p1, p2, p3, p4, p5 = _patches(inv, AsyncMock())
 
@@ -559,13 +517,13 @@ async def test_a_declaration_waiting_on_a_release_answers_409_and_writes_nothing
     assert await _foreign_declarations(session_factory, sc.user_id) == foreign_declared
 
 
-async def test_a_release_waiting_on_a_declaration_keeps_it(session_factory, scope):
+async def test_a_release_waiting_on_a_declaration_keeps_it(ledger, session_factory, scope):
     from app.services.reservation_service import _write_long_running
 
     sc, foreign_before = scope
     rid = await _insert_active(session_factory, sc.user_id)
     tag = f"lr-release-{uuid.uuid4().hex[:8]}"
-    release_engine, release_factory = _tagged_factory(tag)
+    release_engine, release_factory = _tagged_factory(ledger, tag)
     inv = Inventory(flip_seconds=0)
     p1, p2, p3, p4, p5 = _patches(inv, AsyncMock())
     when = datetime.now(timezone.utc)
@@ -598,7 +556,7 @@ async def test_a_release_waiting_on_a_declaration_keeps_it(session_factory, scop
     assert await sc.foreign_snapshot() == foreign_before
 
 
-async def test_a_declaration_and_a_patch_in_either_order_keep_both(session_factory, scope):
+async def test_a_declaration_and_a_patch_in_either_order_keep_both(ledger, session_factory, scope):
     from app.schemas.reservation import ReservationUpdate
     from app.services.reservation_service import (
         _write_long_running,
@@ -613,7 +571,7 @@ async def test_a_declaration_and_a_patch_in_either_order_keep_both(session_facto
     first = await _insert_active(session_factory, sc.user_id)
     gated, inside, go, _passed = _gated_enqueue("herd.reservations.updated")
     tag = f"lr-after-patch-{uuid.uuid4().hex[:8]}"
-    declare_engine, declare_factory = _tagged_factory(tag)
+    declare_engine, declare_factory = _tagged_factory(ledger, tag)
 
     async def patch_purpose(rid, factory):
         async with factory() as db:
@@ -645,7 +603,7 @@ async def test_a_declaration_and_a_patch_in_either_order_keep_both(session_facto
     # The declaration holds the row while the PATCH waits.
     second = await _insert_active(session_factory, sc.user_id)
     tag = f"lr-patch-after-{uuid.uuid4().hex[:8]}"
-    patch_engine, patch_factory = _tagged_factory(tag)
+    patch_engine, patch_factory = _tagged_factory(ledger, tag)
     when = datetime.now(timezone.utc)
     try:
         async with session_factory() as holder:
@@ -672,7 +630,7 @@ async def test_a_declaration_and_a_patch_in_either_order_keep_both(session_facto
 
 
 async def test_a_release_and_a_declaration_released_together_never_leave_a_late_declaration(
-    session_factory, scope
+    ledger, session_factory, scope
 ):
     """Both wait behind a third session's row lock and are let go together; whichever
     the database lets in first, a declaration that answered 409 wrote nothing, and
@@ -687,8 +645,8 @@ async def test_a_release_and_a_declaration_released_together_never_leave_a_late_
         rid = await _insert_active(session_factory, sc.user_id)
         release_tag = f"lr-r{trial}-{uuid.uuid4().hex[:8]}"
         declare_tag = f"lr-d{trial}-{uuid.uuid4().hex[:8]}"
-        release_engine, release_factory = _tagged_factory(release_tag)
-        declare_engine, declare_factory = _tagged_factory(declare_tag)
+        release_engine, release_factory = _tagged_factory(ledger, release_tag)
+        declare_engine, declare_factory = _tagged_factory(ledger, declare_tag)
 
         async def release():
             async with release_factory() as db:
@@ -745,10 +703,10 @@ class _PartyDatetime(datetime):
         return at if tz is not None else at.replace(tzinfo=None)
 
 
-async def _wait_until_waiting(app_name: str) -> None:
+async def _wait_until_waiting(ledger: ScratchLedger, app_name: str) -> None:
     """Poll pg_stat_activity until the backend named `app_name` waits on a lock; fail
     after ten seconds rather than proceed (issue #1473)."""
-    engine = _make_engine()
+    engine = ledger.engine()
     try:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 10
@@ -773,19 +731,6 @@ async def _wait_until_waiting(app_name: str) -> None:
         await engine.dispose()
 
 
-def _party_engine(app_name: str):
-    return create_async_engine(
-        PG_DSN,
-        connect_args={
-            "server_settings": {
-                "search_path": "reservations",
-                "application_name": app_name,
-                "lock_timeout": "10s",
-            }
-        },
-    )
-
-
 async def _insert_active_with_devices(session_factory, sc) -> uuid.UUID:
     rid = uuid.uuid4()
     async with session_factory() as s:
@@ -805,7 +750,7 @@ async def _insert_active_with_devices(session_factory, sc) -> uuid.UUID:
     return rid
 
 
-async def _race_in_order(rid, parties: dict, order: list[str]) -> dict:
+async def _race_in_order(ledger: ScratchLedger, rid, parties: dict, order: list[str]) -> dict:
     """Hold the row, start the parties in `order`, each only once the one before is
     seen waiting on the row lock, then let the holder go. Returns each party's result.
 
@@ -813,8 +758,11 @@ async def _race_in_order(rid, parties: dict, order: list[str]) -> dict:
     tag makes every run's application names unique, so a concurrent run of this suite
     against the same server is never mistaken for these parties."""
     tag = uuid.uuid4().hex[:8]
-    holder_engine = _make_engine()
-    engines = {name: _party_engine(f"herd-ended-at-{tag}-{name}") for name in parties}
+    holder_engine = ledger.engine()
+    engines = {
+        name: ledger.engine(application_name=f"herd-ended-at-{tag}-{name}", lock_timeout="10s")
+        for name in parties
+    }
     tasks: dict[str, asyncio.Task] = {}
     try:
         async with holder_engine.connect() as holder:
@@ -831,7 +779,7 @@ async def _race_in_order(rid, parties: dict, order: list[str]) -> dict:
                     return await run(factory)
 
                 tasks[name] = asyncio.create_task(_party())
-                await _wait_until_waiting(f"herd-ended-at-{tag}-{name}")
+                await _wait_until_waiting(ledger, f"herd-ended-at-{tag}-{name}")
             held = not any(t.done() for t in tasks.values())
             await trans.commit()
         results = {name: await asyncio.wait_for(t, timeout=10) for name, t in tasks.items()}
@@ -856,7 +804,9 @@ async def _ended_at_of(session_factory, rid):
 
 
 @pytest.mark.parametrize("first", ["release", "sweep"])
-async def test_release_racing_the_sweep_stores_the_winners_end(session_factory, scope, first):
+async def test_release_racing_the_sweep_stores_the_winners_end(
+    ledger, session_factory, scope, first
+):
     sc, foreign_before = scope
     rid = await _insert_active_with_devices(session_factory, sc)
     release_clock = datetime.now(timezone.utc).replace(microsecond=111111)
@@ -880,6 +830,7 @@ async def test_release_racing_the_sweep_stores_the_winners_end(session_factory, 
     p1, p2, p3, p4, p5 = _patches(inv, AsyncMock())
     with p1, p2, p3, p4, p5, patch(f"{SVC}.datetime", _PartyDatetime):
         results = await _race_in_order(
+            ledger,
             rid,
             {"release": (release_clock, release), "sweep": (sweep_clock, sweep)},
             [first, second],
@@ -895,7 +846,7 @@ async def test_release_racing_the_sweep_stores_the_winners_end(session_factory, 
 
 
 @pytest.mark.parametrize("first", ["cancel", "release"])
-async def test_cancel_racing_release_stores_the_winners_end(session_factory, scope, first):
+async def test_cancel_racing_release_stores_the_winners_end(ledger, session_factory, scope, first):
     sc, foreign_before = scope
     rid = await _insert_active_with_devices(session_factory, sc)
     cancel_clock = datetime.now(timezone.utc).replace(microsecond=222222)
@@ -914,6 +865,7 @@ async def test_cancel_racing_release_stores_the_winners_end(session_factory, sco
     p1, p2, p3, p4, p5 = _patches(inv, AsyncMock())
     with p1, p2, p3, p4, p5, patch(f"{SVC}.datetime", _PartyDatetime):
         await _race_in_order(
+            ledger,
             rid,
             {"cancel": (cancel_clock, cancel), "release": (release_clock, release)},
             [first, second],
