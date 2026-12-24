@@ -2,14 +2,13 @@
 
 Once a reservation's wiring is frozen (its terminal event was handled, WIRE-FREEZE-1),
 every wiring row it holds should end RELEASED: the teardown removes the ACTIVE rows and
-parks the FAILED builds it can, and the retry channels drive the release-direction
-rows. Some rows can stay unsettled with no pass that will settle them (issue #1501 and
-section 13 of docs/specs/provisioning-and-wiring.md): a build held by a retry pass at
-the teardown whose holder failed, a key-based build failure that committed after the
-teardown's read, a release row with a pinned reason, a release that failed up to the
-attempts cap, an allocation kept by a FAILED membership. The owner chose to make that
-state visible rather than add more settling passes, so this module only reads and
-reports; it never drives or writes a row.
+parks the FAILED builds it can, and the retry channels drive the release-direction rows.
+Some rows can stay unsettled with no pass that will settle them (issue #1501 and section
+13 of docs/specs/provisioning-and-wiring.md): a build held by a retry pass at the
+teardown whose process ended before its record, a release row with a pinned reason, a
+release that failed up to the attempts cap, an allocation kept by a FAILED membership.
+The owner chose to make that state visible rather than add more settling passes, so this
+module only reads and reports; it never drives or writes a row.
 
 The invariant. For every reservation r whose wiring state row is frozen with
 `frozen_at` at or before `now - FROZEN_UNSETTLED_AFTER` (or NULL: frozen before the

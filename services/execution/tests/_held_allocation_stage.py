@@ -116,7 +116,9 @@ class HeldStage:
 
     async def freeze(self, **values) -> None:
         async with self.sessions() as s:
-            s.add(ReservationWiringState(reservation_id=uuid.UUID(self.a), frozen=True, **values))
+            await s.merge(
+                ReservationWiringState(reservation_id=uuid.UUID(self.a), frozen=True, **values)
+            )
             await s.commit()
 
     # --- the passes ---
