@@ -33,6 +33,12 @@ _INVENTORY = config_module.settings.inventory_service_url.rstrip("/")
 
 # Each step: its method, its URL, and the answer of a commit that goes well.
 STEPS: dict[str, tuple[str, str, int, Any]] = {
+    "devices": (
+        "POST",
+        f"{_INVENTORY}/devices/batch",
+        200,
+        {"items": [{"id": DEVICE_A}, {"id": DEVICE_B}]},
+    ),
     "ports": (
         "GET",
         f"{_INVENTORY}/devices/{DEVICE_A}/ports",

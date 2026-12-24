@@ -1,10 +1,13 @@
 """Commits an accepted AI proposal to cabling + reservations.
 
-The request itself is judged first (its window and its configurations), so nothing is
-written for one the booking or the configuration push would refuse for what it says. Then:
+The request itself is checked first, the cheapest check first, so nothing is written for
+one the booking or the configuration push would refuse for what it says: its window, the
+connection type of each configuration, then, when it carries a configuration, that
+inventory answers the caller for each of its devices. Then:
   1. Build canvas_data from the proposal (device and network-element nodes,
      plus edges; a device-to-element edge needs a GET to inventory to pick
-     the device-side port, issue #632).
+     the device-side port, issue #632), and judge each device's configuration
+     against the registry's schema.
   2. POST /cabling/topologies to create an empty topology.
   3. PUT /cabling/topologies/{id} with the built canvas_data.
   4. POST /cabling/topologies/{id}/validate to fail fast on an unwireable
@@ -52,8 +55,11 @@ from app.schemas.generate import (
 from app.services.booking_window import booking_window
 from app.services.config_validator import (
     ConfigValidationError,
+    judge_on_a_worker,
+    registry_schema_for,
     validate_device_config,
 )
+from app.services.inventory_client import fetch_devices_batch
 from app.services.refusal_text import SENTENCE_MAX_LENGTH, bounded, refusal_sentence
 
 logger = logging.getLogger(__name__)
@@ -833,6 +839,55 @@ def _reservation_holds_topology(resp: httpx.Response) -> bool:
     return isinstance(detail, dict) and detail.get("error") == "topology_in_use"
 
 
+def _not_found_in_inventory(status_code: int, roles: list[str]) -> CommitError:
+    """The refusal of a commit whose devices, named by proposal role, inventory did not
+    answer for the caller: the booking's (AI-COMMIT-11) and the commit's own
+    (`_require_devices`) alike."""
+    return CommitError(
+        status_code, f"Failed to create reservation: {', '.join(roles)} not found in inventory"
+    )
+
+
+async def _require_devices(
+    client: httpx.AsyncClient, headers: dict[str, str], req: CommitRequest
+) -> None:
+    """Refuse a commit naming a device inventory does not answer for the caller, as the
+    booking would (RES-CREATE-9), before anything of the request is judged or written.
+
+    One batch read with the caller's JWT, so a device that does not exist and one the
+    caller may not see are the same answer, a 422 naming the proposal roles. An
+    inventory that cannot be asked, or whose answer cannot be read, is a 503: whether
+    the devices exist is not known. A refusal of the read itself is relayed.
+    """
+    what = "Failed to fetch devices"
+    log = {"device_count": len(req.devices)}
+    try:
+        items = await fetch_devices_batch(client, headers, [d.device_id for d in req.devices])
+        if not all(is_uuid_text(item.get("id")) for item in items):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except httpx.HTTPStatusError as exc:
+        resp = exc.response
+        logger.warning(
+            "ai_commit_devices_fetch_failed", extra={**log, "status_code": resp.status_code}
+        )
+        if resp.status_code >= 500:
+            raise CommitError(503, f"{what}: inventory answered HTTP {resp.status_code}") from None
+        raise _refused(what, resp, _refusal_body(resp), _roles_by_device_id(req)) from None
+    except httpx.HTTPError as exc:
+        # The class only (issue #1036): the error's text names the internal URL.
+        logger.warning(
+            "ai_commit_devices_fetch_failed", extra={**log, "error_class": type(exc).__name__}
+        )
+        raise CommitError(503, what) from None
+    except UpstreamBodyUnusable as exc:
+        logger.warning("ai_commit_devices_fetch_failed", extra={**log, "reason": exc.reason})
+        raise CommitError(503, f"{what}: inventory's answer could not be read") from None
+    answered = {uuid.UUID(item["id"]) for item in items}
+    gone = [d.role for d in req.devices if _as_uuid(d.device_id) not in answered]
+    if gone:
+        raise _not_found_in_inventory(422, gone)
+
+
 def _roles_not_found(body: dict[str, Any], req: CommitRequest) -> list[str]:
     """The proposal roles of the devices a refused reservation says inventory did not
     find (`missing_device_ids` beside its `detail`, issue #2152), so the dialog names
@@ -902,7 +957,7 @@ def _booking_refusal(resp: httpx.Response, req: CommitRequest, topology_id: str)
         return _unwireable(topology_id, lines)
     gone = _roles_not_found(fields, req)
     if gone:
-        return CommitError(status_code, f"{what}: {', '.join(gone)} not found in inventory")
+        return _not_found_in_inventory(status_code, gone)
     if edges is not None:
         _unreadable_refusal(status_code, WRONG_FIELD)
         return CommitError(status_code, f"{what}: {LINES_NOT_WIREABLE_TEXT}")
@@ -1163,9 +1218,11 @@ async def commit_proposal(
     Judges the window as the reservation create will (issue #2223), before the first call
     to another service. Reservations stays the judge: a start that passes here and is past
     the grace by the time the booking is made is refused there, and rolled back.
-    Validates every device config upfront so the request fails fast with a 422
-    before we write to any upstream service. This is the guardrail between
-    LLM-proposed kwargs and driver method_kwargs. If topology creation succeeds
+    Validates every device config before we write to any upstream service, so the request
+    fails with a 422 and nothing to undo. This is the guardrail between LLM-proposed
+    kwargs and driver method_kwargs. The judgments are the last thing before the first
+    write: every check that needs none (the window, the connection types, the devices, the
+    ports, the canvas's size) has passed by then. If topology creation succeeds
     but the canvas save, the wireability validate, or the reservation create
     fails, the topology is deleted to roll back so the user does not end up
     with a dangling empty topology. All upstream calls carry the user's JWT so
@@ -1176,19 +1233,19 @@ async def commit_proposal(
     except ValueError as exc:
         raise CommitError(422, str(exc)) from None
 
-    # Validate every device's config up-front so the request fails fast with
-    # a clear 422 before we write to cabling or reservations. This is the
-    # guardrail between LLM-proposed kwargs and driver method_kwargs.
-    for device in req.devices:
-        try:
-            validate_device_config(device.connection_type, device.config, role=device.role)
-        except ConfigValidationError as exc:
-            raise CommitError(422, str(exc)) from exc
+    configured = [device for device in req.devices if device.config]
+    try:
+        for device in configured:
+            registry_schema_for(device.connection_type, role=device.role)
+    except ConfigValidationError as exc:
+        raise CommitError(422, str(exc)) from exc
 
     headers = {"Authorization": f"Bearer {user_bearer_token}"}
     role_by_device_id = _roles_by_device_id(req)
 
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+        if configured:
+            await _require_devices(client, headers, req)
         # Built inside the client block: an element attachment edge needs a
         # port lookup against inventory (D2), which reuses this same client.
         canvas_data = await _build_canvas_data(client, headers, req)
@@ -1196,6 +1253,13 @@ async def commit_proposal(
         canvas_limit = canvas_put_limit()
         if size > canvas_limit:
             raise CommitError(413, CANVAS_TOO_LARGE_DETAIL.format(size=size, limit=canvas_limit))
+        try:
+            for device in configured:
+                await judge_on_a_worker(
+                    validate_device_config, device.connection_type, device.config, role=device.role
+                )
+        except ConfigValidationError as exc:
+            raise CommitError(422, str(exc)) from exc
         topology_id = await _create_topology(client, headers, req.topology_name)
         try:
             await _update_topology_canvas(client, headers, topology_id, canvas_data)

@@ -67,7 +67,7 @@ async def test_a_port_list_it_cannot_use_fails_the_commit_before_any_write(caplo
     assert resp.json() == {
         "detail": "Failed to fetch ports for fw-a: inventory's answer could not be read"
     }
-    assert called == ["ports"]
+    assert called == ["devices", "ports"]
     assert _extra(caplog, "ai_commit_device_ports_fetch_failed") == {
         "status_code": 200,
         "reason": reason,
@@ -106,7 +106,7 @@ async def test_a_topology_answer_it_cannot_read_is_a_502_that_says_what_may_be_l
             "booked; an empty topology with this name may be left in your topologies."
         )
     }
-    assert called == ["ports", "create"]
+    assert called == ["devices", "ports", "create"]
     assert _extra(caplog, "ai_commit_topology_answer_unreadable") == {
         "status_code": 201,
         "reason": reason,
@@ -163,7 +163,7 @@ async def test_a_wiring_check_it_cannot_read_is_a_503_and_books_nothing(case):
     resp, called = await commit({"validate": (200, body())})
     assert resp.status_code == 503, resp.text
     assert resp.json() == {"detail": f"Failed to validate topology wireability: {words}"}
-    assert called == ["ports", "create", "save", "validate", "rollback"]
+    assert called == ["devices", "ports", "create", "save", "validate", "rollback"]
 
 
 # --- The booking ------------------------------------------------------------------
@@ -222,7 +222,7 @@ async def _unreadable_booking(caplog, booked, delete: str, applies: bool) -> Non
         )
     assert resp.status_code == 502, resp.text
     assert resp.json() == {"detail": text + (_UNAPPLIED if applies and says_unapplied else "")}
-    assert called == ["ports", "create", "save", "validate", "book", "rollback"]
+    assert called == ["devices", "ports", "create", "save", "validate", "book", "rollback"]
     [record] = [r for r in caplog.records if r.msg == "ai_commit_booking_answer_unreadable"]
     assert (record.status_code, record.outcome) == (booked[0], outcome)
 
@@ -315,7 +315,7 @@ def _the_booking_stands(resp, called) -> dict:
     assert resp.status_code == 200, resp.text
     answered = resp.json()
     assert (answered["topology_id"], answered["reservation_id"]) == (TOPOLOGY_ID, RESERVATION_ID)
-    assert called == ["ports", "create", "save", "validate", "book", "push"]
+    assert called == ["devices", "ports", "create", "save", "validate", "book", "push"]
     pushed, other = answered["config_results"]
     assert (other["role"], other["status"]) == ("fw-b", "skipped")
     return pushed
