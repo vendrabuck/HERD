@@ -355,7 +355,6 @@ describe("TopologyEditorPage fork server edge verdicts (issue #1066)", () => {
   it("a Commit answered while a version is on screen paints none of its lines (issue #2241)", async () => {
     let answerSave!: () => void;
     const saveHeld = new Promise<void>((resolve) => (answerSave = resolve));
-    let settled = false;
     server.use(
       ...baseHandlers(),
       http.get(`/api/reservations/${RES_ID}/fork/versions/fv-1`, () =>
@@ -381,10 +380,6 @@ describe("TopologyEditorPage fork server edge verdicts (issue #1066)", () => {
           ],
         });
       }),
-      http.patch(`/api/reservations/${RES_ID}`, () => {
-        settled = true;
-        return HttpResponse.json({});
-      }),
     );
     await loadEditor();
     const commit = screen.getByRole("button", { name: "Commit to reservation" });
@@ -396,7 +391,7 @@ describe("TopologyEditorPage fork server edge verdicts (issue #1066)", () => {
       expect(useTopologyStore.getState().nodes.every((n) => n.data?.isPreview === true)).toBe(true),
     );
     answerSave();
-    await waitFor(() => expect(settled).toBe(true));
+    await waitFor(() => expect(toastCustom).toHaveBeenCalled());
     expect(renderedReason("e-unjoined")).toBeUndefined();
   });
 

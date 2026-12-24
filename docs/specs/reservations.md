@@ -340,10 +340,10 @@ as confirmed under its lock (RES-PATCH-15).
 |---|---|---|---|---|
 | POST | `/` | any signed-in user; a non-admin only on devices and dynamic templates visible to them | 201 | RES-CREATE-1 to RES-CREATE-20, RES-CREATE-24, RES-CONFLICT-1 to RES-CONFLICT-5, RES-TOPO-1 to RES-TOPO-6, RES-DYN-1 to RES-DYN-4, RES-DYN-10, RES-PURPOSE-1, RES-PURPOSE-17 |
 | GET | `/` | any signed-in user (own rows); admin with `all=true` (every row) | 200 | RES-LIST-1 to RES-LIST-9, RES-LIST-16, RES-PURPOSE-17, RES-ACTIVITY-11 |
-| GET | `/calendar` | any signed-in user | 200 | RES-CAL-1 to RES-CAL-4, RES-VIEW-10, RES-PURPOSE-17 |
+| GET | `/calendar` | any signed-in user | 200 | RES-CAL-1 to RES-CAL-4, RES-VIEW-10, RES-VIEW-11, RES-PURPOSE-17 |
 | POST | `/availability` | any signed-in user; a non-admin only on devices visible to them | 200 | RES-AVAIL-1 to RES-AVAIL-7 |
 | GET | `/purpose-categories` | any signed-in user | 200 | RES-PURPOSE-1 |
-| GET | `/{id}` | owner only, every role | 200 | RES-VIEW-1, RES-VIEW-2, RES-VIEW-10, RES-PURPOSE-17 |
+| GET | `/{id}` | owner only, every role | 200 | RES-VIEW-1, RES-VIEW-2, RES-VIEW-10, RES-VIEW-11, RES-PURPOSE-17 |
 | PATCH | `/{id}` | owner, or any admin | 200 | RES-PATCH-1 to RES-PATCH-13, RES-PURPOSE-17 |
 | GET | `/{id}/owner-device-access` | owner, or any admin; the owner's visible device ids only to an admin on another user's reservation | 200 | RES-PATCH-16 |
 | DELETE | `/{id}` | owner, or any admin | 204 | RES-CANCEL-1 to RES-CANCEL-5 |
@@ -1283,6 +1283,11 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
   reservation's dynamic request templates) are left out of the type check, so a booking
   of physical devices plus instances can change its physical devices while keeping its
   instances (issue #1030, decided 2026-10-07). A device not yet held is always judged.
+  The PATCH keeps an instance only by naming it: a held device the body leaves out is
+  removed, an instance like any other, and execution then destroys it (RES-PATCH-13,
+  `dynamic-resources.md` DYN-DESTROY-2). So Edit Resources removes an instance only when
+  the person removes it there, and a live-edit Commit names every booked device the
+  person did not take off the canvas (`topology.md` TOPO-UIFORK-17, issue #2320).
   Existence and type are asked only of an edit that adds a device, a replace included
   (issue #2281): one that only takes devices off cannot break either, so nothing inventory
   answers, and no failure to answer, refuses it. (The owner's own edit may read the names
@@ -1298,7 +1303,7 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
   the type rule alone: one that is gone has no type to judge, one that cannot be read is
   that 503, and nothing of the record is answered or stored. \
   Enforced in: `services/reservations/app/schemas/reservation.py` (`device_ids_not_empty`); `services/reservations/app/services/reservation_service.py` (`update_reservation`, `_fetch_devices_for_edit`, `_held_instance_device_ids`, `_read_device_batch`) \
-  Pinned by: `services/reservations/tests/test_device_set_change_sight.py` (`test_a_device_leaves_while_inventory_answers_nothing`, `test_a_device_leaves_while_a_kept_one_no_longer_exists`, `test_a_device_leaves_a_set_whose_types_already_differ`, `test_an_add_is_judged_against_the_type_of_the_kept_hidden_device`, `test_a_held_instance_hidden_from_the_caller_stays_out_of_the_type_rule`, `test_an_add_is_503_while_the_kept_hidden_device_cannot_be_read`, `test_an_add_is_503_when_the_kept_hidden_devices_record_cannot_be_used`, `test_a_device_joins_while_a_kept_one_no_longer_exists`, `test_with_no_device_answer_an_add_is_503`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_patch_devices_answers_503_for_a_device_batch_it_cannot_use`); `services/reservations/tests/test_reservations.py` (`test_update_reservation_empty_device_ids_rejected`, `test_update_reservation_topology_mismatch_rejected`); `services/reservations/tests/test_schema_bounds.py` (`test_update_device_ids_over_cap_rejected`); `services/reservations/tests/test_dynamic_gating.py` (`test_mixed_reservation_adds_a_device_and_keeps_its_instance`, `test_mixed_reservation_can_drop_a_physical_device_and_keep_its_instance`, `test_a_cloud_device_the_reservation_does_not_hold_is_still_refused`, `test_a_held_cloud_device_of_another_template_is_still_refused`, `test_without_dynamic_requests_the_whole_set_is_judged`, `test_mixed_patch_through_the_route_is_200`)
+  Pinned by: `services/reservations/tests/test_device_set_change_sight.py` (`test_a_device_leaves_while_inventory_answers_nothing`, `test_a_device_leaves_while_a_kept_one_no_longer_exists`, `test_a_device_leaves_a_set_whose_types_already_differ`, `test_an_add_is_judged_against_the_type_of_the_kept_hidden_device`, `test_a_held_instance_hidden_from_the_caller_stays_out_of_the_type_rule`, `test_an_add_is_503_while_the_kept_hidden_device_cannot_be_read`, `test_an_add_is_503_when_the_kept_hidden_devices_record_cannot_be_used`, `test_a_device_joins_while_a_kept_one_no_longer_exists`, `test_with_no_device_answer_an_add_is_503`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_patch_devices_answers_503_for_a_device_batch_it_cannot_use`); `services/reservations/tests/test_reservations.py` (`test_update_reservation_empty_device_ids_rejected`, `test_update_reservation_topology_mismatch_rejected`); `services/reservations/tests/test_schema_bounds.py` (`test_update_device_ids_over_cap_rejected`); `services/reservations/tests/test_dynamic_gating.py` (`test_mixed_reservation_adds_a_device_and_keeps_its_instance`, `test_mixed_reservation_can_drop_a_physical_device_and_keep_its_instance`, `test_a_cloud_device_the_reservation_does_not_hold_is_still_refused`, `test_a_held_cloud_device_of_another_template_is_still_refused`, `test_without_dynamic_requests_the_whole_set_is_judged`, `test_mixed_patch_through_the_route_is_200`, `test_the_event_names_an_instance_as_removed_only_when_the_patch_leaves_it_out`)
 - **RES-PATCH-7.** A change of the device set asks who can see a device only for a device
   it ADDS, one not on the reservation when the PATCH reads it. Any device may leave a
   reservation, and any device it holds may stay, whatever the caller or the owner can see
@@ -1823,6 +1828,16 @@ and `frontend/src/pages/ReservationCalendarPage.tsx`; routes `GET /{id}` and
   reservation that has not ended. \
   Enforced in: `services/reservations/app/models/reservation.py` (`Reservation`, `ENDED_STATUSES`); `services/reservations/app/schemas/reservation.py` (`ReservationResponse`); `services/reservations/app/routers/reservations.py` (`_withhold_from_other_users`); `frontend/src/lib/deviceLabels.ts` (`reservationDeviceLabel`); `frontend/src/hooks/useDeviceNames.ts` (`useDeviceNames`) \
   Pinned by: `services/reservations/tests/test_kept_device_names.py` (`test_the_names_are_answered_only_once_the_reservation_has_ended`, `test_another_regular_user_is_answered_no_kept_name`); `frontend/src/test/lib/deviceLabels.test.ts` (`with a kept name, %j reads %s, for either role`, `a kept name of only white space is none`); `frontend/src/test/hooks/useDeviceNames.test.tsx` (`labels a device by its kept name only where the reads have none, and never as a read name (issue #2150)`); `frontend/src/test/components/ActivitySection.test.tsx` (`names a deleted device, in both places, by the name the reservation kept, to its owner who is a %s (issue #2150)`); `frontend/src/test/components/ReservationInventoryTab.test.tsx` (`a row whose device read answers %d reads %s when the reservation kept the name vm-1 (issue #2150)`, `a kept name never names the far end of a cable that the viewer may not read (issues #2150, #2154)`); `frontend/src/test/components/ReservationRoutesTab.test.tsx` (`names a deleted device by the name the reservation kept (issue #2150)`); `tests/integration/test_dynamic_resources.py` (`test_an_ended_reservation_names_its_torn_down_instance_device`); `tests/e2e/test_deleted_device_names_playwright.py` (`test_a_deleted_devices_name_stays_on_the_dialog_the_calendar_and_the_report`)
+- **RES-VIEW-11.** Every reservation answer carries `device_added_at`, the time each device
+  joined the reservation, by device id: only while the reservation is `ACTIVE`, the one
+  status live edit works in, and `{}` otherwise. A device removed and added again has the
+  time it was added again, and a device that stays through an edit keeps its own. Live edit
+  compares it with the time a fork version was saved to tell a device taken off the canvas
+  from one added since (`topology.md` TOPO-UIFORK-17, issue #2320); both times are set by the
+  database, one server for both services in the shipped stack. It is answered to those `device_names` is (RES-VIEW-10): the owner and admins, and
+  the calendar empties it on another user's row for a non-admin. \
+  Enforced in: `services/reservations/app/models/reservation.py` (`Reservation`); `services/reservations/app/schemas/reservation.py` (`ReservationResponse`); `services/reservations/app/routers/reservations.py` (`_withhold_from_other_users`) \
+  Pinned by: `services/reservations/tests/test_kept_device_names.py` (`test_the_join_times_are_answered_only_while_the_reservation_is_active`, `test_another_regular_user_is_answered_no_join_time`, `test_a_device_removed_and_added_again_joined_again`); `tests/integration/test_device_set_patch_wiring.py` (`test_a_device_added_again_joined_after_the_version_that_draws_it`)
 - **RES-CAL-1.** The calendar returns every user's reservations overlapping
   `[range_start, range_end)`. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`list_calendar_reservations`) \
