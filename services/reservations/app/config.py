@@ -4,9 +4,9 @@ from herd_common.auth_settings import AuthSecretKey, JwtAlgorithm
 from herd_common.base_settings import HerdBaseSettings
 from herd_common.internal_client import UpstreamTimeoutSeconds
 from herd_common.jetstream import (
+    AckWaitSeconds,
+    NakBackoffSchedule,
     StreamMaxAgeSeconds,
-    parse_nak_backoff_schedule,
-    validate_ack_wait_seconds,
 )
 from herd_common.outbox import OutboxBatchSize, OutboxRelayTickSeconds, OutboxRetentionSeconds
 from pydantic import Field, field_validator
@@ -37,23 +37,13 @@ class Settings(HerdBaseSettings):
     # too (issue #895); normalized and re-validated by
     # herd_common.jetstream.parse_nak_backoff_schedule, refused at startup when
     # malformed.
-    nats_nak_backoff_seconds: str = "1,5,15,60,120"
-
-    @field_validator("nats_nak_backoff_seconds")
-    @classmethod
-    def _validate_nak_backoff_schedule(cls, v: str) -> str:
-        return ",".join(str(n) for n in parse_nak_backoff_schedule(v))
+    nats_nak_backoff_seconds: NakBackoffSchedule = "1,5,15,60,120"
 
     # The durable's ack_wait in seconds, the shared NATS_ACK_WAIT_SECONDS (issue #944);
     # the in-progress heartbeat runs at half of it (herd_common.jetstream
     # .heartbeat_interval). Below herd_common.jetstream.MIN_ACK_WAIT_SECONDS (2) the
     # service does not start.
-    nats_ack_wait_seconds: int = 30
-
-    @field_validator("nats_ack_wait_seconds")
-    @classmethod
-    def _validate_ack_wait(cls, v: int) -> int:
-        return validate_ack_wait_seconds(v)
+    nats_ack_wait_seconds: AckWaitSeconds = 30
 
     internal_api_token: str = ""
     # Sleep between expiration ticks; at least 1, since asyncio.sleep returns at

@@ -23,7 +23,6 @@ const { patchPreferencesMock } = vi.hoisted(() => ({ patchPreferencesMock: vi.fn
 vi.mock("@/api/userProfile", () => ({
   getPreferences: vi.fn(),
   patchPreferences: patchPreferencesMock,
-  resetPreferences: vi.fn(),
 }));
 
 import { server } from "../mocks/server";

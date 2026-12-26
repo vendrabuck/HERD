@@ -42,8 +42,3 @@ export async function patchPreferences(patch: PreferencesPatch): Promise<Prefere
   );
   return resp.data;
 }
-
-export async function resetPreferences(): Promise<Preferences> {
-  const resp = await apiClient.delete<Preferences>("/user-profile/preferences");
-  return resp.data;
-}

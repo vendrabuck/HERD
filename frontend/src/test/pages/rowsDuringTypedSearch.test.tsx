@@ -17,7 +17,6 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 vi.mock("@/api/userProfile", () => ({
   getPreferences: vi.fn(),
   patchPreferences: vi.fn(() => Promise.resolve({})),
-  resetPreferences: vi.fn(),
 }));
 vi.mock("@/components/reservations/ReservationDetailModal", () => ({
   ReservationDetailModal: ({ reservation }: { reservation: object | null }) =>

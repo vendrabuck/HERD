@@ -4,8 +4,7 @@ Phase 1 (P3b): the consumer writes an ACTIVE l1_connection_assignments row when
 a connect_ports driver call succeeds and flips the row to RELEASED when a
 disconnect_ports call succeeds. Nothing consumes the rows yet; this is a new
 projection alongside the unchanged execution_runs audit log. Also holds the
-frozen-flag setter for reservation_wiring_state (Decision 7) and the migration
-backfill reconstruction (a pure, unit-testable helper).
+frozen-flag setter for reservation_wiring_state (Decision 7).
 """
 
 import logging
@@ -1432,145 +1431,15 @@ async def park_stale_l1_build(
     return row
 
 
-def _row_get(row, name: str):
-    if isinstance(row, dict):
-        return row.get(name)
-    return getattr(row, name, None)
-
-
 def _strictly_after(a, b) -> bool:
     """True if timestamp a is strictly after b, treating None as oldest.
 
     A None created_at (should not occur, created_at is server-defaulted) is
     ordered before any real timestamp so a real event always wins; two Nones do
-    not order, so the incumbent is kept and a co-None disconnect is treated as a
-    teardown (conservative: a pair we cannot prove is live is left out).
+    not order.
     """
     if a is None:
         return False
     if b is None:
         return True
     return a > b
-
-
-def compute_backfill_assignments(runs) -> list[dict]:
-    """Reconstruct currently-live L1 cross-connects from execution_run rows.
-
-    `runs` is any iterable of rows exposing reservation_id, device_id (the
-    switch), action, status, port_a, port_b, created_at (dicts or attribute
-    objects both work). This mirrors the execution_runs inference the retired
-    action_succeeded_for_reservation helper used (a SUCCESS connect_ports means the
-    pair was cross-connected), refined to a projection of CURRENT state: a pair is live
-    only when its latest SUCCESS connect_ports is not followed by a SUCCESS
-    disconnect_ports. Keying on (switch_device_id, canonical pair) yields at most
-    one ACTIVE row per pair, so the backfill can never violate the active-unique
-    index; the owning reservation is the one holding the latest live connect.
-
-    Returns a list of dicts with reservation_id, switch_device_id, port_a, port_b
-    (canonical order). physical_connection_id is never reconstructable from
-    execution_runs, so the caller inserts it as null.
-    """
-    latest_connect: dict[tuple, tuple] = {}
-    latest_disconnect: dict[tuple, object] = {}
-
-    for r in runs:
-        if _row_get(r, "status") != "SUCCESS":
-            continue
-        action = _row_get(r, "action")
-        if action not in ("connect_ports", "disconnect_ports"):
-            continue
-        switch_id = _row_get(r, "device_id")
-        port_a = _row_get(r, "port_a")
-        port_b = _row_get(r, "port_b")
-        if switch_id is None or port_a is None or port_b is None:
-            continue
-        ca, cb = canonical_port_pair(str(port_a), str(port_b))
-        key = (switch_id, ca, cb)
-        created = _row_get(r, "created_at")
-        if action == "connect_ports":
-            prev = latest_connect.get(key)
-            if prev is None or _strictly_after(created, prev[0]):
-                latest_connect[key] = (created, _row_get(r, "reservation_id"))
-        else:
-            prev = latest_disconnect.get(key)
-            if prev is None or _strictly_after(created, prev):
-                latest_disconnect[key] = created
-
-    result: list[dict] = []
-    for key, (c_created, reservation_id) in latest_connect.items():
-        if reservation_id is None:
-            # No reservation to scope the row to; nothing counts as applied.
-            continue
-        d_created = latest_disconnect.get(key)
-        if d_created is not None and not _strictly_after(c_created, d_created):
-            # A disconnect at or after the latest connect: the pair is torn down.
-            continue
-        switch_id, ca, cb = key
-        result.append(
-            {
-                "reservation_id": reservation_id,
-                "switch_device_id": switch_id,
-                "port_a": ca,
-                "port_b": cb,
-            }
-        )
-    return result
-
-
-def compute_backfill_intended(failed_rows, runs) -> dict:
-    """Reconstruct intended for existing FAILED l1_connection_assignments rows.
-
-    Migration 0016's data step (issue #369, ADR 0009 Decision 2): a FAILED row
-    that predates the `intended` column is reconstructed from the most recent
-    connect_ports/disconnect_ports execution_run for the same (reservation,
-    switch device, canonical port pair), REGARDLESS of that run's own status
-    (unlike compute_backfill_assignments, which only considers SUCCESS runs to
-    infer current live state; here we want the last ATTEMPTED direction, and the
-    row is FAILED precisely because that attempt did not succeed).
-    connect_ports means intended ACTIVE, disconnect_ports means intended
-    RELEASED. A FAILED row with no matching run defaults to ACTIVE, matching the
-    column's server_default.
-
-    `failed_rows` exposes id, reservation_id, switch_device_id, port_a, port_b
-    (already canonical). `runs` exposes reservation_id, device_id (the switch),
-    action, port_a, port_b, created_at. Dicts or attribute objects both work for
-    either iterable. Returns {row_id: "ACTIVE" | "RELEASED"}.
-
-    Kept in sync with the frozen copy embedded in migration 0016: migrations must
-    not import live application code (a later refactor of this module would break
-    `alembic upgrade` for deployments still below that revision), so the two
-    copies are intentionally duplicated, not shared.
-    """
-    latest: dict[tuple, tuple] = {}
-    for r in runs:
-        action = _row_get(r, "action")
-        if action not in ("connect_ports", "disconnect_ports"):
-            continue
-        reservation_id = _row_get(r, "reservation_id")
-        switch_id = _row_get(r, "device_id")
-        port_a = _row_get(r, "port_a")
-        port_b = _row_get(r, "port_b")
-        if reservation_id is None or switch_id is None or port_a is None or port_b is None:
-            continue
-        ca, cb = canonical_port_pair(str(port_a), str(port_b))
-        key = (reservation_id, switch_id, ca, cb)
-        created = _row_get(r, "created_at")
-        prev = latest.get(key)
-        if prev is None or _strictly_after(created, prev[0]):
-            latest[key] = (created, action)
-
-    result: dict = {}
-    for row in failed_rows:
-        row_id = _row_get(row, "id")
-        key = (
-            _row_get(row, "reservation_id"),
-            _row_get(row, "switch_device_id"),
-            _row_get(row, "port_a"),
-            _row_get(row, "port_b"),
-        )
-        match = latest.get(key)
-        if match is None:
-            result[row_id] = "ACTIVE"
-        else:
-            result[row_id] = "ACTIVE" if match[1] == "connect_ports" else "RELEASED"
-    return result

@@ -18,7 +18,6 @@ from app.services.l1_assignment_service import freeze_reservation_wiring, stamp_
 from app.services.l2_membership_service import (
     FROZEN_JOIN_PENDING_REMOVAL,
     STALE_JOIN_SUPERSEDED_PENDING_REMOVAL,
-    compute_backfill_l2_memberships,
     count_active_memberships_for_vlan,
     is_membership_active,
     membership_needs_remove,
@@ -30,6 +29,12 @@ from app.services.l2_membership_service import (
 from app.services.wiring_retry_service import is_retryable_failure
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from tests._migration_module import load_migration
+
+compute_backfill_l2_memberships = load_migration(
+    "0019_backfill_l2_port_assignments"
+).compute_backfill_l2_memberships
 
 test_engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
 TestSessionLocal = async_sessionmaker(test_engine, expire_on_commit=False)

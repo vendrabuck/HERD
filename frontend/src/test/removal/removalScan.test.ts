@@ -25,8 +25,8 @@ import { REMOVAL_ROUTES } from "./removalRoutes";
  * split across lines, a removal by another method (a POST that deletes
  * without one of those path endings), a removal hook defined outside
  * `src/api/`, a hook called through an alias, and a fetcher that is not a
- * top-level declaration. A hook with no caller (`useRemoveMember` today)
- * needs no row.
+ * top-level declaration. A hook with no caller needs no
+ * row.
  */
 
 const apiSources = import.meta.glob<string>("/src/api/**/*.ts", { query: "?raw", import: "default", eager: true });

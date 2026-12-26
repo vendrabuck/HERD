@@ -1,12 +1,11 @@
 from herd_common.auth_settings import AuthSecretKey, JwtAlgorithm
 from herd_common.base_settings import HerdBaseSettings
 from herd_common.jetstream import (
+    AckWaitSeconds,
+    NakBackoffSchedule,
     StreamMaxAgeSeconds,
-    parse_nak_backoff_schedule,
-    validate_ack_wait_seconds,
 )
 from herd_common.outbox import OutboxBatchSize, OutboxRelayTickSeconds, OutboxRetentionSeconds
-from pydantic import field_validator
 
 
 class Settings(HerdBaseSettings):
@@ -40,18 +39,10 @@ class Settings(HerdBaseSettings):
     # NATS_NAK_BACKOFF_SECONDS across execution/notifications/integration;
     # docker-compose.yml wires the same production default, and
     # docker-compose.override.yml pins a short dev/test schedule. The
-    # validator below normalizes and re-validates via
+    # NakBackoffSchedule type normalizes and re-validates via
     # herd_common.jetstream.parse_nak_backoff_schedule, which consumer modules
     # call again at import time to get the list[int] nak_delay() uses.
-    nats_nak_backoff_seconds: str = "1,5,15,60,120"
-
-    # An after-validator (issue #1872): pydantic refuses a value that is not text
-    # (a hand-edited config.json number, list, object, or boolean) first, with a
-    # ValidationError located at this field, so the parser sees only a str.
-    @field_validator("nats_nak_backoff_seconds")
-    @classmethod
-    def _validate_nak_backoff_schedule(cls, v: str) -> str:
-        return ",".join(str(n) for n in parse_nak_backoff_schedule(v))
+    nats_nak_backoff_seconds: NakBackoffSchedule = "1,5,15,60,120"
 
     # Durable consumers' ack_wait in seconds (issue #944), shared env name
     # NATS_ACK_WAIT_SECONDS across execution/notifications/integration. The
@@ -59,12 +50,7 @@ class Settings(HerdBaseSettings):
     # .heartbeat_interval). Production keeps 30; docker-compose.override.yml
     # pins a short value for integration only, so a live test can outlast it.
     # Refuses to boot below herd_common.jetstream.MIN_ACK_WAIT_SECONDS.
-    nats_ack_wait_seconds: int = 30
-
-    @field_validator("nats_ack_wait_seconds")
-    @classmethod
-    def _validate_ack_wait(cls, v: int) -> int:
-        return validate_ack_wait_seconds(v)
+    nats_ack_wait_seconds: AckWaitSeconds = 30
 
     # Execution settings
     driver_cache_path: str = "/data/driver-cache"

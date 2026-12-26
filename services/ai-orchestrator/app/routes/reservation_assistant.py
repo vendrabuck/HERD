@@ -20,13 +20,14 @@ import uuid
 from collections import Counter
 from collections.abc import AsyncIterator
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from herd_common.auth import make_auth_dependencies
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import get_db
+from app.routes.bearer import bearer_token
 from app.schemas.assistant import (
     AssistantRequest,
     AssistantResponse,
@@ -103,15 +104,9 @@ get_current_user, _require_admin = make_auth_dependencies(
 router = APIRouter(prefix="/reservations", tags=["assistant"])
 
 
-async def _bearer_token(authorization: str = Header(...)) -> str:
-    if not authorization.lower().startswith("bearer "):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Bearer token required")
-    return authorization.split(" ", 1)[1]
-
-
 def get_reservation_seed_dep(
     reservation_id: uuid.UUID,
-    token: str = Depends(_bearer_token),
+    token: str = Depends(bearer_token),
 ):
     """Injectable factory: returns an awaitable the route invokes only on
     first-turn requests (subsequent turns read the persisted seed from the
@@ -418,7 +413,7 @@ async def reservation_assistant(
     reservation_id: uuid.UUID,
     body: AssistantRequest,
     user=Depends(get_current_user),
-    token: str = Depends(_bearer_token),
+    token: str = Depends(bearer_token),
     ai: AIClient = Depends(get_ai_client),
     db: AsyncSession = Depends(get_db),
     seed_gatherer=Depends(get_reservation_seed_dep),
@@ -629,7 +624,7 @@ async def reservation_assistant_stream(
     reservation_id: uuid.UUID,
     body: AssistantRequest,
     user=Depends(get_current_user),
-    token: str = Depends(_bearer_token),
+    token: str = Depends(bearer_token),
     ai: AIClient = Depends(get_ai_client),
     db: AsyncSession = Depends(get_db),
     seed_gatherer=Depends(get_reservation_seed_dep),

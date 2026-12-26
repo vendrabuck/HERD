@@ -70,7 +70,7 @@ from typing import Annotated, Any
 
 from nats.js.api import ConsumerConfig, StreamConfig
 from nats.js.errors import APIError, BadRequestError, NotFoundError
-from pydantic import Field
+from pydantic import AfterValidator, Field
 
 from herd_common.background_tasks import await_stopped_task, log_task_crash
 
@@ -419,15 +419,15 @@ def parse_nak_backoff_schedule(value: object) -> list[int]:
     """Parse a NATS NAK-delay schedule (issue #895) from a comma-separated
     string (an env var's raw form, e.g. "1,5,15,60,120").
 
-    Used twice per service: once inside each service's
-    `NATS_NAK_BACKOFF_SECONDS` Settings field validator, purely to VALIDATE
+    Used twice per service: once by `NakBackoffSchedule`, the type of each
+    service's `NATS_NAK_BACKOFF_SECONDS` Settings field, purely to VALIDATE
     and normalize (empty entries, non-integers, and negative values all
     raise ValueError with a message naming the offending entry) before
     re-joining into the field's stored, normalized string, and again at
     consumer-module import time to turn that field's validated string into
-    the `list[int]` `nak_delay` needs. One shared function so all three
-    consumers (execution, notifications, integration) validate and parse
-    identically instead of carrying three copies.
+    the `list[int]` `nak_delay` needs. One shared function so every
+    consumer (execution, notifications, integration, reservations) validates and
+    parses identically instead of carrying its own copy.
 
     A value that is not a str (a number, list, object, boolean, None, or bytes)
     raises ValueError naming its type, not the value (issue #1872), so a caller
@@ -485,6 +485,20 @@ def heartbeat_interval(ack_wait_seconds: float) -> float:
     expires. True division on purpose: a 3 s ack_wait gives 1.5 s, never an
     integer floor that could reach 0 and spin."""
     return ack_wait_seconds / 2
+
+
+def _normalized_nak_schedule(value: str) -> str:
+    return ",".join(str(n) for n in parse_nak_backoff_schedule(value))
+
+
+# The types of `NATS_NAK_BACKOFF_SECONDS` (issue #895) and `NATS_ACK_WAIT_SECONDS`
+# (issue #944), which execution, notifications, integration, and reservations read from
+# the same variables. After-validators (issue #1872): pydantic refuses a value of the
+# wrong type first, with a ValidationError located at the field, so the parser sees only
+# a str. The schedule is stored normalized; a consumer module parses it again into the
+# `list[int]` `nak_delay` reads.
+NakBackoffSchedule = Annotated[str, AfterValidator(_normalized_nak_schedule)]
+AckWaitSeconds = Annotated[int, AfterValidator(validate_ack_wait_seconds)]
 
 
 async def keep_messages_alive(messages: list, interval: float) -> None:
@@ -1083,6 +1097,8 @@ __all__ = [
     "MAX_STREAM_MAX_AGE_SECONDS",
     "MIN_ACK_WAIT_SECONDS",
     "StreamMaxAgeSeconds",
+    "NakBackoffSchedule",
+    "AckWaitSeconds",
     "heartbeat_interval",
     "validate_ack_wait_seconds",
     "keep_messages_alive",

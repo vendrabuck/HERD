@@ -163,41 +163,6 @@ async def create_execution_run(
     return run
 
 
-async def action_already_succeeded(
-    db: AsyncSession,
-    dedupe_key: str | None,
-    device_id: uuid.UUID,
-    action: str,
-    port_a: str | None,
-    port_b: str | None,
-) -> bool:
-    """Has this exact driver action already SUCCEEDED for this source message?
-
-    A lookup written for an idempotency guard in the NATS consumer (issue #133),
-    which no product code calls: the consumer calls no guard keyed on execution
-    runs (`docs/specs/dynamic-resources.md`, section 13), and only this function's
-    own unit tests exercise it. It keys on the source message's dedupe_key plus
-    the action's identity (device, action, ports), so a caller could skip the
-    steps of a redelivered message that completed and retry only the one that
-    failed.
-
-    Returns False when dedupe_key is None (no JetStream metadata, e.g. unit-test
-    stubs).
-    """
-    if not dedupe_key:
-        return False
-    conditions = [
-        ExecutionRun.dedupe_key == dedupe_key,
-        ExecutionRun.device_id == device_id,
-        ExecutionRun.action == action,
-        ExecutionRun.status == "SUCCESS",
-        ExecutionRun.port_a.is_(None) if port_a is None else ExecutionRun.port_a == port_a,
-        ExecutionRun.port_b.is_(None) if port_b is None else ExecutionRun.port_b == port_b,
-    ]
-    result = await db.execute(select(ExecutionRun.id).where(*conditions).limit(1))
-    return result.scalar_one_or_none() is not None
-
-
 async def update_execution_run(
     db: AsyncSession,
     run: ExecutionRun,

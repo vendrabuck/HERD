@@ -357,15 +357,6 @@ function isTopologyAnswer(data: unknown): data is TopologyDetail {
   );
 }
 
-export function useTopologyVersions(topologyId: string | undefined, skip = 0, limit = 50) {
-  return useQuery({
-    queryKey: ["topologies", topologyId, "versions", skip, limit],
-    queryFn: () => fetchVersions(topologyId!, skip, limit),
-    enabled: !!topologyId,
-    placeholderData: keepPreviousData,
-  });
-}
-
 // Every version of the topology, newest first, across all pages (issue
 // #1591), for the History panel, which lists them all: nothing prunes
 // versions, so a long-lived topology passes any one page. Under the
@@ -379,17 +370,6 @@ export function useAllTopologyVersions(topologyId: string | undefined) {
     queryFn: async () =>
       uniqueById(await fetchAllPages((skip, limit) => fetchVersions(topologyId!, skip, limit))),
     enabled: !!topologyId,
-  });
-}
-
-export function useTopologyVersion(
-  topologyId: string | undefined,
-  versionId: string | undefined,
-) {
-  return useQuery({
-    queryKey: ["topologies", topologyId, "versions", "detail", versionId],
-    queryFn: () => fetchVersion(topologyId!, versionId!),
-    enabled: !!topologyId && !!versionId,
   });
 }
 

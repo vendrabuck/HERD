@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import type { Port, PortCreate, PortUpdate, BulkPortCreate } from "@/types/port.types";
+import type { Port, PortCreate, BulkPortCreate } from "@/types/port.types";
 import { readAgainWithoutWaiting } from "./readAgain";
 import apiClient from "./client";
 
@@ -21,17 +21,6 @@ async function createPort({
     `/inventory/devices/${deviceId}/ports`,
     data,
   );
-  return resp.data;
-}
-
-async function updatePort({
-  portId,
-  data,
-}: {
-  portId: string;
-  data: PortUpdate;
-}): Promise<Port> {
-  const resp = await apiClient.put<Port>(`/inventory/ports/${portId}`, data);
   return resp.data;
 }
 
@@ -65,14 +54,6 @@ export function useCreatePort() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createPort,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["ports"] }),
-  });
-}
-
-export function useUpdatePort() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: updatePort,
     onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["ports"] }),
   });
 }

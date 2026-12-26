@@ -1,7 +1,7 @@
 """Direct-call coverage for the reservation-assistant route and its helpers.
 
 The buffered and streaming route handlers and their shared helpers
-(_bearer_token, _prepare_turn, _persist_turn, _sse) are async functions that
+(bearer_token, _prepare_turn, _persist_turn, _sse) are async functions that
 FastAPI dispatches in a task the default coverage tracer does not follow into.
 The existing test_reservation_assistant.py drives them through the ASGI
 transport and asserts the observable behaviour; this module complements it by
@@ -23,8 +23,8 @@ import pytest
 from app import config as config_module
 from app.database import AsyncSessionLocal, Base, engine
 from app.routes import reservation_assistant as ra
+from app.routes.bearer import bearer_token
 from app.routes.reservation_assistant import (
-    _bearer_token,
     _persist_turn,
     _prepare_turn,
     _sse,
@@ -171,20 +171,20 @@ async def _drain(response) -> list[tuple[str, dict]]:
     return out
 
 
-# --- _bearer_token helper (line 57-59) ---
+# --- bearer_token helper ---
 
 
 async def test_bearer_token_extracts_token():
-    assert await _bearer_token(authorization="Bearer abc.def") == "abc.def"
+    assert await bearer_token(authorization="Bearer abc.def") == "abc.def"
 
 
 async def test_bearer_token_case_insensitive_scheme():
-    assert await _bearer_token(authorization="bEaReR xyz") == "xyz"
+    assert await bearer_token(authorization="bEaReR xyz") == "xyz"
 
 
 async def test_bearer_token_rejects_non_bearer():
     with pytest.raises(HTTPException) as exc:
-        await _bearer_token(authorization="Basic abc")
+        await bearer_token(authorization="Basic abc")
     assert exc.value.status_code == 401
     assert exc.value.detail == "Bearer token required"
 

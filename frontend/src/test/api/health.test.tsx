@@ -5,7 +5,7 @@ import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 
 import { server } from "../mocks/server";
-import { useDeviceHealth, useDeviceHealthList } from "@/api/health";
+import { useDeviceHealth } from "@/api/health";
 
 function Wrapper({ children }: { children: React.ReactNode }) {
   const client = createQueryClient({
@@ -54,40 +54,5 @@ describe("health API client", () => {
       </Wrapper>,
     );
     expect(getByTestId("fetch-status").textContent).toBe("idle");
-  });
-
-  it("useDeviceHealthList fetches paginated health rows", async () => {
-    server.use(
-      http.get("/api/execution/device-health", () =>
-        HttpResponse.json({
-          items: [
-            {
-              device_id: "d1",
-              last_polled_at: null,
-              last_status: "UNKNOWN",
-              last_run_id: null,
-              consecutive_failures: 0,
-              next_poll_at: null,
-            },
-          ],
-          total: 1,
-          skip: 0,
-          limit: 50,
-        }),
-      ),
-    );
-
-    function Probe() {
-      const { data } = useDeviceHealthList();
-      return <span data-testid="total">{data?.total ?? ""}</span>;
-    }
-
-    render(
-      <Wrapper>
-        <Probe />
-      </Wrapper>,
-    );
-
-    await waitFor(() => expect(screen.getByTestId("total").textContent).toBe("1"));
   });
 });

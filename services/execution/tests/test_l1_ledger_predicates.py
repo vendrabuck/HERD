@@ -18,7 +18,6 @@ from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.services.l1_assignment_service import (
     FROZEN_BUILD_PENDING_RELEASE,
     active_assignments_for_reservation,
-    compute_backfill_assignments,
     due_failed_rows,
     failed_assignments_for_reservation,
     freeze_reservation_wiring,
@@ -32,6 +31,12 @@ from app.services.l1_assignment_service import (
 )
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from tests._migration_module import load_migration
+
+compute_backfill_assignments = load_migration(
+    "0014_l1_connection_assignments"
+).compute_backfill_assignments
 
 test_engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
 TestSessionLocal = async_sessionmaker(test_engine, expire_on_commit=False)

@@ -35,7 +35,6 @@ vi.mock("@/stores/authStore", () => ({
 vi.mock("@/api/userProfile", () => ({
   getPreferences: vi.fn(),
   patchPreferences: vi.fn().mockResolvedValue({}),
-  resetPreferences: vi.fn(),
 }));
 
 // Mock topology hooks

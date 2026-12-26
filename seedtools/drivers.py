@@ -321,33 +321,14 @@ FRR_DRIVER_DIR = os.path.join(REPO_ROOT, "drivers", "frr_mgmt")
 
 
 def _make_frr_driver_zip() -> bytes | None:
-    """Zip the real drivers/frr_mgmt/ package from disk.
-
-    Returns None (and prints a warning) if the package is missing, so a checkout
-    without the driver still seeds everything else instead of hard-failing. Only
-    driver.py and driver_metadata.json are packaged; __pycache__ and other cruft
-    are skipped so the SHA256 cache key is stable across runs.
-    """
-    driver_py = os.path.join(FRR_DRIVER_DIR, "driver.py")
-    metadata_json = os.path.join(FRR_DRIVER_DIR, "driver_metadata.json")
-    if not (os.path.isfile(driver_py) and os.path.isfile(metadata_json)):
-        print(f"  WARNING: FRR driver package not found at {FRR_DRIVER_DIR}; skipping FRR seed")
-        return None
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        with open(driver_py, encoding="utf-8") as f:
-            zf.writestr("driver.py", f.read())
-        with open(metadata_json, encoding="utf-8") as f:
-            zf.writestr("driver_metadata.json", f.read())
-    return buf.getvalue()
+    """The real drivers/frr_mgmt/ package, zipped (`_make_driver_zip_from_dir`)."""
+    return _make_driver_zip_from_dir(FRR_DRIVER_DIR)
 
 
 def _make_driver_zip_from_dir(driver_dir: str) -> bytes | None:
     """Zip a real, checked-in driver package (driver.py + driver_metadata.json)
-    straight from disk. A generalized _make_frr_driver_zip: the srl_l2 and
-    frr_l3 NOS-lab drivers share this so the seeded package can never drift
-    from the source of truth, the same reasoning _make_frr_driver_zip's
-    docstring gives for drivers/frr_mgmt.
+    straight from disk, so the seeded package can never drift from the source
+    of truth. The FRR demo, the NOS lab, and the manual's sample data share it.
 
     Returns None (and prints a warning) if the package is missing, so a
     checkout without a driver still seeds everything else instead of hard
@@ -357,7 +338,7 @@ def _make_driver_zip_from_dir(driver_dir: str) -> bytes | None:
     driver_py = os.path.join(driver_dir, "driver.py")
     metadata_json = os.path.join(driver_dir, "driver_metadata.json")
     if not (os.path.isfile(driver_py) and os.path.isfile(metadata_json)):
-        print(f"  WARNING: driver package not found at {driver_dir}; skipping NOS lab seed")
+        print(f"  WARNING: driver package not found at {driver_dir}; skipping its seed")
         return None
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:

@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from "@tanstack/react-query";
-import type { DriverPackageInfo, DriverUpdate } from "@/types/driver.types";
+import type { DriverPackageInfo } from "@/types/driver.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
 import { readAgainWithoutWaiting } from "./readAgain";
 import apiClient from "./client";
@@ -15,13 +15,6 @@ async function fetchPaginatedDrivers(skip = 0, limit = 50): Promise<PaginatedRes
 // Every driver package, across all pages (issue #1336).
 async function fetchDrivers(): Promise<DriverPackageInfo[]> {
   return fetchAllPages(fetchPaginatedDrivers);
-}
-
-async function fetchDriver(id: string): Promise<DriverPackageInfo> {
-  const resp = await apiClient.get<DriverPackageInfo>(
-    `/inventory/drivers/${id}`,
-  );
-  return resp.data;
 }
 
 async function createDriver({
@@ -44,20 +37,6 @@ async function createDriver({
     "/inventory/drivers",
     formData,
     { headers: { "Content-Type": "multipart/form-data" } },
-  );
-  return resp.data;
-}
-
-async function updateDriver({
-  id,
-  data,
-}: {
-  id: string;
-  data: DriverUpdate;
-}): Promise<DriverPackageInfo> {
-  const resp = await apiClient.put<DriverPackageInfo>(
-    `/inventory/drivers/${id}`,
-    data,
   );
   return resp.data;
 }
@@ -88,28 +67,10 @@ export function usePaginatedDrivers(skip = 0, limit = 50) {
   });
 }
 
-export function useDriver(id: string | undefined) {
-  return useQuery({
-    queryKey: ["drivers", id],
-    queryFn: () => fetchDriver(id!),
-    enabled: !!id,
-  });
-}
-
 export function useCreateDriver() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createDriver,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["drivers"] });
-    },
-  });
-}
-
-export function useUpdateDriver() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: updateDriver,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["drivers"] });
     },

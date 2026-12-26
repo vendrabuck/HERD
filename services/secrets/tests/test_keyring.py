@@ -50,7 +50,7 @@ async def _add_secret(session, keyring, name: str, data: dict) -> Secret:
     secret = Secret(id=uuid.uuid4(), name=name, type="generic")
     secret.key_version = keyring.active_version
     secret.nonce, secret.ciphertext = crypto.encrypt_value(
-        keyring.active_dek,
+        keyring.dek(keyring.active_version),
         serialize_data(data),
         secret_id=secret.id,
         key_version=secret.key_version,

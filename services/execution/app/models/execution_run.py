@@ -67,10 +67,10 @@ class ExecutionRun(Base):
             "reservation_id",
             text("created_at DESC"),
         ),
-        # The lookup of `action_already_succeeded` ("has a SUCCESS run for this
-        # source message already applied this (device, action, ports)?"), keyed on
-        # dedupe_key. No product code calls that function, so no query uses this
-        # index today.
+        # Added for a redelivery guard keyed on dedupe_key ("has a SUCCESS run for
+        # this source message already applied this (device, action, ports)?", issue
+        # #133) that the consumer never called and that is gone, so no query uses
+        # this index today.
         Index(
             "ix_execution_runs_dedupe_device_action",
             "dedupe_key",
@@ -108,7 +108,7 @@ class ExecutionRun(Base):
     # and when JetStream metadata is unavailable. Rows written from #190 to #447
     # (release v0.1.0 among them) carry it on the consumer's L1, L2, and L3
     # provisioning runs too (migration 0027). It was added for a redelivery guard
-    # keyed on it (`action_already_succeeded`, issue #133) that no product code calls.
+    # keyed on it (issue #133) that the consumer never called and that is gone.
     dedupe_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

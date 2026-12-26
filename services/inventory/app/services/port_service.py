@@ -57,14 +57,17 @@ async def get_port(db: AsyncSession, port_id: uuid.UUID) -> Port | None:
     return result.unique().scalar_one_or_none()
 
 
-async def create_port(db: AsyncSession, device_id: uuid.UUID, data: PortCreate) -> Port:
-    # Verify device exists
+async def _validate_new_port(
+    db: AsyncSession, device_id: uuid.UUID, data: PortCreate | BulkPortCreate
+) -> None:
+    """The checks a port create makes before it writes, one port or many: the device
+    exists (404), the template exists and is a port template (422), and `field_data` fits
+    the template."""
     device_result = await db.execute(select(Device).where(Device.id == device_id))
     device = device_result.unique().scalar_one_or_none()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
 
-    # Verify template exists and is a port template
     template_result = await db.execute(
         select(DeviceTemplate).where(DeviceTemplate.id == data.template_id)
     )
@@ -75,6 +78,10 @@ async def create_port(db: AsyncSession, device_id: uuid.UUID, data: PortCreate) 
         raise HTTPException(status_code=422, detail="Template is not a port template")
 
     validate_field_data(template, data.field_data)
+
+
+async def create_port(db: AsyncSession, device_id: uuid.UUID, data: PortCreate) -> Port:
+    await _validate_new_port(db, device_id, data)
 
     port = Port(
         name=data.name,
@@ -131,23 +138,7 @@ async def update_port(db: AsyncSession, port_id: uuid.UUID, data: PortUpdate) ->
 async def create_ports_bulk(
     db: AsyncSession, device_id: uuid.UUID, data: BulkPortCreate
 ) -> list[Port]:
-    # Verify device exists
-    device_result = await db.execute(select(Device).where(Device.id == device_id))
-    device = device_result.unique().scalar_one_or_none()
-    if not device:
-        raise HTTPException(status_code=404, detail="Device not found")
-
-    # Verify template exists and is a port template
-    template_result = await db.execute(
-        select(DeviceTemplate).where(DeviceTemplate.id == data.template_id)
-    )
-    template = template_result.scalar_one_or_none()
-    if not template:
-        raise HTTPException(status_code=422, detail="Template not found")
-    if template.template_type != "port":
-        raise HTTPException(status_code=422, detail="Template is not a port template")
-
-    validate_field_data(template, data.field_data)
+    await _validate_new_port(db, device_id, data)
 
     ports = [
         Port(

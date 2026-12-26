@@ -3,13 +3,14 @@ import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from herd_common.auth import make_auth_dependencies
 from herd_common.validation_errors import extends_body_limit
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import get_db
+from app.routes.bearer import bearer_token
 from app.schemas.generate import ExtractedFile, GenerateResponse, GenerateWindow
 from app.services import usage_repo
 from app.services.ai_client import (
@@ -56,17 +57,11 @@ get_current_user, _require_admin = make_auth_dependencies(
 router = APIRouter(prefix="/generate", tags=["generate"])
 
 
-async def _bearer_token(authorization: str = Header(...)) -> str:
-    if not authorization.lower().startswith("bearer "):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Bearer token required")
-    return authorization.split(" ", 1)[1]
-
-
 InventoryLoader = Callable[[], Awaitable[InventorySummary]]
 
 
 def _inventory_provider(
-    token: str = Depends(_bearer_token),
+    token: str = Depends(bearer_token),
 ) -> InventoryLoader:
     """Injectable factory: returns an awaitable the route invokes only AFTER
     its own gates (provider configured, quota, upload checks) pass, so a
@@ -94,7 +89,7 @@ WindowInventoryLoader = Callable[[GenerateWindow], Awaitable[InventorySummary]]
 
 
 def _window_inventory_provider(
-    token: str = Depends(_bearer_token),
+    token: str = Depends(bearer_token),
 ) -> WindowInventoryLoader:
     """The windowed summary's loader (issue #1948, AI-GEN-18): like
     `_inventory_provider`, invoked only after every gate passes. An inventory failure
@@ -236,7 +231,7 @@ async def generate(
     start_time: datetime | None = Form(None),
     end_time: datetime | None = Form(None),
     user=Depends(get_current_user),
-    token: str = Depends(_bearer_token),
+    token: str = Depends(bearer_token),
     load_inventory: InventoryLoader = Depends(_inventory_provider),
     load_window_inventory: WindowInventoryLoader = Depends(_window_inventory_provider),
     ai: AIClient = Depends(get_ai_client),

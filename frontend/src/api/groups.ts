@@ -4,7 +4,6 @@ import type {
   GroupDetail,
   GroupCreate,
   GroupUpdate,
-  GroupMember,
   MemberBulkAddResult,
   MemberBulkRemoveResult,
 } from "@/types/group.types";
@@ -42,15 +41,6 @@ async function updateGroup({ id, data }: { id: string; data: GroupUpdate }): Pro
 
 async function deleteGroup(id: string): Promise<void> {
   await apiClient.delete(`/auth/groups/${id}`);
-}
-
-async function addMember({ groupId, userId }: { groupId: string; userId: string }): Promise<GroupMember> {
-  const resp = await apiClient.post<GroupMember>(`/auth/groups/${groupId}/members`, { user_id: userId });
-  return resp.data;
-}
-
-async function removeMember({ groupId, userId }: { groupId: string; userId: string }): Promise<void> {
-  await apiClient.delete(`/auth/groups/${groupId}/members/${userId}`);
 }
 
 async function bulkAddMembers({
@@ -124,25 +114,6 @@ export function useDeleteGroup() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: deleteGroup,
-    // Whatever the outcome, the list is read again, and the read is never
-    // returned, so the caller hears the outcome without waiting for it
-    // (issues #1782, #1799).
-    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["groups"] }),
-  });
-}
-
-export function useAddMember() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: addMember,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["groups"] }),
-  });
-}
-
-export function useRemoveMember() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: removeMember,
     // Whatever the outcome, the list is read again, and the read is never
     // returned, so the caller hears the outcome without waiting for it
     // (issues #1782, #1799).

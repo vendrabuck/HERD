@@ -39,6 +39,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import get_db
+from app.routes.bearer import bearer_token
 from app.schemas.purpose import (
     InternalClassifyRequest,
     PreviewClassifyRequest,
@@ -93,12 +94,6 @@ def require_purpose_classification() -> None:
     """
     if not settings.ai_purpose_classification_enabled:
         raise HTTPException(status.HTTP_403_FORBIDDEN, PURPOSE_CLASSIFICATION_DISABLED_DETAIL)
-
-
-async def _bearer_token(authorization: str = Header(...)) -> str:
-    if not authorization.lower().startswith("bearer "):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Bearer token required")
-    return authorization.split(" ", 1)[1]
 
 
 def _check_internal_token(x_internal_token: str) -> None:
@@ -164,7 +159,7 @@ async def classify_purpose_preview(
     body: PreviewClassifyRequest,
     _flag: None = Depends(require_purpose_classification),
     user=Depends(_get_current_user),
-    token: str = Depends(_bearer_token),
+    token: str = Depends(bearer_token),
     ai: AIClient = Depends(get_ai_client),
     db: AsyncSession = Depends(get_db),
 ) -> PurposeClassification:

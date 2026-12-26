@@ -93,6 +93,55 @@ const DROPPED_CLASS = "min-h-8 text-xs text-gray-600";
 const MOVE_BUTTON_CLASS =
   "min-w-24 px-2 py-1 text-sm whitespace-nowrap border border-gray-300 rounded hover:bg-gray-100 disabled:opacity-30 disabled:cursor-not-allowed";
 
+/** A pane on screen: its label and count, its search, what it says of dropped ticks, and its rows. */
+function Pane({ label, pane }: { label: string; pane: ReturnType<typeof usePane> }) {
+  return (
+    <div className="flex-1 border border-gray-200 rounded-lg overflow-hidden flex flex-col">
+      <div className="bg-gray-50 px-3 py-2 border-b border-gray-200">
+        <div className="flex items-center justify-between mb-1">
+          <span className="text-xs font-semibold text-gray-600 uppercase">{label}</span>
+          <span className="text-xs text-gray-400">{pane.listed.length}</span>
+        </div>
+        <input
+          type="text"
+          value={pane.search}
+          onChange={(e) => pane.setSearch(e.target.value)}
+          placeholder="Search..."
+          className="w-full px-2 py-1 text-xs border border-gray-300 rounded focus:ring-1 focus:ring-blue-500 focus:border-blue-500"
+        />
+        <p role="status" className={DROPPED_CLASS}>
+          {droppedText(pane.dropped)}
+        </p>
+      </div>
+      <div className="flex-1 overflow-y-auto max-h-64">
+        {pane.listed.length === 0 ? (
+          <p className="text-xs text-gray-400 px-3 py-3">No items</p>
+        ) : (
+          pane.listed.map((item) => (
+            <label
+              key={item.id}
+              className="flex items-center gap-2 px-3 py-1.5 hover:bg-gray-50 cursor-pointer text-sm"
+            >
+              <input
+                type="checkbox"
+                checked={pane.ticked.has(item.id)}
+                onChange={() => pane.toggle(item.id)}
+                className="rounded border-gray-300"
+              />
+              <span className="truncate">
+                <span className="text-gray-900">{item.label}</span>
+                {item.sublabel && (
+                  <span className="text-gray-400 ml-1 text-xs">{item.sublabel}</span>
+                )}
+              </span>
+            </label>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function TransferList({
   availableItems,
   assignedItems,
@@ -111,50 +160,7 @@ export function TransferList({
 
   return (
     <div className="flex gap-3 items-stretch">
-      {/* Left pane: Available */}
-      <div className="flex-1 border border-gray-200 rounded-lg overflow-hidden flex flex-col">
-        <div className="bg-gray-50 px-3 py-2 border-b border-gray-200">
-          <div className="flex items-center justify-between mb-1">
-            <span className="text-xs font-semibold text-gray-600 uppercase">{availableLabel}</span>
-            <span className="text-xs text-gray-400">{available.listed.length}</span>
-          </div>
-          <input
-            type="text"
-            value={available.search}
-            onChange={(e) => available.setSearch(e.target.value)}
-            placeholder="Search..."
-            className="w-full px-2 py-1 text-xs border border-gray-300 rounded focus:ring-1 focus:ring-blue-500 focus:border-blue-500"
-          />
-          <p role="status" className={DROPPED_CLASS}>
-            {droppedText(available.dropped)}
-          </p>
-        </div>
-        <div className="flex-1 overflow-y-auto max-h-64">
-          {available.listed.length === 0 ? (
-            <p className="text-xs text-gray-400 px-3 py-3">No items</p>
-          ) : (
-            available.listed.map((item) => (
-              <label
-                key={item.id}
-                className="flex items-center gap-2 px-3 py-1.5 hover:bg-gray-50 cursor-pointer text-sm"
-              >
-                <input
-                  type="checkbox"
-                  checked={available.ticked.has(item.id)}
-                  onChange={() => available.toggle(item.id)}
-                  className="rounded border-gray-300"
-                />
-                <span className="truncate">
-                  <span className="text-gray-900">{item.label}</span>
-                  {item.sublabel && (
-                    <span className="text-gray-400 ml-1 text-xs">{item.sublabel}</span>
-                  )}
-                </span>
-              </label>
-            ))
-          )}
-        </div>
-      </div>
+      <Pane label={availableLabel} pane={available} />
 
       {/* Center buttons */}
       <div className="flex flex-col justify-center gap-2">
@@ -176,50 +182,7 @@ export function TransferList({
         </button>
       </div>
 
-      {/* Right pane: Assigned */}
-      <div className="flex-1 border border-gray-200 rounded-lg overflow-hidden flex flex-col">
-        <div className="bg-gray-50 px-3 py-2 border-b border-gray-200">
-          <div className="flex items-center justify-between mb-1">
-            <span className="text-xs font-semibold text-gray-600 uppercase">{assignedLabel}</span>
-            <span className="text-xs text-gray-400">{assigned.listed.length}</span>
-          </div>
-          <input
-            type="text"
-            value={assigned.search}
-            onChange={(e) => assigned.setSearch(e.target.value)}
-            placeholder="Search..."
-            className="w-full px-2 py-1 text-xs border border-gray-300 rounded focus:ring-1 focus:ring-blue-500 focus:border-blue-500"
-          />
-          <p role="status" className={DROPPED_CLASS}>
-            {droppedText(assigned.dropped)}
-          </p>
-        </div>
-        <div className="flex-1 overflow-y-auto max-h-64">
-          {assigned.listed.length === 0 ? (
-            <p className="text-xs text-gray-400 px-3 py-3">No items</p>
-          ) : (
-            assigned.listed.map((item) => (
-              <label
-                key={item.id}
-                className="flex items-center gap-2 px-3 py-1.5 hover:bg-gray-50 cursor-pointer text-sm"
-              >
-                <input
-                  type="checkbox"
-                  checked={assigned.ticked.has(item.id)}
-                  onChange={() => assigned.toggle(item.id)}
-                  className="rounded border-gray-300"
-                />
-                <span className="truncate">
-                  <span className="text-gray-900">{item.label}</span>
-                  {item.sublabel && (
-                    <span className="text-gray-400 ml-1 text-xs">{item.sublabel}</span>
-                  )}
-                </span>
-              </label>
-            ))
-          )}
-        </div>
-      </div>
+      <Pane label={assignedLabel} pane={assigned} />
     </div>
   );
 }

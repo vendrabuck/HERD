@@ -21,11 +21,6 @@ export interface PortCreate {
   field_data: Record<string, unknown>;
 }
 
-export interface PortUpdate {
-  name?: string;
-  field_data?: Record<string, unknown>;
-}
-
 export interface BulkPortCreate {
   name_prefix: string;
   starting_index: number;

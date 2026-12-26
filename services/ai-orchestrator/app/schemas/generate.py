@@ -20,10 +20,6 @@ from pydantic_core import PydanticCustomError
 NetworkElementType = Literal["vlan_segment", "subnet", "external_cloud", "patch_trunk"]
 
 
-class GenerateRequest(BaseModel):
-    prompt: str = Field(..., min_length=1, max_length=20000)
-
-
 class ExtractedFile(BaseModel):
     filename: str
     text: str

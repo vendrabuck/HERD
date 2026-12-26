@@ -2,7 +2,7 @@ import { http, HttpResponse } from "msw";
 import { describe, it, expect } from "vitest";
 
 import { server } from "../mocks/server";
-import { getPreferences, patchPreferences, resetPreferences } from "@/api/userProfile";
+import { getPreferences, patchPreferences } from "@/api/userProfile";
 
 const PREFS = {
   user_id: "00000000-0000-0000-0000-000000000001",
@@ -32,24 +32,6 @@ describe("userProfile api", () => {
     const result = await patchPreferences({ page_sizes: { devices: 50 } });
     expect(received).toEqual({ page_sizes: { devices: 50 } });
     expect(result.page_sizes.devices).toBe(50);
-  });
-
-  it("resetPreferences DELETEs the resource", async () => {
-    let called = false;
-    server.use(
-      http.delete("/api/user-profile/preferences", () => {
-        called = true;
-        return HttpResponse.json({
-          ...PREFS,
-          saved_filters: {},
-          page_sizes: {},
-          extras: {},
-        });
-      }),
-    );
-    const result = await resetPreferences();
-    expect(called).toBe(true);
-    expect(result.saved_filters).toEqual({});
   });
 
   it("getPreferences propagates HTTP errors", async () => {
