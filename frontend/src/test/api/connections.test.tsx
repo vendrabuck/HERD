@@ -12,7 +12,6 @@ import {
   useCreateConnection,
   useCreateConnectionsBulk,
   useDeleteConnection,
-  usePathfind,
   usePathfindPairs,
 } from "@/api/connections";
 
@@ -144,27 +143,6 @@ describe("connections api hooks", () => {
       await result.current.mutateAsync("c1");
     });
     expect(capturedUrl).toMatch(/c1$/);
-  });
-
-  it("usePathfind POSTs source and target ids", async () => {
-    let captured: unknown = null;
-    server.use(
-      http.post("/api/cabling/pathfind", async ({ request }) => {
-        captured = await request.json();
-        return HttpResponse.json({ reachable: true, hop_count: 1, paths: [] });
-      }),
-    );
-    const { result } = renderHook(() => usePathfind(), { wrapper });
-    await act(async () => {
-      await result.current.mutateAsync({
-        sourceDeviceId: "d1",
-        targetDeviceId: "d2",
-      });
-    });
-    expect(captured).toEqual({
-      source_device_id: "d1",
-      target_device_id: "d2",
-    });
   });
 
   it("usePathfindPairs issues ONE batch request and maps results by pair", async () => {

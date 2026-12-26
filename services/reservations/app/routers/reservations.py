@@ -182,7 +182,6 @@ def _as_utc(value: datetime | None, name: str) -> datetime | None:
 @extends_body_limit(lambda: FORWARD_ENVELOPE_BYTES)
 async def create_new_reservation(
     body: ReservationCreate,
-    request: Request,
     db: AsyncSession = Depends(get_db),
     payload: dict = Depends(get_current_user_payload),
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
@@ -1055,7 +1054,6 @@ async def get_reservation_by_id(
 async def update_reservation_by_id(
     reservation_id: uuid.UUID,
     body: ReservationUpdate,
-    request: Request,
     db: AsyncSession = Depends(get_db),
     payload: dict = Depends(get_current_user_payload),
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
@@ -1156,7 +1154,6 @@ async def get_owner_device_access(
 @router.delete("/{reservation_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def cancel_reservation_by_id(
     reservation_id: uuid.UUID,
-    request: Request,
     db: AsyncSession = Depends(get_db),
     payload: dict = Depends(get_current_user_payload),
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
@@ -1180,7 +1177,6 @@ async def cancel_reservation_by_id(
 @router.put("/{reservation_id}/release", response_model=ReservationResponse)
 async def release_reservation_early(
     reservation_id: uuid.UUID,
-    request: Request,
     db: AsyncSession = Depends(get_db),
     payload: dict = Depends(get_current_user_payload),
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),

@@ -42,6 +42,19 @@ def _duplicate_name(name: str | None) -> HTTPException:
     return HTTPException(status_code=409, detail=f"Template name {name!r} already exists")
 
 
+async def _commit_template(
+    db: AsyncSession, template: TopologyTemplate, name: str | None
+) -> TopologyTemplate:
+    """Commit a template write and read the row back; a taken name is `_duplicate_name`."""
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise _duplicate_name(name)
+    await db.refresh(template)
+    return template
+
+
 def _without_stray_device(node: dict[str, Any]) -> dict[str, Any]:
     """Copy of an element node with any ``data.device`` removed (issue #1005).
 
@@ -194,13 +207,7 @@ async def create_template(
         owner_name=payload.get("username", ""),
     )
     db.add(template)
-    try:
-        await db.commit()
-    except IntegrityError:
-        await db.rollback()
-        raise _duplicate_name(body.name)
-    await db.refresh(template)
-    return template
+    return await _commit_template(db, template, body.name)
 
 
 @router.post(
@@ -232,13 +239,7 @@ async def create_template_from_topology(
         owner_name=payload.get("username", ""),
     )
     db.add(template)
-    try:
-        await db.commit()
-    except IntegrityError:
-        await db.rollback()
-        raise _duplicate_name(body.name)
-    await db.refresh(template)
-    return template
+    return await _commit_template(db, template, body.name)
 
 
 @router.get("/{template_id}", response_model=TemplateDetail)
@@ -284,13 +285,7 @@ async def update_template(
         template.description = body.description
     if body.canvas_data is not None:
         template.canvas_data = strip_device_nodes(_normalize_template_canvas(body.canvas_data))
-    try:
-        await db.commit()
-    except IntegrityError:
-        await db.rollback()
-        raise _duplicate_name(body.name)
-    await db.refresh(template)
-    return template
+    return await _commit_template(db, template, body.name)
 
 
 @router.delete("/{template_id}", status_code=status.HTTP_204_NO_CONTENT)
