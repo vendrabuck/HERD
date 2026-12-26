@@ -257,26 +257,6 @@ export function useUpdateConnectionSharing() {
   });
 }
 
-async function findPath(
-  sourceDeviceId: string,
-  targetDeviceId: string,
-): Promise<PathfindResponse> {
-  const resp = await apiClient.post<PathfindResponse>("/cabling/pathfind", {
-    source_device_id: sourceDeviceId,
-    target_device_id: targetDeviceId,
-  });
-  return resp.data;
-}
-
-export function usePathfind() {
-  return useMutation({
-    mutationFn: ({ sourceDeviceId, targetDeviceId }: {
-      sourceDeviceId: string;
-      targetDeviceId: string;
-    }) => findPath(sourceDeviceId, targetDeviceId),
-  });
-}
-
 export interface DevicePair {
   sourceDeviceId: string;
   targetDeviceId: string;

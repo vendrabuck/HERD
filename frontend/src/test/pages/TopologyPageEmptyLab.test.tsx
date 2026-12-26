@@ -20,7 +20,6 @@ vi.mock("@/api/bulk", () => ({
 vi.mock("@/api/userProfile", () => ({
   getPreferences: vi.fn(),
   patchPreferences: vi.fn().mockResolvedValue({}),
-  resetPreferences: vi.fn(),
 }));
 
 vi.mock("@/api/topologies", () => ({
