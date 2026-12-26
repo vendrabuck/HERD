@@ -236,7 +236,6 @@ ENTRIES = (
 # The one entry whose generated value is printed, and the one it is printed with.
 SIGN_IN_ENTRY = "SUPERADMIN_PASSWORD"
 SIGN_IN_EMAIL = "SUPERADMIN_EMAIL"
-SEED_NAMES = tuple(e.name for e in ENTRIES if e.fill_blank == "never")
 
 # Values the dev override gives a default to that make init leaves alone, and why.
 NOT_FILLED = {

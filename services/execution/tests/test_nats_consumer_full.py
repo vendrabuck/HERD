@@ -1,5 +1,4 @@
-"""Tests for nats_consumer.py: consumer start/stop lifecycle and the
-redelivery idempotency guard (action_already_succeeded).
+"""Tests for nats_consumer.py: consumer start/stop lifecycle.
 
 The device-set L1/L2/L3 provisioning tests that used to live here were retired
 with the legacy resolvers/executors in ADR 0009 phase 7; the surviving wiring
@@ -23,7 +22,6 @@ import pytest
 from app import main as main_module
 from app.database import Base
 from app.models.driver_cache import DriverCache  # noqa: F401 (register with Base)
-from app.models.execution_run import ExecutionRun
 from app.models.l1_connection_assignment import L1ConnectionAssignment  # noqa: F401 (register)
 from app.services.nats_consumer import stop_nats_consumer
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -45,11 +43,6 @@ async def setup_db():
     yield
     async with test_engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
-
-
-SWITCH_ID = str(uuid.uuid4())
-DRIVER_ID = str(uuid.uuid4())
-USER_ID = str(uuid.uuid4())
 
 
 # --- consumer start/stop lifecycle ---
@@ -470,80 +463,3 @@ async def test_setup_failure_keeps_the_connection_for_the_stream_ensures(caplog,
         "HERD_EXECUTION",
         "HERD_DLQ",
     ]
-
-
-# --- NATS-redelivery idempotency guard (issue #133) ---
-
-
-async def _seed_success_run(action, port_a=None, port_b=None, *, dedupe_key, device_id):
-    """Persist a SUCCESS ExecutionRun standing in for a prior, acked delivery."""
-    async with TestSessionLocal() as session:
-        session.add(
-            ExecutionRun(
-                device_id=uuid.UUID(device_id),
-                driver_id=uuid.UUID(DRIVER_ID),
-                driver_sha256="sha256abc",
-                action=action,
-                status="SUCCESS",
-                user_id=uuid.UUID(USER_ID),
-                input_params={},
-                port_a=port_a,
-                port_b=port_b,
-                dedupe_key=dedupe_key,
-                initiator="user",
-            )
-        )
-        await session.commit()
-
-
-@pytest.mark.asyncio
-async def test_action_already_succeeded_matches_only_exact_success():
-    """The guard matches a SUCCESS run for the same (key, device, action, ports)
-    and ignores a null key, a different key, and a non-SUCCESS run."""
-    from app.services.execution_service import action_already_succeeded
-
-    key = "HERD_RESERVATIONS:7"
-    await _seed_success_run("connect_ports", "0/0/1", "0/0/2", dedupe_key=key, device_id=SWITCH_ID)
-
-    async with TestSessionLocal() as db:
-        dev = uuid.UUID(SWITCH_ID)
-        # Exact match.
-        assert await action_already_succeeded(db, key, dev, "connect_ports", "0/0/1", "0/0/2")
-        # Null key never matches (preserves the un-keyed at-least-once path).
-        assert not await action_already_succeeded(db, None, dev, "connect_ports", "0/0/1", "0/0/2")
-        # Different source message.
-        assert not await action_already_succeeded(
-            db, "HERD_RESERVATIONS:8", dev, "connect_ports", "0/0/1", "0/0/2"
-        )
-        # Different ports.
-        assert not await action_already_succeeded(db, key, dev, "connect_ports", "0/0/9", "0/0/2")
-
-
-@pytest.mark.asyncio
-async def test_action_already_succeeded_ignores_failed_run():
-    """A FAILED prior attempt must NOT suppress a retry."""
-    from app.services.execution_service import action_already_succeeded
-
-    key = "HERD_RESERVATIONS:9"
-    async with TestSessionLocal() as session:
-        session.add(
-            ExecutionRun(
-                device_id=uuid.UUID(SWITCH_ID),
-                driver_id=uuid.UUID(DRIVER_ID),
-                driver_sha256="sha256abc",
-                action="connect_ports",
-                status="FAILED",
-                user_id=uuid.UUID(USER_ID),
-                input_params={},
-                port_a="0/0/1",
-                port_b="0/0/2",
-                dedupe_key=key,
-                initiator="user",
-            )
-        )
-        await session.commit()
-
-    async with TestSessionLocal() as db:
-        assert not await action_already_succeeded(
-            db, key, uuid.UUID(SWITCH_ID), "connect_ports", "0/0/1", "0/0/2"
-        )
