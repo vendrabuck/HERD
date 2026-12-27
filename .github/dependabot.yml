@@ -41,6 +41,15 @@ updates:
       - dependency-name: "@types/node"
         update-types:
           - "version-update:semver-major"
+      # typescript stays below 6.1 by decision (2026-12-27): typescript-eslint
+      # declares the peer range typescript >=4.8.4 <6.1.0 (8.77.0, its latest
+      # release on that date, and the 8.77.1-alpha.25 canary alike), so `npm ci`
+      # fails with ERESOLVE on anything newer, as it did on PR #2453 (7.1.2). A
+      # 6.0.x may still be proposed. Lift this ignore, or raise its bound, when a
+      # typescript-eslint release's typescript peer range admits the version.
+      - dependency-name: "typescript"
+        versions:
+          - ">=6.1.0"
 
   - package-ecosystem: "github-actions"
     directory: "/"
