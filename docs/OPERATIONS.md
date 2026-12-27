@@ -279,9 +279,9 @@ What ends the hold depends on the row:
 | Intended `RELEASED`, attempts below `WIRING_RETRY_MAX_ATTEMPTS` | The retry tick's or a manual retry's removal succeeding: the row is `RELEASED`, then the allocation, and the VLAN is deleted where HERD created it. Or a settlement with no driver call, when another reservation's membership holds the port. |
 | Intended `RELEASED`, attempts at the cap | A manual retry; the tick no longer drives the row. |
 | Intended `RELEASED`, pinned by a broken driver package, a missing template, or withheld field data | Once that is fixed and the reservation has ended, the admin re-drive (`POST /api/execution/reservations/{id}/wiring/redrive-pinned-releases`). On a live reservation, a fork save that puts the port back on the same allocation and a later one that removes it. A row whose last error ends with `pending removal from its number` is also driven when the reservation ends, if the cause is fixed by then. |
-| Intended `RELEASED`, its `last_error` says the switch was not found | Nothing in HERD settles the row yet (tracked as issue #2177). It stays listed; the number stays held in a component only while another switch of the allocation is in it. |
+| Intended `RELEASED`, its `last_error` says the switch was not found | Once the reservation has ended, an admin settles the row by hand ("Settling a wiring row by hand" below). Until then the number stays held in a component only while another switch of the allocation is in it. |
 | Intended `ACTIVE`, live reservation | A fork save without the port, which removes the port from the number, or one whose join takes another allocation of the reservation, which turns the row into an owed removal, the first line of this table. At the attempts cap the tick stops trying the join; a manual retry or a fork save still drives it. With a pinned reason only a fork save that keeps the port drives it, once the cause is fixed; a save without the port leaves the row as it is. |
-| Intended `ACTIVE`, ended reservation | The end of the reservation turns such a row into an owed removal, the first line of this table. Two kinds are left as they are, a row with a pinned reason and one another pass was still driving while the reservation ended, and no HERD channel drives them: the number stays held. Check the switch as `docs/TROUBLESHOOTING.md` describes for `wiring_frozen_unsettled`, step 3. |
+| Intended `ACTIVE`, ended reservation | The end of the reservation turns such a row into an owed removal, the first line of this table. Two kinds are left as they are, a row with a pinned reason and one another pass was still driving while the reservation ended, and no HERD channel drives them: the number stays held until an admin settles the row by hand ("Settling a wiring row by hand" below). |
 
 A fork save that puts the port back ends the owed removal; the number stays assigned to
 the reservation. When that join succeeds the row is `ACTIVE`; when it fails the row stays
@@ -325,11 +325,69 @@ ORDER BY p.reservation_id, p.switch_device_id, p.port;
 For each reservation it lists, run the manual retry once the switch answers, as above.
 The retry removes the port from the number and settles the row, and the row then no
 longer holds the number. Run the query again to confirm: a settled row is not listed. A
-row whose `last_error` says its switch was not found stays listed (issue #2177); the
+row whose `last_error` says its switch was not found stays listed until an admin settles it
+by hand, as below; the
 number stays held in a component only while another switch of the allocation is in it. A
 row with another pinned reason stays listed until the step the table above gives for it.
 Do not set an allocation back to `ACTIVE` by hand: allocation status moves only from
 `ACTIVE` to `RELEASED`.
+
+### Settling a wiring row by hand
+
+An ended reservation can keep a `FAILED` wiring row that HERD drives no more: its switch was
+deleted from inventory, or the reservation ended with a build still pending. An admin checks
+the switch and settles the row, on any layer (L1, L2, L3). HERD drives no removal for it and
+believes what the admin says, so the check comes first. It is an API call; the web UI has no
+control for it.
+
+1. Wait until HERD is done with the row: the hourly `wiring_frozen_unsettled` line names the
+   reservation, or its Wiring tab says that HERD does not retry the row. The call does not
+   refuse a row HERD would still drive. Settled too early, just after the reservation ended,
+   the removal HERD was about to drive never runs, and what is on the switch stays there.
+2. Read the row with `GET /api/reservations/{id}/wiring-status`: its `id`, `layer`, switch,
+   ports, VLAN number, `last_error`, and `settle_token`.
+3. Check the switch, unless it is gone for good. L1: the two ports are not cross-connected.
+   L2: the row's port is not in the row's VLAN, nor in another VLAN of this reservation. A row
+   intended `ACTIVE` is a join HERD never saw confirmed, and it may have landed: look at the
+   port itself. L3: the routes are not installed. Remove what is left. Do it before step 4,
+   which can delete the VLAN and lets HERD assign its number to another reservation.
+4. Settle the row:
+
+   ```
+   POST /api/execution/reservations/{id}/wiring/{layer}/{row id}/settle
+   Authorization: Bearer <admin-token>
+   Content-Type: application/json
+
+   {"reason": "port 0/0/1 is out of VLAN 300, checked on the console",
+    "settle_token": "<from step 2>"}
+   ```
+
+   The reason is kept on the row with your user id, and the reservation's owner can read
+   both. The row's earlier error is kept behind them; the whole text is at most 2,000
+   characters, and only that earlier error is cut.
+
+What the answer says:
+
+| Answer | Meaning |
+|---|---|
+| 200, `outcome` `settled` | The row is `RELEASED`. On L2, `allocations` says for each VLAN number whether it is `released`. A number another row still names is not: settle that row too. `defined_on` lists the switches where HERD may have left the VLAN defined (gone, not answering, or where the VLAN was there before HERD): remove it by hand if it is not wanted. |
+| 200, `allocation_check` `failed` | The row is settled, and its VLAN number may still be held. Send the same call again. |
+| 200, `outcome` `already_settled` | The row was settled by this call before. Nothing was written, and the VLAN check ran again. |
+| 409 `vlan_numbers_not_checked` | Nothing was written. A port of this reservation may be in the VLANs listed in `vlan_ids`, and no wiring row says so. Check every port of the reservation on its switches, take it out of those VLANs, and send the call again with `"checked_vlan_ids": [...]` naming them. |
+| 409, another pass is driving the row | Wait for it, and read the row again. |
+| 409, the row changed | Read the row again, and check the switch again. |
+| 409, the reservation's wiring is not frozen | The reservation has not ended, or its end was never handled ("Inspecting the NATS DLQ" below). |
+
+The call deletes the VLAN on each switch where HERD created it, inside the request, so it can
+take minutes when a switch does not answer. If the connection drops, the row may be settled
+all the same: read the wiring status, and send the same call again, as often as needed. A
+VLAN delete that was cut off is not tried again; the answer lists its switch in `defined_on`.
+Send the call again too when `released` is `false` and no other row of the reservation names
+the number: another pending join of the reservation was being driven, and nothing else looks
+at the number later.
+
+A settled row no longer counts as holding its ports, so a connection on them can be made
+shared again.
 
 ## Remote access to NATS and Postgres
 

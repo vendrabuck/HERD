@@ -201,6 +201,46 @@ describe("ReservationWiringTab", () => {
     expect(screen.queryByRole("button", { name: /Retry failed/i })).not.toBeInTheDocument();
   });
 
+  describe("a FAILED row of an ended reservation (issues #2177 and #2191)", () => {
+    const SETTLE = /An admin can settle it after checking the switch by hand/;
+    const show = (row: WiringConnectionStatus, frozen = true) => {
+      setStatus({ data: status({ frozen, connections: [conn({ id: "c-ok" }), row] }) });
+      render(<ReservationWiringTab reservation={resv("COMPLETED")} statusLive />);
+    };
+
+    it.each([
+      ["a pinned removal", { intended: "RELEASED", retryable: false }],
+      ["a pinned pending join", { intended: "ACTIVE", retryable: false }],
+      ["a pending join with a retryable reason", { intended: "ACTIVE", retryable: true }],
+    ] as const)("%s names the admin's step and not a re-save", (_what, row) => {
+      show(l2Conn({ status: "FAILED", last_error: "boom", ...row }));
+      expect(screen.getAllByText(SETTLE)).toHaveLength(1);
+      expect(screen.queryByText(/re-save/i)).not.toBeInTheDocument();
+    });
+
+    it("a removal HERD still retries shows no hint", () => {
+      show(l2Conn({ status: "FAILED", intended: "RELEASED", retryable: true, last_error: "boom" }));
+      expect(screen.getByText("boom")).toBeInTheDocument();
+      expect(screen.queryByText(SETTLE)).not.toBeInTheDocument();
+      expect(screen.queryByText(/re-save/i)).not.toBeInTheDocument();
+    });
+
+    it("a row settled by hand says so, with its text shown as text", () => {
+      const reason = "settled by an admin, HERD drove no removal; reason: <b>checked</b>";
+      show(l2Conn({ status: "RELEASED", intended: "RELEASED", settled_by_hand: true, last_error: reason }));
+      expect(screen.getAllByText("settled by hand")).toHaveLength(1);
+      expect(screen.getByText(reason)).toBeInTheDocument();
+      expect(document.querySelector("b")).toBeNull();
+      expect(screen.queryByText(SETTLE)).not.toBeInTheDocument();
+    });
+
+    it("a removed row that keeps a reason shows neither", () => {
+      show(l2Conn({ status: "RELEASED", intended: "RELEASED", last_error: "settled by migration" }));
+      expect(screen.queryByText("settled by hand")).not.toBeInTheDocument();
+      expect(screen.queryByText("settled by migration")).not.toBeInTheDocument();
+    });
+  });
+
   it("a failed row's reason leaves out the switch's id, which the heading names (issue #2152)", () => {
     const id = "3f2b9c1e-1111-4222-8333-444455556666";
     setStatus({

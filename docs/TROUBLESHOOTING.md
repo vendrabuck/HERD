@@ -978,7 +978,8 @@ reservation in the batch is still driven. A known limit by decision, WIRE-RETRY-
   (`released`, `superseded`, `still_failed` when the package is still broken or the
   switch is now gone, or `in_progress` when another call is driving it); calling it again
   is safe. Every other pinned row, a switch that was not found in particular, is left
-  for the hand check below. The call drives the rows inside the request, so it can
+  for the hand check below, after which an admin settles the row once the reservation has
+  ended ("Settling a wiring row by hand" in `docs/OPERATIONS.md`). The call drives the rows inside the request, so it can
   take minutes. Before re-driving a route row that was pinned long ago, read the
   switch's current routes: the re-drive removes the routes the row recorded and does
   not check whether another reservation has since configured the same prefix in the
@@ -1051,7 +1052,7 @@ reservation in the batch is still driven. A known limit by decision, WIRE-RETRY-
   held while the teardown ran and whose holder ended without recording a pending release,
   such as a process that died (WIRE-TEARDOWN-6 in
   `docs/specs/provisioning-and-wiring.md`). For such a row, check the switch as described
-  for `excluded_not_retryable` above.
+  for `excluded_not_retryable` above, and then settle it by hand.
 
 `null` in place of a number means the count could not be read on that tick; the execution
 log carries a warning with the cause, and the tick still retried what it selected.
@@ -1114,10 +1115,14 @@ What to do, for each listed reservation:
    the switch by hand, as described for `excluded_not_retryable` above: whether the
    row's ports are still cross-connected (L1), still in the VLAN (L2), whether the VLAN
    is still defined on the switches the allocation lists, or whether the routes are
-   still installed (L3), and remove what is left. HERD has no route that marks such a
-   row `RELEASED`, so the line keeps counting the reservation after the switch is
-   clean, and names it while it is among the ten newest freezes; an allocation still
-   `ACTIVE` that a `FAILED` row names stays so too.
+   still installed (L3), and remove what is left. Then an admin settles each `FAILED` row by
+   hand: `POST /api/execution/reservations/{id}/wiring/{layer}/{row id}/settle`, described in
+   "Settling a wiring row by hand" in `docs/OPERATIONS.md`. The row becomes `RELEASED`, the
+   VLAN allocation no other row names is released with it, and the line stops counting them.
+   An `ACTIVE` row is not settled this way: its teardown never completed, so replay the
+   reservation's terminal event ("DLQ has messages" below). An `ACTIVE` allocation that no
+   row names is offered by the settle of another row of the reservation, also one settled
+   before; with no such row left it stays.
 
 The line does not cover everything an ended reservation can leave behind: a row that
 reads `RELEASED` while the device still holds a route added after the release was
