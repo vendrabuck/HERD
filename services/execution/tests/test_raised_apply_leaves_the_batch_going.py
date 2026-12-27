@@ -11,15 +11,20 @@ The staged batch lives in _raised_apply_stage.py, which the live-Postgres suite 
 
 import asyncio
 import functools
+import uuid
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 from app.database import Base
 from app.services import nats_consumer
 from app.services.wiring.upstream import TransientUpstreamError
+from app.services.wiring_claim import WiringRowClaims
 from app.services.wiring_retry_service import (
     RESERVATION_APPLY_FAILED_ACTION,
     RESERVATION_UPSTREAM_FAILED_ACTION,
+    SUPERSEDED_RELEASE_FAILED_ACTION,
+    _unchanged_rows,
 )
 from herd_common.logging import JSONFormatter
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -111,6 +116,108 @@ async def test_an_exception_from_a_frozen_reservation_s_check_is_contained_too(s
     assert (record.reservation_id, record.error_class) == (stage.a, "RuntimeError")
 
 
+async def _frozen_a_with_a_removal(stage) -> uuid.UUID:
+    """A removal is all a pass drives for A, which is frozen."""
+    owed = await stage.failed_row(stage.a, stage.s1, "0/0/6", "RELEASED", stage.va_x)
+    await stage.freeze()
+    return owed
+
+
+async def test_when_the_apply_and_the_check_both_raise_the_apply_s_is_recorded(stage, caplog):
+    await _frozen_a_with_a_removal(stage)
+    real = nats_consumer._apply_l2_memberships
+
+    async def _apply(res_str, *args, **kwargs):
+        if res_str == stage.a:
+            raise KeyError("apply")
+        return await real(res_str, *args, **kwargs)
+
+    async def _check(*_args):
+        raise TransientUpstreamError("check")
+
+    with (
+        patch.object(nats_consumer, "_apply_l2_memberships", new=_apply),
+        patch.object(nats_consumer, "_release_reservation_orphaned_allocations", new=_check),
+    ):
+        stats = await stage.tick(*stage.wired)
+    assert (stats["skipped_error"], stats["skipped_upstream"]) == (1, 0)
+    (record,) = [
+        r for r in caplog.records if getattr(r, "action", None) == RESERVATION_APPLY_FAILED_ACTION
+    ]
+    assert (record.reservation_id, record.error_class) == (stage.a, "KeyError")
+
+
+async def test_a_cancellation_during_a_frozen_reservation_s_check_ends_the_tick(stage):
+    owed = await _frozen_a_with_a_removal(stage)
+
+    async def _cancelled(*_args):
+        raise asyncio.CancelledError
+
+    with patch.object(nats_consumer, "_release_reservation_orphaned_allocations", new=_cancelled):
+        with pytest.raises(asyncio.CancelledError):
+            await stage.tick(*stage.wired)
+    assert (await stage.get(owed)).status == "RELEASED"
+    assert (await stage.get(stage.b_owed)).status == "FAILED"
+
+
+@pytest.mark.parametrize(
+    ("changed", "unchanged"),
+    [
+        ({}, True),
+        ({"attempts": 3}, False),
+        ({"last_error": "another"}, False),
+        ({"status": "ACTIVE"}, False),
+    ],
+)
+def test_a_row_is_left_as_loaded_only_with_its_status_attempts_and_reason(changed, unchanged):
+    row_id, other_id, lost_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    loaded = {"status": "FAILED", "attempts": 2, "last_error": "boom"}
+    snapshot = {row_id: ("a", 2, "boom"), other_id: ("b", 2, "boom"), lost_id: ("a", 2, "boom")}
+    by_id = {
+        row_id: SimpleNamespace(**{**loaded, **changed}),
+        other_id: SimpleNamespace(**loaded),
+        lost_id: SimpleNamespace(**loaded),
+    }
+    claims = WiringRowClaims()
+    claims.lost.add(lost_id)
+    assert _unchanged_rows("a", snapshot, by_id, claims) == ({row_id} if unchanged else set())
+
+
+# --- a join that may have landed keeps its number ---
+
+
+@pytest.mark.parametrize("freeze", [False, True], ids=["live", "frozen"])
+@pytest.mark.parametrize("names", ["released", "none"])
+async def test_a_tick_keeps_the_number_of_a_join_it_could_not_record(stage, names, freeze):
+    """A superseded row of the same reservation was on the allocation the join used."""
+    await stage.seed_landed_join(names)
+    with stage.unrecorded_join(freeze=freeze):
+        await stage.tick(*stage.wired)
+    await stage.check_the_landed_join_keeps_its_number()
+    await stage.check_the_rest_of_the_batch()
+
+
+@pytest.mark.parametrize("freeze", [False, True], ids=["live", "frozen"])
+@pytest.mark.parametrize("names", ["released", "none"])
+async def test_a_manual_retry_keeps_the_number_of_a_join_it_could_not_record(
+    stage, names, freeze, monkeypatch
+):
+    await stage.seed_landed_join(names)
+    with stage.unrecorded_join(freeze=freeze):
+        resp = await _post_retry(stage, monkeypatch)
+    assert resp.status_code == 500
+    await stage.check_the_landed_join_keeps_its_number()
+    await _check_only_a_was_touched(stage)
+
+
+async def test_a_frozen_reservation_s_check_does_not_follow_an_unrecorded_join(stage):
+    """Not even when the claim that would hold the allocation has expired."""
+    await stage.seed_landed_join("none")
+    with stage.unrecorded_join(freeze=True, claim_expires=True):
+        await stage.tick(*stage.wired)
+    await stage.check_the_landed_join_keeps_its_number()
+
+
 async def test_a_cancellation_during_an_apply_ends_the_tick(stage):
     before = [await stage.written(row) for row in (stage.b_owed, stage.b_join)]
     with stage._undo_error(asyncio.CancelledError()):
@@ -186,6 +293,62 @@ async def test_the_manual_retry_route_answers_503_with_the_superseded_allocation
     assert (resp.status_code, resp.json()) == (503, {"detail": "Upstream service unavailable"})
     await stage.check_a_s_other_rows()
     await _check_only_a_was_touched(stage)
+
+
+@pytest.mark.parametrize(
+    ("in_the_apply", "in_the_release", "status"),
+    [(TransientUpstreamError, RuntimeError, 503), (RuntimeError, TransientUpstreamError, 500)],
+)
+async def test_the_manual_retry_answers_the_apply_s_exception_when_the_release_raises_too(
+    stage, in_the_apply, in_the_release, status, monkeypatch, caplog
+):
+    async def _apply(*_args, **_kwargs):
+        raise in_the_apply("apply")
+
+    async def _release(*_args, **_kwargs):
+        raise in_the_release("release password=hunter2")
+
+    with (
+        patch.object(nats_consumer, "_apply_l2_memberships", new=_apply),
+        patch.object(nats_consumer, "_release_orphaned_allocations", new=_release),
+    ):
+        resp = await _post_retry(stage, monkeypatch)
+    assert resp.status_code == status
+    (record,) = [
+        r for r in caplog.records if getattr(r, "action", None) == SUPERSEDED_RELEASE_FAILED_ACTION
+    ]
+    assert (record.error_class, record.allocation_count) == (in_the_release.__name__, 1)
+    assert "hunter2" not in JSONFormatter("execution").format(record)
+
+
+async def test_a_failed_upstream_read_leaves_no_superseded_allocation_out(stage, monkeypatch):
+    """It falls before any add is driven, so no port can be on V."""
+
+    async def _down(_template_id):
+        raise TransientUpstreamError("inventory answered 500")
+
+    await stage.seed_landed_join("none")
+    with patch.object(stage, "_template", new=_down):
+        resp = await _post_retry(stage, monkeypatch)
+    assert resp.status_code == 503
+    assert not [d for d in stage.drives if d[0] == "add_to_vlan"]
+    assert await stage.va_status(stage.va_v) == "RELEASED"
+    assert await stage.va_status(stage.va_d) == "ACTIVE"
+
+
+async def test_a_cancellation_during_the_manual_retry_s_release_goes_on(stage):
+    async def _apply(*_args, **_kwargs):
+        raise RuntimeError("apply")
+
+    async def _release(*_args, **_kwargs):
+        raise asyncio.CancelledError
+
+    with (
+        patch.object(nats_consumer, "_apply_l2_memberships", new=_apply),
+        patch.object(nats_consumer, "_release_orphaned_allocations", new=_release),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await stage.manual_retry(*stage.wired)
 
 
 async def test_the_tick_counts_a_failed_upstream_read_apart_from_a_raised_apply(stage, caplog):
