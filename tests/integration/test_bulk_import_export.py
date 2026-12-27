@@ -259,6 +259,103 @@ async def test_devices_whose_names_differ_by_an_outer_space_keep_their_values(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_template_rows_update_only_what_they_then_hold(admin_client, mgmt_driver, fmt):
+    """Issue #2397 through the gateway: a shared device template with a poll interval and
+    a port template, both exported and imported back, a dry run first, are updates that
+    change nothing; then a row with an unreadable `exclusive` and a row with another type
+    are rejected and leave the templates as they were. The file holds the two templates'
+    rows of the export, in its order, so no other template of the stack is written."""
+    tag = uuid.uuid4().hex[:8]
+    sections = [{"name": "General", "fields": [{"key": "k", "label": "K", "type": "string"}]}]
+    bodies = [
+        {
+            "name": f"int-bulk-shared-{tag}",
+            "template_type": "device",
+            "driver_id": mgmt_driver["id"],
+            "vendor": "IntegrationVendor",
+            "model": "IntegrationModel",
+            "exclusive": False,
+            "poll_interval_seconds": 3600,
+            "sections": sections,
+        },
+        {"name": f"int-bulk-port-{tag}", "template_type": "port", "sections": sections},
+    ]
+    created: list[dict] = []
+
+    async def stored() -> list[dict]:
+        found = []
+        for template in created:
+            got = await admin_client.get(f"/inventory/templates/{template['id']}")
+            assert got.status_code == 200, got.text
+            stamps = ("updated_at", "modified_by")
+            found.append({k: v for k, v in got.json().items() if k not in stamps})
+        return found
+
+    async def import_rows(rows: list[dict], columns: list[str], dry_run: str) -> list[tuple]:
+        if fmt == "json":
+            body = json.dumps(rows).encode()
+        else:
+            out = io.StringIO()
+            writer = csv.DictWriter(out, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(rows)
+            body = out.getvalue().encode()
+        resp = await admin_client.post(
+            "/inventory/templates/import",
+            params={"format": fmt, "dry_run": dry_run},
+            files={"file": (f"t.{fmt}", io.BytesIO(body), "text/plain")},
+        )
+        assert resp.status_code == 200, resp.text
+        return [(r["identity"], r["action"], r["reason"]) for r in resp.json()["rows"]]
+
+    try:
+        for body in bodies:
+            resp = await admin_client.post("/inventory/templates", json=body)
+            assert resp.status_code == 201, resp.text
+            created.append(resp.json())
+        names = [template["name"] for template in created]
+        before = await stored()
+        export = await admin_client.get("/inventory/templates/export", params={"format": fmt})
+        assert export.status_code == 200, export.text
+        if fmt == "json":
+            columns = []
+            rows = [item for item in export.json()["items"] if item["name"] in names]
+        else:
+            reader = csv.DictReader(io.StringIO(export.text, newline=""))
+            rows = [row for row in reader if row["name"] in names]
+            columns = list(reader.fieldnames)
+        assert sorted(row["name"] for row in rows) == sorted(names)
+        wrong = [
+            {"name": names[0], "exclusive": "ture", "template_type": "device"},
+            {"name": names[1], "exclusive": "true", "template_type": "device"},
+        ]
+        for dry_run in ("true", "false"):
+            assert await import_rows(rows, columns, dry_run) == [
+                (row["name"], "update", None) for row in rows
+            ]
+            assert await stored() == before
+            assert await import_rows(wrong, list(wrong[0]), dry_run) == [
+                (
+                    names[0],
+                    "reject",
+                    "exclusive: must be true, yes, y, or 1, or else false, no, n, or 0",
+                ),
+                (
+                    names[1],
+                    "reject",
+                    "the template is of type 'port' and the row says 'device'; "
+                    "an import cannot change a template's type",
+                ),
+            ]
+            assert await stored() == before
+    finally:
+        for template in created:
+            gone = await admin_client.delete(f"/inventory/templates/{template['id']}")
+            assert gone.status_code == 204, gone.text
+
+
+@pytest.mark.asyncio
 async def test_resolve_by_name_internal_requires_token(base_url):
     """The internal resolve-by-name endpoint is token-guarded (no JWT path)."""
     async with httpx.AsyncClient(verify=False, timeout=10.0) as client:

@@ -18,6 +18,7 @@ from app.database import Base
 from app.models.driver_package import DriverPackage
 from app.models.template import DeviceTemplate
 from app.services.bulk_service import (
+    EXCLUSIVE_NOT_A_BOOLEAN_REASON,
     JSON_CELL_NOT_JSON_REASON,
     NAME_NOT_A_STRING_REASON,
     POLL_NOT_A_WHOLE_NUMBER_REASON,
@@ -263,6 +264,10 @@ def test_coerce_int_parses_string():
     assert _coerce_int("42") == 42
 
 
+def test_coerce_int_takes_a_json_number_with_no_fraction():
+    assert _coerce_int(90.0) == 90
+
+
 # --- _coerce_bool -----------------------------------------------------------
 
 
@@ -277,10 +282,33 @@ def test_coerce_bool_passthrough_native_bool():
 
 @pytest.mark.parametrize(
     "value,expected",
-    [("1", True), ("true", True), ("YES", True), ("y", True), ("0", False), ("no", False)],
+    [
+        ("1", True),
+        ("true", True),
+        ("YES", True),
+        ("y", True),
+        (" True ", True),
+        (1, True),
+        ("0", False),
+        ("false", False),
+        ("NO", False),
+        ("n", False),
+        (" False ", False),
+        (0, False),
+    ],
 )
 def test_coerce_bool_string_truthiness(value, expected):
-    assert _coerce_bool(value, False) is expected
+    assert _coerce_bool(value, not expected) is expected
+
+
+@pytest.mark.parametrize(
+    "value", ["banana", "flase", " ", "on", "off", "t", "f", "2", "1.0", 2, 1.0, [], {}]
+)
+def test_an_exclusive_cell_that_is_no_boolean_raises_the_fixed_reason(value):
+    """Read as false, it would share the template with no word of it (issue #2397)."""
+    with pytest.raises(_RowReasonError) as exc:
+        _coerce_bool(value, True)
+    assert str(exc.value) == EXCLUSIVE_NOT_A_BOOLEAN_REASON
 
 
 # --- import_devices reject branches (DB-backed) -----------------------------
@@ -1017,7 +1045,19 @@ async def test_a_row_that_fails_otherwise_keeps_no_text(db_setup, importer, make
 
 @pytest.mark.parametrize(
     "value",
-    ["abc", "1.5", "1e3", " ", _SENTINEL, "9" * 5000, [30], {"s": 30}, float("inf"), float("nan")],
+    [
+        "abc",
+        "1.5",
+        "1e3",
+        " ",
+        _SENTINEL,
+        "9" * 5000,
+        [30],
+        {"s": 30},
+        float("inf"),
+        float("nan"),
+        90.5,
+    ],
     ids=[
         "word",
         "fraction",
@@ -1029,6 +1069,7 @@ async def test_a_row_that_fails_otherwise_keeps_no_text(db_setup, importer, make
         "object",
         "inf",
         "nan",
+        "number-with-a-fraction",
     ],
 )
 def test_a_poll_cell_that_is_not_a_whole_number_raises_the_fixed_reason(value):

@@ -123,7 +123,8 @@ Every import returns a `BulkImportReport`:
 - `create`: a new resource would be (dry-run) or was (commit) created.
 - `update`: a resource matched by identity would be or was updated. A device row that
   names another template than the device's is a `reject`, never an `update` (see
-  [Devices](#devices)).
+  [Devices](#devices)), and so is a template row that carries another type than the
+  template's (see [Templates](#templates)).
 - `skip`: reserved for byte-identical matches; not currently emitted by any
   importer, which all report `update` on an identity match (the topology
   importer treats a re-import that changes nothing as a no-op update rather than a
@@ -316,7 +317,20 @@ driver and supply `vendor` and `model`. A new template needs at least one sectio
 
 A row whose `name` matches an existing template updates it, and only the columns the
 row carries with a value are written, as for devices: an empty column keeps the stored
-value, so an import cannot clear one. `template_type` is not applied on an update row.
+value, so an import cannot clear one. An empty `sections` list, `[]`, counts as empty: it
+keeps the stored sections. Nor can an import change a template's type: a row that carries
+another `template_type` than the template's is rejected, in a dry run too, with none of
+its values written: `the template is of type 'device' and the row says 'port'; an import
+cannot change a template's type`. A row reports `update` only when the template then
+holds every value the row carries in the columns above; a CSV column or a JSON key that is
+none of the columns, or no part of a section or a field, is not read. A row whose template
+someone deletes during the import is rejected with `Template not found`.
+
+A cell that cannot be read rejects its row, for a new template and an existing one.
+`exclusive` is `true`, `yes`, `y`, or `1`, or else `false`, `no`, `n`, or `0`, in upper or
+lower case, and true for a new template when empty; anything else is rejected with
+`exclusive: must be true, yes, y, or 1, or else false, no, n, or 0`.
+`poll_interval_seconds` is a whole number, 30 or more; one with a fraction rejects the row.
 
 `hypervisor_name` (issue #1024) is set only on a `dynamic` template and names the
 hypervisor its instances are created on; it is empty or null for every other

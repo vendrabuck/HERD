@@ -11,6 +11,7 @@ import contextlib
 import csv
 import functools
 import io
+import itertools
 import json
 import logging
 import sys
@@ -30,6 +31,7 @@ from app.services.bulk_service import (
     DEVICE_CSV_COLUMNS,
     IMPORT_JSON_UNREADABLE_DETAIL,
     JSON_CELL_UNREADABLE_REASON,
+    TEMPLATE_CSV_COLUMNS,
     _coerce_json_cell,
     _RowReasonError,
     parse_import,
@@ -802,23 +804,26 @@ _ON_FIREWALL_NAMES_OTHER = (
 )
 
 
-def _device_file(items: list[dict], fmt: str) -> bytes:
-    """The rows as a JSON import, or as a CSV one with the export's columns."""
+def _import_body(items: list[dict], fmt: str, columns: list[str]) -> bytes:
+    """The rows as a JSON import, or as a CSV one with the export's `columns`."""
     if fmt == "json":
         return json.dumps(items).encode()
     out = io.StringIO()
-    writer = csv.DictWriter(out, fieldnames=DEVICE_CSV_COLUMNS)
+    writer = csv.DictWriter(out, fieldnames=columns)
     writer.writeheader()
     for item in items:
-        writer.writerow({k: json.dumps(v) if isinstance(v, dict) else v for k, v in item.items()})
+        writer.writerow(
+            {k: json.dumps(v) if isinstance(v, (dict, list)) else v for k, v in item.items()}
+        )
     return out.getvalue().encode()
 
 
 async def _import_rows(client, items: list[dict], fmt: str, dry_run: bool) -> dict:
+    body = _import_body(items, fmt, DEVICE_CSV_COLUMNS)
     resp = await client.post(
         "/devices/import",
         params={"format": fmt, "dry_run": "true" if dry_run else "false"},
-        files={"file": (f"d.{fmt}", io.BytesIO(_device_file(items, fmt)), "text/plain")},
+        files={"file": (f"d.{fmt}", io.BytesIO(body), "text/plain")},
     )
     assert resp.status_code == 200, resp.text
     return resp.json()
@@ -1257,27 +1262,29 @@ async def test_a_template_row_names_its_driver_and_hypervisor_as_written_then_tr
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
 @pytest.mark.parametrize("existing", [True, False], ids=["update", "create"])
-async def test_a_template_poll_interval_with_a_fraction_is_cut_in_json_and_refused_as_text(
+async def test_a_template_poll_interval_with_a_fraction_is_rejected_never_cut(
     client, existing, dry_run
 ):
-    """INV-BULK-28: the template importer cuts a JSON number with a fraction to the
-    whole number and reports the row as written, where the device importer rejects it;
-    text with a fraction, a CSV cell among it, is rejected for both."""
+    """INV-BULK-28: a JSON number with a fraction is rejected as text with one is, a CSV
+    cell among it, and as a device row's is; it was cut to the whole number under it and
+    the row reported as written. A whole number, written 90.0 too, is stored."""
     await _create_named_driver(client, "Mgmt", "Management")
     base = {"driver_name": "Mgmt", "vendor": "V", "model": "M", "sections": _ONE_SECTION}
-    names = ["number", "text"]
+    names = ["number", "text", "whole"]
     if existing:
         seeded = [{**base, "name": n, "poll_interval_seconds": 60} for n in names]
-        assert (await _post_import(client, "templates", seeded, dry_run=False))["created"] == 2
+        assert (await _post_import(client, "templates", seeded, dry_run=False))["created"] == 3
     not_whole = "poll_interval_seconds: must be a whole number"
     items = [
         {**base, "name": "number", "poll_interval_seconds": 90.5},
         {**base, "name": "text", "poll_interval_seconds": "90.5"},
+        {**base, "name": "whole", "poll_interval_seconds": 90.0},
     ]
     report = await _post_import(client, "templates", items, dry_run=dry_run)
     assert [(r["action"], r["reason"]) for r in report["rows"]] == [
-        ("update" if existing else "create", None),
         ("reject", not_whole),
+        ("reject", not_whole),
+        ("update" if existing else "create", None),
     ]
     resp = await client.post(
         "/templates/import",
@@ -1288,8 +1295,323 @@ async def test_a_template_poll_interval_with_a_fraction_is_cut_in_json_and_refus
     )
     assert [(r["action"], r["reason"]) for r in resp.json()["rows"]] == [("reject", not_whole)]
     stored = {r["name"]: r["poll_interval_seconds"] for r in await _stored_rows(DeviceTemplate)}
-    held = {"number": 60, "text": 60} if existing else {}
-    assert stored == (held if dry_run else {**held, "number": 90})
+    held = dict.fromkeys(names, 60) if existing else {}
+    assert stored == (held if dry_run else {**held, "whole": 90})
+
+
+# A template row says what the template then holds (issue #2397) ----------------
+
+
+async def _template_records(client) -> dict[str, dict]:
+    """Every stored template as its export record, by name: every column a row can carry."""
+    resp = await client.get("/templates/export", params={"format": "json"})
+    assert resp.status_code == 200, resp.text
+    return {item["name"]: item for item in resp.json()["items"]}
+
+
+async def _import_templates(client, items: list[dict], fmt: str, dry_run: bool) -> list[tuple]:
+    body = _import_body(items, fmt, TEMPLATE_CSV_COLUMNS)
+    rows = await import_file(client, "templates", body, fmt, dry_run)
+    return [(r["identity"], r["action"], r["reason"]) for r in rows]
+
+
+def _one_field_section(key: str) -> list[dict]:
+    """A sections list as the template schema stores it."""
+    field = {"key": key, "label": "L", "type": "string", "required": False}
+    return [{"name": "S", "fields": [{**field, "default": None, "options": None}]}]
+
+
+_NUL_REASON = "Value holds a NUL character, which no database column takes"
+_TOO_LONG_REASON = "String should have at most 255 characters"
+_NOT_A_TYPE_REASON = "template_type: Input should be 'device', 'port' or 'dynamic'"
+_NOT_A_BOOLEAN_REASON = "exclusive: must be true, yes, y, or 1, or else false, no, n, or 0"
+_NOT_WHOLE_REASON = "poll_interval_seconds: must be a whole number"
+
+# Each column: the value that fits, one that does not and its reason, and what a new
+# template with no value holds (`_needs` with the reason when it must have one).
+
+
+def _needs(reason: str) -> tuple[str, str]:
+    return ("needs", reason)
+
+
+_TEMPLATE_CELLS = {
+    "template_type": ("device", "switch", _NOT_A_TYPE_REASON, "device"),
+    "driver_name": (
+        "Other",
+        "Nope",
+        "driver not found by name: 'Nope'",
+        _needs("row: Value error, Device templates must have a driver"),
+    ),
+    "hypervisor_name": (
+        "hv-other",
+        "Nope",
+        "hypervisor not found by name: 'Nope'",
+        _needs("row: Value error, Dynamic templates must have a hypervisor"),
+    ),
+    "exclusive": (False, "banana", _NOT_A_BOOLEAN_REASON, True),
+    "icon": ("new", "a\0b", f"icon: {_NUL_REASON}", None),
+    "description": ("new", "a\0b", f"description: {_NUL_REASON}", None),
+    "vendor": (
+        "new",
+        "x" * 256,
+        f"vendor: {_TOO_LONG_REASON}",
+        _needs("row: Value error, vendor is required for device templates"),
+    ),
+    "model": (
+        "new",
+        "x" * 256,
+        f"model: {_TOO_LONG_REASON}",
+        _needs("row: Value error, model is required for device templates"),
+    ),
+    "part_number": ("new", "x" * 256, f"part_number: {_TOO_LONG_REASON}", None),
+    "sections": (
+        _one_field_section("new"),
+        {},
+        "sections: Input should be a valid list",
+        _needs("row: Value error, At least one section is required"),
+    ),
+    "poll_interval_seconds": (90, "90.5", _NOT_WHOLE_REASON, None),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+@pytest.mark.parametrize("existing", [True, False], ids=["update", "create"])
+async def test_a_template_row_and_the_template_then_stored_agree_for_every_column(
+    client, existing, fmt, dry_run
+):
+    """One file with four rows for each column: a value that fits, one that does not, an
+    empty cell, and no cell. A row reported as written is held whole by its template, with
+    no other column moved; a rejected one changed nothing; a dry run says the same."""
+    assert set(_TEMPLATE_CELLS) == set(TEMPLATE_CSV_COLUMNS) - {"name"}
+    for name, kind in (
+        ("Mgmt", "Management"),
+        ("Other", "Management"),
+        ("Recipe", "Hypervisor"),
+    ):
+        await add_driver(client, name, kind)
+    for name in ("hv", "hv-other"):
+        await add_hypervisor(TestSessionLocal, name)
+    device = {
+        "template_type": "device",
+        "driver_name": "Mgmt",
+        "hypervisor_name": None,
+        "exclusive": True,
+        "icon": "old",
+        "description": "old",
+        "vendor": "old",
+        "model": "old",
+        "part_number": "old",
+        "sections": _one_field_section("old"),
+        "poll_interval_seconds": 60,
+    }
+    dynamic = {
+        **device,
+        "template_type": "dynamic",
+        "driver_name": "Recipe",
+        "hypervisor_name": "hv",
+    }
+    seeded, items, expected, held = [], [], [], {}
+    for column, (fits, unfit, reason, default) in _TEMPLATE_CELLS.items():
+        base = dynamic if column == "hypervisor_name" else device
+        for case in ("fits", "unfit", "empty", "absent"):
+            name = f"{column} {case}"
+            full = {"name": name, **base}
+            row = {"name": name} if existing else {k: v for k, v in full.items() if k != column}
+            if case != "absent":
+                row[column] = {"fits": fits, "unfit": unfit, "empty": ""}[case]
+            items.append(row)
+            if existing:
+                seeded.append(full)
+                held[name] = full
+            written = {**full, column: fits} if case == "fits" else full
+            refused = reason if case == "unfit" else None
+            if case in ("empty", "absent") and not existing:
+                if isinstance(default, tuple):
+                    refused = default[1]
+                else:
+                    written = {**full, column: default}
+            if refused is not None:
+                expected.append((name, "reject", refused))
+                continue
+            expected.append((name, "update" if existing else "create", None))
+            if not dry_run:
+                held[name] = written
+    if existing:
+        made = await _import_templates(client, seeded, "json", False)
+        assert made == [(row["name"], "create", None) for row in seeded]
+    assert await _import_templates(client, items, fmt, dry_run) == expected
+    assert await _template_records(client) == held
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_a_template_row_that_carries_another_type_is_rejected(client, fmt, dry_run):
+    """The type cannot change after the create: the row was reported as `update` and the
+    template kept its type. None of the refused row's other values are written; a row that
+    carries the template's own type, or none, goes through."""
+    await add_driver(client, "Mgmt")
+    await add_driver(client, "Recipe", "Hypervisor")
+    await add_hypervisor(TestSessionLocal, "hv")
+    of_type = {
+        "device": {"driver_name": "Mgmt", "vendor": "V", "model": "M"},
+        "port": {},
+        "dynamic": {"driver_name": "Recipe", "hypervisor_name": "hv"},
+    }
+    seeded = [
+        {
+            "name": f"{stored} {named}",
+            "template_type": stored,
+            "description": "old",
+            "sections": _ONE_SECTION,
+            **more,
+        }
+        for stored, more in of_type.items()
+        for named in ("device", "port", "dynamic", "")
+    ]
+    made = await _import_templates(client, seeded, "json", False)
+    assert [action for _, action, _ in made] == ["create"] * len(seeded)
+    held = await _template_records(client)
+    items, expected = [], []
+    for name in held:
+        stored, named = name.split(" ")
+        items.append({"name": name, "template_type": named, "description": "new"})
+        if named in (stored, ""):
+            expected.append((name, "update", None))
+            if not dry_run:
+                held[name] = {**held[name], "description": "new"}
+        else:
+            reason = (
+                f"the template is of type '{stored}' and the row says '{named}'; "
+                "an import cannot change a template's type"
+            )
+            expected.append((name, "reject", reason))
+    assert await _import_templates(client, items, fmt, dry_run) == expected
+    assert await _template_records(client) == held
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
+@pytest.mark.parametrize("existing", [True, False], ids=["update", "create"])
+async def test_a_template_cell_that_is_not_of_its_columns_type_rejects_the_row(
+    client, existing, dry_run
+):
+    """JSON values that Python holds false were read as "not given": a new template was
+    created without the row's icon, and an update row's empty object for `sections` was
+    dropped. Only an absent, null, or empty cell is not given; `sections` that a JSON text
+    or a CSV cell holds is judged as the value it is."""
+    await add_driver(client, "Mgmt")
+    base = {
+        "driver_name": "Mgmt",
+        "vendor": "V",
+        "model": "M",
+        "description": "old",
+        "sections": _ONE_SECTION,
+    }
+    not_text = "Input should be a valid string"
+    not_list = "sections: Input should be a valid list"
+    not_json = "a JSON cell must be an object, a list, or JSON text"
+    null = "sections: Value error, sections cannot be null; omit the field to leave it unchanged"
+    cells = [
+        (column, value, f"{column}: {not_text}")
+        for column in ("icon", "description", "vendor", "model", "part_number")
+        for value in (0, False, [], {})
+    ]
+    cells += [("template_type", value, _NOT_A_TYPE_REASON) for value in (0, False, [], {})]
+    cells += [
+        ("exclusive", value, _NOT_A_BOOLEAN_REASON)
+        for value in ("banana", " ", "tru", "on", "off", 2, 1.0, [], {})
+    ]
+    cells += [("poll_interval_seconds", value, _NOT_WHOLE_REASON) for value in (90.5, " ", [], {})]
+    cells += [("sections", value, not_json) for value in (0, False)]
+    cells += [("sections", value, not_list) for value in ({}, "{}", '""', "0", "false")]
+    cells.append(("sections", "null", null if existing else not_list))
+    names = [f"T{n}" for n in range(len(cells))]
+    if existing:
+        seeded = [{"name": name, **base} for name in names]
+        made = await _import_templates(client, seeded, "json", False)
+        assert [action for _, action, _ in made] == ["create"] * len(cells)
+    before = await _template_records(client)
+    more = {} if existing else base
+    items = [{"name": n, **more, column: value} for n, (column, value, _) in zip(names, cells)]
+    items.append({"name": "good", **base, "exclusive": 0, "icon": None, "part_number": ""})
+    report = await _import_templates(client, items, "json", dry_run)
+    assert report[-1] == ("good", "create", None)
+    assert report[:-1] == [(n, "reject", reason) for n, (_, _, reason) in zip(names, cells)]
+    after = await _template_records(client)
+    good = after.pop("good", None)
+    assert after == before
+    assert (good is None) if dry_run else (good["exclusive"] is False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_an_empty_sections_list_is_not_given(client, fmt, dry_run):
+    """INV-BULK-30: an update row's empty list keeps the stored sections, in JSON, as JSON
+    text, and in CSV alike, and its other columns are written; a new template with one is
+    rejected as a new template with none is."""
+    await add_driver(client, "Mgmt")
+    base = {"driver_name": "Mgmt", "vendor": "V", "model": "M"}
+    seeded = [{"name": n, **base, "sections": _ONE_SECTION} for n in ("list", "text")]
+    await _import_templates(client, seeded, "json", False)
+    held = await _template_records(client)
+    items = [
+        {"name": "list", "description": "new", "sections": []},
+        {"name": "text", "description": "new", "sections": " [ ] "},
+        {"name": "new list", **base, "sections": []},
+        {"name": "new none", **base},
+    ]
+    missing = "row: Value error, At least one section is required"
+    assert await _import_templates(client, items, fmt, dry_run) == [
+        ("list", "update", None),
+        ("text", "update", None),
+        ("new list", "reject", missing),
+        ("new none", "reject", missing),
+    ]
+    if not dry_run:
+        held = {name: {**record, "description": "new"} for name, record in held.items()}
+    assert await _template_records(client) == held
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_an_export_of_every_kind_of_template_imported_back_changes_nothing_stored(
+    client, fmt, dry_run
+):
+    """Device, port, and dynamic templates, with and without sections, exclusive and
+    shared, with and without a poll interval, are each an update that moves no stored
+    column. The routes refuse a template with no sections, so all are stored directly."""
+    driver_id = uuid.UUID(await add_driver(client, "Mgmt"))
+    recipe_id = uuid.UUID(await add_driver(client, "Recipe", "Hypervisor"))
+    hypervisor_id = uuid.UUID(await add_hypervisor(TestSessionLocal, "hv"))
+    references = {
+        "device": {"driver_id": driver_id},
+        "port": {},
+        "dynamic": {"driver_id": recipe_id, "hypervisor_id": hypervisor_id},
+    }
+    kinds = itertools.product(references, ([], _one_field_section("k")), (True, False), (None, 90))
+    async with TestSessionLocal() as db:
+        for index, (template_type, sections, exclusive, poll) in enumerate(kinds):
+            db.add(
+                DeviceTemplate(
+                    name=f"T{index:02}",
+                    template_type=template_type,
+                    sections=sections,
+                    exclusive=exclusive,
+                    poll_interval_seconds=poll,
+                    **references[template_type],
+                )
+            )
+        await db.commit()
+    assert len(await _stored_rows(DeviceTemplate)) == 24
+    await assert_round_trip_changes_nothing(
+        client, functools.partial(_stored_rows, DeviceTemplate), "templates", fmt, dry_run
+    )
 
 
 @pytest.mark.asyncio
@@ -3686,11 +4008,17 @@ async def test_the_csv_exclusive_cell_reads_its_truthy_words_and_an_empty_cell_a
     client,
 ):
     """INV-BULK-16 through a CSV file: `1`, `true`, `yes`, and `y` in any case read
-    true, any other non-empty cell reads false, and an empty cell reads true on a new
-    template and keeps the stored flag on an update row."""
+    true, `0`, `false`, `no`, and `n` false, any other non-empty cell rejects its row
+    (issue #2397), and an empty cell reads true on a new template and keeps the stored
+    flag on an update row."""
     await _create_named_driver(client, "Mgmt", "Management")
     driver_id = await _create_named_driver(client, "Other", "Management")
-    for name, exclusive in (("Upd-false", True), ("Upd-keep", False), ("Upd-true", False)):
+    for name, exclusive in (
+        ("Upd-false", True),
+        ("Upd-keep", False),
+        ("Upd-true", False),
+        ("Upd-other", True),
+    ):
         resp = await client.post(
             "/templates",
             json={
@@ -3711,12 +4039,14 @@ async def test_the_csv_exclusive_cell_reads_its_truthy_words_and_an_empty_cell_a
         "C-y": "y",
         "C-no": "no",
         "C-0": "0",
-        "C-other": "maybe",
+        "C-False": "False",
+        "C-N": " N ",
         "C-empty": "",
+        "C-other": "maybe",
     }
     lines = ["name,template_type,driver_name,exclusive,vendor,model,sections"]
     lines += [f'{name},device,Mgmt,{cell},V,M,"{sections}"' for name, cell in new_rows.items()]
-    lines += ["Upd-false,,,false,,,", "Upd-keep,,,,,,", "Upd-true,,,Y,,,"]
+    lines += ["Upd-false,,,false,,,", "Upd-keep,,,,,,", "Upd-true,,,Y,,,", "Upd-other,,,flase,,,"]
     resp = await client.post(
         "/templates/import",
         params={"format": "csv", "dry_run": "false"},
@@ -3724,20 +4054,26 @@ async def test_the_csv_exclusive_cell_reads_its_truthy_words_and_an_empty_cell_a
     )
     assert resp.status_code == 200, resp.text
     report = resp.json()
-    assert (report["created"], report["updated"], report["rejected"]) == (8, 3, 0), report
+    assert (report["created"], report["updated"], report["rejected"]) == (9, 3, 2), report
+    assert [(r["identity"], r["reason"]) for r in report["rows"] if r["action"] == "reject"] == [
+        ("C-other", _NOT_A_BOOLEAN_REASON),
+        ("Upd-other", _NOT_A_BOOLEAN_REASON),
+    ]
     stored = {t["name"]: t["exclusive"] for t in (await client.get("/templates")).json()["items"]}
-    assert {name: stored[name] for name in [*new_rows, "Upd-false", "Upd-keep", "Upd-true"]} == {
+    assert stored == {
         "C-1": True,
         "C-TRUE": True,
         "C-Yes": True,
         "C-y": True,
         "C-no": False,
         "C-0": False,
-        "C-other": False,
+        "C-False": False,
+        "C-N": False,
         "C-empty": True,
         "Upd-false": False,
         "Upd-keep": False,
         "Upd-true": True,
+        "Upd-other": True,
     }
 
 
