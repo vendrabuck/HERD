@@ -1956,9 +1956,11 @@ INV-POLL-3); the event in section 6.
   due, at most one refresh period ahead, or for the next registry read of any poller,
   which lists the device, whichever comes first: that read makes the row of a device never
   polled due at once (issue #2277), and one of a device polled before it pulls to within
-  one interval (both OPS-POLL-17). When inventory does not answer (OPS-POLL-15), when giving the due time
-  back fails (OPS-POLL-14), or when the poller stops in between, the row stays one
-  refresh period ahead. \
+  the longest wait its interval and failure count allow (both OPS-POLL-17). When inventory
+  does not answer (OPS-POLL-15), when giving the due time back fails (OPS-POLL-14), or when
+  the poller stops in between, the row stays one refresh period ahead, or until a registry
+  read that lists the device makes it due or pulls it closer, if that is sooner
+  (OPS-POLL-17). \
   The due time is given back by one statement and one commit per device, only to a row
   that was not polled since, whose time is later than that due time, and whose poll is
   not running (OPS-POLL-5). The row may hold the time the tick wrote or an earlier one
@@ -2082,7 +2084,9 @@ INV-POLL-3); the event in section 6.
   other removals nor the polls of the tick: it logs one ERROR `health_row_removal_failed`
   with the device id and the exception class, and its row becomes due again at the time
   its claim or deferral gave it. The same holds for a due time that cannot be given back
-  (OPS-POLL-4), whose ERROR is `health_row_left_put_off`. \
+  (OPS-POLL-4), whose ERROR is `health_row_left_put_off`. A deferred row is due sooner when
+  a registry read that lists its device makes it due or pulls it closer before that time
+  (OPS-POLL-17). \
   Enforced in: `services/execution/app/services/health_scheduler.py` (`run_tick`, `_remove_rows_of_absent_devices`, `_make_due_again`) \
   Pinned by: `services/execution/tests/test_health_scheduler_registry.py` (`test_loop_swallows_fire_poll_crash`); `services/execution/tests/test_health_row_removal.py` (`test_a_removal_that_fails_does_not_stop_the_tick`); `services/execution/tests/test_health_first_poll.py` (`test_a_due_time_that_cannot_be_given_back_stops_neither_the_rest_nor_the_tick`)
 - **OPS-POLL-15.** A health row does not outlive its device past the next tick that takes
@@ -2155,8 +2159,10 @@ INV-POLL-3); the event in section 6.
   one was, plus the wait for a tick and for the polls due before it (OPS-POLL-4). \
   A device in the new registry that was never polled (`last_polled_at` is null) has no poll
   an interval could count from: its row, if not due yet, is made due as of the start of the
-  tick that does the refresh, which can poll it (issue #2277). Such a row was put off while
-  its device had no interval (OPS-POLL-4). It is made due once: a row that is due already
+  tick that does the refresh, which can poll it (issue #2277). Such a row was
+  normally put off while its device had no interval, or, although it had one, in one of the
+  cases OPS-POLL-4 names: inventory did not answer or does not send the field, or the due
+  time was not given back. It is made due once: a row that is due already
   keeps its time, and so its place among the due rows, at every read. \
   The rule reads the row, the new interval, and the settings in force, never what the
   registry held before. So the first read after a start finds a change made while the

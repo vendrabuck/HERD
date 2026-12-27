@@ -4,15 +4,17 @@ off due (issue #2277).
 
 Invariant: the refresh never waits for a row lock and never moves a poll later, so a
 booking that holds a row neither delays it nor deadlocks with it, and what a booking
-wrote stands; the row it skipped is taken at the next refresh.
+wrote stands, but for the next poll of a device never polled, which is made due whatever
+time in the future the booking gave it; the row it skipped is taken at the next refresh.
 
 tests/test_health_shortened_interval.py has the rule itself on SQLite, which ignores FOR
 UPDATE. Here, on Postgres:
 
   - a booking holds one of the rows with its update uncommitted: the refresh ends while
     it is held, with the other rows pulled;
-  - a booking, a claim, a poll's outcome, or a removal commits between the refresh's
-    read and its lock: the refresh judges the row as it is then;
+  - a booking, a claim, a poll's outcome, a peer that makes the row due, or a removal
+    commits between the refresh's read and its lock: the refresh judges the row as it is
+    then;
   - two pollers that both read a registry listing rows put off before, at once: each
     device is polled once;
   - refreshes of two pollers and bookings that update the same rows in other orders, at
@@ -257,14 +259,16 @@ def _locks(statement) -> bool:
     return isinstance(statement, Select) and statement._for_update_arg is not None
 
 
-@pytest.mark.parametrize("writer", ["booking", "claim", "outcome", "removal"])
+@pytest.mark.parametrize("writer", ["booking", "claim", "outcome", "made_due", "removal"])
 @pytest.mark.parametrize("polled_before", [True, False], ids=["polled", "never_polled"])
 async def test_a_row_another_writer_changed_after_the_read_is_judged_as_it_is(
     world, writer, polled_before
 ):
     """Between the refresh's read without a lock and its locking read the other writer
     commits. The time it wrote stands, though the first read found the row too far; but a
-    booking is no poll, so a row never polled is due whatever time the booking wrote."""
+    booking is no poll, so a row never polled is due although the booking wrote a later
+    time. A row a peer made due as of an earlier tick keeps that time, and with it its
+    place among the due rows."""
     last_polled_at = START - MINUTE if polled_before else None
     changed, other = await world.add(
         START + DAY, START + DAY, interval=60, last_polled_at=last_polled_at
@@ -274,6 +278,7 @@ async def test_a_row_another_writer_changed_after_the_read_is_judged_as_it_is(
         "booking": {"next_poll_at": START + timedelta(seconds=45)},
         "claim": {"next_poll_at": claim, "claimed_until": claim},
         "outcome": {"next_poll_at": START + MINUTE, "last_polled_at": START},
+        "made_due": {"next_poll_at": START - timedelta(seconds=20)},
         "removal": None,
     }[writer]
 
