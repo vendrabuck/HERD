@@ -56,7 +56,7 @@ from app.models.template import DeviceTemplate
 from app.schemas.bulk import BulkImportReport, RowResult
 from app.schemas.column_bounds import ColumnText
 from app.schemas.device import DeviceCreate, DeviceUpdate
-from app.schemas.template import TemplateCreate, TemplateUpdate
+from app.schemas.template import TemplateCreate, TemplateType, TemplateUpdate
 from app.services.db_refusal import sqlstate_of
 from app.services.inventory_service import create_device, update_device
 from app.services.template_service import create_template, update_template
@@ -149,10 +149,12 @@ NAME_DIFFERS_BY_OUTER_SPACE_REASON = (
 )
 
 # A reference cell (`template_name`, `driver_name`, `hypervisor_name`) that is present,
-# not null, and not a string, in a JSON import; and a poll interval cell that is not
-# a whole number. `{field}` is the column's name, never its value.
+# not null, and not a string, in a JSON import; a poll interval cell that is not a
+# whole number; and an `exclusive` cell that is none of the words `_coerce_bool` reads.
+# `{field}` is the column's name, never its value.
 CELL_NOT_A_STRING_REASON = "{field}: must be a string"
 POLL_NOT_A_WHOLE_NUMBER_REASON = "poll_interval_seconds: must be a whole number"
+EXCLUSIVE_NOT_A_BOOLEAN_REASON = "exclusive: must be true, yes, y, or 1, or else false, no, n, or 0"
 # A JSON cell (`field_data`, `sections`) in a JSON import that is neither an object,
 # a list, nor JSON text (a number or a boolean).
 JSON_CELL_NOT_JSON_REASON = "a JSON cell must be an object, a list, or JSON text"
@@ -164,6 +166,14 @@ JSON_CELL_NOT_JSON_REASON = "a JSON cell must be an object, a list, or JSON text
 DEVICE_ON_ANOTHER_TEMPLATE_REASON = (
     "the device is on template {stored!r} and the row names {named!r}; "
     "an import cannot move a device to another template"
+)
+
+# A row for an existing template that carries another type (issue #2397): the type cannot
+# change after the create, so the row is refused as the device row above is. Both types
+# are one of `TemplateType`: any other cell is the schema's to refuse.
+TEMPLATE_OF_ANOTHER_TYPE_REASON = (
+    "the template is of type {stored!r} and the row says {named!r}; "
+    "an import cannot change a template's type"
 )
 
 # A row the database refuses. The reason names the refusal's class, read from the
@@ -274,12 +284,26 @@ def _reference_cell(raw_row: dict[str, Any], field: str, stored: Mapping[str, uu
     return written if written in stored else stripped
 
 
+def _given_cell(raw_row: dict[str, Any], field: str) -> Any:
+    """A cell's value, None when absent, null, or empty. Any other value, 0 and false in a
+    JSON import included, is the schema's to judge, never read as "not given"."""
+    value = raw_row.get(field)
+    return None if value == "" else value
+
+
 class _RowName(BaseModel):
     """A row's name, checked before the importer looks it up by name: a name holding
     a NUL character is a schema error naming the field, the one the create and update
     schemas give (INV-COL-2), rather than a lookup the database refuses."""
 
     name: ColumnText
+
+
+class _RowTemplateType(BaseModel):
+    """An update row's `template_type`, which `TemplateUpdate` does not have: a value that
+    is no type is the schema error a create row's is."""
+
+    template_type: TemplateType
 
 
 def _row_shape_reason(raw_row: Any) -> str | None:
@@ -598,33 +622,39 @@ def _coerce_json_cell(value: Any, default: Any) -> Any:
 
 
 def _coerce_int(value: Any) -> int | None:
-    """The poll interval cell as an integer: a number or integer text (a JSON
-    number with a fraction is truncated, as `int` does). Anything else rejects the
-    row with the fixed POLL_NOT_A_WHOLE_NUMBER_REASON, never `int`'s message, which
-    quotes the cell."""
+    """The poll interval cell of a device or template row as an integer: a whole number
+    or integer text. Anything else rejects the row with the fixed
+    POLL_NOT_A_WHOLE_NUMBER_REASON, never `int`'s message, which quotes the cell. A JSON
+    number with a fraction is refused too: cut to a whole number, the row would be
+    reported as written while another value was stored (issues #2336 and #2397)."""
     if value is None or value == "":
         return None
+    if isinstance(value, float) and not value.is_integer():
+        raise _RowReasonError(POLL_NOT_A_WHOLE_NUMBER_REASON)
     try:
         return int(value)
     except (TypeError, ValueError, OverflowError):
         raise _RowReasonError(POLL_NOT_A_WHOLE_NUMBER_REASON) from None
 
 
-def _device_poll_cell(value: Any) -> int | None:
-    """A device row's poll interval cell: `_coerce_int`, with a JSON number that has a
-    fraction refused too. Cut to a whole number, the row would be reported as written
-    while the device held another value than the row says (issue #2336)."""
-    if isinstance(value, float) and not value.is_integer():
-        raise _RowReasonError(POLL_NOT_A_WHOLE_NUMBER_REASON)
-    return _coerce_int(value)
+_TRUE_WORDS = frozenset({"1", "true", "yes", "y"})
+_FALSE_WORDS = frozenset({"0", "false", "no", "n"})
 
 
 def _coerce_bool(value: Any, default: bool) -> bool:
+    """The `exclusive` cell as a boolean, `default` when it is absent, null, or empty. A
+    CSV export writes `True` and `False`. A value that is none of the words rejects the
+    row: read as false, a mistyped cell would share the template (issue #2397)."""
     if value is None or value == "":
         return default
     if isinstance(value, bool):
         return value
-    return str(value).strip().lower() in ("1", "true", "yes", "y")
+    word = str(value).strip().lower()
+    if word in _TRUE_WORDS:
+        return True
+    if word in _FALSE_WORDS:
+        return False
+    raise _RowReasonError(EXCLUSIVE_NOT_A_BOOLEAN_REASON)
 
 
 def _validation_reason(exc: ValidationError) -> str:
@@ -733,7 +763,7 @@ async def _import_device_rows(
                 continue
 
             field_data = _coerce_json_cell(raw_row.get("field_data"), {})
-            poll = _device_poll_cell(raw_row.get("poll_interval_seconds"))
+            poll = _coerce_int(raw_row.get("poll_interval_seconds"))
 
             existing = (
                 await db.execute(select(Device).where(Device.name == name))
@@ -861,6 +891,48 @@ async def import_templates(
     return report
 
 
+def _template_update(
+    raw_row: dict[str, Any],
+    stored_type: str,
+    driver_id: uuid.UUID | None,
+    hypervisor_id: uuid.UUID | None,
+    sections: Any,
+    poll: int | None,
+) -> TemplateUpdate:
+    """The update a row makes of the template it matched, which holds every value the row
+    carries once it is written (issue #2397). The type cannot change after the create, so
+    a row that carries another one is refused, never written without it.
+
+    A field the row does not give is left out, so update_template's exclude_unset keeps
+    the stored value: None in its place would overwrite it, and for the NOT NULL columns
+    (vendor, model, sections) fail the constraint and reject an otherwise valid update
+    (issue #283). An empty `sections` list is "not given" too: an export writes one for a
+    template that has none, and its file imported back unchanged is an update."""
+    if _given_cell(raw_row, "template_type") is not None:
+        named_type = _RowTemplateType(template_type=raw_row["template_type"]).template_type
+        if named_type != stored_type:
+            raise _RowReasonError(
+                TEMPLATE_OF_ANOTHER_TYPE_REASON.format(stored=stored_type, named=named_type)
+            )
+    update_kwargs: dict[str, Any] = {"name": raw_row["name"]}
+    if driver_id is not None:
+        update_kwargs["driver_id"] = driver_id
+    if hypervisor_id is not None:
+        update_kwargs["hypervisor_id"] = hypervisor_id
+    if _given_cell(raw_row, "exclusive") is not None:
+        update_kwargs["exclusive"] = _coerce_bool(raw_row["exclusive"], True)
+    for field in ("icon", "description", "vendor", "model", "part_number"):
+        value = _given_cell(raw_row, field)
+        if value is not None:
+            update_kwargs[field] = value
+    # Anything but an empty list, an empty object included, is the schema's to judge.
+    if sections != []:
+        update_kwargs["sections"] = sections
+    if poll is not None:
+        update_kwargs["poll_interval_seconds"] = poll
+    return TemplateUpdate(**update_kwargs)
+
+
 async def _import_template_rows(
     db: AsyncSession,
     rows: list[dict[str, Any]],
@@ -932,7 +1004,7 @@ async def _import_template_rows(
 
             sections = _coerce_json_cell(raw_row.get("sections"), [])
             poll = _coerce_int(raw_row.get("poll_interval_seconds"))
-            template_type = raw_row.get("template_type") or "device"
+            template_type = _given_cell(raw_row, "template_type")
             exclusive = _coerce_bool(raw_row.get("exclusive"), True)
 
             existing = (
@@ -942,45 +1014,29 @@ async def _import_template_rows(
             if existing is None:
                 create = TemplateCreate(
                     name=name,
-                    template_type=template_type,
+                    template_type="device" if template_type is None else template_type,
                     driver_id=driver_id,
                     hypervisor_id=hypervisor_id,
                     exclusive=exclusive,
-                    icon=raw_row.get("icon") or None,
-                    description=raw_row.get("description") or None,
-                    vendor=raw_row.get("vendor") or None,
-                    model=raw_row.get("model") or None,
-                    part_number=raw_row.get("part_number") or None,
+                    icon=_given_cell(raw_row, "icon"),
+                    description=_given_cell(raw_row, "description"),
+                    vendor=_given_cell(raw_row, "vendor"),
+                    model=_given_cell(raw_row, "model"),
+                    part_number=_given_cell(raw_row, "part_number"),
                     sections=sections,
                     poll_interval_seconds=poll,
                 )
                 await create_template(db, create)
                 report.rows.append(RowResult(row=index, action="create", identity=name))
             else:
-                # Build the update kwargs conditionally: a field the row omits is
-                # left out so update_template's exclude_unset preserves the stored
-                # value. Coercing a missing field to None instead would overwrite
-                # it, and for the NOT NULL columns (vendor, model, sections) fail
-                # the constraint and reject an otherwise valid update (issue #283).
-                # An exported file re-imported unedited must be a no-op update.
-                update_kwargs: dict[str, Any] = {"name": name}
-                if driver_id is not None:
-                    update_kwargs["driver_id"] = driver_id
-                if hypervisor_id is not None:
-                    update_kwargs["hypervisor_id"] = hypervisor_id
-                exclusive_cell = raw_row.get("exclusive")
-                if exclusive_cell is not None and exclusive_cell != "":
-                    update_kwargs["exclusive"] = _coerce_bool(exclusive_cell, True)
-                for field in ("icon", "description", "vendor", "model", "part_number"):
-                    value = raw_row.get(field)
-                    if value not in (None, ""):
-                        update_kwargs[field] = value
-                if sections:
-                    update_kwargs["sections"] = sections
-                if poll is not None:
-                    update_kwargs["poll_interval_seconds"] = poll
-                update = TemplateUpdate(**update_kwargs)
-                await update_template(db, existing.id, update, modified_by=actor_id)
+                update = _template_update(
+                    raw_row, existing.template_type, driver_id, hypervisor_id, sections, poll
+                )
+                updated = await update_template(db, existing.id, update, modified_by=actor_id)
+                if updated is None:
+                    # Another request deleted the template after the lookup above: the
+                    # row is refused with the create path's detail for the same case.
+                    raise HTTPException(status_code=404, detail="Template not found")
                 report.rows.append(RowResult(row=index, action="update", identity=name))
         except HTTPException as exc:
             await db.rollback()

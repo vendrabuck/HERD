@@ -1017,6 +1017,36 @@ async def test_a_device_deleted_between_an_updates_two_reads_is_the_unknown_devi
     assert await _count(sessions, Device) == 0
 
 
+@pytest.mark.parametrize("when", ["before the commit", "after the commit"])
+async def test_a_template_deleted_around_its_import_update_is_a_rejected_row(
+    client, sessions, when
+):
+    """The same for the template an import row matched, which was reported as an update
+    whatever `update_template` answered (issue #2397, INV-BULK-7, INV-BULK-30)."""
+    gone, kept = await _add(sessions, _template("port"), _template("port"))
+    rows = [{"name": t.name, "description": "new"} for t in (gone, kept)]
+    step = lambda: _delete_row(sessions, DeviceTemplate, gone.id)  # noqa: E731
+    guard = (
+        _before_the_first_commit(step)
+        if when == "before the commit"
+        else _after_the_first_commit(step)
+    )
+    with guard as pending:
+        resp = await client.post(
+            "/templates/import",
+            params={"format": "json"},
+            files={"file": ("t.json", json.dumps(rows).encode(), "application/json")},
+        )
+    assert pending == []
+    assert resp.status_code == 200, resp.text
+    assert [(r["identity"], r["action"], r["reason"]) for r in resp.json()["rows"]] == [
+        (gone.name, "reject", "Template not found"),
+        (kept.name, "update", None),
+    ]
+    assert await _count(sessions, DeviceTemplate, DeviceTemplate.id == gone.id) == 0
+    assert await _count(sessions, DeviceTemplate, DeviceTemplate.description == "new") == 1
+
+
 # ---- every other read-back after a commit (CFG-VER-5, CFG-JOB-7, CFG-JOB-12, ...) ----
 
 
