@@ -46,13 +46,13 @@ import {
   forkDeviceNotMemberDetail,
   forkL3ConfigUnavailableDetail,
   forkWriteMayBeStored,
+  structuredMessage,
   forkL3IntentInvalidDetail,
   forkL3IntentMalformedDetail,
 } from "@/api/reservations";
 import {
   detailText,
   errorDetail,
-  responseDetail,
   responseStatus,
   listedBlockers,
   restoreBlockedDetail,
@@ -2246,14 +2246,8 @@ function TopologyEditorInner() {
           // non-blank string, bounded like any other detail; everything else
           // is the plain detail or the fixed fallback. The drawing is never
           // touched on this path.
-          const fallback = errorDetail(err, "Failed to save the reservation fork");
-          const detail = responseDetail(err);
-          const objectMessage =
-            detail && typeof detail === "object" && !Array.isArray(detail)
-              ? (detail as { message?: unknown }).message
-              : undefined;
           toast.error(
-            typeof objectMessage === "string" ? detailText(objectMessage, fallback) : fallback,
+            structuredMessage(err) ?? errorDetail(err, "Failed to save the reservation fork"),
           );
         }
         return;

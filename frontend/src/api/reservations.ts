@@ -1355,7 +1355,7 @@ export function forkWriteMayBeStored(err: unknown): boolean {
 }
 
 /** The `message` of a structured refusal, or null when it has none to show. */
-function structuredMessage(err: unknown): string | null {
+export function structuredMessage(err: unknown): string | null {
   const detail = responseDetail(err);
   if (!detail || typeof detail !== "object" || Array.isArray(detail)) return null;
   const { message } = detail as { message?: unknown };

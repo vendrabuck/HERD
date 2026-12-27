@@ -57,6 +57,30 @@ export interface ForkAutosaveController {
 const UNKNOWN_STORED = "";
 
 /**
+ * `report`, callable when an answer arrives (an async moment, outside any render): always
+ * the latest one given, and nothing once the editor is left.
+ */
+function useWhileMounted<T>(report: ((value: T) => void) | undefined): (value: T) => void {
+  const latestRef = useRef<typeof report>(undefined);
+  useEffect(() => {
+    latestRef.current = report;
+  }, [report]);
+  useEffect(
+    () => () => {
+      latestRef.current = undefined;
+    },
+    [],
+  );
+  return useCallback((value: T) => latestRef.current?.(value), []);
+}
+
+/** The server's sentence for the canvas it refused with 403, or null for another failure. */
+function refusalOf(err: unknown, signature: string): { signature: string; text: string } | null {
+  if (responseStatus(err) !== 403) return null;
+  return { signature, text: errorDetail(err, DRAFT_REFUSED_FALLBACK) };
+}
+
+/**
  * Debounced autosave of a reservation fork's draft canvas (ADR 0006 Decision 6).
  *
  * When enabled, PUTs the canvas to the loose-draft endpoint FORK_AUTOSAVE_DELAY_MS
@@ -93,20 +117,9 @@ export function useForkAutosave(params: {
   const [refused, setRefused] = useState<{ signature: string; text: string } | null>(null);
   const [editedAs] = useState(() => useAuthStore.getState().accessToken);
 
-  // The newest PUT's sequence number and the latest callback, both read when
-  // a PUT settles (an async moment, outside any render).
+  // The newest PUT's sequence number.
   const putSeqRef = useRef(0);
-  const mountedRef = useRef(true);
-  const onDraftValidatedRef = useRef(onDraftValidated);
-  useEffect(() => {
-    onDraftValidatedRef.current = onDraftValidated;
-  }, [onDraftValidated]);
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  const tellValidated = useWhileMounted(onDraftValidated);
 
   const signature = useMemo(() => canvasSignature(canvas), [canvas]);
 
@@ -177,12 +190,8 @@ export function useForkAutosave(params: {
         recordStored(target.signature, seq);
         setStatus("saved");
         setRefused(null);
-        if (
-          mountedRef.current &&
-          seq === putSeqRef.current &&
-          target.signature === latestRef.current.signature
-        ) {
-          onDraftValidatedRef.current?.(result);
+        if (seq === putSeqRef.current && target.signature === latestRef.current.signature) {
+          tellValidated(result);
         }
       })
       .catch((err: unknown) => {
@@ -200,17 +209,13 @@ export function useForkAutosave(params: {
           if (latestRef.current.signature !== target.signature) armOwed();
         }
         setStatus("error");
-        setRefused(
-          responseStatus(err) === 403
-            ? { signature: target.signature, text: errorDetail(err, DRAFT_REFUSED_FALLBACK) }
-            : null,
-        );
+        setRefused(refusalOf(err, target.signature));
       })
       .finally(() => {
         inFlightRef.current.delete(settled);
       });
     inFlightRef.current.add(settled);
-  }, [armOwed, editedAs, recordStored, settle]);
+  }, [armOwed, editedAs, recordStored, settle, tellValidated]);
 
   // Seed the baseline when autosave is enabled and holds none: the first time, and
   // after `forgetBaseline`. Kept while disabled, see the hook's own comment.
