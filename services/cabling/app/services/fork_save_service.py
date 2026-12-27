@@ -1183,6 +1183,19 @@ def connection_identity(
     return (lo[0], lo[1], hi[0], hi[1], layer)
 
 
+def _spec_from_row(row: ForkConnection) -> WireSpec:
+    """A stored wire as a plain spec, which can still be read once its row is gone."""
+    return WireSpec(
+        device_a_id=row.device_a_id,
+        port_a=row.port_a,
+        device_b_id=row.device_b_id,
+        port_b=row.port_b,
+        layer=row.layer,
+        physical_connection_id=row.physical_connection_id,
+        edge_key=row.edge_key,
+    )
+
+
 def _row_identity(row: ForkConnection) -> tuple[str, str, str, str, str]:
     return connection_identity(row.device_a_id, row.port_a, row.device_b_id, row.port_b, row.layer)
 
@@ -1690,18 +1703,7 @@ async def save_fork(
 
         # Capture the deltas as plain specs now, while the released rows are still
         # readable (they vanish on commit).
-        result["released"] = [
-            WireSpec(
-                device_a_id=row.device_a_id,
-                port_a=row.port_a,
-                device_b_id=row.device_b_id,
-                port_b=row.port_b,
-                layer=row.layer,
-                physical_connection_id=row.physical_connection_id,
-                edge_key=row.edge_key,
-            )
-            for row in to_release
-        ]
+        result["released"] = [_spec_from_row(row) for row in to_release]
         result["built"] = list(to_build)
         result["unchanged_count"] = unchanged_count
 
@@ -2042,18 +2044,7 @@ async def prune_fork_devices(
             await db.delete(row)
 
         await db.flush()
-        result["released"] = [
-            WireSpec(
-                device_a_id=row.device_a_id,
-                port_a=row.port_a,
-                device_b_id=row.device_b_id,
-                port_b=row.port_b,
-                layer=row.layer,
-                physical_connection_id=row.physical_connection_id,
-                edge_key=row.edge_key,
-            )
-            for row in release_rows
-        ]
+        result["released"] = [_spec_from_row(row) for row in release_rows]
 
     await reconcile()
     await commit_fork_with_new_version(db, fork, snapshot, reconcile=reconcile)

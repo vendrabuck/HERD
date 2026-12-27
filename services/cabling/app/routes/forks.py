@@ -74,6 +74,7 @@ from app.services.fork_save_service import (
     PATH_CHOICE_ATTEMPTS,
     ForkLines,
     RestartPathChoice,
+    UnwireableEdge,
     WireSpec,
     assert_endpoints_are_members,
     gate_l3_intent,
@@ -194,6 +195,28 @@ async def _refuse_empty_canvas_over_unreadable_draft(
 def _check_internal_token(token: str) -> None:
     if not internal_token_matches(token, settings.internal_api_token):
         raise HTTPException(status_code=403, detail="Invalid internal token")
+
+
+def _refuse_archived(fork: ReservationFork) -> None:
+    """Raise the 409 of a write to a frozen fork (ADR 0006 Decision 5)."""
+    if fork.status == ForkStatus_ARCHIVED:
+        raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+
+
+def _refuse_unwireable(edges: tuple[UnwireableEdge, ...]) -> None:
+    """Raise the 409 of a save with lines that have no path (BB-PATH-3), in validation's
+    form, before anything is built."""
+    if edges:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "fork_links_unwireable",
+                "message": LINKS_UNWIREABLE_MESSAGE,
+                "invalid_edges": [
+                    edge.model_dump(mode="json") for edge in unwireable_as_invalid_edges(edges)
+                ],
+            },
+        )
 
 
 async def _load_fork(
@@ -718,8 +741,7 @@ async def restore_fork_version_internal(
     _check_internal_token(x_internal_token)
     limits = body or ForkRestoreRequest()
     fork = await _load_fork(db, reservation_id, for_update=True)
-    if fork.status == ForkStatus_ARCHIVED:
-        raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+    _refuse_archived(fork)
     await take_turn(db, fork.id, limits.write_order, limits.apply_by)
     version = await _load_fork_version(db, fork.id, version_id)
     await require_readable_canvas(version.canvas_data, kind="fork_version", row_id=version.id)
@@ -781,8 +803,7 @@ async def update_fork_canvas_internal(
     """
     _check_internal_token(x_internal_token)
     fork = await _load_fork(db, reservation_id, for_update=True)
-    if fork.status == ForkStatus_ARCHIVED:
-        raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+    _refuse_archived(fork)
     await take_turn(db, fork.id, body.write_order, body.apply_by)
     await _refuse_empty_canvas_over_unreadable_draft(db, fork, body.canvas_data)
 
@@ -879,8 +900,7 @@ async def save_fork_internal(
     """
     _check_internal_token(x_internal_token)
     fork = await _load_fork(db, reservation_id)
-    if fork.status == ForkStatus_ARCHIVED:
-        raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+    _refuse_archived(fork)
     # Judged before the lock, against the draft and the latest saved version as
     # this request reads them, as the fork read an editor opened judged them.
     await _refuse_empty_canvas_over_unreadable_draft(db, fork, body.canvas_data)
@@ -919,19 +939,7 @@ async def save_fork_internal(
             context=path_context,
             unavailable_detail=SAVE_DEVICE_TYPES_UNAVAILABLE_DETAIL,
         )
-        if wiring_resolution.unwireable_edges:
-            # BB-PATH-3: refused before anything is built, in validation's form.
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "error": "fork_links_unwireable",
-                    "message": LINKS_UNWIREABLE_MESSAGE,
-                    "invalid_edges": [
-                        edge.model_dump(mode="json")
-                        for edge in unwireable_as_invalid_edges(wiring_resolution.unwireable_edges)
-                    ],
-                },
-            )
+        _refuse_unwireable(wiring_resolution.unwireable_edges)
 
         validated_config_version_ids: dict[uuid.UUID, uuid.UUID | None] = {}
         if intended_routes:
@@ -949,8 +957,7 @@ async def save_fork_internal(
                 )
 
         fork = await _load_fork(db, reservation_id, for_update=True, refresh=True)
-        if fork.status == ForkStatus_ARCHIVED:
-            raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+        _refuse_archived(fork)
 
         try:
             result = await save_fork(
@@ -972,10 +979,7 @@ async def save_fork_internal(
             if attempt == PATH_CHOICE_ATTEMPTS:
                 raise restart.refusal from None
             fork = await _load_fork(db, reservation_id, refresh=True)
-            if fork.status == ForkStatus_ARCHIVED:
-                raise HTTPException(
-                    status_code=409, detail="Fork is archived and cannot be edited"
-                ) from None
+            _refuse_archived(fork)
 
     return ForkSaveResponse(
         fork_id=result.fork_id,
@@ -1066,8 +1070,7 @@ async def prune_fork_devices_internal(
     """
     _check_internal_token(x_internal_token)
     fork = await _load_fork(db, reservation_id, for_update=True)
-    if fork.status == ForkStatus_ARCHIVED:
-        raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+    _refuse_archived(fork)
 
     result = await prune_fork_devices(db, fork, body.device_ids)
 
