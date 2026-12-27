@@ -1209,8 +1209,8 @@ async def settle_wiring_row_by_hand(
 ):
     """Settle one FAILED wiring row of an ended reservation by hand. Admin only.
 
-    For a row HERD drives no more: its switch is gone from inventory, or the reservation
-    ended with a build still pending. Check the switch first. HERD drives no removal for the
+    For a row HERD drives no more: its switch is gone from inventory, or a build is still
+    pending after the reservation has ended. Check the switch first. HERD drives no removal for the
     row: it becomes RELEASED with the reason and the admin's user id, which the
     reservation's owner can read.
 

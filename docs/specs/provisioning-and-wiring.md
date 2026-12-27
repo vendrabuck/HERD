@@ -3253,7 +3253,8 @@ interface in section 8.15.
   the action `wiring_settle_allocation_check_failed` and answered 200 with
   `allocation_check` `failed`. That, a call cut off after the commit, or a live claim on
   another pending join of the reservation can leave the allocation `ACTIVE` with no row
-  naming it, which no other channel looks at again. So the same call on a row this route
+  naming it. Then only another settle, or a retry pass that applies another row of the
+  reservation (WIRE-VLAN-4), looks at it again, and either may never come. So the same call on a row this route
   settled is not refused: it answers `already_settled`, writes nothing on the row, does not
   compare the token, asks for unconfirmed numbers as WIRE-RETRY-29 says, and runs the check
   again. It can be made any number of times and by two admins at once. A call cut off inside
@@ -3462,7 +3463,8 @@ reservations' proxy.
   wiring is frozen, a FAILED row that is not retryable or is intended `ACTIVE` (HERD builds
   nothing then, whatever the reason) says instead that an admin can settle it after checking
   the switch by hand, or re-drive a pinned removal (WIRE-RETRY-21, WIRE-RETRY-27); a removal
-  HERD still retries shows no hint. The tab has no control for either step. \
+  with a retryable reason shows no hint, also at the attempts cap, which the answer does not
+  carry. The tab has no control for either step. \
   Enforced in: `frontend/src/components/reservations/ReservationWiringTab.tsx` (`ReservationWiringTab`) \
   Pinned by: `frontend/src/test/components/ReservationWiringTab.test.tsx` (`groups layered rows into L1/L2/L3 sections with layer-specific detail`, `treats a row without a layer tag as L1 (pre-phase-8 backend tolerance)`, `shows the frozen marker when the wiring state is frozen`, `a FAILED row intended RELEASED shows the release-pending marker`, `a not_retryable FAILED row shows the re-save recovery hint and no retry button`, `%s names the admin's step and not a re-save`, `a removal HERD still retries shows no hint`, `ACTIVE reservation with a retryable FAILED row shows the Retry button and last_error`, `an ended reservation renders read-only (no retry button) even with a retryable FAILED row`)
 - **WIRE-STATUS-5.** Both internal routes answer 403 to a missing or wrong

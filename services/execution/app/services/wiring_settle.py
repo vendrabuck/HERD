@@ -15,8 +15,9 @@ comes after finds a row that is no longer FAILED.
 On L2 the reservation-wide allocation check of WIRE-VLAN-4 follows, in its own transactions,
 so an allocation only this row named is released and its VLAN deleted where HERD created it.
 The row stays settled whatever the check does. A process that dies, a database error, or a
-live claim on another row can leave the allocation ACTIVE, and no other pass would look
-again, so the same call on a row settled here writes nothing and runs the check again.
+live claim on another row can leave the allocation ACTIVE, and only another settle, or
+a retry pass that applies another row of the reservation, would look again; either may never
+come. So the same call on a row settled here writes nothing and runs the check again.
 
 A number a port may be in with no row naming it (section 13 of the wiring specification: a
 join that landed and was never recorded) must not be freed unseen. `require_checked_vlans`
@@ -144,8 +145,8 @@ async def require_checked_vlans(db: AsyncSession, row, checked: set[int]) -> set
     """The ACTIVE allocations the check may release beside the row's own, or SettleRefused
     naming the VLAN numbers the admin has not confirmed.
 
-    A join may have landed on an ACTIVE allocation its row does not name, and only when the
-    allocation the row names is not ACTIVE (WIRE-RETRY-8). So a number needs confirming when:
+    A retry drives a join on another allocation than the one its row names when that one is
+    not ACTIVE (WIRE-RETRY-8). So a number needs confirming when:
 
     - no ACTIVE and no FAILED row names its allocation, which the check would release;
     - the row being settled is such a join: any number of the reservation may hold its port;

@@ -335,8 +335,8 @@ Do not set an allocation back to `ACTIVE` by hand: allocation status moves only 
 ### Settling a wiring row by hand
 
 An ended reservation can keep a `FAILED` wiring row that HERD drives no more: its switch was
-deleted from inventory, or the reservation ended with a build still pending. An admin checks
-the switch and settles the row, on any layer (L1, L2, L3). HERD drives no removal for it and
+deleted from inventory, or a build is still pending after the reservation has ended. An admin
+checks the switch and settles the row, on any layer (L1, L2, L3). HERD drives no removal for it and
 believes what the admin says, so the check comes first. It is an API call; the web UI has no
 control for it.
 
@@ -347,10 +347,11 @@ control for it.
 2. Read the row with `GET /api/reservations/{id}/wiring-status`: its `id`, `layer`, switch,
    ports, VLAN number, `last_error`, and `settle_token`.
 3. Check the switch, unless it is gone for good. L1: the two ports are not cross-connected.
-   L2: the row's port is not in the row's VLAN, nor in another VLAN of this reservation. A row
-   intended `ACTIVE` is a join HERD never saw confirmed, and it may have landed: look at the
-   port itself. L3: the routes are not installed. Remove what is left. Do it before step 4,
-   which can delete the VLAN and lets HERD assign its number to another reservation.
+   L2: the row's port is not in the row's VLAN, nor in another VLAN of this reservation, and
+   no other port of the reservation is in the row's VLAN. A row intended `ACTIVE` is a join
+   HERD never saw confirmed, and it may have landed: look at the port itself. L3: the routes
+   are not installed. Remove what is left. Do it before step 4, which can delete the VLAN and
+   lets HERD assign its number to another reservation.
 4. Settle the row:
 
    ```
@@ -383,8 +384,8 @@ take minutes when a switch does not answer. If the connection drops, the row may
 all the same: read the wiring status, and send the same call again, as often as needed. A
 VLAN delete that was cut off is not tried again; the answer lists its switch in `defined_on`.
 Send the call again too when `released` is `false` and no other row of the reservation names
-the number: another pending join of the reservation was being driven, and nothing else looks
-at the number later.
+the number: another pending join of the reservation was being driven, and it can be that
+nothing else looks at the number later.
 
 A settled row no longer counts as holding its ports, so a connection on them can be made
 shared again.
