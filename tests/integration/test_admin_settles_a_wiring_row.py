@@ -88,10 +88,11 @@ async def test_no_token_is_refused_with_401(base_url):
 
 @pytest.fixture
 async def l2_switch(base_url, admin_token):
-    """A mock L2 switch whose driver can be told to fail an action."""
+    """A mock L2 switch whose driver can be told to fail an action. Not exclusive, as the
+    seeded L2 switches are: one test books it into two overlapping reservations."""
     async with _admin_session_client(base_url, admin_token) as client:
         driver = await _upload_driver(client, "mock_l2", "Layer 2 Switch")
-        template = await _create_template(client, driver["id"], "MockL2Settle")
+        template = await _create_template(client, driver["id"], "MockL2Settle", exclusive=False)
         switch = await _create_switch(client, template["id"], "l2settle", {"model": "t"})
         yield switch
         await delete_device_checked(client, switch["id"])
