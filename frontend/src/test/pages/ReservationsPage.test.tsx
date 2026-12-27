@@ -30,7 +30,6 @@ const { patchPreferencesMock } = vi.hoisted(() => ({ patchPreferencesMock: vi.fn
 vi.mock("@/api/userProfile", () => ({
   getPreferences: vi.fn(),
   patchPreferences: patchPreferencesMock,
-  resetPreferences: vi.fn(),
 }));
 
 // The reservation detail modal pulls in heavy nested UI (AI tab, inventory tab,

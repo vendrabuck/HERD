@@ -5,7 +5,6 @@ import * as userProfileApi from "@/api/userProfile";
 vi.mock("@/api/userProfile", () => ({
   getPreferences: vi.fn(),
   patchPreferences: vi.fn(),
-  resetPreferences: vi.fn(),
 }));
 
 const mockedGet = userProfileApi.getPreferences as unknown as Mock;
