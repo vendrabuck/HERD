@@ -30,10 +30,10 @@ it sends are the ones cabling's device-group boundary allows and whose ports
 carry no connection outside the plan. One listing of every connection
 (`StackCabling`, read once and shared by both fabrics) tells which planned rows
 exist, compared as unordered pairs of (device, port) ends, and only the others
-are considered. So a run stopped after some of a fabric's batches gets the rest
-on the next run, and a complete fabric gets no write. The two kinds of missing
-row not sent are each counted, named in one WARNING line, and reported again
-under `Done.`:
+are considered, once the devices at their ends confirm them absent (below). So a
+run stopped after some of a fabric's batches gets the rest on the next run, and a
+complete fabric gets no write. The two kinds of missing row not sent are each
+counted, named in one WARNING line, and reported again under `Done.`:
 
 - a row one of whose ports carries a connection outside the plan
   (`PORT_IN_USE`): this is the seed's own choice, not a rule of the stack's.
@@ -49,8 +49,28 @@ under `Done.`:
 
 On a fresh stack the listing is one request; on a seeded one it is a page per
 500 connections.
+
+Absent is confirmed, not read off that one listing (issue #2246). A walk by offset
+over a list that changes can miss a row: a connection deleted between two pages
+moves every later one up by one, and cabling accepts a second copy of a connection
+(TOPO-CONN-4), so nothing downstream would catch the mistake. Before a planned row
+the listing lacks is judged, on a stack that listed any connection, the seed reads
+the connections of the devices at both its ends (`StackCabling.confirm_absent`): a
+row found there exists, and a connection outside the plan found there keeps its
+ports. That is one listing for each device of a missing row, at most once a run. An
+empty stack and a fabric with no missing row pay none; a complete fabric short of a
+row the seed does not send (above) pays it for that row's devices on every run. What
+stays possible: a device with more than a page of connections is itself read by
+offset, and a connection made after the read is not seen.
+
+A planned connection listed more than once is counted in one WARNING on every run that
+gets past the cabling (`StackCabling.warn_of_copies`). The seed deletes no connection:
+it cannot tell its own copy from one a user made. Copies are told apart by id, so a
+connection deleted and made again between two of a run's reads counts as two in that
+run, though the stack holds one.
 """
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 import httpx
@@ -81,11 +101,13 @@ def _row(device_a: str, port_a: str, device_b: str, port_b: str) -> dict:
     }
 
 
+def _ends(row: dict) -> tuple[tuple[str, str], tuple[str, str]]:
+    return (str(row["device_a_id"]), row["port_a"]), (str(row["device_b_id"]), row["port_b"])
+
+
 def connection_key(row: dict) -> frozenset[tuple[str, str]]:
     """A connection's identity: its two (device, port) ends, in either order."""
-    return frozenset(
-        {(str(row["device_a_id"]), row["port_a"]), (str(row["device_b_id"]), row["port_b"])}
-    )
+    return frozenset(_ends(row))
 
 
 # Why a planned connection was not sent. Each is printed in a WARNING line and
@@ -96,9 +118,22 @@ NO_SHARED_GROUP = (
     "while its device-group boundary is on (the default)"
 )
 
+# How a WARNING about a connection listed more than once ends.
+COPIES_KEPT = "the seed deletes none, so delete the extra ones on the Connections page"
+
 # What `ensure_connection` answers when it sent nothing because the row exists.
 EXISTED = "existed"
 CREATED = "created"
+
+
+def _ids_by_key(listed: Iterable[dict]) -> dict[frozenset[tuple[str, str]], set[str]]:
+    """The ids of the listed connections, by `connection_key`: a key with two ids is a
+    connection listed twice, however often each copy was read. The stack holds it twice
+    too, unless it was deleted and made again, under a new id, between two reads."""
+    ids: dict[frozenset[tuple[str, str]], set[str]] = {}
+    for row in listed:
+        ids.setdefault(connection_key(row), set()).add(row["id"])
+    return ids
 
 
 def listed_connections(client: httpx.Client, device_id: str | None = None) -> list[dict]:
@@ -152,23 +187,30 @@ def ensure_connection(
     connection on a port). Answers EXISTED when the connection is
     listed, CREATED when it was created now, or the reason it was not sent
     (PORT_IN_USE, NO_SHARED_GROUP; see the module docstring), which the caller
-    prints in a WARNING. One listing of each device's connections; only when the
-    connection is absent and neither port carries another, the device-group
-    membership (`device_group_membership`); then `POST /cabling/connections`
-    unless the boundary would refuse it. Any answer but 200 to a read or 201 to
-    the create raises SeedRequestError.
+    prints in a WARNING. One listing of each device's connections; when it shows
+    neither the connection nor another on its ports, a second one to confirm that
+    (issue #2246), since a device with more than a page of connections can lose a
+    row to a delete between two pages; then the device-group membership
+    (`device_group_membership`), and `POST /cabling/connections` unless the
+    boundary would refuse it. A connection listed more than once prints a WARNING
+    here. Any answer but 200 to a read or 201 to the create raises
+    SeedRequestError.
     """
     row = _row(device_a, port_a, device_b, port_b)
     key = connection_key(row)
-    keys = {
-        connection_key(listed)
-        for device in (device_a, device_b)
-        for listed in listed_connections(client, device)
-    }
-    if key in keys:
-        return EXISTED
-    if key & {end for other in keys for end in other}:
-        return PORT_IN_USE
+    for _read in ("first look", "confirmation"):
+        listed = _ids_by_key(
+            found for device in (device_a, device_b) for found in listed_connections(client, device)
+        )
+        if key in listed:
+            if len(listed[key]) > 1:
+                print(
+                    f"  WARNING: the connection {device_a}:{port_a} to {device_b}:{port_b} "
+                    f"is listed {len(listed[key])} times; {COPIES_KEPT}"
+                )
+            return EXISTED
+        if key & {end for other in listed for end in other}:
+            return PORT_IN_USE
     if boundary_refuses(row, device_group_membership(client)):
         return NO_SHARED_GROUP
     expect(client.post(f"{BASE}/cabling/connections", json=row), {201})
@@ -178,27 +220,56 @@ def ensure_connection(
 class StackCabling:
     """What the stack holds that decides which planned rows a fabric sends.
 
-    Built from one listing of every connection, read once for both fabrics:
-    `keys` are the listed connections' identities (`connection_key`), and
-    `foreign_ends` the (device, port) ends of the listed connections that are no
-    row of `planned` (both fabrics' rows), such as a cable a user made in place of
-    a seeded one. A seeded row of one fabric may share an end with the other's (a
-    PA device's eth6 is in both), so only a connection outside the plan makes an
-    end foreign. The device-group membership is read on the first call of
-    `membership()`, at most once a run.
+    Built from one listing of every connection, read once for both fabrics, and
+    completed by `confirm_absent`: `listed` maps each listed connection's identity
+    (`connection_key`) to the ids it is listed under, and `foreign_ends` are the
+    (device, port) ends of the listed connections that are no row of `planned`
+    (both fabrics' rows), such as a cable a user made in place of a seeded one. A
+    seeded row of one fabric may share an end with the other's (a PA device's eth6 is
+    in both), so only a connection outside the plan makes an end foreign. The
+    device-group membership is read on the first call of `membership()`, at most once
+    a run.
     """
 
     def __init__(self, client: httpx.Client, planned: list[dict]) -> None:
         self._client = client
-        planned_keys = {connection_key(row) for row in planned}
-        self.keys: set[frozenset[tuple[str, str]]] = set()
+        self._planned_keys = {connection_key(row) for row in planned}
+        self.listed: dict[frozenset[tuple[str, str]], set[str]] = {}
         self.foreign_ends: set[tuple[str, str]] = set()
-        for listed in listed_connections(client):
-            key = connection_key(listed)
-            self.keys.add(key)
-            if key not in planned_keys:
-                self.foreign_ends.update(key)
+        self._record(listed_connections(client))
+        self._confirmed_devices: set[str] = set()
         self._membership: dict[str, set[str]] | None = None
+
+    def _record(self, listed: list[dict]) -> None:
+        for key, ids in _ids_by_key(listed).items():
+            self.listed.setdefault(key, set()).update(ids)
+            if key not in self._planned_keys:
+                self.foreign_ends.update(key)
+
+    def missing(self, rows: list[dict]) -> list[dict]:
+        return [row for row in rows if connection_key(row) not in self.listed]
+
+    def confirm_absent(self, rows: list[dict]) -> list[dict]:
+        """Those of `rows` the stack does not hold, each confirmed (issue #2246): the
+        connections of both devices of every row the listing lacks are read and
+        recorded, a device at most once a run. Both ends, because a connection
+        outside the plan on one port may be listed, of the row's two devices, under
+        that port's only. A stack whose listing was empty is not read again."""
+        missing = self.missing(rows)
+        if not self.listed:
+            return missing
+        for device in (d for row in missing for d, _port in _ends(row)):
+            if device not in self._confirmed_devices:
+                self._record(listed_connections(self._client, device))
+                self._confirmed_devices.add(device)
+        return self.missing(missing)
+
+    def warn_of_copies(self) -> None:
+        """One WARNING with the number of planned connections listed more than once
+        (under more than one id; see `_ids_by_key`)."""
+        copied = sum(1 for key in self._planned_keys if len(self.listed.get(key, ())) > 1)
+        if copied:
+            print(f"  WARNING: {copied} planned connection(s) listed more than once; {COPIES_KEPT}")
 
     def membership(self) -> dict[str, set[str]]:
         if self._membership is None:
@@ -368,11 +439,13 @@ def send_missing(
     boundary allows and whose ports carry no connection outside the plan (see the
     module docstring); returns what was planned, created, and not sent.
 
-    The device-group membership is read only when a missing row passed the port
-    check, so a rerun on a complete fabric reads none. A row the route rejects
-    all the same fails the seed (`post_connection_rows`).
+    A row the listing lacks is confirmed absent before anything else is decided
+    about it (`StackCabling.confirm_absent`), so one that exists is neither sent
+    again nor reported as not sent. The device-group membership is read only when a
+    missing row passed the port check, so a fabric with no missing row reads
+    none. A row the route rejects all the same fails the seed (`post_connection_rows`).
     """
-    missing = [row for row in rows if connection_key(row) not in stack.keys]
+    missing = stack.confirm_absent(rows)
     in_use = [row for row in missing if connection_key(row) & stack.foreign_ends]
     candidates = [row for row in missing if not connection_key(row) & stack.foreign_ends]
     refused: list[dict] = []

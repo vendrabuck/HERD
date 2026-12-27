@@ -19,6 +19,7 @@ the only observation that fails when one write site stops stripping (issue
 import io
 import json
 import uuid
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from app.config import settings
@@ -125,6 +126,14 @@ def _override_admin():
 
 
 @pytest.fixture
+def inventory_without_the_devices():
+    """An export asks inventory what its devices are called now (TOPO-BULK-26, see
+    test_bulk_export_names.py): it has none of them here, so their stored names stand."""
+    with patch("app.routes.bulk.current_device_names", new=AsyncMock(return_value={})):
+        yield
+
+
+@pytest.fixture
 async def client():
     app.dependency_overrides[get_current_user_payload] = _override_admin
     app.dependency_overrides[get_db] = _override_get_db
@@ -194,6 +203,7 @@ async def test_topology_clone_scrubs_field_data(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("inventory_without_the_devices")
 async def test_topology_export_json_and_csv_scrub_field_data(client):
     """The row is seeded dirty directly (a pre-migration row): one written
     through the PUT is already clean, so its export could never show whether
