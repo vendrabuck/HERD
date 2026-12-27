@@ -120,6 +120,14 @@ export function useForkAutosave(params: {
   // The pending debounce timer's handle, mirrored outside the effect so flush()
   // (an imperative call, not a render-time effect) can cancel it directly.
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // THE answer to "is there something to send?": the draft the canvas held now is owed as,
+  // or null when it is stored, or when nothing may be sent.
+  const enabledRef = useRef(false);
+  const owedDraft = useCallback(() => {
+    const { id, signature: held, canvas: current } = latestRef.current;
+    if (!id || !enabledRef.current || lastSavedRef.current === null) return null;
+    return held === lastSavedRef.current ? null : { id, signature: held, canvas: current };
+  }, []);
   // Bumped to arm the debounce for a canvas that did not change just now.
   const [owedDrafts, setOwedDrafts] = useState(0);
 
@@ -177,7 +185,6 @@ export function useForkAutosave(params: {
 
   // Seed the baseline when autosave is enabled and holds none: the first time, and
   // after `forgetBaseline`. Kept while disabled, see the hook's own comment.
-  const enabledRef = useRef(false);
   useEffect(() => {
     enabledRef.current = enabled;
     if (enabled && lastSavedRef.current === null) {
@@ -200,10 +207,9 @@ export function useForkAutosave(params: {
 
     const handle = setTimeout(() => {
       timeoutRef.current = null;
-      const target = latestRef.current;
-      // Stored meanwhile, by a Commit of it say: nothing is owed.
-      if (!target.id || target.signature === lastSavedRef.current) return;
-      putDraft({ id: target.id, signature: target.signature, canvas: target.canvas });
+      // Nothing is owed when it was stored meanwhile, by a Commit of it say.
+      const owed = owedDraft();
+      if (owed) putDraft(owed);
     }, delay);
     timeoutRef.current = handle;
 
@@ -211,21 +217,19 @@ export function useForkAutosave(params: {
       clearTimeout(handle);
       if (timeoutRef.current === handle) timeoutRef.current = null;
     };
-  }, [signature, enabled, reservationId, delay, putDraft, owedDrafts]);
+  }, [signature, enabled, reservationId, delay, owedDraft, putDraft, owedDrafts]);
 
   // Flush an unsaved draft on unmount (navigate-away). Fire-and-forget: cleanup
   // cannot await, but the loose PUT is idempotent and never appends a version.
   useEffect(() => {
     return () => {
       if (!isSignedInAs(editedAs)) return;
-      const target = latestRef.current;
-      if (!target.id || !enabledRef.current) return;
-      if (lastSavedRef.current === null) return;
-      if (target.signature === lastSavedRef.current) return;
-      void putForkCanvas(target.id, target.canvas).catch(() => undefined);
-      lastSavedRef.current = target.signature;
+      const owed = owedDraft();
+      if (!owed) return;
+      void putForkCanvas(owed.id, owed.canvas).catch(() => undefined);
+      lastSavedRef.current = owed.signature;
     };
-  }, [editedAs]);
+  }, [editedAs, owedDraft]);
 
   const markClean = (sent: CanvasData) => {
     if (!enabledRef.current) return;
@@ -238,17 +242,10 @@ export function useForkAutosave(params: {
       clearTimeout(timeoutRef.current);
       timeoutRef.current = null;
     }
-    const target = latestRef.current;
-    if (
-      target.id &&
-      enabledRef.current &&
-      lastSavedRef.current !== null && // no baseline seeded: nothing to flush
-      target.signature !== lastSavedRef.current
-    ) {
-      putDraft({ id: target.id, signature: target.signature, canvas: target.canvas });
-    }
+    const owed = owedDraft();
+    if (owed) putDraft(owed);
     return Promise.all(inFlightRef.current).then(() => undefined);
-  }, [putDraft]);
+  }, [owedDraft, putDraft]);
 
   const forgetBaseline = useCallback(() => {
     lastSavedRef.current = null;
