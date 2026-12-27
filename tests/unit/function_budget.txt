@@ -134,7 +134,7 @@ services/inventory/app/routers/apply_jobs.py::_validate_reservation_for_job 67 2
 
 services/inventory/app/services/bulk_service.py::_import_device_rows 133 24 d41e126a
 
-services/inventory/app/services/bulk_service.py::_import_template_rows 129 33 c49e009a
+services/inventory/app/services/bulk_service.py::_import_template_rows 117 21 2589f190
 
 services/inventory/app/services/inventory_service.py::validate_field_data 62 32 6899ad87
 
