@@ -1,5 +1,6 @@
 """A shortened poll interval counts from the next registry read, not from the device's
-next poll (issue #2276, OPS-POLL-17, OPS-POLL-5).
+next poll (issue #2276, OPS-POLL-17, OPS-POLL-5), and a first poll that was put off is due
+at that read (issue #2277).
 
 After a successful registry read a registered device's next poll is no further away than
 a poll ending then could put it: one effective interval, or the backoff for its failure
@@ -73,7 +74,9 @@ async def _next_poll(device_id: uuid.UUID) -> float:
 
 
 async def _add(next_poll_seconds: float, **values) -> uuid.UUID:
+    """A row of a device polled before, unless `last_polled_at` says otherwise."""
     device_id = uuid.uuid4()
+    values.setdefault("last_polled_at", START - _s(10))
     async with TestSessionLocal() as db:
         db.add(
             DeviceHealthStatus(
@@ -181,25 +184,26 @@ async def test_a_peer_with_an_older_registry_does_not_bring_the_old_interval_bac
 # --- Every state of a row, at one read ---
 
 # The row before the read at 0 s, the interval that read gives, and its next poll after:
-# (next poll, failures, claimed until), interval, expected.
+# (next poll, failures, claimed until), interval, expected, and expected when the device
+# was never polled: due now, unless it is due already or its first poll is running.
 STATES = {
-    "due": ((-100, 0, None), 60, -100),
-    "due_now": ((0, 0, None), 60, 0),
-    "nearer_than_the_interval": ((59, 0, None), 60, 59),
-    "exactly_one_interval_away": ((60, 0, None), 60, 60),
-    "one_second_too_far": ((61, 0, None), 60, 60),
-    "a_day_away": ((DAY_SECONDS, 0, None), 60, 60),
-    "failing_below_the_threshold": ((DAY_SECONDS, 1, None), 60, 60),
-    "failing_at_the_threshold": ((DAY_SECONDS, THRESHOLD, None), 60, 60),
-    "interval_longer_than_the_wait": ((3600, 0, None), DAY_SECONDS, 3600),
+    "due": ((-100, 0, None), 60, -100, -100),
+    "due_now": ((0, 0, None), 60, 0, 0),
+    "nearer_than_the_interval": ((59, 0, None), 60, 59, 0),
+    "exactly_one_interval_away": ((60, 0, None), 60, 60, 0),
+    "one_second_too_far": ((61, 0, None), 60, 60, 0),
+    "a_day_away": ((DAY_SECONDS, 0, None), 60, 60, 0),
+    "failing_below_the_threshold": ((DAY_SECONDS, 1, None), 60, 60, 0),
+    "failing_at_the_threshold": ((DAY_SECONDS, THRESHOLD, None), 60, 60, 0),
+    "interval_longer_than_the_wait": ((3600, 0, None), DAY_SECONDS, 3600, 0),
     # A running poll, whose tick began at 0 s and at 100 s before.
-    "claimed": ((300, 0, 300), 30, 300),
-    "claimed_a_while_ago": ((200, 0, 200), 30, 200),
-    "claimed_and_failing": ((300, 9, 300), 30, 300),
+    "claimed": ((300, 0, 300), 30, 300, 300),
+    "claimed_a_while_ago": ((200, 0, 200), 30, 200, 200),
+    "claimed_and_failing": ((300, 9, 300), 30, 300, 300),
     # A row at the same distance that is a schedule and not a claim, a poll that crashed
     # and whose row was scheduled again since included.
-    "five_minutes_away_and_not_claimed": ((300, 0, None), 30, 30),
-    "five_minutes_away_after_a_claim_that_passed": ((300, 0, 0), 30, 30),
+    "five_minutes_away_and_not_claimed": ((300, 0, None), 30, 30, 0),
+    "five_minutes_away_after_a_claim_that_passed": ((300, 0, 0), 30, 30, 0),
 }
 
 
@@ -208,7 +212,7 @@ STATES = {
 async def test_a_registry_read_leaves_each_row_at_most_one_interval_away(
     inventory, state, polled_before
 ):
-    (next_poll, failures, claimed), interval, expected = STATES[state]
+    (next_poll, failures, claimed), interval, after_a_poll, never_polled = STATES[state]
     device = await _add(
         next_poll,
         consecutive_failures=failures,
@@ -222,7 +226,7 @@ async def test_a_registry_read_leaves_each_row_at_most_one_interval_away(
         await poller.module._refresh_registry_if_due(client, START, db)
 
     row = await _row(device)
-    assert _seconds(row.next_poll_at) == expected
+    assert _seconds(row.next_poll_at) == (after_a_poll if polled_before else never_polled)
     assert (row.consecutive_failures, row.last_status, row.poll_tier) == (
         failures,
         "UNKNOWN",
@@ -315,14 +319,20 @@ async def test_a_raised_threshold_ends_a_backoff_at_the_next_read(inventory, mon
 
 @pytest.mark.parametrize("tier", [TIER_IDLE, TIER_IN_USE])
 @pytest.mark.parametrize("ends", ["answers", "crashes"])
-async def test_a_read_during_a_poll_leaves_the_device_to_that_poll(inventory, ends, tier):
+@pytest.mark.parametrize("polled_before", [True, False], ids=["later_poll", "first_poll"])
+async def test_a_read_during_a_poll_leaves_the_device_to_that_poll(
+    inventory, ends, tier, polled_before
+):
     """A peer reads the shortened interval while the device is being polled, and ticks on
-    for four minutes: it polls nothing. The poll's own outcome then schedules the next
+    for four minutes: it polls nothing, although during a first poll the row looks like
+    one that was put off (`last_polled_at` is null and the next poll five minutes after
+    the tick, in both). The poll's own outcome then schedules the next
     one, and the peer's next read pulls that closer; after a crash the row comes due when
     the claim ends."""
     starts: list = []
     slow, peer = Poller(TestSessionLocal, starts), Poller(TestSessionLocal, starts)
-    device = await _add(0, poll_tier=tier)
+    last_polled_at = START - _s(DAY_SECONDS) if polled_before else None
+    device = await _add(0, poll_tier=tier, last_polled_at=last_polled_at)
     inventory.intervals[device] = DAY_SECONDS
 
     async def _meanwhile(_device_id):
@@ -411,22 +421,48 @@ async def test_a_booking_that_shortens_the_interval_without_an_override_counts_t
 # --- A row put off before its device got an interval (issue #2277) ---
 
 
-@pytest.mark.parametrize("interval, first_poll", [(60, 360), (DAY_SECONDS, 570)])
-async def test_a_put_off_row_waits_one_interval_after_the_read_at_most(
-    inventory, interval, first_poll
+@pytest.mark.parametrize("interval", [60, DAY_SECONDS])
+async def test_a_row_put_off_before_its_device_got_an_interval_is_polled_at_the_read_that_lists_it(
+    inventory, interval
 ):
     """Booked without an interval, put off to 570 s by the tick at 270 s, interval set at
-    285 s, listed by the read at 300 s."""
+    285 s, listed and polled by the tick that reads the registry at 300 s, and from then
+    on polled at its interval: the reads at 600 s and 900 s make nothing due again. The
+    device booked with it that gets no interval is asked about once a refresh, at the time
+    it was put off to and not at the reads."""
     starts: list = []
     poller = Poller(TestSessionLocal, starts)
-    device = uuid.uuid4()
-    inventory.intervals[device] = None
+    device, without = uuid.uuid4(), uuid.uuid4()
+    inventory.intervals.update({device: None, without: None})
     timeline = Timeline()
-    timeline.every(30, poller.tick, first=0, until=600)
-    timeline.at(265, lambda: poller.book([device]))
+    timeline.every(30, poller.tick, first=0, until=930)
+    timeline.at(265, lambda: poller.book([device, without]))
     timeline.at(285, lambda: inventory.intervals.update({device: interval}))
     await timeline.run()
-    assert _polls(starts, device)[0] == first_poll
+
+    assert _polls(starts, device) == list(range(300, 931, interval))
+    assert _polls(starts, without) == []
+    asked = [(_seconds(at), set(ids)) for at, ids in inventory.asked]
+    assert asked == [(270, {device, without}), (570, {without}), (870, {without})]
+
+
+async def test_a_put_off_row_is_polled_in_the_tick_whose_registry_read_was_slow(inventory):
+    """The row is due as of the start of the tick, as a seeded one is, so the seconds the
+    read took do not leave it to the next tick."""
+    starts: list = []
+    poller = Poller(TestSessionLocal, starts)
+    device = await _add(300, last_polled_at=None)
+    inventory.intervals[device] = DAY_SECONDS
+    fetch = poller.module._fetch_registry
+
+    async def _slow(client):
+        fetched = await fetch(client)
+        Clock.current += _s(5)
+        return fetched
+
+    poller.module._fetch_registry = _slow
+    await poller.tick()
+    assert _polls(starts, device) == [5]
 
 
 # --- What a read writes, and a database that refuses ---
@@ -449,7 +485,7 @@ async def test_a_read_with_nothing_changed_adds_one_select_and_no_write(inventor
     event.listen(engine.sync_engine, "before_cursor_execute", _seen)
     try:
         async with TestSessionLocal() as db:
-            await poller.module._pull_polls_closer(db, inventory.intervals)
+            await poller.module._pull_polls_closer(db, inventory.intervals, START)
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", _seen)
     assert [s.split()[0] for s in statements] == ["SELECT"]

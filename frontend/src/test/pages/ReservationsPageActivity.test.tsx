@@ -10,7 +10,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/api/userProfile", () => ({
   getPreferences: vi.fn(),
   patchPreferences: vi.fn().mockResolvedValue({}),
-  resetPreferences: vi.fn(),
 }));
 vi.mock("@/components/reservations/ReservationDetailModal", () => ({
   ReservationDetailModal: () => null,

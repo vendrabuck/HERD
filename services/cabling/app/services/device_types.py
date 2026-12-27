@@ -4,7 +4,8 @@ Inventory's internal batch read answers each device's `connection_type`, the typ
 its template's driver, or null when the template has no driver (a patch panel). Used by
 the sharing chain (BB-SHARE-2) and by path choice inside one fork (BB-PATH-3). Those
 reads fail closed. The same read names the devices at the ends of the cables a caller is
-answered (TOPO-CONN-15); that one fails open, for the name only.
+answered (TOPO-CONN-15), failing open, for the name only; and the devices of a topology
+export (TOPO-BULK-26), failing closed.
 """
 
 from __future__ import annotations
@@ -36,6 +37,10 @@ INVENTORY_TIMEOUT_SECONDS = 4.0
 INVENTORY_BATCH_MAX_IDS = 500
 # The most time naming one page of cables may add to the answer, every batch included.
 DEVICE_NAMES_DEADLINE_SECONDS = 4.0
+# The most time naming the devices of one topology export may take, every batch included
+# (TOPO-BULK-26). At t seconds a batch it holds 20 / t batches: 100,000 devices at 100
+# milliseconds each.
+EXPORT_NAMES_DEADLINE_SECONDS = 20.0
 
 
 class DeviceTypesUnavailable(Exception):
@@ -106,6 +111,30 @@ async def fetch_device_types(device_ids: list[uuid.UUID]) -> dict[uuid.UUID, str
         read = await _read_batch(batch, "connection_type")
         answer.update({d: values.get("connection_type") for d, values in read.items()})
     return answer
+
+
+async def fetch_device_names(device_ids: list[uuid.UUID]) -> dict[uuid.UUID, str]:
+    """The name inventory has now for each device, for a topology export (issue #2442).
+
+    This read asks with the internal token and applies no visibility of its own, so the
+    ids must be those of devices the caller may read. A device inventory does not return
+    is left out: it no longer exists. Raises ``DeviceTypesUnavailable`` (fail closed) when
+    any batch gives no usable answer, one with a device that has no name included, or when
+    the batches have not all answered within ``EXPORT_NAMES_DEADLINE_SECONDS``, never the
+    names read so far.
+    """
+    names: dict[uuid.UUID, str] = {}
+    try:
+        async with asyncio.timeout(EXPORT_NAMES_DEADLINE_SECONDS):
+            for batch in _batches(device_ids):
+                for device, values in (await _read_batch(batch, "name")).items():
+                    name = values.get("name")
+                    if not name:
+                        raise DeviceTypesUnavailable(WRONG_FIELD)
+                    names[device] = name
+    except TimeoutError as exc:
+        raise DeviceTypesUnavailable(type(exc).__name__) from None
+    return names
 
 
 async def fetch_cable_ends(device_ids: list[uuid.UUID]) -> dict[uuid.UUID, CableEnd]:

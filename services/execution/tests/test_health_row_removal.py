@@ -57,8 +57,10 @@ TOKEN = "health-row-token"
 # Text of an upstream body that must reach no row, no answer, and no log line.
 BODY_TEXT = "UPSTREAM-BODY-TEXT"
 OTHER_DEVICE = uuid.uuid4()
-# Not due in any test, and not further away than the device's interval (OPS-POLL-17).
+# Polled before, not due in any test, and not further away than the device's interval
+# (OPS-POLL-17).
 OTHER_NEXT_POLL = datetime(2090, 1, 1, tzinfo=timezone.utc)
+OTHER_LAST_POLL = datetime(2026, 1, 1, tzinfo=timezone.utc)
 OTHER_INTERVAL = 2147483647
 DEVICE_NOT_FOUND = httpx.Response(404, json={"detail": "Device not found"})
 REFRESH = timedelta(seconds=120)
@@ -158,6 +160,7 @@ async def setup_db():
                 last_status="HEALTHY",
                 poll_tier=TIER_IN_USE,
                 next_poll_at=OTHER_NEXT_POLL,
+                last_polled_at=OTHER_LAST_POLL,
             )
         )
         await db.commit()
@@ -625,13 +628,13 @@ async def test_a_refresh_takes_the_far_off_rows_outside_the_registry_and_no_othe
     the registry (its interval was cleared) keeps its row, now one refresh ahead. A row
     outside the registry at most one refresh ahead, the exact instant included, keeps
     its schedule: such a device is asked about at every refresh already. A registered
-    device's row keeps its schedule too."""
+    device's row that was polled before keeps its schedule too."""
     start = clock.current
     day = start + timedelta(days=1)
     gone = await _row_at(day)
     cleared = await _row_at(day, last_status="DEGRADED", consecutive_failures=2)
     near = await _row_at(start + REFRESH)
-    registered = await _row_at(day)
+    registered = await _row_at(day, last_polled_at=start)
     registry.existing |= {cleared, near, registered}
     registry.intervals[registered] = DAY_SECONDS
 
@@ -799,11 +802,11 @@ async def test_a_row_outlives_its_device_by_at_most_two_refreshes_and_two_ticks(
 # --- Rows outside the registry take no poll's place (issue #2189, OPS-POLL-4) ---
 
 
-async def _rows_at(times: list[datetime]) -> list[uuid.UUID]:
+async def _rows_at(times: list[datetime], **values) -> list[uuid.UUID]:
     ids = [uuid.uuid4() for _ in times]
     async with TestSessionLocal() as db:
         db.add_all(
-            DeviceHealthStatus(device_id=d, next_poll_at=at)
+            DeviceHealthStatus(device_id=d, next_poll_at=at, **values)
             for d, at in zip(ids, times, strict=True)
         )
         await db.commit()
@@ -843,7 +846,9 @@ async def test_a_poll_starts_by_the_first_tick_after_it_is_due_beside_any_number
     start = clock.current
     batch = settings.health_poll_batch_size
     interval = 2 * TICK
-    registered = await _rows_at([start + TICK * (n // batch) for n in range(2 * batch)])
+    registered = await _rows_at(
+        [start + TICK * (n // batch) for n in range(2 * batch)], last_polled_at=start - TICK
+    )
     registry.intervals.update({d: int(interval.total_seconds()) for d in registered})
     if kind == "existing":
         others = await _rows_at([start + REFRESH * n / outside for n in range(outside)])

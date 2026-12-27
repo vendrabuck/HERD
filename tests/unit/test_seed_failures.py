@@ -1031,6 +1031,7 @@ def test_boundary_refuses_mirrors_the_route_rule():
     [
         ("absent", cabling.CREATED),
         ("listed the other way round", cabling.EXISTED),
+        ("listed, and a port carries another cable too", cabling.EXISTED),
         ("a port carries another cable", cabling.PORT_IN_USE),
         ("devices in groups sharing none", cabling.NO_SHARED_GROUP),
     ],
@@ -1040,6 +1041,9 @@ def test_ensure_connection_sends_only_what_the_boundary_allows_on_free_ports(set
     a, b = stack._id(), stack._id()
     if setup == "listed the other way round":
         stack.connections.append({"id": stack._id(), **_row(b, "eth2", a, "eth1")})
+    elif setup == "listed, and a port carries another cable too":
+        stack.connections.append({"id": stack._id(), **_row(a, "eth1", b, "eth2")})
+        stack.connections.append({"id": stack._id(), **_row(b, "eth2", stack._id(), "eth9")})
     elif setup == "a port carries another cable":
         stack.connections.append({"id": stack._id(), **_row(b, "eth2", stack._id(), "eth9")})
     elif setup == "devices in groups sharing none":
@@ -1250,6 +1254,214 @@ def test_a_fabric_gets_only_its_absent_rows_whichever_way_round_they_are_stored(
     )
     assert (again.planned, again.created) == (12, 0)
     assert [p for m, p in stack.requests if m == "POST"] == []
+
+
+# -- issue #2246: a connection is sent only when it was confirmed absent ---------------
+
+
+CONNECTIONS_PATH = f"{API_ROOT}/cabling/connections"
+
+
+def _delete_between_pages(stack: FakeStack, *deletes: tuple[str | None, dict]) -> None:
+    """For each (device id or None, connection) pair, the connection is deleted right
+    before the first later page of that device's listing (None: of every connection) is
+    answered, so each later row of the listing moves up by one, as on the real route."""
+    pending = list(deletes)
+
+    def delete_first(request: httpx.Request) -> None:
+        if request.method == "GET" and request.url.path == CONNECTIONS_PATH:
+            if int(request.url.params["skip"]) > 0:
+                device = request.url.params.get("device_id")
+                for due in [d for d in pending if d[0] == device]:
+                    pending.remove(due)
+                    stack.connections.remove(due[1])
+
+    stack.on_request = delete_first
+
+
+def _device_reads(stack: FakeStack) -> list[str | None]:
+    """Records, from now on, the `device_id` of each first page of a connection listing
+    (None for the listing of every connection)."""
+    reads: list[str | None] = []
+
+    def record(request: httpx.Request) -> None:
+        if request.method == "GET" and request.url.path == CONNECTIONS_PATH:
+            if request.url.params["skip"] == "0":
+                reads.append(request.url.params.get("device_id"))
+
+    stack.on_request = record
+    return reads
+
+
+def _hold(stack: FakeStack, rows: list[dict]) -> list[dict]:
+    held = [{"id": stack._id(), **row} for row in rows]
+    stack.connections.extend(held)
+    return held
+
+
+def _seed_fabric(stack: FakeStack, rows: list[dict]) -> cabling.FabricResult:
+    client = stack.client()
+    return cabling.send_missing(client, "L1", rows, cabling.StackCabling(client, rows))
+
+
+def _at_index_3(stack: FakeStack, cable: dict) -> dict:
+    """Put `cable` first on the second page (of 3) and return the first listed one: a
+    delete of that one between the two pages hides `cable` from the walk."""
+    stack.connections.remove(cable)
+    stack.connections.insert(3, cable)
+    return stack.connections[0]
+
+
+def test_a_planned_cable_the_walk_missed_is_not_sent_again():
+    stack = FakeStack()
+    a, b, switch = (stack._id() for _ in range(3))
+    rows = cabling.l1_connection_rows([a, b], [], [switch], [])
+    held = _hold(stack, rows)
+    _delete_between_pages(stack, (None, held[0]))
+    result = _seed_fabric(stack, rows)
+    assert (result.planned, result.created, result.not_sent) == (12, 0, {})
+    assert stack.connections == held[1:]
+    # The next run finds the deleted one absent, and sends that one alone.
+    assert _seed_fabric(stack, rows).created == 1
+    assert len(stack.connections) == len(rows)
+    assert {cabling.connection_key(c) for c in stack.connections} == {
+        cabling.connection_key(r) for r in rows
+    }
+
+
+@pytest.mark.parametrize("end", ["a", "b"])
+def test_no_planned_cable_lands_on_the_port_of_a_missed_one_outside_the_plan(end):
+    """A user's cable holds one port of an absent planned row, whichever end that is,
+    and the walk misses it; the other absent row, whose ports are free, is sent."""
+    stack = FakeStack()
+    a, b, switch, other = (stack._id() for _ in range(4))
+    rows = cabling.l1_connection_rows([a, b], [], [switch], [])
+    held = _hold(stack, rows[2:])
+    (users,) = _hold(stack, [_row(rows[0][f"device_{end}_id"], rows[0][f"port_{end}"], other, "x")])
+    _delete_between_pages(stack, (None, _at_index_3(stack, users)))
+    result = _seed_fabric(stack, rows)
+    assert (result.created, result.not_sent) == (1, {cabling.PORT_IN_USE: 1})
+    keys = [cabling.connection_key(c) for c in stack.connections]
+    assert cabling.connection_key(rows[0]) not in keys
+    assert keys.count(cabling.connection_key(rows[1])) == 1
+    assert len(stack.connections) == len(held) + 1  # one deleted, the user's, one sent
+
+
+@pytest.mark.parametrize("shared", [True, False], ids=["same group", "cross group"])
+def test_a_rerun_whose_walk_misses_a_cable_neither_sends_nor_reports_it(shared, runs, monkeypatch):
+    """Through `cli.main`: the missed cable counts as present, also when cabling would
+    refuse it now (its devices share no group), so no line calls it not created."""
+    stack = _seeded(runs)
+    gone = _at_index_3(stack, _cable(stack, shared=shared))
+    expected = [c for c in stack.connections if c is not gone]
+    _delete_between_pages(stack, (None, gone))
+    code, out, err = _main(stack, monkeypatch)
+    assert (code, err) == (0, "")
+    assert stack.connections == expected
+    assert _bulk_creates(stack) == 0
+    assert "WARNING" not in out and "Not created:" not in out
+    assert _done(out)[0] == _done(runs.out)[0]
+
+
+def test_only_a_missing_row_s_devices_are_read_and_each_once():
+    """None on an empty stack or for a fabric with no missing row; for missing rows one listing for
+    each of their devices, shared by the two fabrics."""
+    stack = FakeStack()
+    a, b, l1, l2 = (stack._id() for _ in range(4))
+    first = cabling.l1_connection_rows([a, b], [], [l1], [])
+    second = cabling.l2_connection_rows([a, b], [], [l2], [])
+
+    def run() -> list[str | None]:
+        reads = _device_reads(stack)
+        client = stack.client()
+        both = cabling.StackCabling(client, first + second)
+        cabling.send_missing(client, "L1", first, both)
+        cabling.send_missing(client, "L2", second, both)
+        return reads
+
+    assert run() == [None]
+    assert len(stack.connections) == len(first + second)
+    assert run() == [None]
+    gone = {cabling.connection_key(first[0]), cabling.connection_key(second[0])}
+    stack.connections = [c for c in stack.connections if cabling.connection_key(c) not in gone]
+    assert run() == [None, a, l1, l2]
+    assert len(stack.connections) == len(first + second)
+
+
+def test_every_run_warns_once_of_planned_cables_listed_more_than_once(runs, monkeypatch):
+    """Two planned cables have copies, one of each fabric: one stored twice, one three
+    times and one copy the other way round. A user's doubled cable is not counted."""
+    stack = _seeded(runs)
+    l1, l2 = (_cable(stack, shared=True, fabric=fabric) for fabric in ("L1", "L2"))
+    turned = _row(l2["device_b_id"], l2["port_b"], l2["device_a_id"], l2["port_a"])
+    users = _row(stack._id(), "x", stack._id(), "y")
+    ends = ("device_a_id", "port_a", "device_b_id", "port_b")
+    _hold(stack, [{k: c[k] for k in ends} for c in (l1, l2)] + [turned, users, users])
+    before = list(stack.connections)
+    for _run in range(2):
+        code, out, err = _main(stack, monkeypatch)
+        assert (code, err) == (0, "")
+        assert [line for line in out.splitlines() if "WARNING" in line] == [
+            f"  WARNING: 2 planned connection(s) listed more than once; {cabling.COPIES_KEPT}"
+        ]
+        assert stack.connections == before
+
+
+def test_copies_only_the_l2_fabric_s_reads_found_are_counted(runs, monkeypatch):
+    """The walk misses both copies of an L2 cable (two others are deleted between its
+    first two pages), so only the L2 fabric's own reads list them. The L1 fabric has no
+    missing row and reads no device."""
+    stack = _seeded(runs)
+    cable = _cable(stack, shared=True, fabric="L2")
+    stack.connections.remove(cable)
+    stack.connections[3:3] = [cable, {**cable, "id": stack._id()}]
+    gone = stack.connections[:2]
+    expected = stack.connections[2:]
+    _delete_between_pages(stack, *((None, c) for c in gone))
+    code, out, err = _main(stack, monkeypatch)
+    assert (code, err) == (0, "")
+    assert [line for line in out.splitlines() if "WARNING" in line] == [
+        f"  WARNING: 1 planned connection(s) listed more than once; {cabling.COPIES_KEPT}"
+    ]
+    assert stack.connections == expected
+
+
+@pytest.mark.parametrize("missed", ["the cable itself", "another cable on its port"])
+def test_ensure_connection_sends_nothing_when_its_first_look_missed_a_cable(missed):
+    """A lab's single cable between two devices of more than a page (3) of cables. The
+    cable itself is listed under both, so it is missed only when both listings move."""
+    stack = FakeStack()
+    a, b, other = (stack._id() for _ in range(3))
+    fill_a = _hold(stack, [_row(a, f"p{i}", other, f"a{i}") for i in range(3)])
+    fill_b = _hold(stack, [_row(b, f"p{i}", other, f"b{i}") for i in range(3)])
+    if missed == "the cable itself":
+        _hold(stack, [_row(b, "eth2", a, "eth1")])
+        deletes = [(a, fill_a[0]), (b, fill_b[0])]
+        outcome = cabling.EXISTED
+    else:
+        _hold(stack, [_row(a, "eth1", other, "eth9")])
+        deletes = [(a, fill_a[0])]
+        outcome = cabling.PORT_IN_USE
+    _hold(stack, [_row(d, "last", other, d) for d in (a, b)])
+    gone = [cable for _device, cable in deletes]
+    expected = [c for c in stack.connections if c not in gone]
+    _delete_between_pages(stack, *deletes)
+    assert cabling.ensure_connection(stack.client(), a, "eth1", b, "eth2") == outcome
+    assert stack.connections == expected
+
+
+def test_ensure_connection_warns_of_a_cable_listed_more_than_once(capsys):
+    stack = FakeStack()
+    a, b = stack._id(), stack._id()
+    _hold(stack, [_row(a, "eth1", b, "eth2"), _row(a, "eth3", b, "eth3")])
+    assert cabling.ensure_connection(stack.client(), a, "eth1", b, "eth2") == cabling.EXISTED
+    assert capsys.readouterr().out == "", "one copy, read under both devices, is no second one"
+    _hold(stack, [_row(b, "eth2", a, "eth1")])
+    assert cabling.ensure_connection(stack.client(), a, "eth1", b, "eth2") == cabling.EXISTED
+    assert capsys.readouterr().out == (
+        f"  WARNING: the connection {a}:eth1 to {b}:eth2 is listed 2 times; {cabling.COPIES_KEPT}\n"
+    )
+    assert len(stack.connections) == 3
 
 
 # -- each helper: a 500 fails with route and status, a 409 does not --------------------
