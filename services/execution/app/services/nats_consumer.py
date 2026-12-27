@@ -3876,8 +3876,8 @@ async def _release_reservation_orphaned_allocations(
     its no-delta early return before the scope refresh and the define step), at the
     end of the terminal teardown's L2 step (_teardown_from_ledgers, also when it finds
     no L2 row), and, on a frozen reservation, after each retry pass's apply of the
-    reservation's L2 rows (wiring_retry_service._reattempt_l2_rows, also when that
-    apply raised TransientUpstreamError), since no reconcile or teardown follows a
+    reservation's L2 rows (wiring_retry_service._apply_l2_reservation, also when that
+    apply raised an Exception), since no reconcile or teardown follows a
     retry of an ended reservation.
 
     An allocation is released when no ACTIVE membership references it and
@@ -3896,8 +3896,8 @@ async def _release_reservation_orphaned_allocations(
     no FAILED row (a first join in flight) is not seen; it loses at the join's guard
     (record_l2_membership_active). A read that fails raises before anything is
     released (fail closed): the reconcile's or teardown's message is redelivered, and
-    on a retry pass the exception propagates to the channel (the tick logs its L2 batch
-    as failed).
+    on a retry pass the exception is handled as one from that reservation's apply (the
+    tick goes on with the next reservation, the manual channel raises it).
     """
     from app.services.vlan_service import reservation_orphaned_allocations
 

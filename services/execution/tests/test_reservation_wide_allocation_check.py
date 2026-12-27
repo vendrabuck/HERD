@@ -193,6 +193,7 @@ class _Upstreams:
         self.calls: list[tuple[str, str | None, int | None]] = []
         self.template_reads = 0
         self.fail_template_read: int | None = None
+        self.read_error: type[Exception] = TransientUpstreamError
         self._fabrics: dict[str, uuid.UUID] = defaultdict(uuid.uuid4)
         self._fabrics[S1] = FABRIC_1
         self._fabrics[S2] = FABRIC_2
@@ -208,7 +209,7 @@ class _Upstreams:
     async def _template(self, template_id, client=None):
         self.template_reads += 1
         if self.template_reads == self.fail_template_read:
-            raise TransientUpstreamError("inventory answered 503")
+            raise self.read_error("inventory answered 503")
         return {"id": template_id, "name": "T", "sections": []}
 
     async def _fork(self, reservation_id, client=None):
@@ -934,9 +935,13 @@ async def _two_pending_removals() -> dict[str, uuid.UUID]:
     return out
 
 
+@pytest.mark.parametrize(
+    ("error", "skipped"),
+    [(TransientUpstreamError, "skipped_upstream"), (RuntimeError, "skipped_error")],
+)
 @pytest.mark.parametrize("channel", ["tick", "manual"])
 async def test_a_retry_pass_that_raised_between_switches_on_a_frozen_reservation_leaks_nothing(
-    channel,
+    channel, error, skipped
 ):
     """Review finding 2, the retry path issue #1497 names. On a frozen reservation a
     retry pass removes the port on the first switch, then the template read for the
@@ -944,16 +949,18 @@ async def test_a_retry_pass_that_raised_between_switches_on_a_frozen_reservation
     follows. The reservation-wide check after the apply releases the first allocation
     (its VLAN deleted); the second stays ACTIVE while its pending removal names it, and
     the next pass removes the port and releases it. The tick records the reservation's
-    rows as skipped; the manual channel raises the error after the check."""
+    rows as skipped; the manual channel raises the error after the check. Since issue
+    #2232 the same holds for any other exception from the apply."""
     other = await _seed_foreign()
     alloc = await _two_pending_removals()
     up = _Upstreams()
     up.fail_template_read = 2
+    up.read_error = error
     if channel == "tick":
         stats = await _tick(up)
-        assert stats["skipped_upstream"] == 1
+        assert stats[skipped] == 1
     else:
-        with pytest.raises(TransientUpstreamError):
+        with pytest.raises(error):
             await _manual(up)
     assert len(up.actions("remove_from_vlan")) == 1
     rows = await _allocations()
