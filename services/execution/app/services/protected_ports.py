@@ -47,9 +47,9 @@ def canonical_device_id(device_id) -> str:
 class ProtectedPorts:
     """The protected ports of a set of devices, as one read of cabling answered them.
 
-    `covers(device_id)` is True only for a device that read named; `of(device_id)` is that
-    device's protected port names, None for a device the read did not name. A device the
-    read did not name is unknown, never "nothing protected".
+    `of(device_id)` is that device's protected port names, None for a device the
+    read did not name. A device the read did not name is unknown, never "nothing
+    protected".
     """
 
     def __init__(self, by_device: Mapping[str, Iterable[str]]):
@@ -57,12 +57,6 @@ class ProtectedPorts:
             canonical_device_id(device_id): frozenset(ports)
             for device_id, ports in by_device.items()
         }
-
-    def covers(self, device_id) -> bool:
-        try:
-            return canonical_device_id(device_id) in self._by_device
-        except ValueError:
-            return False
 
     def of(self, device_id) -> frozenset[str] | None:
         try:

@@ -1315,8 +1315,8 @@ only `tests/unit/` was run.
 Three documents disagree with the code this specification describes, tracked as
 documentation in #1031: `docs/ARCHITECTURE.md` (Topology separation) says physical and
 cloud devices are never mixed in one reservation (DYN-REQ-6); ADR 0004 describes port
-sub-templates, request parameters in `field_data`, and a redelivery guard through
-`action_already_succeeded`, none of which exists (its redaction test now exists,
+sub-templates, request parameters in `field_data`, and a redelivery guard keyed on
+execution runs, none of which exists (its redaction test now exists,
 DYN-CTX-4); and the replay remedy in
 [TROUBLESHOOTING.md](../TROUBLESHOOTING.md) has no caveat that the instance device is
 `AVAILABLE` after release (DYN-DEVICE-11) and may have been booked again, while the

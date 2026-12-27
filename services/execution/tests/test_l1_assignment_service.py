@@ -18,8 +18,6 @@ from app.services import l1_assignment_service as svc
 from app.services.l1_assignment_service import (
     all_assignments_for_reservation,
     canonical_port_pair,
-    compute_backfill_assignments,
-    compute_backfill_intended,
     freeze_reservation_wiring,
     pair_needs_release,
     park_stale_l1_build,
@@ -31,6 +29,15 @@ from app.services.l1_assignment_service import (
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from tests._migration_module import load_migration
+
+compute_backfill_assignments = load_migration(
+    "0014_l1_connection_assignments"
+).compute_backfill_assignments
+compute_intended_for_failed_rows = load_migration(
+    "0016_l1_connection_assignments_intended"
+).compute_intended_for_failed_rows
 
 test_engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
 TestSessionLocal = async_sessionmaker(test_engine, expire_on_commit=False)
@@ -842,7 +849,7 @@ def test_backfill_empty_runs_yields_nothing():
     assert compute_backfill_assignments([]) == []
 
 
-# --- compute_backfill_intended (migration 0016 reconstruction, issue #369) ---
+# --- compute_intended_for_failed_rows (migration 0016 reconstruction, issue #369) ---
 
 
 def _failed_row(row_id, reservation_id, switch_id, port_a, port_b):
@@ -858,7 +865,7 @@ def _failed_row(row_id, reservation_id, switch_id, port_a, port_b):
 def test_backfill_intended_no_matching_run_defaults_active():
     row_id = uuid.uuid4()
     row = _failed_row(row_id, uuid.uuid4(), uuid.uuid4(), "A", "B")
-    assert compute_backfill_intended([row], []) == {row_id: "ACTIVE"}
+    assert compute_intended_for_failed_rows([row], []) == {row_id: "ACTIVE"}
 
 
 def test_backfill_intended_connect_run_yields_active():
@@ -867,7 +874,7 @@ def test_backfill_intended_connect_run_yields_active():
     row_id = uuid.uuid4()
     row = _failed_row(row_id, rid, switch, "A", "B")
     runs = [_run(rid, switch, "connect_ports", "FAILED", "A", "B", 1)]
-    assert compute_backfill_intended([row], runs) == {row_id: "ACTIVE"}
+    assert compute_intended_for_failed_rows([row], runs) == {row_id: "ACTIVE"}
 
 
 def test_backfill_intended_disconnect_run_yields_released():
@@ -876,10 +883,10 @@ def test_backfill_intended_disconnect_run_yields_released():
     row_id = uuid.uuid4()
     row = _failed_row(row_id, rid, switch, "A", "B")
     # The run's own status is FAILED (that failed disconnect is WHY the row is
-    # FAILED); compute_backfill_intended considers it regardless, unlike
+    # FAILED); compute_intended_for_failed_rows considers it regardless, unlike
     # compute_backfill_assignments which only trusts SUCCESS runs.
     runs = [_run(rid, switch, "disconnect_ports", "FAILED", "A", "B", 1)]
-    assert compute_backfill_intended([row], runs) == {row_id: "RELEASED"}
+    assert compute_intended_for_failed_rows([row], runs) == {row_id: "RELEASED"}
 
 
 def test_backfill_intended_uses_most_recent_run():
@@ -891,7 +898,7 @@ def test_backfill_intended_uses_most_recent_run():
         _run(rid, switch, "connect_ports", "SUCCESS", "A", "B", 1),
         _run(rid, switch, "disconnect_ports", "FAILED", "A", "B", 2),
     ]
-    assert compute_backfill_intended([row], runs) == {row_id: "RELEASED"}
+    assert compute_intended_for_failed_rows([row], runs) == {row_id: "RELEASED"}
 
 
 def test_backfill_intended_matches_reversed_port_order():
@@ -901,7 +908,7 @@ def test_backfill_intended_matches_reversed_port_order():
     # The row is stored canonical (A, B); the run recorded the reversed order.
     row = _failed_row(row_id, rid, switch, "A", "B")
     runs = [_run(rid, switch, "disconnect_ports", "FAILED", "B", "A", 1)]
-    assert compute_backfill_intended([row], runs) == {row_id: "RELEASED"}
+    assert compute_intended_for_failed_rows([row], runs) == {row_id: "RELEASED"}
 
 
 def test_backfill_intended_scoped_by_reservation():
@@ -910,7 +917,7 @@ def test_backfill_intended_scoped_by_reservation():
     row_id = uuid.uuid4()
     row = _failed_row(row_id, uuid.uuid4(), switch, "A", "B")
     other_reservation_run = _run(uuid.uuid4(), switch, "disconnect_ports", "FAILED", "A", "B", 1)
-    assert compute_backfill_intended([row], [other_reservation_run]) == {row_id: "ACTIVE"}
+    assert compute_intended_for_failed_rows([row], [other_reservation_run]) == {row_id: "ACTIVE"}
 
 
 def test_backfill_intended_multiple_rows_independent():
@@ -923,7 +930,7 @@ def test_backfill_intended_multiple_rows_independent():
         _run(rid_a, switch, "connect_ports", "FAILED", "A", "B", 1),
         _run(rid_b, switch, "disconnect_ports", "FAILED", "C", "D", 1),
     ]
-    assert compute_backfill_intended([row_a, row_b], runs) == {
+    assert compute_intended_for_failed_rows([row_a, row_b], runs) == {
         row_a_id: "ACTIVE",
         row_b_id: "RELEASED",
     }
@@ -931,7 +938,7 @@ def test_backfill_intended_multiple_rows_independent():
 
 def test_backfill_intended_empty_rows_yields_nothing():
     runs = [_run(uuid.uuid4(), uuid.uuid4(), "connect_ports", "SUCCESS", "A", "B", 1)]
-    assert compute_backfill_intended([], runs) == {}
+    assert compute_intended_for_failed_rows([], runs) == {}
 
 
 # --- record-time freeze re-check and cross-reservation supersession (issue #461) ---
@@ -1272,8 +1279,9 @@ async def test_park_stale_build_flips_failed_intended_released(db):
 
 
 def test_row_get_reads_dict_rows():
-    """compute_backfill_assignments/_intended accept dict rows as well as attribute
-    objects; _row_get's dict branch is exercised only by a plain-dict row."""
+    """compute_backfill_assignments and compute_intended_for_failed_rows accept dict
+    rows as well as attribute objects; _row_get's dict branch is exercised only by a
+    plain-dict row."""
     rid = uuid.uuid4()
     switch = uuid.uuid4()
     run = {
@@ -1336,7 +1344,7 @@ def test_backfill_real_timestamp_beats_none_incumbent():
     assert out[0]["reservation_id"] == later_rid, "the real-timestamp entry must win"
 
 
-# --- compute_backfill_assignments / compute_backfill_intended: skip branches ---
+# --- compute_backfill_assignments / compute_intended_for_failed_rows: skip branches ---
 
 
 def test_backfill_assignments_skips_unrecognized_action():
@@ -1360,7 +1368,7 @@ def test_backfill_intended_skips_unrecognized_action():
     row_id = uuid.uuid4()
     row = _failed_row(row_id, rid, switch, "A", "B")
     runs = [_run(rid, switch, "reboot_switch", "SUCCESS", "A", "B", 1)]
-    assert compute_backfill_intended([row], runs) == {row_id: "ACTIVE"}
+    assert compute_intended_for_failed_rows([row], runs) == {row_id: "ACTIVE"}
 
 
 def test_backfill_intended_skips_run_missing_switch_id():
@@ -1369,7 +1377,7 @@ def test_backfill_intended_skips_run_missing_switch_id():
     row_id = uuid.uuid4()
     row = _failed_row(row_id, rid, switch, "A", "B")
     runs = [_run(rid, None, "connect_ports", "SUCCESS", "A", "B", 1)]
-    assert compute_backfill_intended([row], runs) == {row_id: "ACTIVE"}
+    assert compute_intended_for_failed_rows([row], runs) == {row_id: "ACTIVE"}
 
 
 @pytest.mark.asyncio

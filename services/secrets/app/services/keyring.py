@@ -85,10 +85,6 @@ class Keyring:
     def dek(self, version: int) -> bytes:
         return self._deks[version]
 
-    @property
-    def active_dek(self) -> bytes:
-        return self._deks[self.active_version]
-
     async def load_dek(self, session: AsyncSession, version: int) -> bytes:
         """The DEK for `version`, read from the key table when this process
         has not seen it (a rotation in another replica). Raises
