@@ -535,6 +535,37 @@ async def test_every_section_lists_its_largest_hours_first(db_session):
     ]
 
 
+async def test_every_section_gives_hours_to_four_decimals(db_session):
+    device, switch = uuid.uuid4(), uuid.uuid4()
+    await _seed_in_order(db_session, (USER_A, "alice", [str(device)], 1000 / 3600, "dev"))
+
+    with patch(
+        "app.services.reporting_service._fetch_transit_devices",
+        new=AsyncMock(return_value={uuid.UUID(int=1): [switch]}),
+    ):
+        report = await _report(db_session)
+
+    assert report.total_hours == 0.2778
+    for bucket in (*report.by_user, *report.by_topology_type, *report.by_day, *report.by_device):
+        assert bucket.hours == 0.2778
+    for bucket in (*report.by_purpose, *report.by_user_purpose, *report.by_device_purpose):
+        assert bucket.device_hours == 0.2778
+    assert {b.device_id: b.transit_hours for b in report.by_device} == {device: 0.0, switch: 0.2778}
+    assert {b.device_id: b.transit_device_hours for b in report.by_device_purpose} == {
+        device: 0.0,
+        switch: 0.2778,
+    }
+
+
+async def test_a_span_cap_of_one_day_is_a_cap(db_session):
+    with patch("app.services.reporting_service.settings.utilization_max_span_days", 1):
+        await build_utilization_report(db_session, NOW - timedelta(days=1), NOW, None)
+        with pytest.raises(ValueError, match="cannot exceed 1 days"):
+            await build_utilization_report(
+                db_session, NOW - timedelta(days=1, seconds=1), NOW, None
+            )
+
+
 async def test_a_users_row_counts_each_of_the_users_reservations(db_session):
     await _seed_in_order(db_session, (USER_A, "alice", [], 1, None), (USER_A, "alice", [], 2, None))
 
