@@ -218,7 +218,7 @@ in the same order (INV-STATUS-11).
 | GET | `/device-groups/visible-devices?user_id` | the user themself, or any admin | 200 | INV-VIS-8, INV-VIS-9 |
 | GET | `/device-groups/device/{id}` | any signed-in user (non-admins: visible devices only) | 200 | INV-GRP-10 to INV-GRP-13, INV-VIS-6 |
 | GET | `/devices/export`, `/templates/export` | admin | 200 | INV-BULK-1 to INV-BULK-3, INV-BULK-19, INV-BULK-21, INV-BULK-29, INV-CSV-1, INV-CSV-2 |
-| POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-TPL-32, INV-TPL-35, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-CSV-3, INV-COL-1 to INV-COL-3, INV-COL-7 |
+| POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-TPL-32, INV-TPL-35, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-BULK-30, INV-CSV-3, INV-COL-1 to INV-COL-3, INV-COL-7 |
 | `/devices/{id}/config-versions...`, `/devices/{id}/apply-jobs`, `/apply-jobs/...` | | see `device-configuration.md` | | none here |
 
 `GET /devices` takes `template_id`, `topology_type`, `status`, `dut_only`, `search`,
@@ -2352,15 +2352,44 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
 - **INV-BULK-13.** A template row resolves its driver by name (rejected when the name is
   unknown) and goes through the template create or update functions. The driver's name is
   looked up as INV-BULK-9 looks up a template's: as written first, and trimmed only when
-  no driver has it so (issue #2377). \
+  no driver has it so (issue #2377). A cell of nothing but white space that no driver has
+  as its name is therefore an empty one: it names no driver, and is not an unknown name. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_templates`, `_reference_cell`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_template_import_resolves_driver_by_name`, `test_template_import_rejects_unknown_driver`, `test_a_template_import_report_is_exact_and_each_cell_lands`, `test_a_template_row_names_its_driver_and_hypervisor_as_written_then_trimmed`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_templates_hypervisor_driver_on_device_rejects_via_http_exception`)
-- **INV-BULK-14.** A template update row leaves out every column it does not carry, so
+- **INV-BULK-14.** A template update row leaves out every column it does not carry or
+  leaves empty, so
   an omitted driver, vendor, model, exclusive flag, or other field keeps its stored
-  value. HERD's own export, imported back unchanged, therefore writes to each template
+  value; an empty `sections` list is left out too (INV-BULK-30). HERD's own export, imported back unchanged, therefore writes to each template
   its own values, whatever characters the names hold. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_templates`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_template_reimport_omitting_vendor_model_preserves_them`, `test_an_export_imported_back_unchanged_changes_nothing_stored`, `test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`, `test_a_template_import_report_is_exact_and_each_cell_lands`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_templates_omitting_exclusive_preserves_existing`, `test_import_templates_omitting_driver_preserves_existing`)
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_template_reimport_omitting_vendor_model_preserves_them`, `test_an_export_imported_back_unchanged_changes_nothing_stored`, `test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`, `test_an_export_of_every_kind_of_template_imported_back_changes_nothing_stored`, `test_a_template_import_report_is_exact_and_each_cell_lands`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_templates_omitting_exclusive_preserves_existing`, `test_import_templates_omitting_driver_preserves_existing`)
+- **INV-BULK-30.** A template row is reported `update` only when the template then holds
+  every value the row carries in the import's columns (issue #2397), as INV-BULK-12 says
+  of a device row. The value is the cell's as the import reads it, which is not always the
+  cell's own characters: `name`, `driver_name`, and `hypervisor_name` are read by
+  INV-BULK-8, INV-BULK-13, and INV-BULK-15, a text cell of a CSV file by INV-CSV-3 (a
+  `description` of `'=1` is stored `=1`), `exclusive` by INV-BULK-16, the poll interval by
+  INV-BULK-28 (`+90` is stored 90), and `sections` as the template routes read them: a key
+  that is no part of a section or a field is not kept, a field's `required` of `"yes"` or
+  1 is stored `true`, and a number as its `default` is stored as a double, so
+  9007199254740993 is stored 9007199254740992. A row whose `template_type`
+  is another type than the template's, which cannot change after the create, is rejected,
+  dry run included, and none of its values are written, with the reason `the template is
+  of type '<its type>' and the row says '<the row's>'; an import cannot change a
+  template's type`; a value that is no type is rejected as on a new template. A row whose
+  template another request deletes while the row is written is rejected `Template not
+  found`. A cell that cannot be read as its column's type rejects the row, on a new
+  template and on an update alike (INV-BULK-16, INV-BULK-28). Only an absent, null, or
+  empty cell is not given; in a JSON import `0`, `false`, `[]`, and `{}` are values, which
+  each column judges. There are two exceptions. A `driver_name` or `hypervisor_name` of
+  nothing but white space, that no driver or hypervisor has as its name, is not given
+  either (INV-BULK-13, INV-BULK-15). Nor is an empty `sections` list, in a JSON import, in
+  JSON text, and in a CSV cell alike: it keeps the stored sections on an
+  update row and rejects a new template, which needs a section. An export writes an empty
+  list for a template that has none, and so its file imports back. As for a device row, a
+  JSON key that is none of the columns is not read, and the row does not say so. \
+  Enforced in: `services/inventory/app/services/bulk_service.py` (`_import_template_rows`, `_template_update`, `_given_cell`, `_RowTemplateType`, `TEMPLATE_OF_ANOTHER_TYPE_REASON`) \
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_a_template_row_and_the_template_then_stored_agree_for_every_column`, `test_a_template_row_that_carries_another_type_is_rejected`, `test_a_template_cell_that_is_not_of_its_columns_type_rejects_the_row`, `test_an_empty_sections_list_is_not_given`, `test_an_export_of_every_kind_of_template_imported_back_changes_nothing_stored`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_template_deleted_around_its_import_update_is_a_rejected_row`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_template_deleted_around_its_import_update_is_a_rejected_row`); `tests/integration/test_bulk_import_export.py` (`test_template_rows_update_only_what_they_then_hold`)
 - **INV-BULK-15.** A template row resolves its hypervisor by `hypervisor_name` the way it
   resolves its driver (as written first, then trimmed, and rejected `hypervisor not found
   by name: '<name>'` when the name is unknown), so a dynamic template exported from one instance is created on another that
@@ -2370,11 +2399,16 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   it; one that omits the column keeps the stored hypervisor. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_templates`, `template_to_record`); `services/inventory/app/routers/bulk.py` (`export_templates`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_dynamic_template_round_trips_into_an_instance_without_it`, `test_template_import_rejects_unknown_hypervisor_name`, `test_template_import_hypervisor_on_device_template_is_rejected`, `test_template_reimport_moves_dynamic_template_to_named_hypervisor`, `test_a_template_row_names_its_driver_and_hypervisor_as_written_then_trimmed`)
-- **INV-BULK-16.** The CSV `exclusive` cell reads true for `1`, `true`, `yes`, or `y`
-  (any case) and false for any other non-empty value. An empty cell reads true on a
+- **INV-BULK-16.** The `exclusive` cell reads true for `1`, `true`, `yes`, or `y` and
+  false for `0`, `false`, `no`, or `n`, in any case and with or without white space around it (what
+  Python's `str.strip` removes: a tab, a line break, and a no-break space too);
+  a JSON import's `true`, `false`, `1`, and `0` read the same. Any other value that is not
+  empty rejects the row, on a new template and on an update alike, with `exclusive: must
+  be true, yes, y, or 1, or else false, no, n, or 0`; before issue #2397 it read as false,
+  so a mistyped cell shared the template. An empty cell reads true on a
   new template and keeps the stored flag on an update row. \
-  Enforced in: `services/inventory/app/services/bulk_service.py` (`_coerce_bool`, `import_templates`) \
-  Pinned by: `services/inventory/tests/test_bulk_service_unit.py` (`test_coerce_bool_string_truthiness`, `test_coerce_bool_empty_returns_default`); `services/inventory/tests/test_bulk.py` (`test_the_csv_exclusive_cell_reads_its_truthy_words_and_an_empty_cell_as_the_default`)
+  Enforced in: `services/inventory/app/services/bulk_service.py` (`_coerce_bool`, `EXCLUSIVE_NOT_A_BOOLEAN_REASON`, `import_templates`) \
+  Pinned by: `services/inventory/tests/test_bulk_service_unit.py` (`test_coerce_bool_string_truthiness`, `test_coerce_bool_empty_returns_default`, `test_an_exclusive_cell_that_is_no_boolean_raises_the_fixed_reason`); `services/inventory/tests/test_bulk.py` (`test_the_csv_exclusive_cell_reads_its_truthy_words_and_an_empty_cell_as_the_default`, `test_a_template_cell_that_is_not_of_its_columns_type_rejects_the_row`)
 - **INV-CSV-1.** CSV export passes each free-text cell (device `name` and
   `template_name`; template `name`, `driver_name`, `hypervisor_name`, `icon`,
   `description`, `vendor`,
@@ -2569,11 +2603,15 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   `field_data` or `sections` value that is a number or a boolean, `a JSON cell must
   be an object, a list, or JSON text`; and in either format a poll interval that
   `int` cannot read (text that is not an integer, a list, an object, infinity, or
-  NaN), or a JSON number with a fraction in a device row (a template row's is cut to
-  the whole number), `poll_interval_seconds: must be a whole number`. A refused row is rolled back and the rows after it are judged on
+  NaN), or a JSON number with a fraction (a template row's was cut to the whole number
+  before issue #2397), `poll_interval_seconds: must be a whole number`. The text of a poll
+  interval is what Python's `int` reads: decimal digits, those of other scripts too, with
+  or without a sign, white space around them, and single underscores between them, so
+  `+90`, ` 90 `, and `9_0` are each 90; a JSON number with no fraction, `90.0`, is 90 too.
+  A refused row is rolled back and the rows after it are judged on
   their own (INV-BULK-7). \
-  Enforced in: `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `SQLITE_SQLSTATES`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`, `SQLITE_SQLSTATES`); `services/inventory/app/services/bulk_service.py` (`_row_failure_reason`, `_database_reason`, `_http_reason`, `_text_cell`, `_coerce_int`, `_device_poll_cell`, `_coerce_json_cell`, `_decode_json_cells`, `_RowReasonError`, `_RowName`, `DATABASE_REFUSED_REASON`, `DATABASE_UNAVAILABLE_REASON`, `_TRANSIENT_SQLSTATE_CLASSES`, `ROW_UNEXPECTED_REASON`, `CELL_NOT_A_STRING_REASON`, `POLL_NOT_A_WHOLE_NUMBER_REASON`, `JSON_CELL_NOT_JSON_REASON`) \
-  Pinned by: `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_device_rows_past_a_column_bound_name_the_field`, `test_template_rows_past_a_column_bound_name_the_field`, `test_a_refusal_raised_outside_the_service_functions_gets_its_fixed_reason`, `test_a_template_whose_driver_goes_before_its_insert_gets_the_fixed_reason`, `test_a_device_name_taken_before_its_insert_gets_the_fixed_reason`); `services/inventory/tests/test_bulk_service_unit.py` (`test_a_refused_row_is_named_by_its_sqlstate`, `test_a_row_whose_connection_was_lost_is_named_unavailable`, `test_a_row_sqlite_refuses_is_named_by_its_error_code`, `test_a_row_that_fails_otherwise_keeps_no_text`, `test_a_poll_cell_that_is_not_a_whole_number_raises_the_fixed_reason`, `test_a_json_cell_that_is_not_json_raises_the_fixed_reason`, `test_a_cell_decode_that_fails_otherwise_keeps_the_chosen_reason`); `services/inventory/tests/test_bulk.py` (`test_a_template_poll_interval_with_a_fraction_is_cut_in_json_and_refused_as_text`, `test_a_row_the_database_refuses_is_reported_by_its_class_through_the_route`, `test_a_cell_of_the_wrong_kind_is_rejected_with_a_fixed_reason`, `test_a_csv_poll_cell_that_is_not_a_number_is_rejected_with_a_fixed_reason`, `test_a_device_poll_interval_with_a_fraction_is_rejected_never_cut`, `test_an_unexpected_row_failure_is_reported_without_its_text`); `services/inventory/tests/test_column_bounds.py` (`test_the_device_importers_name_the_field_a_row_breaks`, `test_the_template_importers_name_the_field_a_row_breaks`, `test_an_import_row_name_is_checked_for_a_nul_before_its_length`); `tests/integration/test_bulk_import_export.py` (`test_template_import_rows_past_a_column_bound_name_the_field`)
+  Enforced in: `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `SQLITE_SQLSTATES`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`, `SQLITE_SQLSTATES`); `services/inventory/app/services/bulk_service.py` (`_row_failure_reason`, `_database_reason`, `_http_reason`, `_text_cell`, `_coerce_int`, `_coerce_json_cell`, `_decode_json_cells`, `_RowReasonError`, `_RowName`, `DATABASE_REFUSED_REASON`, `DATABASE_UNAVAILABLE_REASON`, `_TRANSIENT_SQLSTATE_CLASSES`, `ROW_UNEXPECTED_REASON`, `CELL_NOT_A_STRING_REASON`, `POLL_NOT_A_WHOLE_NUMBER_REASON`, `JSON_CELL_NOT_JSON_REASON`) \
+  Pinned by: `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_device_rows_past_a_column_bound_name_the_field`, `test_template_rows_past_a_column_bound_name_the_field`, `test_a_refusal_raised_outside_the_service_functions_gets_its_fixed_reason`, `test_a_template_whose_driver_goes_before_its_insert_gets_the_fixed_reason`, `test_a_device_name_taken_before_its_insert_gets_the_fixed_reason`); `services/inventory/tests/test_bulk_service_unit.py` (`test_a_refused_row_is_named_by_its_sqlstate`, `test_a_row_whose_connection_was_lost_is_named_unavailable`, `test_a_row_sqlite_refuses_is_named_by_its_error_code`, `test_a_row_that_fails_otherwise_keeps_no_text`, `test_a_poll_cell_that_is_not_a_whole_number_raises_the_fixed_reason`, `test_a_json_cell_that_is_not_json_raises_the_fixed_reason`, `test_a_cell_decode_that_fails_otherwise_keeps_the_chosen_reason`); `services/inventory/tests/test_bulk.py` (`test_a_template_poll_interval_with_a_fraction_is_rejected_never_cut`, `test_a_row_the_database_refuses_is_reported_by_its_class_through_the_route`, `test_a_cell_of_the_wrong_kind_is_rejected_with_a_fixed_reason`, `test_a_csv_poll_cell_that_is_not_a_number_is_rejected_with_a_fixed_reason`, `test_a_device_poll_interval_with_a_fraction_is_rejected_never_cut`, `test_an_unexpected_row_failure_is_reported_without_its_text`); `services/inventory/tests/test_column_bounds.py` (`test_the_device_importers_name_the_field_a_row_breaks`, `test_the_template_importers_name_the_field_a_row_breaks`, `test_an_import_row_name_is_checked_for_a_nul_before_its_length`); `tests/integration/test_bulk_import_export.py` (`test_template_import_rows_past_a_column_bound_name_the_field`)
 - **INV-BULK-21.** A device export, CSV or JSON, leaves out every dynamic-instance device
   (a device carrying a `request_id`); every other device is exported, except a device
   whose stored `field_data` nests past the depth bound (INV-BULK-29). An instance device

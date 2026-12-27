@@ -125,9 +125,12 @@ def section_field_keys(sections: list[SectionDefinition]) -> list[str]:
     return [field.key for section in sections for field in section.fields]
 
 
+TemplateType = Literal["device", "port", "dynamic"]
+
+
 class TemplateCreate(BaseModel):
     name: TemplateString
-    template_type: Literal["device", "port", "dynamic"] = "device"
+    template_type: TemplateType = "device"
     driver_id: uuid.UUID | None = None
     hypervisor_id: uuid.UUID | None = None
     exclusive: bool = True
