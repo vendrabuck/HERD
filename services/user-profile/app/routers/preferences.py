@@ -90,8 +90,8 @@ async def put_preferences_endpoint(
 
 
 @router.patch("/preferences", response_model=PreferencesResponse)
-# Notifications merges a preference update it admitted with the stored
-# preferences and forwards the result here (issue #1466).
+# Notifications forwards here a preference update it admitted, with the default of
+# every switch beside it (issues #1466 and #2385).
 @extends_body_limit(lambda: FORWARD_ENVELOPE_BYTES)
 async def patch_preferences_endpoint(
     body: PreferencesPatchRequest,
@@ -107,6 +107,7 @@ async def patch_preferences_endpoint(
             body.page_sizes,
             body.extras,
             body.saved_filter_fields,
+            body.notification_switches,
         )
     )
 
