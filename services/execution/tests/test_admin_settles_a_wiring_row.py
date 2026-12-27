@@ -20,6 +20,7 @@ from app.config import settings
 from app.database import Base
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
+from app.schemas.wiring_settle import WiringRowSettleRequest
 from app.services import nats_consumer, wiring_settle
 from app.services.l2_membership_service import (
     FROZEN_JOIN_PENDING_REMOVAL,
@@ -136,7 +137,7 @@ async def test_the_row_records_who_settled_it_why_and_what_it_was(stage, layer):
     await stage.end()
     rid = await stage.layer_row(layer, claimed_until=OLD)
     before = await stage.read(layer, rid)
-    await stage.settle(layer, rid)
+    await stage.settle(layer, rid, reason=f"  {REASON} ")
     row = await stage.read(layer, rid)
     assert row.last_error == (
         f"settled by an admin, HERD drove no removal; user {stage.admin}; reason: {REASON}; "
@@ -373,6 +374,7 @@ async def test_only_an_admin_settles(stage, headers, status, detail):
         {"reason": "a\x00b"},
         {"reason": "a\nb"},
         {"reason": "a\u2028b"},
+        {"reason": "a\u2029b"},
         {"settle_token": "short"},
         {"settle_token": "0" * 65},
         {"checked_vlan_ids": [4095]},
@@ -535,6 +537,25 @@ async def test_a_join_on_its_own_active_number_asks_for_nothing_more(stage):
     assert (await stage.settle("l2", rid)).status_code == 200
 
 
+async def test_another_reservation_s_pending_join_asks_for_nothing(stage):
+    await stage.end()
+    rid = await stage.layer_row("l2")
+    await stage.layer_row("l2", stage.e, port=P3, intended="ACTIVE", vlan_assignment_id=NIL)
+    stage.foreign_before = await stage.foreign()
+    assert (await stage.settle("l2", rid)).status_code == 200
+
+
+@pytest.mark.parametrize("settled", ["the_owed_row", "another_row"])
+async def test_an_owed_row_on_a_released_allocation_asks_for_nothing(stage, settled):
+    """Only a pending join asks for a number (WIRE-RETRY-29)."""
+    await stage.end()
+    released = await stage.allocation(stage.a, 302, "RELEASED")
+    owed = await stage.layer_row("l2", port=P3, vlan_assignment_id=released)
+    other = await stage.layer_row("l2")
+    resp = await stage.settle("l2", owed if settled == "the_owed_row" else other)
+    assert resp.status_code == 200, resp.text
+
+
 async def test_a_number_that_lost_its_last_row_after_the_confirmation_is_kept(stage):
     """The check after the settle releases only the numbers the settle was answered for."""
     await stage.end()
@@ -636,6 +657,19 @@ async def test_a_call_cancelled_after_the_settle_is_finished_by_a_second_one(sta
     assert resp.json()["outcome"] == "already_settled"
     assert stage.driven == [("delete_vlan", None, VLAN)]
     await stage.check(held=False)
+
+
+async def test_a_cancelled_check_is_not_answered_as_failed(stage):
+    """settle_wiring_row itself lets a cancellation through, with the row settled."""
+    await stage.end()
+    rid = await stage.layer_row("l2")
+    body = WiringRowSettleRequest(reason=REASON, settle_token=await stage.token(rid))
+    with patch.object(wiring_settle, "_check_allocations", side_effect=asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            await wiring_settle.settle_wiring_row(
+                uuid.UUID(stage.a), "l2", rid, uuid.uuid4(), body, stage.factory()
+            )
+    assert (await stage.read("l2", rid)).status == "RELEASED"
 
 
 # --- beside the other writers ---
