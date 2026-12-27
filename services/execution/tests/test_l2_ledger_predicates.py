@@ -22,7 +22,6 @@ from app.services.l2_membership_service import (
     JOIN_UNDO_PENDING_REMOVAL,
     active_memberships_for_reservation,
     all_memberships_for_reservation,
-    compute_backfill_l2_memberships,
     due_failed_l2_rows,
     failed_memberships_for_reservation,
     is_membership_active,
@@ -37,6 +36,11 @@ from app.services.l2_membership_service import (
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._ledger_live_key_index import drop_live_key_indexes
+from tests._migration_module import load_migration
+
+compute_backfill_l2_memberships = load_migration(
+    "0019_backfill_l2_port_assignments"
+).compute_backfill_l2_memberships
 
 test_engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
 TestSessionLocal = async_sessionmaker(test_engine, expire_on_commit=False)
