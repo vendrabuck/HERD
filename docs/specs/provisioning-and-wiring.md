@@ -3214,10 +3214,12 @@ interface in section 8.15.
   Enforced in: `services/execution/app/services/wiring_settle.py` (`settle_wiring_row`, `settled_text`, `is_settled_by_hand`, `SETTLED_BY_HAND_PREFIX`, `SETTLED_TEXT_MAX_LENGTH`) \
   Pinned by: `services/execution/tests/test_admin_settles_a_wiring_row.py` (`test_an_l2_row_no_channel_drives_is_settled_and_its_number_freed`, `test_an_l1_or_l3_row_is_settled_with_no_allocation_check`, `test_the_row_records_who_settled_it_why_and_what_it_was`, `test_only_the_earlier_error_is_cut`, `test_the_reason_reaches_no_log_line_and_the_admin_s_id_does`, `test_a_settle_between_the_freeze_and_the_teardown_leaves_nothing_to_drive`, `test_a_teardown_that_read_the_row_before_the_settle_drives_nothing_for_it`, `test_a_join_that_lands_after_the_settle_is_recorded_as_a_removal_owed`); `services/execution/tests/test_admin_settles_a_wiring_row_live_pg.py` (`test_an_l2_row_no_channel_drives_is_settled_and_its_number_freed`, `test_a_row_with_no_error_is_settled_on_every_layer`); `services/execution/tests/test_allocation_held_while_removal_owed.py` (`test_a_build_row_a_retry_held_through_the_teardown_keeps_its_number_until_it_is_settled`); `tests/integration/test_admin_settles_a_wiring_row.py` (`test_a_row_whose_switch_was_deleted_is_settled`)
 - **WIRE-RETRY-28.** The settle writes nothing unless the row is as the admin read it.
-  `settle_token` is the SHA-256 of the row's id, reservation, layer, status, intended,
+  `settle_token` is a keyed SHA-256 (HMAC under `AUTH_SECRET_KEY`, the message starting with
+  the fixed label `TOKEN_PURPOSE`) of the row's id, reservation, layer, status, intended,
   attempts, and `last_error`, with its switch and, on L1, its ports and cable id, on L2 its
   port and allocation, on L3 its routes; one function makes it for the status answer
-  (WIRE-STATUS-14) and for the settle. The row is read under its lock, judged, and written
+  (WIRE-STATUS-14) and for the settle, which compares it in constant time. A token read
+  before `AUTH_SECRET_KEY` changed is refused as one of a row that changed. The row is read under its lock, judged, and written
   by one compare-and-swap that matches it only while it is `FAILED` with the values judged,
   under no live claim, on a frozen reservation. The settle takes no claim, since it drives
   nothing for the row: a pass that claims first makes it refuse, and a claim that comes after
@@ -3227,8 +3229,8 @@ interface in section 8.15.
   this route, when another pass holds a live claim on it, or when it changed since it was
   read. Two admins at once settle a row once: the second waits for the first and is answered
   as WIRE-RETRY-30 says. \
-  Enforced in: `services/execution/app/services/wiring_settle.py` (`settle_token`, `_judge`, `_settle_row`, `_write_settled`) \
-  Pinned by: `services/execution/tests/test_admin_settles_a_wiring_row.py` (`test_a_row_that_may_not_be_settled_is_refused_and_left_as_it_is`, `test_a_row_of_another_layer_or_reservation_or_none_is_not_found`, `test_a_row_that_changed_since_it_was_read_is_refused`, `test_the_token_covers_every_column_but_the_ones_no_check_depends_on`, `test_the_write_itself_refuses_a_row_changed_after_it_was_judged`); `services/execution/tests/test_admin_settles_a_wiring_row_live_pg.py` (`test_two_admins_at_once_settle_a_row_once`, `test_a_settle_that_waits_for_a_claim_is_refused`, `test_a_claim_that_waits_for_a_settle_finds_nothing_to_drive`)
+  Enforced in: `services/execution/app/services/wiring_settle.py` (`settle_token`, `TOKEN_PURPOSE`, `_judge`, `_settle_row`, `_write_settled`); `services/common/herd_common/webhooks.py` (`sign_body`) \
+  Pinned by: `services/execution/tests/test_admin_settles_a_wiring_row.py` (`test_a_row_that_may_not_be_settled_is_refused_and_left_as_it_is`, `test_a_row_of_another_layer_or_reservation_or_none_is_not_found`, `test_a_row_that_changed_since_it_was_read_is_refused`, `test_the_token_covers_every_column_but_the_ones_no_check_depends_on`, `test_the_token_is_a_keyed_digest_of_the_row_s_facts`, `test_two_rows_that_differ_only_in_their_routes_have_different_tokens`, `test_a_token_made_under_another_key_is_refused_as_changed`, `test_a_token_that_is_no_digest_of_the_row_is_refused_as_changed`, `test_the_write_itself_refuses_a_row_changed_after_it_was_judged`); `services/execution/tests/test_admin_settles_a_wiring_row_live_pg.py` (`test_two_admins_at_once_settle_a_row_once`, `test_a_settle_that_waits_for_a_claim_is_refused`, `test_a_claim_that_waits_for_a_settle_finds_nothing_to_drive`)
 - **WIRE-RETRY-29.** On L2 the reservation-wide allocation check of WIRE-VLAN-4 runs after
   the settle, through the same guarded release, so an allocation another `ACTIVE` or
   `FAILED` row names is kept. It releases only the row's own allocation and those whose

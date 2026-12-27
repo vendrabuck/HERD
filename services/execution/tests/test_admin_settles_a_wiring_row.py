@@ -7,12 +7,16 @@ _settle_stage.py, which the live-Postgres suite runs too.
 """
 
 import asyncio
+import hashlib
+import hmac
+import json
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
+from app.config import settings
 from app.database import Base
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
@@ -269,6 +273,53 @@ async def test_the_token_covers_every_column_but_the_ones_no_check_depends_on(st
     assert columns - covered == {"created_at", "released_at", "claimed_until"}
     token = await stage.token(await stage.layer_row(layer))
     assert len(token) == 64 and int(token, 16)
+
+
+@pytest.mark.parametrize("layer", LAYERS)
+async def test_the_token_is_a_keyed_digest_of_the_row_s_facts(stage, layer):
+    """HMAC-SHA256 under the service's key, with the purpose label first."""
+    rid = await stage.layer_row(layer)
+    row = await stage.read(layer, rid)
+    names = (*wiring_settle._SHARED_FACTS, *wiring_settle._LAYER_FACTS[layer])
+    facts = {"layer": layer} | {name: getattr(row, name) for name in names}
+    canonical = json.dumps(facts, sort_keys=True, default=str).encode()
+    message = b"wiring-settle-token:" + canonical
+    key = settings.secret_key.encode()
+    token = await stage.token(rid)
+    assert token == hmac.new(key, message, hashlib.sha256).hexdigest()
+    assert token != hmac.new(key, canonical, hashlib.sha256).hexdigest()
+    assert token not in {hashlib.sha256(text).hexdigest() for text in (canonical, message)}
+
+
+async def test_two_rows_that_differ_only_in_their_routes_have_different_tokens(stage):
+    """One row read twice, its routes replaced in between: the rest of the answer is equal."""
+    rid = await stage.layer_row("l3")
+    first = (await stage.status_rows())[str(rid)]
+    await stage.write("l3", rid, routes=[{"destination": "10.9.0.0/24", "next_hop": "10.0.0.1"}])
+    second = (await stage.status_rows())[str(rid)]
+    assert first.pop("settle_token") != second.pop("settle_token")
+    assert first == second
+
+
+async def test_a_token_made_under_another_key_is_refused_as_changed(stage):
+    await stage.end()
+    rid = await stage.layer_row("l2")
+    before = await _columns(stage, "l2", rid)
+    with patch.object(settings, "secret_key", "k" * 40):
+        earlier = await stage.token(rid)
+    resp = await stage.settle("l2", rid, token=earlier)
+    assert (resp.status_code, resp.json()["detail"]) == (409, CHANGED)
+    assert await _columns(stage, "l2", rid) == before
+    assert (await stage.settle("l2", rid)).status_code == 200
+
+
+@pytest.mark.parametrize("token", ["0" * 64, "\u00e9" * 64], ids=["ascii", "not_ascii"])
+async def test_a_token_that_is_no_digest_of_the_row_is_refused_as_changed(stage, token):
+    await stage.end()
+    rid = await stage.layer_row("l2")
+    resp = await stage.settle("l2", rid, token=token)
+    assert (resp.status_code, resp.json()["detail"]) == (409, CHANGED)
+    assert (await stage.read("l2", rid)).status == "FAILED"
 
 
 STALE = {

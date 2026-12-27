@@ -26,15 +26,17 @@ releases only the row's own allocation and the confirmed ones.
 
 from __future__ import annotations
 
-import hashlib
+import hmac
 import json
 import logging
 import uuid
 from datetime import datetime, timezone
 
+from herd_common.webhooks import sign_body
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.route_assignment import RouteAssignment
@@ -59,6 +61,9 @@ _LAYER_FACTS = {
     "l3": ("device_id", "routes"),
 }
 _SHARED_FACTS = ("id", "reservation_id", "status", "intended", "attempts", "last_error")
+# The first bytes of the message a settle token is the digest of. Nothing else HERD signs
+# under the same key starts with them.
+TOKEN_PURPOSE = "wiring-settle-token:"
 
 # Every row settled here stores a `last_error` that starts with this, and no other writer
 # writes it: it is how such a row is told from one whose removal HERD drove.
@@ -98,11 +103,14 @@ class SettleRefused(Exception):
 
 
 def settle_token(layer: str, row) -> str:
-    """The SHA-256 of the row as it is read: every column whose change makes the admin's
-    check stale. The status answer sends it and the settle compares it."""
+    """The keyed SHA-256 of the row as it is read, under the key every service holds
+    (AUTH_SECRET_KEY): every column whose change makes the admin's check stale. The status
+    answer sends it and the settle compares it. 64 hex digits: `sign_body`'s without the
+    scheme a webhook's header names."""
     facts = {name: getattr(row, name) for name in _SHARED_FACTS + _LAYER_FACTS[layer]}
     canonical = json.dumps({"layer": layer, **facts}, sort_keys=True, default=str)
-    return hashlib.sha256(canonical.encode()).hexdigest()
+    signed = sign_body(f"{TOKEN_PURPOSE}{canonical}".encode(), settings.secret_key)
+    return signed.removeprefix("sha256=")
 
 
 def is_settled_by_hand(row) -> bool:
@@ -187,7 +195,8 @@ def _judge(layer: str, row, token: str) -> bool:
         raise SettleRefused(409, NOT_FAILED)
     if claim_is_live(row.claimed_until):
         raise SettleRefused(409, CLAIMED)
-    if settle_token(layer, row) != token:
+    # As bytes: compare_digest raises on a str that is not ASCII.
+    if not hmac.compare_digest(settle_token(layer, row).encode(), token.encode()):
         raise SettleRefused(409, CHANGED)
     return True
 
