@@ -222,8 +222,11 @@ def _pending_apply_from_side_effects(dispatcher: ToolDispatcher) -> PendingApply
 
     None too when the most recent job's id is not known, because inventory stored the
     job and its answer could not be read (issue #2249): the dialog polls the job by its
-    id, and an earlier job of the turn is not the one just scheduled.
+    id, and an earlier job of the turn is not the one just scheduled. For the same reason
+    None when a later schedule call's outcome is not known (issue #2265).
     """
+    if _last_schedule_is_unknown(dispatcher):
+        return None
     for entry in reversed(dispatcher.side_effects):
         if entry.get("kind") == "scheduled_apply":
             if entry["job_id"] is None:
@@ -236,6 +239,19 @@ def _pending_apply_from_side_effects(dispatcher: ToolDispatcher) -> PendingApply
                 scheduled_for=entry["scheduled_for"],
             )
     return None
+
+
+def _last_schedule_is_unknown(dispatcher: ToolDispatcher) -> bool:
+    """Whether the turn's last schedule_config_apply call that scheduled a job, or may
+    have, is one whose outcome is not known, by the order the calls started. A call that
+    failed scheduled nothing and is passed over."""
+    for record in reversed(dispatcher.call_log):
+        if record.name == "schedule_config_apply":
+            if record.outcome_unknown:
+                return True
+            if record.error is None:
+                return False
+    return False
 
 
 def _tool_call_summaries(call_log) -> list[ToolCallSummary]:
@@ -759,9 +775,24 @@ async def reservation_assistant_stream(
                             turn = ev.result
 
                     if turn is None:
-                        # No assistant reply assembled (stream ended without a done event):
-                        # wedge-bug fix, same as the buffered endpoint. Roll back the
-                        # flushed user turn so it does not persist without a reply and
+                        # No assistant reply assembled (stream ended without a done event).
+                        # A write that landed, or may have, keeps the turn as in the
+                        # failure branches below.
+                        incomplete_response = await _finalize_incomplete_turn(
+                            db=db,
+                            conversation=conversation,
+                            dispatcher=dispatcher,
+                            segments=partial_segments,
+                            usage=partial_usage,
+                            user_id=user_id,
+                            question=body.question,
+                            reason=INCOMPLETE_REASON_AI_ERROR,
+                        )
+                        if incomplete_response is not None:
+                            yield _sse("done", incomplete_response.model_dump(mode="json"))
+                            return
+                        # Otherwise the wedge-bug fix, same as the buffered endpoint: roll
+                        # back the flushed user turn so it does not persist without a reply and
                         # wedge the next turn's role alternation.
                         await db.rollback()
                         await usage_repo.record_failed_usage(db, user_id, partial_usage)

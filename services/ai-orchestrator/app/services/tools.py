@@ -43,7 +43,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Collection
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -183,6 +183,10 @@ WRITE_OUTCOME_UNKNOWN_ERROR = (
     "{what}. Do not repeat the call: tell the user to look under {where} on the device's "
     "page first"
 )
+# The error of a call the turn's end cut off (AI-TURN-2), and the {cause} of a write whose
+# request was in flight then (AI-WRITE-7).
+CALL_CUT_OFF_ERROR = "the turn ended before this call finished"
+WRITE_CUT_OFF_CAUSE = "the turn ended before it answered"
 WRITE_SUBJECTS = {
     "propose_config_change": (
         "the configuration version was stored",
@@ -205,10 +209,18 @@ class ToolError(Exception):
 
 @dataclass
 class ToolCallRecord:
+    """One attempted call. ToolDispatcher.dispatch logs it when the call starts, so a call
+    the turn's end cuts off is listed too, and fills it in when the call ends."""
+
     name: str
     arguments_summary: str
     duration_ms: int
     error: str | None = None
+    # When the call started, by time.monotonic, while it runs; None once it has ended.
+    started: float | None = None
+    # A write whose request was sent, or may have been sent, and whose outcome is not known
+    # (AI-WRITE-7). Only _write_answer sets it.
+    outcome_unknown: bool = False
 
 
 # --- Tool definitions in Anthropic tool-use format ---
@@ -1034,11 +1046,6 @@ class ToolDispatcher:
         # surfaces it as `pending_apply` on the response so the frontend can
         # render the confirmation modal.
         self.side_effects: list[dict[str, Any]] = []
-        # The write tools whose one POST was sent, or may have been sent, and whose
-        # outcome is not known (issue #2265, AI-WRITE-7), one name a call. _write_answer
-        # holds a call here from before its POST until the outcome is known, so a call
-        # is never in both lists. The route keeps a failed turn for either.
-        self.unknown_writes: list[str] = []
 
     async def aclose(self) -> None:
         if self._owned_client:
@@ -1048,7 +1055,18 @@ class ToolDispatcher:
         return self
 
     async def __aexit__(self, *_exc: Any) -> None:
+        # A cancelled call can still be closing its connection when the turn is reported.
+        for record in self.call_log:
+            if record.started is not None:
+                record.duration_ms = _ms_since(record.started)
         await self.aclose()
+
+    @property
+    def unknown_writes(self) -> list[str]:
+        """The tool of each write whose outcome is not known (issue #2265, AI-WRITE-7), one
+        name a call, in the order the calls started. None of these calls is in
+        side_effects. The route keeps a failed turn for either."""
+        return [record.name for record in self.call_log if record.outcome_unknown]
 
     @property
     def _auth_headers(self) -> dict[str, str]:
@@ -1076,8 +1094,8 @@ class ToolDispatcher:
         outside the reservation's device list is refused here too, before the
         handler runs (_enforce_device_scope, issue #1054). The
         ToolError flows through the except branch into an is_error result the
-        model can recover from; the finally block records all attempts (success,
-        error, write-gate rejection) in call_log so the route can surface the
+        model can recover from. Every attempt (success, error, write-gate
+        rejection) is put in call_log as it starts, so the route can surface the
         full attempt history in conversation metadata and usage logs.
 
         A caller that awaits several dispatch() calls concurrently via
@@ -1085,13 +1103,14 @@ class ToolDispatcher:
         coroutine cancelled mid-handler if a SIBLING call is still running when
         the whole gather is cancelled (e.g. the assistant route's overall
         deadline). asyncio.CancelledError is a BaseException, so it passes
-        through every except clause here untouched, still runs the finally
-        block (call_log gets an entry), and re-raises out of dispatch() and out
-        of the gather: the caller's per-iteration bookkeeping after that gather
-        call (appending a TurnSegment) never runs, even though a call that
-        landed before the cancellation (its side effect already recorded) is
-        real. A write whose POST was in flight stays in unknown_writes, where it was
-        put before the POST was awaited. See
+        through every except clause here untouched, leaves the call's record with
+        the error it started with (CALL_CUT_OFF_ERROR, or that a write's outcome is
+        not known), and re-raises out of dispatch() and out of the gather, which
+        does not wait for a sibling still closing its connection: the caller's
+        per-iteration bookkeeping after that gather call (appending a TurnSegment)
+        never runs, even though a call that landed before the cancellation (its side
+        effect already recorded) is real. A write whose POST was in flight stays in
+        unknown_writes: its record was marked before the POST was awaited. See
         answer_reservation_question_with_tools's gather call and
         reservation_assistant.py's _finalize_incomplete_turn for how the route
         surfaces that gap rather than silently losing it.
@@ -1101,6 +1120,15 @@ class ToolDispatcher:
         content: Any
         # Issue #1914 (AI-TOOL-14): measured once, before anything reads the input.
         too_deep = tool_input_too_deep(tool_input)
+        record = ToolCallRecord(
+            name=tool_name,
+            # A deep input is summarized as nothing: its text is not walked.
+            arguments_summary="" if too_deep else _summarise_args(tool_input),
+            duration_ms=0,
+            error=CALL_CUT_OFF_ERROR,
+            started=started,
+        )
+        self.call_log.append(record)
         try:
             if tool_name in WRITE_TOOL_NAMES and not settings.ai_write_tools_enabled:
                 raise ToolError("write tools are disabled")
@@ -1112,7 +1140,9 @@ class ToolDispatcher:
             if too_deep:
                 raise ToolError(tool_input_too_deep_refusal(tool_name))
             await self._enforce_device_scope(tool_name, tool_input)
-            content = await handler(tool_input)
+            # A write tool marks its own record while its outcome is not known.
+            own = (record,) if tool_name in WRITE_TOOL_NAMES else ()
+            content = await handler(tool_input, *own)
         except ToolError as exc:
             error = str(exc)
             content = {"is_error": True, "message": error}
@@ -1134,16 +1164,9 @@ class ToolDispatcher:
             _log_tool_failure(tool_name, exc)
             content = {"is_error": True, "message": error}
         finally:
-            duration_ms = int((time.monotonic() - started) * 1000)
-            self.call_log.append(
-                ToolCallRecord(
-                    name=tool_name,
-                    # A deep input is summarized as nothing: its text is not walked.
-                    arguments_summary="" if too_deep else _summarise_args(tool_input),
-                    duration_ms=duration_ms,
-                    error=error,
-                )
-            )
+            record.duration_ms, record.started = _ms_since(started), None
+        # Not reached by a cancelled call, which keeps the error it started with.
+        record.error = error
 
         # Issue #2088 (AI-TOOL-15): before the cut, so an image never costs a
         # record the fields after it.
@@ -1783,7 +1806,9 @@ class ToolDispatcher:
 
     # --- Write tools (iter 3, gated by settings.ai_write_tools_enabled) ---
 
-    async def _tool_propose_config_change(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def _tool_propose_config_change(
+        self, args: dict[str, Any], record: ToolCallRecord
+    ) -> dict[str, Any]:
         device_id = _require_uuid(args, "device_id")
         payload = args.get("config_payload") or {}
         if not isinstance(payload, dict):
@@ -1809,13 +1834,14 @@ class ToolDispatcher:
 
         url = f"{settings.inventory_service_url.rstrip('/')}/devices/{device_id}/config-versions"
         resp = await _write_answer(
-            "propose_config_change",
-            self._http.post(
+            self._http,
+            self._http.build_request(
+                "POST",
                 url,
                 json={"config": payload, "description": description},
                 headers=self._auth_headers,
             ),
-            self.unknown_writes,
+            record,
         )
         if resp.status_code == 403:
             raise ToolError(
@@ -1863,7 +1889,9 @@ class ToolDispatcher:
             result |= {"answer_unreadable": unread, "note": VERSION_STORED_UNREAD_NOTE}
         return result
 
-    async def _tool_schedule_config_apply(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def _tool_schedule_config_apply(
+        self, args: dict[str, Any], record: ToolCallRecord
+    ) -> dict[str, Any]:
         device_id = _require_uuid(args, "device_id")
         version_id = _require_uuid(args, "version_id")
         delay_seconds = int(args.get("delay_seconds", 30))
@@ -1892,9 +1920,9 @@ class ToolDispatcher:
             "reservation_id": str(self._reservation_id),
         }
         resp = await _write_answer(
-            "schedule_config_apply",
-            self._http.post(url, json=body, headers=self._auth_headers),
-            self.unknown_writes,
+            self._http,
+            self._http.build_request("POST", url, json=body, headers=self._auth_headers),
+            record,
         )
         if resp.status_code in (403, 409, 422):
             # A 409 driver_cannot_configure detail (issue #839) is a structured
@@ -2106,41 +2134,39 @@ def _write_outcome_unknown(tool_name: str, cause: str) -> str:
 
 
 async def _write_answer(
-    tool_name: str, request: Awaitable[httpx.Response], unknown_writes: list[str]
+    client: httpx.AsyncClient, request: httpx.Request, record: ToolCallRecord
 ) -> httpx.Response:
-    """Inventory's answer to a write tool's one write, `request` being its POST.
+    """Inventory's answer to a write tool's one write, `request`, which its caller has
+    already built: a payload or a URL no request can be made of raises before this.
 
     A failure that says nothing of whether inventory took the write is the fixed
-    WRITE_OUTCOME_UNKNOWN_ERROR, not a failed write (AI-WRITE-5): a transport error
-    after the request may have been sent, and a 5xx other than a 503, which is how
-    inventory refuses before it writes. A request that was never sent raises its own
-    httpx error, as any other call does.
+    WRITE_OUTCOME_UNKNOWN_ERROR, not a failed write (AI-WRITE-5): a 5xx other than a 503,
+    which is how inventory refuses before it writes, and every exception of any class but
+    PUSH_NOT_SENT_ERRORS, which raise as they do from any other call. The client does not
+    turn every failure into its own error: a broken TLS record of the answer is a raw
+    `ssl.SSLError`.
 
-    `unknown_writes` holds the tool's name from before the POST is awaited until its
-    outcome is known (issue #2265, AI-WRITE-7), so a call whose outcome stays unknown is
-    in it without anything having to run after the failure. A call the turn's deadline
-    cancels in flight is the case that needs this: the client closes its connection
-    first, and by the time the cancellation comes out of the await here the route may
-    already have read the list."""
-    unknown_writes.append(tool_name)
+    The call's `record` is marked from before the request is sent until the outcome is
+    known (issue #2265, AI-WRITE-7), so a call whose outcome stays unknown is marked
+    without anything having to run after the failure. A call the turn's deadline cancels
+    in flight is the case that needs this: the client closes its connection first, and by
+    the time the cancellation comes out of the await here the route may already have read
+    the record."""
+    record.outcome_unknown = True
+    record.error = _write_outcome_unknown(record.name, WRITE_CUT_OFF_CAUSE)
     try:
-        resp = await request
+        resp = await client.send(request)
     except PUSH_NOT_SENT_ERRORS:
-        unknown_writes.remove(tool_name)
+        record.outcome_unknown = False
         raise
-    except httpx.HTTPError as exc:
-        _log_tool_failure(tool_name, exc)
-        raise ToolError(_write_outcome_unknown(tool_name, type(exc).__name__)) from exc
-    except Exception:
-        # Not the client's report of a transport failure: the request could not be
-        # built (a payload that is not JSON, a bad URL), so it was never sent.
-        unknown_writes.remove(tool_name)
-        raise
+    except Exception as exc:
+        _log_tool_failure(record.name, exc)
+        raise ToolError(_write_outcome_unknown(record.name, type(exc).__name__)) from exc
     if resp.status_code >= 500 and resp.status_code != 503:
-        raise ToolError(_write_outcome_unknown(tool_name, f"HTTP {resp.status_code}"))
+        raise ToolError(_write_outcome_unknown(record.name, f"HTTP {resp.status_code}"))
     # Known from here on. No await stands between this and the side effect the caller
-    # records for a 2xx, so a cancellation never finds the call in neither list.
-    unknown_writes.remove(tool_name)
+    # records for a 2xx, so a cancellation never finds the call as neither.
+    record.outcome_unknown = False
     return resp
 
 
@@ -2195,6 +2221,10 @@ def _require_uuid(args: dict[str, Any], key: str) -> uuid.UUID:
         return uuid.UUID(str(raw))
     except (ValueError, TypeError) as exc:
         raise ToolError(f"{key} must be a UUID; got {raw!r}") from exc
+
+
+def _ms_since(started: float) -> int:
+    return int((time.monotonic() - started) * 1000)
 
 
 def _summarise_args(args: dict[str, Any]) -> str:

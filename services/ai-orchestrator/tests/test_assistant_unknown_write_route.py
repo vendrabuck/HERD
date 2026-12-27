@@ -1,5 +1,6 @@
 """An assistant turn that fails, or reaches its deadline, after a write whose outcome is
-not known, through both assistant routes (issue #2265, AI-WRITE-7, AI-TURN-6, AI-TURN-10).
+not known, through both assistant routes (issue #2265, AI-WRITE-7, AI-TURN-2, AI-TURN-3, AI-TURN-6,
+AI-TURN-9, AI-TURN-10, AI-STREAM-4, AI-STREAM-6).
 
 The real loop and the real dispatcher run against a scripted provider (no model is
 called) and the peers of test_tools_peer_answers.py; one test puts inventory behind a real
@@ -24,7 +25,12 @@ from app.routes.reservation_assistant import (
     ASSISTANT_CALL_FAILED_DETAIL,
     get_reservation_seed_dep,
 )
-from app.services.ai_client import INCOMPLETE_AFTER_TOOLS_ANSWER, AIProviderUnavailableError
+from app.services.ai_client import (
+    INCOMPLETE_AFTER_TOOLS_ANSWER,
+    AIProviderUnavailableError,
+    AssistantStatus,
+    get_ai_client,
+)
 from app.services.llm_provider import (
     ProviderResponse,
     StreamDone,
@@ -63,6 +69,21 @@ UNKNOWN_LINE = {
         "before asking for it again"
     ),
 }
+# What the tool panel shows for a call the deadline cut off.
+CUT_OFF = "the turn ended before this call finished"
+WRITE_CUT_OFF = {
+    CREATE: (
+        "inventory did not confirm this propose_config_change call (the turn ended before it "
+        "answered), so it is not known whether the configuration version was stored. Do not "
+        "repeat the call: tell the user to look under Configuration history on the device's "
+        "page first"
+    ),
+    SCHEDULE: (
+        "inventory did not confirm this schedule_config_apply call (the turn ended before it "
+        "answered), so it is not known whether the dry run was scheduled. Do not repeat the "
+        "call: tell the user to look under Scheduled applies on the device's page first"
+    ),
+}
 DEADLINE = "deadline"
 HANG = "hang"
 
@@ -76,6 +97,10 @@ def _unknown_text(*tools: str) -> str:
             *(UNKNOWN_LINE[tool] for tool in tools),
         ]
     )
+
+
+def _calls(body: dict) -> list[tuple[str, str | None]]:
+    return [(call["name"], call["error"]) for call in body["tool_calls"]]
 
 
 class _Clock:
@@ -166,6 +191,17 @@ class _Script:
         yield StreamDone(response=await self.call(**kwargs))
 
 
+class _NoResult:
+    """The streamed loop, ending with no result after one call of `tool`."""
+
+    def __init__(self, tool: str) -> None:
+        self.tool = tool
+
+    async def answer_reservation_question_streaming(self, *, dispatcher, **_kwargs):
+        yield AssistantStatus(message="running tools", tools=[self.tool])
+        await dispatcher.dispatch(self.tool, dict(CALLS[self.tool]))
+
+
 @pytest.fixture(autouse=True)
 async def _tables():
     async with engine.begin() as conn:
@@ -207,7 +243,10 @@ def turn(monkeypatch, clock):
 
         if peers is not None:
             monkeypatch.setattr(ToolDispatcher, "__init__", init)
-        _use(script)
+        if isinstance(script, _Script):
+            _use(script)
+        else:
+            app.dependency_overrides[get_ai_client] = lambda: script
         question = {"question": "rename it"}
         if conversation_id is not None:
             question["conversation_id"] = conversation_id
@@ -315,6 +354,7 @@ async def test_a_write_the_deadline_cancels_in_flight_is_named(turn, clock, path
     stored = await _assert_kept(turn, path, body, _unknown_text(tool), "timeout")
     # The cancelled iteration is not stored: nothing but the closing text tells of it.
     assert [role for role, _ in stored] == [MessageRole.USER, MessageRole.ASSISTANT]
+    assert _calls(body) == [(tool, WRITE_CUT_OFF[tool])]
     assert body["pending_apply"] is None
     assert peers.writes == [WRITE_OF[tool]]
 
@@ -323,12 +363,13 @@ async def test_a_write_the_deadline_cancels_in_flight_is_named(turn, clock, path
 @BOTH_WRITES
 async def test_a_cancelled_write_that_closes_after_its_sibling_is_named(turn, clock, path, tool):
     """The gather ends with the first call that is cancelled, a read here, while the
-    write's connection is still closing: the route reads the outcome before the write's
-    own code runs again."""
+    write's connection is still closing: the route reads the outcome, and lists the call,
+    before the write's own code runs again."""
     peers = _Inventory(clock, ports=[HANG], **{WRITE_OF[tool]: [HANG]})
     code, body = await turn(path, _Script(["get_device_ports", tool]), peers)
     assert code == 200, body
     await _assert_kept(turn, path, body, _unknown_text(tool), "timeout")
+    assert _calls(body) == [("get_device_ports", CUT_OFF), (tool, WRITE_CUT_OFF[tool])]
     assert "ports" in peers.seen and peers.writes == [WRITE_OF[tool]]
 
 
@@ -337,8 +378,8 @@ async def test_a_cancelled_write_that_closes_after_its_sibling_is_named(turn, cl
 async def test_the_same_tool_landed_once_and_unknown_once_is_under_each_heading_once(
     turn, clock, path, tool
 ):
-    """The first call of the reply lands and the second waits when the deadline passes.
-    Only the one that landed is a job the dialog can open."""
+    """The first call of the reply lands and the second waits when the deadline passes. The
+    job that landed is not the last one asked for, so no dialog opens for it."""
     peers = _Inventory(clock, **{WRITE_OF[tool]: [None, HANG]})
     code, body = await turn(path, _Script([tool, tool]), peers)
     assert code == 200, body
@@ -354,8 +395,95 @@ async def test_the_same_tool_landed_once_and_unknown_once_is_under_each_heading_
         ]
     )
     await _assert_kept(turn, path, body, text, "timeout")
+    assert _calls(body) == [(tool, None), (tool, WRITE_CUT_OFF[tool])]
+    assert body["pending_apply"] is None
+
+
+@BOTH_ROUTES
+@BOTH_WRITES
+async def test_two_cancelled_writes_of_one_tool_are_two_lines(turn, clock, path, tool):
+    peers = _Inventory(clock, **{WRITE_OF[tool]: [HANG, HANG]})
+    code, body = await turn(path, _Script([tool, tool]), peers)
+    assert code == 200, body
+    await _assert_kept(turn, path, body, _unknown_text(tool, tool), "timeout")
+    assert _calls(body) == [(tool, WRITE_CUT_OFF[tool])] * 2
+
+
+@BOTH_ROUTES
+@pytest.mark.parametrize("end", [RuntimeError("later"), None], ids=["fails", "finishes"])
+@pytest.mark.parametrize(
+    "answers,job",
+    [
+        ([None, httpx.ReadTimeout], None),
+        ([httpx.ReadTimeout, None], JOB),
+        ([None, httpx.ConnectError], JOB),
+    ],
+    ids=["landed-then-unknown", "unknown-then-landed", "landed-then-not-sent"],
+)
+async def test_the_dialog_opens_for_the_last_job_or_not_at_all(
+    turn, clock, path, end, answers, job
+):
+    """AI-TURN-3: a job that landed does not stand in for a later one that may exist; an
+    earlier one that may exist, or a later one that does not, takes nothing from it. The
+    rule holds for a turn that finishes too."""
+    peers = _Inventory(clock, schedule=answers)
+    code, body = await turn(path, _Script([SCHEDULE], [SCHEDULE], end=end), peers)
+    assert code == 200, body
+    assert body["incomplete"] == (None if end is None else "ai_error")
     pending = body["pending_apply"]
-    assert (pending and pending["job_id"]) == (JOB if tool == SCHEDULE else None)
+    assert (pending and pending["job_id"]) == job
+
+
+@BOTH_ROUTES
+async def test_a_later_job_that_lands_beside_a_cancelled_one_opens_the_dialog(turn, clock, path):
+    """Two calls of one reply: the order is the one they were asked in."""
+    peers = _Inventory(clock, schedule=[HANG, None])
+    code, body = await turn(path, _Script([SCHEDULE, SCHEDULE]), peers)
+    assert code == 200, body
+    assert _calls(body) == [(SCHEDULE, WRITE_CUT_OFF[SCHEDULE]), (SCHEDULE, None)]
+    assert body["pending_apply"]["job_id"] == JOB
+
+
+@BOTH_ROUTES
+async def test_an_unnamed_exception_after_a_write_nobody_confirmed_keeps_the_turn(
+    turn, clock, monkeypatch, caplog, path
+):
+    """AI-TURN-9, AI-STREAM-6: an exception of the loop's own, not the provider's, which
+    the client would turn into an AIError."""
+    real_dispatch = ToolDispatcher.dispatch
+
+    async def dispatch(self, tool_name, tool_input):
+        if tool_name == "get_device":
+            raise ZeroDivisionError(MARKER)
+        return await real_dispatch(self, tool_name, tool_input)
+
+    monkeypatch.setattr(ToolDispatcher, "dispatch", dispatch)
+    peers = _Inventory(clock, create=[httpx.ReadTimeout])
+    code, body = await turn(path, _Script([CREATE], ["get_device"]), peers)
+    assert code == 200, body
+    (record,) = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert record.exc_info[0] is ZeroDivisionError
+    await _assert_kept(turn, path, body, _unknown_text(CREATE), "ai_error")
+
+
+@BOTH_WRITES
+@pytest.mark.parametrize("answer", [None, httpx.ReadTimeout, httpx.ConnectError])
+async def test_a_stream_with_no_result_keeps_a_turn_whose_write_may_have_landed(
+    turn, clock, tool, answer
+):
+    """AI-STREAM-4: the loop always yields a result or raises, so a stand-in ends here."""
+    path = "assistant/stream"
+    peers = _Inventory(clock, **{WRITE_OF[tool]: [answer]})
+    code, body = await turn(path, _NoResult(tool), peers)
+    assert peers.writes == [WRITE_OF[tool]]
+    if answer is httpx.ConnectError:
+        assert body == {"detail": "Assistant produced no answer"}
+        assert await _rows(AssistantConversation) == await _rows(AssistantMessage) == 0
+        return
+    landed = f"{INCOMPLETE_AFTER_TOOLS_ANSWER}\n\nActions that landed before the failure:\n- {tool}"
+    assert code == 200, body
+    text = landed if answer is None else _unknown_text(tool)
+    await _assert_kept(turn, path, body, text, "ai_error")
 
 
 @BOTH_ROUTES
@@ -391,7 +519,10 @@ async def test_a_write_cancelled_on_a_real_connection_is_named(
 ):
     """The real client on a real socket: the server takes the whole request and never
     answers it, and the deadline then cancels the read of the answer."""
-    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    # The dispatcher's own client reads the environment: no proxy may stand in between.
+    for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
     peers = _Inventory(clock)
     closed = asyncio.Event()
 
@@ -427,5 +558,6 @@ async def test_a_write_cancelled_on_a_real_connection_is_named(
         code, body = await turn(path, _Script([tool]))
         assert code == 200, body
         await _assert_kept(turn, path, body, _unknown_text(tool), "timeout")
+        assert _calls(body) == [(tool, WRITE_CUT_OFF[tool])]
         await asyncio.wait_for(closed.wait(), 10)
     assert peers.writes == [WRITE_OF[tool]]

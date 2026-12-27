@@ -10,6 +10,8 @@ text holds MARKER, and no tool result, call record, or log line may hold it.
 
 import asyncio
 import json
+import ssl
+import time
 import uuid
 
 import httpx
@@ -780,6 +782,11 @@ def test_every_write_tool_has_its_outcome_words_and_its_cases():
         (httpx.WriteTimeout, "WriteTimeout"),
         (httpx.ReadError, "ReadError"),
         (httpx.RemoteProtocolError, "RemoteProtocolError"),
+        (httpx.LocalProtocolError, "LocalProtocolError"),
+        (httpx.WriteError, "WriteError"),
+        (httpx.CloseError, "CloseError"),
+        (httpx.ProxyError, "ProxyError"),
+        (httpx.DecodingError, "DecodingError"),
         (500, "HTTP 500"),
         (502, "HTTP 502"),
         (504, "HTTP 504"),
@@ -810,6 +817,7 @@ async def test_a_write_nobody_confirmed_is_said_to_be_unknown(tool, write, answe
         (httpx.ConnectError, "upstream service unreachable (ConnectError)"),
         (httpx.ConnectTimeout, "upstream service unreachable (ConnectTimeout)"),
         (httpx.PoolTimeout, "upstream service unreachable (PoolTimeout)"),
+        (httpx.UnsupportedProtocol, "upstream service unreachable (UnsupportedProtocol)"),
         (503, "upstream service answered HTTP 503"),
         (404, "upstream service answered HTTP 404"),
     ],
@@ -835,14 +843,103 @@ async def test_an_answered_write_is_not_one_of_unknown_outcome(tool, write, stat
     assert dispatcher.unknown_writes == []
 
 
-async def test_a_payload_that_is_not_json_was_never_sent():
-    """AI-WRITE-7: the client cannot build the request, so nothing reached inventory."""
+@pytest.mark.parametrize("error", [ssl.SSLError, RuntimeError, OSError])
+@pytest.mark.parametrize("tool,write", WRITE_CALLS)
+async def test_a_send_that_fails_with_any_other_exception_is_unknown_too(tool, write, error):
+    """AI-WRITE-5, AI-WRITE-7: the client passes some failures on as they are, a broken TLS
+    record of the answer among them, and inventory may have the request by then."""
     peers = Peers()
-    payload = {"vlan": float("nan")}
-    result, dispatcher = await _call(peers, "propose_config_change", config_payload=payload)
-    assert result["content"] == {"is_error": True, "message": "tool failed (ValueError)"}
+
+    def inventory(request: httpx.Request) -> httpx.Response:
+        answer = peers(request)
+        if _read_of(request) == write:
+            raise error(MARKER)
+        return answer
+
+    result, dispatcher = await _call(inventory, tool)
+    what, _ = tools.WRITE_SUBJECTS[tool]
+    assert result["content"]["message"].startswith(
+        f"inventory did not confirm this {tool} call ({error.__name__}), "
+        f"so it is not known whether {what}."
+    )
+    assert peers.writes == [write]
+    assert (dispatcher.side_effects, dispatcher.unknown_writes) == ([], [tool])
+
+
+@pytest.mark.parametrize(
+    "tool,url,changed,cause",
+    [
+        (
+            "propose_config_change",
+            "http://inventory",
+            {"config_payload": {"vlan": float("nan")}},
+            "ValueError",
+        ),
+        ("schedule_config_apply", "http://inventory:port", {}, "InvalidURL"),
+    ],
+    ids=["payload", "url"],
+)
+async def test_a_request_that_cannot_be_built_was_never_sent(
+    monkeypatch, tool, url, changed, cause
+):
+    """AI-WRITE-7: it is built before the call counts as one that may have been sent."""
+    monkeypatch.setattr(settings, "inventory_service_url", url)
+    peers = Peers()
+    result, dispatcher = await _call(peers, tool, **changed)
+    assert result["content"] == {"is_error": True, "message": f"tool failed ({cause})"}
     assert peers.writes == []
     assert (dispatcher.side_effects, dispatcher.unknown_writes) == ([], [])
+
+
+@pytest.mark.parametrize("tool,write", WRITE_CALLS)
+@pytest.mark.parametrize("lands", [0, 1])
+async def test_a_write_that_lands_leaves_another_of_its_tool_unknown(tool, write, lands):
+    """AI-WRITE-7: two calls of one tool are in flight together; one lands, and only then
+    does the other lose its answer."""
+    peers, sent, landed = Peers(), [], asyncio.Event()
+    both, held_together = asyncio.Event(), []
+
+    async def inventory(request: httpx.Request) -> httpx.Response:
+        answer = peers(request)
+        if _read_of(request) != write:
+            return answer
+        turn = len(sent)
+        sent.append(turn)
+        if len(sent) == 2:
+            held_together.extend(dispatcher.unknown_writes)
+            both.set()
+        await both.wait()
+        if turn == lands:
+            return answer
+        await landed.wait()
+        raise httpx.ReadTimeout(MARKER, request=request)
+
+    async with ToolDispatcher(
+        token="t",
+        reservation_id=uuid.UUID(RESERVATION),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(inventory)),
+    ) as dispatcher:
+        calls = [
+            asyncio.create_task(dispatcher.dispatch(tool, dict(CALLS[tool]))) for _ in range(2)
+        ]
+        await calls[lands]
+        while_other_waits = list(dispatcher.unknown_writes)
+        landed.set()
+        await asyncio.gather(*calls)
+    assert held_together == [tool, tool]
+    assert while_other_waits == dispatcher.unknown_writes == [tool]
+    assert [effect["tool"] for effect in dispatcher.side_effects] == [tool]
+    assert [r.outcome_unknown for r in dispatcher.call_log] == [lands == 1, lands == 0]
+
+
+async def test_a_call_still_closing_is_listed_with_the_time_it_has_taken():
+    """AI-TURN-2: its own code has not run again when the turn is reported."""
+    running = tools.ToolCallRecord("get_device", "", 0, started=time.monotonic() - 5)
+    ended = tools.ToolCallRecord("get_device", "", 7)
+    async with ToolDispatcher(token="t", reservation_id=uuid.UUID(RESERVATION)) as dispatcher:
+        dispatcher.call_log.extend([running, ended])
+    assert 5000 <= running.duration_ms < 60_000
+    assert ended.duration_ms == 7
 
 
 @pytest.mark.parametrize("tool,write", WRITE_CALLS)
