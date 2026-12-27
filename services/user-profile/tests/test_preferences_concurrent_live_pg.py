@@ -1,5 +1,5 @@
 """Postgres-live proof that writes of one user's preferences at the same moment take
-turns (issue #2271, OPS-PREF-3).
+turns (issues #2271 and #2385, OPS-PREF-3, OPS-PREF-17).
 
 A PATCH stores what it read plus what it was sent. Without a row lock two of them read
 the same row and the later commit drops the earlier one's change; SQLite, which the unit
@@ -122,6 +122,13 @@ def _change(field: str, value: str) -> tuple[str, dict]:
     }
 
 
+def _switch(group: str, name: str, value: bool) -> tuple[str, dict]:
+    """What notifications sends for a save of one switch, every default beside it."""
+    defaults = {"channels": {"in_app": True, "email": False}, "events": {"a": True, "b": True}}
+    changed = {group: {name: value}}
+    return "PATCH", {"notification_switches": {"changed": changed, "defaults": defaults}}
+
+
 async def test_patches_at_once_each_keep_what_the_others_changed(live):
     await live.put("/preferences", json={"saved_filters": {"inventory": {"search": "r"}}})
     answers = await live.queued(
@@ -165,3 +172,32 @@ async def test_first_writes_at_once_converge_on_one_row(live):
     answers = await live.queued(*(("PATCH", {"page_sizes": {f"p{n}": 10}}) for n in range(6)))
     assert [answer.status_code for answer in answers] == [200] * 6
     assert (await live.stored()).page_sizes == {f"p{n}": 10 for n in range(6)}
+
+
+@pytest.mark.parametrize("stored", [False, True], ids=["first-saves", "over-a-row"])
+async def test_saves_of_notification_switches_at_once_all_land(live, stored):
+    """Two channels and two events, each saved alone; over a row, each back to its default."""
+    if stored:
+        off = {"channels": {"in_app": False, "email": True}, "events": {"a": False, "b": False}}
+        await live.put("/preferences", json={"extras": {"notifications": off, "other": 1}})
+    answers = await live.queued(
+        _switch("channels", "in_app", stored),
+        _switch("channels", "email", not stored),
+        _switch("events", "a", stored),
+        _switch("events", "b", stored),
+    )
+    assert [answer.status_code for answer in answers] == [200] * 4
+    assert (await live.stored()).extras == {
+        "notifications": {
+            "channels": {"in_app": stored, "email": not stored},
+            "events": {"a": stored, "b": stored},
+        },
+        **({"other": 1} if stored else {}),
+    }
+
+
+async def test_of_two_saves_of_one_switch_at_once_the_later_stands(live):
+    await live.put("/preferences", json={"extras": {"other": 1}})
+    answers = await live.queued(_switch("events", "a", False), _switch("events", "a", True))
+    assert [answer.status_code for answer in answers] == [200, 200]
+    assert (await live.stored()).extras["notifications"]["events"] == {"a": True, "b": True}

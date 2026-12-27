@@ -125,7 +125,12 @@ export function useBulkAddMembers() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: bulkAddMembers,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["groups"] }),
+    // Whatever the outcome, the group is read again, and after a refusal the
+    // users the page offers are too, so one deleted meanwhile is not offered
+    // again (issue #2333). Neither read is returned, so the caller hears the
+    // outcome without waiting for it (issue #1799).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["groups"] }),
+    onError: () => readAgainWithoutWaiting(queryClient, { queryKey: ["adminUsers"] }),
   });
 }
 
