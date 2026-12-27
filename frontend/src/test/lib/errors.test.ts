@@ -294,9 +294,6 @@ describe("topologyMixedTypesDetail (#1038)", () => {
   });
 });
 
-// Issue #1406: a structured narrower checks every field its type names, list
-// entries included, so a renderer can never be handed an object where it
-// expects text.
 describe("dailyAiLimitText (issue #2338)", () => {
   const resetAt = "2030-01-08T00:00:00+00:00";
   it.each([
@@ -316,6 +313,9 @@ describe("dailyAiLimitText (issue #2338)", () => {
   });
 });
 
+// Issue #1406: a structured narrower checks every field its type names, list
+// entries included, so a renderer can never be handed an object where it
+// expects text.
 describe("the shared field checks (issue #1406)", () => {
   it("hasFields wants a plain object whose named fields pass", () => {
     const fields = { a: isString, b: isOptionalString };
