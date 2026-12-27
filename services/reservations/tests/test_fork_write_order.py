@@ -65,6 +65,7 @@ async def test_the_order_is_passed_on_and_the_wait_outlasts_the_time_the_write_h
     body = json.loads(sent.content)
     assert body["write_order"] == ORDER
     apply_by = datetime.fromisoformat(body["apply_by"])
+    assert apply_by.tzinfo is not None  # cabling answers 422 to a time with no zone
     seconds = WRITES[write][3]
     assert before.timestamp() + seconds <= apply_by.timestamp() <= after.timestamp() + seconds
     # Every phase of the request is bounded alone, and each may be the one that runs out.

@@ -1775,6 +1775,7 @@ describe("the newest canvas of this page stays, whatever order its writes are st
     ["a gateway's 502", async () => new HttpResponse("Bad Gateway", { status: 502 }), MAY_BE_STORED],
     ["a gateway's 504", async () => new HttpResponse("", { status: 504 }), MAY_BE_STORED],
     ["a 503 in words", timedOut, MAY_BE_STORED],
+    ["a 503 of an object that names no error", refusal(503, { message: "Unavailable" }), MAY_BE_STORED],
     [
       "a 503 that says nothing was stored",
       refusal(503, { error: "fork_write_expired", message: "Too late, nothing was stored." }),

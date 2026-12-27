@@ -35,7 +35,7 @@ from app.services import fork_save_service, fork_write_order, version_service
 from app.services.fork_write_order import FORK_CANVAS_SUPERSEDED_DETAIL, FORK_WRITE_EXPIRED_DETAIL
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -331,8 +331,16 @@ async def test_a_save_that_tries_again_holds_the_row_before_its_mark(fork, sessi
     assert (await fork.write("draft", 1)).status_code == 200
     monkeypatch.setattr(version_service, "commit_in_time", lose_the_first)
     monkeypatch.setattr(fork_save_service, "take_turn", turn)
+    sent: list[str] = []
+    engine = sessions.kw["bind"].sync_engine
+    event.listen(engine, "before_cursor_execute", lambda *args: sent.append(args[2]))
     save = asyncio.create_task(fork.write("save", 5))
     await gate.is_reached()
+    # Said by a statement of its own, and not left to the write of the canvas, which takes
+    # the lock too only for as long as the session flushes it before the mark.
+    marks = [i for i, sql in enumerate(sent) if sql.startswith("INSERT INTO fork_canvas_marks")]
+    locks = [i for i, sql in enumerate(sent) if sql.rstrip().endswith("FOR UPDATE")]
+    assert len(marks) == 2 and marks[0] < locks[-1] < marks[1], sent
     draft = asyncio.create_task(fork.write("draft", 6))
     await _waiting_on_a_lock(sessions)
     gate.open.set()

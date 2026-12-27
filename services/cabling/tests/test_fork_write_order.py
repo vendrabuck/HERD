@@ -23,9 +23,11 @@ from app.services.fork_write_order import (
     FORK_WRITE_EXPIRED_DETAIL,
     MAX_MARKS_PER_FORK,
 )
+from fastapi import HTTPException
 from herd_common.fork_write_order import MAX_CANVAS_NUMBER
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from tests.test_fork_versions import (  # noqa: F401
     TestSessionLocal,
@@ -267,6 +269,33 @@ async def test_a_save_that_tries_again_is_compared_again(fork, monkeypatch, newe
         assert (await fork.x(), await fork.marks(), len(tries)) == (5, {SESSION: 5}, 2)
 
 
+async def test_the_second_try_of_a_save_is_held_to_its_time_too(fork, monkeypatch, clock):
+    """In time when it took the row lock again, late when it is ready to commit."""
+    real_commit, real_claims = version_service.commit_in_time, fork_save_service.lock_port_claims
+    tries = []
+
+    async def lose_the_first(db, apply_by):
+        tries.append(1)
+        if len(tries) == 1:
+            await db.rollback()
+            async with TestSessionLocal() as other:
+                other.add(ForkVersion(fork_id=fork.id, version_number=2))
+                await other.commit()
+            raise IntegrityError("version number taken", None, Exception())
+        await real_commit(db, apply_by)
+
+    async def slow_the_second_time(*args, **kwargs):
+        if tries:
+            clock.now += timedelta(seconds=21)
+        return await real_claims(*args, **kwargs)
+
+    monkeypatch.setattr(version_service, "commit_in_time", lose_the_first)
+    monkeypatch.setattr(fork_save_service, "lock_port_claims", slow_the_second_time)
+    resp = await fork.write("save", 5, apply_by=clock.now + timedelta(seconds=20))
+    assert _refused(resp, FORK_WRITE_EXPIRED_DETAIL)
+    assert (len(tries), await fork.marks()) == (2, {})
+
+
 # --- the time ---
 
 
@@ -315,6 +344,60 @@ async def test_a_write_whose_time_runs_out_while_it_works_changes_nothing(
     assert await fork.state() == before
 
 
+async def test_a_write_whose_time_runs_out_as_it_is_sent_to_the_database_changes_nothing(
+    fork, clock, monkeypatch
+):
+    """The last look at the clock comes after the flush, which can wait too."""
+    real = AsyncSession.flush
+
+    async def slowly(self, *args, **kwargs):
+        await real(self, *args, **kwargs)
+        clock.now += timedelta(seconds=11)
+
+    before = await fork.state()
+    with monkeypatch.context() as patch:
+        patch.setattr(AsyncSession, "flush", slowly)
+        resp = await fork.write("draft", 5, apply_by=clock.now + timedelta(seconds=10))
+    assert _refused(resp, FORK_WRITE_EXPIRED_DETAIL)
+    assert await fork.state() == before
+
+
+@pytest.mark.parametrize("meanwhile", ["newer-draft", "time-runs-out"])
+async def test_a_save_that_chooses_its_paths_again_is_judged_again(
+    fork, clock, monkeypatch, meanwhile
+):
+    """Another reservation took a port, so the save gives up the row lock and begins again
+    from path choice. It is still held to its number and its time."""
+    choose, check = forks.load_fork_path_inputs, fork_save_service.check_claims_after_choice
+    choices, before = [], None
+
+    async def choose_again(*args, **kwargs):
+        nonlocal before
+        choices.append(1)
+        if len(choices) == 2:
+            if meanwhile == "newer-draft":
+                assert (await fork.write("draft", 6)).status_code == 200
+            else:
+                clock.now += timedelta(seconds=21)
+            before = await fork.state()
+        return await choose(*args, **kwargs)
+
+    async def lose_the_first(*args, **kwargs):
+        if len(choices) == 1:
+            raise fork_save_service.RestartPathChoice(HTTPException(status_code=409))
+        await check(*args, **kwargs)
+
+    monkeypatch.setattr(forks, "load_fork_path_inputs", choose_again)
+    monkeypatch.setattr(fork_save_service, "check_claims_after_choice", lose_the_first)
+    resp = await fork.write("save", 5, apply_by=clock.now + timedelta(seconds=20))
+    refusal = {
+        "newer-draft": FORK_CANVAS_SUPERSEDED_DETAIL,
+        "time-runs-out": FORK_WRITE_EXPIRED_DETAIL,
+    }[meanwhile]
+    assert _refused(resp, refusal), resp.text
+    assert (len(choices), await fork.state()) == (2, before)
+
+
 async def test_a_save_already_late_at_the_row_lock_does_not_wait_for_ports(
     fork, clock, monkeypatch
 ):
@@ -343,11 +426,13 @@ async def test_an_older_canvas_that_is_also_late_is_answered_as_older(fork, cloc
         {"write_order": {"session_id": "not-a-uuid", "number": 1}},
         {"write_order": {"session_id": str(SESSION), "number": 0}},
         {"write_order": {"session_id": str(SESSION), "number": MAX_CANVAS_NUMBER + 1}},
+        {"write_order": {"session_id": str(SESSION), "number": "5"}},
+        {"write_order": {"session_id": str(SESSION), "number": 5.0}},
         {"write_order": {"session_id": str(SESSION)}},
         {"apply_by": "2026-12-24T12:00:00"},
         {"apply_by": "soon"},
     ],
-    ids=["session", "low", "high", "no-number", "no-zone", "no-time"],
+    ids=["session", "low", "high", "text", "fraction", "no-number", "no-zone", "no-time"],
 )
 async def test_an_order_or_a_time_out_of_shape_is_422(fork, kind, extra):
     before = await fork.state()

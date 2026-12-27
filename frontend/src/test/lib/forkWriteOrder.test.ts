@@ -44,6 +44,18 @@ describe("nextForkWriteOrder", () => {
     expect(number(answered)).toBe(first);
   });
 
+  it("counts the edge layer chosen for the next line, which a draft stores too", () => {
+    const first = number(canvasAt(0));
+    expect(number({ ...canvasAt(0), selectedEdgeLayer: "L1" })).toBe(first + 1);
+  });
+
+  it("counts a line moved to another side of its device", () => {
+    const first = number(canvasAt(0));
+    const moved = canvasAt(0);
+    moved.edges[0].sourceHandle = "right";
+    expect(number(moved)).toBe(first + 1);
+  });
+
   it("raises it for every canvas that differs from the last one, an earlier one sent again included", () => {
     expect([0, 5, 0].map((x) => number(canvasAt(x)))).toEqual([1, 2, 3]);
   });
