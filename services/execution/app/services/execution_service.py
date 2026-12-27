@@ -282,12 +282,13 @@ async def store_run_result(
     now = asyncio.get_running_loop().time
     over_at = now() + RESULT_WRITE_WINDOW_SECONDS
     for delay in chain(RESULT_WRITE_DELAYS_SECONDS, repeat(RESULT_WRITE_DELAYS_SECONDS[-1])):
+        cut_at = min(now() + RESULT_WRITE_TRY_SECONDS, over_at)
         try:
-            async with asyncio.timeout_at(min(now() + RESULT_WRITE_TRY_SECONDS, over_at)):
+            async with asyncio.timeout_at(cut_at):
                 return await update_execution_run(db, run, status, **fields)
         except Exception as exc:
             error_class = type(exc).__name__
-            await _forget_failed_write(db, run)
+            await _forget_failed_write(db, run, cut_at)
             if isinstance(exc, RunRowGone) or now() + delay >= over_at:
                 break
         await asyncio.sleep(delay)
@@ -305,16 +306,18 @@ async def store_run_result(
     return _show_on(run, _run_values(status, **fields))
 
 
-async def _forget_failed_write(db: AsyncSession, run: ExecutionRun) -> None:
+async def _forget_failed_write(db: AsyncSession, run: ExecutionRun, cut_at: float) -> None:
     """Make a session usable again after a write on it failed, without losing `run`.
 
     A rollback expires every row of the session, and reading an expired row needs the
-    database, so `run` leaves the session first and keeps what it holds.
+    database, so `run` leaves the session first and keeps what it holds. The rollback is
+    part of the try that failed and is cut where that is, at `cut_at` on the loop's clock.
     """
     if run in db:
         db.expunge(run)
     try:
-        await db.rollback()
+        async with asyncio.timeout_at(cut_at):
+            await db.rollback()
     except Exception:
         # The connection cannot even be rolled back: drop it, and the transaction with it.
         await db.invalidate()

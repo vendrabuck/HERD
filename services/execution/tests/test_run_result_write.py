@@ -181,11 +181,11 @@ SCHEDULES = {
 THE_DELAYS = ex_service.RESULT_WRITE_DELAYS_SECONDS  # what `setup_db` replaces
 
 
-def _on_the_products_schedule(monkeypatch, write):
+def _on_the_products_schedule(monkeypatch, write, **session):
     """`store_run_result` with `write` as each try and the delays the product has."""
     monkeypatch.setattr(ex_service, "RESULT_WRITE_DELAYS_SECONDS", THE_DELAYS)
     monkeypatch.setattr(ex_service, "update_execution_run", write)
-    db = MagicMock(rollback=AsyncMock())
+    db = MagicMock(**{"rollback": AsyncMock()} | session)
     return ex_service.store_run_result(db, ExecutionRun(id=uuid.uuid4()), "SUCCESS")
 
 
@@ -207,6 +207,28 @@ def test_a_result_is_tried_for_the_whole_window_and_no_longer(monkeypatch, takes
     with asyncio.Runner(loop_factory=_ClockLoop) as runner:
         assert runner.run(store()) == ("SUCCESS", ends)
     assert began == begins
+
+
+def test_a_rollback_that_hangs_is_cut_with_its_try(monkeypatch):
+    """The database refused the write after a while and the line went silent before the
+    rollback: the rollback has what is left of its try's time and no time of its own, the
+    connection is dropped, and the next try begins as after a write that hung."""
+    began, dropped = [], AsyncMock()
+
+    async def write(*args, **fields):
+        began.append(asyncio.get_running_loop().time())
+        await asyncio.sleep(5)
+        raise OperationalError("UPDATE", {}, Exception(SECRET))
+
+    async def store():
+        silent = {"rollback": lambda: asyncio.sleep(3600), "invalidate": dropped}
+        await _on_the_products_schedule(monkeypatch, write, **silent)
+        return asyncio.get_running_loop().time()
+
+    with asyncio.Runner(loop_factory=_ClockLoop) as runner:
+        assert runner.run(store()) == 60
+    assert began == SCHEDULES["hangs"][1]
+    assert dropped.await_count == len(began)
 
 
 def test_a_message_stays_claimed_while_its_result_is_tried_for(monkeypatch):
@@ -295,18 +317,22 @@ async def test_a_session_that_cannot_be_rolled_back_drops_its_connection(db, mon
     dropped = AsyncMock(side_effect=db.invalidate)
     monkeypatch.setattr(db, "rollback", AsyncMock(side_effect=RuntimeError("gone")))
     monkeypatch.setattr(db, "invalidate", dropped)
-    await ex_service._forget_failed_write(db, run)
+    in_time = asyncio.get_running_loop().time() + 60
+    await ex_service._forget_failed_write(db, run, in_time)
     dropped.assert_awaited_once_with()
     assert run.status == "PENDING"
 
 
-async def test_a_cancelled_result_write_stays_cancelled(db, monkeypatch):
+@pytest.mark.parametrize("during", ["write", "rollback"])
+async def test_a_cancelled_result_write_stays_cancelled(db, monkeypatch, during):
     run = await _new_run(db)
-    monkeypatch.setattr(
-        ex_service, "update_execution_run", AsyncMock(side_effect=asyncio.CancelledError)
-    )
+    lost = OperationalError("UPDATE", {}, Exception(SECRET))
+    write = AsyncMock(side_effect=asyncio.CancelledError if during == "write" else lost)
+    monkeypatch.setattr(ex_service, "update_execution_run", write)
+    monkeypatch.setattr(db, "rollback", AsyncMock(side_effect=asyncio.CancelledError))
     with pytest.raises(asyncio.CancelledError):
         await ex_service.store_run_result(db, run, "SUCCESS")
+    assert write.await_count == 1
 
 
 # --- a whole run ---------------------------------------------------------------------
