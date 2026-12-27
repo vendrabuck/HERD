@@ -1519,20 +1519,36 @@ user can see (`inventory.md`) and which resources ACL grants open to them (secti
   tooltip (`Move 2 to members`), and is disabled when there are none. A tick lasts only
   while its user is listed: a search that hides the user, or a read of the group or of
   the users that takes them from the pane, drops the tick for good, so it is not back
-  when the user is listed again; a tick on a user who stays listed is kept until the
-  button is pressed. A press clears that pane's ticks whatever the server answers, so
-  after a refused move they are ticked again by hand; it leaves the other pane's ticks
-  and both searches. The pane says how many ticks were dropped, in a status line under
+  when the user is listed again; a tick on a user who stays listed is kept until a
+  move takes it. A removal clears that pane's ticks at the press, whatever the server
+  answers; an add clears the ticks it sent once the server has taken it, and a refused
+  one keeps them (IAM-GROUP-16). Neither touches the other pane's ticks or the
+  searches. The pane says how many ticks were dropped, in a status line under
   its search box (`role="status"`, so a screen reader announces a change of it politely):
   `1 ticked item left the list, so it was unticked.`, or, with their number,
   `2 ticked items left the list, so they were unticked.` The number counts every
   tick dropped since the last tick, untick, or move in that pane, any of which empties
-  the line; the line stays when a dropped item is listed again. The rule is the page's:
+  the line, as does the answer that an add was taken; the line stays when a dropped item is listed again. The rule is the page's:
   the bulk routes judge the ids alone and cannot know what was listed (IAM-GROUP-8,
   IAM-GROUP-9, IAM-GROUP-13). The device group page's two lists are the same component
   (`inventory.md`, INV-GRP-22). \
   Enforced in: `frontend/src/components/ui/TransferList.tsx` (`usePane`, `moveText`, `droppedText`) \
   Pinned by: `frontend/src/test/components/TransferList.test.tsx` (`with ticks in both panes, a move sends its own pane's ticks and leaves the other's, and its search stays`, `the pane says how many ticks were dropped, until the next tick or move there`, `with two ticked and a search for one of them, only that one moves`, `with a search that hides every ticked item, nothing can be moved`, `a tick the search hid does not come back when the search is cleared, and one it kept stays`, `a ticked item that a new read takes from the list is not moved, and comes back not ticked`, `a ticked item that a new read renames out of the search is not moved`, `a new read of the same items, or Loading in between, keeps the ticks and the search`); `frontend/src/test/pages/transferListSearch.test.tsx` (`sends only the ticked item the search still lists`, `sends nothing when the search hides the only ticked item, and it is not ticked when it is back`); `tests/e2e/test_user_groups_playwright.py` (`test_a_move_leaves_out_a_ticked_user_the_search_hides`)
+- **IAM-GROUP-16.** After an add that failed, the group detail page reads the group and the
+  list of users again, so a user deleted meanwhile (IAM-GROUP-13) is no longer offered
+  once those reads land; the message does not wait for them. Each id in the refusal's
+  sentence that is a user Available Users offered when the add was sent is written as the
+  username shown there, isolated (`Users not found: alice`); an id the page did not offer
+  stays as the server sent it, and a failure that names no offered user reads as
+  `errorDetail` words it. The add's ticks stay (issue #2333): the ones on users still
+  listed go with the next press, and the one on a user the read took away is dropped and
+  counted in the pane's status line (IAM-GROUP-15), also when it left before the
+  refusal came. To the list, an add whose promise rejects was not taken. From the press of an add until its
+  answer both move buttons are disabled; the page shows `Loading...` in place of the
+  panes meanwhile. The device group page's two lists do the same (`inventory.md`,
+  INV-GRP-23). \
+  Enforced in: `frontend/src/api/groups.ts` (`useBulkAddMembers`); `frontend/src/pages/admin/GroupDetailPage.tsx` (`handleAssign`); `frontend/src/lib/refusedAdd.ts` (`toastRefusedAdd`); `frontend/src/components/ui/TransferList.tsx` (`moveOnceTaken`) \
+  Pinned by: `frontend/src/test/pages/refusedAdd.test.tsx` (`names the refused item, drops it from the list, and keeps the rest ticked for a second press`, `with a failure that names nothing, shows its fallback and still reads again and keeps the rest ticked`); `frontend/src/test/components/TransferList.test.tsx` (`a refused add keeps its ticks, and the next press sends what is still listed`, `an item that leaves before the refusal is counted as unticked, and the rest stay ticked`, `an add whose promise rejects counts as not taken: the ticks stay and the buttons are freed`, `an add that was taken drops the ticks it sent and no other`, `an item an add took is not said to be unticked when it leaves before the answer`, `both buttons are disabled until the answer (%s) is there`, `a removal drops its ticks at the press, before any answer`); `frontend/src/test/lib/refusedAdd.test.ts` (`writes each listed id as its name, and leaves an id the list does not hold`, `keeps the rest of the sentence, the count of the ids it does not list included`, `puts a name in as it is: an id, a replacement pattern, or an open isolate in it changes nothing else`, `names every id of a sentence whose ids alone pass the length bound`, `%s shows what it showed before, with no options`)
 
 **Out of scope.** Device groups and device visibility are in `inventory.md`.
 
