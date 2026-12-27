@@ -14,8 +14,6 @@ services/ai-orchestrator/app/services/ai_client.py::AIClient.answer_reservation_
 
 services/ai-orchestrator/app/services/committer.py::_apply_configs 102 9 824525a8
 
-services/ai-orchestrator/app/services/committer.py::commit_proposal 71 21 69981421
-
 services/ai-orchestrator/app/services/generator.py::_validate_against_inventory 56 22 2dde994a
 
 services/ai-orchestrator/app/services/resolver.py::plan_assignment 69 22 1abf0472
@@ -30,7 +28,7 @@ services/cabling/app/routes/forks.py::save_fork_internal 104 16 ca146057
 
 services/cabling/app/routes/topologies.py::update_topology 83 27 6a1985be
 
-services/cabling/app/services/bulk_service.py::_import_topology_rows 157 32 416780f6
+services/cabling/app/services/bulk_service.py::_import_topology_rows 136 26 58c81c98
 
 services/cabling/app/services/canvas_shape.py::_drain 50 31 aa401a8f
 
@@ -118,7 +116,7 @@ services/execution/app/services/package_validator.py::_credential_literal_errors
 
 services/execution/app/services/route_service.py::_record_route_active_once 118 16 69aaf778
 
-services/execution/app/services/wiring_retry_service.py::_reattempt_l2_rows 259 71 877c6d1d
+services/execution/app/services/wiring_retry_service.py::_reattempt_l2_rows 231 64 a388ebfa
 
 services/execution/app/services/wiring_retry_service.py::_reattempt_l3_rows 174 35 2365b839
 
@@ -128,7 +126,7 @@ services/execution/app/services/wiring_retry_service.py::reattempt_reservation 7
 
 services/execution/app/services/wiring_retry_service.py::redrive_pinned_releases 52 32 f76caeb8
 
-services/execution/app/services/wiring_retry_service.py::run_wiring_retry_tick 150 36 843de8e8
+services/execution/app/services/wiring_retry_service.py::run_wiring_retry_tick 149 36 0fa80e83
 
 services/integration/app/services/delivery.py::deliver_one 129 7 176448d7
 
