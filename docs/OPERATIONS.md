@@ -800,6 +800,8 @@ after it.
 
 ## Backup and restore
 
+The steps for a new machine, in order on one page, are in [RECOVERY.md](RECOVERY.md).
+
 What to preserve:
 
 - **Postgres data**: a single Docker volume (`postgres-data`) holding one database with one schema per service. Dump via `pg_dump`:
