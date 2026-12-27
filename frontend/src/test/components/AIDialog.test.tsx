@@ -288,19 +288,68 @@ describe("AIDialog", () => {
     expect(item.textContent).toBe("a\u202E \u2067x.txt\u2069 (2 KB)");
   });
 
-  it("keeps the plain-string fallback for a 422 that is not structured", async () => {
-    server.use(
-      http.post("/api/ai/generate", () =>
-        HttpResponse.json({ detail: "Unprocessable" }, { status: 422 }),
-      ),
-    );
-    renderDialog();
-    fireEvent.change(screen.getByLabelText("Prompt"), {
-      target: { value: "go" },
-    });
+  // Issue #2338: whatever the status, a reason a person can read is shown.
+  const RESET_AT = "2030-01-08T00:00:00+00:00";
+  const QUOTA = { limit: 100, used: 120, remaining: 0, reset_at: RESET_AT };
+  const FALLBACK = "Failed to generate topology";
+  const refusedWindow =
+    "Reservations refused the requested window; no topology was generated. Change the start or end time.";
+
+  /** Generate against `answer` and return the arguments of the one error toast. */
+  async function toastFor(answer: () => Response) {
+    server.use(http.post("/api/ai/generate", answer));
+    const { onProposal, onClose } = renderDialog();
+    fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "go" } });
     fireEvent.click(screen.getByRole("button", { name: "Generate" }));
     await waitFor(() => expect(toastError).toHaveBeenCalled());
-    expect(toastError.mock.calls[0][0]).toBe("Failed to generate topology");
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(onProposal).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    return toastError.mock.calls[0];
+  }
+
+  it("says when the daily AI limit resets, in the person's own time zone, on a 429 (issue #2338)", async () => {
+    const [text] = await toastFor(() => HttpResponse.json({ detail: QUOTA }, { status: 429 }));
+    expect(text).toBe(`Daily AI limit reached; it resets at ${new Date(RESET_AT).toLocaleString()}`);
+  });
+
+  it.each([
+    ["an empty body", () => new HttpResponse(null, { status: 429 })],
+    ["an HTML body", () => new HttpResponse("<html>429</html>", { status: 429 })],
+    [
+      "a reset time that names no instant",
+      () => HttpResponse.json({ detail: { ...QUOTA, reset_at: "soon" } }, { status: 429 }),
+    ],
+    [
+      "no reset time",
+      () => HttpResponse.json({ detail: { limit: 100, used: 120 } }, { status: 429 }),
+    ],
+  ])("says the daily AI limit is reached, with no time, on a 429 with %s (issue #2338)", async (_case, answer) => {
+    expect((await toastFor(answer))[0]).toBe("Daily AI limit reached");
+  });
+
+  it.each([
+    ["a 422 string", 422, refusedWindow, refusedWindow],
+    [
+      "a 422 validation list",
+      422,
+      [{ type: "string_too_long", loc: ["body", "prompt"], msg: "String is too long", input: "x" }],
+      "prompt: String is too long",
+    ],
+    ["a 500 string", 500, "The file reader failed", "The file reader failed"],
+  ])("shows the server's reason on %s (issue #2338)", async (_case, status, detail, text) => {
+    expect(await toastFor(() => HttpResponse.json({ detail }, { status }))).toEqual([
+      text,
+      BREAK_ANYWHERE,
+    ]);
+  });
+
+  it.each([
+    ["a 422 whose detail is an unknown object", () => HttpResponse.json({ detail: { error: "x" } }, { status: 422 })],
+    ["a 500 with no detail", () => new HttpResponse("Internal Server Error", { status: 500 })],
+    ["no answer at all", () => HttpResponse.error()],
+  ])("keeps the fixed sentence for %s (issue #2338)", async (_case, answer) => {
+    expect((await toastFor(answer))[0]).toBe(FALLBACK);
   });
 
   it("toasts the 502 upstream detail", async () => {

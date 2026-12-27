@@ -9,6 +9,7 @@ import {
   isStringOrNull,
   configApplyErrorText,
   configRestoreErrorText,
+  dailyAiLimitText,
   deletePortErrorText,
   detailText,
   driverCannotConfigureDetail,
@@ -296,6 +297,25 @@ describe("topologyMixedTypesDetail (#1038)", () => {
 // Issue #1406: a structured narrower checks every field its type names, list
 // entries included, so a renderer can never be handed an object where it
 // expects text.
+describe("dailyAiLimitText (issue #2338)", () => {
+  const resetAt = "2030-01-08T00:00:00+00:00";
+  it.each([
+    [
+      "the quota object",
+      { limit: 1, used: 2, remaining: 0, reset_at: resetAt },
+      `Daily AI limit reached; it resets at ${new Date(resetAt).toLocaleString()}`,
+    ],
+    ["a sentence", "Slow down", "Slow down"],
+    ["a reset time that names no instant", { reset_at: "soon" }, "Daily AI limit reached"],
+    ["a reset time that is a number", { reset_at: 1893974400 }, "Daily AI limit reached"],
+    ["an object with no reset time", { limit: 1 }, "Daily AI limit reached"],
+    ["null", null, "Daily AI limit reached"],
+    ["nothing", undefined, "Daily AI limit reached"],
+  ])("words %s", (_case, detail, text) => {
+    expect(dailyAiLimitText(detail)).toBe(text);
+  });
+});
+
 describe("the shared field checks (issue #1406)", () => {
   it("hasFields wants a plain object whose named fields pass", () => {
     const fields = { a: isString, b: isOptionalString };

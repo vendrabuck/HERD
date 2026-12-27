@@ -1,0 +1,1 @@
+- Fixed: The AI Assistant tab says that AI is not configured only when the server said so. For any other 503, such as a reservation or its devices that could not be read, it shows the reason the server gave, and when a 503 carries no usable reason it says that the assistant could not be reached and to try again (AI-UI-20, #2337).
