@@ -83,7 +83,11 @@ async def inventory(monkeypatch):
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     async with TestSessionLocal() as db:
-        db.add(DeviceHealthStatus(device_id=OTHER_DEVICE, next_poll_at=OTHER_NEXT_POLL))
+        db.add(
+            DeviceHealthStatus(
+                device_id=OTHER_DEVICE, next_poll_at=OTHER_NEXT_POLL, last_polled_at=START
+            )
+        )
         await db.commit()
     yield fake
     assert (await _next_polls())[OTHER_DEVICE] == OTHER_NEXT_POLL
@@ -469,14 +473,16 @@ async def test_a_claimed_row_is_left_to_the_peer_whatever_the_in_use_interval(
     assert (await _next_polls())[device] == peer_now + CLAIM_WINDOW
 
 
+@pytest.mark.parametrize("polled_before", [True, False], ids=["polled", "never_polled"])
 async def test_a_refresh_by_a_peer_while_inventory_answers_does_not_delay_the_first_poll(
-    inventory, poller
+    inventory, poller, polled_before
 ):
     """A peer reads the registry, which lists the device by now, while this tick has the
-    row put off: it finds the row further away than the device's interval and pulls it
-    closer (OPS-POLL-17). The row was due before the tick took it, so it is polled in
-    this tick."""
-    (device,) = await _add_rows([Clock.current])
+    row put off (OPS-POLL-17). The row was due before the tick took it, so its poll starts
+    now, once. A row polled before is further away than the interval: the peer pulls it
+    closer, and this tick gives the due time back and polls. One never polled the peer
+    makes due and polls itself, and this tick leaves it to that poll."""
+    (device,) = await _add_rows([Clock.current], last_polled_at=START if polled_before else None)
     inventory.intervals[device] = 60
     peer = Poller(TestSessionLocal, poller.starts)
 
@@ -484,11 +490,13 @@ async def test_a_refresh_by_a_peer_while_inventory_answers_does_not_delay_the_fi
         assert (await _next_polls())[device] == Clock.current + REFRESH
         await peer.tick()
         assert (await _next_polls())[device] == Clock.current + timedelta(seconds=60)
+        assert [by for _, _, by in poller.starts] == ([] if polled_before else [peer])
 
     inventory.before_answer = _refresh
     await poller.tick()
 
-    assert [(d, by) for d, _, by in poller.starts] == [(device, poller)]
+    polled_by = poller if polled_before else peer
+    assert poller.starts == [(device, Clock.current, polled_by)]
 
 
 async def test_a_row_a_peer_made_due_earlier_keeps_the_earlier_time(inventory, poller, monkeypatch):
