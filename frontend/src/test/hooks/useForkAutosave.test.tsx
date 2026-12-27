@@ -189,6 +189,32 @@ describe("useForkAutosave", () => {
     expect(putForkCanvasMock).toHaveBeenLastCalledWith(RES_ID, canvasWith("c"));
   });
 
+  it("an older draft answered last is sent again when its canvas is on screen: the newer one may be stored over it", async () => {
+    const answers: (() => void)[] = [];
+    putForkCanvasMock.mockImplementation(
+      () => new Promise((resolve) => answers.push(() => resolve({ id: "f-1", valid: true, invalid_edges: [] }))),
+    );
+    const { result, rerender } = renderHook(
+      (props: { canvas: CanvasData }) =>
+        useForkAutosave({ reservationId: RES_ID, canvas: props.canvas, enabled: true, delay: 2000 }),
+      { initialProps: { canvas: canvasWith("a") } },
+    );
+    for (const label of ["b", "c"]) {
+      rerender({ canvas: canvasWith(label) });
+      await act(async () => void (await vi.advanceTimersByTimeAsync(2000)));
+    }
+    rerender({ canvas: canvasWith("b") });
+    await act(async () => answers[1]());
+    await act(async () => answers[0]());
+    await act(async () => void (await vi.advanceTimersByTimeAsync(2000)));
+    expect(putForkCanvasMock).toHaveBeenCalledTimes(3);
+    expect(putForkCanvasMock).toHaveBeenLastCalledWith(RES_ID, canvasWith("b"));
+    await act(async () => answers[2]());
+    await act(async () => void (await vi.advanceTimersByTimeAsync(5000)));
+    expect(result.current.status).toBe("saved");
+    expect(putForkCanvasMock).toHaveBeenCalledTimes(3);
+  });
+
   it("an older draft answered while the next edit's timer runs does not put that one off", async () => {
     let answer!: () => void;
     putForkCanvasMock.mockImplementationOnce(
