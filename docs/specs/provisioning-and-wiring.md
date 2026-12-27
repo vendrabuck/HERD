@@ -924,7 +924,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   with no member when it raised midway (a switch or template read failing after a
   removal on another switch) is released by the next of those passes to complete, and
   one a retry pass left so on a frozen reservation, which gets no later reconcile, by
-  that same retry pass. A retry pass of a reservation that is not frozen runs only the per-pass
+  that same retry pass when its check runs. A retry pass of a reservation that is not frozen runs
+  only the per-pass
   check. The reservation-wide check releases an allocation that no ACTIVE membership
   references and that `held_by_a_failed_membership` does not hold. It holds when any
   of three is true of the allocation's own reservation: (1) the reservation is not
@@ -2775,7 +2776,8 @@ WIRE-FREEZE-1.
   it, WIRE-VLAN-4), and while it
   holds its claim the reservation-wide check of WIRE-VLAN-4 releases no allocation of
   the reservation. The holder's own retry pass runs that check once its apply ends
-  (the holder's write clears the claim): the reservation's other memberless
+  (the holder's write clears the claim; a pass whose record of the join raised runs no
+  check, WIRE-RETRY-26): the reservation's other memberless
   allocations are released, and the row's own allocation is kept while the row names
   it (WIRE-VLAN-4, clause 3). An expired claim is no claim. On L3
   the teardown parks every pin still FAILED intended `ACTIVE` at its park, held or not,
@@ -3178,7 +3180,7 @@ interface in section 8.15.
   apply of a manual retry raised, and any such exception of an L1 or L3 apply
   (WIRE-RETRY-15). \
   Enforced in: `services/execution/app/services/wiring_retry_service.py` (`_apply_l2_reservation`, `_possibly_joined_allocations`, `_release_superseded_allocations`, `_release_superseded_before_raising`, `_unchanged_rows`, `_record_apply_errors`, `_reattempt_l2_rows`) \
-  Pinned by: `services/execution/tests/test_raised_apply_leaves_the_batch_going.py` (`test_a_tick_applies_the_other_reservations_past_a_raised_apply`, `test_the_raised_apply_is_logged_once_by_class_name`, `test_the_next_tick_leaves_the_claimed_row_and_drives_the_reservation_s_others`, `test_an_exception_from_a_frozen_reservation_s_check_is_contained_too`, `test_a_cancellation_during_an_apply_ends_the_tick`, `test_the_manual_retry_route_answers_500_with_the_superseded_allocation_released`, `test_the_manual_retry_route_answers_503_with_the_superseded_allocation_released`, `test_the_tick_counts_a_failed_upstream_read_apart_from_a_raised_apply`, `test_a_tick_keeps_the_number_of_a_join_it_could_not_record`, `test_a_manual_retry_keeps_the_number_of_a_join_it_could_not_record`, `test_a_frozen_reservation_s_check_does_not_follow_an_unrecorded_join`, `test_when_the_apply_and_the_check_both_raise_the_apply_s_is_recorded`, `test_a_cancellation_during_a_frozen_reservation_s_check_ends_the_tick`, `test_a_row_is_left_as_loaded_only_with_its_status_attempts_and_reason`, `test_the_manual_retry_answers_the_apply_s_exception_when_the_release_raises_too`, `test_a_cancellation_during_the_manual_retry_s_release_goes_on`); `services/execution/tests/test_raised_apply_leaves_the_batch_going_live_pg.py` (`test_a_tick_applies_the_other_reservations_past_a_raised_apply`, `test_a_manual_retry_raises_with_the_superseded_allocation_released`, `test_a_join_that_could_not_be_recorded_keeps_its_number`)
+  Pinned by: `services/execution/tests/test_raised_apply_leaves_the_batch_going.py` (`test_a_tick_applies_the_other_reservations_past_a_raised_apply`, `test_the_raised_apply_is_logged_once_by_class_name`, `test_the_next_tick_leaves_the_claimed_row_and_drives_the_reservation_s_others`, `test_an_exception_from_a_frozen_reservation_s_check_is_contained_too`, `test_a_cancellation_during_an_apply_ends_the_tick`, `test_the_manual_retry_route_answers_500_with_the_superseded_allocation_released`, `test_the_manual_retry_route_answers_503_with_the_superseded_allocation_released`, `test_the_tick_counts_a_failed_upstream_read_apart_from_a_raised_apply`, `test_a_tick_keeps_the_number_of_a_join_it_could_not_record`, `test_a_manual_retry_keeps_the_number_of_a_join_it_could_not_record`, `test_every_reservation_whose_apply_raised_keeps_the_numbers_of_its_joins`, `test_a_raised_apply_keeps_the_numbers_of_its_joins_in_every_component`, `test_a_frozen_reservation_s_check_does_not_follow_an_unrecorded_join`, `test_when_the_apply_and_the_check_both_raise_the_apply_s_is_recorded`, `test_a_cancellation_during_a_frozen_reservation_s_check_ends_the_tick`, `test_a_row_is_left_as_loaded_only_with_its_status_attempts_and_reason`, `test_the_manual_retry_answers_the_apply_s_exception_when_the_release_raises_too`, `test_a_cancellation_during_the_manual_retry_s_release_goes_on`); `services/execution/tests/test_raised_apply_leaves_the_batch_going_live_pg.py` (`test_a_tick_applies_the_other_reservations_past_a_raised_apply`, `test_a_manual_retry_raises_with_the_superseded_allocation_released`, `test_a_join_that_could_not_be_recorded_keeps_its_number`, `test_two_raised_applies_and_two_components_keep_every_number_a_join_may_be_on`)
 
 **Out of scope.** Reservations' status gate on the proxy (`reservations.md`,
 RES-FORK-18).
@@ -4241,21 +4243,36 @@ frozen reservation), and the first record of a reservation makes an insert and o
     met, and in a retry the L2 rows of that one reservation (a manual retry answers 500);
     the tick applies the other reservations, and both channels release the allocations of
     the rows they settled as superseded, but for those a join of the raised apply may be
-    on (WIRE-RETRY-26). An allocation left out stays `ACTIVE` with no row of its own until
-    a later pass joins a port on it, or the reservation's next full reconcile or its
-    teardown releases it. Rows already recorded keep their state. The tick counts no
+    on (WIRE-RETRY-26). An allocation left out stays `ACTIVE` with no row naming it until
+    a later pass joins a port on it or releases it; the next entry says which pass does
+    either. Rows already recorded keep their state. The tick counts no
     attempt, so a row whose apply raises on every pass is tried for good and takes a batch
     slot each time, and its line names the exception's class with no traceback (a manual
-    retry of the reservation raises the exception, so the server logs its traceback). When
+    retry that drives the row and meets the exception raises it, and the server logs its
+    traceback; while the row's drive claim is live a manual retry reads it `in_progress`
+    and does not drive it). When
     the read-back raises too, the tick logs none of these lines and `skipped_error` is 0;
   - a join whose add landed and whose record raised, or whose process died between the
     two, on an allocation its row does not name yet (WIRE-RETRY-8), leaves a port in a
     number no row names. The pass that met the exception keeps the allocation
-    (WIRE-RETRY-26), a later one does not know of it: a later retry pass that settles
-    another row of the reservation on that allocation as superseded, or, once the row's
-    drive claim has expired, a later reservation-wide check of the ended reservation (its
-    teardown, or a retry pass that applies another row of it), releases the allocation and
-    may delete its VLAN while the port is a member, and the number can be assigned again;
+    (WIRE-RETRY-26); a later one does not know of the port. On a live reservation the
+    first tick after the row's drive claim has expired, or before that a save that keeps
+    the port, resolves the same allocation and drives the join on it again, and once that
+    is recorded the row names it. A pass that comes first can release the allocation and
+    delete its VLAN while the port is a member, and the number can then be assigned again:
+    - any later pass whose per-pass check reaches the allocation, also while the claim is
+      live, since that check reads no claim: one that drives the removal of another port
+      from it, or a retry that settles another row on it as superseded;
+    - a full reconcile of a save that drops the port, also while the claim is live: it
+      removes the port from the `RELEASED` allocation its row names, or from none, never
+      from this one, and its reservation-wide check then finds no FAILED row to hold it;
+    - once the claim has expired, the reservation-wide check of an ended reservation: its
+      teardown's, or a retry pass's that applies another row of it.
+
+    When the teardown ran while the claim was live, the row stays FAILED intended `ACTIVE`,
+    which no retry channel drives on an ended reservation (#2191), and the allocation stays
+    `ACTIVE` until a retry pass applies another row of the reservation, which may never
+    happen;
   - such an exception raised by an L2 retry pass outside the applies ends the pass, the
     tick's whole L2 batch included. Raised before the applies (a settle, the intent or
     fabric reads, a refusal's record) or by the read-back after them, it also leaves
@@ -4266,9 +4283,12 @@ frozen reservation), and the first record of a reservation makes an insert and o
 - The reservation-wide allocation check (WIRE-VLAN-4) runs at the end of a full L2
   reconcile or a terminal teardown that completes, and, on a frozen reservation, after
   each retry pass's apply of the reservation's rows (also one that raised an
-  `Exception`). An allocation a raised pass left with no member stays
+  `Exception`, but for one other than `TransientUpstreamError` from an apply that had a
+  join to drive, WIRE-RETRY-26). An allocation a raised pass left with no member stays
   ACTIVE until the next such pass completes: the redelivery, a later save or heal, or
-  the teardown, and on a frozen reservation the retry pass itself. A retry pass of a
+  the teardown, and on a frozen reservation the retry pass itself, or, when its check did
+  not run for that reason, the next retry pass that applies a row of the reservation.
+  A retry pass of a
   reservation that is not frozen does not run it; the next full reconcile or the
   teardown does. What can still leave a memberless allocation ACTIVE for good on an
   ended reservation:

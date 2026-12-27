@@ -30,7 +30,15 @@ from herd_common.logging import JSONFormatter
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
-from tests._raised_apply_stage import FAULTS, RaisedApplyStage
+from tests._raised_apply_stage import (
+    A2_VLAN,
+    B2_VLAN,
+    FAULTS,
+    P1,
+    P4,
+    V_VLAN,
+    RaisedApplyStage,
+)
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -208,6 +216,34 @@ async def test_a_manual_retry_keeps_the_number_of_a_join_it_could_not_record(
     assert resp.status_code == 500
     await stage.check_the_landed_join_keeps_its_number()
     await _check_only_a_was_touched(stage)
+
+
+async def test_every_reservation_whose_apply_raised_keeps_the_numbers_of_its_joins(stage):
+    await stage.seed_landed_join("none")
+    await stage.seed_second_raising_reservation()
+    with stage.unrecorded_join(also=(stage.b,)):
+        stats = await stage.tick(*stage.wired)
+    assert stats["superseded"] == 4
+    assert {("add_to_vlan", P1, V_VLAN), ("add_to_vlan", P4, B2_VLAN)} <= set(stage.drives)
+    assert (await stage.get(stage.b2_owed)).status == "RELEASED"
+    await stage.check_kept((stage.va_v, V_VLAN), (stage.va_b2, B2_VLAN))
+    for va in (stage.va_a2, stage.va_c):
+        assert await stage.va_status(va) == "RELEASED"
+
+
+async def test_a_raised_apply_keeps_the_numbers_of_its_joins_in_every_component(stage):
+    """A joins on S1 and on S2; the record of the first one driven raises, and either
+    switch may come first."""
+    await stage.seed_landed_join("none")
+    await stage.seed_second_component()
+    with stage.unrecorded_join():
+        stats = await stage.tick(*stage.wired, (stage.s2, P1))
+    assert stats["superseded"] == 3
+    assert set(stage.drives) & {("add_to_vlan", P1, V_VLAN), ("add_to_vlan", P1, A2_VLAN)}
+    for row in (stage.v_owed, stage.a_owed):
+        assert (await stage.get(row)).status == "RELEASED"
+    await stage.check_kept((stage.va_v, V_VLAN), (stage.va_a2, A2_VLAN))
+    await stage.check_the_rest_of_the_batch()
 
 
 async def test_a_frozen_reservation_s_check_does_not_follow_an_unrecorded_join(stage):

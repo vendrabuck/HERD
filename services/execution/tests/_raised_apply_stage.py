@@ -24,6 +24,8 @@ Six FAILED L2 rows, oldest first, so A is applied first:
 (RELEASED, or none), so the pass drives them on V, and adds a row of A that owes (S1, P5) on V,
 which D's membership supersedes. `unrecorded_join()` then makes the first statement of the
 join's record raise a database error: the add has landed and no row names V.
+`seed_second_raising_reservation` and `seed_second_component` add another such join, of B or
+of A, in S2's component, beside a superseded row on the allocation it is driven on.
 """
 
 import uuid
@@ -51,7 +53,7 @@ from tests._refused_join_stage import (
     RefusedJoinStage,
 )
 
-V_VLAN, X_VLAN, A2_VLAN, D2_VLAN = 300, 301, 302, 303
+V_VLAN, X_VLAN, A2_VLAN, D2_VLAN, B2_VLAN = 300, 301, 302, 303, 304
 # Text of the database error, which must reach no log line of the tick.
 DB_TEXT = "UPDATE secret_table password=hunter2"
 FAULTS = {"lost_rounds": "LiveRowWriteRefused", "undo_error": "OperationalError"}
@@ -151,15 +153,32 @@ class RaisedApplyStage(RefusedJoinStage):
             await s.commit()
         self.v_owed = await self.failed_row(self.a, self.s1, P5, "RELEASED", self.va_v, age=6)
 
+    async def seed_second_raising_reservation(self) -> None:
+        """B's join of (S2, P4) is driven on `va_b2`, which a superseded row of B is on."""
+        self.va_b2 = await self.allocation(self.b, B2_VLAN, self.s2)
+        self.b2_owed = await self.failed_row(self.b, self.s2, P5, "RELEASED", self.va_b2, age=7)
+
+    async def seed_second_component(self) -> None:
+        """A join of (S2, P1) by A, driven on `va_a2`, which A's superseded row is on."""
+        await self.failed_row(self.a, self.s2, P1, "ACTIVE", age=7)
+
+    async def check_kept(self, *kept: tuple[uuid.UUID, int]) -> None:
+        for va, vlan in kept:
+            assert await self.va_status(va) == "ACTIVE", vlan
+            assert ("delete_vlan", None, vlan) not in self.drives
+
     @contextmanager
-    def unrecorded_join(self, *, freeze: bool = False, claim_expires: bool = False):
-        """`freeze`: A is frozen while its add is on the wire. `claim_expires`: the drive
+    def unrecorded_join(
+        self, *, freeze: bool = False, claim_expires: bool = False, also: tuple[str, ...] = ()
+    ):
+        """The records of A's joins, and of those of the reservations in `also`, raise.
+        `freeze`: A is frozen while its add is on the wire. `claim_expires`: the drive
         claim of its row has run out by then too."""
 
         real = l2_membership_service.hold_wiring_state
 
         async def _broken(db, res):
-            if str(res) != self.a:
+            if str(res) not in (self.a, *also):
                 return await real(db, res)
             if freeze:
                 await self.freeze()
