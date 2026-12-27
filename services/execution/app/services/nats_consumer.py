@@ -654,9 +654,8 @@ def _route_run_identity(destination, next_hop, interface, virtual_router=None) -
     next_hop may be None (an interface route) and virtual_router may be None (a
     default-table route); both render as empty. Widening port_b changed the string
     a default-table route's run carries ("eth0|10.0.0.2" became "eth0|10.0.0.2|").
-    The packing was made for a redelivery guard keyed on these columns,
-    ``execution_service.action_already_succeeded``, but that function has no
-    caller: the consumer runs no such guard (`docs/specs/dynamic-resources.md`,
+    The packing was made for a redelivery guard keyed on these columns (issue
+    #133), but the consumer runs no such guard (`docs/specs/dynamic-resources.md`,
     section 13), so no code compares the identity.
     """
     return destination, f"{interface}|{next_hop or ''}|{virtual_router or ''}"
