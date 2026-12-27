@@ -1749,9 +1749,10 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   error. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_closing_incomplete_text`, `INCOMPLETE_LANDED_ACTIONS_HEADER`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_mid_dispatch_gap_names_landed_tool_in_closing_message`, `test_closing_text_names_landed_call_when_earlier_same_tool_call_errored`, `test_closing_text_omits_call_recorded_by_successful_tool_use`, `test_closing_text_uses_kind_fallback_name_for_config_version_created`)
-- **AI-TURN-8.** A finished turn's tokens are recorded after the commit. \
-  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_persist_turn`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_assistant_records_usage_when_quota_enabled`); `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_buffered_route_records_usage_against_quota`)
+- **AI-TURN-8.** A finished turn's tokens, and those of a turn AI-TURN-6 keeps, are recorded
+  after the commit; a turn is stored once, also when recording them fails. \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_persist_turn`, `_finalize_incomplete_turn`) \
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_assistant_records_usage_when_quota_enabled`); `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_buffered_route_records_usage_against_quota`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_kept_turn_is_stored_once_when_metering_it_fails`)
 - **AI-TURN-9.** Any other exception the loop raises (an exception class none of the
   AI-TURN-5 branches names, such as a bug in a tool handler or a database error inside the
   loop) is handled like an `AIError`: before any write side effect or write of

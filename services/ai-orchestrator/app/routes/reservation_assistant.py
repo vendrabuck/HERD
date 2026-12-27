@@ -76,6 +76,10 @@ INCOMPLETE_REASON_AI_ERROR = "ai_error"
 # never the exception's own text (CWE-209); the exception is logged instead.
 ASSISTANT_CALL_FAILED_DETAIL = "Assistant call failed"
 
+# The streamed `error` frame of a loop that ended with neither a result nor an
+# exception (AI-STREAM-4).
+ASSISTANT_NO_ANSWER_DETAIL = "Assistant produced no answer"
+
 # Pinned 503 detail for a first-turn seed read that reservations or inventory
 # could not answer (issue #1035). Never the upstream error text, which names
 # the internal service URL (issue #1036).
@@ -651,6 +655,17 @@ async def reservation_assistant(
     )
 
 
+class _NoResultError(AIError):
+    """The streamed loop ended with neither a result nor an exception."""
+
+
+def _stream_failure_detail(exc: AIError) -> str:
+    """The fixed text of the `error` frame for `exc`, never the exception's own."""
+    if isinstance(exc, _NoResultError):
+        return ASSISTANT_NO_ANSWER_DETAIL
+    return ASSISTANT_CALL_FAILED_DETAIL
+
+
 def _sse(event: str, data: dict) -> str:
     """Frame one Server-Sent Event. `data` is JSON; the client reads e.data."""
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
@@ -775,29 +790,9 @@ async def reservation_assistant_stream(
                             turn = ev.result
 
                     if turn is None:
-                        # No assistant reply assembled (stream ended without a done event).
-                        # A write that landed, or may have, keeps the turn as in the
-                        # failure branches below.
-                        incomplete_response = await _finalize_incomplete_turn(
-                            db=db,
-                            conversation=conversation,
-                            dispatcher=dispatcher,
-                            segments=partial_segments,
-                            usage=partial_usage,
-                            user_id=user_id,
-                            question=body.question,
-                            reason=INCOMPLETE_REASON_AI_ERROR,
-                        )
-                        if incomplete_response is not None:
-                            yield _sse("done", incomplete_response.model_dump(mode="json"))
-                            return
-                        # Otherwise the wedge-bug fix, same as the buffered endpoint: roll
-                        # back the flushed user turn so it does not persist without a reply and
-                        # wedge the next turn's role alternation.
-                        await db.rollback()
-                        await usage_repo.record_failed_usage(db, user_id, partial_usage)
-                        yield _sse("error", {"message": "Assistant produced no answer"})
-                        return
+                        # The stream ended without a done event: one more failure of the
+                        # loop, so the AIError branch below keeps the turn or rolls it back.
+                        raise _NoResultError(ASSISTANT_NO_ANSWER_DETAIL)
                 finally:
                     # Close the inner generator on every exit (timeout, error,
                     # consumer disconnect): a no-op once it has finished.
@@ -852,7 +847,7 @@ async def reservation_assistant_stream(
             await usage_repo.record_failed_usage(db, user_id, partial_usage)
             logger.warning("ai_assistant_stream_provider_unreachable: %s", exc)
             yield _sse("error", {"message": AI_PROVIDER_UNREACHABLE_DETAIL})
-        except AIError:
+        except AIError as exc:
             incomplete_response = await _finalize_incomplete_turn(
                 db=db,
                 conversation=conversation,
@@ -873,7 +868,7 @@ async def reservation_assistant_stream(
             await db.rollback()
             await usage_repo.record_failed_usage(db, user_id, partial_usage)
             logger.exception("ai_assistant_stream_failed")
-            yield _sse("error", {"message": ASSISTANT_CALL_FAILED_DETAIL})
+            yield _sse("error", {"message": _stream_failure_detail(exc)})
         except Exception:
             # Issue #1037: an exception class none of the branches above
             # names (a bug in a tool handler, a database error inside the

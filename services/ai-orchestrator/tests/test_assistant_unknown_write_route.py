@@ -486,6 +486,37 @@ async def test_a_stream_with_no_result_keeps_a_turn_whose_write_may_have_landed(
     await _assert_kept(turn, path, body, text, "ai_error")
 
 
+@pytest.mark.parametrize(
+    "path,no_result",
+    [("assistant/stream", True), ("assistant/stream", False), ("assistant", False)],
+    ids=["stream-no-result", "stream-provider-fails", "buffered-provider-fails"],
+)
+async def test_a_kept_turn_is_stored_once_when_metering_it_fails(
+    turn, clock, monkeypatch, path, no_result
+):
+    """AI-TURN-8, AI-STREAM-6: the turn is committed before its tokens are recorded, so a
+    failure there never stores the turn a second time. A stream then ends in `error`; the
+    buffered route lets the exception out."""
+    recorded = []
+
+    async def record_usage(*_args, **_kwargs):
+        recorded.append(True)
+        raise RuntimeError(MARKER)
+
+    monkeypatch.setattr(route.usage_repo, "record_usage", record_usage)
+    peers = _Inventory(clock, create=[httpx.ReadTimeout])
+    script = _NoResult(CREATE) if no_result else _Script([CREATE], end=RuntimeError("later"))
+    if path == "assistant":
+        with pytest.raises(RuntimeError, match=MARKER):
+            await turn(path, script, peers)
+    else:
+        code, body = await turn(path, script, peers)
+        assert (code, body) == (502, {"detail": ASSISTANT_CALL_FAILED_DETAIL})
+    assert recorded == [True]
+    # The question and the closing message, and the tool's iteration where the loop kept it.
+    assert await _rows(AssistantMessage) == (2 if no_result else 4)
+
+
 @BOTH_ROUTES
 @BOTH_WRITES
 @ENDS
