@@ -36,9 +36,9 @@ depends_on = None
 _schema = os.environ.get("DB_SCHEMA") or None
 
 
-# Frozen copy of l2_membership_service.compute_backfill_l2_memberships: migrations must
-# not import live application code (a later refactor would break `alembic upgrade` for
-# deployments below this revision). Kept in sync with the live module by review.
+# The backfill logic, frozen here: migrations must not import live application code (a
+# later refactor would break `alembic upgrade` for deployments below this revision). This
+# is the only copy: the unit tests load it from this file.
 
 
 def _row_get(row, name):
@@ -56,7 +56,14 @@ def _strictly_after(a, b):
 
 
 def compute_backfill_l2_memberships(runs, vlan_assignments):
-    """Reconstruct currently-live L2 memberships. See the live module for the contract."""
+    """Reconstruct currently-live L2 memberships from execution_run rows.
+
+    A membership is live when its latest SUCCESS add_to_vlan for a (reservation, switch,
+    port) is not followed by a SUCCESS remove_from_vlan at or after it. Each is mapped to
+    the reservation's ACTIVE vlan_assignment whose switch_device_ids holds the switch, and
+    skipped when there is none; when two hold it, the last one wins. Rows with missing
+    fields are skipped, so a malformed historical payload cannot break the migration.
+    """
     latest_add: dict = {}
     latest_remove: dict = {}
 

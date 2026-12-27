@@ -20,9 +20,3 @@ export interface DriverPackageInfo {
   updated_at: string;
   modified_by: string | null;
 }
-
-export interface DriverUpdate {
-  name?: string;
-  description?: string;
-  connection_type?: string;
-}

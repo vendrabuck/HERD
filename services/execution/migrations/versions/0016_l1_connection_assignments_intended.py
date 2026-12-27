@@ -36,8 +36,8 @@ from alembic import op
 # Frozen copies of the reconstruction helpers, mirroring migration 0014's discipline:
 # migrations are historical snapshots and must not import live application code, since
 # a later rename/refactor of the service module would break `alembic upgrade` for
-# deployments still below this revision. The live module (l1_assignment_service.py)
-# keeps its own copy for unit tests and runtime reuse.
+# deployments still below this revision. This is the only copy: the unit tests load
+# it from this file.
 
 
 def _canonical_port_pair(port_a, port_b):
