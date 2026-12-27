@@ -691,6 +691,52 @@ async def test_topology_import_item_that_is_not_an_object_is_a_rejected_row_for_
 
 
 @pytest.mark.asyncio
+async def test_a_topology_row_with_no_canvas_leaves_the_topology_as_it_was(
+    user_client, fresh_device
+):
+    """Issue #2443 through the gateway: a row with a topology's id and no canvas is
+    rejected, in the dry run and in the commit, and the stored topology and its versions
+    are what they were."""
+    name = f"int-bulk-no-canvas-{uuid.uuid4().hex[:8]}"
+    created = await user_client.post("/cabling/topologies", json={"name": name})
+    assert created.status_code == 201, created.text
+    tid = created.json()["id"]
+    try:
+        device = {"id": fresh_device["id"], "name": fresh_device["name"]}
+        canvas = {"nodes": [{"id": "n1", "data": {"device": device}}], "edges": []}
+        saved = await user_client.put(f"/cabling/topologies/{tid}", json={"canvas_data": canvas})
+        assert saved.status_code == 200, saved.text
+
+        async def stored() -> tuple:
+            detail = await user_client.get(f"/cabling/topologies/{tid}")
+            versions = await user_client.get(f"/cabling/topologies/{tid}/versions")
+            assert (detail.status_code, versions.status_code) == (200, 200)
+            return detail.json(), versions.json()
+
+        before = await stored()
+        assert len(before[0]["canvas_data"]["nodes"]) == 1
+        for dry_run in ("true", "false"):
+            resp = await user_client.post(
+                "/cabling/topologies/import",
+                params={"format": "json", "dry_run": dry_run},
+                files={
+                    "file": (
+                        "t.json",
+                        io.BytesIO(json.dumps([{"id": tid, "name": name}]).encode()),
+                        "application/json",
+                    )
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            [row] = resp.json()["rows"]
+            assert (row["action"], row["identity"]) == ("reject", name)
+            assert row["reason"].startswith("the row has no canvas")
+            assert await stored() == before
+    finally:
+        await delete_topology_checked(user_client, tid)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("canvas_json", "message"),
     [

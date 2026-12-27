@@ -1705,7 +1705,16 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   `canvas.edges.<i>.source: must be a string`, or
   `canvas.nodes.<i>: is nested deeper than 64 levels`, where `<i>` is the node's or
   edge's index. A null or absent `canvas`, and a null or absent part TOPO-SHAPE-1 names,
-  passes; a null node or edge does not. A value of the wrong type is rejected even when
+  passes this check; a null node or edge does not. A row whose `canvas` is absent or null
+  changes no stored canvas (issue #2443): when it names a topology it could update
+  (TOPO-BULK-14), it is rejected `the row has no canvas, so it does not say what the
+  topology holds; ...` (`NO_CANVAS_REASON`), in a dry run as in a commit, after the
+  refusals of TOPO-BULK-15 and TOPO-BULK-25; when it names none, it creates an empty
+  topology. A canvas written under another key, such as `canvas_data`, is not read, so its
+  row is one with no canvas. A `canvas` that the file writes out empty, `{"nodes": [],
+  "edges": []}` or `{}`, still empties the topology it updates. A CSV row always has a
+  canvas, the one its lines give, so a topology whose only line names no device is emptied.
+  A value of the wrong type is rejected even when
   it is empty, zero, or false (`0`, `false`, `""`, `[]`, or `{}`, whichever is the wrong
   type for that part). The row carries the name, as the file writes it, as its identity
   when the name is a string that is not blank, else none, as every row of the report
@@ -1724,8 +1733,8 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   `data.device`, or device name that is empty, zero, or false was read as absent and the
   topology imported, and a `name` of `0`, `false`, `[]`, or `{}` was rejected `missing
   required field: name`; each of those is now rejected with the reason above. \
-  Enforced in: `services/cabling/app/services/bulk_service.py` (`_record_shape_reason`, `_identity`, `_topology_id`, `import_topologies`, `_import_topology_rows`, `ROW_NOT_AN_OBJECT_REASON`, `NAME_NOT_A_STRING_REASON`, `ID_NOT_AN_ID_REASON`); `services/cabling/app/services/canvas_shape.py` (`canvas_problem`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_an_item_that_is_not_an_object_is_a_rejected_row`, `test_an_item_whose_name_is_not_a_string_is_a_rejected_row`, `test_an_id_that_is_not_one_rejects_its_row`, `test_a_canvas_the_name_pass_cannot_read_is_a_rejected_row`, `test_a_rejected_record_is_left_out_of_the_name_resolution`, `test_a_non_admin_with_a_visibility_filter_gets_the_same_rejected_row`, `test_a_null_or_absent_part_passes_the_shape_check`, `test_an_edge_list_of_the_wrong_shape_is_a_rejected_row`, `test_a_committing_import_reports_the_topology_before_a_bad_item`); `services/cabling/tests/test_route_handlers_direct.py` (`test_record_shape_reason`); `services/cabling/tests/test_canvas_shape_routes.py` (`test_an_import_row_with_a_bad_canvas_is_rejected_and_the_rest_imports`); `tests/integration/test_bulk_import_export.py` (`test_topology_import_item_that_is_not_an_object_is_a_rejected_row_for_a_non_admin`)
+  Enforced in: `services/cabling/app/services/bulk_service.py` (`_record_shape_reason`, `_identity`, `_topology_id`, `import_topologies`, `_import_topology_rows`, `ROW_NOT_AN_OBJECT_REASON`, `NAME_NOT_A_STRING_REASON`, `ID_NOT_AN_ID_REASON`, `NO_CANVAS_REASON`); `services/cabling/app/services/canvas_shape.py` (`canvas_problem`) \
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_an_item_that_is_not_an_object_is_a_rejected_row`, `test_an_item_whose_name_is_not_a_string_is_a_rejected_row`, `test_an_id_that_is_not_one_rejects_its_row`, `test_a_canvas_the_name_pass_cannot_read_is_a_rejected_row`, `test_a_rejected_record_is_left_out_of_the_name_resolution`, `test_a_non_admin_with_a_visibility_filter_gets_the_same_rejected_row`, `test_a_null_or_absent_part_passes_the_shape_check`, `test_an_edge_list_of_the_wrong_shape_is_a_rejected_row`, `test_a_committing_import_reports_the_topology_before_a_bad_item`, `test_a_row_with_no_canvas_never_updates_a_topology`, `test_a_row_with_no_canvas_still_creates_an_empty_topology`, `test_an_empty_canvas_that_the_file_writes_out_empties_the_topology`, `test_a_row_with_no_canvas_for_another_users_topology_is_refused_as_not_theirs`, `test_a_csv_that_says_something_else_rewires_its_topology`); `services/cabling/tests/test_route_handlers_direct.py` (`test_record_shape_reason`); `services/cabling/tests/test_canvas_shape_routes.py` (`test_an_import_row_with_a_bad_canvas_is_rejected_and_the_rest_imports`); `tests/integration/test_bulk_import_export.py` (`test_topology_import_item_that_is_not_an_object_is_a_rejected_row_for_a_non_admin`, `test_a_topology_row_with_no_canvas_leaves_the_topology_as_it_was`)
 - **TOPO-BULK-22.** A CSV import is read through the shared reader `read_csv_rows`, the
   one inventory's importers use (INV-BULK-25 in `inventory.md`), before any row is
   grouped: `\n`, `\r\n`, and bare `\r` line endings are all read, a bare `\r` in an

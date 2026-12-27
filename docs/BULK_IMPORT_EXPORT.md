@@ -390,6 +390,12 @@ What this means for the usual files:
   name; that row is rejected. Export again to get the ids.
 - **To make a copy**, give the item a new name and remove its id.
 
+A JSON row needs its `canvas` to update a topology: one that leaves it out, sets it to
+null, or writes it under another key (such as `canvas_data`) is rejected with `the row has
+no canvas, ...`, in a dry run too, and the topology keeps what it holds. To empty a
+topology, write an empty canvas, `{"nodes": [], "edges": []}`. A row with no canvas that
+matches no topology creates an empty one.
+
 A re-import that changes nothing on the canvas is a no-op update (no new version is
 appended); names and other fields the editor fills in from inventory do not count as a
 change. A changed row rewrites the canvas and appends a new version.
