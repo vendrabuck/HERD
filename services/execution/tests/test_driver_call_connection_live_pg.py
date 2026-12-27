@@ -32,10 +32,10 @@ from app.services import driver_sandbox, nats_consumer
 from app.services import execution_service as ex_service
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from sqlalchemy import delete, select, text, update
-from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._port_clearance import cleared
+from tests._silent_line import silent_line
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -216,41 +216,10 @@ async def test_a_connection_lost_during_the_call_changes_nothing(service, driver
         assert (row.status, row.last_error) == ("ACTIVE", None)
 
 
-class _Line:
-    """A TCP line to the database. Once `cut_at` is set, the first connection that sends
-    it hears nothing more, though the database hears it: a line that went silent."""
-
-    cut_at: bytes | None = None
-
-    async def carry(self, reader, writer):
-        url = make_url(PG_DSN)
-        from_db, to_db = await asyncio.open_connection(url.host, url.port or 5432)
-        silent = False
-
-        async def there():
-            nonlocal silent
-            while data := await reader.read(65536):
-                if self.cut_at and self.cut_at in data:
-                    silent, self.cut_at = True, None
-                to_db.write(data)
-            to_db.close()
-
-        async def back():
-            while data := await from_db.read(65536):
-                if not silent:
-                    writer.write(data)
-            writer.close()
-
-        await asyncio.gather(there(), back(), return_exceptions=True)
-
-
 @pytest.fixture
 async def line():
-    line = _Line()
-    server = await asyncio.start_server(line.carry, "127.0.0.1", 0)
-    line.port = server.sockets[0].getsockname()[1]
-    yield line
-    server.close()
+    async with silent_line(PG_DSN) as line:
+        yield line
 
 
 @pytest.mark.parametrize(
@@ -272,8 +241,7 @@ async def test_a_write_after_the_call_that_hangs_costs_the_result_nothing(
     is written first, and is cut the same way."""
     driver.transcript = transcript
     monkeypatch.setattr(ex_service, "RESULT_WRITE_TRY_SECONDS", 1)
-    through = make_url(PG_DSN).set(host="127.0.0.1", port=line.port)
-    engine = await make_engine(dsn=through, pool_pre_ping=True)
+    engine = await make_engine(dsn=line.dsn, pool_pre_ping=True)
     service = _Service(engine, await make_engine(f"{schema}_outside"), schema)
     async with service.sf() as db:
         call = asyncio.create_task(_on_demand(db, "status"))
