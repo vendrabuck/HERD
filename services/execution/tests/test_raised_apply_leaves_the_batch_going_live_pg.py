@@ -126,3 +126,17 @@ async def test_a_manual_retry_raises_with_the_superseded_allocation_released(sta
     await stage.check_the_row_that_raised(fault)
     await stage.check_a_s_other_rows()
     assert await stage.va_status(stage.va_c) == "ACTIVE"
+
+
+@pytest.mark.parametrize("channel", ["tick", "manual"])
+@pytest.mark.parametrize("freeze", [False, True], ids=["live", "frozen"])
+@pytest.mark.parametrize("names", ["released", "none"])
+async def test_a_join_that_could_not_be_recorded_keeps_its_number(stage, names, freeze, channel):
+    await stage.seed_landed_join(names)
+    with stage.unrecorded_join(freeze=freeze):
+        if channel == "tick":
+            await stage.tick(*stage.wired)
+        else:
+            with pytest.raises(OperationalError):
+                await stage.manual_retry(*stage.wired)
+    await stage.check_the_landed_join_keeps_its_number()

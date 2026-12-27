@@ -3877,8 +3877,9 @@ async def _release_reservation_orphaned_allocations(
     end of the terminal teardown's L2 step (_teardown_from_ledgers, also when it finds
     no L2 row), and, on a frozen reservation, after each retry pass's apply of the
     reservation's L2 rows (wiring_retry_service._apply_l2_reservation, also when that
-    apply raised an Exception), since no reconcile or teardown follows a
-    retry of an ended reservation.
+    apply raised an Exception, but for one other than TransientUpstreamError from an
+    apply that had joins to drive), since no reconcile or teardown follows a retry of an
+    ended reservation.
 
     An allocation is released when no ACTIVE membership references it and
     vlan_service.held_by_a_failed_membership is false: no FAILED membership of the

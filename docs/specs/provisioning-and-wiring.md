@@ -917,8 +917,10 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   so a memberless allocation is not defined and deleted in one pass), at the end of
   every terminal teardown's L2 step, including one that finds no L2 row, and, on a
   frozen reservation, after each retry pass's apply of the reservation's L2 rows, tick
-  and manual alike, also when that apply raised any `Exception` (before the
-  error is recorded as the reservation's skip or raised). So an allocation a pass left
+  and manual alike, also when that apply raised an `Exception` (before the
+  error is recorded as the reservation's skip or raised), but for one other than
+  `TransientUpstreamError` from an apply that had a join to drive (WIRE-RETRY-26).
+  So an allocation a pass left
   with no member when it raised midway (a switch or template read failing after a
   removal on another switch) is released by the next of those passes to complete, and
   one a retry pass left so on a frozen reservation, which gets no later reconcile, by
@@ -2923,10 +2925,12 @@ interface in section 8.15.
   no ACTIVE membership remains, undefining the VLAN where it was defined. On a frozen
   reservation the L2 retry, tick and manual alike, also runs the reservation-wide
   allocation check of WIRE-VLAN-4 after that reservation's apply, also when the apply
-  raised an `Exception`, and only then records that error as the
+  raised an `Exception` (but not one other than `TransientUpstreamError` from an apply
+  that had a join to drive, WIRE-RETRY-26), and only then records that error as the
   reservation's skip (WIRE-RETRY-13, WIRE-RETRY-26) or raises it (WIRE-RETRY-12); on a
   reservation that is not frozen it does not run that check (#1497). The superseded
-  rows' allocations are released also when an apply raised (WIRE-RETRY-26). \
+  rows' allocations are released also when an apply raised, but for those a join of a
+  raised apply may be on (WIRE-RETRY-26). \
   Enforced in: `services/execution/app/services/wiring_retry_service.py` (`_reattempt_l2_rows`, `_apply_l2_reservation`, `_release_superseded_allocations`) \
   Pinned by: `services/execution/tests/test_wiring_retry_l2.py` (`test_release_superseded_settles_without_driver_call`, `test_superseded_settlement_undefines_provably_defined_vlan`); `services/execution/tests/test_reservation_wide_allocation_check.py` (`test_a_retry_pass_that_raised_between_switches_on_a_frozen_reservation_leaks_nothing`, `test_a_retry_pass_on_a_live_reservation_does_not_run_the_check`, `test_a_held_build_ending_after_the_teardown_releases_the_other_allocations`)
 - **WIRE-RETRY-11.** A manual retry reports a row another channel holds as `in_progress`
@@ -2935,7 +2939,8 @@ interface in section 8.15.
   Enforced in: `services/execution/app/services/wiring_retry_service.py` (`reattempt_reservation`); `services/execution/app/services/wiring_claim.py` (`claimable_row_ids`) \
   Pinned by: `services/execution/tests/test_wiring_claim.py` (`test_manual_retry_reports_in_progress_for_a_row_the_tick_holds`, `test_manual_retry_reports_in_progress_at_all_three_layers`, `test_manual_retry_still_reports_not_retryable_over_in_progress`)
 - **WIRE-RETRY-12.** A `TransientUpstreamError` raised while a manual retry applies rows
-  answers 503; any other exception is WIRE-RETRY-26. \
+  answers 503, also when the release of superseded L2 rows' allocations then raises
+  another exception (WIRE-RETRY-26, which also covers any other exception of an L2 apply). \
   Enforced in: `services/execution/app/routers/executions.py` (`internal_wiring_retry`) \
   Pinned by: `services/execution/tests/test_router_wiring_endpoints.py` (`test_wiring_retry_upstream_maps_to_503`, `test_wiring_retry_relays_outcomes`); `services/execution/tests/test_wiring_retry_upstream_isolation.py` (`test_manual_retry_still_propagates_the_upstream_error`, `test_manual_retry_still_propagates_the_superseded_release_failure`)
 - **WIRE-RETRY-13.** Each tick selects, per ledger, up to `WIRING_RETRY_BATCH_SIZE` (at
@@ -3134,29 +3139,46 @@ interface in section 8.15.
   (#2232: a ledger write that lost every round, WIRE-LEDGER-3, a database error, an
   exception from a lost join's undo) stops that reservation's L2 rows alone in the tick,
   as a failed upstream read does (WIRE-RETRY-13): every other reservation of the batch is
-  applied, and one warning per such reservation is logged with the fixed action
-  `wiring_retry_reservation_apply_failed`, carrying `reservation_id`, `layer` (`l2`),
-  `error_class` (the exception's class name, never its text), and `rows_unchanged`. The
-  retry writes nothing for the exception: no attempt is counted for it and no reason
-  recorded. The row it met holds what its own writers had committed: after lost rounds its
-  attempts and reason are as loaded; after an undo that raised it owes the removal, with
-  the attempt that write counts (WIRE-VLAN-4). The drive claim the pass took on that row
-  stays until it expires unless such a write cleared it, so the next tick does not select
-  the row before then: its add may have landed, and on a frozen reservation the live claim
-  keeps the reservation's allocations. The reservation's rows left FAILED with the attempts
-  and reason they were loaded with, and not held by another channel, count in
-  `skipped_error`, never in `skipped_upstream`; they read back `still_failed`. A manual
-  retry, or an admin re-drive (WIRE-RETRY-23), drives one reservation, so there it raises
-  the exception, as it raises a failed upstream read (WIRE-RETRY-12): the route answers 500 (503 through the reservations
-  proxy of the manual retry, RES-FORK-18), and L3 rows are not driven by that call. In both channels the
-  allocations of the rows the pass settled as superseded (WIRE-RETRY-10) are released
-  whatever any reservation's apply raised, in a manual retry before the exception goes on.
-  A cancellation ends the pass and releases nothing. Not contained: an exception raised
-  before the first apply (the settles, the intent and fabric reads, a refusal's record),
-  by the read-back after the applies, or by the superseded rows' release itself, and any
-  such exception of an L1 or L3 apply (WIRE-RETRY-15). \
-  Enforced in: `services/execution/app/services/wiring_retry_service.py` (`_apply_l2_reservation`, `_release_superseded_allocations`, `_record_apply_errors`, `_reattempt_l2_rows`) \
-  Pinned by: `services/execution/tests/test_raised_apply_leaves_the_batch_going.py` (`test_a_tick_applies_the_other_reservations_past_a_raised_apply`, `test_the_raised_apply_is_logged_once_by_class_name`, `test_the_next_tick_leaves_the_claimed_row_and_drives_the_reservation_s_others`, `test_an_exception_from_a_frozen_reservation_s_check_is_contained_too`, `test_a_cancellation_during_an_apply_ends_the_tick`, `test_the_manual_retry_route_answers_500_with_the_superseded_allocation_released`, `test_the_manual_retry_route_answers_503_with_the_superseded_allocation_released`, `test_the_tick_counts_a_failed_upstream_read_apart_from_a_raised_apply`); `services/execution/tests/test_raised_apply_leaves_the_batch_going_live_pg.py` (`test_a_tick_applies_the_other_reservations_past_a_raised_apply`, `test_a_manual_retry_raises_with_the_superseded_allocation_released`)
+  applied, and after the read-back one warning per such reservation is logged with the
+  fixed action `wiring_retry_reservation_apply_failed`, carrying `reservation_id`, `layer`
+  (`l2`), `error_class` (the exception's class name, never its text or a traceback), and
+  `rows_unchanged`. When the read-back itself raises, as it may while the database is
+  failing, none of these warnings is logged and `skipped_error` is 0 for that tick, whose
+  L2 batch is then logged as failed (WIRE-RETRY-15). The retry writes nothing for the
+  exception: no attempt is counted for it and no reason recorded. The row it met holds
+  what its own writers had committed: after lost rounds its attempts and reason are as
+  loaded; after an undo that raised it owes the removal, with the attempt that write
+  counts (WIRE-VLAN-4). The drive claim the pass took on that row stays until it expires
+  unless such a write cleared it, so no tick selects the row before then. The
+  reservation's rows left FAILED with the attempts and reason they were loaded with, and
+  not held by another channel, count in `skipped_error`, never in `skipped_upstream`; they
+  read back `still_failed`. Since no attempt is counted, a row whose apply raises on every
+  pass is never retired by the attempts cap: every tick that finds it unclaimed selects it
+  again, and it takes a batch slot. A manual retry, or an admin re-drive (WIRE-RETRY-23),
+  drives one reservation, so there it raises the exception, as it raises a failed upstream
+  read (WIRE-RETRY-12): the route answers 500 (503 through the reservations proxy of the
+  manual retry, RES-FORK-18), and L3 rows are not driven by that call. \
+  In both channels an apply that raised does not keep the pass from releasing the
+  allocations of the rows it settled as superseded (WIRE-RETRY-10), with one exception:
+  after an `Exception` other than `TransientUpstreamError`, every allocation that
+  reservation's joins of the pass were to use is left out and stays `ACTIVE`. A join whose
+  row names no allocation or a `RELEASED` one is driven on the one the pass resolved
+  (WIRE-RETRY-8), and its row names that one only once the join is recorded, so its port
+  may be in a number no row names. This release keeps an allocation a row names
+  and does not read the drive claim; only the reservation-wide check of WIRE-VLAN-4 does,
+  and that check does not run after such an apply that had a join to drive. A
+  `TransientUpstreamError` leaves nothing out: no upstream read sits between an add's
+  driver call and its record. In a manual retry the release runs before the apply's
+  exception is raised; an `Exception` from the release is then logged once with the action
+  `wiring_retry_superseded_release_failed` (`layer`, `error_class`, `allocation_count`),
+  and the apply's exception decides the answer. \
+  A cancellation ends the pass and releases nothing more. Not contained: an exception
+  raised before the first apply (the settles, the intent and fabric reads, a refusal's
+  record), by the read-back after the applies, or by the superseded rows' release when no
+  apply of a manual retry raised, and any such exception of an L1 or L3 apply
+  (WIRE-RETRY-15). \
+  Enforced in: `services/execution/app/services/wiring_retry_service.py` (`_apply_l2_reservation`, `_possibly_joined_allocations`, `_release_superseded_allocations`, `_release_superseded_before_raising`, `_unchanged_rows`, `_record_apply_errors`, `_reattempt_l2_rows`) \
+  Pinned by: `services/execution/tests/test_raised_apply_leaves_the_batch_going.py` (`test_a_tick_applies_the_other_reservations_past_a_raised_apply`, `test_the_raised_apply_is_logged_once_by_class_name`, `test_the_next_tick_leaves_the_claimed_row_and_drives_the_reservation_s_others`, `test_an_exception_from_a_frozen_reservation_s_check_is_contained_too`, `test_a_cancellation_during_an_apply_ends_the_tick`, `test_the_manual_retry_route_answers_500_with_the_superseded_allocation_released`, `test_the_manual_retry_route_answers_503_with_the_superseded_allocation_released`, `test_the_tick_counts_a_failed_upstream_read_apart_from_a_raised_apply`, `test_a_tick_keeps_the_number_of_a_join_it_could_not_record`, `test_a_manual_retry_keeps_the_number_of_a_join_it_could_not_record`, `test_a_frozen_reservation_s_check_does_not_follow_an_unrecorded_join`, `test_when_the_apply_and_the_check_both_raise_the_apply_s_is_recorded`, `test_a_cancellation_during_a_frozen_reservation_s_check_ends_the_tick`, `test_a_row_is_left_as_loaded_only_with_its_status_attempts_and_reason`, `test_the_manual_retry_answers_the_apply_s_exception_when_the_release_raises_too`, `test_a_cancellation_during_the_manual_retry_s_release_goes_on`); `services/execution/tests/test_raised_apply_leaves_the_batch_going_live_pg.py` (`test_a_tick_applies_the_other_reservations_past_a_raised_apply`, `test_a_manual_retry_raises_with_the_superseded_allocation_released`, `test_a_join_that_could_not_be_recorded_keeps_its_number`)
 
 **Out of scope.** Reservations' status gate on the proxy (`reservations.md`,
 RES-FORK-18).
@@ -4218,8 +4240,22 @@ frozen reservation), and the first record of a reservation makes an insert and o
     undo), raised while a reservation's rows are applied, ends a save's pass at the row it
     met, and in a retry the L2 rows of that one reservation (a manual retry answers 500);
     the tick applies the other reservations, and both channels release the allocations of
-    the rows they settled as superseded (WIRE-RETRY-26). Rows already recorded keep their
-    state;
+    the rows they settled as superseded, but for those a join of the raised apply may be
+    on (WIRE-RETRY-26). An allocation left out stays `ACTIVE` with no row of its own until
+    a later pass joins a port on it, or the reservation's next full reconcile or its
+    teardown releases it. Rows already recorded keep their state. The tick counts no
+    attempt, so a row whose apply raises on every pass is tried for good and takes a batch
+    slot each time, and its line names the exception's class with no traceback (a manual
+    retry of the reservation raises the exception, so the server logs its traceback). When
+    the read-back raises too, the tick logs none of these lines and `skipped_error` is 0;
+  - a join whose add landed and whose record raised, or whose process died between the
+    two, on an allocation its row does not name yet (WIRE-RETRY-8), leaves a port in a
+    number no row names. The pass that met the exception keeps the allocation
+    (WIRE-RETRY-26), a later one does not know of it: a later retry pass that settles
+    another row of the reservation on that allocation as superseded, or, once the row's
+    drive claim has expired, a later reservation-wide check of the ended reservation (its
+    teardown, or a retry pass that applies another row of it), releases the allocation and
+    may delete its VLAN while the port is a member, and the number can be assigned again;
   - such an exception raised by an L2 retry pass outside the applies ends the pass, the
     tick's whole L2 batch included. Raised before the applies (a settle, the intent or
     fabric reads, a refusal's record) or by the read-back after them, it also leaves
@@ -4237,15 +4273,16 @@ frozen reservation), and the first record of a reservation makes an insert and o
   teardown does. What can still leave a memberless allocation ACTIVE for good on an
   ended reservation:
   - a retry pass whose apply raised after a removal committed and whose check then raised
-    too (the database not answering), or that was cancelled or whose process died, when no
+    too (the database not answering) or did not run (an apply with a join to drive,
+    WIRE-RETRY-26), or that was cancelled or whose process died, when no
     FAILED row of the reservation is left for a later retry pass to select (the tick
     selects rows, not reservations);
   - a held build row whose holder dies (WIRE-TEARDOWN-6): its claim lapses with no
     write, and every memberless allocation of the reservation the teardown kept under
     that claim stays ACTIVE until another retry pass of the reservation applies, which
     may never happen. A holder whose pass ends (its join recorded or failed, either way
-    clearing the claim) runs the check itself; one whose record of the join raised runs
-    it too, under the claim it leaves, which then lapses the same way (WIRE-RETRY-26);
+    clearing the claim) runs the check itself; one whose record of the join raised runs no
+    check and leaves its claim to lapse the same way (WIRE-RETRY-26);
   - the allocation a FAILED row names when no pass drives that row (clause 3 of
     WIRE-VLAN-4, which both checks apply): a build
     row left FAILED intended `ACTIVE` on a frozen reservation (a

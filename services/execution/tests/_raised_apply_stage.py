@@ -19,6 +19,11 @@ Six FAILED L2 rows, oldest first, so A is applied first:
   real LiveRowWriteRefused;
 - `undo_error`: a second writer releases V once the add has landed, so the join loses its
   allocation and is undone, and the first read of the undo raises a database error.
+
+`seed_landed_join(names)` turns A's two joins into ones whose own allocation is unusable
+(RELEASED, or none), so the pass drives them on V, and adds a row of A that owes (S1, P5) on V,
+which D's membership supersedes. `unrecorded_join()` then makes the first statement of the
+join's record raise a database error: the add has landed and no row names V.
 """
 
 import uuid
@@ -37,6 +42,8 @@ from tests._refused_join_stage import (
     B_VLAN,
     C_VLAN,
     D_VLAN,
+    NIL,
+    OLD,
     P4,
     P5,
     SEEDED_ATTEMPTS,
@@ -128,6 +135,59 @@ class RaisedApplyStage(RefusedJoinStage):
             patch.object(l2_membership_service, "port_holds_number_live", new=_broken),
         ):
             yield
+
+    async def seed_landed_join(self, names: str) -> None:
+        async with self.sessions() as s:
+            await s.execute(
+                update(VlanAssignment)
+                .where(VlanAssignment.id == self.va_x)
+                .values(status="RELEASED")
+            )
+            await s.execute(
+                update(L2PortAssignment)
+                .where(L2PortAssignment.id.in_((self.raised, self.a_next)))
+                .values(vlan_assignment_id={"released": self.va_x, "none": NIL}[names])
+            )
+            await s.commit()
+        self.v_owed = await self.failed_row(self.a, self.s1, P5, "RELEASED", self.va_v, age=6)
+
+    @contextmanager
+    def unrecorded_join(self, *, freeze: bool = False, claim_expires: bool = False):
+        """`freeze`: A is frozen while its add is on the wire. `claim_expires`: the drive
+        claim of its row has run out by then too."""
+
+        real = l2_membership_service.hold_wiring_state
+
+        async def _broken(db, res):
+            if str(res) != self.a:
+                return await real(db, res)
+            if freeze:
+                await self.freeze()
+            if claim_expires:
+                async with self.sessions() as s:
+                    await s.execute(
+                        update(L2PortAssignment)
+                        .where(L2PortAssignment.id == self.raised)
+                        .values(claimed_until=OLD)
+                    )
+                    await s.commit()
+            raise OperationalError(DB_TEXT, {}, Exception(DB_TEXT))
+
+        with patch.object(l2_membership_service, "hold_wiring_state", new=_broken):
+            yield
+
+    async def check_the_landed_join_keeps_its_number(self) -> None:
+        """P1's add landed on V with no row naming V: V is ACTIVE and its VLAN is not
+        deleted, while the allocation of A's other superseded row is released."""
+        assert ("add_to_vlan", P1, V_VLAN) in self.drives
+        assert ("remove_from_vlan", P1, V_VLAN) not in self.drives
+        assert (await self.get(self.raised)).vlan_assignment_id != self.va_v
+        assert (await self.get(self.v_owed)).status == "RELEASED"
+        assert await self.va_status(self.va_v) == "ACTIVE"
+        assert ("delete_vlan", None, V_VLAN) not in self.drives
+        assert (await self.get(self.a_owed)).status == "RELEASED"
+        assert await self.va_status(self.va_a2) == "RELEASED"
+        assert ("delete_vlan", None, A2_VLAN) in self.drives
 
     async def check_the_row_that_raised(self, fault: str) -> None:
         """Lost rounds write nothing of the pass: attempts and reason as loaded, and the

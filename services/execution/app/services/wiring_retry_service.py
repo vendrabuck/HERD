@@ -116,11 +116,15 @@ only that reservation's L2 rows, as a failed upstream read does: one line with t
 action `wiring_retry_reservation_apply_failed` (class name only), no attempt counted for
 it, the rows left as loaded reported as `skipped_error`, and the next reservation applied.
 It can fall between a row's claim and its record, so the claim of the row it met may
-stay until it expires: the row's add may have landed, and on a frozen reservation the live
-claim keeps the reservation's allocations (WIRE-VLAN-4). The manual channel raises it
-(500). In both channels the allocations of the rows the pass settled as superseded are
-released all the same: those rows are RELEASED, so no later tick selects them. The
-L1 and L3 applies are not contained this way: there such an exception drops the layer.
+stay until it expires, and that row's add may have landed on an allocation no row names
+yet. The manual channel raises the exception (500). In both channels the allocations of
+the rows the pass settled as superseded are released all the same, since those rows are
+RELEASED and no later tick selects them, but for the allocations that reservation's own
+joins were to use: that release reads the rows that name an allocation and no drive claim,
+so it would free a number a port may be in. For the same reason the reservation-wide check
+of a frozen reservation, which does read a live claim (WIRE-VLAN-4), does not follow an
+apply that raised with joins to drive. The L1 and L3 applies are not contained this way:
+there such an exception drops the layer.
 
 A pending join that is assigned no VLAN number (issue #2190). The refusal
 (vlan_service.ALLOCATION_REFUSALS: every number of the component is in use or held, or
@@ -186,6 +190,9 @@ RESERVATION_UPSTREAM_FAILED_ACTION = "wiring_retry_reservation_upstream_failed"
 # the allocations its superseded rows left orphaned (issue #1204 review); a backstop
 # since issue #1209, which catches the release's own switch reads per allocation.
 SUPERSEDED_RELEASE_UPSTREAM_FAILED_ACTION = "wiring_retry_superseded_release_upstream_failed"
+# The fixed log action for the same release failing in a manual retry whose apply raised
+# (issue #2232): the apply's exception is the one the caller gets.
+SUPERSEDED_RELEASE_FAILED_ACTION = "wiring_retry_superseded_release_failed"
 # The fixed log action for a reservation whose L2 apply raised anything else (issue #2232).
 RESERVATION_APPLY_FAILED_ACTION = "wiring_retry_reservation_apply_failed"
 # The fixed log action for a pending L2 join the retry could assign no VLAN number (#2190).
@@ -755,6 +762,21 @@ async def _record_refused_join(
         )
 
 
+def _possibly_joined_allocations(
+    error: Exception | None, sets: dict[str, list[dict]]
+) -> set[uuid.UUID]:
+    """The allocations a raised L2 apply may have joined a port to with no ledger row
+    naming them (issue #2232). A pending join on a nil or RELEASED allocation is driven on
+    the one the pass resolved for it, and its row names that one only once the join is
+    recorded, so an exception between the two leaves nothing that holds the number. Every
+    add of the reservation counts, driven or not (fail closed). A TransientUpstreamError
+    counts none: no upstream read sits between an add's driver call and its record.
+    """
+    if error is None or isinstance(error, TransientUpstreamError):
+        return set()
+    return {add["vlan_assignment_id"] for add in sets["adds"]}
+
+
 async def _apply_l2_reservation(
     res_str: str,
     sets: dict[str, list[dict]],
@@ -769,8 +791,11 @@ async def _apply_l2_reservation(
     or teardown follows this pass, so the reservation-wide allocation check runs here,
     also after an apply that raised partway (a removal on one switch, then a failed read
     for the next), whose per-pass check never ran. The freeze is never undone
-    (WIRE-FREEZE-1), so a reservation read frozen here stays frozen. When the apply and
-    the check both raised, the apply's exception is the one returned.
+    (WIRE-FREEZE-1), so a reservation read frozen here stays frozen. It does not run after
+    an apply that may have joined a port with no row naming the allocation
+    (_possibly_joined_allocations): only that row's drive claim would hold it, and only
+    until the claim expires. When the apply and the check both raised, the apply's
+    exception is the one returned.
     """
     from app.services.nats_consumer import (
         _apply_l2_memberships,
@@ -784,6 +809,8 @@ async def _apply_l2_reservation(
         )
     except Exception as exc:  # noqa: BLE001 - one reservation's, for the caller to judge
         error = exc
+    if _possibly_joined_allocations(error, sets):
+        return error
     try:
         async with get_db_session() as db:
             state = await get_wiring_state(db, res_str)
@@ -798,8 +825,11 @@ async def _release_superseded_allocations(
     superseded_va_ids: set[uuid.UUID], get_db_session, ctx: UpstreamReader, *, tick: bool
 ) -> None:
     """Release the allocations of the rows an L2 retry pass settled with no removal of
-    its own (_reattempt_l2_rows). With `tick`, a TransientUpstreamError is logged and the
-    rows' outcomes stand; on the manual channel it propagates (503).
+    its own (_reattempt_l2_rows). This release keeps an allocation an ACTIVE or a FAILED
+    row names and reads no drive claim, so the caller leaves out those a raised apply may
+    have joined a port to (_possibly_joined_allocations). With `tick`, a
+    TransientUpstreamError is logged and the rows' outcomes stand; on the manual channel
+    it propagates (503).
     """
     from app.services.nats_consumer import _release_orphaned_allocations
 
@@ -821,6 +851,28 @@ async def _release_superseded_allocations(
             type(exc).__name__,
             extra={
                 "action": SUPERSEDED_RELEASE_UPSTREAM_FAILED_ACTION,
+                "layer": "l2",
+                "error_class": type(exc).__name__,
+                "allocation_count": len(superseded_va_ids),
+            },
+        )
+
+
+async def _release_superseded_before_raising(
+    superseded_va_ids: set[uuid.UUID], get_db_session, ctx: UpstreamReader
+) -> None:
+    """_release_superseded_allocations for a manual retry about to raise its apply's
+    exception, which decides the answer (WIRE-RETRY-12): an Exception from the release is
+    logged by class name, never raised in its place. A cancellation propagates."""
+    try:
+        await _release_superseded_allocations(superseded_va_ids, get_db_session, ctx, tick=False)
+    except Exception as exc:  # noqa: BLE001 - the apply's exception is the answer
+        logger.warning(
+            "wiring retry: releasing the allocations of superseded L2 rows raised %s after "
+            "the apply had raised; allocations the release had not reached stay as they are",
+            type(exc).__name__,
+            extra={
+                "action": SUPERSEDED_RELEASE_FAILED_ACTION,
                 "layer": "l2",
                 "error_class": type(exc).__name__,
                 "allocation_count": len(superseded_va_ids),
@@ -911,7 +963,8 @@ async def _reattempt_l2_rows(
     nats_consumer._release_reservation_orphaned_allocations) runs after each
     reservation's apply when that reservation is frozen, whether the apply returned or
     raised an Exception, before that error is recorded as the reservation's
-    skip (tick) or raised (manual channel). A frozen reservation gets no later
+    skip (tick) or raised (manual channel). It does not run after an apply that had joins
+    to drive and raised anything but a TransientUpstreamError. A frozen reservation gets no later
     reconcile or teardown, so an allocation an apply left with no member when it raised
     between two switches would otherwise stay ACTIVE for good. On a reservation that is
     not frozen it does not run here: the next full reconcile, or the terminal teardown,
@@ -932,8 +985,13 @@ async def _reattempt_l2_rows(
     read-back is not contained here and ends the pass.
 
     The superseded rows' allocation release runs last, after the read-back and the
-    skip accounting, whatever any reservation's apply raised; on the manual channel it
-    runs before an apply's exception is raised again (issue #2232). Since issue #1209
+    skip accounting, also when a reservation's apply raised; on the manual channel it
+    runs before an apply's exception is raised again, and what the release itself raises
+    there is logged (`wiring_retry_superseded_release_failed`), never raised in its place
+    (issue #2232). It leaves out every allocation the adds of a reservation whose apply
+    raised anything but a TransientUpstreamError were to join
+    (_possibly_joined_allocations): one of them may hold a port no row records, so it
+    stays ACTIVE. Since issue #1209
     the release catches a failed delete_vlan switch or template read per allocation
     itself (action `vlan_delete_upstream_failed`), so no TransientUpstreamError escapes
     it today. The catch in _release_superseded_allocations stays as a backstop: in tick
@@ -1193,15 +1251,14 @@ async def _reattempt_l2_rows(
         apply_error = await _apply_l2_reservation(res_str, sets, ctx, get_db_session, claims)
         if apply_error is None:
             continue
+        # Issue #2232: a number a port may have joined is kept, though its superseded row
+        # is settled: only the join's record would have named it.
+        superseded_va_ids -= _possibly_joined_allocations(apply_error, sets)
         if upstream_skips is None:
             # The manual channel answers the error, but not before the release below:
-            # no later pass selects the superseded rows (issue #2232).
-            try:
-                raise apply_error
-            finally:
-                await _release_superseded_allocations(
-                    superseded_va_ids, get_db_session, ctx, tick=False
-                )
+            # no later tick selects the superseded rows (issue #2232).
+            await _release_superseded_before_raising(superseded_va_ids, get_db_session, ctx)
+            raise apply_error
         # Issues #1204 and #2232: this reservation only; the next one is still applied.
         upstream = isinstance(apply_error, TransientUpstreamError)
         (upstream_failed if upstream else apply_failed)[res_str] = type(apply_error).__name__
