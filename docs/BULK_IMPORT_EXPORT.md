@@ -380,11 +380,13 @@ What this means for the usual files:
   creates no topology, and adds no
   version, whatever the topologies are called and whichever devices were renamed before the
   export. Each row
-  reports `update` or, for a topology you may not update, `reject`. (Two kinds of device
-  are in the file under the name saved with the topology: one that was deleted, and one
-  that was renamed and that the person who exported may not see. When no device has that
-  name, the row is rejected; when another device has it, the topology is joined to that
-  one, with a new version, as it should be for a device deleted and registered again.) With
+  reports `update` or, for a topology you may not update, `reject`. (Three kinds of device
+  can still change, because they are in the file under the name saved with the topology: one
+  that was deleted, one that was renamed and that the person who exported may not see, and
+  one whose id in the saved topology is not a device id, which only a canvas written through
+  the API can hold. When a device that the person importing may see has that name, the
+  topology is joined to it, with a new version, as it should be for a device deleted and
+  registered again; when none has, the row is rejected.) With
   an older export, a topology that you may update and that was edited since gets what the
   file holds, with a new version; one renamed since is rejected; and one deleted since is
   created again and is yours, unless another topology has its name now.

@@ -139,7 +139,9 @@ async def import_topologies_endpoint(
 
     A row with an id, which an export writes, updates that topology and no other. A
     row without one updates the topology of exactly its name, and is rejected when
-    that could be more than one. A row that matches none creates a topology. A row
+    that could be more than one. A JSON row whose `canvas` is absent or null updates
+    none: it is rejected when it names a topology it could update (issue #2443). A row
+    that matches none creates a topology, an empty one when it has no canvas. A row
     whose id no topology here has never updates one that has its name: it is
     rejected. An update that changes the canvas appends a version. Updating is
     creator-or-admin, enforced per row: a row naming a topology created by another

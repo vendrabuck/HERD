@@ -2270,29 +2270,35 @@ async def test_the_import_never_takes_the_default_executor(user_client):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fmt", ["csv", "json"])
 async def test_an_export_is_rendered_off_the_loop(admin_client, monkeypatch, fmt):
-    """The body is the one the renderer gives, built on a thread that is not the
-    loop's. Mutation-checked: calling `render_export` directly in the route fails
-    this."""
+    """The body is the one the renderer gives, and both the read of the canvases
+    (`read_export`: the shape check and the devices to name) and the render run on a
+    thread that is not the loop's. Mutation-checked: calling either directly in the route
+    fails this."""
     from app.routes import bulk as bulk_router
 
     await _seed_topology("lab", ADMIN_ID, _canvas_with_ids())
     expected = await admin_client.get("/topologies/export", params={"format": fmt})
     assert expected.status_code == 200
     loop_thread = threading.get_ident()
-    render_threads: list[int] = []
-    real = bulk_router.render_export
+    ran: list[tuple[str, bool]] = []
 
-    def recording(*args):
-        render_threads.append(threading.get_ident())
-        return real(*args)
+    def record(step: str) -> None:
+        real = getattr(bulk_router, step)
 
-    monkeypatch.setattr(bulk_router, "render_export", recording)
+        def recording(*args):
+            ran.append((step, threading.get_ident() == loop_thread))
+            return real(*args)
+
+        monkeypatch.setattr(bulk_router, step, recording)
+
+    record("read_export")
+    record("render_export")
     resp = await admin_client.get("/topologies/export", params={"format": fmt})
     assert resp.status_code == 200
     assert resp.content == expected.content
     assert resp.headers["content-type"] == expected.headers["content-type"]
     assert resp.headers["content-disposition"] == expected.headers["content-disposition"]
-    assert render_threads and render_threads[0] != loop_thread
+    assert ran == [("read_export", False), ("render_export", False)]
     assert "lab" in resp.text
 
 
@@ -3170,11 +3176,12 @@ async def test_a_row_with_no_canvas_still_creates_an_empty_topology(fields, dry_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dry_run", [True, False])
-async def test_an_empty_canvas_that_the_file_writes_out_empties_the_topology(dry_run):
+@pytest.mark.parametrize("canvas", [_EMPTY, {}], ids=["empty_lists", "empty_object"])
+async def test_an_empty_canvas_that_the_file_writes_out_empties_the_topology(canvas, dry_run):
     own = await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
     before = await lab.stored(TestSessionLocal)
     async with _client_as("one") as client:
-        item = {"id": own, "name": "Lab", "canvas": _EMPTY}
+        item = {"id": own, "name": "Lab", "canvas": canvas}
         [row] = await lab.import_file(client, [item], "json", dry_run)
     assert (row["action"], row["reason"]) == ("update", None)
     after = await lab.stored(TestSessionLocal)

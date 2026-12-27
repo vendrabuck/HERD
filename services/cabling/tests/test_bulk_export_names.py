@@ -209,11 +209,15 @@ async def test_a_node_with_no_name_gets_none_from_a_named_node_of_its_device(inv
 
 @pytest.mark.parametrize("fmt", ["json", "csv"])
 @pytest.mark.parametrize("caller", ["one", "admin"])
-async def test_a_device_deleted_and_registered_again_is_joined_by_its_name(inventory, caller, fmt):
+@pytest.mark.parametrize("stored_id", [str(uuid.UUID(int=7)), "zz"], ids=["gone", "not_a_uuid"])
+async def test_a_device_deleted_and_registered_again_is_joined_by_its_name(
+    inventory, stored_id, caller, fmt
+):
     """Inventory no longer has the stored id, so the file holds the stored name, and an
-    import joins the topology to the device that has it now, with a version."""
+    import joins the topology to the device that has it now, with a version. The same goes
+    for a stored id that is not a UUID, which no device can have."""
     canvas = lab.pair_canvas("sw-a", "sw-b")
-    canvas["nodes"][0]["data"]["device"]["id"] = str(uuid.uuid4())
+    canvas["nodes"][0]["data"]["device"]["id"] = stored_id
     await lab.cable_every_pair(TestSessionLocal)
     own = await lab.store(TestSessionLocal, "Lab", lab.ONE, canvas)
     other = await lab.store(TestSessionLocal, "Beside", lab.ONE, lab.pair_canvas("led", "sw-b"))

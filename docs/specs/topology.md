@@ -1612,18 +1612,22 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   anyone while no topology has been edited, renamed, or deleted since, and no device
   renamed or deleted, changes no stored canvas, creates no topology, and adds no version,
   whatever names the topologies have and whichever of their devices were renamed before the
-  export (TOPO-BULK-26). Two kinds of device can still change, those the export writes
-  under the name the canvas stores: one that was deleted, and one that whoever made the
-  export may not see and that was renamed since the canvas was saved. A canvas names its
-  devices by name (TOPO-BULK-9), so when another device has that name, one the importer
-  may see, the import joins the topology to that one, with a version, which is how a
+  export (TOPO-BULK-26); a stored id in another spelling is the one exception (section 13,
+  "Limits by decision"). Three kinds of device can still change, all of which the export
+  writes under the name the canvas stores: one that was deleted, one that whoever made the
+  export may not see and that was renamed since the canvas was saved, and one whose stored
+  id is not a UUID, which the topology PUT stores as sent and no device can have. A file
+  names its devices by name (TOPO-BULK-9), so when a device the importer may see has that
+  name, the import joins the topology to it, with a version, which is how a
   device deleted and registered again under its name is found; when none has, the row is
-  rejected (TOPO-BULK-10). An older export is a
+  rejected (TOPO-BULK-10). A node that stores a device name and no id, or an empty one, is
+  written under that name too; its row is rejected in the same case, and otherwise the
+  import leaves the node as it is stored (TOPO-BULK-16). An older export is a
   file like any other: a topology edited since gets what the file holds, with a version,
   one renamed since is rejected, and one deleted since is created again, owned by the
   caller, unless TOPO-BULK-25 refuses it. \
   Enforced in: `services/cabling/app/services/bulk_service.py` (`_row_target`, `_import_topology_rows`, `NAME_AMBIGUOUS_REASON`, `NAME_IS_ANOTHERS_REASON`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`, `test_a_row_updates_the_topology_it_names_and_no_other`, `test_an_export_of_an_older_release_changes_nothing_stored`, `test_a_device_name_that_another_device_took_points_the_topology_at_it`, `test_owned_match_preferred_over_older_foreign_topology`, `test_an_admins_own_topology_is_not_preferred_over_another_of_its_name`, `test_mixed_create_and_update_batch`); `services/cabling/tests/test_bulk_export_names.py` (`test_an_export_after_a_rename_imported_back_changes_nothing_stored`, `test_a_device_deleted_and_registered_again_is_joined_by_its_name`, `test_a_deleted_device_whose_name_is_free_rejects_its_row`); `services/cabling/tests/test_bulk_round_trip_live_pg.py` (`test_an_export_imported_back_by_anyone_changes_nothing_stored`); `tests/integration/test_bulk_import_export.py` (`test_topologies_of_one_name_exported_and_imported_back_keep_their_canvases`); `tests/e2e/test_flows_effects_playwright.py` (`test_bulk_topology_import_dialog_names_the_row_no_topology_can_be_told_for`)
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`, `test_a_row_updates_the_topology_it_names_and_no_other`, `test_an_export_of_an_older_release_changes_nothing_stored`, `test_a_device_name_that_another_device_took_points_the_topology_at_it`, `test_owned_match_preferred_over_older_foreign_topology`, `test_an_admins_own_topology_is_not_preferred_over_another_of_its_name`, `test_mixed_create_and_update_batch`); `services/cabling/tests/test_bulk_export_names.py` (`test_an_export_after_a_rename_imported_back_changes_nothing_stored`, `test_a_device_deleted_and_registered_again_is_joined_by_its_name`, `test_a_deleted_device_whose_name_is_free_rejects_its_row`, `test_a_canvas_of_any_kind_is_unchanged_after_every_device_is_renamed`); `services/cabling/tests/test_bulk_round_trip_live_pg.py` (`test_an_export_imported_back_by_anyone_changes_nothing_stored`); `tests/integration/test_bulk_import_export.py` (`test_topologies_of_one_name_exported_and_imported_back_keep_their_canvases`); `tests/e2e/test_flows_effects_playwright.py` (`test_bulk_topology_import_dialog_names_the_row_no_topology_can_be_told_for`)
 - **TOPO-BULK-15.** A non-admin whose row has the id of another user's topology, or whose
   name only topologies of other users have, is rejected with the reason starting
   `not_authorized:`, before the edit lock is consulted; admins may update any. An id the
@@ -1817,19 +1821,21 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   an import (TOPO-BULK-14); a device the caller may not see, since any signed-in user may
   export every topology and `GET /topologies/{id}` answers them the stored name already, so
   the file tells nobody a name they could not read before; and a node whose device id is
-  absent or not a UUID. A non-admin's visible devices are read first (TOPO-VIS-1) and only
-  those are asked about, so a hidden device and a deleted one are exported alike; the file
+  absent, empty, or not a UUID. A non-admin's visible devices are read first (TOPO-VIS-1)
+  and only those are asked about, so a hidden device and a deleted one are exported alike; the file
   does not say which names are stored ones. A node with no name is exported without one
   (TOPO-BULK-16), and a node's `label` as it is stored. The export fails closed, with no
   file: 503 `Could not verify device visibility; nothing was exported. Retry the request.`
   when the visible devices cannot be read, and 503 `Could not read device names from
   inventory; nothing was exported. Retry the request.` when any name request fails, answers
   a status other than 200 or a body that is not a list of objects each with a UUID `id` and
-  a `name` that is a string and not empty, or when the requests have not all answered within
-  `EXPORT_NAMES_DEADLINE_SECONDS` (20; at t seconds a request it holds 20 / t of them, so
-  100,000 devices at 100 milliseconds each). The warning
-  `export_device_names_unavailable` logged for the second carries a class name or a fixed
-  reason. No pooled database connection is held during either read. \
+  a `name` that is a string and not empty, or when the name requests have not all answered
+  within `EXPORT_NAMES_DEADLINE_SECONDS` of the first (20; at t seconds a request it holds
+  20 / t of them, so 100,000 devices at 100 milliseconds each). That deadline bounds the
+  name requests only, not the export: a non-admin's visibility lookup comes before them and
+  has its own timeout (TOPO-VIS-1). The warning `export_device_names_unavailable` logged for
+  the second carries a class name, a status (`status 500`), or a fixed reason. No pooled
+  database connection is held during either read. \
   Enforced in: `services/cabling/app/services/bulk_service.py` (`current_device_names`, `_named_devices`, `_exported_name`, `canvas_ids_to_names`, `topology_to_csv_rows`, `EXPORT_NAMES_UNAVAILABLE_DETAIL`, `EXPORT_VISIBILITY_UNAVAILABLE_DETAIL`); `services/cabling/app/services/device_types.py` (`fetch_device_names`, `EXPORT_NAMES_DEADLINE_SECONDS`, `INVENTORY_BATCH_MAX_IDS`); `services/cabling/app/routes/bulk.py` (`export_topologies`) \
   Pinned by: `services/cabling/tests/test_bulk_export_names.py` (`test_an_export_after_a_rename_imported_back_changes_nothing_stored`, `test_a_canvas_of_any_kind_is_unchanged_after_every_device_is_renamed`, `test_a_node_with_no_name_gets_none_from_a_named_node_of_its_device`, `test_a_device_deleted_and_registered_again_is_joined_by_its_name`, `test_a_deleted_device_whose_name_is_free_rejects_its_row`, `test_a_device_the_caller_may_not_see_keeps_its_stored_name`, `test_a_hidden_device_and_a_deleted_one_are_exported_alike`, `test_every_device_is_asked_about_once_in_batches_the_route_takes`, `test_an_export_that_names_no_device_asks_inventory_nothing`, `test_an_export_whose_names_cannot_be_read_is_a_503`, `test_a_later_batch_that_fails_gives_no_file_of_the_names_read_so_far`, `test_a_name_read_that_hangs_is_given_up_at_the_deadline`, `test_an_export_whose_callers_devices_cannot_be_read_is_a_503`, `test_an_export_holds_no_connection_while_it_asks_inventory`); `tests/integration/test_bulk_import_export.py` (`test_an_export_after_device_renames_imported_back_changes_nothing`)
 
@@ -4039,9 +4045,15 @@ None at present.
 - A topology PUT stores `data.device.name` and the other display fields as sent, and a
   save that differs from the stored canvas only in them appends no version
   (TOPO-STRIP-4). The JSON and CSV exports write the stored name of a device that was
-  deleted or that the caller may not see (TOPO-BULK-26), so such a save can change the
-  name an export shows for it with no version recording it. The wiring reads device ids, which every save compares. Recorded in the docstring of
+  deleted, that the caller may not see, or whose stored id is not a UUID (TOPO-BULK-26), so
+  such a save can change the name an export shows for it with no version recording it. The
+  wiring reads device ids, which every save compares. Recorded in the docstring of
   `canvas_save_projection` and in issue #1658.
+- An import compares device ids as they are spelled, so when a canvas stores a device's
+  UUID other than as inventory writes it (in upper case, in braces, with `urn:uuid:`, or
+  without its dashes), the topology's own unchanged export, when it names the device, is a
+  changed canvas to an import (so TOPO-BULK-17 applies), and the first one that is not
+  rejected stores the id in inventory's spelling, of the same device, with one version.
 - Duplicate, reverse-duplicate, and second-cable-on-a-port connections are accepted, and
   ports are not checked against inventory (TOPO-CONN-4). Recorded in the docstring of
   `create_connections_bulk`, the "warn, never block" comment in `MultiConnectDialog.tsx`,
