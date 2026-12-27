@@ -594,6 +594,73 @@ async def test_topologies_of_one_name_exported_and_imported_back_keep_their_canv
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_an_export_after_device_renames_imported_back_changes_nothing(
+    admin_client, fresh_devices, fmt
+):
+    """Issue #2442 through the gateway: a topology of two cabled devices is saved, one of
+    them is renamed, and then its old name is given to a third device. After each rename
+    the export names the devices as they are called now, and imported back, a dry run
+    first, it changes no canvas, revision, or version."""
+    a, b, third = await fresh_devices(3)
+    ends = {"device_a_id": a["id"], "port_a": "eth1", "device_b_id": b["id"], "port_b": "eth1"}
+    cable = await admin_client.post("/cabling/connections", json=ends)
+    assert cable.status_code == 201, cable.text
+    name = f"int-bulk-renamed-{uuid.uuid4().hex[:8]}"
+    created = await admin_client.post("/cabling/topologies", json={"name": name})
+    assert created.status_code == 201, created.text
+    tid = created.json()["id"]
+
+    async def rename(device: dict, new: str) -> None:
+        resp = await admin_client.put(f"/inventory/devices/{device['id']}", json={"name": new})
+        assert resp.status_code == 200, resp.text
+
+    async def stored() -> tuple:
+        detail = await admin_client.get(f"/cabling/topologies/{tid}")
+        versions = await admin_client.get(f"/cabling/topologies/{tid}/versions")
+        assert (detail.status_code, versions.status_code) == (200, 200)
+        return detail.json(), versions.json()
+
+    def device_names(body: bytes) -> list[str]:
+        if fmt == "json":
+            [item] = json.loads(body)["items"]
+            return [n["data"]["device"]["name"] for n in item["canvas"]["nodes"]]
+        [line] = csv.DictReader(io.StringIO(body.decode(), newline=""))
+        return [line["source_device"], line["target_device"]]
+
+    try:
+        data = {"layer": "L1", "source_port_name": "eth1", "target_port_name": "eth1"}
+        canvas = {
+            "nodes": [
+                {"id": n, "data": {"device": {"id": device["id"], "name": device["name"]}}}
+                for n, device in (("n1", a), ("n2", b))
+            ],
+            "edges": [{"id": "e1", "source": "n1", "target": "n2", "data": data}],
+        }
+        saved = await admin_client.put(f"/cabling/topologies/{tid}", json={"canvas_data": canvas})
+        assert saved.status_code == 200, saved.text
+        before = await stored()
+        renamed = a["name"] + "-renamed"
+        for device, new in ((a, renamed), (third, a["name"])):
+            await rename(device, new)
+            export = await admin_client.get("/cabling/topologies/export", params={"format": fmt})
+            body = _file_of(export, fmt, {name})
+            assert device_names(body) == [renamed, b["name"]]
+            for dry_run in ("true", "false"):
+                resp = await admin_client.post(
+                    "/cabling/topologies/import",
+                    params={"format": fmt, "dry_run": dry_run},
+                    files={"file": (f"t.{fmt}", io.BytesIO(body), "text/plain")},
+                )
+                assert resp.status_code == 200, resp.text
+                rows = [(r["action"], r["identity"], r["reason"]) for r in resp.json()["rows"]]
+                assert rows == [("update", name, None)]
+                assert await stored() == before
+    finally:
+        await delete_topology_checked(admin_client, tid)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("dry_run", ["true", "false"])
 @pytest.mark.parametrize("fragment", ["deep", "long_int"])
 async def test_topology_import_the_parser_refuses_is_a_fixed_422_for_a_non_admin(

@@ -336,7 +336,11 @@ the hypervisor on the target instance first.
 
 JSON is the lossless round-trip format. Each item is a topology's `id` and `name` plus
 its `canvas` (the React Flow nodes and edges). On export, each node's
-`data.device.id` is replaced by the device `name` under `data.device.name`; on
+`data.device.id` is replaced by the device `name` under `data.device.name`: the name the
+device has now in inventory, also when it was renamed after the topology was saved. A
+device that was deleted, or that the person exporting may not see, is written under the
+name saved with the topology. When inventory does not answer, the export fails with a 503
+and there is no file; try again. On
 import, that name resolves back to a local device id. A topology whose stored canvas
 does not have the shape above is left out of the export, JSON or CSV, and the
 response header `X-Export-Skipped` says how many were left out (`0` when none was).
@@ -372,11 +376,15 @@ a topology: rename it on its page.
 What this means for the usual files:
 
 - **HERD's own export, imported back here unchanged**, by anyone, while no topology was
-  edited, renamed, or deleted since, changes no canvas, creates no topology, and adds no
-  version, whatever the topologies are called. Each row
-  reports `update` or, for a topology you may not update, `reject`. (A device that was
-  renamed since the canvas was last saved rejects the row, and when its old name now
-  belongs to another device, the topology is joined to that one, with a new version.) With
+  edited, renamed, or deleted since, and no device renamed or deleted, changes no canvas,
+  creates no topology, and adds no
+  version, whatever the topologies are called and whichever devices were renamed before the
+  export. Each row
+  reports `update` or, for a topology you may not update, `reject`. (Two kinds of device
+  are in the file under the name saved with the topology: one that was deleted, and one
+  that was renamed and that the person who exported may not see. When no device has that
+  name, the row is rejected; when another device has it, the topology is joined to that
+  one, with a new version, as it should be for a device deleted and registered again.) With
   an older export, a topology that you may update and that was edited since gets what the
   file holds, with a new version; one renamed since is rejected; and one deleted since is
   created again and is yours, unless another topology has its name now.
