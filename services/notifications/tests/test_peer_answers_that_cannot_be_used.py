@@ -2,7 +2,7 @@
 
 Five reads, each with the documented answer of its other failures:
 
-- the preferences proxy: 503, and a write sends nothing to user-profile (INTEG-PREFS-3);
+- the preferences proxy, a read or a save: 503 (INTEG-PREFS-3);
 - the consumer's preferences read: the defaults for this event only (INTEG-PREFS-6,
   INTEG-PREFS-7);
 - a user's contact: none, not cached (INTEG-OUT-5, INTEG-OUT-6);
@@ -147,9 +147,8 @@ async def client():
 
 @pytest.mark.parametrize("method", ["GET", "PUT"])
 @pytest.mark.parametrize(("body", "reason"), PREFERENCES.values(), ids=PREFERENCES)
-async def test_the_proxy_answers_503_and_writes_nothing(client, caplog, method, body, reason):
-    """A write over a read that could not be used would store the defaults over the
-    user's own choices, so nothing is sent."""
+async def test_the_proxy_answers_503(client, caplog, method, body, reason):
+    """Never the defaults, which would show, as stored, choices the user did not make."""
     update = {"json": {"events": {"reservation.completed": False}}} if method == "PUT" else {}
     async with _peers_answer({"/preferences": _content(body)}) as seen:
         resp = await client.request(method, "/notifications/preferences", **update)
@@ -157,7 +156,7 @@ async def test_the_proxy_answers_503_and_writes_nothing(client, caplog, method, 
         503,
         {"detail": "user-profile answer could not be read"},
     )
-    assert [r.method for r in seen] == ["GET"]
+    assert [r.method for r in seen] == ["GET" if method == "GET" else "PATCH"]
     line = _the_line(caplog, "routers.notifications")
     assert (line.action, line.reason) == ("prefs_read_malformed", reason)
 
