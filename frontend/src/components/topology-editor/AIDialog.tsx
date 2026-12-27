@@ -5,9 +5,11 @@ import { isAxiosError } from "axios";
 import { Modal } from "@/components/ui/Modal";
 import { useAIGenerate, useAIStatus } from "@/api/ai";
 import {
+  dailyAiLimitText,
   errorDetail,
   formatMixedTypesDetail,
   formatUnconnectableDetail,
+  responseDetail,
   topologyMixedTypesDetail,
   topologyUnconnectableDetail,
 } from "@/lib/errors";
@@ -160,14 +162,15 @@ export function AIDialog({ open, onClose, onProposal }: AIDialogProps) {
           // Issue #2034: the model did not answer within the service's bounds
           // (AI-GEN-22); the service's fixed sentence says so and what to do.
           toast.error(errorDetail(err, "The AI model did not answer in time. Retry the request."));
-        } else if (err.response?.status === 409) {
-          // Issue #1948: the service's own sentence (nothing available, or the
-          // inventory shifted), as text; it says what to try next.
+        } else if (err.response?.status === 429) {
+          toast.error(dailyAiLimitText(responseDetail(err)));
+        } else {
+          // Issue #2338: any other status shows the server's own reason, as
+          // text, when it gives one a person can read: the 409s of issue #1948,
+          // a refused window or field, a failed file reader.
           toast.error(errorDetail(err, "Failed to generate topology"), {
             className: BREAK_ANYWHERE_CLASS,
           });
-        } else {
-          toast.error("Failed to generate topology");
         }
       } else {
         toast.error("Failed to generate topology");

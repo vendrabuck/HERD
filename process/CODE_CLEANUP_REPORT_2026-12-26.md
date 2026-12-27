@@ -1,13 +1,13 @@
 # Code cleanup report, 2026-12-26
 
 A review of HERD for dead and repeated code, and the cleanup that followed. It is written
-for the Claude session that reviews this branch: it says what was done in order, why each
+for the reviewer of the cleanup: it says what was done in order, why each
 change is believed safe, what was run, what was not, and where the author got it wrong on
 the way. Treat every claim here as something to check. Section 7 has the commands.
 
-- Branch: `claude/brave-rubin-mmvnde`, from `main` at `0343865`.
-- Author: one Claude Opus 5.6 session in a cloud container. **No sub-agent was used**, so
-  there was no sub-agent work to review. Nobody but the author has reviewed this.
+- Branch: the cleanup branch merged as pull request #2455, cut from `main` at `0343865`.
+- Author: one author working alone in a cloud container. Nobody but the author had reviewed
+  this when it was written.
 - Size without this report: 73 files, about 1,120 lines out and 290 in.
 - Intended behaviour change: one warning line printed by `make seed` (2.6). Nothing else.
 
@@ -195,7 +195,7 @@ ruff clean. After this run only this report's own text changed.
 ## 7. How to check this
 
 ```
-git diff 0343865...claude/brave-rubin-mmvnde --stat
+git diff 0343865 de77ad5 --stat
 make lint
 make test
 make test-frontend test-frontend-tz
@@ -214,3 +214,67 @@ Read these first, as the places a mistake would cost most:
 2. `services/common/herd_common/jetstream.py` and the four `app/config.py` files
 3. `services/execution/tests/_migration_module.py` and the tests that use it
 4. The hooks removed in 2.5, against any page planned for them
+
+## 8. Notes for the reviewer
+
+Added after the cleanup, at the owner's invitation. The reviewer knows the rules of this
+repository and why they exist better than the author does. Everything under "Recommended" is
+an opinion, not a decision of the owner: weigh it against those rules, and drop what does not
+fit, this section and this file included.
+
+### Added with these notes
+
+`docs/RECOVERY.md`, a one-page backup and restore note, linked from `README.md` and
+`docs/OPERATIONS.md`, with its own changelog fragment, is added in the same pull request as
+these notes. It was written after the cleanup had merged as #2455.
+
+It was rehearsed: the 18-container stack was started from a clone, given one secret and one
+driver, backed up, wiped with its volumes, and restored into a second clone with the
+commands of the note. Sign-in, the secret's value, and the driver's digest came back.
+Started with a different `SECRETS_KEK`, the secrets service refused to start, as documented.
+
+What differs from a real restore:
+
+- The Dockerfiles were patched in the throwaway clones only, because the sandbox blocks
+  part of ghcr.io: `uv` came from PyPI, and the sandbox's CA was added. The unpatched build
+  was not run.
+- The note's `dc` function was used without `-f docker-compose.yml`, because the build
+  patch came in through `COMPOSE_FILE`. The files used were the base file and that patch.
+- Not tried: the `make up` form, MinIO, real equipment, live bookings, a dump from an
+  older release.
+
+### Decided by the owner
+
+- **Do not track a `.gitignore`.** The author proposed it and the owner said no. Nothing
+  was added.
+
+### Recommended
+
+1. In `docs/RECOVERY.md`, add `echo ".env" >> .git/info/exclude` before the step that puts
+   `.env` in place. A restore starts from a fresh clone, which has no ignore rules. It was
+   offered to the owner and not answered, so it was not done.
+2. Write down why `.gitignore` is untracked. The documents say that it is, and the author
+   found no reason given, which is why the author proposed the wrong thing. One sentence in
+   `docs/specs/DEVELOPMENT.md` would stop the next contributor doing the same.
+3. Run `make gate` on `main` if it has not been run since the cleanup merged as pull request
+   #2455. Section 4 lists what could not be run.
+4. Decide whether `ix_execution_runs_dedupe_device_action` still earns its place (2.1).
+5. Split the largest files when they are next touched, rather than in one sweep:
+   the three largest outside tests and migrations are execution's `nats_consumer.py`
+   (7,520 lines), reservations' `reservation_service.py` (5,752), and
+   `TopologyEditorPage.tsx` (3,449).
+6. Look for other tests that exercise a copy instead of the code that runs, as in 2.2.
+   Tests of a migration's frozen copy are the likely place. The author checked only the
+   three execution backfills.
+
+### View of the codebase
+
+It is in unusually good order for its size: little repetition, no orphan modules, failure
+paths thought through, and rules held by tests rather than by memory. The API type map
+caught a mistake of the author, which is what it is for.
+
+The cost is volume. Twelve services, more than 54,000 backend tests, and very long
+convention entries are a lot for one owner to hold. Passing tests are also weaker evidence
+when the same author wrote the code, the tests, and the review. So prefer checks
+that do not share that blind spot: put a fault in and see a test fail, or run the real
+thing. When a change could either add or remove something, removal deserves a fair hearing.

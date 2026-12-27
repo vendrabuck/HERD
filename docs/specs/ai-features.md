@@ -2713,12 +2713,18 @@ plain sentences.
 - **AI-UI-2.** The generate dialog disables Generate for an empty prompt, names each
   unwireable connection on a `topology_unconnectable` 422, shows the server detail on a
   503 (or a provider-neutral sentence) and on a 504 (or `The AI model did not answer in
-  time. Retry the request.`, for a 504 without one, as a gateway's is; issue #2034), and
-  prefixes 502s with `AI proposal rejected:`.
+  time. Retry the request.`, for a 504 without one, as a gateway's is; issue #2034),
+  prefixes 400s with `Upload rejected:` and 502s with `AI proposal rejected:`, and on a
+  429 says `Daily AI limit reached; it resets at <time>`, the quota's `reset_at`
+  (AI-QUOTA-2) in the viewer's own time zone (`dailyAiLimitText`; a string or list detail
+  is shown as text instead, and any other body reads `Daily AI limit reached`). Any other
+  status, AI-UI-19's 422 apart, shows the server's reason through `errorDetail`, a string
+  or a validation list; `Failed to generate topology` is only for an answer with no usable
+  reason, and for no answer (issue #2338).
   Each unwireable connection reads `<role> to <role>`, each role through `isolated`
   (`formatUnconnectableDetail`), and the toast takes `BREAK_ANYWHERE_CLASS` (issue #1854). \
-  Enforced in: `frontend/src/components/topology-editor/AIDialog.tsx` (`AIDialog`); `frontend/src/lib/errors.ts` (`formatUnconnectableDetail`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
-  Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`disables Generate when the prompt is empty`, `surfaces the server detail on a 503 and never names ANTHROPIC_API_KEY`, `falls back to a provider-agnostic 503 message when the body has no detail`, `names each unwireable connection on the structured 422`, `keeps the plain-string fallback for a 422 that is not structured`, `toasts the 502 upstream detail`, `toasts the service's 504 sentence when the model did not answer in time (issue #2034)`, `names the timeout when a 504 carries no detail, as a gateway's does (issue #2034)`); `frontend/src/test/lib/errors.test.ts` (`renders one 'source to target' line per pair under the message`, `holds a role name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`)
+  Enforced in: `frontend/src/components/topology-editor/AIDialog.tsx` (`AIDialog`); `frontend/src/lib/errors.ts` (`formatUnconnectableDetail`, `dailyAiLimitText`, `errorDetail`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`disables Generate when the prompt is empty`, `surfaces the server detail on a 503 and never names ANTHROPIC_API_KEY`, `falls back to a provider-agnostic 503 message when the body has no detail`, `names each unwireable connection on the structured 422`, `prefixes a 400 with Upload rejected (#1040)`, `says when the daily AI limit resets, in the person's own time zone, on a 429 (issue #2338)`, `says the daily AI limit is reached, with no time, on a 429 with %s (issue #2338)`, `shows the server's reason on %s (issue #2338)`, `keeps the fixed sentence for %s (issue #2338)`, `toasts the 502 upstream detail`, `toasts the service's 504 sentence when the model did not answer in time (issue #2034)`, `names the timeout when a 504 carries no detail, as a gateway's does (issue #2034)`); `frontend/src/test/lib/errors.test.ts` (`renders one 'source to target' line per pair under the message`, `holds a role name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`, `dailyAiLimitText (issue #2338)`)
 - **AI-UI-3.** `topologyUnconnectableDetail` narrows only a 422 whose detail has
   `error: topology_unconnectable`, a string `message`, and a `pairs` array whose every
   entry is an object with string `source_role`, `target_role`, `source_template`, and
@@ -2887,12 +2893,15 @@ plain sentences.
   Enforced in: `frontend/src/components/topology-editor/AIDialog.tsx` (`AIDialog`); `frontend/src/lib/errors.ts` (`topologyMixedTypesDetail`, `formatMixedTypesDetail`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
   Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`names the templates per type on the mixed-types 422 (#1038)`); `frontend/src/test/lib/errors.test.ts` (`narrows the structured 422 body`, `returns null for the unconnectable 422 and a plain string`, `renders the message then one line per type`, `the AI narrowers check every entry they format (issue #1406)`, `holds a template name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`)
 - **AI-UI-20.** A turn the assistant refuses before the stream opens shows one sentence in
-  an error bubble and the same sentence in a toast, and starts no conversation: 503 `AI
-  feature is not configured`, 404 `Reservation not found` (or, when the detail mentions
-  the conversation, the AI-UI-10 reset with `Conversation expired; starting a new one`),
-  429 and 422 and 502 the server's detail (else `Daily AI limit reached`, `Question was
-  rejected`, `Assistant failed`), 504 `Assistant timed out; try again`, and any other
-  status, a 413 included, `Failed to ask the assistant`. A 401 is first handled as
+  an error bubble and the same sentence in a toast, and starts no conversation: 503 the
+  server's detail, so the tab says that AI is not configured only when the server said so
+  (`AI orchestrator is not configured`), else, for an empty body, an HTML body, or any
+  other body with no usable detail, `The assistant could not be reached; try again` (issue
+  #2337); 404 `Reservation not found` (or, when the detail mentions the conversation, the
+  AI-UI-10 reset with `Conversation expired; starting a new one`); 429 AI-UI-2's sentence
+  for it (`dailyAiLimitText`, issue #2338); 422 and 502 the server's detail (else
+  `Question was rejected`, `Assistant failed`); 504 `Assistant timed out; try again`; and
+  any other status, a 413 included, `Failed to ask the assistant`. A 401 is first handled as
   apiClient handles one: the client's single-flight session refresh (`freshTokenOfSameAccount`,
   shared with every other request of the tab) and ONE retry of the turn with the new
   token. A second 401 fails the turn with no further refresh, and a failed refresh fails
@@ -2902,8 +2911,8 @@ plain sentences.
   asked, as every request does (IAM-UI-2 in `identity-and-access.md`): after a sign-out or
   a change of account its stream is closed, no further frame is shown or stored, and the
   turn says nothing. \
-  Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `pushErrorBubble`); `frontend/src/api/ai.ts` (`AssistantStreamError`, `streamReservationAssistant`); `frontend/src/api/client.ts` (`freshTokenOfSameAccount`) \
-  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`maps each pre-stream refusal to its sentence in the error bubble and the toast`, `toasts a mapped message on a pre-stream 503`, `starts a fresh conversation after a 404 that names the conversation`, `refreshes an expired session once and shows the answer`); `frontend/src/test/api/aiStream.test.ts` (`refreshes once on a 401 and retries the stream with the new token`, `shares one refresh between two streams that both got a 401`, `signs the session out and fails the turn with the 401 when the refresh is refused`, `keeps the tokens and fails the turn when the refresh errors without a refusal`, `retries at most once: a second 401 fails the turn with no second refresh`, `does not refresh on any other refusal`, `to %s, the stream is closed and nothing more is passed on`, `by new tokens of the same account, the turn goes on to its end`, `a stream that breaks off after it says nothing; before it, the turn fails`, `a 401 whose refresh returns another account is not sent again, and the turn is dropped`, `an answer %i that arrives after it is dropped, with no refresh`, `the answer to the one retry is dropped too when the account changes while it is out`, `a finished turn no longer watches the signed-in account`, `a turn asked with nobody signed in fails with its 401 and asks for no refresh`)
+  Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `pushErrorBubble`); `frontend/src/api/ai.ts` (`AssistantStreamError`, `streamReservationAssistant`, `streamSetupError`); `frontend/src/lib/errors.ts` (`dailyAiLimitText`); `frontend/src/api/client.ts` (`freshTokenOfSameAccount`) \
+  Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`maps each pre-stream refusal to its sentence in the error bubble and the toast`, `toasts a mapped message on a pre-stream 503`, `says the assistant could not be reached for a 503 with %s (issue #2337)`, `starts a fresh conversation after a 404 that names the conversation`, `refreshes an expired session once and shows the answer`); `frontend/src/test/api/aiStream.test.ts` (`refreshes once on a 401 and retries the stream with the new token`, `shares one refresh between two streams that both got a 401`, `signs the session out and fails the turn with the 401 when the refresh is refused`, `keeps the tokens and fails the turn when the refresh errors without a refusal`, `retries at most once: a second 401 fails the turn with no second refresh`, `does not refresh on any other refusal`, `to %s, the stream is closed and nothing more is passed on`, `by new tokens of the same account, the turn goes on to its end`, `a stream that breaks off after it says nothing; before it, the turn fails`, `a 401 whose refresh returns another account is not sent again, and the turn is dropped`, `an answer %i that arrives after it is dropped, with no refresh`, `the answer to the one retry is dropped too when the account changes while it is out`, `a finished turn no longer watches the signed-in account`, `a turn asked with nobody signed in fails with its 401 and asks for no refresh`)
 
 - **AI-UI-21.** The generate dialog has `Start time` and `End time` inputs
   (`datetime-local`) that default as the commit dialog's do, one and five hours after

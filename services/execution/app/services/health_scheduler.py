@@ -15,7 +15,8 @@ inventory's /devices/health-config endpoint every
 poll_interval_seconds on a device or template takes effect within
 roughly five minutes without thrashing inventory: each read also pulls closer the next
 poll of a registered device that is further away than its interval allows
-(`_pull_polls_closer`, issue #2276). Between two reads it learns the
+(`_pull_polls_closer`, issue #2276), and makes due the row of one that was never polled
+(issue #2277). Between two reads it learns the
 interval of a device whose row is due from the answer that says whether the device
 exists, so an old registry puts off no poll (issue #2216).
 
@@ -281,7 +282,8 @@ async def _refresh_registry_if_due(
 ) -> None:
     """Refresh the cached registry on the configured cadence, seed missing rows, make
     due the far-off rows of devices the registry does not list, and pull closer the next
-    poll of a listed device that is further away than its interval allows.
+    poll of a listed device that is further away than its interval allows or that would
+    be its first.
 
     Updates _registry in place. Any device newly present in the registry
     without a device_health_status row gets a stub inserted with
@@ -304,7 +306,7 @@ async def _refresh_registry_if_due(
     _registry_last_refresh = now
     await _seed_missing_status_rows(db, fetched.keys(), now)
     await _make_unregistered_rows_due(db, fetched.keys(), now)
-    await _pull_polls_closer(db, fetched)
+    await _pull_polls_closer(db, fetched, now)
 
 
 async def _seed_missing_status_rows(
@@ -397,7 +399,9 @@ def _not_claimed(now: datetime):
     return or_(DeviceHealthStatus.claimed_until.is_(None), DeviceHealthStatus.claimed_until <= now)
 
 
-async def _pull_polls_closer(db: AsyncSession, intervals: dict[uuid.UUID, int]) -> None:
+async def _pull_polls_closer(
+    db: AsyncSession, intervals: dict[uuid.UUID, int], tick_now: datetime
+) -> None:
     """Pull closer each registered row whose next poll is too far away (OPS-POLL-17).
 
     Too far is further than a poll that ended now could put it: one effective interval,
@@ -408,8 +412,16 @@ async def _pull_polls_closer(db: AsyncSession, intervals: dict[uuid.UUID, int]) 
     peer scheduled with an older registry. A row scheduled with the interval and the
     settings in force is never too far, so a refresh with nothing changed writes nothing.
 
+    A row never polled has no poll to count an interval from, so any wait is too far. It
+    was normally put off while its device had no interval, or while inventory did not say
+    that it had one, or its due time was not given back (OPS-POLL-4). It is made due at
+    `tick_now`, the time of the tick this refresh is part of, so that tick can poll it, as
+    a row `_seed_missing_status_rows` inserts (issue #2277). A due row is not taken, so
+    this happens once and the row keeps its place among the due rows.
+
     A row whose poll is running is left alone: that poll schedules the next one. Its
-    `next_poll_at` alone does not tell it from a row on a five-minute interval, hence
+    `next_poll_at` alone does not tell it from a row on a five-minute interval, nor
+    `last_polled_at` a first poll that is running from a row put off, hence
     `claimed_until`.
 
     Locks, chunks, and failures are as in `_make_unregistered_rows_due`: SKIP LOCKED, so
@@ -418,8 +430,11 @@ async def _pull_polls_closer(db: AsyncSession, intervals: dict[uuid.UUID, int]) 
 
     def _pulled(rows, now: datetime) -> dict[uuid.UUID, datetime]:
         closer = {}
-        for device_id, next_poll_at, failures, tier in rows:
+        for device_id, next_poll_at, last_polled_at, failures, tier in rows:
             if device_id not in intervals:
+                continue
+            if last_polled_at is None:
+                closer[device_id] = tick_now
                 continue
             interval = _effective_interval(intervals[device_id], tier)
             _, longest = _poll_wait(interval, failures)
@@ -432,6 +447,7 @@ async def _pull_polls_closer(db: AsyncSession, intervals: dict[uuid.UUID, int]) 
             select(
                 DeviceHealthStatus.device_id,
                 DeviceHealthStatus.next_poll_at,
+                DeviceHealthStatus.last_polled_at,
                 DeviceHealthStatus.consecutive_failures,
                 DeviceHealthStatus.poll_tier,
             )
@@ -461,8 +477,8 @@ async def _pull_polls_closer(db: AsyncSession, intervals: dict[uuid.UUID, int]) 
             await db.commit()
     except Exception as exc:
         logger.error(
-            "health_polls_not_pulled_closer: a shortened poll interval waits for the next "
-            "refresh (%s)",
+            "health_polls_not_pulled_closer: a shortened poll interval, or a first poll that "
+            "was put off, waits for the next refresh (%s)",
             type(exc).__name__,
             extra={"action": "health_polls_not_pulled_closer", "error_class": type(exc).__name__},
         )
@@ -643,8 +659,9 @@ async def _make_due_again(
     `taken` maps each device to its row's `next_poll_at` and `last_polled_at` when the
     tick took it. The old due time, not the present, keeps the row's place among the due
     rows. Whatever moved the row meanwhile saw the tick's time and not the due one: a
-    booking (OPS-TIER-3) and a peer's registry refresh (OPS-POLL-17) both pull it to some
-    interval from now, and neither delays a row that is due. So the row gets its due time
+    booking (OPS-TIER-3) pulls it to some interval from now, a peer's registry refresh
+    (OPS-POLL-17) does too or, when the device was never polled, makes it due as of the
+    peer's tick, and neither delays a row that is due. So the row gets its due time
     back whatever time it holds, unless a peer has polled it since or is polling it now,
     or it was made due earlier still.
 
