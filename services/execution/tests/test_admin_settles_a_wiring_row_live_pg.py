@@ -1,9 +1,10 @@
 """Postgres-live proof of the admin settle of one wiring row (issues #2177 and #2191,
-WIRE-RETRY-28 and WIRE-RETRY-30).
+WIRE-RETRY-28 to WIRE-RETRY-30).
 
-The three kinds of row of _settle_stage.py through execution's route on PostgreSQL 16, and
-the races SQLite cannot stage, each with the second writer SEEN waiting on the row's lock in
-pg_stat_activity before the first one commits:
+The three kinds of row of _settle_stage.py through execution's route on PostgreSQL 16, which
+allocations a settle releases in every case of `require_checked_vlans`, and the races SQLite
+cannot stage, each with the second writer SEEN waiting on the row's lock in pg_stat_activity
+before the first one commits:
 
 - two admins settle one row at once: it is written once, its number is released once, and
   the second call answers `already_settled`;
@@ -135,6 +136,49 @@ async def test_a_row_with_no_error_is_settled_on_every_layer(stage, layer):
     rid = await stage.layer_row(layer, last_error=None)
     assert (await stage.settle(layer, rid)).status_code == 200
     assert (await stage.read(layer, rid)).status == "RELEASED"
+
+
+# The row being settled, whether another join that names no number is pending, the numbers
+# sent, and what comes of it: the numbers asked for, or the numbers released.
+EVERY = [VLAN, VLAN + 1, VLAN + 2, VLAN + 3]
+RELEASES = {
+    "no_row_names_a_number": ("owed", False, [], {"asked": [VLAN + 1]}),
+    "it_is_confirmed": ("owed", False, [VLAN + 1], {"released": EVERY[:2]}),
+    "named_numbers_are_confirmed_too": ("owed", False, EVERY[1:], {"released": EVERY[:2]}),
+    "the_row_is_such_a_join": ("join", False, [VLAN + 1], {"asked": [VLAN, VLAN + 2, VLAN + 3]}),
+    "all_is_confirmed_for_it": ("join", False, EVERY, {"released": EVERY[:2]}),
+    "such_a_join_is_beside_it": ("owed", True, [VLAN + 1], {"asked": [VLAN]}),
+    "its_own_is_confirmed": ("owed", True, EVERY[:2], {"released": EVERY[:2]}),
+}
+
+
+@pytest.mark.parametrize("case", RELEASES)
+async def test_a_settle_releases_its_own_and_the_confirmed_numbers_and_no_other(stage, case):
+    """Every case of require_checked_vlans. The reservation holds N1, the next number, which
+    no row names, one a FAILED row names, and one an ACTIVE row names."""
+    settled, join_beside, sent, expected = RELEASES[case]
+    await stage.end()
+    held = {VLAN: stage.n1}
+    for vlan in EVERY[1:]:
+        held[vlan] = await stage.allocation(stage.a, vlan)
+    await stage.layer_row("l2", port="owed", vlan_assignment_id=held[VLAN + 2])
+    member = {"status": "ACTIVE", "intended": "ACTIVE", "last_error": None}
+    await stage.layer_row("l2", port="member", vlan_assignment_id=held[VLAN + 3], **member)
+    pending = {"intended": "ACTIVE", "vlan_assignment_id": uuid.UUID(int=0)}
+    if join_beside:
+        await stage.layer_row("l2", port="joining", **pending)
+    rid = await stage.layer_row("l2", **(pending if settled == "join" else {}))
+
+    resp = await stage.settle("l2", rid, checked_vlan_ids=sent)
+
+    if "asked" in expected:
+        assert (resp.status_code, resp.json()["detail"]["vlan_ids"]) == (409, expected["asked"])
+        assert (await stage.read("l2", rid)).status == "FAILED"
+    else:
+        assert resp.status_code == 200, resp.text
+    released = [vlan for vlan in EVERY if await stage.va_status(held[vlan]) == "RELEASED"]
+    assert released == expected.get("released", [])
+    assert {vlan for _, _, vlan in stage.driven} == set(released)
 
 
 async def test_two_admins_at_once_settle_a_row_once(stage):

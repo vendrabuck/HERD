@@ -727,6 +727,27 @@ async def test_an_expired_claim_holds_nothing_on_a_frozen_reservation():
     assert up.actions("delete_vlan") == [(None, SEEDED_VLAN)]
 
 
+@pytest.mark.parametrize("limited", [False, True])
+async def test_a_check_limited_to_some_allocations_releases_no_other(limited):
+    """`only` narrows the candidates and frees nothing the check would keep: B is named by a
+    FAILED row. With no `only` the check releases every orphan."""
+    a = await _add_allocation(RES, SEEDED_VLAN, FABRIC_1, [S1])
+    b = await _add_allocation(RES, SEEDED_VLAN + 1, uuid.uuid4(), [S1])
+    c = await _add_allocation(RES, SEEDED_VLAN + 2, uuid.uuid4(), [S1])
+    await _add_membership(RES, b, S1, "0/0/7", status="FAILED", intended="RELEASED")
+    await _freeze()
+    limit = {"only": {a, b}} if limited else {}
+    up = _Upstreams()
+    with ExitStack() as stack:
+        up.enter(stack)
+        await nats_consumer._release_reservation_orphaned_allocations(
+            RES_ID, up.reader(), _db_session_factory(), **limit
+        )
+    rows = await _allocations()
+    kept = "ACTIVE" if limited else "RELEASED"
+    assert [rows[va].status for va in (a, b, c)] == ["RELEASED", "ACTIVE", kept]
+
+
 async def test_a_claimed_release_row_holds_nothing_on_a_frozen_reservation():
     """Clause 2 counts a live claim on a FAILED intended-ACTIVE row only. A release
     retry holding its claim on a FAILED intended-RELEASED row of a frozen reservation

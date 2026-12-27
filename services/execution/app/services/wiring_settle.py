@@ -258,14 +258,12 @@ async def _check_allocations(
     reservation_id, allocations: set[uuid.UUID], get_db_session, reader: UpstreamReader | None
 ) -> list[dict]:
     """The reservation-wide check, over `allocations` only; what became of each of them."""
-    from app.services.nats_consumer import _release_orphaned_allocations
+    from app.services.nats_consumer import _release_reservation_orphaned_allocations
 
-    async with get_db_session() as db:
-        orphaned = await reservation_orphaned_allocations(db, reservation_id)
-    release = [va_id for va_id in orphaned if va_id in allocations]
-    if release:
-        async with open_reader(reader) as ctx:
-            await _release_orphaned_allocations(release, get_db_session, ctx, reservation_wide=True)
+    async with open_reader(reader) as ctx:
+        await _release_reservation_orphaned_allocations(
+            str(reservation_id), ctx, get_db_session, only=allocations
+        )
     async with get_db_session() as db:
         rows = await db.scalars(
             select(VlanAssignment)
