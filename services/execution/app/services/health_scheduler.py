@@ -412,8 +412,9 @@ async def _pull_polls_closer(
     peer scheduled with an older registry. A row scheduled with the interval and the
     settings in force is never too far, so a refresh with nothing changed writes nothing.
 
-    A row never polled has no poll to count an interval from, so any wait is too far: it
-    was put off while its device had no interval (OPS-POLL-4). It is made due at
+    A row never polled has no poll to count an interval from, so any wait is too far. It
+    was normally put off while its device had no interval, or while inventory did not say
+    that it had one, or its due time was not given back (OPS-POLL-4). It is made due at
     `tick_now`, the time of the tick this refresh is part of, so that tick can poll it, as
     a row `_seed_missing_status_rows` inserts (issue #2277). A due row is not taken, so
     this happens once and the row keeps its place among the due rows.
@@ -658,8 +659,9 @@ async def _make_due_again(
     `taken` maps each device to its row's `next_poll_at` and `last_polled_at` when the
     tick took it. The old due time, not the present, keeps the row's place among the due
     rows. Whatever moved the row meanwhile saw the tick's time and not the due one: a
-    booking (OPS-TIER-3) and a peer's registry refresh (OPS-POLL-17) both pull it to some
-    interval from now, and neither delays a row that is due. So the row gets its due time
+    booking (OPS-TIER-3) pulls it to some interval from now, a peer's registry refresh
+    (OPS-POLL-17) does too or, when the device was never polled, makes it due as of the
+    peer's tick, and neither delays a row that is due. So the row gets its due time
     back whatever time it holds, unless a peer has polled it since or is polling it now,
     or it was made due earlier still.
 
