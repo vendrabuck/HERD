@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, fireEvent, within } from "@testing-library/react";
+import { act, render, screen, fireEvent, within } from "@testing-library/react";
 import { TransferList, type TransferItem } from "@/components/ui/TransferList";
 
 const available = [
@@ -64,8 +64,8 @@ describe("TransferList", () => {
     expect(screen.queryByText("Charlie")).toBeNull();
   });
 
-  it("assigns selected items when right arrow clicked", () => {
-    const onAssign = vi.fn();
+  it("assigns selected items when right arrow clicked", async () => {
+    const onAssign = vi.fn(async () => true);
     render(
       <TransferList
         availableItems={available}
@@ -82,7 +82,9 @@ describe("TransferList", () => {
     // Click assign button (right arrow)
     const buttons = screen.getAllByRole("button");
     const assignBtn = buttons[0]; // first button is right arrow
-    fireEvent.click(assignBtn);
+    await act(async () => {
+      fireEvent.click(assignBtn);
+    });
 
     expect(onAssign).toHaveBeenCalledWith(["1"]);
   });
@@ -156,7 +158,7 @@ describe.each([
   const other: TransferItem[] = [{ id: "z", label: "zoe", sublabel: "zoe@test.com" }];
 
   function mount(items: TransferItem[] = people) {
-    const onAssign = vi.fn();
+    const onAssign = vi.fn(async () => true);
     const onUnassign = vi.fn();
     const ui = (now: TransferItem[], isLoading = false) => (
       <TransferList
@@ -181,6 +183,11 @@ describe.each([
     within(screen.getByText(label).closest("label") as HTMLElement).getByRole("checkbox");
   const tick = (label: string) => fireEvent.click(box(label));
   const moveButton = () => screen.getAllByRole("button")[index];
+  /** Presses a move button and lets the page's answer (taken, for an add) arrive. */
+  const press = (at = index) =>
+    act(async () => {
+      fireEvent.click(screen.getAllByRole("button")[at]);
+    });
 
   /** The button says the count in its text and its tooltip, and is live only for one or more. */
   function expectWillMove(count: number) {
@@ -194,7 +201,7 @@ describe.each([
     }
   }
 
-  it("with two ticked and a search for one of them, only that one moves", () => {
+  it("with two ticked and a search for one of them, only that one moves", async () => {
     const { moved, otherMoved } = mount();
     tick("admin");
     tick("user2");
@@ -202,23 +209,23 @@ describe.each([
     search("user2");
     expect(box("user2")).toBeChecked();
     expectWillMove(1);
-    fireEvent.click(moveButton());
+    await press();
     expect(moved.mock.calls).toEqual([[["u2"]]]);
     expect(otherMoved).not.toHaveBeenCalled();
     expectWillMove(0);
   });
 
-  it("with a search that hides every ticked item, nothing can be moved", () => {
+  it("with a search that hides every ticked item, nothing can be moved", async () => {
     const { moved } = mount();
     tick("admin");
     search("user2");
     expect(box("user2")).not.toBeChecked();
     expectWillMove(0);
-    fireEvent.click(moveButton());
+    await press();
     expect(moved).not.toHaveBeenCalled();
   });
 
-  it("a tick the search hid does not come back when the search is cleared, and one it kept stays", () => {
+  it("a tick the search hid does not come back when the search is cleared, and one it kept stays", async () => {
     const { moved } = mount();
     tick("admin");
     tick("user2");
@@ -228,11 +235,11 @@ describe.each([
     expect(box("user1")).not.toBeChecked();
     expect(box("user2")).toBeChecked();
     expectWillMove(1);
-    fireEvent.click(moveButton());
+    await press();
     expect(moved.mock.calls).toEqual([[["u2"]]]);
   });
 
-  it("the pane says how many ticks were dropped, until the next tick or move there", () => {
+  it("the pane says how many ticks were dropped, until the next tick or move there", async () => {
     const { setItems } = mount();
     const said = () => screen.getAllByRole("status").map((s) => s.textContent);
     const inPane = (text: string) => (index === 0 ? [text, ""] : ["", text]);
@@ -249,20 +256,20 @@ describe.each([
     expect(said()).toEqual(["", ""]);
     setItems(people.filter((p) => p.id !== "u1"));
     expect(said()).toEqual(inPane("1 ticked item left the list, so it was unticked."));
-    fireEvent.click(moveButton());
+    await press();
     expect(said()).toEqual(["", ""]);
     // What a move took leaves the pane without a word: it was not unticked by the page.
     setItems(people.filter((p) => p.id !== "u2"));
     expect(said()).toEqual(["", ""]);
   });
 
-  it("items ticked under a search move with that search still typed", () => {
+  it("items ticked under a search move with that search still typed", async () => {
     const { moved } = mount();
     search("user");
     tick("user2");
     tick("user1");
     expectWillMove(2);
-    fireEvent.click(moveButton());
+    await press();
     expect(moved.mock.calls).toEqual([[["u1", "u2"]]]);
   });
 
@@ -282,23 +289,23 @@ describe.each([
     expectWillMove(1);
   });
 
-  it("with ticks in both panes, a move sends its own pane's ticks and leaves the other's, and its search stays", () => {
+  it("with ticks in both panes, a move sends its own pane's ticks and leaves the other's, and its search stays", async () => {
     const { moved, otherMoved } = mount();
     search("user");
     tick("user1");
     tick("zoe");
-    fireEvent.click(moveButton());
+    await press();
     expect(moved.mock.calls).toEqual([[["u1"]]]);
     expect(otherMoved).not.toHaveBeenCalled();
     expectWillMove(0);
     expect(screen.getAllByPlaceholderText("Search...")[index]).toHaveValue("user");
     expect(box("zoe")).toBeChecked();
-    fireEvent.click(screen.getAllByRole("button")[1 - index]);
+    await press(1 - index);
     expect(otherMoved.mock.calls).toEqual([[["z"]]]);
     expect(moved).toHaveBeenCalledTimes(1);
   });
 
-  it("a ticked item that a new read takes from the list is not moved, and comes back not ticked", () => {
+  it("a ticked item that a new read takes from the list is not moved, and comes back not ticked", async () => {
     const { moved, setItems } = mount();
     tick("admin");
     tick("user2");
@@ -307,17 +314,17 @@ describe.each([
     setItems(people);
     expect(box("admin")).not.toBeChecked();
     expect(box("user2")).toBeChecked();
-    fireEvent.click(moveButton());
+    await press();
     expect(moved.mock.calls).toEqual([[["u2"]]]);
   });
 
-  it("a ticked item that a new read renames out of the search is not moved", () => {
+  it("a ticked item that a new read renames out of the search is not moved", async () => {
     const { moved, setItems } = mount();
     tick("user2");
     search("user");
     setItems(people.map((p) => (p.id === "u2" ? { ...p, label: "renamed" } : p)));
     expectWillMove(0);
-    fireEvent.click(moveButton());
+    await press();
     expect(moved).not.toHaveBeenCalled();
   });
 
@@ -331,5 +338,132 @@ describe.each([
     expect(box("user2")).toBeChecked();
     expect(screen.getAllByPlaceholderText("Search...")[index]).toHaveValue("user");
     expectWillMove(1);
+  });
+});
+
+// Issue #2333: the ticks of an add go when the page answers that it was taken, and stay
+// when it was refused.
+describe("an add's ticks wait for its answer (issue #2333)", () => {
+  function mount(onUnassign: (ids: string[]) => void = vi.fn()) {
+    const answers: { resolve: (taken: boolean) => void; reject: (err: Error) => void }[] = [];
+    const onAssign = vi.fn(
+      (_ids: string[]) => new Promise<boolean>((resolve, reject) => answers.push({ resolve, reject })),
+    );
+    const ui = (now: TransferItem[]) => (
+      <TransferList availableItems={now} assignedItems={assigned} onAssign={onAssign} onUnassign={onUnassign} />
+    );
+    const view = render(ui(available));
+    return {
+      onAssign,
+      setItems: (now: TransferItem[]) => view.rerender(ui(now)),
+      answer: (at: number, value: boolean) => act(async () => answers[at].resolve(value)),
+      reject: (at: number) => act(async () => answers[at].reject(new Error("lost"))),
+    };
+  }
+
+  const box = (label: string) =>
+    within(screen.getByText(label).closest("label") as HTMLElement).getByRole("checkbox");
+  const tick = (label: string) => fireEvent.click(box(label));
+  const add = () => screen.getAllByRole("button")[0];
+  const remove = () => screen.getAllByRole("button")[1];
+  const said = () => screen.getAllByRole("status").map((s) => s.textContent);
+
+  it("a refused add keeps its ticks, and the next press sends what is still listed", async () => {
+    const { onAssign, setItems, answer } = mount();
+    tick("Alice");
+    tick("Bob");
+    fireEvent.click(add());
+    await answer(0, false);
+    expect(box("Alice")).toBeChecked();
+    expect(box("Bob")).toBeChecked();
+    expect(box("Charlie")).not.toBeChecked();
+    expect(said()).toEqual(["", ""]);
+    setItems(available.filter((p) => p.label !== "Alice"));
+    expect(said()).toEqual(["1 ticked item left the list, so it was unticked.", ""]);
+    expect(add()).toHaveTextContent("Move 1");
+    fireEvent.click(add());
+    expect(said()).toEqual(["", ""]);
+    await answer(1, true);
+    expect(onAssign.mock.calls).toEqual([[["1", "2"]], [["2"]]]);
+    expect(box("Bob")).not.toBeChecked();
+  });
+
+  it("an add that was taken drops the ticks it sent and no other", async () => {
+    const { answer } = mount();
+    tick("Alice");
+    tick("Diana");
+    fireEvent.click(add());
+    expect(box("Alice")).toBeChecked();
+    tick("Charlie");
+    await answer(0, true);
+    expect(box("Alice")).not.toBeChecked();
+    expect(box("Bob")).not.toBeChecked();
+    expect(box("Charlie")).toBeChecked();
+    expect(box("Diana")).toBeChecked();
+  });
+
+  it("an item an add took is not said to be unticked when it leaves before the answer", async () => {
+    const { setItems, answer } = mount();
+    tick("Alice");
+    fireEvent.click(add());
+    setItems(available.filter((p) => p.label !== "Alice"));
+    await answer(0, true);
+    expect(said()).toEqual(["", ""]);
+  });
+
+  it("an item that leaves before the refusal is counted as unticked, and the rest stay ticked", async () => {
+    const { setItems, answer } = mount();
+    tick("Alice");
+    tick("Bob");
+    fireEvent.click(add());
+    setItems(available.filter((p) => p.label !== "Alice"));
+    await answer(0, false);
+    expect(said()).toEqual(["1 ticked item left the list, so it was unticked.", ""]);
+    expect(box("Bob")).toBeChecked();
+    expect(box("Charlie")).not.toBeChecked();
+  });
+
+  it("an add whose promise rejects counts as not taken: the ticks stay and the buttons are freed", async () => {
+    const { onAssign, reject } = mount();
+    tick("Alice");
+    tick("Diana");
+    fireEvent.click(add());
+    expect(add()).toBeDisabled();
+    await reject(0);
+    expect(box("Alice")).toBeChecked();
+    expect(box("Bob")).not.toBeChecked();
+    expect(add()).toBeEnabled();
+    expect(remove()).toBeEnabled();
+    fireEvent.click(add());
+    expect(onAssign.mock.calls).toEqual([[["1"]], [["1"]]]);
+  });
+
+  it.each([true, false])("both buttons are disabled until the answer (%s) is there", async (value) => {
+    const { onAssign, answer } = mount();
+    tick("Alice");
+    tick("Diana");
+    expect(add()).toBeEnabled();
+    expect(remove()).toBeEnabled();
+    fireEvent.click(add());
+    expect(add()).toBeDisabled();
+    expect(remove()).toBeDisabled();
+    fireEvent.click(add());
+    expect(onAssign).toHaveBeenCalledTimes(1);
+    await answer(0, value);
+    expect(remove()).toBeEnabled();
+    if (value) expect(add()).toBeDisabled();
+    else expect(add()).toBeEnabled();
+  });
+
+  it("a removal drops its ticks at the press, before any answer", () => {
+    const onUnassign = vi.fn(() => new Promise<void>(() => {}));
+    mount(onUnassign);
+    tick("Alice");
+    tick("Diana");
+    fireEvent.click(remove());
+    expect(onUnassign.mock.calls).toEqual([[["4"]]]);
+    expect(box("Diana")).not.toBeChecked();
+    expect(box("Alice")).toBeChecked();
+    expect(add()).toBeEnabled();
   });
 });

@@ -43,24 +43,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database import get_db
 from app.models import Secret
-from app.routers.secrets import _encrypt_into
+from app.routers.secrets import _decrypt, _encrypt_into
 from app.schemas.secret import (
     InternalSecretCreate,
     InternalSecretValueResponse,
     SecretResponse,
     could_be_stored,
 )
-from app.services import crypto
 from app.services.inventory_guard import (
     find_hypervisors_referencing_secret,
     secret_in_use_http,
-)
-from app.services.keyring import (
-    KeyVersionUnavailableError,
-    SecretDataUnreadableError,
-    deserialize_data,
-    key_unavailable_http,
-    secret_data_unreadable_http,
 )
 from app.services.managed import NOT_MANAGED_BY_CALLER_DETAIL, ManagedBy
 
@@ -104,26 +96,11 @@ def require_internal_token(x_internal_token: str = Header(default="")) -> None:
 async def _reveal(
     secret: Secret, request: Request, db: AsyncSession
 ) -> InternalSecretValueResponse:
-    keyring = request.app.state.keyring
-    try:
-        # A version another replica's rotation created is loaded on first use
-        # (issue #1085); it used to be a KeyError and an unhandled 500.
-        dek = await keyring.load_dek(db, secret.key_version)
-    except KeyVersionUnavailableError as exc:
-        raise key_unavailable_http(exc) from None
-    plaintext = crypto.decrypt_value(
-        dek,
-        secret.nonce,
-        secret.ciphertext,
-        secret_id=secret.id,
-        key_version=secret.key_version,
-    )
-    try:
-        data = deserialize_data(plaintext)
-    except SecretDataUnreadableError:
-        raise secret_data_unreadable_http(secret.id) from None
     return InternalSecretValueResponse(
-        id=secret.id, name=secret.name, data=data, managed_by=secret.managed_by
+        id=secret.id,
+        name=secret.name,
+        data=await _decrypt(secret, request, db),
+        managed_by=secret.managed_by,
     )
 
 

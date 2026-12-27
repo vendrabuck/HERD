@@ -1,0 +1,1 @@
+- Docs: `docs/RECOVERY.md` is a one-page note on backing HERD up and restoring it on a new machine, with the steps in order.

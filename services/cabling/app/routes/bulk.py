@@ -1,11 +1,11 @@
 """Bulk import and export endpoints for topologies.
 
 Export streams every topology as CSV (a flat edge list) or JSON (the full canvas
-with device references carried by name). Import accepts an uploaded file,
-resolves device names to local ids via the inventory service, creates or updates
-each topology by name (a re-imported export updates the original rather than
-duplicating it), and runs the existing validator so an unreachable edge is
-rejected. A dry_run import writes nothing and returns the per-row report.
+with device references carried by the name each device has now), each with its id.
+Import accepts an uploaded file, resolves device names to local ids via the inventory
+service, runs the existing validator so an unreachable edge is rejected, and creates or updates
+the topology each row names, by its id or, without one, by its name, never another
+(issue #2382). A dry_run import writes nothing and returns the per-row report.
 
 RBAC matches the interactive topology surface: creating topologies is open to any
 authenticated user, so import is too; export likewise. The per-topology
@@ -35,7 +35,12 @@ from app.database import get_db
 from app.dependencies import get_current_user_payload
 from app.models.topology import Topology
 from app.schemas.bulk import BulkImportReport
-from app.services.bulk_service import import_topologies, render_export
+from app.services.bulk_service import (
+    current_device_names,
+    import_topologies,
+    read_export,
+    render_export,
+)
 
 router = APIRouter(prefix="/topologies", tags=["topology-bulk"])
 
@@ -80,22 +85,33 @@ async def _read_capped(file: UploadFile, limit: int) -> bytes:
 async def export_topologies(
     format: str = Query("json", pattern="^(csv|json)$"),
     db: AsyncSession = Depends(get_db),
-    _: dict = Depends(get_current_user_payload),
+    payload: dict = Depends(get_current_user_payload),
+    authorization: str | None = Header(None),
 ):
     """Export every topology to CSV or JSON.
 
     JSON is the lossless round-trip format (full canvas, device references by
     name). CSV is a flat edge list, convenient for spreadsheets but it does not
     carry isolated nodes.
+
+    Issue #2442: a device is named as inventory names it now, so the file imported back
+    unchanged leaves every device as it is. A device the caller may not see, or one that
+    was deleted, keeps the name its canvas stores. When inventory does not answer, the
+    export is a 503 and there is no file.
     """
-    topologies = list((await db.execute(select(Topology).order_by(Topology.name))).scalars().all())
-    # Issue #1417: the records and the body are built on a bulk worker thread. The
-    # session is closed first, so the request holds no pooled connection while it
-    # waits for a slot or renders. `close()` expunges the topologies without expiring
-    # them (a rollback would expire them, and the thread's reads would then try to
-    # load them again), so their loaded `name` and `canvas_data` stay readable.
+    topologies = list(
+        (await db.execute(select(Topology).order_by(Topology.name, Topology.id))).scalars().all()
+    )
+    # Issue #1417: the canvases are read, and the records and the body built, on a bulk
+    # worker thread. The session is closed first, so the request holds no pooled
+    # connection while it waits for a slot, asks inventory, or renders. `close()`
+    # expunges the topologies without expiring them (a rollback would expire them, and
+    # the thread's reads would then try to load them again), so their loaded `id`,
+    # `name`, and `canvas_data` stay readable.
     await db.close()
-    body, skipped = await run_bulk_work(render_export, topologies, format)
+    kept, skipped, device_ids = await run_bulk_work(read_export, topologies)
+    names = await current_device_names(device_ids, payload, authorization)
+    body = await run_bulk_work(render_export, kept, format, names)
     media, ext = ("text/csv", "csv") if format == "csv" else ("application/json", "json")
     return Response(
         content=body,
@@ -121,12 +137,16 @@ async def import_topologies_endpoint(
 ):
     """Import topologies from CSV or JSON.
 
-    Each topology is matched by name: an existing topology is updated in place
-    (appending a new version), otherwise a new one is created. When several
-    topologies share the name, the caller's own is matched before any other
-    user's. Updating is creator-or-admin, enforced per row: a name match on a
-    topology created by another user is rejected with a pinned not_authorized
-    reason (admins bypass, matching the interactive PUT). Each is validated
+    A row with an id, which an export writes, updates that topology and no other. A
+    row without one updates the topology of exactly its name, and is rejected when
+    that could be more than one. A JSON row whose `canvas` is absent or null updates
+    none: it is rejected when it names a topology it could update (issue #2443). A row
+    that matches none creates a topology, an empty one when it has no canvas. A row
+    whose id no topology here has never updates one that has its name: it is
+    rejected. An update that changes the canvas appends a version. Updating is
+    creator-or-admin, enforced per row: a row naming a topology created by another
+    user is rejected with a pinned not_authorized reason (admins bypass, matching
+    the interactive PUT). Each is validated
     through the existing build_adjacency_graph / validate path before any write;
     one with an unreachable edge is rejected. A topology held by another user's
     active reservation is not silently rewired: a would-be update to its wiring

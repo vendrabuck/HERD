@@ -393,7 +393,7 @@ describe("AIAssistantTab (streaming chat)", () => {
   it("toasts a mapped message on a pre-stream 503", async () => {
     server.use(
       http.post(STREAM_URL, () =>
-        HttpResponse.json({ detail: "not configured" }, { status: 503 }),
+        HttpResponse.json({ detail: "AI orchestrator is not configured" }, { status: 503 }),
       ),
     );
     renderWithProviders(<ChatHarness />);
@@ -402,7 +402,7 @@ describe("AIAssistantTab (streaming chat)", () => {
     });
     fireEvent.click(screen.getByTestId("assistant-send"));
 
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("AI feature is not configured"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("AI orchestrator is not configured"));
   });
 
   it("shows the empty-thread prompt before the first question", () => {
@@ -539,11 +539,31 @@ describe("AIAssistantTab (streaming chat)", () => {
   it("maps each pre-stream refusal to its sentence in the error bubble and the toast", async () => {
     // Every branch of the status map, plus statuses it does not name: a 413 (the
     // gateway's body cap; the 4000-character input never reaches it) and a 500.
-    const cases: Array<{ status: number; body: Record<string, string>; text: string }> = [
-      { status: 503, body: { detail: "not configured" }, text: "AI feature is not configured" },
+    const resetAt = "2030-01-08T00:00:00+00:00";
+    // A string body is sent as it is, not as JSON: a gateway's empty or HTML answer.
+    const cases: Array<{ status: number; body: Record<string, unknown> | string; text: string }> = [
+      { status: 503, body: { detail: "AI orchestrator is not configured" }, text: "AI orchestrator is not configured" },
+      {
+        status: 503,
+        body: { detail: "Could not read the reservation or its devices; retry the request." },
+        text: "Could not read the reservation or its devices; retry the request.",
+      },
+      {
+        // The gateway's own answer while no ai-orchestrator serves the path.
+        status: 503,
+        body: { detail: "This part of HERD is not answering right now. Try again in a moment." },
+        text: "This part of HERD is not answering right now. Try again in a moment.",
+      },
+      {
+        status: 429,
+        body: { detail: { limit: 100, used: 120, remaining: 0, reset_at: resetAt } },
+        text: `Daily AI limit reached; it resets at ${new Date(resetAt).toLocaleString()}`,
+      },
       { status: 404, body: { detail: "Reservation not found" }, text: "Reservation not found" },
       { status: 429, body: { detail: "Daily AI token quota reached" }, text: "Daily AI token quota reached" },
       { status: 429, body: {}, text: "Daily AI limit reached" },
+      { status: 429, body: "", text: "Daily AI limit reached" },
+      { status: 429, body: "<html><h1>429 Too Many Requests</h1></html>", text: "Daily AI limit reached" },
       { status: 422, body: { detail: "question is too long" }, text: "question is too long" },
       { status: 422, body: {}, text: "Question was rejected" },
       { status: 504, body: { detail: "upstream" }, text: "Assistant timed out; try again" },
@@ -554,7 +574,13 @@ describe("AIAssistantTab (streaming chat)", () => {
     ];
     for (const { status, body, text } of cases) {
       toastError.mockClear();
-      server.use(http.post(STREAM_URL, () => HttpResponse.json(body, { status })));
+      server.use(
+        http.post(STREAM_URL, () =>
+          typeof body === "string"
+            ? new HttpResponse(body, { status, headers: { "Content-Type": "text/html" } })
+            : HttpResponse.json(body, { status }),
+        ),
+      );
       const view = renderWithProviders(<ChatHarness />);
       ask("anything");
       await waitFor(() => expect(toastError).toHaveBeenCalledWith(text));
@@ -564,6 +590,30 @@ describe("AIAssistantTab (streaming chat)", () => {
       expect(screen.getByText("New conversation will start on send.")).toBeInTheDocument();
       view.unmount();
     }
+  });
+
+  it.each([
+    ["an empty body", () => new HttpResponse(null, { status: 503 })],
+    [
+      "an HTML body",
+      () =>
+        new HttpResponse("<html><body><h1>503 Service Unavailable</h1></body></html>", {
+          status: 503,
+          headers: { "Content-Type": "text/html" },
+        }),
+    ],
+    ["a JSON body with no detail", () => HttpResponse.json({}, { status: 503 })],
+    ["a null JSON body", () => HttpResponse.json(null, { status: 503 })],
+    ["a blank detail", () => HttpResponse.json({ detail: "  " }, { status: 503 })],
+    ["an object detail", () => HttpResponse.json({ detail: { reason: "x" } }, { status: 503 })],
+  ])("says the assistant could not be reached for a 503 with %s (issue #2337)", async (_case, answer) => {
+    server.use(http.post(STREAM_URL, answer));
+    renderWithProviders(<ChatHarness />);
+    ask("anything");
+    const text = "The assistant could not be reached; try again";
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    expect(toastError).toHaveBeenCalledWith(text);
+    expect(screen.getByText(text)).toBeInTheDocument();
   });
 
   it("starts a fresh conversation after a 404 that names the conversation", async () => {
@@ -874,7 +924,7 @@ describe("AIAssistantTab (streaming chat)", () => {
           ]);
         }
         if (String(body.question).startsWith("refuse")) {
-          return HttpResponse.json({ detail: "not configured" }, { status: 503 });
+          return HttpResponse.json({ detail: "AI orchestrator is not configured" }, { status: 503 });
         }
         if (String(body.question).startsWith("expire")) {
           return HttpResponse.json({ detail: "Conversation not found" }, { status: 404 });
@@ -900,7 +950,7 @@ describe("AIAssistantTab (streaming chat)", () => {
     // A refusal starts no conversation but gives the thread a message, which
     // is what enables Start new conversation with nothing stored.
     ask("refuse this one");
-    expect(await screen.findByText("AI feature is not configured")).toBeInTheDocument();
+    expect(await screen.findByText("AI orchestrator is not configured")).toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId("assistant-reset")).toBeEnabled());
     fireEvent.click(screen.getByTestId("assistant-reset"));
     expect(screen.getByText("New conversation will start on send.")).toBeInTheDocument();
@@ -1070,7 +1120,7 @@ describe("AIAssistantTab (streaming chat)", () => {
         server.use(
           http.post(STREAM_URL, async ({ request }) => {
             refused.push((await request.json()) as Record<string, unknown>);
-            return HttpResponse.json({ detail: "not configured" }, { status: 503 });
+            return HttpResponse.json({ detail: "AI orchestrator is not configured" }, { status: 503 });
           }),
         );
         const earlier = renderWithProviders(<ChatHarness />);
@@ -1126,7 +1176,7 @@ describe("AIAssistantTab (streaming chat)", () => {
     const release = holdFirstTurnServeRest(bodies);
     server.use(
       http.post("/api/ai/reservations/res-2/assistant/stream", () =>
-        HttpResponse.json({ detail: "not configured" }, { status: 503 }),
+        HttpResponse.json({ detail: "AI orchestrator is not configured" }, { status: 503 }),
       ),
     );
     const orphanAnswered = vi.fn();
@@ -1137,7 +1187,7 @@ describe("AIAssistantTab (streaming chat)", () => {
 
     renderWithProviders(<AIAssistantTab reservationId="res-2" />);
     ask("refuse on res-2");
-    expect(await screen.findByText("AI feature is not configured")).toBeInTheDocument();
+    expect(await screen.findByText("AI orchestrator is not configured")).toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId("assistant-reset")).toBeEnabled());
     fireEvent.click(screen.getByTestId("assistant-reset"));
     release();

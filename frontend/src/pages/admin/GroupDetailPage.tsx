@@ -8,6 +8,7 @@ import { useAllUsers } from "@/api/admin";
 import { TransferList } from "@/components/ui/TransferList";
 import type { TransferItem } from "@/components/ui/TransferList";
 import { errorDetail } from "@/lib/errors";
+import { toastRefusedAdd } from "@/lib/refusedAdd";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
@@ -141,9 +142,10 @@ export function GroupDetailPage() {
       const result = await bulkAdd.mutateAsync({ groupId: id!, userIds: ids });
       membersRead.succeeded();
       toast.success(`${result.added} member(s) added${result.skipped ? `, ${result.skipped} skipped` : ""}`);
+      return true;
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to add members");
-      toast.error(msg);
+      toastRefusedAdd(err, availableItems, "Failed to add members");
+      return false;
     }
   };
 

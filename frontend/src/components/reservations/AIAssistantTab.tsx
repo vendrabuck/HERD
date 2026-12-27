@@ -12,7 +12,7 @@ import {
   type AssistantStreamEvent,
 } from "@/api/ai";
 import type { ChatMessage, PendingApply } from "@/types/ai.types";
-import { detailText } from "@/lib/errors";
+import { DAILY_AI_LIMIT_TEXT, detailText } from "@/lib/errors";
 
 const MAX_QUESTION_LENGTH = 4000;
 
@@ -231,7 +231,9 @@ export function AIAssistantTab({
       if (err instanceof AssistantStreamError) {
         const { status, detail } = err;
         if (status === 503) {
-          errorText = "AI feature is not configured";
+          // Issue #2337: the server says which 503 it is (no provider, a failed
+          // read); one with no usable detail came from something before it.
+          errorText = detail || "The assistant could not be reached; try again";
         } else if (status === 404 && detail?.toLowerCase().includes("conversation")) {
           // Conversation expired or never existed; reset and start fresh.
           errorText = "Conversation expired; starting a new one";
@@ -239,7 +241,7 @@ export function AIAssistantTab({
         } else if (status === 404) {
           errorText = "Reservation not found";
         } else if (status === 429) {
-          errorText = detail || "Daily AI limit reached";
+          errorText = detail || DAILY_AI_LIMIT_TEXT;
         } else if (status === 422) {
           errorText = detail || "Question was rejected";
         } else if (status === 504) {

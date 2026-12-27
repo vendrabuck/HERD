@@ -782,6 +782,9 @@ class WiringRowClaims:
     claimed them (`nats_consumer._claimed_release_is_due`, WIRE-LEDGER-16); the read-back
     reports them `superseded`.
 
+    `left_by_error` (issue #2232) holds the rows still as loaded after their reservation's
+    L2 apply raised anything but a TransientUpstreamError; the tick reports their number.
+
     The ordinary consumer path never constructs one of these and never claims, so on L2
     and L3 a reconcile can still write a row a retry pass holds (its key-based failure
     write clears `claimed_until`, and so does its stale park of a row still intended
@@ -801,6 +804,8 @@ class WiringRowClaims:
         self.wrong_direction: set[uuid.UUID] = set()
         # Release rows settled with no driver call at their own step (WIRE-LEDGER-16).
         self.superseded: set[uuid.UUID] = set()
+        # Rows left as loaded by an L2 apply that raised (WIRE-RETRY-26).
+        self.left_by_error: set[uuid.UUID] = set()
 
     async def claim(
         self,

@@ -208,8 +208,8 @@ written (TOPO-EDIT-7); every other write of the row moves the revision (TOPO-EDI
 | GET | `/topologies/{id}/versions/diff?a&b` | any signed-in user | 200 | TOPO-VER-3, TOPO-STRIP-3, TOPO-SHAPE-6 |
 | GET | `/topologies/{id}/versions/{vid}` | any signed-in user | 200 | TOPO-VER-2, TOPO-STRIP-3, TOPO-SHAPE-6 |
 | POST | `/topologies/{id}/versions/{vid}/restore` | creator, or any admin | 200 | TOPO-VER-4, TOPO-VER-5, TOPO-TVER-3, TOPO-SHAPE-6 |
-| GET | `/topologies/export?format` | any signed-in user | 200 | TOPO-BULK-1 to TOPO-BULK-5, TOPO-BULK-24 |
-| POST | `/topologies/import?format&dry_run` | any signed-in user; updates creator or admin per row | 200 | TOPO-BULK-5 to TOPO-BULK-19, TOPO-BULK-21, TOPO-BULK-22 |
+| GET | `/topologies/export?format` | any signed-in user | 200 | TOPO-BULK-1 to TOPO-BULK-5, TOPO-BULK-24, TOPO-BULK-26 |
+| POST | `/topologies/import?format&dry_run` | any signed-in user; updates creator or admin per row | 200 | TOPO-BULK-5 to TOPO-BULK-19, TOPO-BULK-21, TOPO-BULK-22, TOPO-BULK-25 |
 | GET | `/templates` | any signed-in user | 200 | TOPO-TMPL-1 |
 | POST | `/templates` | any signed-in user | 201 | TOPO-TMPL-2, TOPO-TMPL-3, TOPO-SHAPE-5 |
 | POST | `/templates/from-topology/{topology_id}` | any signed-in user | 201 | TOPO-TMPL-5, TOPO-TMPL-6, TOPO-TMPL-7, TOPO-SHAPE-6 |
@@ -539,7 +539,7 @@ status (section 8.15) and ai-orchestrator (`ai-features.md`) call them.
   Enforced in: `services/cabling/app/routes/pathfind.py` (`_VISIBILITY_UNAVAILABLE`) \
   Pinned by: `services/cabling/tests/test_visibility_oracle.py` (`test_pathfind_non_admin_fails_closed_when_visibility_unavailable`, `test_batch_non_admin_fails_closed_when_visibility_unavailable`)
 - **TOPO-VIS-1.** One helper decides visibility for the connection list, validate,
-  pathfind, and import: an admin or superadmin gets no filter and causes no visibility
+  pathfind, import, and export (for the device names it writes, TOPO-BULK-26): an admin or superadmin gets no filter and causes no visibility
   lookup; anyone else gets the set inventory's `GET /device-groups/visible-devices` returns
   for their own id with their own JWT (5 s); a transport error or a non-200 is a 503 with
   the route's own wording, and a missing `Authorization` header is a 500. On the
@@ -697,7 +697,7 @@ anyone but that reservation's owner or an admin.
   writes the first canvas of the topology it just created, which TOPO-EDIT-7 accepts
   only while no canvas is stored; the seed tools name the revision their read or create
   answered; version restore (TOPO-VER-4) and import (TOPO-BULK-14) take no precondition,
-  since they write a stored version or a file's canvas by name rather than a canvas the
+  since they write a stored version or a file's canvas rather than a canvas the
   caller read, and both move the revision; the integration facade (`/api/v1`) writes no
   topology. \
   Enforced in: `services/cabling/app/models/topology.py` (`Topology`, `revision`); `services/cabling/app/services/version_service.py` (`commit_topology_save`); `services/ai-orchestrator/app/services/committer.py` (`_update_topology_canvas`); `seedtools/topologies.py` (`get_or_create_topology`); `seedtools/frr_demo.py` (`expected_revision`) \
@@ -1504,24 +1504,25 @@ their own by name. A dry run reports what would happen without writing.
 
 **Surfaces.** User interface `frontend/src/components/ui/BulkImportExport.tsx` on the
 topologies page; routes `GET /topologies/export` and `POST /topologies/import`; inventory
-`POST /devices/resolve-by-name` (section 10). [BULK_IMPORT_EXPORT.md](../BULK_IMPORT_EXPORT.md)
+`POST /devices/resolve-by-name` and `POST /internal/devices/batch` (section 10). [BULK_IMPORT_EXPORT.md](../BULK_IMPORT_EXPORT.md)
 is the user guide. The dialog is shared with inventory, so how it shows a refused import
 (the server's detail for a 413 or 422, `Failed to import topologies` for anything else,
 inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
 
 **Rules.**
 
-- **TOPO-BULK-1.** Export answers every topology, ordered by name, as an attachment named
+- **TOPO-BULK-1.** Export answers every topology, ordered by name and then id, as an attachment named
   `topologies.json` or `topologies.csv`; `format` other than `csv` or `json` is 422. \
   Enforced in: `services/cabling/app/routes/bulk.py` (`export_topologies`) \
   Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_bulk_export_handler_json_and_csv`)
-- **TOPO-BULK-2.** JSON export is `{resource: "topologies", version: 1, items: [{name,
-  canvas}]}` with each device node's `id` removed and its `name` kept, then stripped. \
+- **TOPO-BULK-2.** JSON export is `{resource: "topologies", version: 1, items: [{id, name,
+  canvas}]}`, `id` being the topology's own, with each device node's `id` removed and its `name` the one TOPO-BULK-26 gives, then stripped. \
   Enforced in: `services/cabling/app/services/bulk_service.py` (`records_to_json`, `topology_to_record`, `canvas_ids_to_names`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_export_json_rewrites_device_id_to_name`, `test_export_then_import_full_roundtrip`)
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_export_json_rewrites_device_id_to_name`, `test_export_then_import_full_roundtrip`, `test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`)
 - **TOPO-BULK-3.** CSV export writes one row per canvas edge with columns
-  `topology_name, source_device, source_port, target_device, target_port, layer`, device
-  names taken from `data.device.name`; nodes with no edge are not exported. \
+  `topology_name, source_device, source_port, target_device, target_port, layer,
+  topology_id`, device names those of TOPO-BULK-26; nodes with no edge are not
+  exported, so a topology with no edge is not in the file at all. \
   Enforced in: `services/cabling/app/services/bulk_service.py` (`records_to_csv`, `topology_to_csv_rows`, `TOPOLOGY_CSV_COLUMNS`) \
   Pinned by: `services/cabling/tests/test_bulk.py` (`test_export_csv_flattens_edges`); `services/cabling/tests/test_route_handlers_direct.py` (`test_records_to_csv_null_canvas_emits_header_only`)
 - **TOPO-BULK-4.** CSV port cells read the edge's `data.source_port_name` and
@@ -1534,18 +1535,22 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   Pinned by: `services/cabling/tests/test_bulk.py` (`test_export_csv_writes_editor_port_names_not_handles`, `test_export_csv_port_precedence_and_empty_cells`, `test_csv_export_import_preserves_ports_through_fork_resolve`, `test_parse_csv_empty_port_cell_leaves_side_unconstrained`)
 - **TOPO-BULK-5.** Every CSV text cell is written through `csv_safe_cell` and read back
   through `csv_unsafe_cell`, so a formula-led name is neutralized on export and
-  round-trips exactly. \
+  round-trips exactly; `topology_id` is a UUID and is written as it is. A topology,
+  device, or port name is read from its cell exactly, the spaces at its ends included
+  (issue #2382), as a JSON import reads it: HERD keeps those spaces, so `led` and `led `
+  can be two devices, and a device cell with a stray space is an unresolved name
+  (TOPO-BULK-10). Only the `layer` and `topology_id` cells are trimmed. \
   Enforced in: `services/cabling/app/services/bulk_service.py` (`topology_to_csv_rows`, `parse_csv_topologies`); `services/common/herd_common/csv_safety.py` (`csv_safe_cell`, `csv_unsafe_cell`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_export_csv_neutralizes_formula_trigger_cells`, `test_export_then_import_csv_roundtrips_formula_name`)
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_export_csv_neutralizes_formula_trigger_cells`, `test_export_then_import_csv_roundtrips_formula_name`, `test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`, `test_an_export_imported_back_changes_no_canvas_of_any_kind`, `test_a_csv_device_name_with_a_stray_space_is_unresolved`)
 - **TOPO-BULK-6.** Import is open to any signed-in user; `dry_run=true` runs every check
   and returns the full report but writes nothing. The dry run is a rehearsal: every row
   runs through the same create and update path as a committing import on a session whose
   commits are savepoint releases inside one outer transaction that is always rolled back,
-  so a later row sees an earlier row's write (a new name repeated in one file reports
-  `create` then `update`) and the dry-run report equals the committing report row for row
+  so a later row sees an earlier row's write (`Lab ` after a row that creates `Lab` is
+  rejected by both, TOPO-BULK-25) and the dry-run report equals the committing report row for row
   on the same starting data. \
   Enforced in: `services/cabling/app/routes/bulk.py` (`import_topologies_endpoint`); `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_import_topology_rows`); `services/common/herd_common/rehearsal.py` (`rehearsal_session`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_import_json_creates_topology`, `test_dry_run_writes_nothing`, `test_dry_run_update_writes_nothing`, `test_dry_run_duplicate_new_name_matches_commit_row_for_row`, `test_dry_run_csv_matches_commit_row_for_row`); `services/common/tests/test_rehearsal.py` (`test_commits_are_visible_inside_and_discarded_after`, `test_rollback_returns_to_the_last_commit_only`, `test_an_exception_inside_still_rolls_everything_back`)
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_import_json_creates_topology`, `test_dry_run_writes_nothing`, `test_dry_run_update_writes_nothing`, `test_dry_run_sees_an_earlier_rows_create_as_the_commit_does`, `test_dry_run_csv_matches_commit_row_for_row`); `services/common/tests/test_rehearsal.py` (`test_commits_are_visible_inside_and_discarded_after`, `test_rollback_returns_to_the_last_commit_only`, `test_an_exception_inside_still_rolls_everything_back`)
 - **TOPO-BULK-7.** JSON import takes an object with an `items` list or a bare list;
   invalid JSON, another shape, or a non-list `items` is 422 for the whole request, and
   nothing is written, dry run included. A syntax error answers `Invalid JSON: `
@@ -1560,11 +1565,20 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   (INV-BULK-4 in `inventory.md`). \
   Enforced in: `services/cabling/app/services/bulk_service.py` (`parse_json_topologies`, `IMPORT_JSON_UNREADABLE_DETAIL`) \
   Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_parse_json_invalid_json_raises_422`, `test_parse_json_bare_list_accepted`, `test_parse_json_wrong_shape_raises_422`, `test_parse_json_items_not_a_list_raises_422`); `services/cabling/tests/test_bulk.py` (`test_the_bounds_these_tests_rest_on`, `test_parse_json_topologies_refuses_an_unreadable_document_with_the_fixed_detail`, `test_parse_json_topologies_reads_a_document_just_under_the_depth_bound`, `test_parse_json_topologies_reads_an_integer_at_the_digit_limit`, `test_parse_json_topologies_keeps_the_decoder_position_for_a_syntax_error`, `test_an_unreadable_json_import_is_a_fixed_422_and_writes_nothing`, `test_a_json_import_just_under_the_parser_bounds_imports`); `tests/integration/test_bulk_import_export.py` (`test_topology_import_the_parser_refuses_is_a_fixed_422_for_a_non_admin`)
-- **TOPO-BULK-8.** CSV import groups rows by topology name (rows without one are
-  skipped), makes one node per distinct device name with id `node-<name>`, and one edge
-  per row carrying `layer`, `sourcePort`, and `targetPort`. \
+- **TOPO-BULK-8.** CSV import groups lines into topologies by `topology_id` and
+  `topology_name` together, and lines with no id by their exact name alone; a line with
+  neither is skipped. So the lines of two topologies are never one row when they carry
+  ids, whatever the names: lines that give one id two names are two rows, both rejected
+  (TOPO-BULK-25), and a line with no id is never joined to the lines of its name that
+  have one: both rows are rejected (TOPO-BULK-25), since the topology would be written
+  without lines that may be its own. An id's spelling (upper or lower case) and the
+  spaces around its cell do not matter. Lines of two topologies of one name in a file without ids cannot be told
+  apart; that row is rejected too (TOPO-BULK-14). Each row's canvas has one node per
+  distinct device name with id `node-<name>`, and one edge per line that names two
+  devices, carrying `layer`, `source_port_name`, and `target_port_name`. The report
+  counts these rows, not the file's lines. \
   Enforced in: `services/cabling/app/services/bulk_service.py` (`parse_csv_topologies`) \
-  Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_parse_csv_groups_rows_into_topologies`, `test_parse_csv_merges_same_name_topology_rows`); `services/cabling/tests/test_bulk.py` (`test_import_csv_roundtrip`)
+  Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_parse_csv_groups_rows_into_topologies`, `test_parse_csv_merges_same_name_topology_rows`); `services/cabling/tests/test_bulk.py` (`test_import_csv_roundtrip`, `test_the_lines_of_one_id_are_one_topology_however_it_is_spelled`, `test_two_topologies_of_one_file_never_write_the_same_one`, `test_an_export_of_an_older_release_changes_nothing_stored`)
 - **TOPO-BULK-9.** All device names in the file are resolved, before any row is
   processed, by inventory's resolve-by-name with the internal token, in batches of at
   most 32 KiB sent one after another, each with a 10 s timeout; one honest batch holds
@@ -1581,19 +1595,22 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   that cannot be used the reader's fixed reason. \
   Enforced in: `services/cabling/app/services/device_resolver.py` (`resolve_device_names`, `RESOLVE_DEADLINE_SECONDS`); `services/cabling/app/services/bulk_service.py` (`import_topologies`, `IMPORT_RESOLVE_UNAVAILABLE_DETAIL`) \
   Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_import_resolver_failure_raises_503`, `test_device_resolver_returns_resolved_map`, `test_device_resolver_raises_on_transport_failure`, `test_device_resolver_empty_names_short_circuits`, `test_the_resolve_deadline_is_forty_seconds`, `test_device_resolver_past_its_deadline_raises_timeout`, `test_device_resolver_under_its_deadline_is_unchanged`); `services/cabling/tests/test_failure_wording.py` (`test_the_import_503_names_nothing_of_the_failure`, `test_an_import_whose_name_resolution_passes_its_deadline_is_503`); `services/cabling/tests/test_peer_answers_that_cannot_be_used.py` (`test_a_name_answer_that_cannot_be_used_is_raised_with_its_reason`, `test_a_later_batch_that_cannot_be_used_gives_no_names_at_all`, `test_an_import_on_such_a_name_answer_is_the_503`)
-- **TOPO-BULK-10.** A row with no name is rejected `missing required field: name`; a row
-  naming devices that did not resolve is rejected `unresolved device names: <names>`. A
+- **TOPO-BULK-10.** A row with no name is rejected `missing required field: name`, and so
+  is one whose name is nothing but blanks when it would create a topology (one that is
+  stored with such a name is still updated by it); a row
+  naming devices that did not resolve is rejected `unresolved device names: <names>`, a
+  name with a blank at either end in quotes, since `sw-a ` would look like `sw-a`. A
   device name longer than 255 characters or holding a NUL character cannot name a
   device, so it is never sent to inventory and its row is rejected so. A topology name
-  is held to the topology routes' bound, judged once its surrounding whitespace is
-  stripped: one longer than `NAME_MAX_LENGTH` (100) characters is rejected `name: must
+  is held to the topology routes' bound, judged as the file writes it, spaces at its
+  ends included, since it is stored so: one longer than `NAME_MAX_LENGTH` (100) characters is rejected `name: must
   be at most 100 characters`, and one holding a NUL character `name: must not hold a
   NUL character`, in a JSON or a CSV import alike. The bound holds for a name that
   matches an existing topology too, one stored with a longer name before the routes
   held this bound included: the row is rejected and the stored topology is left as it
   was. \
-  Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `rewrite_canvas_names_to_ids`, `_record_shape_reason`, `NAME_TOO_LONG_REASON`, `NAME_HOLDS_NUL_REASON`); `services/cabling/app/services/device_resolver.py` (`name_batches`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_missing_name_rejected`, `test_unresolved_device_name_is_rejected`, `test_a_topology_name_is_held_to_the_topology_routes_bound`, `test_a_long_name_is_refused_even_when_it_names_an_existing_topology`, `test_a_topology_name_past_the_field_limit_is_read`); `services/cabling/tests/test_route_handlers_direct.py` (`test_import_missing_name_and_unresolved_rejected`, `test_device_resolver_drops_a_name_no_device_can_have`, `test_import_of_a_device_name_holding_a_nul_rejects_its_row_without_a_lookup`)
+  Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `rewrite_canvas_names_to_ids`, `_shown_name`, `_record_shape_reason`, `_row_target`, `MISSING_NAME_REASON`, `NAME_TOO_LONG_REASON`, `NAME_HOLDS_NUL_REASON`); `services/cabling/app/services/device_resolver.py` (`name_batches`) \
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_missing_name_rejected`, `test_a_row_updates_the_topology_it_names_and_no_other`, `test_unresolved_device_name_is_rejected`, `test_a_csv_device_name_with_a_stray_space_is_unresolved`, `test_a_reason_quotes_only_the_names_with_a_blank_at_an_end`, `test_a_topology_name_is_held_to_the_topology_routes_bound`, `test_a_long_name_is_refused_even_when_it_names_an_existing_topology`, `test_a_topology_name_past_the_field_limit_is_read`); `services/cabling/tests/test_route_handlers_direct.py` (`test_import_missing_name_and_unresolved_rejected`, `test_device_resolver_drops_a_name_no_device_can_have`, `test_import_of_a_device_name_holding_a_nul_rejects_its_row_without_a_lookup`)
 - **TOPO-BULK-11.** For a non-admin, visibility is read once per request (503 and nothing
   processed when it fails); a name resolving to a hidden device is reported exactly like
   an unknown name, and a device node carrying a raw id with no name is redacted before
@@ -1605,32 +1622,73 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   `<reason>(<name> to <name>)` and `<name>[<index>] (<reason>)` entries, each node
   named from the file, never by its id (issue #2152): its device's name, else its
   label, else `unnamed device` or `unnamed element`, and `unknown device` for a node
-  the file does not hold. Lines of one row that share an id, or that have none when
+  the file does not hold; a name with a blank at either end is in quotes, as in
+  TOPO-BULK-10. Lines of one row that share an id, or that have none when
   more than one lacks it, are each `an unnamed line`. \
-  Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_validation_reasons`, `_node_names`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_unreachable_edge_rejected_by_validator`); `services/cabling/tests/test_route_handlers_direct.py` (`test_import_validation_failure_rejects_row`, `test_an_import_reason_names_lines_and_switches_and_never_an_id`, `test_import_route_reasons_included_in_reject_message`)
+  Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_validation_reasons`, `_node_names`, `_shown_name`) \
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_unreachable_edge_rejected_by_validator`, `test_a_reason_quotes_only_the_names_with_a_blank_at_an_end`); `services/cabling/tests/test_route_handlers_direct.py` (`test_import_validation_failure_rejects_row`, `test_an_import_reason_names_lines_and_switches_and_never_an_id`, `test_import_route_reasons_included_in_reject_message`)
 - **TOPO-BULK-13.** A 503 raised while judging a row (`l3_config_unavailable`) stops the
   whole request with that 503; on a committing import rows already processed keep their
   committed writes, and on a dry run the rehearsal is rolled back as always. \
   Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_import_topology_rows`) \
   Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_import_l3_config_unavailable_aborts_whole_request`)
-- **TOPO-BULK-14.** A row matches existing topologies by exact name, preferring the
-  caller's own, else the earliest created; with no match it creates a topology owned by
-  the caller. \
-  Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_owned_match_preferred_over_older_foreign_topology`, `test_admin_owned_match_preferred_on_name_collision`, `test_mixed_create_and_update_batch`)
-- **TOPO-BULK-15.** A non-admin whose row matches another user's topology is rejected
-  with the reason starting `not_authorized:`, before the edit lock is consulted; admins
-  may update any. \
-  Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_NOT_OWNED_TOPOLOGY_REASON`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_cross_owner_update_rejected_for_nonadmin`, `test_cross_owner_update_succeeds_for_admin`, `test_self_update_succeeds_for_nonadmin`, `test_ownership_gate_precedes_reservation_lock`, `test_dry_run_reports_cross_owner_rejection_identically`)
+- **TOPO-BULK-14.** A row updates only the topology it came from, or none (issue #2382).
+  A row with an `id` (`topology_id` in a CSV), which every export writes, updates the
+  topology that has that id and no other, and only under that topology's own name: a row
+  that gives it another name is rejected, so an import never renames, and a row copied
+  to start a new topology with its id left in never overwrites the one it was copied
+  from. A row with no id updates the one topology that has its name exactly as the file
+  writes it, spaces at its ends and upper and lower case included, and that the caller may
+  update; when more than one is, it is rejected, and so is a CSV row whose name more than
+  one topology has, whoever owns them, since its lines may come from any of them. A row
+  that names no topology here creates one owned by the caller, its name as the file writes
+  it, unless TOPO-BULK-25 refuses it. So HERD's own export, imported back unchanged by
+  anyone while no topology has been edited, renamed, or deleted since, and no device
+  renamed or deleted, changes no stored canvas, creates no topology, and adds no version,
+  whatever names the topologies have and whichever of their devices were renamed before the
+  export (TOPO-BULK-26); a stored id in another spelling is the one exception (section 13,
+  "Limits by decision"). Three kinds of device can still change, all of which the export
+  writes under the name the canvas stores: one that was deleted, one that whoever made the
+  export may not see and that was renamed since the canvas was saved, and one whose stored
+  id is not a UUID, which the topology PUT stores as sent and no device can have. A file
+  names its devices by name (TOPO-BULK-9), so when a device the importer may see has that
+  name, the import joins the topology to it, with a version, which is how a
+  device deleted and registered again under its name is found; when none has, the row is
+  rejected (TOPO-BULK-10). A node that stores a device name and no id, or an empty one, is
+  written under that name too; its row is rejected in the same case, and otherwise the
+  import leaves the node as it is stored (TOPO-BULK-16). An older export is a
+  file like any other: a topology edited since gets what the file holds, with a version,
+  one renamed since is rejected, and one deleted since is created again, owned by the
+  caller, unless TOPO-BULK-25 refuses it. \
+  Enforced in: `services/cabling/app/services/bulk_service.py` (`_row_target`, `_import_topology_rows`, `NAME_AMBIGUOUS_REASON`, `NAME_IS_ANOTHERS_REASON`) \
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`, `test_a_row_updates_the_topology_it_names_and_no_other`, `test_an_export_of_an_older_release_changes_nothing_stored`, `test_a_device_name_that_another_device_took_points_the_topology_at_it`, `test_owned_match_preferred_over_older_foreign_topology`, `test_an_admins_own_topology_is_not_preferred_over_another_of_its_name`, `test_mixed_create_and_update_batch`); `services/cabling/tests/test_bulk_export_names.py` (`test_an_export_after_a_rename_imported_back_changes_nothing_stored`, `test_a_device_deleted_and_registered_again_is_joined_by_its_name`, `test_a_deleted_device_whose_name_is_free_rejects_its_row`, `test_a_canvas_of_any_kind_is_unchanged_after_every_device_is_renamed`); `services/cabling/tests/test_bulk_round_trip_live_pg.py` (`test_an_export_imported_back_by_anyone_changes_nothing_stored`); `tests/integration/test_bulk_import_export.py` (`test_topologies_of_one_name_exported_and_imported_back_keep_their_canvases`); `tests/e2e/test_flows_effects_playwright.py` (`test_bulk_topology_import_dialog_names_the_row_no_topology_can_be_told_for`)
+- **TOPO-BULK-15.** A non-admin whose row has the id of another user's topology, or whose
+  name only topologies of other users have, is rejected with the reason starting
+  `not_authorized:`, before the edit lock is consulted; admins may update any. An id the
+  caller may not update is never treated as an unknown one, which could create a
+  topology: the export holds every user's topologies, so an unchanged one would then copy
+  them all. The answer tells the caller nothing new, since any signed-in user may read
+  every topology with its id, name, and owner (TOPO-LIST-1, TOPO-CRUD-2). \
+  Enforced in: `services/cabling/app/services/bulk_service.py` (`_row_target`, `_NOT_OWNED_TOPOLOGY_REASON`) \
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_cross_owner_update_rejected_for_nonadmin`, `test_cross_owner_update_succeeds_for_admin`, `test_self_update_succeeds_for_nonadmin`, `test_ownership_gate_precedes_reservation_lock`, `test_dry_run_reports_cross_owner_rejection_identically`, `test_a_row_updates_the_topology_it_names_and_no_other`)
 - **TOPO-BULK-16.** An update whose canvas is unchanged by TOPO-STRIP-4 (equal to the
   stored one, or differing only in what the projection leaves out) is reported `update`
   with no write, no version, and no lock lookup: unlike the PUT, the import does not
-  store those fields, as a file's display fields are as old as its export. A changed
-  canvas is written with a version described `Updated via bulk import`. \
-  Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_reimport_identical_is_noop_update`, `test_reimport_changed_canvas_updates_in_place`, `test_reimport_differing_only_in_load_derived_fields_skips_version_and_lock`, `test_admin_reimport_differing_only_in_load_derived_fields_writes_nothing`, `test_reimport_with_a_real_change_beside_load_derived_fields_appends_a_version`)
+  store those fields, as a file's display fields are as old as its export. Nor does what
+  the file cannot carry count (issue #2382). In a JSON file that is the id of a device
+  node with no name, and that a named node has no id. In a CSV it is everything but the
+  edges: a row is unchanged when its lines are, in any order and as often as each is
+  drawn, the edges the topology's own export would write, each compared by the devices'
+  ids, its two ports, and its `layer` without the spaces at its ends, and the devices its
+  lines name are the same ones; a line that names one device only (in an export, its other
+  end is a network element or a device with no name) counts for no more than that name. So
+  an unchanged CSV leaves a topology its positions, its devices with no line, and its
+  network elements. A changed canvas is written whole, as the file gives it, with a
+  version described `Updated via bulk import`; a CSV that adds, removes, or changes one
+  line between two devices therefore replaces the canvas with one that has none of those. A stored canvas without the shape (TOPO-SHAPE-7) is
+  never unchanged. \
+  Enforced in: `services/cabling/app/services/bulk_service.py` (`_row_changes_canvas`, `_stored_as_imported`, `_csv_wiring`, `_import_topology_rows`) \
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_reimport_identical_is_noop_update`, `test_reimport_changed_canvas_updates_in_place`, `test_reimport_differing_only_in_load_derived_fields_skips_version_and_lock`, `test_admin_reimport_differing_only_in_load_derived_fields_writes_nothing`, `test_reimport_with_a_real_change_beside_load_derived_fields_appends_a_version`, `test_an_export_imported_back_changes_no_canvas_of_any_kind`, `test_a_csv_whose_lines_were_sorted_changes_nothing`, `test_a_csv_that_says_something_else_rewires_its_topology`, `test_a_row_replaces_a_stored_canvas_no_export_could_hold`)
 - **TOPO-BULK-17.** A non-admin's changed canvas on a topology another user's live
   reservation references is rejected with the pinned lock reason; the caller's own
   reservation does not block, admins skip the check, and the lookup fails open. \
@@ -1679,7 +1737,10 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   a fixed reason, `<field>: <message>` naming a path and never a value, and the rest of
   the batch runs (TOPO-BULK-18): an item that is not an object (a list, string, number,
   boolean, or null) is `row is not an object`; a `name` present, not null, and not a
-  string is `name: must be a string`; then a `canvas` that does not have the shape
+  string is `name: must be a string`; an `id` present, not null, and not a string that
+  is a UUID is `id: must be a topology id as an export writes it; without one, the row is
+  matched by its name`, for a CSV's `topology_id` too, whose empty cell is no id; then a
+  `canvas` that does not have the shape
   of TOPO-SHAPE-1 to TOPO-SHAPE-3 is rejected `canvas.<path>: <message>` with that
   rule's path and message, for example `canvas: must be an object`,
   `canvas.nodes: must be a list`, `canvas.nodes.<i>: must be an object`,
@@ -1687,10 +1748,20 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   `canvas.edges.<i>.source: must be a string`, or
   `canvas.nodes.<i>: is nested deeper than 64 levels`, where `<i>` is the node's or
   edge's index. A null or absent `canvas`, and a null or absent part TOPO-SHAPE-1 names,
-  passes; a null node or edge does not. A value of the wrong type is rejected even when
+  passes this check; a null node or edge does not. A row whose `canvas` is absent or null
+  changes no stored canvas (issue #2443): when it names a topology it could update
+  (TOPO-BULK-14), it is rejected `the row has no canvas, so it does not say what the
+  topology holds; ...` (`NO_CANVAS_REASON`), in a dry run as in a commit, after the
+  refusals of TOPO-BULK-15 and TOPO-BULK-25; when it names none, it creates an empty
+  topology. A canvas written under another key, such as `canvas_data`, is not read, so its
+  row is one with no canvas. A `canvas` that the file writes out empty, `{"nodes": [],
+  "edges": []}` or `{}`, still empties the topology it updates. A CSV row always has a
+  canvas, the one its lines give, so a topology whose only line names no device is emptied.
+  A value of the wrong type is rejected even when
   it is empty, zero, or false (`0`, `false`, `""`, `[]`, or `{}`, whichever is the wrong
-  type for that part). The row carries the trimmed name as its identity when the name
-  is a string that is not blank, else none. Such a record is checked before the one pass
+  type for that part). The row carries the name, as the file writes it, as its identity
+  when the name is a string that is not blank, else none, as every row of the report
+  does. Such a record is checked before the one pass
   that collects every record's device names for TOPO-BULK-9, and that pass leaves it
   out, so none of its names is sent to inventory. The same reasons for an item and its
   name are inventory's (INV-BULK-26 in `inventory.md`). Before issue #1573, to any signed-in user: an item that is not an
@@ -1705,8 +1776,8 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   `data.device`, or device name that is empty, zero, or false was read as absent and the
   topology imported, and a `name` of `0`, `false`, `[]`, or `{}` was rejected `missing
   required field: name`; each of those is now rejected with the reason above. \
-  Enforced in: `services/cabling/app/services/bulk_service.py` (`_record_shape_reason`, `import_topologies`, `_import_topology_rows`, `ROW_NOT_AN_OBJECT_REASON`, `NAME_NOT_A_STRING_REASON`); `services/cabling/app/services/canvas_shape.py` (`canvas_problem`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_an_item_that_is_not_an_object_is_a_rejected_row`, `test_an_item_whose_name_is_not_a_string_is_a_rejected_row`, `test_a_canvas_the_name_pass_cannot_read_is_a_rejected_row`, `test_a_rejected_record_is_left_out_of_the_name_resolution`, `test_a_non_admin_with_a_visibility_filter_gets_the_same_rejected_row`, `test_a_null_or_absent_part_passes_the_shape_check`, `test_an_edge_list_of_the_wrong_shape_is_a_rejected_row`, `test_a_committing_import_reports_the_topology_before_a_bad_item`); `services/cabling/tests/test_route_handlers_direct.py` (`test_record_shape_reason`); `services/cabling/tests/test_canvas_shape_routes.py` (`test_an_import_row_with_a_bad_canvas_is_rejected_and_the_rest_imports`); `tests/integration/test_bulk_import_export.py` (`test_topology_import_item_that_is_not_an_object_is_a_rejected_row_for_a_non_admin`)
+  Enforced in: `services/cabling/app/services/bulk_service.py` (`_record_shape_reason`, `_identity`, `_topology_id`, `import_topologies`, `_import_topology_rows`, `ROW_NOT_AN_OBJECT_REASON`, `NAME_NOT_A_STRING_REASON`, `ID_NOT_AN_ID_REASON`, `NO_CANVAS_REASON`); `services/cabling/app/services/canvas_shape.py` (`canvas_problem`) \
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_an_item_that_is_not_an_object_is_a_rejected_row`, `test_an_item_whose_name_is_not_a_string_is_a_rejected_row`, `test_an_id_that_is_not_one_rejects_its_row`, `test_a_canvas_the_name_pass_cannot_read_is_a_rejected_row`, `test_a_rejected_record_is_left_out_of_the_name_resolution`, `test_a_non_admin_with_a_visibility_filter_gets_the_same_rejected_row`, `test_a_null_or_absent_part_passes_the_shape_check`, `test_an_edge_list_of_the_wrong_shape_is_a_rejected_row`, `test_a_committing_import_reports_the_topology_before_a_bad_item`, `test_a_row_with_no_canvas_never_updates_a_topology`, `test_a_row_with_no_canvas_still_creates_an_empty_topology`, `test_an_empty_canvas_that_the_file_writes_out_empties_the_topology`, `test_a_row_with_no_canvas_for_another_users_topology_is_refused_as_not_theirs`, `test_a_csv_that_says_something_else_rewires_its_topology`); `services/cabling/tests/test_route_handlers_direct.py` (`test_record_shape_reason`); `services/cabling/tests/test_canvas_shape_routes.py` (`test_an_import_row_with_a_bad_canvas_is_rejected_and_the_rest_imports`); `tests/integration/test_bulk_import_export.py` (`test_topology_import_item_that_is_not_an_object_is_a_rejected_row_for_a_non_admin`, `test_a_topology_row_with_no_canvas_leaves_the_topology_as_it_was`)
 - **TOPO-BULK-22.** A CSV import is read through the shared reader `read_csv_rows`, the
   one inventory's importers use (INV-BULK-25 in `inventory.md`), before any row is
   grouped: `\n`, `\r\n`, and bare `\r` line endings are all read, a bare `\r` in an
@@ -1722,27 +1793,85 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   event loop, so the service answers other requests between their steps; a single C call within that work still holds the loop for its own length: each
   whole-file JSON decode and the lone surrogate scan's serialization of the parsed
   document (from about 20 ms to about 130 ms and from about 35 ms to about 75 ms for a 10 MiB file on one core, more the smaller and more numerous its items; on Python 3.13 and later a JSON export's render is one such call as well). The decode, the
-  CSV or JSON parse, the lone surrogate scan, the shape check of every record (each
-  record's reason is computed there once, and the row loop rejects by it without
-  judging the canvas again), and the collection of the device names to resolve run on
+  CSV or JSON parse, the lone surrogate scan, the shape check of every record and the
+  file's own refusals (TOPO-BULK-25; each record's reason is computed there once, and the
+  row loop rejects by it without judging the canvas again), and the collection of the device names to resolve run on
   a worker thread before the
-  visibility lookup and the first query; the export builds its records and its body
-  the same way, reading only each topology's `name` and `canvas_data`, which its query
+  visibility lookup and the first query; the export checks its canvases, collects the
+  devices to name (TOPO-BULK-26), and builds its records and its body
+  the same way, reading only each topology's `id`, `name`, and `canvas_data`, which its query
   loaded; the route closes its database session first, so it holds no pooled
-  connection while it waits for a slot or renders. The threads are the shared `run_bulk_work`'s, the ones inventory's importers
+  connection while it waits for a slot, asks inventory, or renders. The threads are the shared `run_bulk_work`'s, the ones inventory's importers
   use (INV-BULK-27 in `inventory.md`): never asyncio's default executor, and at most
   two bulk parses or renders at once in the process. Each row's canvas rewrite,
   validation, and writes stay on the event loop in the request's session, as an
-  interactive topology save's do, so every row's outcome and reason are unchanged. \
-  Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_read_import`, `render_export`); `services/cabling/app/routes/bulk.py` (`export_topologies`); `services/common/herd_common/bulk_work.py` (`run_bulk_work`, `BULK_WORK_THREADS`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_another_request_is_served_while_an_import_parse_is_held`, `test_the_device_names_are_collected_with_the_parse`, `test_each_record_is_judged_once_with_the_parse`, `test_the_import_never_takes_the_default_executor`, `test_an_export_is_rendered_off_the_loop`, `test_an_export_holds_no_connection_while_it_renders`); `services/common/tests/test_bulk_work.py` (`test_at_most_the_bound_runs_at_once_and_a_third_waits`, `test_the_work_never_takes_the_default_executor`)
+  interactive topology save's do, so every row's outcome and reason are unchanged. A row
+  sends at most three queries to find its topology and loads at most two topologies by
+  name, however many have it. \
+  Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_read_import`, `_row_target`, `read_export`, `render_export`); `services/cabling/app/routes/bulk.py` (`export_topologies`); `services/common/herd_common/bulk_work.py` (`run_bulk_work`, `BULK_WORK_THREADS`) \
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_another_request_is_served_while_an_import_parse_is_held`, `test_the_device_names_are_collected_with_the_parse`, `test_each_record_is_judged_once_with_the_parse`, `test_the_import_never_takes_the_default_executor`, `test_an_export_is_rendered_off_the_loop`, `test_an_export_holds_no_connection_while_it_renders`, `test_a_row_reads_at_most_two_topologies_of_its_name`); `services/common/tests/test_bulk_work.py` (`test_at_most_the_bound_runs_at_once_and_a_third_waits`, `test_the_work_never_takes_the_default_executor`)
 - **TOPO-BULK-24.** The export leaves out every topology whose stored canvas does not
   have the shape of TOPO-SHAPE-1 to TOPO-SHAPE-3, logs each one as TOPO-SHAPE-7
   describes, and exports every other topology; the response carries
   `X-Export-Skipped: <n>`, the number left out (`0` when none is), for JSON and CSV
   alike. \
-  Enforced in: `services/cabling/app/services/bulk_service.py` (`render_export`, `_readable_topologies`); `services/cabling/app/routes/bulk.py` (`export_topologies`, `EXPORT_SKIPPED_HEADER`) \
+  Enforced in: `services/cabling/app/services/bulk_service.py` (`read_export`, `_readable_topologies`); `services/cabling/app/routes/bulk.py` (`export_topologies`, `EXPORT_SKIPPED_HEADER`) \
   Pinned by: `services/cabling/tests/test_canvas_shape_routes.py` (`test_the_export_leaves_out_a_bad_stored_canvas_and_exports_the_rest`, `test_an_export_with_nothing_bad_skips_nothing`, `test_a_skipped_topology_is_logged_by_id_and_problem_only`)
+
+- **TOPO-BULK-25.** The rows that name no topology the import may write (issue #2382),
+  each rejected with a fixed reason, in a dry run as in a commit, and nothing written.
+  Judged from the file alone, before any device name is resolved, so that no two rows of a
+  file ever write one topology: every row whose id another row has (`more than one topology
+  in this file has this id; ...`), and every row with no id whose exact name another row
+  has, with an id or without (`another topology in this file is also named '<name>', and
+  this one has no id to tell them apart; ...`); and in a CSV every row with an id whose
+  exact name lines with no id also have, or lines with one that is not a UUID (`other
+  lines of this file are also named '<name>' and have no valid topology_id, so they may
+  belong to this topology; ...`); a row counts here also when it is rejected for something
+  else. Judged after the row's validation (TOPO-BULK-12), against the stored
+  topologies: a row with an id under another name than its topology's (`the id is that of
+  the topology named '<stored>', not '<name>'; ...`); a row with no id whose name could be
+  more than one topology's (TOPO-BULK-14; `more than one topology is named '<name>', and
+  this row has no id to say which one it is; ...`); and a row that would create a topology
+  but whose name, once the spaces at its ends are removed, one has (`no topology is named
+  '<name>', but one is named '<stored>', and the names differ only by a space at the start
+  or end; ...`). A row whose id no topology here has came from another HERD, or from a
+  topology deleted since, so it never updates one that has its name: it is rejected when a
+  topology the caller may update has it (`no topology here has this row's id, but one is
+  named '<name>'; ...`) or only other users' do (TOPO-BULK-15), and otherwise creates one.
+  The topologies that earlier rows of the same file created do not count against such a
+  row, whose id tells it apart from them. So a file from another HERD creates each of its
+  topologies once, those that share a name too, and importing it again changes nothing. A
+  row with no id is judged against those earlier rows like any stored topology. \
+  Enforced in: `services/cabling/app/services/bulk_service.py` (`_file_refusals`, `_row_target`, `ID_REPEATED_REASON`, `NAME_REPEATED_REASON`, `LINES_WITHOUT_ID_REASON`, `NAME_IS_ANOTHERS_REASON`, `NAME_AMBIGUOUS_REASON`, `NAME_TAKEN_REASON`, `NAME_DIFFERS_BY_OUTER_SPACE_REASON`) \
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_a_row_updates_the_topology_it_names_and_no_other`, `test_two_topologies_of_one_file_never_write_the_same_one`, `test_a_csv_topology_is_never_written_without_its_lines_that_have_no_id`, `test_csv_lines_with_no_name_are_told_so_and_not_that_they_share_one`, `test_a_json_file_with_one_name_twice_and_no_id_writes_neither`, `test_a_file_from_another_herd_creates_each_topology_once`, `test_a_file_never_overwrites_a_topology_that_took_the_name_since`, `test_dry_run_sees_an_earlier_rows_create_as_the_commit_does`)
+- **TOPO-BULK-26.** An export, JSON or CSV, names each device as inventory names it now,
+  not as the canvas does (issue #2442): a canvas stores a device's id and the name it had
+  when the canvas was saved, and the editor shows the current one. Inventory is asked by
+  id, through `POST /internal/devices/batch` with the internal token, each distinct device
+  of the exported topologies once, at most 500 ids a request, one request after another,
+  and none when there is no device to name. The export writes the name the canvas stores for:
+  a device inventory no longer has, so that one registered again under its name is joined by
+  an import (TOPO-BULK-14); a device the caller may not see, since any signed-in user may
+  export every topology and `GET /topologies/{id}` answers them the stored name already, so
+  the file tells nobody a name they could not read before; and a node whose device id is
+  absent, empty, or not a UUID. A non-admin's visible devices are read first (TOPO-VIS-1)
+  and only those are asked about, so a hidden device and a deleted one are exported alike; the file
+  does not say which names are stored ones. A node with no name is exported without one
+  (TOPO-BULK-16), and a node's `label` as it is stored. The export fails closed, with no
+  file: 503 `Could not verify device visibility; nothing was exported. Retry the request.`
+  when the visible devices cannot be read, and 503 `Could not read device names from
+  inventory; nothing was exported. Retry the request.` when any name request fails, answers
+  a status other than 200 or a body that is not a list of objects each with a UUID `id` and
+  a `name` that is a string and not empty, or when the name requests have not all answered
+  within `EXPORT_NAMES_DEADLINE_SECONDS` of the first (20; at t seconds a request it holds
+  20 / t of them, so 100,000 devices at 100 milliseconds each). That deadline bounds the
+  name requests only, not the export: a non-admin's visibility lookup comes before them and
+  has its own timeout (TOPO-VIS-1). The warning `export_device_names_unavailable` logged for
+  the second carries a class name, a status (`status 500`), or a fixed reason. No pooled
+  database connection is held during either read. \
+  Enforced in: `services/cabling/app/services/bulk_service.py` (`current_device_names`, `_named_devices`, `_exported_name`, `canvas_ids_to_names`, `topology_to_csv_rows`, `EXPORT_NAMES_UNAVAILABLE_DETAIL`, `EXPORT_VISIBILITY_UNAVAILABLE_DETAIL`); `services/cabling/app/services/device_types.py` (`fetch_device_names`, `EXPORT_NAMES_DEADLINE_SECONDS`, `INVENTORY_BATCH_MAX_IDS`); `services/cabling/app/routes/bulk.py` (`export_topologies`) \
+  Pinned by: `services/cabling/tests/test_bulk_export_names.py` (`test_an_export_after_a_rename_imported_back_changes_nothing_stored`, `test_a_canvas_of_any_kind_is_unchanged_after_every_device_is_renamed`, `test_a_node_with_no_name_gets_none_from_a_named_node_of_its_device`, `test_a_device_deleted_and_registered_again_is_joined_by_its_name`, `test_a_deleted_device_whose_name_is_free_rejects_its_row`, `test_a_device_the_caller_may_not_see_keeps_its_stored_name`, `test_a_hidden_device_and_a_deleted_one_are_exported_alike`, `test_every_device_is_asked_about_once_in_batches_the_route_takes`, `test_an_export_that_names_no_device_asks_inventory_nothing`, `test_an_export_whose_names_cannot_be_read_is_a_503`, `test_a_later_batch_that_fails_gives_no_file_of_the_names_read_so_far`, `test_a_name_read_that_hangs_is_given_up_at_the_deadline`, `test_an_export_whose_callers_devices_cannot_be_read_is_a_503`, `test_an_export_holds_no_connection_while_it_asks_inventory`); `tests/integration/test_bulk_import_export.py` (`test_an_export_after_device_renames_imported_back_changes_nothing`)
 
 **Out of scope.** Device and inventory template import is `inventory.md`.
 
@@ -3878,7 +4007,7 @@ other error carries `detail` as a string or the object shown.
 | 422 | validation list | a schema bound: name lengths, bulk item count, pair count, unknown sort or owner value, missing `member_device_ids`, missing internal token header, devices batch size | TOPO-CONN-2, TOPO-CONN-12, TOPO-PATH-7, TOPO-LIST-4, TOPO-CRUD-1, TOPO-FORK-3, TOPO-FORK-13, TOPO-DEVB-1 |
 | 428 | `{"error": "revision_required", "message"}` | topology PUT sending a canvas and naming no revision over a stored canvas | TOPO-EDIT-7 |
 | 500 | `internal: missing Authorization header while resolving device visibility` | a non-admin request reaching a visibility-filtered route with no header (only a test harness does this) | TOPO-VIS-1 |
-| 503 | the route's own visibility wording, for example `Could not verify device visibility; connections were not returned. Retry the request.` | a non-admin's visibility lookup failed | TOPO-CONN-7, TOPO-CONN-9, TOPO-FORK-25, TOPO-PATH-11, TOPO-VAL-11, TOPO-BULK-11 |
+| 503 | the route's own visibility wording, for example `Could not verify device visibility; connections were not returned. Retry the request.` | a non-admin's visibility lookup failed | TOPO-CONN-7, TOPO-CONN-9, TOPO-FORK-25, TOPO-PATH-11, TOPO-VAL-11, TOPO-BULK-11, TOPO-BULK-26 |
 | 503 | `Could not verify device-group membership for one or more devices in this batch; no connections were created. Retry the request.` | bulk create with an unverifiable device | TOPO-BOUND-4 |
 | 503 | `Could not verify device-group membership; the connection was not created. Retry the request.` | single create, a device's groups in a body that cannot be used | TOPO-BOUND-3 |
 | 503 | `Could not verify topology is not in use` | delete guard could not read reservations | TOPO-DEL-3 |
@@ -3889,6 +4018,7 @@ other error carries `detail` as a string or the object shown.
 | 503 | `Could not read device types from inventory to check the wiring paths. Retry the request.` | a validation or import whose edges of two device pairs meet on one cable, with inventory unable to answer | TOPO-VAL-15 |
 | 503 | `{"error": "l3_config_unavailable"}` | the routing pass could not read inventory in time | TOPO-L3-11, TOPO-BULK-13 |
 | 503 | `Could not resolve device names; the import was not processed. Retry the request.` | import name resolution failed | TOPO-BULK-9 |
+| 503 | `Could not read device names from inventory; nothing was exported. Retry the request.` | a topology export with inventory unable to answer | TOPO-BULK-26 |
 
 Import reports a refused row inside a 200 report, never as an error status, except the
 503s above.
@@ -3900,12 +4030,13 @@ Calls into this area are in section 7. Cabling publishes no event.
 | Direction | Peer | Call | Purpose | On failure |
 |---|---|---|---|---|
 | Out | inventory | `GET /device-groups/device/{id}` (caller's JWT, 5 s) | device-group boundary and device existence on cabling | Single create: fail open, the connection is created, but a body that cannot be used is 503, nothing created (TOPO-BOUND-3); a 404 refuses with 422. Bulk: fail closed, 503, nothing created (TOPO-BOUND-4) |
-| Out | inventory | `GET /device-groups/visible-devices?user_id` (caller's JWT, 5 s) | non-admin visibility for the connection list, pathfind, validate, import | Fail closed: 503, nothing returned (TOPO-VIS-1) |
+| Out | inventory | `GET /device-groups/visible-devices?user_id` (caller's JWT, 5 s) | non-admin visibility for the connection list, pathfind, validate, import, and the names in an export | Fail closed: 503, nothing returned (TOPO-VIS-1) |
 | Out | inventory | `POST /devices/resolve-by-name` (internal token, 10 s) | import name resolution | Fail closed: 503 for the whole import (TOPO-BULK-9) |
 | Out | inventory | `POST /internal/devices/batch` (internal token, 4 s per call) | device type for the routing pass | Fail closed: 503 `l3_config_unavailable` (TOPO-L3-11) |
 | Out | inventory | `GET /devices/{id}/config-versions/latest/internal` (internal token, 4 s per call) | latest switch config for the routing pass | A 404 means unconfigured; anything else fails closed with 503 (TOPO-L3-7, TOPO-L3-11) |
 | Out | inventory | `POST /internal/devices/batch` (internal token, 500 ids a call, 4 s in all) | the names and connection types of the devices at the ends of the cables `GET /connections` answers | Fail open: the names are null, the cables are answered (TOPO-CONN-15) |
 | Out | inventory | `POST /internal/devices/batch` (internal token, 4 s per call, 500 ids a call) | device types for the sharing chain and for path choice where two pairs meet | Fail closed: 503 (TOPO-SHARE-4, TOPO-PCHOICE-4) |
+| Out | inventory | `POST /internal/devices/batch` (internal token, 4 s per call, 500 ids a call, 20 s in all) | the names a topology export writes | Fail closed: 503, no file (TOPO-BULK-26) |
 | Out | execution | `POST /internal/wiring/unreleased-ports` (internal token, 4 s per call, 40 ports a call) | wiring rows not released on a chain about to be shared (ADR 0019 contract) | Fail closed: 503, nothing changed (TOPO-SHARE-4) |
 | Out | reservations | `GET /internal/by-topology/{topology_id}` (internal token, 5 s) | edit lock on PUT, version restore, and import | Fail open: treated as no reservation (TOPO-EDIT-6) |
 | Out | reservations | `POST /internal/names` (internal token, 2 s in all) | the purpose and owner of the reservations that block a restore or a save | Fail open: the refusal names no other user's (TOPO-VER-5, TOPO-EDIT-4) |
@@ -3957,7 +4088,7 @@ request; 4 s per execution call; 256 enumerated paths per
 query; 2000 pairs per pathfind batch; 200 items per bulk connection request; 500
 reservation ids per devices batch; 10 connection ids in the by-device sample; active fork
 listing `limit` up to 1000 (default 200); 5 s for inventory group and visibility calls and
-for the reservations lookup; 10 s for name resolution; 4 s per routing-pass inventory call,
+for the reservations lookup; 10 s for name resolution; 4 s per call and 20 s in all for the names of an export; 4 s per routing-pass inventory call,
 12 s for the whole pass, 500 devices per type batch, 8 concurrent config reads; 64
 characters per route field; 64 levels of nesting per canvas (TOPO-SHAPE-2); editor draft
 autosave after 2000 ms.
@@ -3967,7 +4098,7 @@ autosave after 2000 ms.
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/cabling/tests/` (in-memory SQLite, direct handler calls in `test_route_handlers_direct.py`); `services/common/tests/test_l3_validation.py`; `frontend/src/test/lib/`, `frontend/src/test/components/`, `frontend/src/test/stores/topologyStore.test.ts`, `frontend/src/test/hooks/` | Advisory locks and `FOR UPDATE` are no-ops on SQLite, so concurrency is proven only by the live-Postgres suites |
-| Functional (through the service API) | `services/cabling/tests/test_topologies.py`, `test_connections.py`, `test_connections_bulk.py`, `test_pathfind.py`, `test_bulk.py`, `test_forks.py`, `test_fork_lines.py`, `test_fork_validate.py`, `test_fork_versions.py`, `test_fork_write_order.py`, `test_fork_l3_routes.py`, `test_topology_list_controls.py`, `test_list_order_tiebreak.py`, `test_visibility_oracle.py`, `test_canvas_shape_routes.py`, `test_failure_wording.py` (httpx against the app); the live-Postgres suites `test_fork_restore_save_race_live_pg.py`, `test_fork_port_claim_race_live_pg.py`, `test_fork_write_order_live_pg.py`, `test_fork_lines_live_pg.py`, `test_l3_route_key_width_live_pg.py`, `test_topology_list_order_live_pg.py` | The live suites run in the `make master` and `make everything` gates |
+| Functional (through the service API) | `services/cabling/tests/test_topologies.py`, `test_connections.py`, `test_connections_bulk.py`, `test_pathfind.py`, `test_bulk.py`, `test_bulk_export_names.py`, `test_forks.py`, `test_fork_lines.py`, `test_fork_validate.py`, `test_fork_versions.py`, `test_fork_write_order.py`, `test_fork_l3_routes.py`, `test_topology_list_controls.py`, `test_list_order_tiebreak.py`, `test_visibility_oracle.py`, `test_canvas_shape_routes.py`, `test_failure_wording.py` (httpx against the app); the live-Postgres suites `test_fork_restore_save_race_live_pg.py`, `test_fork_port_claim_race_live_pg.py`, `test_fork_write_order_live_pg.py`, `test_fork_lines_live_pg.py`, `test_l3_route_key_width_live_pg.py`, `test_topology_list_order_live_pg.py` | The live suites run in the `make master` and `make everything` gates |
 | Integration (running stack) | `tests/integration/test_pathfinding.py`, `test_cabling_group_boundary.py`, `test_connection_device_existence.py`, `test_connection_list_paging.py`, `test_bulk_import_export.py`, `test_topology_validate_gate.py`, `test_topology_delete_guard.py`, `test_topology_list_controls.py`, `test_reservation_fork_flow.py`, `test_fork_save_port_resolution.py`, `test_live_edit_topology.py`, `test_l3_intent_validate_and_fork.py`, `test_template_identity.py`, `test_device_group_visibility.py` | Required job on pull requests; nightly |
 | Stress and load | `tests/load/locustfile.py` (`InventoryBrowser` topology list with search and sort, `BulkExporter` export, `RoutedTopologyValidator` create, PUT, validate, delete, `BulkConnectionAdmin` bulk create and delete) | No load test covers pathfind batch, fork save, import, or the delete guard; the order and the time limit of a fork write (TOPO-ORDER-1, TOPO-ORDER-2) add no request and two short statements on rows only that fork uses |
 | Browser end-to-end | `tests/e2e/test_topology_editor.py`, `test_topologies_list_playwright.py`, `test_topology_clone.py`, `test_topology_delete_in_use_playwright.py`, `test_topology_validator.py`, `test_wiring_dialog_playwright.py`, `test_network_elements_playwright.py`, `test_l3_routing_playwright.py`, `test_fork_live_edit.py`, `test_live_edit_reservation_topology.py`, `test_topology_templates_ui.py`, `test_unsaved_changes_guard_playwright.py`, `test_bulk_import_export.py`, `test_connections_playwright.py`, `test_connections_bulk_playwright.py`, `test_topology_keyboard_building_playwright.py`, `test_topology_version_restore_playwright.py`, `test_reserve_books_the_saved_canvas_playwright.py`, `test_live_edit_newest_canvas_playwright.py` | Nightly and in the `make master` and `make everything` gates, not per pull request |
@@ -3989,10 +4120,16 @@ None at present.
 
 - A topology PUT stores `data.device.name` and the other display fields as sent, and a
   save that differs from the stored canvas only in them appends no version
-  (TOPO-STRIP-4). The JSON and CSV exports read device names from the stored canvas, so
-  such a save can change the names an export shows with no version recording it. The
+  (TOPO-STRIP-4). The JSON and CSV exports write the stored name of a device that was
+  deleted, that the caller may not see, or whose stored id is not a UUID (TOPO-BULK-26), so
+  such a save can change the name an export shows for it with no version recording it. The
   wiring reads device ids, which every save compares. Recorded in the docstring of
   `canvas_save_projection` and in issue #1658.
+- An import compares device ids as they are spelled, so when a canvas stores a device's
+  UUID other than as inventory writes it (in upper case, in braces, with `urn:uuid:`, or
+  without its dashes), the topology's own unchanged export, when it names the device, is a
+  changed canvas to an import (so TOPO-BULK-17 applies), and the first one that is not
+  rejected stores the id in inventory's spelling, of the same device, with one version.
 - Duplicate, reverse-duplicate, and second-cable-on-a-port connections are accepted, and
   ports are not checked against inventory (TOPO-CONN-4). Recorded in the docstring of
   `create_connections_bulk`, the "warn, never block" comment in `MultiConnectDialog.tsx`,
@@ -4107,8 +4244,9 @@ None at present.
   says only what the read showed, and the dialog offers Restore again, which then
   appends a second version; nothing is lost, since the next Save names the revision the
   screen was read at and is refused if the restore was stored (TOPO-UI-37).
-- CSV import and export do not carry nodes with no edge or network elements; JSON is the
-  lossless format (TOPO-BULK-3). Recorded in [BULK_IMPORT_EXPORT.md](../BULK_IMPORT_EXPORT.md).
+- CSV import and export do not carry nodes with no edge, positions, or network elements;
+  JSON is the lossless format (TOPO-BULK-3). An unchanged CSV costs a topology none of
+  them, and one that changes a line replaces the whole canvas (TOPO-BULK-16). Recorded in [BULK_IMPORT_EXPORT.md](../BULK_IMPORT_EXPORT.md).
 - A canvas node with a label but no `data.device` object is not a topology-template role
   (the malformed shape behind #989): the shared predicates classify it as neither device nor
   element. Decision to review (#989).

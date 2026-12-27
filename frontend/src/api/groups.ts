@@ -4,7 +4,6 @@ import type {
   GroupDetail,
   GroupCreate,
   GroupUpdate,
-  GroupMember,
   MemberBulkAddResult,
   MemberBulkRemoveResult,
 } from "@/types/group.types";
@@ -42,15 +41,6 @@ async function updateGroup({ id, data }: { id: string; data: GroupUpdate }): Pro
 
 async function deleteGroup(id: string): Promise<void> {
   await apiClient.delete(`/auth/groups/${id}`);
-}
-
-async function addMember({ groupId, userId }: { groupId: string; userId: string }): Promise<GroupMember> {
-  const resp = await apiClient.post<GroupMember>(`/auth/groups/${groupId}/members`, { user_id: userId });
-  return resp.data;
-}
-
-async function removeMember({ groupId, userId }: { groupId: string; userId: string }): Promise<void> {
-  await apiClient.delete(`/auth/groups/${groupId}/members/${userId}`);
 }
 
 async function bulkAddMembers({
@@ -131,30 +121,16 @@ export function useDeleteGroup() {
   });
 }
 
-export function useAddMember() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: addMember,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["groups"] }),
-  });
-}
-
-export function useRemoveMember() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: removeMember,
-    // Whatever the outcome, the list is read again, and the read is never
-    // returned, so the caller hears the outcome without waiting for it
-    // (issues #1782, #1799).
-    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["groups"] }),
-  });
-}
-
 export function useBulkAddMembers() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: bulkAddMembers,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["groups"] }),
+    // Whatever the outcome, the group is read again, and after a refusal the
+    // users the page offers are too, so one deleted meanwhile is not offered
+    // again (issue #2333). Neither read is returned, so the caller hears the
+    // outcome without waiting for it (issue #1799).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["groups"] }),
+    onError: () => readAgainWithoutWaiting(queryClient, { queryKey: ["adminUsers"] }),
   });
 }
 
