@@ -9,6 +9,7 @@ import type {
   BulkRemoveResult,
 } from "@/types/deviceGroup.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
+import { DEVICE_LISTS_KEY } from "./inventory";
 import { readAgainWithoutWaiting } from "./readAgain";
 import apiClient from "./client";
 import { fetchAllPages } from "./paging";
@@ -175,7 +176,12 @@ export function useBulkAddDevices() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: bulkAddDevices,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["deviceGroups"] }),
+    // Whatever the outcome, the group is read again, and after a refusal the
+    // devices the page offers are too, so one deleted meanwhile is not offered
+    // again (issue #2333). Neither read is returned, so the caller hears the
+    // outcome without waiting for it (issue #1799).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["deviceGroups"] }),
+    onError: () => readAgainWithoutWaiting(queryClient, { queryKey: DEVICE_LISTS_KEY }),
   });
 }
 
@@ -194,7 +200,12 @@ export function useBulkAddUserGroups() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: bulkAddUserGroups,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["deviceGroups"] }),
+    // Whatever the outcome, the group is read again, and after a refusal the
+    // user groups the page offers are too, so one deleted meanwhile is not offered
+    // again (issue #2333). Neither read is returned, so the caller hears the
+    // outcome without waiting for it (issue #1799).
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["deviceGroups"] }),
+    onError: () => readAgainWithoutWaiting(queryClient, { queryKey: ["groups"] }),
   });
 }
 
