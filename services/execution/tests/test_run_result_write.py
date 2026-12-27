@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from app.database import Base
 from app.models.configure_lease import ConfigureLease
+from app.models.driver_cache import DriverCache
 from app.models.execution_run import ExecutionRun, RunInitiator
 from app.services import execution_service as ex_service
 from app.services import nats_consumer
@@ -417,6 +418,22 @@ async def test_a_connection_lost_right_before_the_call_starts_no_driver(db, monk
     answer = await _execute(db, "configure", method_kwargs={})
     assert (answer.status, answer.error) == ("FAILED", "execution failed: OperationalError")
     assert driver.calls == 0
+
+
+async def test_a_write_the_database_refused_before_the_call_ends_the_run(db, monkeypatch, driver):
+    """A refused flush leaves the session unusable until it is rolled back: the run is stored
+    as failed all the same."""
+
+    async def refused(session, *args):
+        session.add(DriverCache(driver_id=None))
+        await session.flush()
+
+    monkeypatch.setattr(ex_service.configure_lease, "latest_start", refused)
+    answer = await _execute(db, "configure", method_kwargs={})
+    assert (answer.status, answer.error) == ("FAILED", "execution failed: IntegrityError")
+    [stored] = await _stored()
+    assert (stored.status, stored.error) == (answer.status, answer.error)
+    assert driver.calls == 0 and not db.in_transaction()
 
 
 async def test_a_run_an_exception_ended_leaves_its_session_free(db, monkeypatch, driver, caplog):
