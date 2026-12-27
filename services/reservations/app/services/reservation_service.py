@@ -1528,7 +1528,7 @@ _PRUNE_OUTCOME_NO_FORK = "no_fork"
 
 
 # How long an edit that books a device whose prune is still owed waits for cabling to
-# void the permits given before (RES-FORK-26). Short, because the edit holds the device
+# void the permits given before (RES-FORK-27). Short, because the edit holds the device
 # locks and its reservation's row lock meanwhile.
 _VOID_PRUNE_PERMITS_TIMEOUT_SECONDS = 5.0
 
@@ -1571,7 +1571,7 @@ def _prune_outcome_without_a_fork_to_prune(
 
 
 async def _void_fork_prune_permits(reservation_id: uuid.UUID) -> None:
-    """Make sure no prune sent before now can still change the fork (RES-FORK-26).
+    """Make sure no prune sent before now can still change the fork (RES-FORK-27).
 
     Called by an edit that books a device whose prune is still owed, under the row lock
     it commits under. Raises UpstreamUnavailable (the edit's 503) unless cabling says
@@ -1607,7 +1607,7 @@ def _next_prune_stamp(stored: datetime | None) -> datetime:
 async def _begin_prune_attempt(
     reservation_id: uuid.UUID, device_ids: list[uuid.UUID]
 ) -> tuple[datetime | None, list[uuid.UUID]]:
-    """Make this the reservation's newest attempt (RES-FORK-26). Returns its stamp and
+    """Make this the reservation's newest attempt (RES-FORK-27). Returns its stamp and
     every device the marker names, both under the row lock.
 
     A device the marker no longer names was settled by another attempt or added again
@@ -1654,7 +1654,7 @@ async def _devices_due_a_prune(
     reservation_id: uuid.UUID, stamp: datetime
 ) -> tuple[list[uuid.UUID], datetime]:
     """Which devices the attempt's prune may name, and the stamp it holds from here on
-    (RES-FORK-26): those the marker names and the reservation does not hold, read under the
+    (RES-FORK-27): those the marker names and the reservation does not hold, read under the
     row lock every device-set change holds to its commit.
 
     The marker names every one of them until this attempt clears them, or a later one whose
@@ -1726,7 +1726,7 @@ async def _prune_removed_devices_from_fork(
 ) -> tuple[str, list[uuid.UUID], datetime | None]:
     """Release removed devices' wiring via cabling's intended-set prune (Decision 6).
 
-    A device the reservation holds is never pruned (RES-FORK-26, issue #2379), however
+    A device the reservation holds is never pruned (RES-FORK-27, issue #2379), however
     late the prune is carried out. The steps, in this order:
 
     1. the attempt stamps the reservation, and takes every device the marker names; when
@@ -1840,7 +1840,7 @@ async def _clear_pending_fork_prune(
     no-op that reaches this clear again.
 
     `stamp` is that of the attempt whose prune settled the ids. Nothing is cleared when it
-    no longer stands (RES-FORK-26): a newer attempt's prune may be on its way, and an edit
+    no longer stands (RES-FORK-27): a newer attempt's prune may be on its way, and an edit
     that adds one of its devices must find it in the marker; or a device settled here was
     added and removed again since, and is owed a new prune. The next attempt settles what
     is left. The sweep's two clears that follow no attempt give none: the marker of a
@@ -1938,7 +1938,7 @@ def _union_prune_marker(
     stored: object, removed_ids: list[uuid.UUID], held_ids: set[uuid.UUID]
 ) -> tuple[list[str], str | None, int | None]:
     """The marker a device-set PATCH stores: the stored ids plus the removed ones, less
-    every device the reservation holds after the edit (`held_ids`, RES-FORK-26).
+    every device the reservation holds after the edit (`held_ids`, RES-FORK-27).
 
     Returns (marker, discarded_type, discarded_entries). The stored value counts only
     when `_prune_marker_actionable` says it is a non-empty list, and then only its
@@ -5238,7 +5238,7 @@ async def _write_prunes_owed_after_edit(
     removed_ids: list[uuid.UUID],
 ) -> tuple[str | None, int | None]:
     """Write which fork prunes an ACTIVE reservation owes once this edit of its device set
-    commits: the marker and its stamp, on the row the caller has locked (RES-FORK-26).
+    commits: the marker and its stamp, on the row the caller has locked (RES-FORK-27).
 
     The removed devices join the ids an earlier failed prune left pending (issue #462), in
     the transaction of the edit, so a prune that fails or never runs stays visible and the
@@ -5321,7 +5321,7 @@ async def update_reservation(
     confirmed under that lock, not as first read; only then does the row change.
     Every lock holds to the commit. One edit still calls cabling under them, for at most
     `_VOID_PRUNE_PERMITS_TIMEOUT_SECONDS`: the edit that books a device whose fork prune
-    is still owed, which first voids any prune on its way (RES-FORK-26). An edit that
+    is still owed, which first voids any prune on its way (RES-FORK-27). An edit that
     widens no hold takes no device lock; a purpose-only edit also skips the re-read (its
     status compare-and-swap still takes the row lock).
     """

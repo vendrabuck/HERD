@@ -1,5 +1,5 @@
 """Postgres-live proof that no order of an add and a prune takes a held device's wires
-(RES-FORK-26, issue #2379).
+(RES-FORK-27, issue #2379).
 
 The real `update_reservation` and the real sweep step run on their own connections with
 their transactions held open against each other, over one stand-in fork that keeps

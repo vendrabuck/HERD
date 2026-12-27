@@ -186,7 +186,7 @@ class Reservation(Base):
     # removed from this ACTIVE reservation whose fork wiring release has not yet
     # converged. Written in the SAME transaction as the device-set edit, cleared per
     # id when cabling's prune-devices call succeeds or the device is booked again
-    # (RES-FORK-26), and retried each tick by the
+    # (RES-FORK-27), and retried each tick by the
     # expiration sweep's pending-prune reconciler while it is non-null. Null means
     # nothing pending. Stored states are exactly two: SQL NULL (nothing pending) or a
     # non-empty list. `none_as_null=True` is load-bearing (issue #1522): the generic
@@ -209,7 +209,7 @@ class Reservation(Base):
     # to the back of the queue instead of holding the batch. Every attempt stamps the row
     # as it begins, and so does an edit that adds or removes a device whose prune is owed
     # (_next_prune_stamp, always later than the stored one): an attempt settles only while
-    # its own stamp stands (RES-FORK-26). Never moved back and never cleared: a stamp
+    # its own stamp stands (RES-FORK-27). Never moved back and never cleared: a stamp
     # left from an earlier marker only sorts that row earlier among the stamped ones.
     pending_fork_prune_attempted_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True

@@ -1056,7 +1056,7 @@ async def _run_pending_prune_reconcile() -> None:
     An attempt leaves out every device that another attempt settled since the marker was
     read here, and every one the reservation holds when it judges them, under the row
     lock; cabling refuses a prune that an edit outran. So a device added again is never
-    pruned (RES-FORK-26, issue #2379); `_prune_removed_devices_from_fork` holds the order
+    pruned (RES-FORK-27, issue #2379); `_prune_removed_devices_from_fork` holds the order
     of the steps.
 
     A reservation that went terminal meanwhile drops its marker without a prune:

@@ -1,5 +1,5 @@
 """Cabling's side of a prune permit for tests that stand in for `_cabling_fork_call`
-(TOPO-PRUNE-5, RES-FORK-26)."""
+(TOPO-PRUNE-5, RES-FORK-27)."""
 
 import uuid
 

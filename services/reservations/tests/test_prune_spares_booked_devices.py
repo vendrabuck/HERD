@@ -1,4 +1,4 @@
-"""A fork prune never touches a device the reservation holds (RES-FORK-26, issue #2379).
+"""A fork prune never touches a device the reservation holds (RES-FORK-27, issue #2379).
 
 The real PATCH route and the real sweep step run against one stand-in fork
 (`_fork_prune_permits.StandInFork`), which carries out a prune at once, loses its answer,

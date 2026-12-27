@@ -444,7 +444,7 @@ async def test_the_stamp_writes_its_column_alone_and_leaves_updated_at(status):
 async def test_the_stamp_is_one_update_of_its_column_keyed_by_id():
     """The statement the stamp sends: one UPDATE that sets the stamp and assigns
     updated_at to itself (no new value), keyed by id, reading nothing first. Only a stamp
-    that is not later already is written over (RES-FORK-26)."""
+    that is not later already is written over (RES-FORK-27)."""
     rid = await _insert(pending=[str(uuid.uuid4())])
     sent: list[str] = []
 
@@ -469,7 +469,7 @@ async def test_the_stamp_is_one_update_of_its_column_keyed_by_id():
 @pytest.mark.parametrize("ahead", [timedelta(0), timedelta(microseconds=1), timedelta(days=1)])
 async def test_the_stamp_never_moves_back(ahead):
     """An attempt that began after the tick did, or before the clock was set back, holds
-    a stamp no other attempt may ever be given (RES-FORK-26)."""
+    a stamp no other attempt may ever be given (RES-FORK-27)."""
     rid = await _insert(pending=[str(uuid.uuid4())], attempted_at=NOW + ahead)
     assert await _stamp_pending_prune_attempt(rid, NOW) is False
     assert _naive((await _row(rid)).pending_fork_prune_attempted_at) == _naive(NOW + ahead)

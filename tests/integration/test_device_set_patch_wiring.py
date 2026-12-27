@@ -634,7 +634,7 @@ def _a_version_without_the_device_is_refused(fork_id: str, device_id: str):
 async def test_a_device_added_again_keeps_its_line_and_its_place_when_its_prune_failed(
     admin_client, wired_line
 ):
-    """RES-FORK-26 (issue #2379), the issue's steps. B and C are taken off while cabling
+    """RES-FORK-27 (issue #2379), the issue's steps. B and C are taken off while cabling
     cannot carry out the prune, and B is added again. B's line is never released, B stays
     on the stored draft, no version is saved without it, and it stays on the reservation,
     through a Commit, a later draft, and the sweep's retry of what is still owed for C."""

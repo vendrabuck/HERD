@@ -705,7 +705,7 @@ BAD_PERMITS = {**EVERY_BAD_BODY, **objects({}, {"permit": ""}, {"permit": 5}, {"
 async def test_a_permit_answer_it_cannot_use_prunes_nothing_and_keeps_the_marker(
     network, caplog, body
 ):
-    """RES-FORK-26: with no permit read, no prune is sent."""
+    """RES-FORK-27: with no permit read, no prune is sent."""
     rid = await _insert(ReservationStatus.ACTIVE, topology_id=TOPOLOGY)
     async with Session() as s:
         (await s.get(Reservation, rid)).pending_fork_prune_device_ids = [str(REMOVED)]
