@@ -6,6 +6,7 @@ Complements test_reporting_service.py with cases the v0 acceptance tests skip:
   reservation that lies fully outside the window, malformed device_id strings,
   naive datetime handling).
 - What the report query loads: rows that overlap the window, in a counted status.
+- The order of each section's rows, and which name a user's row takes.
 - fetch_user_groups_map resilience (404 per user, malformed JSON body).
 - report_to_csv shape regressions (header line per section, empty buckets).
 """
@@ -481,6 +482,106 @@ async def test_build_report_day_buckets_count_unique_reservations_per_day(db_ses
     days = {b.day: b for b in report.by_day}
     assert days["2026-04-01"].reservation_count == 1
     assert days["2026-04-02"].reservation_count == 1
+
+
+# --- build_utilization_report: row order, counts, and names ---
+
+
+async def _seed_in_order(db_session, *rows):
+    """Commit one COMPLETED reservation per (user, owner_name, devices, hours, purpose),
+    each with a later start, end, and id than the one before, so every order the query
+    may return them in is the order given here."""
+    start = NOW - timedelta(days=5)
+    for index, (user_id, owner_name, device_ids, hours, purpose) in enumerate(rows):
+        begin = start + timedelta(hours=10 * index)
+        r = _res(user_id, owner_name, device_ids, begin, begin + timedelta(hours=hours))
+        r.id = uuid.UUID(int=index + 1)
+        r.purpose_category = purpose
+        db_session.add(r)
+        await db_session.flush()
+    await db_session.commit()
+
+
+async def _report(db_session):
+    return await build_utilization_report(
+        db_session, NOW - timedelta(days=6), NOW, [ReservationStatus.COMPLETED]
+    )
+
+
+async def test_every_section_lists_its_largest_hours_first(db_session):
+    short, long_ = str(uuid.uuid4()), str(uuid.uuid4())
+    await _seed_in_order(
+        db_session,
+        (USER_A, "alice", [short], 1, "qa"),
+        (USER_B, "bob", [long_], 6, "dev"),
+        (USER_A, "alice", [short], 1, "qa"),
+    )
+
+    report = await _report(db_session)
+
+    assert [(b.owner_name, b.hours) for b in report.by_user] == [("bob", 6.0), ("alice", 2.0)]
+    assert [(str(b.device_id), b.hours) for b in report.by_device] == [(long_, 6.0), (short, 2.0)]
+    assert [(b.purpose_category, b.device_hours) for b in report.by_purpose] == [
+        ("dev", 6.0),
+        ("qa", 2.0),
+    ]
+    assert [(b.owner_name, b.purpose_category) for b in report.by_user_purpose] == [
+        ("bob", "dev"),
+        ("alice", "qa"),
+    ]
+    assert [(str(b.device_id), b.purpose_category) for b in report.by_device_purpose] == [
+        (long_, "dev"),
+        (short, "qa"),
+    ]
+
+
+async def test_a_users_row_counts_each_of_the_users_reservations(db_session):
+    await _seed_in_order(db_session, (USER_A, "alice", [], 1, None), (USER_A, "alice", [], 2, None))
+
+    report = await _report(db_session)
+
+    assert [(b.reservation_count, b.hours) for b in report.by_user] == [(2, 3.0)]
+    assert report.total_reservations == 2
+
+
+async def test_a_user_whose_reservation_has_no_owner_name_has_an_empty_one(db_session):
+    await _seed_in_order(db_session, (USER_A, None, [], 1, "dev"))
+
+    report = await _report(db_session)
+
+    assert [b.owner_name for b in report.by_user] == [""]
+    assert [b.owner_name for b in report.by_user_purpose] == [""]
+
+
+async def test_today_a_users_row_takes_the_name_of_the_first_reservation_loaded(db_session):
+    """What the report does today, not a rule: a name that changed, or that the first
+    row lacks, is not looked for in the user's later reservations."""
+    await _seed_in_order(
+        db_session,
+        (USER_A, "old-name", [], 1, "dev"),
+        (USER_A, "new-name", [], 1, "dev"),
+        (USER_B, "", [], 1, "dev"),
+        (USER_B, "bob", [], 1, "dev"),
+    )
+
+    report = await _report(db_session)
+
+    assert {b.user_id: b.owner_name for b in report.by_user} == {USER_A: "old-name", USER_B: ""}
+    assert {b.user_id: b.owner_name for b in report.by_user_purpose} == {
+        USER_A: "old-name",
+        USER_B: "",
+    }
+
+
+async def test_today_users_with_equal_hours_come_in_the_order_their_rows_loaded(db_session):
+    """What the report does today, not a rule: equal hours have no second sort key, so
+    the order is the one the database returned (the query names none)."""
+    users = [uuid.UUID(int=n) for n in (3, 1, 2)]
+    await _seed_in_order(db_session, *[(u, "same", [], 2, None) for u in users])
+
+    report = await _report(db_session)
+
+    assert [b.user_id for b in report.by_user] == users
 
 
 # --- fetch_user_groups_map edge cases ---
