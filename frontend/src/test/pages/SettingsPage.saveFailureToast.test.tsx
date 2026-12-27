@@ -5,6 +5,7 @@ import toast, { Toaster } from "react-hot-toast";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createQueryClient } from "@/lib/createQueryClient";
+import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import { SettingsPage } from "@/pages/SettingsPage";
 import { server } from "../mocks/server";
 
@@ -136,6 +137,21 @@ describe("SettingsPage: the message of a save with no usable answer", () => {
     await screen.findByText(ANSWER_LOST);
     showPage("other");
     await waitFor(() => expect(message()).not.toBeInTheDocument());
+  });
+
+  it("goes alone: a message another page left on screen stays", async () => {
+    act(() => {
+      toastErrorUntilDismissed("The group may have been deleted.");
+    });
+    clickSave();
+    await screen.findByText(ANSWER_LOST);
+    answer = () => HttpResponse.json(stored);
+    clickSave();
+    await screen.findByText("Preferences saved");
+    expect(message()).not.toBeInTheDocument();
+    showPage("other");
+    await screen.findByText("Another page");
+    expect(screen.getByText("The group may have been deleted.")).toBeInTheDocument();
   });
 
   it("of a save that fails after the page was left shows there, and is true back in Settings", async () => {
