@@ -1741,6 +1741,17 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   page's component and its rule (`identity-and-access.md`, IAM-GROUP-15). \
   Enforced in: `frontend/src/components/ui/TransferList.tsx` (`usePane`, `moveText`, `droppedText`) \
   Pinned by: `frontend/src/test/components/TransferList.test.tsx` (`a ticked item that a new read takes from the list is not moved, and comes back not ticked`, `the pane says how many ticks were dropped, until the next tick or move there`); `frontend/src/test/pages/transferListSearch.test.tsx` (`sends only the ticked item the search still lists`, `sends nothing when the search hides the only ticked item, and it is not ticked when it is back`)
+- **INV-GRP-23.** After an add of devices or of user groups that failed, the device group
+  page reads the group again, and the list of devices or of user groups it offers, so an
+  item deleted meanwhile is no longer offered once those reads land; the message does not
+  wait for them. In the refusal's sentence each id the available pane offered is written
+  as the name shown there, isolated (`Devices not found: Switch 3`, INV-GRP-7), and the
+  add's ticks stay on what is still listed, by the user group page's rule
+  (`identity-and-access.md`, IAM-GROUP-16; issue #2333). A user group's id is not checked
+  (INV-GRP-9), so a grant to a deleted user group is stored, not refused, and no refusal
+  of that add names an id. \
+  Enforced in: `frontend/src/api/deviceGroups.ts` (`useBulkAddDevices`, `useBulkAddUserGroups`); `frontend/src/pages/admin/DeviceGroupDetailPage.tsx` (`handleAddDevices`, `handleAddPermissions`); `frontend/src/lib/refusedAdd.ts` (`toastRefusedAdd`); `frontend/src/components/ui/TransferList.tsx` (`moveOnceTaken`) \
+  Pinned by: `frontend/src/test/pages/refusedAdd.test.tsx` (`names the refused item, drops it from the list, and keeps the rest ticked for a second press`, `with a failure that names nothing, shows its fallback and still reads again and keeps the rest ticked`)
 
 **Out of scope.** User groups and their membership are the auth service's
 (`identity-and-access.md`). Cabling's device-group boundary check on connections calls

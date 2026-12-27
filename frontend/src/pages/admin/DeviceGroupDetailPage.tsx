@@ -18,6 +18,7 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { TransferList } from "@/components/ui/TransferList";
 import type { TransferItem } from "@/components/ui/TransferList";
 import { errorDetail } from "@/lib/errors";
+import { toastRefusedAdd } from "@/lib/refusedAdd";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { NameOrWords } from "@/components/ui/NameOrWords";
@@ -207,9 +208,10 @@ export function DeviceGroupDetailPage() {
       const result = await bulkAddDevices.mutateAsync({ groupId: id!, deviceIds: ids });
       devicesRead.succeeded();
       toast.success(`${result.added} device(s) added${result.skipped ? `, ${result.skipped} skipped` : ""}`);
+      return true;
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to add devices");
-      toast.error(msg);
+      toastRefusedAdd(err, availableDevices, "Failed to add devices");
+      return false;
     }
   };
 
@@ -228,9 +230,10 @@ export function DeviceGroupDetailPage() {
       const result = await bulkAddUG.mutateAsync({ groupId: id!, userGroupIds: ids });
       permissionsRead.succeeded();
       toast.success(`${result.added} user group(s) assigned${result.skipped ? `, ${result.skipped} skipped` : ""}`);
+      return true;
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to assign user groups");
-      toast.error(msg);
+      toastRefusedAdd(err, availableUGs, "Failed to assign user groups");
+      return false;
     }
   };
 
