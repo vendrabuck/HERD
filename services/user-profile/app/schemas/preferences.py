@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Any
 
-from herd_common.column_text import refuse_nul_deep
+from herd_common.column_text import ColumnText, refuse_nul_deep
 from herd_common.json_depth import refuse_too_deep
 from pydantic import (
     AfterValidator,
@@ -85,6 +85,21 @@ class PreferencesReplaceRequest(BaseModel):
         return _validate_blob(value, info.field_name)
 
 
+class NotificationSwitches(BaseModel):
+    channels: dict[ColumnText, bool] = Field(default_factory=dict)
+    events: dict[ColumnText, bool] = Field(default_factory=dict)
+
+
+class NotificationSwitchesPatch(BaseModel):
+    changed: NotificationSwitches = Field(
+        default_factory=NotificationSwitches, description="The switches this PATCH sets."
+    )
+    defaults: NotificationSwitches = Field(
+        default_factory=NotificationSwitches,
+        description="Stored for a switch that is neither stored nor in `changed`.",
+    )
+
+
 class PreferencesPatchRequest(BaseModel):
     saved_filters: JsonbObject | None = None
     page_sizes: JsonbObject | None = None
@@ -96,6 +111,13 @@ class PreferencesPatchRequest(BaseModel):
             "PATCH changes: a named field the object holds is stored, a named field it "
             "lacks is removed, and every other stored field stays. A page not named here "
             "has its stored object replaced whole."
+        ),
+    )
+    notification_switches: NotificationSwitchesPatch | None = Field(
+        default=None,
+        description=(
+            "Merged switch by switch into the stored extras.notifications, which `extras` "
+            "can only replace whole: every stored switch not in `changed` stays."
         ),
     )
 
