@@ -9,6 +9,7 @@ import {
   isStringOrNull,
   configApplyErrorText,
   configRestoreErrorText,
+  dailyAiLimitText,
   deletePortErrorText,
   detailText,
   driverCannotConfigureDetail,
@@ -290,6 +291,25 @@ describe("topologyMixedTypesDetail (#1038)", () => {
     expect(formatMixedTypesDetail(MIXED)).toBe(
       "The proposal mixes CLOUD and PHYSICAL devices.\nCLOUD: \u2068CloudVM\u2069\nPHYSICAL: \u2068EX3400\u2069, \u2068QFX\u2069",
     );
+  });
+});
+
+describe("dailyAiLimitText (issue #2338)", () => {
+  const resetAt = "2030-01-08T00:00:00+00:00";
+  it.each([
+    [
+      "the quota object",
+      { limit: 1, used: 2, remaining: 0, reset_at: resetAt },
+      `Daily AI limit reached; it resets at ${new Date(resetAt).toLocaleString()}`,
+    ],
+    ["a sentence", "Slow down", "Slow down"],
+    ["a reset time that names no instant", { reset_at: "soon" }, "Daily AI limit reached"],
+    ["a reset time that is a number", { reset_at: 1893974400 }, "Daily AI limit reached"],
+    ["an object with no reset time", { limit: 1 }, "Daily AI limit reached"],
+    ["null", null, "Daily AI limit reached"],
+    ["nothing", undefined, "Daily AI limit reached"],
+  ])("words %s", (_case, detail, text) => {
+    expect(dailyAiLimitText(detail)).toBe(text);
   });
 });
 
