@@ -275,8 +275,8 @@ async def store_run_result(
     again. When every try failed, or the row is gone, the result is logged as not stored
     and the run is returned with it all the same: the device did what the driver answered,
     so the caller goes on with that answer, and a lost database never makes a failure of
-    it. The row then stays as it was, unfinished (issue #2386, CFG-EXEC-25). Never raises
-    an `Exception`.
+    it. The row then stays as it was, unfinished, unless a commit landed whose answer was
+    lost (issue #2386, CFG-EXEC-25). Never raises an `Exception`.
     """
     error_class = None
     now = asyncio.get_running_loop().time
@@ -293,7 +293,7 @@ async def store_run_result(
                 break
         await asyncio.sleep(delay)
     logger.error(
-        "The result of run %s (%s) could not be stored (%s); its row is not changed",
+        "The result of run %s (%s) could not be stored (%s); its row may stay unfinished",
         run.id,
         status,
         error_class,

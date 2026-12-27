@@ -12,7 +12,8 @@ from sqlalchemy.engine import URL, make_url
 
 class SilentLine:
     """Once `cut_at` is set, the first connection that sends it hears nothing more, though
-    the database hears it; `cut_at` is None again from then on."""
+    the database hears it, and hears the connection close after; `cut_at` is None again from
+    then on. A line silent both ways, where the server keeps the transaction, is not this."""
 
     def __init__(self, dsn: str):
         self._to = make_url(dsn)
