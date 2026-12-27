@@ -140,6 +140,12 @@ async def _owed(rid: uuid.UUID):
         return SQL_NULL if is_null else value
 
 
+async def _stamp(rid: uuid.UUID) -> datetime:
+    async with Session() as db:
+        stmt = select(Reservation.pending_fork_prune_attempted_at).where(Reservation.id == rid)
+        return svc.to_utc_instant(await db.scalar(stmt))
+
+
 async def _set_devices(client, rid: uuid.UUID, *device_ids: str, status: int = 200):
     resp = await client.patch(f"/{rid}", json={"device_ids": list(device_ids)})
     assert resp.status_code == status, resp.text
@@ -387,9 +393,7 @@ async def test_the_add_judges_the_marker_under_its_lock_not_as_first_read(client
     with patch(f"{SVC}._assert_row_as_read", new=marked_meanwhile):
         await _set_devices(client, rid, A, B)
     assert (await _held(rid), await _owed(rid)) == ({A, B}, SQL_NULL)
-    async with Session() as db:
-        stamp = await db.scalar(select(Reservation.pending_fork_prune_attempted_at))
-    assert svc.to_utc_instant(stamp) == theirs + timedelta(microseconds=1)
+    assert await _stamp(rid) == theirs + timedelta(microseconds=1)
 
 
 async def test_an_add_that_commits_before_the_sweep_judges_the_devices_is_seen(client, fork):
@@ -511,6 +515,74 @@ async def test_a_settled_device_is_left_out_of_an_attempt_at_what_is_still_owed(
         await _run_pending_prune_reconcile()
     assert fork.asked == [[C]]
     assert (await _held(rid), fork.drawn, await _owed(rid)) == ({A, B}, {A, B}, SQL_NULL)
+
+
+async def test_a_settled_device_is_not_cleared_when_there_was_no_fork_yet(client, fork):
+    """As above, and cabling has no fork, so this attempt judges nothing and clears what it
+    began with. That is C alone: B is added, wired, and removed again before the clear, and
+    is owed a prune that has not begun."""
+    rid = await _book(A, marker=[C])
+    fork.how = "no_fork"
+    real = svc._clear_pending_fork_prune
+
+    async def after_the_edits(*args):
+        with patch(f"{SVC}._prune_removed_devices_from_fork_best_effort", new=AsyncMock()):
+            await _set_devices(client, rid, A, B)
+            await _set_devices(client, rid, A)
+        await real(*args)
+
+    named = [uuid.UUID(B), uuid.UUID(C)]
+    with patch(f"{SVC}._clear_pending_fork_prune", new=after_the_edits):
+        await svc._prune_removed_devices_from_fork_best_effort(rid, named, attempts=1)
+    assert await _owed(rid) == [B]
+
+
+@pytest.mark.parametrize("fork_holds_c", [True, False])
+async def test_a_device_removed_again_after_it_was_judged_held_stays_owed(
+    client, fork, fork_holds_c
+):
+    """B is owed when the attempt begins, added again before it judges, and removed again
+    while its prune of C is on its way. The end of that prune clears C alone, whether or
+    not the prune released anything."""
+    if not fork_holds_c:
+        fork.drawn.discard(C)
+    rid = await _book(A, marker=sorted([B, C]))
+    attempt = svc._prune_removed_devices_from_fork_best_effort
+    real = svc._ask_fork_prune_permit
+
+    async def after_b_was_added(*args):
+        with patch(f"{SVC}._ask_fork_prune_permit", new=real):
+            await _set_devices(client, rid, A, B)
+        return await real(*args)
+
+    async def remove_b():
+        with patch(f"{SVC}._prune_removed_devices_from_fork_best_effort", new=AsyncMock()):
+            await _set_devices(client, rid, A)
+
+    fork.before_a_prune = remove_b
+    with patch(f"{SVC}._ask_fork_prune_permit", new=after_b_was_added):
+        await attempt(rid, [uuid.UUID(B), uuid.UUID(C)], attempts=1)
+    assert (fork.asked, fork.drawn, await _owed(rid)) == ([[C]], {A, B}, [B])
+
+
+async def test_a_removal_that_finds_no_fork_settles_all_that_is_owed(client, fork):
+    """No topology, so no fork can appear that holds B or C."""
+    rid = await _book(A, B, marker=[C])
+    fork.how = "no_fork"
+    await _set_devices(client, rid, A)
+    assert await _owed(rid) == SQL_NULL
+
+
+async def test_there_is_no_attempt_for_devices_nothing_is_owed_for(client, fork):
+    """C's debt stands, but its caller did not ask for it: nothing is asked or written."""
+    rid = await _book(A, C)
+    fork.how = "refused"
+    await _set_devices(client, rid, A)
+    before = await _stamp(rid)
+    fork.asked.clear()
+    fork.how = "ok"
+    await svc._prune_removed_devices_from_fork_best_effort(rid, [uuid.UUID(B)], attempts=1)
+    assert (fork.asked, await _owed(rid), await _stamp(rid)) == ([], [C], before)
 
 
 @pytest.fixture(params=["runs", "stands_still", "goes_back"])
@@ -739,6 +811,18 @@ async def test_of_two_attempts_one_is_carried_out_in_whatever_order_their_steps_
     assert 0 < kept < 252
 
 
+async def test_an_attempt_that_goes_on_clears_what_it_settled(client, fork):
+    """The second began later and is slow. The first takes a new stamp as it judges, and its
+    end holds that one, so the marker is empty without another tick."""
+    rid = await _book(A, marker=[B])
+    async with _two_attempts(rid, fork) as step:
+        for n in (0, 1, 0, 0, 0, 0):
+            await step(n)
+        assert (fork.drawn, await _owed(rid)) == ({A, C}, SQL_NULL)
+    assert (fork.asked, fork.refused_as_void) == ([[B]], 0)
+
+
+@pytest.mark.usefixtures("clock")
 async def test_an_attempt_that_goes_on_keeps_the_newer_one_from_clearing(client, fork):
     """The second began later, and its prune is carried out. A tab that still draws B stores
     its draft, and the first gets its permit and judges B due. The second's end must leave B
@@ -749,8 +833,11 @@ async def test_an_attempt_that_goes_on_keeps_the_newer_one_from_clearing(client,
             await step(n)
         assert fork.drawn == {A, C}
         fork.draw(B)
-        for n in (0, 0, 1):
-            await step(n)
+        await step(0)
+        seconds = await _stamp(rid)
+        await step(0)
+        assert await _stamp(rid) > seconds
+        await step(1)
         assert await _owed(rid) == [B]
         await _set_devices(client, rid, A, B)
     assert (fork.asked, fork.refused_as_void) == ([[B], [B]], 1)

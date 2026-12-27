@@ -1050,7 +1050,7 @@ async def _run_pending_prune_reconcile() -> None:
     retries up to _PENDING_PRUNE_BATCH marked reservations with ONE attempt each (the
     PATCH fast path already ran the backoff; a persistent outage retries next tick,
     the same forever-until-converged posture as the wiring heal). The prune replay is
-    idempotent, and success clears exactly the retried ids from the marker
+    idempotent, and success clears exactly what the attempt settled from the marker
     (set-difference under a row lock, so ids a concurrent PATCH unioned in survive).
 
     An attempt leaves out every device that another attempt settled since the marker was

@@ -2342,45 +2342,44 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   bounds how long it can keep other markers waiting (#1528). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_prune_removed_devices_from_fork`, `_says_no_fork`, `_prune_removed_devices_from_fork_best_effort`, `_fork_may_still_appear`) \
   Pinned by: `services/reservations/tests/test_upstream_answer_unusable.py` (`test_a_prune_answer_it_cannot_use_keeps_the_marker_and_logs_a_fixed_action`); `services/reservations/tests/test_pending_fork_prune.py` (`test_a_404_that_does_not_say_no_fork_keeps_the_marker_for_the_sweep`, `test_wrapper_no_fork_keeps_marker_while_fork_may_appear`, `test_wrapper_archived_409_clears_marker`, `test_wrapper_failure_keeps_marker`); `services/reservations/tests/test_wiring_changed_staging.py` (`test_patch_remove_calls_prune_devices_and_stages_released_delta`)
-- **RES-FORK-17.** Each tick takes up to 20 reservations with a pending prune marker,
-  one attempt each, at the marker's devices that the reservation does not hold when the
-  attempt judges them (RES-FORK-26), in a rotation (#1528): ordered by
+- **RES-FORK-17.** Each tick takes up to 20 reservations with a pending prune marker, one
+  attempt each, at the marker's devices that the reservation does not hold when the attempt
+  judges them (RES-FORK-26), in a rotation (#1528): ordered by
   `pending_fork_prune_attempted_at` ascending with NULLS FIRST (a row never taken comes
   first), then `updated_at`, then `id`, and every row the tick takes is stamped with the
   tick's time before it is handled, whatever follows (an attempt that fails, raises, or
   converges; the heal; the terminal clear; the bad-entry clear), unless its stamp is not
   earlier already. The stamp is one UPDATE of that column keyed by id: it never moves
   `updated_at`, the status, or the marker, so a status compare-and-swap committed meanwhile
-  survives it. An attempt stamps its row once more as it begins, and may again as it
-  judges the devices (RES-FORK-26). The bound,
-  with M marked rows and no edit of a marked row and no new marker meanwhile: a row at place
-  p in the order is taken no later than tick ceil(p / 20) (on it exactly while no row ahead
-  of it leaves), because each tick's 20 rejoin behind every row it did not take; so every
-  marked row is taken at least once in every ceil(M / 20) consecutive ticks, and S rows
-  whose prune keeps failing delay any other marked row by at most ceil(S / 20) ticks (each
-  holds one place per round, never the batch). A row never taken is ahead of every row
-  already taken, so rows that have already failed delay it by zero ticks; in #1528's case,
-  20 failing rows older than a 21st, the 21st is taken on tick 2 at the latest (under the
-  old order, `updated_at` alone, which a failed prune never moves, it was never taken). An
-  edit that takes devices off tries their prune itself and stamps the row as it does, so its
-  marker, new or written again, waits behind every row stamped before; so does the row of an
-  edit that adds a device back whose prune is owed. Edits cannot keep an owed device waiting
-  by this, however often they come: the attempt of an edit that takes devices off is at
-  everything the marker names, also what an earlier edit left owed, and an edit that adds
-  one back takes it out of the marker. So with such edits, from one attempt at a device to
-  the next are at most (n + 1) * ceil(M / 20) ticks, n being the number of other devices
-  the marker names: each of them can be added back once, and each such edit starts the wait
-  again. Only a marker whose own prune never
-  began (the process ended after the commit, for example) keeps the row's old stamp, or
-  none, and goes ahead of the rows stamped after it, which costs each of them at most one
-  place, once. The bound assumes the stamps are written (a stamp that fails is logged at
-  ERROR with `action` `reservation_fork_prune_attempt_stamp_failed` and the row is still
-  handled, keeping its place) and that the service's clock does not step back between ticks
-  (a row stamped before it did waits behind the others until the clock has passed its stamp)
-  and, with more than one reservations instance, that their clocks agree; the ticks counted
-  are those of any one instance. An attempt that raises out of the tick ends that tick for
-  the rows after it, which keep their places; it was stamped first, so it cannot end the
-  next one.
+  survives it. An attempt stamps its row once more as it begins, and may again as it judges
+  the devices (RES-FORK-26). The bound, with M marked rows and no edit of a marked row and
+  no new marker meanwhile: a row at place p in the order is taken no later than tick
+  ceil(p / 20) (on it exactly while no row ahead of it leaves), because each tick's 20
+  rejoin behind every row it did not take; so every marked row is taken at least once in
+  every ceil(M / 20) consecutive ticks, and S rows whose prune keeps failing delay any other
+  marked row by at most ceil(S / 20) ticks (each holds one place per round, never the
+  batch). A row never taken is ahead of every row already taken, so rows that have already
+  failed delay it by zero ticks; in #1528's case, 20 failing rows older than a 21st, the
+  21st is taken on tick 2 at the latest (under the old order, `updated_at` alone, which a
+  failed prune never moves, it was never taken). An edit that takes devices off tries their
+  prune itself and stamps the row as it does, so its marker, new or written again, waits
+  behind every row stamped before; so does the row of an edit that adds a device back whose
+  prune is owed. Edits cannot keep an owed device waiting by this, however often they come:
+  the attempt of an edit that takes devices off is at everything the marker names, also what
+  an earlier edit left owed, and an edit that adds one back takes it out of the marker. So
+  with such edits, from one attempt at a device to the next are at most (n + 1) *
+  ceil(M / 20) ticks, n being the number of other devices the marker names: each of them can
+  be added back once, and each such edit starts the wait again. Only a marker whose own
+  prune never began (the process ended after the commit, for example) keeps the row's old
+  stamp, or none, and goes ahead of the rows stamped after it, which costs each of them at
+  most one place, once. The bound assumes the stamps are written (a stamp that fails is
+  logged at ERROR with `action` `reservation_fork_prune_attempt_stamp_failed` and the row is
+  still handled, keeping its place) and that the service's clock does not step back between
+  ticks (a row stamped before it did waits behind the others until the clock has passed its
+  stamp) and, with more than one reservations instance, that their clocks agree; the ticks
+  counted are those of any one instance. An attempt that raises out of the tick ends that
+  tick for the rows after it, which keep their places; it was stamped first, so it cannot
+  end the next one.
   A marker on a non-ACTIVE reservation is
   cleared without a prune, and one holding nothing actionable is healed (RES-FORK-20).
   On an `ACTIVE` row, marker entries that do not parse as a UUID are cleared in the
@@ -2401,29 +2400,33 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   - An attempt takes five steps, in this order. It begins: it stamps
     `pending_fork_prune_attempted_at` and takes every device the marker names, also what an
     earlier edit left owed; when none of the devices its caller named is among them, there
-    is no attempt, and nothing is written. Cabling gives a
-    permit, which voids every earlier one (TOPO-PRUNE-5). It judges the devices: it
-    takes what the marker names now, less every device the reservation holds, which also
-    leaves the marker. The prune names the permit and the devices left; with none left,
-    none is sent. What the attempt settled is cleared from the marker.
-    The first, third, and last step each hold the reservation's row lock (`FOR UPDATE`) for
-    a transaction of their own; an attempt holds no lock across a call. A
-    permit, a read, or a prune that fails fails the attempt, and the marker stays.
+    is no attempt, and nothing is written. Cabling gives a permit, which voids every earlier
+    one (TOPO-PRUNE-5). It judges the devices: it takes what the marker names now, less
+    every device the reservation holds, which also leaves the marker. The prune names the
+    permit and the devices left; with none left, none is sent. What the attempt settled is
+    cleared from the marker. The first, third, and last step each hold the reservation's row
+    lock (`FOR UPDATE`) for a transaction of their own; an attempt holds no lock across a
+    call. A permit, a read, or a prune that fails fails the attempt, and the marker stays.
   - Each stamp is later than the one it replaces, also within one microsecond and after the
     clock was set back, so no two attempts at one reservation hold the same. An edit writes
     one when it adds or removes a device the marker names, or finds a device there that the
     reservation holds. An attempt whose stamp was replaced before it judges the devices
-    takes a new one there. Its last step clears nothing once its stamp was replaced, also
-    when it ended because cabling answered that there is no fork.
+    takes a new one there, if the marker still names any. Its last step clears nothing once
+    its stamp was replaced, also when it ended because cabling answered that there is no
+    fork.
   - So the marker names every device a prune that can still be carried out names, and a
     device removed once more stays owed its new prune.
-  - Of attempts that overlap, the one with the newest permit has its prune carried out,
-    at everything the marker named when it judged the devices, unless the prune fails or
-    something else voids its permit (an edit that adds a device back, a write of the fork). So a second reservations instance adds no tick to
-    RES-FORK-17's bound. When the stamp of another of them is the newest, the marker still
-    names what was pruned, and the next attempt settles it with a prune that changes
-    nothing. With more than one instance that can happen again while their ticks coincide,
-    so there is no bound in ticks for the marker to empty, only for the release.
+  - Of attempts that overlap, the one with the newest permit has its prune carried out, at
+    everything the marker named when it judged the devices, unless that prune fails or
+    something else voids its permit (an edit that adds a device back, a write of the fork).
+    So a second reservations instance adds no tick to RES-FORK-17's bound. When another of
+    them holds the newest stamp, the marker still names what was pruned, and the next
+    attempt settles it with a prune that changes nothing. With more than one instance, or
+    with edits that go on, that can happen again, so the bound in ticks is one for the
+    prune, not for the marker to be empty.
+  - An attempt makes at most two calls to cabling, however many devices the marker names, and
+    an edit that takes devices off makes at most three attempts, after its commit. So what an
+    earlier edit left owed adds no call to a later one.
   - An edit that changes the device set of an `ACTIVE` reservation takes every device the
     reservation holds after it out of the marker, in its own transaction. The marker is
     read under the row lock of RES-PATCH-15, not as first read. When it names a device the
@@ -2443,7 +2446,7 @@ fork reconcile and pending-prune reconcile on the expiration loop.
     prune that was carried out before the device was added again stands, and the device
     is then like any other added one (RES-PATCH-12). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`update_reservation`, `_write_prunes_owed_after_edit`, `_union_prune_marker`, `_void_fork_prune_permits`, `_ask_fork_prune_permit`, `_next_prune_stamp`, `_begin_prune_attempt`, `_devices_due_a_prune`, `_prune_removed_devices_from_fork`, `_clear_pending_fork_prune`); `services/cabling/app/routes/forks.py` (`prune_fork_devices_internal`) \
-  Pinned by: `services/reservations/tests/test_prune_spares_booked_devices.py` (`test_a_device_added_again_is_never_pruned`, `test_the_other_device_still_owed_is_pruned_and_the_one_added_again_is_not`, `test_a_second_removal_does_not_prune_a_device_added_back_before_it`, `test_one_edit_that_adds_the_owed_device_and_removes_another`, `test_a_device_removed_again_after_it_was_added_again_is_pruned`, `test_a_dynamic_instance_stays_owed_when_another_device_is_added_again`, `test_an_add_that_cannot_void_the_permits_changes_nothing`, `test_an_add_whose_permit_answer_cannot_be_read_changes_nothing`, `test_an_add_that_is_answered_an_error_for_its_permit_changes_nothing`, `test_a_sweep_that_is_answered_an_error_for_its_permit_prunes_nothing`, `test_an_add_that_loses_its_status_guard_leaves_the_prune_owed`, `test_an_add_stands_when_cabling_says_there_is_nothing_to_prune`, `test_an_add_of_a_device_nothing_is_owed_for_asks_cabling_nothing`, `test_an_add_waits_for_cabling_no_longer_than_its_bound`, `test_a_removal_takes_a_device_held_all_along_out_of_the_marker_and_asks_nothing`, `test_an_add_leaves_a_marker_that_does_not_name_the_device_as_it_was`, `test_the_add_judges_the_marker_under_its_lock_not_as_first_read`, `test_an_add_that_commits_before_the_sweep_judges_the_devices_is_seen`, `test_an_add_that_commits_while_the_prune_is_on_its_way_voids_it`, `test_a_swap_that_adds_the_owed_device_voids_the_prune_on_its_way`, `test_a_device_removed_again_during_the_prune_that_left_it_out_stays_owed`, `test_a_debt_another_attempt_settled_is_not_pruned_again`, `test_a_settled_device_is_left_out_of_an_attempt_at_what_is_still_owed`, `test_a_stamp_is_later_than_the_stored_one_whatever_the_clock_says`, `test_an_end_of_a_prune_that_a_newer_one_outran_clears_nothing`, `test_a_device_removed_again_before_its_first_prune_ended_stays_owed`, `test_a_device_removed_again_after_there_was_no_fork_yet_stays_owed`, `test_a_held_device_an_old_marker_names_is_owed_its_prune_once_removed`, `test_an_attempt_sends_no_prune_for_what_a_newer_one_settled`, `test_a_removal_that_a_sweep_outran_finds_its_device_settled`, `test_of_two_attempts_one_is_carried_out_in_whatever_order_their_steps_come`, `test_an_attempt_that_goes_on_keeps_the_newer_one_from_clearing`, `test_of_two_attempts_under_way_only_the_last_to_begin_clears`, `test_a_removal_settles_all_that_is_owed_so_no_stream_of_edits_can_hold_it_back`, `test_the_sweep_settles_a_marker_that_names_a_held_device`, `test_a_device_another_reservation_holds_is_still_pruned_from_this_one`, `test_a_prune_that_cannot_read_what_is_held_is_not_sent`, `test_no_sequence_of_edits_and_ticks_prunes_a_held_device`); `services/reservations/tests/test_prune_spares_booked_devices_live_pg.py` (`test_a_sweep_that_read_the_marker_waits_for_an_open_add_and_spares_the_device`, `test_an_add_waits_for_the_sweeps_judgment_and_voids_the_prune_that_follows`, `test_a_sweep_that_read_a_marker_another_settled_prunes_nothing`, `test_a_late_end_of_a_prune_leaves_the_newer_debt_and_its_void`, `test_a_sweep_waits_for_the_judgment_of_another_and_voids_its_prune`, `test_two_attempts_at_one_instant_hold_two_stamps_and_only_the_later_clears`, `test_two_sweeps_of_one_marker_prune_what_is_due_and_nothing_held`, `test_an_add_that_commits_at_any_step_of_a_sweep_keeps_what_the_fork_holds`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_a_permit_answer_it_cannot_use_prunes_nothing_and_keeps_the_marker`); `tests/integration/test_device_set_patch_wiring.py` (`test_a_device_added_again_keeps_its_line_and_its_place_when_its_prune_failed`)
+  Pinned by: `services/reservations/tests/test_prune_spares_booked_devices.py` (`test_a_device_added_again_is_never_pruned`, `test_the_other_device_still_owed_is_pruned_and_the_one_added_again_is_not`, `test_a_second_removal_does_not_prune_a_device_added_back_before_it`, `test_one_edit_that_adds_the_owed_device_and_removes_another`, `test_a_device_removed_again_after_it_was_added_again_is_pruned`, `test_a_dynamic_instance_stays_owed_when_another_device_is_added_again`, `test_an_add_that_cannot_void_the_permits_changes_nothing`, `test_an_add_whose_permit_answer_cannot_be_read_changes_nothing`, `test_an_add_that_is_answered_an_error_for_its_permit_changes_nothing`, `test_a_sweep_that_is_answered_an_error_for_its_permit_prunes_nothing`, `test_an_add_that_loses_its_status_guard_leaves_the_prune_owed`, `test_an_add_stands_when_cabling_says_there_is_nothing_to_prune`, `test_an_add_of_a_device_nothing_is_owed_for_asks_cabling_nothing`, `test_an_add_waits_for_cabling_no_longer_than_its_bound`, `test_a_removal_takes_a_device_held_all_along_out_of_the_marker_and_asks_nothing`, `test_an_add_leaves_a_marker_that_does_not_name_the_device_as_it_was`, `test_the_add_judges_the_marker_under_its_lock_not_as_first_read`, `test_an_add_that_commits_before_the_sweep_judges_the_devices_is_seen`, `test_an_add_that_commits_while_the_prune_is_on_its_way_voids_it`, `test_a_swap_that_adds_the_owed_device_voids_the_prune_on_its_way`, `test_a_device_removed_again_during_the_prune_that_left_it_out_stays_owed`, `test_a_debt_another_attempt_settled_is_not_pruned_again`, `test_a_settled_device_is_left_out_of_an_attempt_at_what_is_still_owed`, `test_a_settled_device_is_not_cleared_when_there_was_no_fork_yet`, `test_a_device_removed_again_after_it_was_judged_held_stays_owed`, `test_a_removal_that_finds_no_fork_settles_all_that_is_owed`, `test_there_is_no_attempt_for_devices_nothing_is_owed_for`, `test_a_stamp_is_later_than_the_stored_one_whatever_the_clock_says`, `test_an_end_of_a_prune_that_a_newer_one_outran_clears_nothing`, `test_a_device_removed_again_before_its_first_prune_ended_stays_owed`, `test_a_device_removed_again_after_there_was_no_fork_yet_stays_owed`, `test_a_held_device_an_old_marker_names_is_owed_its_prune_once_removed`, `test_an_attempt_sends_no_prune_for_what_a_newer_one_settled`, `test_a_removal_that_a_sweep_outran_finds_its_device_settled`, `test_of_two_attempts_one_is_carried_out_in_whatever_order_their_steps_come`, `test_an_attempt_that_goes_on_clears_what_it_settled`, `test_an_attempt_that_goes_on_keeps_the_newer_one_from_clearing`, `test_of_two_attempts_under_way_only_the_last_to_begin_clears`, `test_a_removal_settles_all_that_is_owed_so_no_stream_of_edits_can_hold_it_back`, `test_the_sweep_settles_a_marker_that_names_a_held_device`, `test_a_device_another_reservation_holds_is_still_pruned_from_this_one`, `test_a_prune_that_cannot_read_what_is_held_is_not_sent`, `test_no_sequence_of_edits_and_ticks_prunes_a_held_device`); `services/reservations/tests/test_prune_spares_booked_devices_live_pg.py` (`test_a_sweep_that_read_the_marker_waits_for_an_open_add_and_spares_the_device`, `test_an_add_waits_for_the_sweeps_judgment_and_voids_the_prune_that_follows`, `test_a_sweep_that_read_a_marker_another_settled_prunes_nothing`, `test_a_late_end_of_a_prune_leaves_the_newer_debt_and_its_void`, `test_a_sweep_waits_for_the_judgment_of_another_and_voids_its_prune`, `test_two_attempts_at_one_instant_hold_two_stamps_and_only_the_later_clears`, `test_two_sweeps_of_one_marker_prune_what_is_due_and_nothing_held`, `test_an_add_that_commits_at_any_step_of_a_sweep_keeps_what_the_fork_holds`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_a_permit_answer_it_cannot_use_prunes_nothing_and_keeps_the_marker`); `tests/integration/test_device_set_patch_wiring.py` (`test_a_device_added_again_keeps_its_line_and_its_place_when_its_prune_failed`)
 - **RES-FORK-20.** The pending prune marker is SQL NULL exactly when nothing is pending,
   held by three parts. Every writer stores SQL NULL or a non-empty list, whichever path
   empties the marker (a full clear, a partial clear followed by a full one, a terminal or
