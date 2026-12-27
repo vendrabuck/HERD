@@ -202,9 +202,10 @@ async def test_assistant_write_flow_discovers_schema_first(
     must call get_device_config_schema before propose_config_change. If it goes
     on to schedule_config_apply and that call succeeds, the response must
     surface a non-null pending_apply (dry_run true) for the frontend's
-    confirmation modal; if no schedule call succeeded, pending_apply must be
-    null. A refused schedule attempt is a legal outcome, not a failure: the
-    fixture device's schema may not accept what the model proposes.
+    confirmation modal, unless the outcome of another schedule call is not
+    known; if no schedule call succeeded, pending_apply must be null. A refused
+    schedule attempt is a legal outcome, not a failure: the fixture device's
+    schema may not accept what the model proposes.
 
     Skipped without an AI provider AND without write tools enabled (the latter
     is read from the test runner's env, which must match the ai-orchestrator
@@ -253,21 +254,23 @@ async def test_assistant_write_flow_discovers_schema_first(
         f"({first_propose}); tool order was {tool_names}"
     )
 
-    # The confirmation modal contract: pending_apply is surfaced if and only if
-    # a schedule_config_apply call SUCCEEDED. tool_calls records failed attempts
+    # The confirmation modal contract: pending_apply is surfaced if a
+    # schedule_config_apply call SUCCEEDED, unless the outcome of another is not
+    # known (AI-TURN-3), and never without one. tool_calls records failed attempts
     # too (an inventory 403 or 422 lands in the entry's `error`), and the service
     # appends the scheduled_apply side effect only after inventory accepts the
     # job, so the tool's name alone proves nothing: judge the call's result.
     schedule_calls = [c for c in body["tool_calls"] if c["name"] == "schedule_config_apply"]
     schedule_succeeded = any(c["error"] is None for c in schedule_calls)
     pending = body.get("pending_apply")
-    if schedule_succeeded:
+    outcome_unknown = any("it is not known whether" in (c["error"] or "") for c in schedule_calls)
+    if schedule_succeeded and not outcome_unknown:
         assert pending is not None, (
             "schedule_config_apply succeeded but pending_apply is null; "
             "frontend will not be able to mount the confirmation modal"
         )
         assert pending["dry_run"] is True, "dry_run must default to true"
-    else:
+    elif not schedule_succeeded:
         assert pending is None, (
             "pending_apply is set but no schedule_config_apply call succeeded; "
             "the confirmation modal would point at a job that was never created. "

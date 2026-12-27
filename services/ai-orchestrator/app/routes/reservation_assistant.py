@@ -614,7 +614,7 @@ async def reservation_assistant(
     # never interrupt the commit or re-enter _finalize_incomplete_turn with
     # the same segments (persistence happens at most once per turn).
     # dispatcher.call_log and side_effects stay readable after its async-with
-    # exits (__aexit__ only closes the HTTP client).
+    # exits (__aexit__ closes the HTTP client and times the calls still closing).
     pending_apply = await _persist_turn(
         db=db,
         conversation=conversation,
