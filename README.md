@@ -107,7 +107,7 @@ How to write and run tests at each level is in [docs/specs/TESTING.md](docs/spec
 ## Documentation
 
 - Users: the [User Manual](https://vendrabuck.github.io/HERD/manual/), [docs/USER_GUIDE.md](docs/USER_GUIDE.md), [docs/TOPOLOGY_EDITOR.md](docs/TOPOLOGY_EDITOR.md), [docs/AI_GENERATE.md](docs/AI_GENERATE.md)
-- Administrators: [docs/ADMIN_HANDBOOK.md](docs/ADMIN_HANDBOOK.md), [docs/ROLES.md](docs/ROLES.md), [docs/OPERATIONS.md](docs/OPERATIONS.md), [docs/ENV_VARS.md](docs/ENV_VARS.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), [docs/SIMULATED_LAB_GUIDE.md](docs/SIMULATED_LAB_GUIDE.md)
+- Administrators: [docs/ADMIN_HANDBOOK.md](docs/ADMIN_HANDBOOK.md), [docs/ROLES.md](docs/ROLES.md), [docs/OPERATIONS.md](docs/OPERATIONS.md), [docs/RECOVERY.md](docs/RECOVERY.md), [docs/ENV_VARS.md](docs/ENV_VARS.md), [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), [docs/SIMULATED_LAB_GUIDE.md](docs/SIMULATED_LAB_GUIDE.md)
 - Automation: [docs/EXTERNAL_API.md](docs/EXTERNAL_API.md), [docs/BULK_IMPORT_EXPORT.md](docs/BULK_IMPORT_EXPORT.md)
 - Driver authors and contributors: [CONTRIBUTING.md](CONTRIBUTING.md), [docs/DRIVERS.md](docs/DRIVERS.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/specs/](docs/specs/README.md), [docs/specs/CONVENTIONS.md](docs/specs/CONVENTIONS.md), [docs/MANUAL_TESTING.md](docs/MANUAL_TESTING.md)
 - History and security: [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md)
