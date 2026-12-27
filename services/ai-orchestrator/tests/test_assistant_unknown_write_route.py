@@ -19,6 +19,7 @@ from app import config as config_module
 from app.config import settings
 from app.database import Base, engine
 from app.main import app
+from app.models.ai_usage import AIUsage
 from app.models.conversation import AssistantConversation, AssistantMessage, MessageRole
 from app.routes import reservation_assistant as route
 from app.routes.reservation_assistant import (
@@ -197,7 +198,8 @@ class _NoResult:
     def __init__(self, tool: str) -> None:
         self.tool = tool
 
-    async def answer_reservation_question_streaming(self, *, dispatcher, **_kwargs):
+    async def answer_reservation_question_streaming(self, *, dispatcher, usage, **_kwargs):
+        usage.input_tokens += 5
         yield AssistantStatus(message="running tools", tools=[self.tool])
         await dispatcher.dispatch(self.tool, dict(CALLS[self.tool]))
 
@@ -499,9 +501,12 @@ async def test_an_unnamed_exception_after_a_write_nobody_confirmed_keeps_the_tur
 @BOTH_WRITES
 @pytest.mark.parametrize("answer", [None, httpx.ReadTimeout, httpx.ConnectError])
 async def test_a_stream_with_no_result_keeps_a_turn_whose_write_may_have_landed(
-    turn, clock, tool, answer
+    turn, clock, monkeypatch, caplog, tool, answer
 ):
-    """AI-STREAM-4: the loop always yields a result or raises, so a stand-in ends here."""
+    """AI-STREAM-4: the loop always yields a result or raises, so a stand-in ends here. The
+    quota is on: recording a failed turn's tokens commits, and would store the question if
+    the turn were not rolled back first."""
+    monkeypatch.setattr(settings, "ai_daily_token_quota", 1_000_000)
     path = "assistant/stream"
     peers = _Inventory(clock, **{WRITE_OF[tool]: [answer]})
     code, body = await turn(path, _NoResult(tool), peers)
@@ -509,6 +514,9 @@ async def test_a_stream_with_no_result_keeps_a_turn_whose_write_may_have_landed(
     if answer is httpx.ConnectError:
         assert body == {"detail": "Assistant produced no answer"}
         assert await _rows(AssistantConversation) == await _rows(AssistantMessage) == 0
+        assert await _rows(AIUsage) == 1
+        (record,) = [r for r in caplog.records if r.levelname == "ERROR"]
+        assert record.getMessage() == "ai_assistant_stream_failed"
         return
     landed = f"{INCOMPLETE_AFTER_TOOLS_ANSWER}\n\nActions that landed before the failure:\n- {tool}"
     assert code == 200, body
