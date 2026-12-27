@@ -6,6 +6,8 @@ TOPO-UIFORK-19).
   may still be stored. A device is moved and its draft is stored. Then the held request
   reaches the server: it is refused, the moved device is still stored, and the reservation
   has no new version.
+- The same after an edit that is undone: the canvas on screen is the stored draft again, and
+  it is sent, so the Commit's canvas is refused when it reaches the server.
 - A draft is held in the browser, the device is moved again, and Commit is pressed. After
   the Commit the page is left, and the held draft goes on: it is refused, and the stored
   canvas is the one the Commit carried.
@@ -120,6 +122,45 @@ def test_a_commit_stored_late_does_not_replace_the_draft_made_since(pw_page, lab
     assert saved.value.status == 200, saved.value.text()
     expect(page.get_by_text(MAY_BE_STORED, exact=True)).to_have_count(0, timeout=WAIT_MS)
     assert _placed(_stored(lab, rid)) == moved
+
+
+def test_a_commit_stored_late_does_not_replace_the_canvas_its_edit_was_undone_to(
+    pw_page, lab, cleanup
+):
+    """The edge layer is part of the canvas, and its buttons bring back the same canvas."""
+    page = pw_page
+    rid, commit, _ = _open_live_edit(page, lab, cleanup, [device_node("n-own", lab.a, 0, 0)])
+    versions = _versions(lab, rid)
+    save_url = re.compile(rf".*/api/reservations/{rid}/fork/save$")
+    held: list[dict] = []
+
+    def answer_503(route) -> None:
+        held.append(route.request.post_data_json)
+        route.fulfill(status=503, json={"detail": "Failed to contact cabling service: ReadTimeout"})
+
+    page.route(save_url, answer_503)
+    page.get_by_role("button", name=re.compile(r"^L1:")).click()
+    commit.click()
+    expect(page.get_by_text(MAY_BE_STORED, exact=True)).to_be_visible(timeout=WAIT_MS)
+    expect(commit).to_be_enabled(timeout=WAIT_MS)
+    with page.expect_response(
+        lambda r: (
+            _is_draft_put(r.request)
+            and r.request.post_data_json["canvas_data"]["selectedEdgeLayer"] == "L2"
+        ),
+        timeout=WAIT_MS,
+    ) as put:
+        page.get_by_role("button", name=re.compile(r"^L2:")).click()
+    assert put.value.status == 200, put.value.text()
+    expect(page.get_by_text("Draft saved", exact=True)).to_be_visible(timeout=WAIT_MS)
+
+    assert len(held) == 1
+    assert held[0]["canvas_data"]["selectedEdgeLayer"] == "L1"
+    late = pw_api(page, "POST", f"/reservations/{rid}/fork/save", json=held[0], allow_errors=True)
+    assert late.status_code == 409, late.text
+    assert late.json()["detail"]["error"] == "fork_canvas_superseded", late.text
+    assert _stored(lab, rid)["selectedEdgeLayer"] == "L2"
+    assert _versions(lab, rid) == versions
 
 
 def test_a_draft_that_arrives_after_the_commit_does_not_replace_its_canvas(pw_page, lab, cleanup):
