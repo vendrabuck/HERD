@@ -33,7 +33,14 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from tests._raised_apply_stage import FAULTS, RaisedApplyStage
+from tests._raised_apply_stage import (
+    A2_VLAN,
+    B2_VLAN,
+    FAULTS,
+    P1,
+    V_VLAN,
+    RaisedApplyStage,
+)
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -140,3 +147,14 @@ async def test_a_join_that_could_not_be_recorded_keeps_its_number(stage, names, 
             with pytest.raises(OperationalError):
                 await stage.manual_retry(*stage.wired)
     await stage.check_the_landed_join_keeps_its_number()
+
+
+async def test_two_raised_applies_and_two_components_keep_every_number_a_join_may_be_on(stage):
+    await stage.seed_landed_join("none")
+    await stage.seed_second_component()
+    await stage.seed_second_raising_reservation()
+    with stage.unrecorded_join(also=(stage.b,)):
+        stats = await stage.tick(*stage.wired, (stage.s2, P1))
+    assert stats["superseded"] == 4
+    await stage.check_kept((stage.va_v, V_VLAN), (stage.va_a2, A2_VLAN), (stage.va_b2, B2_VLAN))
+    assert await stage.va_status(stage.va_c) == "RELEASED"
