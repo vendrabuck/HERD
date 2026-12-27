@@ -237,9 +237,10 @@ def canvas_save_projection(canvas: object) -> object:
     write, never in a node, a line, their order, a position, a device id, a port,
     or a route. It is never stored, never returned, and never applied to a version
     diff. A limit by decision: the PUT stores the display fields as sent, and the JSON
-    and CSV exports read device names from the stored canvas, so a save that differs
-    only in them can change the names an export shows with no version; the wiring
-    reads device ids, which are always compared.
+    and CSV exports write a device's stored name when the caller may not see the device
+    or it was deleted (TOPO-BULK-26), so a save that differs only in them can change the
+    names such an export shows with no version; the wiring reads device ids, which are
+    always compared.
 
     Dropped: the top-level ``EDITOR_VIEW_CANVAS_KEYS``; ``NODE_VIEW_KEYS`` on every
     node and ``EDGE_VIEW_KEYS`` on every edge; ``PATH_CHECK_EDGE_DATA_KEYS`` from an

@@ -8,11 +8,12 @@ and the existing validator rejecting an unreachable edge on import.
 None of these tests are about device visibility (issue #908; see
 test_visibility_oracle.py for that). The autouse `_unfiltered_visibility`
 fixture below pins `resolve_caller_visibility` to always return None (the
-admin, no-filter outcome), which is exactly this suite's pre-#908 behavior and
-keeps every existing assertion here about ownership, reservation locks, and
-validation unaffected by the new gate. The ASGI test client below sends no
-Authorization header, which a real non-admin request always would; the mock
-stands in for that header's absence.
+admin, no-filter outcome), and the names an export reads from inventory to none
+(test_bulk_export_names.py is about those), so it writes the stored ones. That is
+exactly this suite's pre-#908 behavior and keeps every existing assertion here about
+ownership, reservation locks, and validation unaffected by the new gate. The ASGI test
+client below sends no Authorization header, which a real non-admin request always would;
+the mock stands in for that header's absence.
 """
 
 import asyncio
@@ -94,10 +95,12 @@ async def setup_db():
 def _unfiltered_visibility():
     """Every test in this file predates issue #908 and is not about
     visibility; pin the new per-request lookup to the no-filter outcome so
-    this suite keeps testing what it always tested. See module docstring."""
-    with patch(
-        "app.services.bulk_service.resolve_caller_visibility",
-        new=AsyncMock(return_value=None),
+    this suite keeps testing what it always tested. The same goes for the device
+    names an export reads (issue #2442). See module docstring."""
+    service = "app.services.bulk_service"
+    with (
+        patch(f"{service}.resolve_caller_visibility", new=AsyncMock(return_value=None)),
+        patch(f"{service}.fetch_device_names", new=AsyncMock(return_value={})),
     ):
         yield
 

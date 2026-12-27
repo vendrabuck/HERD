@@ -126,9 +126,11 @@ def lab_services(blocking=()):
     """Inventory knows `DEVICES` and shows a caller all of them; reservations answers
     `blocking` for every topology."""
     service = "app.services.bulk_service"
+    by_id = {uuid.UUID(device_id): name for name, device_id in DEVICES.items()}
     with (
         patch(f"{service}.resolve_caller_visibility", new=AsyncMock(return_value=None)),
         patch(f"{service}.resolve_device_names", new=AsyncMock(return_value=DEVICES)),
+        patch(f"{service}.fetch_device_names", new=AsyncMock(return_value=by_id)),
         patch(
             f"{service}.find_blocking_reservations", new=AsyncMock(return_value=list(blocking))
         ) as lock,
