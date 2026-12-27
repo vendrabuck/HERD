@@ -350,9 +350,11 @@ async def test_template_rows_update_only_what_they_then_hold(admin_client, mgmt_
             ]
             assert await stored() == before
     finally:
-        for template in created:
-            gone = await admin_client.delete(f"/inventory/templates/{template['id']}")
-            assert gone.status_code == 204, gone.text
+        gone = [
+            await admin_client.delete(f"/inventory/templates/{template['id']}")
+            for template in created
+        ]
+        assert [resp.status_code for resp in gone] == [204] * len(created), [r.text for r in gone]
 
 
 @pytest.mark.asyncio

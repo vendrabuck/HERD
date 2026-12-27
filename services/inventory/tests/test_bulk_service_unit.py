@@ -302,7 +302,11 @@ def test_coerce_bool_string_truthiness(value, expected):
 
 
 @pytest.mark.parametrize(
-    "value", ["banana", "flase", " ", "on", "off", "t", "f", "2", "1.0", 2, 1.0, [], {}]
+    "value",
+    [
+        *("banana", "flase", "tru", " ", "-", "on", "off", "t", "f", "ye", "nope"),
+        *("none", "null", "nil", "2", "-1", "00", "01", "0.0", "1.0", 2, 0.0, 1.0, [], {}),
+    ],
 )
 def test_an_exclusive_cell_that_is_no_boolean_raises_the_fixed_reason(value):
     """Read as false, it would share the template with no word of it (issue #2397)."""

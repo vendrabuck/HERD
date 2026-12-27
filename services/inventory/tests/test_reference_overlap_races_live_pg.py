@@ -43,7 +43,9 @@ bulk create, or a port update and its read-back answers 404; a template, hypervi
 device, device group, or driver deleted before or after its PUT commits answers that
 resource's 404, and so does a device update that carries `field_data`, by the route or
 an import row, whose device is deleted between its read of the device and its read of
-the template, or whose UPDATE waits on that delete. So does every other read-back after
+the template, or whose UPDATE waits on that delete; and an import row whose template is
+deleted before, while, or after its update is written is rejected with the template's 404
+detail, in a dry run too. So does every other read-back after
 a commit: a config version create or restore, a schedule, or a dry-run confirm whose
 device is deleted (the route's 404), a template, hypervisor, device group, or driver
 deleted after its create committed, and a device deleted before or after an internal
@@ -876,6 +878,63 @@ async def test_a_device_deleted_between_an_updates_two_reads_is_the_unknown_devi
             ]
     await asyncio.gather(*held)
     assert await _count(session_factory, Device, Device.id == gone.id) == 0
+
+
+@pytest.mark.parametrize(
+    "delete_commits, dry_run",
+    [
+        ("before the update", False),
+        ("before the update", True),
+        ("while the update waits", False),
+        ("while the update waits", True),
+        # Not in a dry run, which holds the updated row until it ends: the delete waits.
+        ("after the update commits", False),
+    ],
+)
+async def test_a_template_deleted_around_its_import_update_is_a_rejected_row(
+    client, session_factory, tag, ledger, delete_commits, dry_run
+):
+    """Another connection deletes the template an import row matched: the row is rejected,
+    never reported as an update of a template that does not exist, and the next row is
+    judged on its own (issue #2397, INV-BULK-30)."""
+    gone, kept = await _add(session_factory, _template(tag, "port"), _template(tag, "port"))
+    held: list[asyncio.Task] = []
+
+    async def commit_later(deleting):
+        await asyncio.sleep(BLOCK_SECONDS)
+        await deleting.commit()
+        await deleting.close()
+
+    async def step():
+        if delete_commits == "while the update waits":
+            deleting = session_factory()
+            await deleting.execute(delete(DeviceTemplate).where(DeviceTemplate.id == gone.id))
+            held.append(asyncio.create_task(commit_later(deleting)))
+        else:
+            await _delete_row(session_factory, DeviceTemplate, gone.id)
+
+    guard = (
+        _after_the_first_commit(step)
+        if delete_commits == "after the update commits"
+        else _before_the_first_commit(step)
+    )
+    rows = [{"name": t.name, "description": "new"} for t in (gone, kept)]
+    with guard as pending:
+        resp = await client.post(
+            "/templates/import",
+            params={"format": "json", "dry_run": "true" if dry_run else "false"},
+            files={"file": ("t.json", json.dumps(rows).encode(), "application/json")},
+        )
+    await asyncio.gather(*held)
+    assert pending == []
+    assert resp.status_code == 200, resp.text
+    assert [(r["identity"], r["action"], r["reason"]) for r in resp.json()["rows"]] == [
+        (gone.name, "reject", "Template not found"),
+        (kept.name, "update", None),
+    ]
+    assert await _count(session_factory, DeviceTemplate, DeviceTemplate.id == gone.id) == 0
+    written = [DeviceTemplate.id == kept.id, DeviceTemplate.description == "new"]
+    assert await _count(session_factory, DeviceTemplate, *written) == (0 if dry_run else 1)
 
 
 # ---- every other read-back after a commit (CFG-VER-5, CFG-JOB-7, CFG-JOB-12, ...) ----

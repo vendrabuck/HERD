@@ -318,19 +318,29 @@ driver and supply `vendor` and `model`. A new template needs at least one sectio
 A row whose `name` matches an existing template updates it, and only the columns the
 row carries with a value are written, as for devices: an empty column keeps the stored
 value, so an import cannot clear one. An empty `sections` list, `[]`, counts as empty: it
-keeps the stored sections. Nor can an import change a template's type: a row that carries
+keeps the stored sections. A `driver_name` or `hypervisor_name` of nothing but white
+space counts as empty too, for a new template and an existing one, unless a driver or
+hypervisor has exactly that name. Nor can an import change a template's type: a row that carries
 another `template_type` than the template's is rejected, in a dry run too, with none of
 its values written: `the template is of type 'device' and the row says 'port'; an import
-cannot change a template's type`. A row reports `update` only when the template then
-holds every value the row carries in the columns above; a CSV column or a JSON key that is
+cannot change a template's type`. A `template_type` that is none of the three, `Device`
+or `device` with a space after it among them, is rejected too, for a new template and an
+existing one: `template_type: Input should be 'device', 'port' or 'dynamic'`. A row
+reports `update` only when the template then holds every value the row carries in the
+columns above, as the import reads it: `exclusive` and `poll_interval_seconds` as below, a
+CSV text cell without the quote an export puts before a formula character, and `sections`
+as the template API reads them. A CSV column or a JSON key that is
 none of the columns, or no part of a section or a field, is not read. A row whose template
 someone deletes during the import is rejected with `Template not found`.
 
 A cell that cannot be read rejects its row, for a new template and an existing one.
 `exclusive` is `true`, `yes`, `y`, or `1`, or else `false`, `no`, `n`, or `0`, in upper or
-lower case, and true for a new template when empty; anything else is rejected with
+lower case, with or without white space around it. When empty, it is true for a new
+template and keeps an existing one's value. Anything else is rejected with
 `exclusive: must be true, yes, y, or 1, or else false, no, n, or 0`.
 `poll_interval_seconds` is a whole number, 30 or more; one with a fraction rejects the row.
+As text it may have a sign, white space around it, and single underscores between its
+digits: `+90` and `9_0` are both 90.
 
 `hypervisor_name` (issue #1024) is set only on a `dynamic` template and names the
 hypervisor its instances are created on; it is empty or null for every other
