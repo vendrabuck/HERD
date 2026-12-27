@@ -1,8 +1,7 @@
 from herd_common.auth_settings import AuthSecretKey, JwtAlgorithm
 from herd_common.base_settings import HerdBaseSettings
 from herd_common.internal_client import UpstreamTimeoutSeconds
-from herd_common.jetstream import parse_nak_backoff_schedule, validate_ack_wait_seconds
-from pydantic import field_validator
+from herd_common.jetstream import AckWaitSeconds, NakBackoffSchedule
 
 
 class Settings(HerdBaseSettings):
@@ -16,17 +15,9 @@ class Settings(HerdBaseSettings):
     # NAK-delay schedule for both durable consumers' (reservations and health)
     # transient-error branch (issue #895). See execution/app/config.py's field
     # for the full rationale (shared NATS_NAK_BACKOFF_SECONDS env name across
-    # all three NATS-consuming services; the validator normalizes and
+    # all three NATS-consuming services; the type normalizes and
     # re-validates via herd_common.jetstream.parse_nak_backoff_schedule).
-    nats_nak_backoff_seconds: str = "1,5,15,60,120"
-
-    # An after-validator (issue #1872): pydantic refuses a value that is not text
-    # (a hand-edited config.json number, list, object, or boolean) first, with a
-    # ValidationError located at this field, so the parser sees only a str.
-    @field_validator("nats_nak_backoff_seconds")
-    @classmethod
-    def _validate_nak_backoff_schedule(cls, v: str) -> str:
-        return ",".join(str(n) for n in parse_nak_backoff_schedule(v))
+    nats_nak_backoff_seconds: NakBackoffSchedule = "1,5,15,60,120"
 
     # Durable consumers' ack_wait in seconds (issue #944), shared env name
     # NATS_ACK_WAIT_SECONDS across execution/notifications/integration. The
@@ -34,12 +25,7 @@ class Settings(HerdBaseSettings):
     # .heartbeat_interval). Production keeps 30; docker-compose.override.yml
     # pins a short value for integration only, so a live test can outlast it.
     # Refuses to boot below herd_common.jetstream.MIN_ACK_WAIT_SECONDS.
-    nats_ack_wait_seconds: int = 30
-
-    @field_validator("nats_ack_wait_seconds")
-    @classmethod
-    def _validate_ack_wait(cls, v: int) -> int:
-        return validate_ack_wait_seconds(v)
+    nats_ack_wait_seconds: AckWaitSeconds = 30
 
     user_profile_service_url: str = "http://user-profile:8000"
     # Seconds each user-profile call that forwards the caller's JWT may take, per

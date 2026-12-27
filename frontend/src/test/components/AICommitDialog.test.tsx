@@ -251,18 +251,162 @@ describe("AICommitDialog", () => {
     );
   });
 
-  it("keeps a 502's words until dismissed, since they say what may be booked and where to look (issue #2260)", async () => {
-    const detail =
-      "The reservation may have been booked: no clear answer came from reservations, and the booking may still be running.";
-    server.use(http.post("/api/ai/commit", () => HttpResponse.json({ detail }, { status: 502 })));
-    const { onClose } = renderDialog();
-    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+  // The text and the options of the one toast a failed commit shows. A toast that stays
+  // until dismissed is a component (`DismissibleToastText`), rendered here for its text.
+  async function failureToast() {
     await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
     const [body, options] = toastError.mock.calls[0];
-    expect(options).toEqual({ duration: Infinity });
+    if (typeof body === "string") return { text: body, options };
     const { container } = render(<>{(body as (t: { id: string }) => ReactNode)({ id: "toast-1" })}</>);
-    expect(container.textContent).toContain(`Commit failed: ${detail}`);
+    return { text: container.querySelector("span > span")?.textContent ?? "", options };
+  }
+  const STAYS = { className: "[overflow-wrap:anywhere]", duration: Infinity };
+
+  // The dialog's topology name is typed, so that the texts that hold it are fixed.
+  async function commitNamed(name: string, answer: () => Response) {
+    server.use(http.post("/api/ai/commit", answer));
+    const rendered = renderDialog();
+    fireEvent.change(screen.getByLabelText("Topology name"), { target: { value: name } });
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    const toast = await failureToast();
+    // The open dialog covers the toast, so it says the same itself (issue #2321).
+    expect(screen.getByRole("alert").textContent).toBe(toast.text);
+    return { ...rendered, toast };
+  }
+
+  it("drops what the last commit said when the next one is sent (issue #2321)", async () => {
+    const { onCommitted } = await commitNamed("Lab A", () => HttpResponse.error());
+    server.use(http.post("/api/ai/commit", () => HttpResponse.json(ANSWER)));
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    await waitFor(() => expect(onCommitted).toHaveBeenCalledWith(ANSWER));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("keeps a 502's own sentence until dismissed and never calls it a failure itself (issues #2260 and #2321)", async () => {
+    const detail =
+      "The reservation may have been booked: no clear answer came from reservations, and the booking may still be running.";
+    const { toast, onClose } = await commitNamed("Lab A", () =>
+      HttpResponse.json({ detail }, { status: 502 }),
+    );
+    expect(toast.options).toEqual(STAYS);
+    expect(toast.text).toBe(detail);
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  const UNKNOWN =
+    "No usable answer came back, so the topology and the reservation may have been created, " +
+    "and the commit may still be running. Wait a few minutes, then look on the Reservations " +
+    "page, and for \u2068Lab A\u2069 on the Topologies page, before you commit again.";
+  const ANSWER = { topology_id: "t", reservation_id: "r", config_results: [] };
+
+  it.each([
+    ["no answer (a network error)", () => HttpResponse.error()],
+    ["a gateway's 502", () => new HttpResponse("Bad Gateway", { status: 502 })],
+    ["a gateway's 504", () => new HttpResponse("Gateway Timeout", { status: 504 })],
+    ["a 502 whose detail is blank", () => HttpResponse.json({ detail: " " }, { status: 502 })],
+    ["a 500 with no sentence", () => new HttpResponse("Internal Server Error", { status: 500 })],
+    ["a 200 that is a web page", () => HttpResponse.html("<html></html>")],
+    ["a 200 with no body", () => new HttpResponse(null, { status: 200 })],
+    ["a 200 with no topology id", () => HttpResponse.json({ ...ANSWER, topology_id: undefined })],
+    ["a 200 with no reservation id", () => HttpResponse.json({ ...ANSWER, reservation_id: null })],
+    ["a 200 with no results", () => HttpResponse.json({ ...ANSWER, config_results: undefined })],
+    ["a 200 with a result that is not one", () => HttpResponse.json({ ...ANSWER, config_results: [null] })],
+  ] as [string, () => Response][])("says that the outcome is not known, and where to look, after %s (issue #2321)", async (_case, answer) => {
+    const { toast, onClose, onCommitted } = await commitNamed("Lab A", answer);
+    expect(toast.options).toEqual(STAYS);
+    expect(toast.text).toBe(UNKNOWN);
+    expect(toast.text).not.toMatch(/failed|refused/i);
+    expect(toastSuccess).not.toHaveBeenCalled();
+    expect(onCommitted).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a 403 with a sentence", 403, { detail: "not yours" }, "Commit failed: not yours"],
+    ["a 404 with no sentence", 404, "404 page not found", "Commit failed"],
+    [
+      "a 422 validation list",
+      422,
+      { detail: [{ loc: ["body", "devices"], msg: "too many", type: "x" }] },
+      "Commit failed: devices: too many",
+    ],
+    ["a 503 with a sentence", 503, { detail: "Failed to fetch devices" }, "Commit failed: Failed to fetch devices"],
+    ["a gateway's 503", 503, "no available server", "Commit failed"],
+    [
+      "a 500 relayed with the service's sentence",
+      500,
+      { detail: "Failed to save canvas: disk full" },
+      "Commit failed: Failed to save canvas: disk full",
+    ],
+  ] as [string, number, unknown, string][])("says that the commit failed after %s, and the toast ends by itself (issue #2321)", async (_case, status, body, text) => {
+    const { toast } = await commitNamed("Lab A", () =>
+      typeof body === "string"
+        ? new HttpResponse(body, { status })
+        : HttpResponse.json(body as Record<string, unknown>, { status }),
+    );
+    expect(toast).toEqual({ text, options: undefined });
+  });
+
+  // Issue #2322: the refusal, then the topology its rollback could not delete.
+  const LEFT =
+    'The new topology "Lab A" could not be deleted and may be left in your topologies; you can delete it there.';
+
+  it("keeps a plain refusal that left the topology until dismissed (issue #2322)", async () => {
+    const detail = `Failed to create reservation: not allowed. ${LEFT}`;
+    const { toast } = await commitNamed("Lab A", () => HttpResponse.json({ detail }, { status: 403 }));
+    expect(toast.options).toEqual(STAYS);
+    expect(toast.text).toBe(`Commit failed: ${detail}`);
+  });
+
+  it.each([
+    [
+      "a window conflict",
+      409,
+      {
+        error: "reservation_window_conflict",
+        message: "Failed to create reservation: busy",
+        conflicts: [
+          { device_id: "d1", free_at: "2030-01-07T12:00:00Z", free_at_is_lower_bound: false, busy: [] },
+        ],
+      },
+      /^Commit refused: 1 device is booked in this window\n\u2068fw1\u2069: busy in this window, free from [^\n]+/,
+    ],
+    [
+      "lines that cannot be wired",
+      422,
+      {
+        error: "topology_unwireable",
+        message: "1 proposed connection cannot be wired",
+        invalid_edges: [{ edge_id: "e", source_role: "a", target_role: "b", reason: "no_path" }],
+      },
+      /^Commit failed: cannot wire this topology\n\u2068a\u2069 to \u2068b\u2069: no cable path/,
+    ],
+  ])("shows the topology that was left after the lines of %s (issue #2322)", async (_case, status, detail, lines) => {
+    const { toast } = await commitNamed("Lab A", () =>
+      HttpResponse.json({ detail: { ...detail, topology_left: LEFT } }, { status }),
+    );
+    expect(toast.options).toEqual(STAYS);
+    expect(toast.text).toMatch(lines);
+    expect(toast.text.split("\n").at(-1)).toBe(`\u2068${LEFT}\u2069`);
+  });
+
+  // The dialog lists one line per device and per edge, and holds names with no place to break.
+  it("shows the lines of a failure as lines, breakable anywhere, in the dialog (issue #2321)", async () => {
+    await commitNamed("Lab A", () => HttpResponse.error());
+    expect(screen.getByRole("alert")).toHaveClass("whitespace-pre-line", "[overflow-wrap:anywhere]");
+  });
+
+  it.each([7, " "])("reads a structured refusal whose topology_left is %j as one that left nothing (issue #2322)", async (left) => {
+    const { toast } = await commitNamed("Lab A", () =>
+      HttpResponse.json(
+        { detail: { error: "topology_unwireable", message: "m", invalid_edges: [], topology_left: left } },
+        { status: 422 },
+      ),
+    );
+    expect(toast).toEqual({
+      text: "Commit failed: cannot wire this topology",
+      options: { className: "[overflow-wrap:anywhere]" },
+    });
   });
 
   // Issue #2140: a device lost to another booking is named as the proposal

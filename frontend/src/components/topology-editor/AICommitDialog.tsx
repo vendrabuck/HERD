@@ -5,19 +5,15 @@ import { Modal } from "@/components/ui/Modal";
 import { createAvailabilityRequest } from "@/lib/availability";
 import { WindowAvailability } from "@/components/reservations/WindowAvailability";
 import { useAICommit } from "@/api/ai";
-import {
-  aiCommitTopologyUnwireableDetail,
-  aiCommitWindowConflictDetail,
-  bookedInWindowText,
-  errorDetail,
-  responseStatus,
-  windowConflictLines,
-} from "@/lib/errors";
 import { UNKNOWN_DEVICE_LABEL } from "@/lib/canvasValues";
-// Plain-words rendering of cabling's InvalidEdge.reason vocabulary, shared
-// with the topology editor's edge labels (issue #1066).
-import { invalidEdgeReasonText } from "@/lib/edgeProblems";
-import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
+import {
+  aiCommitFailure,
+  commitOutcomeUnknown,
+  isAICommitAnswer,
+  toastAICommitFailure,
+  type AICommitFailure,
+} from "@/lib/aiCommitFailure";
 import { commitConfigProblemText } from "@/lib/aiCommitConfigToast";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import { defaultWindowInputs, toLocalInputValue } from "@/lib/localDateTimeInput";
@@ -108,6 +104,14 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
   const bookedEnd = proposal.window && !windowChanged ? proposal.window.end_time : endTime;
   const [purpose, setPurpose] = useState(proposal.purpose ?? "");
   const [applyConfigs, setApplyConfigs] = useState(false);
+  // What the last commit's failure says (issue #2321). The dialog shows it itself: an
+  // open dialog covers the toast and keeps its Dismiss from being clicked. The toast is
+  // there once the dialog closes, on whatever page the person goes to look at.
+  const [failureText, setFailureText] = useState<string | null>(null);
+  const showFailure = (failure: AICommitFailure) => {
+    setFailureText(failure.text);
+    toastAICommitFailure(failure);
+  };
 
   // Issue #1939: once both times make a window, say which proposed devices
   // another booking holds in it and when each is free again. Advice only: a
@@ -124,7 +128,7 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
   );
   // A device is named as the proposal names it; one it does not hold reads as
   // words, never its id, in the busy list (`nameOf`) and in the refusal toast
-  // (`windowConflictLines`) (issue #2140).
+  // (`aiCommitFailure`) (issue #2140).
   const nameOf = (id: string) => proposedNames.get(id) ?? UNKNOWN_DEVICE_LABEL;
   const availabilityRequest = useMemo(
     () => createAvailabilityRequest(open, proposedIds, bookedStart, bookedEnd),
@@ -173,52 +177,29 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
       apply_configs: applyConfigs,
     };
 
+    setFailureText(null);
+    let result: unknown;
     try {
-      const result = await commit.mutateAsync(req);
-      // Issue #2066: name each device whose config did not apply, by its
-      // proposal role, with the reason the commit's answer gives. The dialog
-      // closes and the editor moves on, so the toast stays until dismissed.
-      const problemText = commitConfigProblemText(result.config_results);
-      if (problemText !== null) {
-        toastErrorUntilDismissed(problemText, { className: BREAK_ANYWHERE_CLASS });
-      } else {
-        toast.success("Topology and reservation created");
-      }
-      onCommitted(result);
-      onClose();
+      result = await commit.mutateAsync(req);
     } catch (err) {
-      const unwireable = aiCommitTopologyUnwireableDetail(err);
-      if (unwireable) {
-        // A role's name goes through `isolated` (issue #1854), so none breaks
-        // its line or reorders the rest of it.
-        const lines = unwireable.invalid_edges.map(
-          (edge) =>
-            `${isolated(edge.source_role)} to ${isolated(edge.target_role)}: ${invalidEdgeReasonText(edge.reason)}`,
-        );
-        toast.error(`Commit failed: cannot wire this topology\n${lines.join("\n")}`, {
-          className: BREAK_ANYWHERE_CLASS,
-        });
-        return;
-      }
-      // Issue #2140: a device lost to another booking since the proposal was
-      // made is named as the proposal names it, with when it is free again;
-      // the reservations sentence, which names devices by id, is not shown.
-      const conflict = aiCommitWindowConflictDetail(err);
-      if (conflict) {
-        const lines = windowConflictLines(conflict.conflicts, (id) => proposedNames.get(id));
-        toast.error(
-          [`Commit refused: ${bookedInWindowText(conflict.conflicts.length)}`, ...lines].join("\n"),
-          { className: BREAK_ANYWHERE_CLASS },
-        );
-      } else {
-        const detail = errorDetail(err, "");
-        const text = detail ? `Commit failed: ${detail}` : "Commit failed";
-        // Issue #2260: a commit's 502 says what may be booked or left, and where to look,
-        // in more words than four seconds are enough for.
-        if (detail && responseStatus(err) === 502) toastErrorUntilDismissed(text);
-        else toast.error(text);
-      }
+      showFailure(aiCommitFailure(err, req.topology_name, (id) => proposedNames.get(id)));
+      return;
     }
+    if (!isAICommitAnswer(result)) {
+      showFailure(commitOutcomeUnknown(req.topology_name));
+      return;
+    }
+    // Issue #2066: name each device whose config did not apply, by its
+    // proposal role, with the reason the commit's answer gives. The dialog
+    // closes and the editor moves on, so the toast stays until dismissed.
+    const problemText = commitConfigProblemText(result.config_results);
+    if (problemText !== null) {
+      toastErrorUntilDismissed(problemText, { className: BREAK_ANYWHERE_CLASS });
+    } else {
+      toast.success("Topology and reservation created");
+    }
+    onCommitted(result);
+    onClose();
   };
 
   return (
@@ -323,6 +304,15 @@ function CommitForm({ open, proposal, onClose, onCommitted }: FormProps) {
             grant on each device; per-device failures are reported, not rolled back.
           </label>
         </div>
+      )}
+
+      {failureText !== null && (
+        <p
+          role="alert"
+          className={`rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800 whitespace-pre-line ${BREAK_ANYWHERE_CLASS}`}
+        >
+          {failureText}
+        </p>
       )}
 
       <div className="flex justify-end gap-2 pt-2">

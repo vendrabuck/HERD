@@ -915,12 +915,13 @@ async def test_a_failed_intent_read_does_not_stop_the_same_reservations_release_
 # --- Controls: the catch is no wider than it says --------------------------
 
 
-@pytest.mark.parametrize("layer", LAYERS)
+@pytest.mark.parametrize("layer", ["l1", "l3"])
 async def test_an_exception_other_than_transient_upstream_still_drops_the_layer(layer):
-    """Only TransientUpstreamError is caught per reservation. Any other exception from
-    one reservation's apply still escapes the layer retry, the tick's layer catch drops
-    the layer (WIRE-RETRY-15), and so B is not driven this tick. A catch widened to
-    Exception would drive B and fails here."""
+    """On L1 and L3 only TransientUpstreamError is caught per reservation (L2 contains
+    any Exception of an apply, test_raised_apply_leaves_the_batch_going.py). Any other
+    exception from one reservation's apply still escapes the layer retry, the tick's
+    layer catch drops the layer (WIRE-RETRY-15), and so B is not driven this tick. A
+    catch widened to Exception would drive B and fails here."""
     res_a, res_b = uuid.uuid4(), uuid.uuid4()
     switches_a = _a_switches(layer, 2)
     await _seed_release_rows(layer, res_a, switches_a, created_at=OLD)

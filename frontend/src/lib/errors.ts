@@ -422,6 +422,8 @@ export interface AICommitWindowConflictDetail {
   /** `Failed to create reservation: <reason>`, with proposal roles in place of device ids, for a reader of text. */
   message: string;
   conflicts: WindowConflictDevice[];
+  /** Present when the rollback did not delete the new topology: the sentence that names it (issue #2322). */
+  topology_left?: string;
 }
 
 /**
@@ -485,6 +487,25 @@ export function topologyUnconnectableDetail(err: unknown): TopologyUnconnectable
         }),
       ),
   );
+}
+
+/** What a 429 of the daily AI quota says when its reset time is not known. */
+export const DAILY_AI_LIMIT_TEXT = "Daily AI limit reached";
+
+/**
+ * The text for a 429 of the daily AI quota (issue #2338), from the raw detail
+ * of its body, whether axios or the assistant's fetch read it. The service
+ * answers `{limit, used, remaining, reset_at}` (AI-QUOTA-2): the limit is
+ * reached, and when it resets, in the viewer's zone as every time in the UI
+ * is. Only `reset_at` is read, and one that names no instant is left out. Any
+ * other detail is `detailText`, with the sentence without a time as fallback.
+ */
+export function dailyAiLimitText(detail: unknown): string {
+  if (hasFields(detail, { reset_at: isInstantString })) {
+    const resetAt = (detail as { reset_at: string }).reset_at;
+    return `${DAILY_AI_LIMIT_TEXT}; it resets at ${new Date(resetAt).toLocaleString()}`;
+  }
+  return detailText(detail, DAILY_AI_LIMIT_TEXT);
 }
 
 /**

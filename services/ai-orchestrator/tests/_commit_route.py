@@ -115,15 +115,20 @@ async def commit(
     answers: Mapping[str, tuple[int, Any] | Exception | Callable[[], tuple[int, Any]]]
     | None = None,
     body: dict[str, Any] | None = None,
+    sent: dict[str, httpx.Request] | None = None,
+    real_server: str | None = None,
 ) -> tuple[httpx.Response, list[str]]:
     """(the commit's answer, the steps called in order). A call to no step fails. A step
     given an exception raises it in place of an answer, and one given a function answers
-    what the function returns, or raises, when the step is called."""
+    what the function returns, or raises, when the step is called. `sent` is filled with the
+    request of each step called; a request to `real_server` goes out unfaked."""
     called: list[str] = []
 
     def _faked(step: str, given: Any):
-        def _answer(_request: httpx.Request) -> httpx.Response:
+        def _answer(request: httpx.Request) -> httpx.Response:
             called.append(step)
+            if sent is not None:
+                sent[step] = request
             if isinstance(given, Exception):
                 raise given
             return answer(*(given() if callable(given) else given))
@@ -134,6 +139,8 @@ async def commit(
         for step, (method, url, status, good) in STEPS.items():
             given = (answers or {}).get(step, (status, good))
             mock.request(method, url).mock(side_effect=_faked(step, given))
+        if real_server is not None:
+            mock.route(url__startswith=real_server).pass_through()
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post("/commit", json=body or commit_body(), headers=headers())
     return resp, called
