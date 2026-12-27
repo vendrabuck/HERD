@@ -128,7 +128,7 @@ async def test_an_order_out_of_shape_is_422_and_nothing_is_forwarded(cabling, wr
 
 @EVERY_WRITE
 async def test_a_write_cabling_gave_up_as_too_late_is_503_with_its_words(cabling, write):
-    detail = {"error": "fork_write_expired", "message": "nothing was stored"}
+    detail = {"error": "fork_write_expired", "message": "this attempt was not stored"}
     cabling.mock(return_value=httpx.Response(409, json={"detail": detail}))
     resp = await _write(write, {"write_order": ORDER})
     assert (resp.status_code, resp.json()) == (503, {"detail": detail})

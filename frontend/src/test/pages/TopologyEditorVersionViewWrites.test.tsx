@@ -1602,6 +1602,7 @@ describe("a Commit holds its canvas until its last answer (issues #2288 and #230
 describe("the newest canvas of this page stays, whatever order its writes are stored in", () => {
   const MAY_BE_STORED =
     "No usable answer came back, so this Commit may still be stored. Your canvas is unchanged. Commit again to make sure it is stored.";
+  const TOO_LATE = "The server took too long, so this attempt was not stored. Try again.";
   const LONG_MS = 20_000;
   const AUTOSAVED = { timeout: FORK_AUTOSAVE_DELAY_MS + 3000 };
   const xOf = (canvas: CanvasData) => canvas.nodes[0].position.x;
@@ -1777,9 +1778,9 @@ describe("the newest canvas of this page stays, whatever order its writes are st
     ["a 503 in words", timedOut, MAY_BE_STORED],
     ["a 503 of an object that names no error", refusal(503, { message: "Unavailable" }), MAY_BE_STORED],
     [
-      "a 503 that says nothing was stored",
-      refusal(503, { error: "fork_write_expired", message: "Too late, nothing was stored." }),
-      "Too late, nothing was stored.",
+      "a 503 that says this attempt was not stored",
+      refusal(503, { error: "fork_write_expired", message: TOO_LATE }),
+      TOO_LATE,
     ],
     [
       "a 503 of path choice",
@@ -1816,9 +1817,9 @@ describe("the newest canvas of this page stays, whatever order its writes are st
   it("a restore the server gave up as too late stored nothing: the page says so and the canvas stays editable", async () => {
     const lab = serve();
     await open("live");
-    lab.answer.restore = refusal(503, { error: "fork_write_expired", message: "Too late, nothing was stored." });
+    lab.answer.restore = refusal(503, { error: "fork_write_expired", message: TOO_LATE });
     await confirmForkRestore();
-    await waitFor(() => expect(errorsShown()).toEqual(["Too late, nothing was stored."]));
+    await waitFor(() => expect(errorsShown()).toEqual([TOO_LATE]));
     await committed();
     expect(screen.queryByRole("alert")).toBeNull();
     expect(flowProps.current).toMatchObject({ nodesDraggable: true });

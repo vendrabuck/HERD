@@ -32,7 +32,7 @@ FORK_CANVAS_SUPERSEDED_DETAIL = {
 }
 FORK_WRITE_EXPIRED_DETAIL = {
     "error": FORK_WRITE_EXPIRED_ERROR,
-    "message": "The server took too long, so nothing was stored. Try again.",
+    "message": "The server took too long, so this attempt was not stored. Try again.",
 }
 
 

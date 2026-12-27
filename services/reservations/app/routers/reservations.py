@@ -1452,7 +1452,8 @@ async def _cabling_canvas_write(
     It carries the caller's `write_order`, when there is one, and `apply_by`, the moment
     its commit must start by, and this service waits `FORK_WRITE_MARGIN_SECONDS` longer
     than that. So a write that is answered here as failed for running out of time is not
-    stored afterwards.
+    stored afterwards, unless its commit, or a difference between the two services'
+    clocks, uses up that margin.
     """
     apply_by = datetime.now(timezone.utc) + timedelta(seconds=apply_within)
     limits: dict[str, Any] = {"apply_by": apply_by.isoformat()}

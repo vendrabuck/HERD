@@ -1347,7 +1347,7 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   #2425). The time is read once the write has the fork's row lock, and again when everything
   is written and only the commit is left, since a save can have waited for a port-claim lock
   in between. Past it the write is refused with 409 `{"error": "fork_write_expired",
-  "message": "The server took too long, so nothing was stored. Try again."}` and changes
+  "message": "The server took too long, so this attempt was not stored. Try again."}` and changes
   nothing, as in TOPO-ORDER-1; a canvas that is also older than the stored one is answered
   with that rule's 409. A write with no `apply_by` has no limit. Reservations sends it on
   every canvas write it forwards (`reservations.md`, RES-FORK-26, which says what the two
@@ -2972,8 +2972,8 @@ reservation's fork opens read-only.
   or a 503 whose detail is not an object with an `error` of its own may still be stored: a
   toast that stays until dismissed, or until the next Commit starts, says `No usable answer
   came back, so this Commit may still be stored. Your canvas is unchanged. Commit again to
-  make sure it is stored.` A 503 that has such an `error` stored nothing, a save past its
-  time among them (RES-FORK-26), and its `message` is shown; the same holds for a restore,
+  make sure it is stored.` A 503 that has such an `error` says that this attempt was not
+  stored, a save past its time among them (RES-FORK-26), and its `message` is shown; the same holds for a restore,
   which then leaves the canvas editable.
 
   An earlier canvas that is on screen again is the newest one too, so the page counts it as
@@ -3010,7 +3010,7 @@ reservation's fork opens read-only.
   `errorDetail` (`Failed to restore version` when it has none), once, and sends no
   restore; a restore that fails is shown by `useRestoreForkVersion`'s `onError`, once:
   a 4xx shows its text (the same fallback when it has none), and so does a 503 that says
-  nothing was stored (TOPO-UIFORK-19); any other failure, any other 503 included, says, in a toast that stays until dismissed, `No usable answer came
+  it was not stored (TOPO-UIFORK-19); any other failure, any other 503 included, says, in a toast that stays until dismissed, `No usable answer came
   back, so the draft may have been replaced with the restored version. Reload the page
   before editing to see the stored draft.`, since the reservations service answers 503
   for a cabling 5xx or a lost cabling answer, either of which may follow a restore
@@ -3164,7 +3164,7 @@ reservation's fork opens read-only.
   Pinned by: `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`an edit flushed into a preview is the only draft: %s sends no version`, `a Commit answered while a version is on screen: leaving sends no version`, `a draft refused by the network during a preview is still the person's to send on leaving`, `a draft that failed is still sent when the page is left from inside the preview`)
 - **TOPO-UIFORK-15.** A restore that was sent and got no answer saying what became of it
   (none within its bound, a network error, or anything but a 2xx, a 4xx, or a 503 that says
-  nothing was stored, TOPO-UIFORK-19) may have replaced the stored draft. The canvas held
+  it was not stored, TOPO-UIFORK-19) may have replaced the stored draft. The canvas held
   here is older than the restored one, but sent now it would carry a higher number, and the
   server would take it (TOPO-ORDER-1). The page therefore sends
   neither: the canvas stays read-only, no draft is sent, on leaving included, and the

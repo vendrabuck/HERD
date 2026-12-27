@@ -316,6 +316,10 @@ async def test_a_write_past_its_time_changes_nothing(fork, clock, kind, session)
     before = await fork.state()
     resp = await fork.write(kind, 5, session, clock.now - timedelta(microseconds=1))
     assert _refused(resp, FORK_WRITE_EXPIRED_DETAIL)
+    # An earlier write of the same canvas may be stored, so it speaks of this one alone.
+    assert resp.json()["detail"]["message"] == (
+        "The server took too long, so this attempt was not stored. Try again."
+    )
     assert await fork.state() == before
     # Its number is still free: the same canvas is taken when it is sent again in time.
     assert (await fork.write(kind, 5, session, clock.now)).status_code == 200

@@ -2508,9 +2508,11 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   Enforced in: `services/reservations/app/routers/reservations.py` (`save_reservation_fork`, `_is_port_claim_detail`, `_name_port_claim_holders`, `PortClaimHolder`); `services/reservations/app/services/reservation_service.py` (`reservations_by_ids`); `services/common/herd_common/reservation_names.py` (`may_see_reservation`, `purpose_as_name`) \
   Pinned by: `services/reservations/tests/test_fork_save_conflict_holders.py` (`test_an_admin_sees_every_holders_name_and_window_and_visibility_is_not_asked`, `test_a_user_who_sees_every_device_of_the_holder_sees_its_name_and_window`, `test_a_user_who_cannot_see_one_device_of_the_holder_gets_cablings_entry_unchanged`, `test_a_user_gets_no_other_users_holder_named_when_visibility_cannot_be_read`, `test_a_user_sees_their_own_holding_reservation_without_a_visibility_lookup`, `test_the_holders_purpose_is_one_bounded_line_or_null`, `test_a_holder_with_no_devices_is_named_only_when_the_caller_sees_some_device`, `test_a_failure_while_naming_leaves_cablings_409_as_it_was`, `test_any_other_409_is_relayed_as_cabling_sent_it`); `services/reservations/tests/test_fork_endpoints.py` (`test_save_port_conflict_409_structured_passthrough`); `tests/integration/test_reservation_fork_flow.py` (`test_a_fork_save_refused_by_a_port_claim_names_the_holder`)
 - **RES-FORK-26.** A canvas write that is answered here as failed for running out of time is
-  not stored afterwards (issue #2425). Cabling carries on when this service stops waiting,
-  so each draft, save, and restore forwarded to it carries `apply_by`, the moment its commit
-  must start by: 20 seconds after the forward for a save, 10 for a draft or a restore.
+  not stored afterwards, unless its commit, or a difference between the two services'
+  clocks, uses up the margin below (issue #2425). Cabling carries on when this service stops
+  waiting, so each draft, save, and restore forwarded to it carries `apply_by`, the moment
+  its commit must start by: 20 seconds after the forward for a save, 10 for a draft or a
+  restore.
   Cabling refuses the write after that and changes nothing (TOPO-ORDER-2), and this service
   waits 3 seconds longer for each step of the request (the connection, the sending, and the
   answer). Cabling's refusal is answered as 503 with its detail, since the caller asked for
@@ -3388,7 +3390,7 @@ sweep, and event delivery never return an error to a caller.
 | 503 | `Cabling validation returned an answer that could not be read` | cabling answered topology validation on create or PATCH, or fork validation on PATCH, with a 200 whose body does not parse or is not the declared shape | RES-TOPO-6, RES-PATCH-8 |
 | 503 | `{"error": "purpose_classification_disabled"}` | Classify now with the feature off | RES-PURPOSE-13 |
 | 503 | cabling's JSON detail, or `Cabling service is unavailable` | cabling answered 5xx to a forwarded fork call, or a 2xx whose body does not parse or nests past 65 levels (the latter two are always the fixed wording) | RES-FORK-10 |
-| 503 | `{"error": "fork_write_expired", "message": "The server took too long, so nothing was stored. Try again."}` | cabling refused a forwarded canvas write past its `apply_by` | RES-FORK-26 |
+| 503 | `{"error": "fork_write_expired", "message": "The server took too long, so this attempt was not stored. Try again."}` | cabling refused a forwarded canvas write past its `apply_by` | RES-FORK-26 |
 | 503 | `Cabling answered the save, but its answer could not be read; reload the fork to see whether the save was applied` | cabling answered a save with a 2xx whose body does not parse or nests past 65 levels | RES-FORK-10 |
 | 503 | `Execution service is unavailable` | execution answered 5xx to a wiring call, or a 2xx whose body does not parse or nests past 63 levels | RES-FORK-18 |
 | 503 | `Cabling fork-create returned <status>` | a lazy fork create was refused or failed | RES-FORK-5, RES-UPSTREAM-1 |

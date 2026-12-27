@@ -1062,9 +1062,9 @@ async def prune_fork_devices_internal(
     Loads the fork row FOR UPDATE (issue #626): this appends a fork_versions row
     through the same commit_fork_with_new_version retry loop as save, so an
     unlocked prune racing a locked save could still force save into a
-    version-conflict retry; the retry rolls back and reapplies save's own captured
-    field values without reacquiring the lock, which reopens the exact window a
-    concurrent restore could land in. Locking every writer that can append a
+    version-conflict retry; the retry rolls back, which gives up the lock, and takes it
+    again to reapply save's own captured field values, so a concurrent restore could
+    land in between and lose its marker. Locking every writer that can append a
     fork_versions row removes the only source of that retry for a shared fork, so
     the retry path is effectively unreachable here in normal operation.
     """

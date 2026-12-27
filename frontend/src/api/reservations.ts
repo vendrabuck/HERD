@@ -1345,7 +1345,7 @@ export function forkDeviceNotMemberDetail(err: unknown): ForkDeviceNotMemberDeta
 /**
  * Whether a failed Commit or restore may be stored all the same, now or in a moment: any
  * failure but a 4xx, and but a 503 that carries an `error` of its own, which the server
- * gives only when it stored nothing.
+ * gives only when that request stored nothing. An earlier one may be stored all the same.
  */
 export function forkWriteMayBeStored(err: unknown): boolean {
   return (
