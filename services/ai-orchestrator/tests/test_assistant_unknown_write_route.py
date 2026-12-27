@@ -410,6 +410,17 @@ async def test_two_cancelled_writes_of_one_tool_are_two_lines(turn, clock, path,
 
 
 @BOTH_ROUTES
+@pytest.mark.parametrize("tools", [[CREATE, SCHEDULE], [SCHEDULE, CREATE]])
+async def test_two_unknown_writes_are_listed_in_the_order_they_were_asked_for(
+    turn, clock, path, tools
+):
+    peers = _Inventory(clock, create=[HANG], schedule=[HANG])
+    code, body = await turn(path, _Script(tools), peers)
+    assert code == 200, body
+    await _assert_kept(turn, path, body, _unknown_text(*tools), "timeout")
+
+
+@BOTH_ROUTES
 @pytest.mark.parametrize("end", [RuntimeError("later"), None], ids=["fails", "finishes"])
 @pytest.mark.parametrize(
     "answers,job",
@@ -417,8 +428,9 @@ async def test_two_cancelled_writes_of_one_tool_are_two_lines(turn, clock, path,
         ([None, httpx.ReadTimeout], None),
         ([httpx.ReadTimeout, None], JOB),
         ([None, httpx.ConnectError], JOB),
+        ([None, httpx.ReadTimeout, httpx.ConnectError], None),
     ],
-    ids=["landed-then-unknown", "unknown-then-landed", "landed-then-not-sent"],
+    ids=["landed-then-unknown", "unknown-then-landed", "landed-then-not-sent", "all-three"],
 )
 async def test_the_dialog_opens_for_the_last_job_or_not_at_all(
     turn, clock, path, end, answers, job
@@ -427,9 +439,27 @@ async def test_the_dialog_opens_for_the_last_job_or_not_at_all(
     earlier one that may exist, or a later one that does not, takes nothing from it. The
     rule holds for a turn that finishes too."""
     peers = _Inventory(clock, schedule=answers)
-    code, body = await turn(path, _Script([SCHEDULE], [SCHEDULE], end=end), peers)
+    code, body = await turn(path, _Script(*[[SCHEDULE]] * len(answers), end=end), peers)
     assert code == 200, body
     assert body["incomplete"] == (None if end is None else "ai_error")
+    pending = body["pending_apply"]
+    assert (pending and pending["job_id"]) == job
+
+
+@BOTH_ROUTES
+@pytest.mark.parametrize(
+    "answers,after,job",
+    [([None], CREATE, JOB), ([None, httpx.ReadTimeout], "get_device", None)],
+    ids=["an-unknown-version", "a-read"],
+)
+async def test_a_later_call_of_another_tool_changes_nothing_for_the_dialog(
+    turn, clock, path, answers, after, job
+):
+    """AI-TURN-3 is about the schedule calls: a later version of unknown outcome does not
+    close the dialog, and a later read that worked does not open it."""
+    peers = _Inventory(clock, schedule=answers, create=[httpx.ReadTimeout])
+    code, body = await turn(path, _Script(*[[SCHEDULE]] * len(answers), [after]), peers)
+    assert code == 200, body
     pending = body["pending_apply"]
     assert (pending and pending["job_id"]) == job
 

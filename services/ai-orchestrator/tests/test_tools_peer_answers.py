@@ -13,6 +13,7 @@ import json
 import ssl
 import time
 import uuid
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -845,7 +846,9 @@ async def test_an_answered_write_is_not_one_of_unknown_outcome(tool, write, stat
 
 @pytest.mark.parametrize("error", [ssl.SSLError, RuntimeError, OSError])
 @pytest.mark.parametrize("tool,write", WRITE_CALLS)
-async def test_a_send_that_fails_with_any_other_exception_is_unknown_too(tool, write, error):
+async def test_a_send_that_fails_with_any_other_exception_is_unknown_too(
+    caplog, tool, write, error
+):
     """AI-WRITE-5, AI-WRITE-7: the client passes some failures on as they are, a broken TLS
     record of the answer among them, and inventory may have the request by then."""
     peers = Peers()
@@ -864,6 +867,21 @@ async def test_a_send_that_fails_with_any_other_exception_is_unknown_too(tool, w
     )
     assert peers.writes == [write]
     assert (dispatcher.side_effects, dispatcher.unknown_writes) == ([], [tool])
+    (record,) = [r for r in caplog.records if r.getMessage() == "ai_tool_call_failed"]
+    assert (record.tool, record.error_class) == (tool, error.__name__)
+
+
+@pytest.mark.parametrize("tool,write", WRITE_CALLS)
+async def test_a_write_carries_the_callers_token(tool, write):
+    peers, sent = Peers(), []
+
+    def inventory(request: httpx.Request) -> httpx.Response:
+        if _read_of(request) == write:
+            sent.append(request.headers.get("Authorization"))
+        return peers(request)
+
+    await _call(inventory, tool)
+    assert sent == ["Bearer t"]
 
 
 @pytest.mark.parametrize(
@@ -940,6 +958,21 @@ async def test_a_call_still_closing_is_listed_with_the_time_it_has_taken():
         dispatcher.call_log.extend([running, ended])
     assert 5000 <= running.duration_ms < 60_000
     assert ended.duration_ms == 7
+
+
+async def test_a_call_that_ended_keeps_its_time_when_the_turn_ends_later(monkeypatch):
+    """AI-TURN-2: `duration_ms` is the call's own time, not the time to the turn's end."""
+    async with ToolDispatcher(
+        token="t",
+        reservation_id=uuid.UUID(RESERVATION),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(Peers())),
+    ) as dispatcher:
+        await dispatcher.dispatch("get_device", dict(CALLS["get_device"]))
+        (record,) = dispatcher.call_log
+        took = record.duration_ms
+        later = time.monotonic() + 3600
+        monkeypatch.setattr(tools, "time", SimpleNamespace(monotonic=lambda: later))
+    assert record.duration_ms == took
 
 
 @pytest.mark.parametrize("tool,write", WRITE_CALLS)

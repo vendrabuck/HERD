@@ -1713,17 +1713,19 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   whose request was in flight (AI-WRITE-7), the words of AI-WRITE-5 with the cause
   `the turn ended before it answered`; its `duration_ms` is the time up to then. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`dispatch`, `_summarise_args`, `ToolDispatcher`, `CALL_CUT_OFF_ERROR`, `WRITE_CUT_OFF_CAUSE`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_response_propagates_tool_error_in_summary`); `services/ai-orchestrator/tests/test_tools.py` (`test_dispatch_records_duration_and_args_summary`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_call_still_closing_is_listed_with_the_time_it_has_taken`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_write_the_deadline_cancels_in_flight_is_named`, `test_a_cancelled_write_that_closes_after_its_sibling_is_named`)
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_response_propagates_tool_error_in_summary`); `services/ai-orchestrator/tests/test_tools.py` (`test_dispatch_records_duration_and_args_summary`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_call_still_closing_is_listed_with_the_time_it_has_taken`, `test_a_call_that_ended_keeps_its_time_when_the_turn_ends_later`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_write_the_deadline_cancels_in_flight_is_named`, `test_a_cancelled_write_that_closes_after_its_sibling_is_named`)
 - **AI-TURN-3.** `pending_apply` is built from the most recent `scheduled_apply` side effect
   of the turn and is null when there is none; a created config version never sets it. It is
   null too when that side effect has no job id, because inventory's answer could not be
   read (AI-WRITE-5), and null when a later `schedule_config_apply` call of the turn, by the
   order the calls started, is a write of unknown outcome (AI-WRITE-7), whether the turn
   failed or finished: the dialog polls the job by its id, and an earlier job of the turn
-  never stands in for the last one. An earlier call of unknown outcome, and a later one
-  that failed, change nothing. \
+  does not stand in for a later one that may exist. An earlier call of unknown outcome, a
+  later one that failed, and a call of another tool change nothing. The most recent side
+  effect is the one inventory answered last: of two dry runs asked for in one reply that
+  both land, that can be the first. Known gap, see #2470. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_pending_apply_from_side_effects`, `_last_schedule_is_unknown`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_persist_turn_surfaces_pending_apply_from_side_effect`, `test_persist_turn_no_side_effect_returns_none`, `test_buffered_route_surfaces_pending_apply`); `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_timeout_after_propose_persists_turn_without_pending_apply`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_the_dialog_names_the_most_recent_job_or_none`, `test_a_job_whose_answer_is_read_still_opens_the_dialog`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_the_dialog_opens_for_the_last_job_or_not_at_all`, `test_a_later_job_that_lands_beside_a_cancelled_one_opens_the_dialog`)
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_persist_turn_surfaces_pending_apply_from_side_effect`, `test_persist_turn_no_side_effect_returns_none`, `test_buffered_route_surfaces_pending_apply`); `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_timeout_after_propose_persists_turn_without_pending_apply`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_the_dialog_names_the_most_recent_job_or_none`, `test_a_job_whose_answer_is_read_still_opens_the_dialog`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_the_dialog_opens_for_the_last_job_or_not_at_all`, `test_a_later_job_that_lands_beside_a_cancelled_one_opens_the_dialog`, `test_a_later_call_of_another_tool_changes_nothing_for_the_dialog`)
 - **AI-TURN-4.** `ASSISTANT_OVERALL_DEADLINE_S` bounds the model-and-tool loop only;
   saving a finished turn runs outside it, at most once. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant`, `reservation_assistant_stream`) \
@@ -1776,7 +1778,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   `pending_apply` (AI-TURN-3). The stored message and the returned `answer` are the same
   text, and the next turn replays it (issue #2265). \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_closing_incomplete_text`, `INCOMPLETE_UNKNOWN_ACTIONS_HEADER`, `INCOMPLETE_UNKNOWN_ACTION_LINE`); `services/ai-orchestrator/app/services/tools.py` (`WRITE_SUBJECTS`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_closing_text_lists_landed_and_unknown_actions_apart`, `test_closing_text_names_an_unknown_action_whose_iteration_is_stored`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_turn_that_fails_after_a_write_nobody_confirmed_is_kept`, `test_the_same_tool_landed_once_and_unknown_once_is_under_each_heading_once`, `test_two_cancelled_writes_of_one_tool_are_two_lines`)
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_closing_text_lists_landed_and_unknown_actions_apart`, `test_closing_text_names_an_unknown_action_whose_iteration_is_stored`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_turn_that_fails_after_a_write_nobody_confirmed_is_kept`, `test_the_same_tool_landed_once_and_unknown_once_is_under_each_heading_once`, `test_two_cancelled_writes_of_one_tool_are_two_lines`, `test_two_unknown_writes_are_listed_in_the_order_they_were_asked_for`)
 - **AI-STREAM-1.** The streaming route does the token, provider, quota, conversation, and
   seed checks before the stream opens, so their failures are ordinary HTTP statuses. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant_stream`) \
@@ -3307,7 +3309,10 @@ integration, browser, and evaluation suites were read, not run. `test_vllm_live.
 
 ### Open defects
 
-None at this commit. (#1039 is resolved by AI-CONV-13; #1202 by AI-UPLOAD-19 to
+- Issue #2470: of two dry runs asked for in one reply that both land, the confirmation
+  dialog opens for the one inventory answered last, which can be the first (AI-TURN-3).
+
+(#1039 is resolved by AI-CONV-13; #1202 by AI-UPLOAD-19 to
 AI-UPLOAD-25; #1279 by AI-UPLOAD-8; #1280 by AI-TURN-9; #1409 by AI-UPLOAD-26 to
 AI-UPLOAD-28; #1648 by AI-UPLOAD-9 and AI-UPLOAD-18; #1741 by AI-UPLOAD-29.)
 
