@@ -9,7 +9,13 @@ export interface TransferItem {
 interface TransferListProps {
   availableItems: TransferItem[];
   assignedItems: TransferItem[];
-  onAssign: (ids: string[]) => void;
+  /**
+   * Sends an add and answers whether it was taken. The ticks it was sent with go
+   * only when it was (issue #2333); a refused one leaves them, so the page can take
+   * what can no longer be added from `availableItems` and the rest is sent again
+   * with one press. The page reports the refusal itself.
+   */
+  onAssign: (ids: string[]) => Promise<boolean>;
   onUnassign: (ids: string[]) => void;
   availableLabel?: string;
   assignedLabel?: string;
@@ -34,6 +40,7 @@ function usePane(items: TransferItem[]) {
   const [search, setSearch] = useState("");
   const [ticks, setTicks] = useState<ReadonlySet<string>>(NO_TICKS);
   const [dropped, setDropped] = useState(0);
+  const [sending, setSending] = useState(false);
 
   const listed = useMemo(() => {
     const q = search.toLowerCase();
@@ -72,7 +79,25 @@ function usePane(items: TransferItem[]) {
     setDropped(0);
   };
 
-  return { search, setSearch, listed, ticked, dropped, toggle, move };
+  /** A move whose ticks go only once `send` answers that it was taken (issue #2333). */
+  const moveOnceTaken = async (send: (ids: string[]) => Promise<boolean>) => {
+    if (ticked.size === 0 || sending) return;
+    const sent = new Set(ticked);
+    setDropped(0);
+    setSending(true);
+    try {
+      if (await send([...sent])) {
+        // Only what was sent: a tick set meanwhile was not part of the move.
+        setTicks((now) => new Set([...now].filter((id) => !sent.has(id))));
+        // An item the move took may have left the list before the answer: it was moved, not unticked.
+        setDropped(0);
+      }
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return { search, setSearch, listed, ticked, dropped, sending, toggle, move, moveOnceTaken };
 }
 
 /** What a move button shows: how many items it moves, once there are any. */
@@ -165,8 +190,8 @@ export function TransferList({
       {/* Center buttons */}
       <div className="flex flex-col justify-center gap-2">
         <button
-          onClick={() => available.move(onAssign)}
-          disabled={available.ticked.size === 0}
+          onClick={() => void available.moveOnceTaken(onAssign)}
+          disabled={available.ticked.size === 0 || available.sending}
           className={MOVE_BUTTON_CLASS}
           title={`Move ${available.ticked.size} to ${assignedLabel.toLowerCase()}`}
         >
@@ -174,7 +199,7 @@ export function TransferList({
         </button>
         <button
           onClick={() => assigned.move(onUnassign)}
-          disabled={assigned.ticked.size === 0}
+          disabled={assigned.ticked.size === 0 || available.sending}
           className={MOVE_BUTTON_CLASS}
           title={`Move ${assigned.ticked.size} to ${availableLabel.toLowerCase()}`}
         >
