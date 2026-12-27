@@ -27,7 +27,6 @@ vi.mock("@/api/userProfile", () => ({
   patchPreferences: vi.fn(() =>
     Promise.resolve({ user_id: "u", saved_filters: {}, page_sizes: {}, extras: {}, updated_at: "" }),
   ),
-  resetPreferences: vi.fn(),
 }));
 
 const { toastSuccess, toastError } = vi.hoisted(() => ({

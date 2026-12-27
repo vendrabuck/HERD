@@ -29,7 +29,6 @@ vi.mock("@/api/userProfile", () => ({
     extras: {},
     updated_at: "",
   }),
-  resetPreferences: vi.fn(),
 }));
 vi.mock("@/api/bulk", () => ({ exportTopologies: vi.fn(), importTopologies: vi.fn() }));
 

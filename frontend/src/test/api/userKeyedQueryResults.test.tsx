@@ -8,7 +8,7 @@ import { createQueryClient } from "@/lib/createQueryClient";
 import { useDevice, useDevicesByIds, usePaginatedDevices } from "@/api/inventory";
 import { usePorts } from "@/api/ports";
 import { useDeviceConfigVersion } from "@/api/deviceConfig";
-import { useTopology, useTopologyVersion } from "@/api/topologies";
+import { useTopology } from "@/api/topologies";
 import { useTopologyTemplate } from "@/api/topologyTemplates";
 import { useReservationFork } from "@/api/reservations";
 import { server } from "../mocks/server";
@@ -109,14 +109,6 @@ const ROWS: Row[] = [
     url: "/api/cabling/topologies/t1",
     body: (o) => ({ id: "t1", name: "t", canvas_data: canvas(o) }),
     use: () => useTopology("t1"),
-    pick: attrsOf,
-  },
-  {
-    name: "topology version canvas element attrs",
-    method: "get",
-    url: "/api/cabling/topologies/t1/versions/v1",
-    body: (o) => ({ id: "v1", topology_id: "t1", canvas_data: canvas(o) }),
-    use: () => useTopologyVersion("t1", "v1"),
     pick: attrsOf,
   },
   {

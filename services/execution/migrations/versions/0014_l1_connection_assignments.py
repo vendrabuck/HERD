@@ -38,9 +38,8 @@ from alembic import op
 # Frozen copy of the backfill logic from app/services/l1_assignment_service.py at
 # the time of this revision. Migrations are historical snapshots and must not
 # import live application code: a later rename or refactor of the service module
-# would break `alembic upgrade` for deployments still below this revision. The
-# live module keeps its own copy for unit tests and runtime reuse; the two are
-# intentionally duplicated, not shared.
+# would break `alembic upgrade` for deployments still below this revision. This is
+# the only copy: the unit tests load it from this file.
 def _canonical_port_pair(port_a, port_b):
     a, b = str(port_a), str(port_b)
     return (a, b) if a <= b else (b, a)
