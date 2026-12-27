@@ -194,9 +194,10 @@ async function streamReservationAssistant(
 async function streamSetupError(resp: Response): Promise<AssistantStreamError> {
   let detail: string | undefined;
   try {
-    // The same normalizer as the axios paths (issue #1314): a 422 list
-    // becomes its readable text, any other non-string shape stays undefined,
-    // except the daily quota's object, which reads as its sentence (#2338).
+    // The same normalizer as the axios paths (issue #1314): a non-blank string
+    // or a validation list becomes its readable text. For any other detail, a
+    // 429 gets the daily limit's sentence (#2338); every other status leaves
+    // it undefined.
     const raw: unknown = (await resp.json())?.detail;
     detail = (resp.status === 429 ? dailyAiLimitText(raw) : detailText(raw, "")) || undefined;
   } catch {

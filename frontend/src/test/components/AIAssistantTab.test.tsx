@@ -540,7 +540,8 @@ describe("AIAssistantTab (streaming chat)", () => {
     // Every branch of the status map, plus statuses it does not name: a 413 (the
     // gateway's body cap; the 4000-character input never reaches it) and a 500.
     const resetAt = "2030-01-08T00:00:00+00:00";
-    const cases: Array<{ status: number; body: Record<string, unknown>; text: string }> = [
+    // A string body is sent as it is, not as JSON: a gateway's empty or HTML answer.
+    const cases: Array<{ status: number; body: Record<string, unknown> | string; text: string }> = [
       { status: 503, body: { detail: "AI orchestrator is not configured" }, text: "AI orchestrator is not configured" },
       {
         status: 503,
@@ -561,6 +562,8 @@ describe("AIAssistantTab (streaming chat)", () => {
       { status: 404, body: { detail: "Reservation not found" }, text: "Reservation not found" },
       { status: 429, body: { detail: "Daily AI token quota reached" }, text: "Daily AI token quota reached" },
       { status: 429, body: {}, text: "Daily AI limit reached" },
+      { status: 429, body: "", text: "Daily AI limit reached" },
+      { status: 429, body: "<html><h1>429 Too Many Requests</h1></html>", text: "Daily AI limit reached" },
       { status: 422, body: { detail: "question is too long" }, text: "question is too long" },
       { status: 422, body: {}, text: "Question was rejected" },
       { status: 504, body: { detail: "upstream" }, text: "Assistant timed out; try again" },
@@ -571,7 +574,13 @@ describe("AIAssistantTab (streaming chat)", () => {
     ];
     for (const { status, body, text } of cases) {
       toastError.mockClear();
-      server.use(http.post(STREAM_URL, () => HttpResponse.json(body, { status })));
+      server.use(
+        http.post(STREAM_URL, () =>
+          typeof body === "string"
+            ? new HttpResponse(body, { status, headers: { "Content-Type": "text/html" } })
+            : HttpResponse.json(body, { status }),
+        ),
+      );
       const view = renderWithProviders(<ChatHarness />);
       ask("anything");
       await waitFor(() => expect(toastError).toHaveBeenCalledWith(text));
