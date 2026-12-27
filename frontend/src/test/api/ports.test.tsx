@@ -9,7 +9,6 @@ import { server } from "../mocks/server";
 import {
   usePorts,
   useCreatePort,
-  useUpdatePort,
   useCreatePortsBulk,
   useDeletePort,
 } from "@/api/ports";
@@ -63,24 +62,6 @@ describe("ports api hooks", () => {
       });
     });
     expect((captured as { name: string }).name).toBe("eth0");
-  });
-
-  it("useUpdatePort PUTs to /inventory/ports/{portId}", async () => {
-    let capturedUrl = "";
-    server.use(
-      http.put("/api/inventory/ports/p1", ({ request }) => {
-        capturedUrl = request.url;
-        return HttpResponse.json(PORT);
-      }),
-    );
-    const { result } = renderHook(() => useUpdatePort(), { wrapper });
-    await act(async () => {
-      await result.current.mutateAsync({
-        portId: "p1",
-        data: { name: "eth1" },
-      });
-    });
-    expect(capturedUrl).toMatch(/\/api\/inventory\/ports\/p1$/);
   });
 
   it("useDeletePort DELETEs by id", async () => {

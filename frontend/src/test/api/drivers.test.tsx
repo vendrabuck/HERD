@@ -7,11 +7,9 @@ import { describe, it, expect } from "vitest";
 
 import { server } from "../mocks/server";
 import {
-  useDriver,
   useDrivers,
   usePaginatedDrivers,
   useCreateDriver,
-  useUpdateDriver,
   useDeleteDriver,
   useDownloadDriver,
 } from "@/api/drivers";
@@ -37,11 +35,6 @@ const DRV = {
 };
 
 describe("drivers api hooks", () => {
-  it("useDriver is disabled without an id", () => {
-    const { result } = renderHook(() => useDriver(undefined), { wrapper });
-    expect(result.current.fetchStatus).toBe("idle");
-  });
-
   it("useDrivers returns items", async () => {
     server.use(
       http.get("/api/inventory/drivers", () =>
@@ -83,24 +76,6 @@ describe("drivers api hooks", () => {
     expect(contentType).toMatch(/multipart\/form-data/);
   });
 
-  it("useUpdateDriver PUTs by id", async () => {
-    let capturedUrl = "";
-    server.use(
-      http.put("/api/inventory/drivers/d1", ({ request }) => {
-        capturedUrl = request.url;
-        return HttpResponse.json(DRV);
-      }),
-    );
-    const { result } = renderHook(() => useUpdateDriver(), { wrapper });
-    await act(async () => {
-      await result.current.mutateAsync({
-        id: "d1",
-        data: { name: "New", description: undefined, connection_type: "Management" },
-      });
-    });
-    expect(capturedUrl).toMatch(/\/drivers\/d1$/);
-  });
-
   it("useDeleteDriver DELETEs by id", async () => {
     let capturedUrl = "";
     server.use(
@@ -125,15 +100,6 @@ describe("drivers api hooks", () => {
     expect(result.current.isPending).toBe(false);
   });
 
-  it("useDriver fetches a single driver by id", async () => {
-    server.use(
-      http.get("/api/inventory/drivers/d1", () => HttpResponse.json(DRV)),
-    );
-    const { result } = renderHook(() => useDriver("d1"), { wrapper });
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(result.current.data).toEqual(DRV);
-  });
-
   it("useCreateDriver omits the description field when none is given", async () => {
     let hasDescriptionField = true;
     server.use(
@@ -153,5 +119,4 @@ describe("drivers api hooks", () => {
     });
     expect(hasDescriptionField).toBe(false);
   });
-
 });

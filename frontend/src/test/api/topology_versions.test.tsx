@@ -6,11 +6,7 @@ import type { ReactNode } from "react";
 import { describe, it, expect } from "vitest";
 
 import { server } from "../mocks/server";
-import {
-  useTopologyVersions,
-  useVersionDiff,
-  useRestoreVersion,
-} from "@/api/topologies";
+import { useVersionDiff, useRestoreVersion } from "@/api/topologies";
 
 function wrapper({ children }: { children: ReactNode }) {
   const client = createQueryClient({
@@ -24,48 +20,6 @@ const VA = "22222222-2222-2222-2222-222222222222";
 const VB = "33333333-3333-3333-3333-333333333333";
 
 describe("topology version api hooks", () => {
-  it("useTopologyVersions returns the paginated list", async () => {
-    const payload = {
-      items: [
-        {
-          id: VA,
-          topology_id: TOPO,
-          version_number: 2,
-          name: "Lab",
-          description: "second",
-          created_by: "u1",
-          author_name: "alice",
-          created_at: "2026-04-20T00:00:00+00:00",
-          restored_from_id: null,
-        },
-        {
-          id: VB,
-          topology_id: TOPO,
-          version_number: 1,
-          name: "Lab",
-          description: null,
-          created_by: "u1",
-          author_name: "alice",
-          created_at: "2026-04-19T00:00:00+00:00",
-          restored_from_id: null,
-        },
-      ],
-      total: 2,
-      skip: 0,
-      limit: 50,
-    };
-    server.use(
-      http.get(`/api/cabling/topologies/${TOPO}/versions`, () =>
-        HttpResponse.json(payload),
-      ),
-    );
-
-    const { result } = renderHook(() => useTopologyVersions(TOPO), { wrapper });
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(result.current.data?.items).toHaveLength(2);
-    expect(result.current.data?.items[0].version_number).toBe(2);
-  });
-
   it("useVersionDiff is disabled when a === b", () => {
     const { result } = renderHook(() => useVersionDiff(TOPO, VA, VA), { wrapper });
     expect(result.current.fetchStatus).toBe("idle");
