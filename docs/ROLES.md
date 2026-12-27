@@ -2087,7 +2087,8 @@ Content-Type: application/json
 
 For callers with no acting user to forward: cabling's Layer 3 routing-intent validation pass
 (issue #34), which needs each L3-carrying switch node's `connection_type`; cabling's reads of
-the names and types of the devices at the ends of a cable; execution's names of the switches
+the names and types of the devices at the ends of a cable, and of the names a topology
+export writes; execution's names of the switches
 in a wiring status; and execution's health scheduler, which reads the poll interval of a
 device its list does not have yet. Deliberately thinner than the public `/devices/batch`: only
 id, name, connection_type, status, and `resolved_poll_interval_seconds`, no field_data,
@@ -2437,7 +2438,7 @@ Every route of every service is in the table, with three exceptions: the per-ser
 | `/api/cabling/topologies` | POST | yes | yes | yes |
 | `/api/cabling/topologies/{id}` | PUT | creator | yes | yes |
 | `/api/cabling/topologies/{id}` | DELETE | creator | yes | yes |
-| `/api/cabling/topologies/export` | GET | yes | yes | yes |
+| `/api/cabling/topologies/export` | GET | yes; a device they may not see keeps the name saved with the topology | yes | yes |
 | `/api/cabling/topologies/import` | POST | create yes; update creator, per row; filtered to visible devices | yes | yes |
 | `/api/cabling/topologies/{id}/clone` | POST | yes | yes | yes |
 | `/api/cabling/topologies/{id}/versions` | GET | yes | yes | yes |

@@ -1218,10 +1218,14 @@ async def test_bulk_export_handler_json_and_csv():
         ],
         "edges": [{"id": "e1", "source": "n1", "target": "n2", "data": {"layer": "L1"}}],
     }
+    # Inventory has neither device, so the file holds the stored names (TOPO-BULK-26).
+    names = patch("app.services.bulk_service.fetch_device_names", new=AsyncMock(return_value={}))
     async with TestSession() as db:
         await _make_topology(db, name="Lab", canvas=canvas)
-        json_resp = await export_topologies(format="json", db=db, _=_payload())
-        csv_resp = await export_topologies(format="csv", db=db, _=_payload())
+        args = {"db": db, "payload": _payload(), "authorization": None}
+        with names:
+            json_resp = await export_topologies(format="json", **args)
+            csv_resp = await export_topologies(format="csv", **args)
     assert json_resp.media_type == "application/json"
     assert b"sw-a" in json_resp.body
     assert json_resp.headers["Content-Disposition"].endswith('.json"')
@@ -1441,7 +1445,7 @@ def test_records_to_csv_null_canvas_emits_header_only():
     from app.services.bulk_service import TOPOLOGY_CSV_COLUMNS, records_to_csv
 
     topo = Topology(name="Empty Lab", created_by=USER_ID, canvas_data=None)
-    out = records_to_csv([topo])
+    out = records_to_csv([topo], {})
 
     lines = out.splitlines()
     # Exactly the header row, no edge rows.

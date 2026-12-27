@@ -8,11 +8,12 @@ and the existing validator rejecting an unreachable edge on import.
 None of these tests are about device visibility (issue #908; see
 test_visibility_oracle.py for that). The autouse `_unfiltered_visibility`
 fixture below pins `resolve_caller_visibility` to always return None (the
-admin, no-filter outcome), which is exactly this suite's pre-#908 behavior and
-keeps every existing assertion here about ownership, reservation locks, and
-validation unaffected by the new gate. The ASGI test client below sends no
-Authorization header, which a real non-admin request always would; the mock
-stands in for that header's absence.
+admin, no-filter outcome), and the names an export reads from inventory to none
+(test_bulk_export_names.py is about those), so it writes the stored ones. That is
+exactly this suite's pre-#908 behavior and keeps every existing assertion here about
+ownership, reservation locks, and validation unaffected by the new gate. The ASGI test
+client below sends no Authorization header, which a real non-admin request always would;
+the mock stands in for that header's absence.
 """
 
 import asyncio
@@ -94,10 +95,12 @@ async def setup_db():
 def _unfiltered_visibility():
     """Every test in this file predates issue #908 and is not about
     visibility; pin the new per-request lookup to the no-filter outcome so
-    this suite keeps testing what it always tested. See module docstring."""
-    with patch(
-        "app.services.bulk_service.resolve_caller_visibility",
-        new=AsyncMock(return_value=None),
+    this suite keeps testing what it always tested. The same goes for the device
+    names an export reads (issue #2442). See module docstring."""
+    service = "app.services.bulk_service"
+    with (
+        patch(f"{service}.resolve_caller_visibility", new=AsyncMock(return_value=None)),
+        patch(f"{service}.fetch_device_names", new=AsyncMock(return_value={})),
     ):
         yield
 
@@ -2267,29 +2270,35 @@ async def test_the_import_never_takes_the_default_executor(user_client):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fmt", ["csv", "json"])
 async def test_an_export_is_rendered_off_the_loop(admin_client, monkeypatch, fmt):
-    """The body is the one the renderer gives, built on a thread that is not the
-    loop's. Mutation-checked: calling `render_export` directly in the route fails
-    this."""
+    """The body is the one the renderer gives, and both the read of the canvases
+    (`read_export`: the shape check and the devices to name) and the render run on a
+    thread that is not the loop's. Mutation-checked: calling either directly in the route
+    fails this."""
     from app.routes import bulk as bulk_router
 
     await _seed_topology("lab", ADMIN_ID, _canvas_with_ids())
     expected = await admin_client.get("/topologies/export", params={"format": fmt})
     assert expected.status_code == 200
     loop_thread = threading.get_ident()
-    render_threads: list[int] = []
-    real = bulk_router.render_export
+    ran: list[tuple[str, bool]] = []
 
-    def recording(*args):
-        render_threads.append(threading.get_ident())
-        return real(*args)
+    def record(step: str) -> None:
+        real = getattr(bulk_router, step)
 
-    monkeypatch.setattr(bulk_router, "render_export", recording)
+        def recording(*args):
+            ran.append((step, threading.get_ident() == loop_thread))
+            return real(*args)
+
+        monkeypatch.setattr(bulk_router, step, recording)
+
+    record("read_export")
+    record("render_export")
     resp = await admin_client.get("/topologies/export", params={"format": fmt})
     assert resp.status_code == 200
     assert resp.content == expected.content
     assert resp.headers["content-type"] == expected.headers["content-type"]
     assert resp.headers["content-disposition"] == expected.headers["content-disposition"]
-    assert render_threads and render_threads[0] != loop_thread
+    assert ran == [("read_export", False), ("render_export", False)]
     assert "lab" in resp.text
 
 
@@ -3109,3 +3118,87 @@ async def test_a_row_replaces_a_stored_canvas_no_export_could_hold(fmt):
     assert (row["action"], row["reason"]) == ("update", None)
     after = (await lab.stored(TestSessionLocal))[own]
     assert _device_names(after["canvas_data"]) == ["led", "led "]
+
+
+# A row that says nothing of the canvas changes no stored canvas (issue #2443) -------------
+
+NO_CANVAS_REASON = (
+    "the row has no canvas, so it does not say what the topology holds; add the canvas, which "
+    'an export writes, or write an empty one, {"nodes": [], "edges": []}, to empty the topology'
+)
+_EMPTY = {"nodes": [], "edges": []}
+_NO_CANVAS_ROWS = {
+    "absent": {},
+    "null": {"canvas": None},
+    "under_another_key": {"canvas_data": lab.pair_canvas("led", "sw-b")},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("by", ["id", "name"])
+@pytest.mark.parametrize("kind", sorted(_NO_CANVAS_ROWS))
+async def test_a_row_with_no_canvas_never_updates_a_topology(kind, by, dry_run):
+    """Its row is rejected, whichever way it names the topology, and nothing stored
+    changes. The row after it, which has a canvas, is still written, so the import ran."""
+    await lab.cable_every_pair(TestSessionLocal)
+    own = await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    other = await lab.store(TestSessionLocal, "Other", lab.ONE, lab.pair_canvas("sw-a", "led"))
+    before = await lab.stored(TestSessionLocal)
+    row = {"name": "Lab", **({"id": own} if by == "id" else {}), **_NO_CANVAS_ROWS[kind]}
+    changed = {"id": other, "name": "Other", "canvas": lab.pair_canvas("led", "sw-b")}
+    async with _client_as("one") as client:
+        rows = await lab.import_file(client, [row, changed], "json", dry_run)
+    assert [(r["action"], r["identity"], r["reason"]) for r in rows] == [
+        ("reject", "Lab", NO_CANVAS_REASON),
+        ("update", "Other", None),
+    ]
+    after = await lab.stored(TestSessionLocal)
+    assert after[own] == before[own]
+    assert (after[other] == before[other]) == dry_run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("fields", [*_NO_CANVAS_ROWS.values(), {"canvas": _EMPTY}])
+async def test_a_row_with_no_canvas_still_creates_an_empty_topology(fields, dry_run):
+    kept = await lab.store(TestSessionLocal, "Other", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    before = await lab.stored(TestSessionLocal)
+    async with _client_as("one") as client:
+        [row] = await lab.import_file(client, [{"name": "Lab", **fields}], "json", dry_run)
+    assert (row["action"], row["reason"]) == ("create", None)
+    after = await lab.stored(TestSessionLocal)
+    assert after.pop(kept) == before[kept]
+    assert [(t["name"], t["canvas_data"], len(t["versions"])) for t in after.values()] == (
+        [] if dry_run else [("Lab", _EMPTY, 1)]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("canvas", [_EMPTY, {}], ids=["empty_lists", "empty_object"])
+async def test_an_empty_canvas_that_the_file_writes_out_empties_the_topology(canvas, dry_run):
+    own = await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    before = await lab.stored(TestSessionLocal)
+    async with _client_as("one") as client:
+        item = {"id": own, "name": "Lab", "canvas": canvas}
+        [row] = await lab.import_file(client, [item], "json", dry_run)
+    assert (row["action"], row["reason"]) == ("update", None)
+    after = await lab.stored(TestSessionLocal)
+    if dry_run:
+        assert after == before
+    else:
+        assert after[own]["canvas_data"] == _EMPTY
+        assert [v["canvas_data"] for v in after[own]["versions"]] == [
+            lab.pair_canvas("sw-a", "sw-b"),
+            _EMPTY,
+        ]
+
+
+@pytest.mark.asyncio
+async def test_a_row_with_no_canvas_for_another_users_topology_is_refused_as_not_theirs():
+    """Whose topology it is comes first, as for a row that has a canvas."""
+    theirs = await lab.store(TestSessionLocal, "Lab", lab.TWO, lab.pair_canvas("sw-a", "sw-b"))
+    async with _client_as("one") as client:
+        [row] = await lab.import_file(client, [{"id": theirs, "name": "Lab"}], "json", False)
+    assert (row["action"], row["reason"]) == ("reject", NOT_OWNED_REASON)

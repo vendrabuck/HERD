@@ -142,6 +142,14 @@ class _Acting:
 
 
 @pytest.fixture
+def inventory_without_the_devices():
+    """An export asks inventory what its devices are called now (TOPO-BULK-26, see
+    test_bulk_export_names.py): it has none of them here, so their stored names stand."""
+    with patch("app.routes.bulk.current_device_names", new=AsyncMock(return_value={})):
+        yield
+
+
+@pytest.fixture
 async def client():
     app.dependency_overrides[get_current_user_payload] = lambda: PAYLOADS[_Acting.user]
     app.dependency_overrides[get_db] = _override_get_db
@@ -519,6 +527,7 @@ async def test_a_resolved_device_id_that_is_not_a_uuid_refuses_the_import(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("inventory_without_the_devices")
 @pytest.mark.parametrize("fmt", ["json", "csv"])
 @pytest.mark.parametrize("kind", list(BAD_STORED))
 async def test_the_export_leaves_out_a_bad_stored_canvas_and_exports_the_rest(client, fmt, kind):
@@ -541,6 +550,7 @@ async def test_the_export_leaves_out_a_bad_stored_canvas_and_exports_the_rest(cl
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("inventory_without_the_devices")
 async def test_an_export_with_nothing_bad_skips_nothing(client):
     await _seed_topology("lab", USER_B, _good_canvas())
     resp = await client.get("/topologies/export", params={"format": "json"})
@@ -1101,6 +1111,7 @@ def _long_edge_id_canvas() -> dict:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("inventory_without_the_devices")
 async def test_a_stored_long_edge_id_is_read_and_refused_only_where_it_is_written(client):
     """The edge id bound is the width of the fork's wiring column: a stored
     topology or template canvas with a longer id is read, exported, and replaced as

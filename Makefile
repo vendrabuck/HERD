@@ -1999,7 +1999,7 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
 	[ "$$sig" = 0 ]
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (eighty-one today,
+# Postgres-live suites: every services/*/tests/*_live_pg.py (eighty-two today,
 # in auth, common, cabling, execution, reservations, inventory, secrets, integration,
 # notifications, and user-profile), each run from its own service directory. They prove what the
 # SQLite engine every unit suite uses cannot: advisory locks, row locks and SKIP
@@ -2123,7 +2123,8 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 # row) writes nothing to the gate's execution schema: each test creates a scratch schema
 # of its own, builds the tables there from the models, and drops it after. So does the
 # execution suite for the one apply of each live reservation's wiring after an upgrade
-# (WIRE-LEDGER-22, WIRE-LAG-5).
+# (WIRE-LEDGER-22, WIRE-LAG-5), and the one for an exception from one reservation's L2
+# retry apply (WIRE-RETRY-26).
 # The common suite added for issue #1348 (migration chain versus model parity)
 # writes nothing to the gate's database: for each service with an Alembic chain
 # it creates two databases of its own on the same server
@@ -2235,6 +2236,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_owed_removal_survives_a_moved_join_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_refused_join_leaves_the_batch_going_live_pg.py -v -p no:randomly) && \
+	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_raised_apply_leaves_the_batch_going_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_l2_steps_act_on_every_row_of_a_port_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \

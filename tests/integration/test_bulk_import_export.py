@@ -594,6 +594,73 @@ async def test_topologies_of_one_name_exported_and_imported_back_keep_their_canv
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_an_export_after_device_renames_imported_back_changes_nothing(
+    admin_client, fresh_devices, fmt
+):
+    """Issue #2442 through the gateway: a topology of two cabled devices is saved, one of
+    them is renamed, and then its old name is given to a third device. After each rename
+    the export names the devices as they are called now, and imported back, a dry run
+    first, it changes no canvas, revision, or version."""
+    a, b, third = await fresh_devices(3)
+    ends = {"device_a_id": a["id"], "port_a": "eth1", "device_b_id": b["id"], "port_b": "eth1"}
+    cable = await admin_client.post("/cabling/connections", json=ends)
+    assert cable.status_code == 201, cable.text
+    name = f"int-bulk-renamed-{uuid.uuid4().hex[:8]}"
+    created = await admin_client.post("/cabling/topologies", json={"name": name})
+    assert created.status_code == 201, created.text
+    tid = created.json()["id"]
+
+    async def rename(device: dict, new: str) -> None:
+        resp = await admin_client.put(f"/inventory/devices/{device['id']}", json={"name": new})
+        assert resp.status_code == 200, resp.text
+
+    async def stored() -> tuple:
+        detail = await admin_client.get(f"/cabling/topologies/{tid}")
+        versions = await admin_client.get(f"/cabling/topologies/{tid}/versions")
+        assert (detail.status_code, versions.status_code) == (200, 200)
+        return detail.json(), versions.json()
+
+    def device_names(body: bytes) -> list[str]:
+        if fmt == "json":
+            [item] = json.loads(body)["items"]
+            return [n["data"]["device"]["name"] for n in item["canvas"]["nodes"]]
+        [line] = csv.DictReader(io.StringIO(body.decode(), newline=""))
+        return [line["source_device"], line["target_device"]]
+
+    try:
+        data = {"layer": "L1", "source_port_name": "eth1", "target_port_name": "eth1"}
+        canvas = {
+            "nodes": [
+                {"id": n, "data": {"device": {"id": device["id"], "name": device["name"]}}}
+                for n, device in (("n1", a), ("n2", b))
+            ],
+            "edges": [{"id": "e1", "source": "n1", "target": "n2", "data": data}],
+        }
+        saved = await admin_client.put(f"/cabling/topologies/{tid}", json={"canvas_data": canvas})
+        assert saved.status_code == 200, saved.text
+        before = await stored()
+        renamed = a["name"] + "-renamed"
+        for device, new in ((a, renamed), (third, a["name"])):
+            await rename(device, new)
+            export = await admin_client.get("/cabling/topologies/export", params={"format": fmt})
+            body = _file_of(export, fmt, {name})
+            assert device_names(body) == [renamed, b["name"]]
+            for dry_run in ("true", "false"):
+                resp = await admin_client.post(
+                    "/cabling/topologies/import",
+                    params={"format": fmt, "dry_run": dry_run},
+                    files={"file": (f"t.{fmt}", io.BytesIO(body), "text/plain")},
+                )
+                assert resp.status_code == 200, resp.text
+                rows = [(r["action"], r["identity"], r["reason"]) for r in resp.json()["rows"]]
+                assert rows == [("update", name, None)]
+                assert await stored() == before
+    finally:
+        await delete_topology_checked(admin_client, tid)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("dry_run", ["true", "false"])
 @pytest.mark.parametrize("fragment", ["deep", "long_int"])
 async def test_topology_import_the_parser_refuses_is_a_fixed_422_for_a_non_admin(
@@ -688,6 +755,52 @@ async def test_topology_import_item_that_is_not_an_object_is_a_rejected_row_for_
         raise
     finally:
         await _delete_topologies_named(user_client, name, failure)
+
+
+@pytest.mark.asyncio
+async def test_a_topology_row_with_no_canvas_leaves_the_topology_as_it_was(
+    user_client, fresh_device
+):
+    """Issue #2443 through the gateway: a row with a topology's id and no canvas is
+    rejected, in the dry run and in the commit, and the stored topology and its versions
+    are what they were."""
+    name = f"int-bulk-no-canvas-{uuid.uuid4().hex[:8]}"
+    created = await user_client.post("/cabling/topologies", json={"name": name})
+    assert created.status_code == 201, created.text
+    tid = created.json()["id"]
+    try:
+        device = {"id": fresh_device["id"], "name": fresh_device["name"]}
+        canvas = {"nodes": [{"id": "n1", "data": {"device": device}}], "edges": []}
+        saved = await user_client.put(f"/cabling/topologies/{tid}", json={"canvas_data": canvas})
+        assert saved.status_code == 200, saved.text
+
+        async def stored() -> tuple:
+            detail = await user_client.get(f"/cabling/topologies/{tid}")
+            versions = await user_client.get(f"/cabling/topologies/{tid}/versions")
+            assert (detail.status_code, versions.status_code) == (200, 200)
+            return detail.json(), versions.json()
+
+        before = await stored()
+        assert len(before[0]["canvas_data"]["nodes"]) == 1
+        for dry_run in ("true", "false"):
+            resp = await user_client.post(
+                "/cabling/topologies/import",
+                params={"format": "json", "dry_run": dry_run},
+                files={
+                    "file": (
+                        "t.json",
+                        io.BytesIO(json.dumps([{"id": tid, "name": name}]).encode()),
+                        "application/json",
+                    )
+                },
+            )
+            assert resp.status_code == 200, resp.text
+            [row] = resp.json()["rows"]
+            assert (row["action"], row["identity"]) == ("reject", name)
+            assert row["reason"].startswith("the row has no canvas")
+            assert await stored() == before
+    finally:
+        await delete_topology_checked(user_client, tid)
 
 
 @pytest.mark.asyncio
