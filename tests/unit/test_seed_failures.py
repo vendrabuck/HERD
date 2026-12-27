@@ -1031,6 +1031,7 @@ def test_boundary_refuses_mirrors_the_route_rule():
     [
         ("absent", cabling.CREATED),
         ("listed the other way round", cabling.EXISTED),
+        ("listed, and a port carries another cable too", cabling.EXISTED),
         ("a port carries another cable", cabling.PORT_IN_USE),
         ("devices in groups sharing none", cabling.NO_SHARED_GROUP),
     ],
@@ -1040,6 +1041,9 @@ def test_ensure_connection_sends_only_what_the_boundary_allows_on_free_ports(set
     a, b = stack._id(), stack._id()
     if setup == "listed the other way round":
         stack.connections.append({"id": stack._id(), **_row(b, "eth2", a, "eth1")})
+    elif setup == "listed, and a port carries another cable too":
+        stack.connections.append({"id": stack._id(), **_row(a, "eth1", b, "eth2")})
+        stack.connections.append({"id": stack._id(), **_row(b, "eth2", stack._id(), "eth9")})
     elif setup == "a port carries another cable":
         stack.connections.append({"id": stack._id(), **_row(b, "eth2", stack._id(), "eth9")})
     elif setup == "devices in groups sharing none":
@@ -1262,14 +1266,15 @@ def _delete_between_pages(stack: FakeStack, *deletes: tuple[str | None, dict]) -
     """For each (device id or None, connection) pair, the connection is deleted right
     before the first later page of that device's listing (None: of every connection) is
     answered, so each later row of the listing moves up by one, as on the real route."""
-    pending = dict(deletes)
+    pending = list(deletes)
 
     def delete_first(request: httpx.Request) -> None:
         if request.method == "GET" and request.url.path == CONNECTIONS_PATH:
             if int(request.url.params["skip"]) > 0:
-                gone = pending.pop(request.url.params.get("device_id"), None)
-                if gone is not None:
-                    stack.connections.remove(gone)
+                device = request.url.params.get("device_id")
+                for due in [d for d in pending if d[0] == device]:
+                    pending.remove(due)
+                    stack.connections.remove(due[1])
 
     stack.on_request = delete_first
 
@@ -1359,7 +1364,7 @@ def test_a_rerun_whose_walk_misses_a_cable_neither_sends_nor_reports_it(shared, 
 
 
 def test_only_a_missing_row_s_devices_are_read_and_each_once():
-    """None on an empty stack or for a complete fabric; for missing rows one listing for
+    """None on an empty stack or for a fabric with no missing row; for missing rows one listing for
     each of their devices, shared by the two fabrics."""
     stack = FakeStack()
     a, b, l1, l2 = (stack._id() for _ in range(4))
@@ -1402,6 +1407,25 @@ def test_every_run_warns_once_of_planned_cables_listed_more_than_once(runs, monk
         assert stack.connections == before
 
 
+def test_copies_only_the_l2_fabric_s_reads_found_are_counted(runs, monkeypatch):
+    """The walk misses both copies of an L2 cable (two others are deleted between its
+    first two pages), so only the L2 fabric's own reads list them. The L1 fabric has no
+    missing row and reads no device."""
+    stack = _seeded(runs)
+    cable = _cable(stack, shared=True, fabric="L2")
+    stack.connections.remove(cable)
+    stack.connections[3:3] = [cable, {**cable, "id": stack._id()}]
+    gone = stack.connections[:2]
+    expected = stack.connections[2:]
+    _delete_between_pages(stack, *((None, c) for c in gone))
+    code, out, err = _main(stack, monkeypatch)
+    assert (code, err) == (0, "")
+    assert [line for line in out.splitlines() if "WARNING" in line] == [
+        f"  WARNING: 1 planned connection(s) listed more than once; {cabling.COPIES_KEPT}"
+    ]
+    assert stack.connections == expected
+
+
 @pytest.mark.parametrize("missed", ["the cable itself", "another cable on its port"])
 def test_ensure_connection_sends_nothing_when_its_first_look_missed_a_cable(missed):
     """A lab's single cable between two devices of more than a page (3) of cables. The
@@ -1435,7 +1459,7 @@ def test_ensure_connection_warns_of_a_cable_listed_more_than_once(capsys):
     _hold(stack, [_row(b, "eth2", a, "eth1")])
     assert cabling.ensure_connection(stack.client(), a, "eth1", b, "eth2") == cabling.EXISTED
     assert capsys.readouterr().out == (
-        f"  WARNING: the connection eth1 to eth2 is listed 2 times; {cabling.COPIES_KEPT}\n"
+        f"  WARNING: the connection {a}:eth1 to {b}:eth2 is listed 2 times; {cabling.COPIES_KEPT}\n"
     )
     assert len(stack.connections) == 3
 

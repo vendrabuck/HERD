@@ -50,7 +50,7 @@ failing the seed:
       a second connection on a port), in `cabling`; a fabric prints one WARNING
       per class with its count and reason, a lab cable one WARNING of its own,
       and the line after `Done.` repeats the fabrics' counts;
-    - a planned connection the stack lists more than once, in `cabling`: the
+    - a planned connection listed more than once, in `cabling`: the
       fabrics print one WARNING with the number of them, a lab cable one of its
       own, and the seed deletes no copy.
 """

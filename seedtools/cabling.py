@@ -57,14 +57,17 @@ moves every later one up by one, and cabling accepts a second copy of a connecti
 the listing lacks is judged, on a stack that listed any connection, the seed reads
 the connections of the devices at both its ends (`StackCabling.confirm_absent`): a
 row found there exists, and a connection outside the plan found there keeps its
-ports. That is one listing for each device of a missing row, at most once a run;
-an empty stack and a complete fabric pay none. What stays possible: a device with
-more than a page of connections is itself read by offset, and a connection made
-after the read is not seen.
+ports. That is one listing for each device of a missing row, at most once a run. An
+empty stack and a fabric with no missing row pay none; a complete fabric short of a
+row the seed does not send (above) pays it for that row's devices on every run. What
+stays possible: a device with more than a page of connections is itself read by
+offset, and a connection made after the read is not seen.
 
 A planned connection listed more than once is counted in one WARNING on every run that
 gets past the cabling (`StackCabling.warn_of_copies`). The seed deletes no connection:
-it cannot tell its own copy from one a user made.
+it cannot tell its own copy from one a user made. Copies are told apart by id, so a
+connection deleted and made again between two of a run's reads counts as two in that
+run, though the stack holds one.
 """
 
 from collections.abc import Iterable
@@ -125,7 +128,8 @@ CREATED = "created"
 
 def _ids_by_key(listed: Iterable[dict]) -> dict[frozenset[tuple[str, str]], set[str]]:
     """The ids of the listed connections, by `connection_key`: a key with two ids is a
-    connection the stack holds twice, however often each copy was read."""
+    connection listed twice, however often each copy was read. The stack holds it twice
+    too, unless it was deleted and made again, under a new id, between two reads."""
     ids: dict[frozenset[tuple[str, str]], set[str]] = {}
     for row in listed:
         ids.setdefault(connection_key(row), set()).add(row["id"])
@@ -201,8 +205,8 @@ def ensure_connection(
         if key in listed:
             if len(listed[key]) > 1:
                 print(
-                    f"  WARNING: the connection {port_a} to {port_b} is listed "
-                    f"{len(listed[key])} times; {COPIES_KEPT}"
+                    f"  WARNING: the connection {device_a}:{port_a} to {device_b}:{port_b} "
+                    f"is listed {len(listed[key])} times; {COPIES_KEPT}"
                 )
             return EXISTED
         if key & {end for other in listed for end in other}:
@@ -249,19 +253,20 @@ class StackCabling:
         """Those of `rows` the stack does not hold, each confirmed (issue #2246): the
         connections of both devices of every row the listing lacks are read and
         recorded, a device at most once a run. Both ends, because a connection
-        outside the plan on one port is listed under that port's device only. A
-        stack whose listing was empty is not read again."""
+        outside the plan on one port may be listed, of the row's two devices, under
+        that port's only. A stack whose listing was empty is not read again."""
         missing = self.missing(rows)
         if not self.listed:
             return missing
-        for device in dict.fromkeys(d for row in missing for d, _port in _ends(row)):
+        for device in (d for row in missing for d, _port in _ends(row)):
             if device not in self._confirmed_devices:
                 self._record(listed_connections(self._client, device))
                 self._confirmed_devices.add(device)
         return self.missing(missing)
 
     def warn_of_copies(self) -> None:
-        """One WARNING with the number of planned connections listed more than once."""
+        """One WARNING with the number of planned connections listed more than once
+        (under more than one id; see `_ids_by_key`)."""
         copied = sum(1 for key in self._planned_keys if len(self.listed.get(key, ())) > 1)
         if copied:
             print(f"  WARNING: {copied} planned connection(s) listed more than once; {COPIES_KEPT}")
@@ -437,8 +442,8 @@ def send_missing(
     A row the listing lacks is confirmed absent before anything else is decided
     about it (`StackCabling.confirm_absent`), so one that exists is neither sent
     again nor reported as not sent. The device-group membership is read only when a
-    missing row passed the port check, so a rerun on a complete fabric reads none.
-    A row the route rejects all the same fails the seed (`post_connection_rows`).
+    missing row passed the port check, so a fabric with no missing row reads
+    none. A row the route rejects all the same fails the seed (`post_connection_rows`).
     """
     missing = stack.confirm_absent(rows)
     in_use = [row for row in missing if connection_key(row) & stack.foreign_ends]
