@@ -1,5 +1,6 @@
 """Postgres-live proof that the registry refresh pulls polls closer beside other writers
-of the same health rows (issue #2276, OPS-POLL-17).
+of the same health rows (issue #2276, OPS-POLL-17), and makes a first poll that was put
+off due (issue #2277).
 
 Invariant: the refresh never waits for a row lock and never moves a poll later, so a
 booking that holds a row neither delays it nor deadlocks with it, and what a booking
@@ -10,8 +11,10 @@ UPDATE. Here, on Postgres:
 
   - a booking holds one of the rows with its update uncommitted: the refresh ends while
     it is held, with the other rows pulled;
-  - a booking, or a claim, commits between the refresh's read and its lock: the refresh
-    judges the row as it is then;
+  - a booking, a claim, a poll's outcome, or a removal commits between the refresh's
+    read and its lock: the refresh judges the row as it is then;
+  - two pollers that both read a registry listing rows put off before, at once: each
+    device is polled once;
   - refreshes of two pollers and bookings that update the same rows in other orders, at
     once, over many rounds: no error, no poll moved later, every row in place after the
     next calm refresh;
@@ -95,7 +98,9 @@ class _World:
             await poller.module._refresh_registry_if_due(client, Clock.current, db)
 
     async def add(self, *times: datetime, interval: int | None, **values) -> list[uuid.UUID]:
+        """Rows of devices polled before, unless `last_polled_at` says otherwise."""
         ids = [uuid.uuid4() for _ in times]
+        values.setdefault("last_polled_at", START - MINUTE)
         async with self.sf() as s:
             s.add_all(
                 DeviceHealthStatus(device_id=d, next_poll_at=at, **values)
@@ -181,6 +186,57 @@ async def test_a_refresh_never_waits_for_a_booking_that_holds_a_row(world, caplo
     assert (await world.rows())[held][1] == TIER_IN_USE
 
 
+async def test_a_refresh_leaves_a_put_off_row_a_booking_holds_to_the_next_one(world, caplog):
+    """Rows put off before their devices got an interval, one of them held by a booking:
+    the refresh ends without waiting, makes the others due, and leaves alone the row of
+    the device that still has none. The next refresh takes the row it skipped, and does
+    not touch again those it made due."""
+    first, held, last = ids = await world.add(
+        *[START + REFRESH] * 3, interval=DAY_SECONDS, last_polled_at=None
+    )
+    (without,) = await world.add(START + REFRESH, interval=None, last_polled_at=None)
+    poller = world.poller()
+    async with world.sf() as booking:
+        await booking.execute(_booking(held))
+        with caplog.at_level(logging.WARNING):
+            await asyncio.wait_for(world.refresh(poller), WAIT_SECONDS)
+        assert caplog.records == []
+        assert await world.next_polls(ids) == [START, START + REFRESH, START]
+        await booking.commit()
+
+    Clock.current += MINUTE
+    await world.refresh(poller)
+    assert await world.next_polls(ids) == [START, START + MINUTE, START]
+    assert await world.next_polls([without]) == [START + REFRESH]
+
+
+async def test_two_pollers_that_list_put_off_rows_at_once_poll_each_device_once(world, monkeypatch):
+    """Ten rounds of twelve rows put off before their devices got an interval. Two pollers
+    tick at once and both read the registry, and a third reads it during each poll, when
+    the row of the device being polled has no last poll either. A row one of them had
+    locked when another came by is left to the calm tick that follows."""
+
+    monkeypatch.setattr(settings, "health_poll_batch_size", 50)
+
+    pollers, reader = [world.poller(), world.poller()], world.poller()
+
+    async def _read_again(_device_id):
+        await world.refresh(reader)
+
+    polled: list[uuid.UUID] = []
+    for _ in range(10):
+        Clock.current += timedelta(seconds=1)
+        times = [Clock.current + REFRESH] * 12
+        polled += await world.add(*times, interval=DAY_SECONDS, last_polled_at=None)
+        for poller in pollers:
+            poller.during_poll = _read_again
+            poller.module._registry_last_refresh = None
+        await asyncio.wait_for(asyncio.gather(*(p.tick() for p in pollers)), WAIT_SECONDS)
+        pollers[0].module._registry_last_refresh = None
+        await pollers[0].tick()
+        assert sorted(d for d, _, _ in world.starts) == sorted(polled)
+
+
 def _hooked(world: _World, matches, hook):
     """A session factory that awaits `hook(session)` before the first statement that
     `matches`; the hook's answer, when not None, is run in the statement's place."""
@@ -201,15 +257,23 @@ def _locks(statement) -> bool:
     return isinstance(statement, Select) and statement._for_update_arg is not None
 
 
-@pytest.mark.parametrize("writer", ["booking", "claim", "removal"])
-async def test_a_row_another_writer_changed_after_the_read_is_judged_as_it_is(world, writer):
+@pytest.mark.parametrize("writer", ["booking", "claim", "outcome", "removal"])
+@pytest.mark.parametrize("polled_before", [True, False], ids=["polled", "never_polled"])
+async def test_a_row_another_writer_changed_after_the_read_is_judged_as_it_is(
+    world, writer, polled_before
+):
     """Between the refresh's read without a lock and its locking read the other writer
-    commits. The time it wrote stands, though the first read found the row too far."""
-    changed, other = await world.add(START + DAY, START + DAY, interval=60)
+    commits. The time it wrote stands, though the first read found the row too far; but a
+    booking is no poll, so a row never polled is due whatever time the booking wrote."""
+    last_polled_at = START - MINUTE if polled_before else None
+    changed, other = await world.add(
+        START + DAY, START + DAY, interval=60, last_polled_at=last_polled_at
+    )
     claim = START + CLAIM_WINDOW
     written = {
         "booking": {"next_poll_at": START + timedelta(seconds=45)},
         "claim": {"next_poll_at": claim, "claimed_until": claim},
+        "outcome": {"next_poll_at": START + MINUTE, "last_polled_at": START},
         "removal": None,
     }[writer]
 
@@ -226,9 +290,11 @@ async def test_a_row_another_writer_changed_after_the_read_is_judged_as_it_is(wo
 
     assert seen
     rows = await world.rows()
-    assert rows[other][0] == START + MINUTE
+    assert rows[other][0] == START + (MINUTE if polled_before else timedelta())
     if written is None:
         assert changed not in rows
+    elif writer == "booking" and not polled_before:
+        assert rows[changed][:2] == (START, TIER_IN_USE)
     else:
         assert rows[changed][0] == written["next_poll_at"]
 
@@ -311,9 +377,11 @@ async def test_more_rows_than_one_chunk_are_pulled_in_one_refresh(world):
     assert set(await world.next_polls(ids)) == {START + MINUTE}
 
 
-async def test_a_refresh_during_a_poll_leaves_the_device_to_it(world):
+@pytest.mark.parametrize("polled_before", [True, False], ids=["later_poll", "first_poll"])
+async def test_a_refresh_during_a_poll_leaves_the_device_to_it(world, polled_before):
     """The claim as the poller writes it, read back by a peer over another connection."""
-    (device,) = await world.add(START, interval=DAY_SECONDS)
+    last_polled_at = START - DAY if polled_before else None
+    (device,) = await world.add(START, interval=DAY_SECONDS, last_polled_at=last_polled_at)
     slow, peer = world.poller(), world.poller()
 
     async def _meanwhile(_device_id):
