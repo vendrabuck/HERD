@@ -49,7 +49,10 @@ failing the seed:
       connection outside the plan (the seed's own check; cabling does not refuse
       a second connection on a port), in `cabling`; a fabric prints one WARNING
       per class with its count and reason, a lab cable one WARNING of its own,
-      and the line after `Done.` repeats the fabrics' counts.
+      and the line after `Done.` repeats the fabrics' counts;
+    - a planned connection the stack lists more than once, in `cabling`: the
+      fabrics print one WARNING with the number of them, a lab cable one of its
+      own, and the seed deletes no copy.
 """
 
 import argparse
@@ -437,9 +440,9 @@ def _run_full_phases(
     l2_ports = len(all_l2_ids) * L2_PORTS_TOTAL
 
     # Cabling connections (L1). One listing of the stack's connections serves
-    # both fabrics: each sends only its planned rows the listing lacks, those
-    # cabling's device-group boundary allows and whose ports carry no connection
-    # outside the plan (seedtools/cabling.py).
+    # both fabrics: each sends only its planned rows the listing lacks and their
+    # devices confirm absent, those cabling's device-group boundary allows and
+    # whose ports carry no connection outside the plan (seedtools/cabling.py).
     times.lap("L1 Cabling Connections")
     print("\n--- L1 Cabling Connections ---")
     l1_rows = l1_connection_rows(pa_device_ids, client_device_ids, edge_switch_ids, hub_switch_ids)
@@ -453,6 +456,7 @@ def _run_full_phases(
     print("\n--- L2 Cabling Connections ---")
     l2 = send_missing(client, "L2 connections", l2_rows, stack_cabling)
     print(f"  L2 connections created: {l2.created}")
+    stack_cabling.warn_of_copies()
     num_connections = l1.confirmed + l2.confirmed
     connections_not_sent: dict[str, int] = {}
     for fabric in (l1, l2):
