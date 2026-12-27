@@ -9,10 +9,11 @@ commits the release of the allocation before the join's guard, and the undo's fi
 made to raise a database error.
 
 Used ledger (issue #819 and docs/specs/TESTING.md): every test runs in a scratch schema of
-its own, created and committed for the test and dropped after, whose tables are built from
-the models, so the ticks here never meet the gate's execution schema. The schema holds
-another reservation's rows, asserted unchanged after every test: an ACTIVE allocation with an
-ACTIVE member on S1, and an allocation with a FAILED row another pass holds a live claim on.
+its own (`herd_common.pg_live_suite.scratch_schema`), whose tables are built from the models
+and which is dropped after, so no service of a running stack reads these rows and the ticks
+here meet no others. The schema holds another reservation's rows, asserted unchanged after
+every test: an ACTIVE allocation with an ACTIVE member on S1, and an allocation with a
+FAILED row another pass holds a live claim on.
 
 Env contract identical to the other execution live-pg suites (HERD_TEST_PG_DSN,
 HERD_TEST_PG_REQUIRED, herd_common.pg_live_suite).
@@ -28,8 +29,8 @@ from app.database import Base
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services.ledger_live_key import LiveRowWriteRefused
-from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
-from sqlalchemy import select, text
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
+from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -54,13 +55,7 @@ def _fail_when_pg_live_cannot_run():
         pytest.fail(_PG.failure)
 
 
-EXECUTION_SCHEMA = "execution"
 RAISES = {"lost_rounds": LiveRowWriteRefused, "undo_error": OperationalError}
-
-
-def _engine(schema: str):
-    settings = {"search_path": schema, "lock_timeout": "5s", "application_name": schema}
-    return create_async_engine(PG_DSN, connect_args={"server_settings": settings})
 
 
 class _LiveStage(RaisedApplyStage):
@@ -92,27 +87,21 @@ class _LiveStage(RaisedApplyStage):
 
 @pytest.fixture
 async def stage():
-    execution = _engine(EXECUTION_SCHEMA)
-    await assert_connected_schema(execution, EXECUTION_SCHEMA)
-    name = f"ledger_raised_{uuid.uuid4().hex[:12]}"
-    async with execution.begin() as conn:
-        await conn.execute(text(f'CREATE SCHEMA "{name}"'))
-    engine = _engine(name)
-    try:
-        await assert_connected_schema(engine, name)
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-        live = _LiveStage(async_sessionmaker(engine, expire_on_commit=False))
-        await live.seed_foreign()
-        await live.seed_batch()
-        yield live
-        assert len(live.foreign_before) == 4
-        assert await live.foreign() == live.foreign_before
-    finally:
-        await engine.dispose()
-        async with execution.begin() as conn:
-            await conn.execute(text(f'DROP SCHEMA IF EXISTS "{name}" CASCADE'))
-        await execution.dispose()
+    async with scratch_schema(PG_DSN, Base.metadata, "raised_apply") as schema:
+        engine = create_async_engine(
+            PG_DSN,
+            connect_args={"server_settings": {"search_path": schema, "lock_timeout": "5s"}},
+        )
+        try:
+            await assert_connected_schema(engine, schema)
+            live = _LiveStage(async_sessionmaker(engine, expire_on_commit=False))
+            await live.seed_foreign()
+            await live.seed_batch()
+            yield live
+            assert len(live.foreign_before) == 4
+            assert await live.foreign() == live.foreign_before
+        finally:
+            await engine.dispose()
 
 
 @pytest.mark.parametrize("fault", FAULTS)
