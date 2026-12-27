@@ -2,8 +2,9 @@
 
 A topology export is its canvas (nodes plus edges). Because device references
 inside a canvas are raw UUIDs that will not match across instances, export
-rewrites each `node.data.device.id` to the device's name (which the canvas
-already carries as `node.data.device.name`). Import resolves those names back to
+replaces each `node.data.device.id` by the name the device has now, read from inventory
+by its id (issue #2442): the canvas holds only the name it had when it was saved, which
+another device may have since. Import resolves those names back to
 the target instance's device ids over HTTP to the inventory service, runs the
 existing build_adjacency_graph / validate path so an imported topology with an
 unreachable edge is rejected exactly as an interactively drawn one is, then creates
@@ -82,6 +83,7 @@ from app.services.canvas_nodes import (
 )
 from app.services.canvas_shape import canvas_problem, stored_canvas_readable
 from app.services.device_resolver import resolve_device_names
+from app.services.device_types import DeviceTypesUnavailable, fetch_device_names
 from app.services.reservation_guard import find_blocking_reservations
 from app.services.version_service import commit_with_new_version
 from app.services.visible_devices import resolve_caller_visibility
@@ -158,6 +160,14 @@ NAME_DIFFERS_BY_OUTER_SPACE_REASON = (
     "space at the start or end; correct the name, or give a new topology another name"
 )
 
+# A JSON row that would update a topology and whose `canvas` is absent or null (issue
+# #2443): it says nothing of the canvas, so it changes none. A row that creates a topology
+# may leave it out, and creates an empty one.
+NO_CANVAS_REASON = (
+    "the row has no canvas, so it does not say what the topology holds; add the canvas, which "
+    'an export writes, or write an empty one, {"nodes": [], "edges": []}, to empty the topology'
+)
+
 # A row whose handling raised something other than an HTTPException: the reason and
 # the log carry the exception's class name.
 ROW_FAILED_REASON_PREFIX = "row could not be imported: "
@@ -166,6 +176,15 @@ ROW_FAILED_REASON_PREFIX = "row could not be imported: "
 # log carries the exception's class name.
 IMPORT_RESOLVE_UNAVAILABLE_DETAIL = (
     "Could not resolve device names; the import was not processed. Retry the request."
+)
+
+# The export could not read which devices the caller may see, or the names its devices have
+# now (TOPO-BULK-26): fixed answers, and nothing is exported.
+EXPORT_VISIBILITY_UNAVAILABLE_DETAIL = (
+    "Could not verify device visibility; nothing was exported. Retry the request."
+)
+EXPORT_NAMES_UNAVAILABLE_DETAIL = (
+    "Could not read device names from inventory; nothing was exported. Retry the request."
 )
 
 
@@ -352,11 +371,39 @@ def _validation_reasons(
     ]
 
 
-def canvas_ids_to_names(canvas: dict[str, Any] | None) -> dict[str, Any]:
+def _device_id(device: dict[str, Any]) -> uuid.UUID | None:
+    """The device a node's `data.device` names by its id, or None when the id is absent or
+    is not one inventory could hold."""
+    try:
+        return uuid.UUID(device.get("id") or "")
+    except ValueError:
+        return None
+
+
+def _named_devices(topologies: list[Topology]) -> set[uuid.UUID]:
+    """The devices of these canvases that an export names, by id. A node with no name is
+    exported without one (TOPO-BULK-16), so its device is not among them."""
+    devices = (
+        _node_device(node) for t in topologies for node in (t.canvas_data or {}).get("nodes") or []
+    )
+    return {i for device in devices if device.get("name") and (i := _device_id(device))}
+
+
+def _exported_name(device: dict[str, Any], names: dict[uuid.UUID, str]) -> str | None:
+    """THE name an export writes for a node's device, JSON and CSV alike: the one it has
+    now, from `names`, else the one the canvas stores (`current_device_names` says for
+    which devices), and none for a node that stores none."""
+    stored = device.get("name")
+    return names.get(_device_id(device), stored) if stored else None
+
+
+def canvas_ids_to_names(
+    canvas: dict[str, Any] | None, names: dict[uuid.UUID, str]
+) -> dict[str, Any]:
     """Return a copy of the canvas with each node device id replaced by its name.
 
-    The device id is removed; the name travels under `node.data.device.name`,
-    which the editor already populates. Edges reference React Flow node ids (not
+    The device id is removed; the name travels under `node.data.device.name`
+    (`_exported_name`). Edges reference React Flow node ids (not
     device ids), so they are kept verbatim.
     """
     if not canvas:
@@ -365,8 +412,9 @@ def canvas_ids_to_names(canvas: dict[str, Any] | None) -> dict[str, Any]:
     for node in out.get("nodes") or []:
         device = _node_device(node)
         if "id" in device:
-            # Preserve name if present; otherwise the import will reject this
-            # node as unresolvable, which is the correct, visible failure.
+            name = _exported_name(device, names)
+            if name:
+                device["name"] = name
             device.pop("id", None)
     return out
 
@@ -381,7 +429,7 @@ def _readable_topologies(topologies: list[Topology]) -> tuple[list[Topology], in
     return kept, len(topologies) - len(kept)
 
 
-def topology_to_record(topology: Topology) -> dict[str, Any]:
+def topology_to_record(topology: Topology, names: dict[uuid.UUID, str]) -> dict[str, Any]:
     # Belt and braces (defense in depth): the stored canvas_data was already
     # reduced to the allowlist when it was written, but export is the one
     # surface that reassembles a response straight from storage for an
@@ -390,7 +438,7 @@ def topology_to_record(topology: Topology) -> dict[str, Any]:
     return {
         "id": str(topology.id),
         "name": topology.name,
-        "canvas": strip_device_nodes(canvas_ids_to_names(topology.canvas_data)),
+        "canvas": strip_device_nodes(canvas_ids_to_names(topology.canvas_data, names)),
     }
 
 
@@ -413,7 +461,7 @@ def _edge_port_name(edge_data: dict[str, Any], side: str) -> str:
     return ""
 
 
-def topology_to_csv_rows(topology: Topology) -> list[dict[str, Any]]:
+def topology_to_csv_rows(topology: Topology, names: dict[uuid.UUID, str]) -> list[dict[str, Any]]:
     """Flatten a topology's canvas edges into CSV rows keyed by device names."""
     canvas = topology.canvas_data or {}
     nodes = canvas.get("nodes") or []
@@ -421,7 +469,7 @@ def topology_to_csv_rows(topology: Topology) -> list[dict[str, Any]]:
     node_to_name: dict[str, str] = {}
     for node in nodes:
         node_id = node.get("id")
-        name = _node_device(node).get("name")
+        name = _exported_name(_node_device(node), names)
         if node_id and name:
             node_to_name[node_id] = name
     rows: list[dict[str, Any]] = []
@@ -431,9 +479,9 @@ def topology_to_csv_rows(topology: Topology) -> list[dict[str, Any]]:
             {
                 # Every column here is free text: topology_name is
                 # user-writable by any authenticated user (issue #910's most
-                # exposed writer), and source/target device and port names
-                # come from the stored canvas, not inventory, so they carry
-                # no server-side allowlist either. layer is a canvas
+                # exposed writer), a device's name is free text in inventory
+                # and in the stored canvas alike, and port names come from
+                # the stored canvas, so none has a server-side allowlist. layer is a canvas
                 # annotation only (ADR 0009 option C), never validated
                 # against a fixed enum, so it is neutralized too rather than
                 # treated as a safe enumeration.
@@ -450,26 +498,59 @@ def topology_to_csv_rows(topology: Topology) -> list[dict[str, Any]]:
     return rows
 
 
-def records_to_csv(topologies: list[Topology]) -> str:
+def records_to_csv(topologies: list[Topology], names: dict[uuid.UUID, str]) -> str:
     out = io.StringIO()
     writer = csv.DictWriter(out, fieldnames=TOPOLOGY_CSV_COLUMNS, extrasaction="ignore")
     writer.writeheader()
     for topology in topologies:
-        for row in topology_to_csv_rows(topology):
+        for row in topology_to_csv_rows(topology, names):
             writer.writerow(row)
     return out.getvalue()
 
 
-def render_export(topologies: list[Topology], fmt: str) -> tuple[str, int]:
-    """The export body for ``fmt`` ("csv" or "json"), and how many topologies it
-    left out because their stored canvas does not have the shape
-    (``_readable_topologies``). Run on a bulk worker thread (issue #1417): it reads
-    only each topology's ``id``, ``name``, and ``canvas_data``, column values the
-    route's query already loaded, so it issues no query."""
+def read_export(topologies: list[Topology]) -> tuple[list[Topology], int, set[uuid.UUID]]:
+    """The topologies the export holds, how many it leaves out because their stored
+    canvas does not have the shape (``_readable_topologies``), and the devices to name.
+    Run on a bulk worker thread, as ``render_export`` is and on the same terms."""
     kept, skipped = _readable_topologies(topologies)
+    return kept, skipped, _named_devices(kept)
+
+
+async def current_device_names(
+    device_ids: set[uuid.UUID], payload: dict, authorization: str | None
+) -> dict[uuid.UUID, str]:
+    """The names an export writes in place of the stored ones: those the devices have now
+    in inventory (issue #2442, TOPO-BULK-26).
+
+    The export answers any signed-in user every topology, so for one who is not an admin
+    only the devices they may see are asked about. A device left out of the answer, hidden
+    from the caller or gone from inventory, is exported under the name its canvas stores,
+    which `GET /topologies/{id}` answers the caller already. When inventory cannot say
+    which devices the caller may see, or what they are called, this is a 503: a stored name
+    can be another device's by now, so it is never written for a device that could not be
+    checked.
+    """
+    if not device_ids:
+        return {}
+    visible = await resolve_caller_visibility(
+        payload, authorization, unavailable_detail=EXPORT_VISIBILITY_UNAVAILABLE_DETAIL
+    )
+    asked = device_ids if visible is None else device_ids & visible
+    try:
+        return await fetch_device_names(sorted(asked))
+    except DeviceTypesUnavailable as exc:
+        logger.warning("export_device_names_unavailable reason=%s", exc)
+        raise HTTPException(status_code=503, detail=EXPORT_NAMES_UNAVAILABLE_DETAIL) from None
+
+
+def render_export(topologies: list[Topology], fmt: str, names: dict[uuid.UUID, str]) -> str:
+    """The export body for ``fmt`` ("csv" or "json") of the topologies ``read_export``
+    kept. Run on a bulk worker thread (issue #1417): it reads only each topology's
+    ``id``, ``name``, and ``canvas_data``, column values the route's query already loaded,
+    so it issues no query."""
     if fmt == "csv":
-        return records_to_csv(kept), skipped
-    return records_to_json([topology_to_record(t) for t in kept]), skipped
+        return records_to_csv(topologies, names)
+    return records_to_json([topology_to_record(t, names) for t in topologies])
 
 
 # Import parsing -------------------------------------------------------------
@@ -950,6 +1031,8 @@ async def _import_topology_rows(
             existing, refusal = await _row_target(
                 db, _topology_id(rec.get("id")), name, fmt, actor_id, is_admin, created
             )
+            if existing is not None and rec.get("canvas") is None:
+                refusal = NO_CANVAS_REASON
             if refusal is not None:
                 report.rows.append(
                     RowResult(row=index, action="reject", identity=identity, reason=refusal)
