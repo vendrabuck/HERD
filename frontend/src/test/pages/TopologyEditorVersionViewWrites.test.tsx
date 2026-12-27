@@ -1630,6 +1630,42 @@ describe("the newest canvas of this page stays, whatever order its writes are st
     expect(lab.sent.forkWrites.map((w) => w.kind)).toEqual(["save", "draft"]);
   }, LONG_MS);
 
+  it("a Commit answered 503 and stored late does not replace the earlier draft its edit was undone to", async () => {
+    const lab = serve();
+    await open("live");
+    moveOwnNode(51);
+    await waitFor(() => expect(xOf(lab.fork.canvas)).toBe(51), AUTOSAVED);
+    moveOwnNode(62);
+    lab.answer.forkSave = timedOut;
+    commit();
+    await waitFor(() => expect(errorsShown()).toEqual([MAY_BE_STORED]));
+    await committed();
+    moveOwnNode(51);
+    await waitFor(() => expect(lab.sent.forkWrites.map((w) => w.kind)).toEqual(["draft", "save", "draft"]), AUTOSAVED);
+    await screen.findByText("Draft saved");
+    expect(lab.storedLate(lab.sent.forkWrites[1])).toBe(false);
+    expect(xOf(lab.fork.canvas)).toBe(51);
+  }, LONG_MS);
+
+  it("a Commit answered 503, its edit undone, and the page left at once: opened again it shows what stays stored", async () => {
+    const lab = serve();
+    const client = newClient();
+    const view = await open("live", client);
+    lab.answer.forkSave = timedOut;
+    const opened = xOf(lab.fork.canvas);
+    moveOwnNode(62);
+    commit();
+    await waitFor(() => expect(errorsShown()).toEqual([MAY_BE_STORED]));
+    await committed();
+    moveOwnNode(opened);
+    view.unmount();
+    await waitFor(() => expect(lab.sent.log).toContain("draft answered"));
+    await open("live", client);
+    expect(store().nodes[0].position.x).toBe(opened);
+    expect(lab.storedLate(lab.sent.forkWrites[0])).toBe(false);
+    expect(xOf(lab.fork.canvas)).toBe(opened);
+  }, LONG_MS);
+
   it("the note that a Commit may be stored goes when the next Commit starts", async () => {
     const lab = serve();
     await open("live");

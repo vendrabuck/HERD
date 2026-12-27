@@ -2235,6 +2235,7 @@ function TopologyEditorInner() {
         } else if (l3Unavailable) {
           toast.error("Could not verify routing intent: inventory unavailable");
         } else if (forkWriteMayBeStored(err)) {
+          autosave.storedIsUnknown();
           toastErrorUntilDismissed(COMMIT_MAY_BE_STORED_TEXT, {
             id: COMMIT_MAY_BE_STORED_TOAST_ID,
           });
