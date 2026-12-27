@@ -1,0 +1,1 @@
+- Fixed: The AI generate dialog shows why a request was refused, a refused window, a field outside its bounds, and a failed file reader included, instead of only `Failed to generate topology`. When the daily AI limit is reached, the dialog and the AI Assistant tab say so and when it resets, in your own time zone (AI-UI-2, AI-UI-20, #2338).

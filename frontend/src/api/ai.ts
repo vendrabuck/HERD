@@ -3,7 +3,7 @@ import { useAuthStore } from "@/stores/authStore";
 import { dropped, forTheAccountSignedIn, isSignedInAs } from "@/lib/signedInAccount";
 import apiClient, { freshTokenOfSameAccount } from "./client";
 import { readAgainWithoutWaiting } from "./readAgain";
-import { detailText } from "@/lib/errors";
+import { dailyAiLimitText, detailText } from "@/lib/errors";
 import type {
   AICommitRequest,
   AICommitResponse,
@@ -195,8 +195,10 @@ async function streamSetupError(resp: Response): Promise<AssistantStreamError> {
   let detail: string | undefined;
   try {
     // The same normalizer as the axios paths (issue #1314): a 422 list
-    // becomes its readable text, any other non-string shape stays undefined.
-    detail = detailText((await resp.json())?.detail, "") || undefined;
+    // becomes its readable text, any other non-string shape stays undefined,
+    // except the daily quota's object, which reads as its sentence (#2338).
+    const raw: unknown = (await resp.json())?.detail;
+    detail = (resp.status === 429 ? dailyAiLimitText(raw) : detailText(raw, "")) || undefined;
   } catch {
     // non-JSON body; leave detail undefined
   }
