@@ -408,6 +408,20 @@ async def test_a_transcript_that_cannot_be_stored_costs_the_result_nothing(db, m
         assert (await s.execute(select(ConfigureLease))).all() == []
 
 
+def test_a_transcript_write_that_hangs_is_cut_after_twenty_seconds(monkeypatch, caplog):
+    """The result waits behind it, so it has the time of one try and no more."""
+
+    async def store():
+        run = ExecutionRun(id=uuid.uuid4())
+        await ex_service._store_transcript(MagicMock(), run, [{"command": "show version"}])
+        return asyncio.get_running_loop().time()
+
+    monkeypatch.setattr(ex_service, "insert_command_log", lambda *args: asyncio.sleep(3600))
+    with asyncio.Runner(loop_factory=_ClockLoop) as runner:
+        assert runner.run(store()) == 20
+    assert [getattr(record, "error_class", None) for record in caplog.records] == ["TimeoutError"]
+
+
 @pytest.mark.parametrize("change", ["finished", "removed"])
 async def test_a_run_that_is_no_longer_there_to_run_starts_no_driver(
     db, monkeypatch, driver, change
