@@ -27,7 +27,7 @@ from app.services.reporting_service import (
     rollup_by_group,
 )
 from herd_common.enums import TopologyType
-from sqlalchemy import event
+from sqlalchemy import event, update
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -576,7 +576,11 @@ async def test_a_users_row_counts_each_of_the_users_reservations(db_session):
 
 
 async def test_a_user_whose_reservation_has_no_owner_name_has_an_empty_one(db_session):
-    await _seed_in_order(db_session, (USER_A, None, [], 1, "dev"))
+    await _seed_in_order(db_session, (USER_A, "", [], 1, "dev"))
+    # A NULL column: an insert of None would store the column's default instead.
+    await db_session.execute(update(Reservation).values(owner_name=None))
+    await db_session.commit()
+    db_session.expire_all()
 
     report = await _report(db_session)
 
