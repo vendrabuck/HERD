@@ -145,11 +145,13 @@ async def world(monkeypatch):
         monkeypatch.setattr(settings, "health_poll_in_use_interval_seconds", 0)
         monkeypatch.setattr(settings, "health_poll_idle_interval_seconds", 0)
         Clock.current = START
-        # Not due in any test, and not further away than the interval (OPS-POLL-17).
+        # Polled before, not due in any test, and not further away than the interval
+        # (OPS-POLL-17).
         others = await world.add(
             [START + timedelta(days=1, hours=-n) for n in range(4)], interval=DAY_SECONDS
         )
         async with world.sf() as s:
+            await s.execute(update(DeviceHealthStatus).values(last_polled_at=START))
             await s.execute(
                 update(DeviceHealthStatus)
                 .where(DeviceHealthStatus.device_id.in_(others[2:]))

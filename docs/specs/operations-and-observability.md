@@ -116,9 +116,10 @@ while it is still due, so concurrent schedulers and replicas poll disjoint rows
 `next_poll_at` value, so it never acts on a row another writer rescheduled since
 (OPS-POLL-15). A row whose due time a tick gives back is guarded so that a peer's poll
 and a peer's claim stand (OPS-POLL-4). The registry refresh makes
-far-off rows of devices outside the registry due, and pulls closer the rows of listed
-devices that are further away than their interval allows, under `FOR UPDATE SKIP LOCKED`,
-so it never waits for a tier write's row locks (OPS-POLL-16, OPS-POLL-17). Tier writes are absolute updates
+far-off rows of devices outside the registry due, pulls closer the rows of listed
+devices that are further away than their interval allows, and makes due those of listed
+devices never polled, under `FOR UPDATE SKIP LOCKED`, so it never waits for a tier write's
+row locks (OPS-POLL-16, OPS-POLL-17). Tier writes are absolute updates
 and are idempotent on redelivery (OPS-TIER-4).
 
 **Rules.** The state rules are in sections 8.8 and 8.10.
@@ -1782,22 +1783,22 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
 - **OPS-NATS-9.** `NATS_NAK_BACKOFF_SECONDS` is a comma-separated list of non-negative
   integers (default `1,5,15,60,120`); an empty list, an empty entry, a non-integer, or a
   negative entry refuses to load, naming the entry. \
-  Enforced in: `services/common/herd_common/jetstream.py` (`parse_nak_backoff_schedule`); `services/execution/app/config.py` (`_validate_nak_backoff_schedule`); `services/notifications/app/config.py` (`_validate_nak_backoff_schedule`); `services/integration/app/config.py` (`_validate_nak_backoff_schedule`); `services/reservations/app/config.py` (`_validate_nak_backoff_schedule`) \
+  Enforced in: `services/common/herd_common/jetstream.py` (`parse_nak_backoff_schedule`, `NakBackoffSchedule`); `services/execution/app/config.py` (`Settings`); `services/notifications/app/config.py` (`Settings`); `services/integration/app/config.py` (`Settings`); `services/reservations/app/config.py` (`Settings`) \
   Pinned by: `services/common/tests/test_jetstream.py` (`test_parse_nak_backoff_schedule_from_comma_string`, `test_parse_nak_backoff_schedule_strips_whitespace`, `test_parse_nak_backoff_schedule_rejects_empty_string`, `test_parse_nak_backoff_schedule_rejects_empty_entry`, `test_parse_nak_backoff_schedule_rejects_non_integer_entry`, `test_parse_nak_backoff_schedule_rejects_negative_entry`); `services/execution/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/notifications/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/integration/tests/test_config_nak_backoff.py` (`test_every_documented_text_form_loads_from_the_environment`, `test_the_default_schedule_is_unchanged`, `test_a_malformed_text_value_refuses_to_load_naming_the_entry`); `services/reservations/tests/test_activity_consumer.py` (`test_a_malformed_nak_schedule_stops_settings_from_loading`, `test_a_nak_schedule_is_normalized`)
 - **OPS-NATS-17.** A `NATS_NAK_BACKOFF_SECONDS` value that is not text (a number, list,
   object, boolean, or null handed to Settings; in `config.json` a null is unset) refuses
   to load with one pydantic `ValidationError` located at `nats_nak_backoff_seconds`,
   `Input should be a valid string [type=string_type]`, in execution, notifications, and
-  integration, because their validators run after pydantic's own type check. The shared
+  integration, because `NakBackoffSchedule` validates after pydantic's own type check. The shared
   parser refuses any value that is not a `str` with a `ValueError` naming only its type,
   so a validator that hands it raw input still gives a `ValidationError` at its field
   (issue #1872). \
-  Enforced in: `services/common/herd_common/jetstream.py` (`parse_nak_backoff_schedule`); `services/execution/app/config.py` (`_validate_nak_backoff_schedule`); `services/notifications/app/config.py` (`_validate_nak_backoff_schedule`); `services/integration/app/config.py` (`_validate_nak_backoff_schedule`) \
+  Enforced in: `services/common/herd_common/jetstream.py` (`parse_nak_backoff_schedule`, `NakBackoffSchedule`); `services/execution/app/config.py` (`Settings`); `services/notifications/app/config.py` (`Settings`); `services/integration/app/config.py` (`Settings`) \
   Pinned by: `services/common/tests/test_jetstream.py` (`test_parse_nak_backoff_schedule_refuses_a_value_that_is_not_text`, `test_parse_nak_backoff_schedule_refusal_inside_a_before_validator_names_the_field`); `services/execution/tests/test_config_nak_backoff.py` (`test_a_value_that_is_not_text_refuses_to_load_naming_the_setting`); `services/notifications/tests/test_config_nak_backoff.py` (`test_a_value_that_is_not_text_refuses_to_load_naming_the_setting`); `services/integration/tests/test_config_nak_backoff.py` (`test_a_value_that_is_not_text_refuses_to_load_naming_the_setting`, `test_a_config_file_value_that_is_not_text_stops_the_service_naming_the_setting`, `test_a_config_file_text_value_loads_and_null_leaves_the_default`)
 - **OPS-NATS-10.** `NATS_ACK_WAIT_SECONDS` below 2 refuses to load, with the text
   `NATS_ACK_WAIT_SECONDS must be at least 2 seconds`, which never holds the refused
   value, and the in-progress heartbeat runs at exactly half of it, by true division. \
-  Enforced in: `services/common/herd_common/jetstream.py` (`validate_ack_wait_seconds`, `MIN_ACK_WAIT_SECONDS`, `heartbeat_interval`) \
+  Enforced in: `services/common/herd_common/jetstream.py` (`validate_ack_wait_seconds`, `AckWaitSeconds`, `MIN_ACK_WAIT_SECONDS`, `heartbeat_interval`) \
   Pinned by: `services/common/tests/test_jetstream.py` (`test_validate_ack_wait_accepts_the_minimum_and_above`, `test_validate_ack_wait_refuses_below_the_minimum_with_pinned_wording`, `test_heartbeat_interval_is_exactly_half_of_ack_wait`, `test_heartbeat_interval_never_floors_to_zero_at_the_minimum_ack_wait`)
 - **OPS-NATS-11.** A fetched batch is processed in order while every unsettled message,
   the running one and any queued behind it, gets `in_progress` each interval; a message
@@ -1918,7 +1919,9 @@ INV-POLL-3); the event in section 6.
   device that has none. The insert names only those devices: one that named a device with
   a row would wait for any transaction that is updating the row, `ON CONFLICT DO NOTHING`
   or not. What the refresh does with the rows that exist is OPS-POLL-16 for devices the
-  registry does not list and OPS-POLL-17 for those it does. \
+  registry does not list and OPS-POLL-17 for those it does: the row of a listed device that
+  was never polled is made due now too, so a first poll does not depend on whether a
+  booking had inserted the row already (issue #2277). \
   Enforced in: `services/execution/app/services/health_scheduler.py` (`_seed_missing_status_rows`) \
   Pinned by: `services/execution/tests/test_health_scheduler_registry.py` (`test_refresh_registry_success_updates_cache_and_seeds`, `test_seed_missing_status_rows_inserts_new_and_skips_existing`, `test_seed_missing_status_rows_falls_back_to_per_row`); `services/execution/tests/test_health_shortened_interval_live_pg.py` (`test_a_refresh_never_waits_for_a_booking_that_holds_a_row`)
 - **OPS-POLL-4.** A tick has two shares, so a row of a device outside the registry never
@@ -1949,11 +1952,15 @@ INV-POLL-3); the event in section 6.
 
   So no poller puts off a device that has a usable interval, whenever each of them last
   read the registry, while inventory answers that question and names the field. A row
-  that is put off before its device gets an interval keeps that time, at most one refresh
-  period ahead, unless a registry read that lists the device finds it further away than
-  the interval (OPS-POLL-17). When inventory does not answer (OPS-POLL-15), when giving the due time
-  back fails (OPS-POLL-14), or when the poller stops in between, the row stays one
-  refresh period ahead. \
+  that is put off before its device gets an interval waits for the next tick that finds it
+  due, at most one refresh period ahead, or for the next registry read of any poller,
+  which lists the device, whichever comes first: that read makes the row of a device never
+  polled due at once (issue #2277), and one of a device polled before it pulls to within
+  the longest wait its interval and failure count allow (both OPS-POLL-17). When inventory
+  does not answer (OPS-POLL-15), when giving the due time back fails (OPS-POLL-14), or when
+  the poller stops in between, the row stays one refresh period ahead, or until a registry
+  read that lists the device makes it due or pulls it closer, if that is sooner
+  (OPS-POLL-17). \
   The due time is given back by one statement and one commit per device, only to a row
   that was not polled since, whose time is later than that due time, and whose poll is
   not running (OPS-POLL-5). The row may hold the time the tick wrote or an earlier one
@@ -1990,7 +1997,7 @@ INV-POLL-3); the event in section 6.
   `next_poll_at` alone looks like the schedule of any device polled every five minutes.
   OPS-POLL-4 and OPS-POLL-17 leave such a row alone. A poller of a release without the
   column claims without writing it, so beside one a row it is polling can still be pulled
-  closer. \
+  closer, or, during the device's first poll, made due. \
   Enforced in: `services/execution/app/services/health_scheduler.py` (`_claim_row`, `_not_claimed`, `fire_poll`, `CLAIM_WINDOW`); `services/execution/app/models/device_health_status.py` (`DeviceHealthStatus`); `services/execution/migrations/versions/0032_health_row_claimed_until.py` (`upgrade`) \
   Pinned by: `services/execution/tests/test_health_shortened_interval.py` (`test_a_read_during_a_poll_leaves_the_device_to_that_poll`, `test_a_poll_that_ends_clears_its_claim_whatever_its_outcome`); `services/execution/tests/test_health_shortened_interval_live_pg.py` (`test_a_refresh_during_a_poll_leaves_the_device_to_it`); `services/execution/tests/test_health_scheduler.py` (`test_claim_row_wins_when_still_due`, `test_claim_row_loses_when_already_claimed`); `services/execution/tests/test_health_scheduler_scale.py` (`test_sequential_ticks_do_not_double_poll`, `test_concurrent_ticks_claim_each_row_exactly_once`); `services/execution/tests/test_health_scheduler_registry.py` (`test_loop_skips_when_claim_lost`)
 - **OPS-POLL-6.** At most `HEALTH_POLL_MAX_CONCURRENCY` polls run at once in a replica,
@@ -2077,7 +2084,9 @@ INV-POLL-3); the event in section 6.
   other removals nor the polls of the tick: it logs one ERROR `health_row_removal_failed`
   with the device id and the exception class, and its row becomes due again at the time
   its claim or deferral gave it. The same holds for a due time that cannot be given back
-  (OPS-POLL-4), whose ERROR is `health_row_left_put_off`. \
+  (OPS-POLL-4), whose ERROR is `health_row_left_put_off`. A deferred row is due sooner when
+  a registry read that lists its device makes it due or pulls it closer before that time
+  (OPS-POLL-17). \
   Enforced in: `services/execution/app/services/health_scheduler.py` (`run_tick`, `_remove_rows_of_absent_devices`, `_make_due_again`) \
   Pinned by: `services/execution/tests/test_health_scheduler_registry.py` (`test_loop_swallows_fire_poll_crash`); `services/execution/tests/test_health_row_removal.py` (`test_a_removal_that_fails_does_not_stop_the_tick`); `services/execution/tests/test_health_first_poll.py` (`test_a_due_time_that_cannot_be_given_back_stops_neither_the_rest_nor_the_tick`)
 - **OPS-POLL-15.** A health row does not outlive its device past the next tick that takes
@@ -2148,13 +2157,22 @@ INV-POLL-3); the event in section 6.
   another template, by a tier override, or by a move to the other tier, takes effect
   within one `HEALTH_POLL_REGISTRY_REFRESH_SECONDS` plus that interval, whatever the old
   one was, plus the wait for a tick and for the polls due before it (OPS-POLL-4). \
+  A device in the new registry that was never polled (`last_polled_at` is null) has no poll
+  an interval could count from: its row, if not due yet, is made due as of the start of the
+  tick that does the refresh, which can poll it (issue #2277). Such a row was
+  normally put off while its device had no interval, or, although it had one, in one of the
+  cases OPS-POLL-4 names: inventory did not answer or does not send the field, or the due
+  time was not given back. It is made due once: a row that is due already
+  keeps its time, and so its place among the due rows, at every read. \
   The rule reads the row, the new interval, and the settings in force, never what the
   registry held before. So the first read after a start finds a change made while the
   poller was down, and each read corrects a row that another poller scheduled with an
   older registry. A row scheduled with the interval and the settings in force is never
   too far away: a refresh does not undo a backoff, and one with nothing changed adds one
   read of the health rows and writes nothing. \
-  A row whose poll is running keeps its claim (OPS-POLL-5). Its outcome schedules the next
+  A row whose poll is running keeps its claim (OPS-POLL-5), a first poll included: it has no
+  `last_polled_at` either, and at the default settings its claim ends as far ahead as a row
+  is put off, so `claimed_until` alone tells the two apart. Its outcome schedules the next
   poll with the interval that poll was started with, and the refresh after it pulls that
   closer. Locks and chunks are as in OPS-POLL-16: `FOR UPDATE SKIP LOCKED`, up to 500 rows
   in one transaction, each judged again as it is under its lock, so the refresh never
@@ -2164,7 +2182,7 @@ INV-POLL-3); the event in section 6.
   nor the tick; the rows it left are taken at the next refresh. A refresh that fails
   changes no row. \
   Enforced in: `services/execution/app/services/health_scheduler.py` (`_refresh_registry_if_due`, `_pull_polls_closer`, `_poll_wait`, `_not_claimed`, `MAKE_DUE_CHUNK`) \
-  Pinned by: `services/execution/tests/test_health_shortened_interval.py` (`test_each_change_of_an_interval_counts_from_the_next_registry_read`, `test_a_change_made_while_the_poller_was_down_is_found_at_its_first_read`, `test_a_peer_with_an_older_registry_does_not_bring_the_old_interval_back`, `test_a_registry_read_leaves_each_row_at_most_one_interval_away`, `test_a_device_outside_the_registry_is_not_pulled`, `test_a_backoff_is_recomputed_from_the_new_interval_and_never_dropped`, `test_devices_in_backoff_pulled_by_one_read_are_spread_out`, `test_a_device_in_backoff_is_polled_no_more_often_for_the_registry_reads`, `test_a_raised_threshold_ends_a_backoff_at_the_next_read`, `test_a_read_during_a_poll_leaves_the_device_to_that_poll`, `test_the_interval_in_force_is_the_tiers`, `test_a_booking_that_shortens_the_interval_without_an_override_counts_too`, `test_a_put_off_row_waits_one_interval_after_the_read_at_most`, `test_a_read_with_nothing_changed_adds_one_select_and_no_write`, `test_rows_past_one_chunk_are_pulled_too`, `test_a_failure_to_pull_stops_neither_the_refresh_nor_the_tick`, `test_a_failed_registry_read_pulls_nothing`, `test_the_device_health_list_shows_the_closer_poll`); `services/execution/tests/test_health_shortened_interval_live_pg.py` (`test_a_refresh_never_waits_for_a_booking_that_holds_a_row`, `test_a_row_another_writer_changed_after_the_read_is_judged_as_it_is`, `test_the_step_before_that_fails_in_the_database_does_not_stop_the_pull`, `test_refreshes_and_bookings_at_once_never_deadlock_and_move_no_poll_later`, `test_more_rows_than_one_chunk_are_pulled_in_one_refresh`, `test_a_refresh_during_a_poll_leaves_the_device_to_it`)
+  Pinned by: `services/execution/tests/test_health_shortened_interval.py` (`test_each_change_of_an_interval_counts_from_the_next_registry_read`, `test_a_change_made_while_the_poller_was_down_is_found_at_its_first_read`, `test_a_peer_with_an_older_registry_does_not_bring_the_old_interval_back`, `test_a_registry_read_leaves_each_row_at_most_one_interval_away`, `test_a_device_outside_the_registry_is_not_pulled`, `test_a_backoff_is_recomputed_from_the_new_interval_and_never_dropped`, `test_devices_in_backoff_pulled_by_one_read_are_spread_out`, `test_a_device_in_backoff_is_polled_no_more_often_for_the_registry_reads`, `test_a_raised_threshold_ends_a_backoff_at_the_next_read`, `test_a_read_during_a_poll_leaves_the_device_to_that_poll`, `test_the_interval_in_force_is_the_tiers`, `test_a_booking_that_shortens_the_interval_without_an_override_counts_too`, `test_a_row_put_off_before_its_device_got_an_interval_is_polled_at_the_read_that_lists_it`, `test_a_put_off_row_is_polled_in_the_tick_whose_registry_read_was_slow`, `test_a_read_with_nothing_changed_adds_one_select_and_no_write`, `test_rows_past_one_chunk_are_pulled_too`, `test_a_failure_to_pull_stops_neither_the_refresh_nor_the_tick`, `test_a_failed_registry_read_pulls_nothing`, `test_the_device_health_list_shows_the_closer_poll`); `services/execution/tests/test_health_shortened_interval_live_pg.py` (`test_a_refresh_never_waits_for_a_booking_that_holds_a_row`, `test_a_refresh_leaves_a_put_off_row_a_booking_holds_to_the_next_one`, `test_two_pollers_that_list_put_off_rows_at_once_poll_each_device_once`, `test_a_row_another_writer_changed_after_the_read_is_judged_as_it_is`, `test_the_step_before_that_fails_in_the_database_does_not_stop_the_pull`, `test_refreshes_and_bookings_at_once_never_deadlock_and_move_no_poll_later`, `test_more_rows_than_one_chunk_are_pulled_in_one_refresh`, `test_a_refresh_during_a_poll_leaves_the_device_to_it`)
 - **OPS-TIER-1.** A corroborated `reservation.created` moves its devices to `in_use`; a
   terminal event moves them to `idle`; `reservation.updated` moves `device_ids` to
   `in_use` and `removed_device_ids` to `idle`; any other event changes nothing. \
@@ -4607,7 +4625,7 @@ processes no longer set `DB_SCHEMA`, run against a throwaway PostgreSQL 16. No s
 started for it. Functional, load, and browser tests do not apply: no route or request
 path changes, and on a compose stack `DB_SCHEMA` is set, so nothing changes there.
 
-OPS-POLL-17 (issue #2276) and the recovery rule of OPS-POLL-11 (issue #2329) were
+OPS-POLL-17 (issues #2276 and #2277) and the recovery rule of OPS-POLL-11 (issue #2329) were
 written with their unit and functional suites run, and their live-Postgres suites run
 against a throwaway PostgreSQL 16. The stack test
 `test_a_device_that_fails_once_and_recovers_sends_no_notification` runs in CI's
@@ -4621,15 +4639,11 @@ The ticks between two refreshes are unchanged. No page changes, so no browser te
 
 ### Open defects
 
-- Issue #2277: a health row put off before its device got a poll interval keeps that
-  time, although a registry read lists the device sooner (OPS-POLL-4). It waits at most
-  one interval after that read (OPS-POLL-17), so this is left for intervals longer than
-  what remains of the refresh period the row was put off by.
 - Issue #2372: a filter, sort, or rows per page whose save failed is sent again over a newer
   value that another tab of the account stored in between (OPS-PREF-15).
 
 (#1577 is resolved by OPS-REPORT-11, OPS-REPORT-12, and OPS-REPORT-14; #2216 and
-#2278 by OPS-POLL-4; #2276 by OPS-POLL-17.)
+#2278 by OPS-POLL-4; #2276 and #2277 by OPS-POLL-17.)
 
 ### Limits by decision
 

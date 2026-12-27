@@ -23,9 +23,9 @@ MEDIUM, LOW) and a concrete target file path.
   folders, so a type declared elsewhere (`OidcExchangeResult` in `frontend/src/lib/sso.ts`),
   an inline anonymous type on a call (the token refresh in `frontend/src/api/client.ts`),
   and a nested inline object (`PurposePreviewRequest.dynamic_requests`) are not compared;
-  request bodies the UI builds inline are not compared at all (33 of the 63 schemas in the
+  request bodies the UI builds inline are not compared at all (31 of the 67 schemas in the
   map's two request-body groups are bodies the UI sends, such as `auth.SetRoleRequest` and
-  `cabling.PathfindRequest`); it checks each type against the schema the map names, not
+  `cabling.PathfindBatchRequest`); it checks each type against the schema the map names, not
   which type a call uses for which route (the snapshots record no route-to-schema link and
   store `items` only as `array`), so a list call typed `PaginatedResponse<TopologyDetail>`
   would pass; a snapshot schema with no properties and a `type` of `object` is read as an
