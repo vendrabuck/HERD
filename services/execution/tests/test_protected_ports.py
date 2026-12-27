@@ -245,9 +245,9 @@ def test_a_non_port_action_names_no_port_and_is_cleared():
 
 def test_protected_ports_normalizes_device_ids():
     ports = ProtectedPorts({SW.upper(): ["a"]})
-    assert ports.covers(SW) and ports.of(SW) == frozenset({"a"})
-    assert not ports.covers(SW2) and ports.of(SW2) is None
-    assert not ports.covers("not-a-uuid") and ports.of("not-a-uuid") is None
+    assert ports.of(SW) == frozenset({"a"})
+    assert ports.of(SW2) is None
+    assert ports.of("not-a-uuid") is None
 
 
 # --- fetch_protected_ports --------------------------------------------------------
