@@ -1034,6 +1034,11 @@ class ToolDispatcher:
         # surfaces it as `pending_apply` on the response so the frontend can
         # render the confirmation modal.
         self.side_effects: list[dict[str, Any]] = []
+        # The write tools whose one POST was sent, or may have been sent, and whose
+        # outcome is not known (issue #2265, AI-WRITE-7), one name a call. _write_answer
+        # holds a call here from before its POST until the outcome is known, so a call
+        # is never in both lists. The route keeps a failed turn for either.
+        self.unknown_writes: list[str] = []
 
     async def aclose(self) -> None:
         if self._owned_client:
@@ -1085,7 +1090,9 @@ class ToolDispatcher:
         of the gather: the caller's per-iteration bookkeeping after that gather
         call (appending a TurnSegment) never runs, even though a call that
         landed before the cancellation (its side effect already recorded) is
-        real. See answer_reservation_question_with_tools's gather call and
+        real. A write whose POST was in flight stays in unknown_writes, where it was
+        put before the POST was awaited. See
+        answer_reservation_question_with_tools's gather call and
         reservation_assistant.py's _finalize_incomplete_turn for how the route
         surfaces that gap rather than silently losing it.
         """
@@ -1808,6 +1815,7 @@ class ToolDispatcher:
                 json={"config": payload, "description": description},
                 headers=self._auth_headers,
             ),
+            self.unknown_writes,
         )
         if resp.status_code == 403:
             raise ToolError(
@@ -1884,7 +1892,9 @@ class ToolDispatcher:
             "reservation_id": str(self._reservation_id),
         }
         resp = await _write_answer(
-            "schedule_config_apply", self._http.post(url, json=body, headers=self._auth_headers)
+            "schedule_config_apply",
+            self._http.post(url, json=body, headers=self._auth_headers),
+            self.unknown_writes,
         )
         if resp.status_code in (403, 409, 422):
             # A 409 driver_cannot_configure detail (issue #839) is a structured
@@ -2095,23 +2105,42 @@ def _write_outcome_unknown(tool_name: str, cause: str) -> str:
     return WRITE_OUTCOME_UNKNOWN_ERROR.format(tool=tool_name, cause=cause, what=what, where=where)
 
 
-async def _write_answer(tool_name: str, request: Awaitable[httpx.Response]) -> httpx.Response:
+async def _write_answer(
+    tool_name: str, request: Awaitable[httpx.Response], unknown_writes: list[str]
+) -> httpx.Response:
     """Inventory's answer to a write tool's one write, `request` being its POST.
 
     A failure that says nothing of whether inventory took the write is the fixed
     WRITE_OUTCOME_UNKNOWN_ERROR, not a failed write (AI-WRITE-5): a transport error
     after the request may have been sent, and a 5xx other than a 503, which is how
     inventory refuses before it writes. A request that was never sent raises its own
-    httpx error, as any other call does."""
+    httpx error, as any other call does.
+
+    `unknown_writes` holds the tool's name from before the POST is awaited until its
+    outcome is known (issue #2265, AI-WRITE-7), so a call whose outcome stays unknown is
+    in it without anything having to run after the failure. A call the turn's deadline
+    cancels in flight is the case that needs this: the client closes its connection
+    first, and by the time the cancellation comes out of the await here the route may
+    already have read the list."""
+    unknown_writes.append(tool_name)
     try:
         resp = await request
     except PUSH_NOT_SENT_ERRORS:
+        unknown_writes.remove(tool_name)
         raise
     except httpx.HTTPError as exc:
         _log_tool_failure(tool_name, exc)
         raise ToolError(_write_outcome_unknown(tool_name, type(exc).__name__)) from exc
+    except Exception:
+        # Not the client's report of a transport failure: the request could not be
+        # built (a payload that is not JSON, a bad URL), so it was never sent.
+        unknown_writes.remove(tool_name)
+        raise
     if resp.status_code >= 500 and resp.status_code != 503:
         raise ToolError(_write_outcome_unknown(tool_name, f"HTTP {resp.status_code}"))
+    # Known from here on. No await stands between this and the side effect the caller
+    # records for a 2xx, so a cancellation never finds the call in neither list.
+    unknown_writes.remove(tool_name)
     return resp
 
 

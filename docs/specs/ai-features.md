@@ -49,6 +49,7 @@ AI-PURPOSE-1).
 | Conversation | One multi-turn assistant thread, scoped to one user and one reservation. `reservation_id` and `user_id` are bare ids with no foreign key | ai-orchestrator | `assistant_conversations` (`AssistantConversation` in `services/ai-orchestrator/app/models/conversation.py`) |
 | Message | One stored turn part: `USER`, `ASSISTANT`, or `TOOL` content blocks, replayed to the provider as AI-CONV-7 says | ai-orchestrator | `assistant_messages` (`AssistantMessage`) |
 | Side effect | A durable write a write tool made during a turn (`config_version_created` or `scheduled_apply`) | ai-orchestrator (in memory per turn); the write itself is inventory's | `ToolDispatcher.side_effects`, not persisted |
+| Write of unknown outcome | A write tool's POST that was sent, or may have been sent, and whose outcome is not known; never also a side effect | ai-orchestrator (in memory per turn) | `ToolDispatcher.unknown_writes`, not persisted |
 | Daily usage | Input and output tokens one user spent on one UTC day, plus cache counters | ai-orchestrator | `ai_usage` (`AIUsage` in `services/ai-orchestrator/app/models/ai_usage.py`) |
 | Recipe draft | An AI-drafted hypervisor driver package awaiting admin review, with its validation report | ai-orchestrator | `recipe_drafts` (`RecipeDraft` in `services/ai-orchestrator/app/models/recipe_draft.py`) |
 | Documentation source | A named read-only corpus (`herd-manual` or an operator directory) or the allowlisted web | ai-orchestrator | files on disk; an in-memory index |
@@ -1720,19 +1721,21 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   saving a finished turn runs outside it, at most once. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant`, `reservation_assistant_stream`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_deadline_during_persist_does_not_interrupt_or_duplicate`, `test_buffered_deadline_during_persist_with_side_effect_persists_once`, `test_stream_deadline_during_persist_emits_done_not_error`)
-- **AI-TURN-5.** A buffered turn that fails before any write side effect is rolled back and
-  answers 504 `Assistant did not respond within <N>s` on the deadline, 503
+- **AI-TURN-5.** A buffered turn that fails with no write side effect and no write of unknown
+  outcome (AI-WRITE-7) is rolled back and answers 504
+  `Assistant did not respond within <N>s` on the deadline, 503
   `AI provider is unreachable`, or 502 `Assistant call failed` for any other `AIError`
   (and for any other exception, AI-TURN-9); provider text never reaches the client. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_overall_timeout_returns_504`, `test_buffered_provider_unreachable_returns_503`, `test_ai_error_returns_502`, `test_buffered_incomplete_turn_with_no_side_effect_still_rolls_back`); `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_buffered_route_ai_error_maps_to_502_with_generic_detail`)
-- **AI-TURN-6.** The same failures after a write tool recorded a side effect keep the turn:
-  the finished iterations plus a closing assistant message
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_overall_timeout_returns_504`, `test_buffered_provider_unreachable_returns_503`, `test_ai_error_returns_502`, `test_buffered_incomplete_turn_with_no_side_effect_still_rolls_back`); `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_buffered_route_ai_error_maps_to_502_with_generic_detail`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_turn_that_fails_after_a_write_that_did_not_land_is_rolled_back`, `test_a_deadline_before_the_write_is_sent_rolls_back`)
+- **AI-TURN-6.** The same failures after a write tool recorded a side effect, or after a write
+  whose outcome is not known (AI-WRITE-7, issue #2265), keep the turn: the
+  finished iterations plus a closing assistant message
   (`INCOMPLETE_AFTER_TOOLS_ANSWER`) are committed, and the route answers 200 with
   `stop_reason: "incomplete"`, `incomplete` set to `timeout`, `provider_unavailable`, or
   `ai_error`, and the real `tool_calls` and `pending_apply`. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_finalize_incomplete_turn`, `INCOMPLETE_REASON_TIMEOUT`, `INCOMPLETE_REASON_PROVIDER_UNAVAILABLE`, `INCOMPLETE_REASON_AI_ERROR`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_incomplete_turn_with_side_effect_persists_and_returns_200`, `test_buffered_timeout_after_propose_persists_turn_without_pending_apply`, `test_buffered_incomplete_turn_next_turn_replays_without_error`, `test_incomplete_log_carries_reason_as_its_own_key`)
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_incomplete_turn_with_side_effect_persists_and_returns_200`, `test_buffered_timeout_after_propose_persists_turn_without_pending_apply`, `test_buffered_incomplete_turn_next_turn_replays_without_error`, `test_incomplete_log_carries_reason_as_its_own_key`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_turn_that_fails_after_a_write_nobody_confirmed_is_kept`, `test_an_unreachable_provider_after_a_write_nobody_confirmed_keeps_the_turn`, `test_a_write_the_deadline_cancels_in_flight_is_named`)
 - **AI-TURN-7.** The closing message also names, under
   `Actions that landed before the failure:`, each side effect whose tool call never
   reached a stored iteration, matching by tool name and ignoring calls whose result was an
@@ -1744,15 +1747,28 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_assistant_records_usage_when_quota_enabled`); `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_buffered_route_records_usage_against_quota`)
 - **AI-TURN-9.** Any other exception the loop raises (an exception class none of the
   AI-TURN-5 branches names, such as a bug in a tool handler or a database error inside the
-  loop) is handled like an `AIError`: before any write side effect the turn is rolled back,
+  loop) is handled like an `AIError`: before any write side effect or write of
+  unknown outcome the turn is rolled back,
   the tokens already spent are metered, and the route answers 502 `Assistant call failed`,
-  never FastAPI's plain 500; after a write landed the turn is kept as AI-TURN-6 describes,
+  never FastAPI's plain 500; after either the turn is kept as AI-TURN-6 describes,
   with `incomplete: "ai_error"`. The response and the stored rows never carry the
   exception's text. Either way it logs one ERROR line, `ai_assistant_unexpected_error`,
   carrying `reservation_id`, `error_class`, and the traceback, as the streaming guard
   does. This is the buffered twin of AI-STREAM-6 (#1280). \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant`, `ASSISTANT_CALL_FAILED_DETAIL`, `INCOMPLETE_REASON_AI_ERROR`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_unnamed_exception_rolls_back_and_answers_502`, `test_buffered_unnamed_exception_after_a_landed_write_keeps_the_turn`, `test_buffered_unnamed_exception_meters_tokens_spent`)
+- **AI-TURN-10.** The closing message also names, under
+  `Actions whose outcome is not known:` and after the list of AI-TURN-7 when there is one,
+  every write of the turn whose outcome is not known (AI-WRITE-7), one line a call, whether
+  or not its iteration is stored:
+  `- <tool>: look under <section> on the device's page before asking for it again`, the
+  section being `Configuration history` for `propose_config_change` and `Scheduled applies`
+  for `schedule_config_apply`. The words are fixed: nothing of the answer or of the error is
+  in them. A call is under one heading only, and one whose outcome is not known never sets
+  `pending_apply` (AI-TURN-3). The stored message and the returned `answer` are the same
+  text, and the next turn replays it (issue #2265). \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_closing_incomplete_text`, `INCOMPLETE_UNKNOWN_ACTIONS_HEADER`, `INCOMPLETE_UNKNOWN_ACTION_LINE`); `services/ai-orchestrator/app/services/tools.py` (`WRITE_SUBJECTS`) \
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_closing_text_lists_landed_and_unknown_actions_apart`, `test_closing_text_names_an_unknown_action_whose_iteration_is_stored`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_turn_that_fails_after_a_write_nobody_confirmed_is_kept`, `test_the_same_tool_landed_once_and_unknown_once_is_under_each_heading_once`)
 - **AI-STREAM-1.** The streaming route does the token, provider, quota, conversation, and
   seed checks before the stream opens, so their failures are ordinary HTTP statuses. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant_stream`) \
@@ -1769,13 +1785,14 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`answer_reservation_question_streaming`) \
   Pinned by: `services/ai-orchestrator/tests/test_ai_client.py` (`test_streaming_tool_turn_marks_interim_then_final_answer`)
 - **AI-STREAM-4.** Every streamed turn ends in exactly one `done` or `error` frame. Without
-  a side effect: the deadline gives `error` `Assistant did not respond within <N>s`, an
+  a side effect or a write of unknown outcome (AI-WRITE-7): the deadline gives `error`
+  `Assistant did not respond within <N>s`, an
   unreachable provider `AI provider is unreachable`, another `AIError`
   `Assistant call failed`, and a stream that ends without a result
-  `Assistant produced no answer`, each after a rollback; with a side effect the turn ends
+  `Assistant produced no answer`, each after a rollback; with either the turn ends
   in `done` carrying `incomplete` (AI-TURN-6). \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant_stream`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_stream_emits_error_event_on_ai_failure`, `test_stream_provider_unreachable_emits_error_event`, `test_stream_overall_timeout_emits_error_and_leaves_no_orphan`, `test_stream_incomplete_turn_with_side_effect_returns_done_event`); `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_stream_route_no_done_event_emits_error_no_answer`); `services/ai-orchestrator/tests/test_reservation_assistant_stream_deadline.py` (`test_stalled_client_with_no_tool_gets_one_timeout_error`, `test_stalled_client_with_landed_tool_still_gets_one_done`)
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_stream_emits_error_event_on_ai_failure`, `test_stream_provider_unreachable_emits_error_event`, `test_stream_overall_timeout_emits_error_and_leaves_no_orphan`, `test_stream_incomplete_turn_with_side_effect_returns_done_event`); `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_stream_route_no_done_event_emits_error_no_answer`); `services/ai-orchestrator/tests/test_reservation_assistant_stream_deadline.py` (`test_stalled_client_with_no_tool_gets_one_timeout_error`, `test_stalled_client_with_landed_tool_still_gets_one_done`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_turn_that_fails_after_a_write_nobody_confirmed_is_kept`, `test_a_write_the_deadline_cancels_in_flight_is_named`, `test_a_turn_that_fails_after_a_write_that_did_not_land_is_rolled_back`)
 - **AI-STREAM-5.** The deadline is one absolute instant that bounds only the wait for the
   next event; no frame is yielded inside a timeout scope, time spent handing a frame to a
   slow client counts against the deadline, and the inner generator is closed on every
@@ -1791,7 +1808,8 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
 - **AI-STREAM-6.** Any other exception, raised by the loop, by saving a finished turn (a
   database error, for example), or by one of the handlers above, still ends the stream in
   exactly one frame: `error` `Assistant call failed` after a rollback, with the exception
-  logged and never sent. An exception from the loop after a write landed keeps the turn and
+  logged and never sent. An exception from the loop after a write landed, or may have,
+  keeps the turn and
   ends in `done` with `incomplete: "ai_error"` (AI-TURN-6). \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant_stream`, `ASSISTANT_CALL_FAILED_DETAIL`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant_stream_terminal.py` (`test_unexpected_exception_mid_stream_ends_in_one_error_frame`, `test_unexpected_exception_rolls_back_and_next_turn_succeeds`, `test_unexpected_exception_after_a_landed_write_keeps_the_turn`, `test_persist_failure_after_a_finished_answer_ends_in_one_error_frame`, `test_failure_inside_a_handler_still_ends_in_one_error_frame`)
@@ -2194,7 +2212,8 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   nor a `note`. When the tool cannot know whether inventory took the write (a transport error
   after the request may have been sent, or a 5xx other than a 503, which inventory answers
   before it writes), the call is a tool error that says exactly that
-  (`WRITE_OUTCOME_UNKNOWN_ERROR`), and no side effect is recorded. A request that was never
+  (`WRITE_OUTCOME_UNKNOWN_ERROR`), and no side effect is recorded: the call is one of
+  AI-WRITE-7. A request that was never
   sent, a 503, and a 4xx are plain failures. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_propose_config_change`, `_tool_schedule_config_apply`, `_write_answer`, `_write_outcome_unknown`, `WRITE_SUBJECTS`); `services/ai-orchestrator/app/services/committer.py` (`PUSH_NOT_SENT_ERRORS`) \
   Pinned by: `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_stored_version_whose_answer_cannot_be_read_is_reported_as_done`, `test_a_scheduled_dry_run_whose_answer_cannot_be_read_is_reported_as_done`, `test_a_job_whose_id_is_known_keeps_it_whatever_else_cannot_be_used`, `test_the_note_says_the_write_is_done_and_not_to_repeat_it`, `test_every_write_tool_has_its_outcome_words_and_its_cases`, `test_a_write_nobody_confirmed_is_said_to_be_unknown`, `test_a_write_that_did_not_land_keeps_its_plain_failure`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_a_write_that_landed_is_never_told_as_failed`, `test_a_turn_that_fails_after_an_unread_write_is_kept`, `test_a_job_without_a_usable_status_opens_the_dialog`)
@@ -2207,6 +2226,18 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   never text of the body. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_refusal_text`, `_validation_entry_text`, `REFUSAL_UNREADABLE_TEXT`); `services/ai-orchestrator/app/services/refusal_text.py` (`bounded`, `SENTENCE_MAX_LENGTH`) \
   Pinned by: `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_refusal_is_relayed_in_the_words_written_for_a_person`, `test_a_refusal_is_cut_to_the_bound`, `test_a_refusal_that_cannot_be_read_is_fixed_words_and_the_status`); `services/ai-orchestrator/tests/test_tools_error_branches.py` (`test_propose_config_change_422_non_json_body_is_fixed_words`, `test_schedule_config_apply_403_non_json_body_is_fixed_words`)
+- **AI-WRITE-7.** A write tool's call whose POST was sent, or may have been sent, and whose
+  outcome is not known is held in `ToolDispatcher.unknown_writes` (issue #2265), and
+  AI-TURN-6 keeps a turn that then fails. The call is put there before its POST is awaited
+  and taken out when the outcome is known: a 503, any answer that is not a 5xx, a connection
+  that was never made (`PUSH_NOT_SENT_ERRORS`), or a request the client could not build. So
+  the unknown outcomes of AI-WRITE-5 stay in it, and so does a POST the turn's deadline
+  cancels in flight, with nothing to run after the cancellation: the client closes its
+  connection first, and the route may read the list before the tool's own code runs again.
+  A POST cancelled while its connection was still being opened counts as one that may have
+  been sent. A call is never both here and a side effect. \
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`ToolDispatcher`, `_write_answer`); `services/ai-orchestrator/app/services/committer.py` (`PUSH_NOT_SENT_ERRORS`) \
+  Pinned by: `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_write_nobody_confirmed_is_said_to_be_unknown`, `test_a_write_that_did_not_land_keeps_its_plain_failure`, `test_an_answered_write_is_not_one_of_unknown_outcome`, `test_a_payload_that_is_not_json_was_never_sent`, `test_a_write_in_flight_is_held_as_unknown_through_its_cancellation`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_cancelled_write_that_closes_after_its_sibling_is_named`, `test_a_write_cancelled_on_a_real_connection_is_named`, `test_a_deadline_before_the_write_is_sent_rolls_back`)
 
 **Out of scope.** Who may create a config version or schedule an apply: inventory's rule,
 which admits a device `manage` grant or an active reservation of the device through
@@ -3127,12 +3158,12 @@ stream opens are `error` frames, listed at the end.
 | 503 | `Failed to validate topology wireability: ...` | validate unreachable, 5xx, or unreadable | AI-COMMIT-9 |
 | 503 | `Recipe validator is unreachable` | execution validate-package failed | AI-RECIPE-8 |
 | 504 | `The AI model did not answer in time; no topology was generated. Retry the request.` | a generation model request past its timeout or the deadline | AI-GEN-22 |
-| 504 | `Assistant did not respond within <N>s` | buffered assistant deadline with no side effect | AI-TURN-5 |
+| 504 | `Assistant did not respond within <N>s` | buffered assistant deadline with no side effect and no write of unknown outcome | AI-TURN-5 |
 | 504 | `Reservation seed gather exceeded its deadline` | seed read past 30 seconds | AI-CONV-1 |
-| SSE `error` | `Assistant did not respond within <N>s`, `AI provider is unreachable`, `Assistant call failed`, `Assistant produced no answer` | a streamed turn failed with no side effect | AI-STREAM-4 |
+| SSE `error` | `Assistant did not respond within <N>s`, `AI provider is unreachable`, `Assistant call failed`, `Assistant produced no answer` | a streamed turn failed with no side effect and no write of unknown outcome | AI-STREAM-4 |
 
 Successes that report a failure inside: an assistant turn whose later step failed after a
-write landed answers 200 with `incomplete` set (AI-TURN-6); a commit whose config push
+write landed, or may have landed, answers 200 with `incomplete` set (AI-TURN-6); a commit whose config push
 failed answers 200 with `failed` entries in `config_results`, and one whose push got no
 answer, or one that could not be read, or was not reached by the deadline with `unknown` or
 `skipped` entries carrying an `error` (AI-COMMIT-16, AI-COMMIT-17, AI-COMMIT-20); a write tool

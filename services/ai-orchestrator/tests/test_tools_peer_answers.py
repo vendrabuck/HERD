@@ -1,5 +1,5 @@
 """What each assistant tool answers when another HERD service's body cannot be used
-(issue #2249, AI-TOOL-18, AI-WRITE-2, AI-WRITE-5, AI-WRITE-6).
+(issue #2249, AI-TOOL-18, AI-WRITE-2, AI-WRITE-5, AI-WRITE-6, AI-WRITE-7).
 
 Every case goes through the real `ToolDispatcher.dispatch` over a mock transport that
 answers every read usably except the one under test. The space per read: a body that is
@@ -8,6 +8,7 @@ among them, and an object without the fields the tool uses. Every bad body that 
 text holds MARKER, and no tool result, call record, or log line may hold it.
 """
 
+import asyncio
 import json
 import uuid
 
@@ -799,6 +800,7 @@ async def test_a_write_nobody_confirmed_is_said_to_be_unknown(tool, write, answe
     assert "Do not repeat the call" in message and where in message
     assert peers.writes == [write]
     assert dispatcher.side_effects == []
+    assert dispatcher.unknown_writes == [tool]
 
 
 @pytest.mark.parametrize("tool,write", WRITE_CALLS)
@@ -818,3 +820,62 @@ async def test_a_write_that_did_not_land_keeps_its_plain_failure(tool, write, an
     result, dispatcher = await _call(Peers(**{write: answer}), tool)
     assert result["content"] == {"is_error": True, "message": message}
     assert dispatcher.side_effects == []
+    assert dispatcher.unknown_writes == []
+
+
+@pytest.mark.parametrize("tool,write", WRITE_CALLS)
+@pytest.mark.parametrize("status", [201, 403, 409, 422])
+async def test_an_answered_write_is_not_one_of_unknown_outcome(tool, write, status):
+    """AI-WRITE-7: a write inventory took is a side effect and one it refused is nothing."""
+    bad = {} if status == 201 else {write: httpx.Response(status, json={"detail": "no"})}
+    peers = Peers(**bad)
+    _, dispatcher = await _call(peers, tool)
+    assert peers.writes == [write]
+    assert [effect["tool"] for effect in dispatcher.side_effects] == [tool] * (status == 201)
+    assert dispatcher.unknown_writes == []
+
+
+async def test_a_payload_that_is_not_json_was_never_sent():
+    """AI-WRITE-7: the client cannot build the request, so nothing reached inventory."""
+    peers = Peers()
+    payload = {"vlan": float("nan")}
+    result, dispatcher = await _call(peers, "propose_config_change", config_payload=payload)
+    assert result["content"] == {"is_error": True, "message": "tool failed (ValueError)"}
+    assert peers.writes == []
+    assert (dispatcher.side_effects, dispatcher.unknown_writes) == ([], [])
+
+
+@pytest.mark.parametrize("tool,write", WRITE_CALLS)
+async def test_a_write_in_flight_is_held_as_unknown_through_its_cancellation(tool, write):
+    """AI-WRITE-7: the call is held from before its POST is awaited, so it is there
+    while the POST waits, while the connection closes, and after the cancellation."""
+    waiting, closing, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    peers = Peers()
+
+    async def inventory(request: httpx.Request) -> httpx.Response:
+        if _read_of(request) != write:
+            return peers(request)
+        waiting.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            closing.set()
+            await closed.wait()
+            raise
+
+    async with ToolDispatcher(
+        token="t",
+        reservation_id=uuid.UUID(RESERVATION),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(inventory)),
+    ) as dispatcher:
+        call = asyncio.create_task(dispatcher.dispatch(tool, dict(CALLS[tool])))
+        await waiting.wait()
+        while_waiting = list(dispatcher.unknown_writes)
+        call.cancel()
+        await closing.wait()
+        while_closing = list(dispatcher.unknown_writes)
+        closed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+    assert (while_waiting, while_closing) == ([tool], [tool])
+    assert (dispatcher.side_effects, dispatcher.unknown_writes) == ([], [tool])

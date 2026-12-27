@@ -55,7 +55,7 @@ from app.services.reservation_context import (
     gather_reservation_seed,
     render_seed_block,
 )
-from app.services.tools import ToolDispatcher
+from app.services.tools import WRITE_SUBJECTS, ToolDispatcher
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +63,7 @@ logger = logging.getLogger(__name__)
 _STREAM_END = object()
 
 # Issue #871: reason codes for AssistantResponse.incomplete, one per except
-# branch below that now checks dispatcher.side_effects before rolling back.
+# branch below that now checks what the dispatcher's write tools did before rolling back.
 # Pinned strings (not the exception's own text) so the client and tests match
 # on an exact, stable value instead of a raw exception message.
 INCOMPLETE_REASON_TIMEOUT = "timeout"
@@ -87,6 +87,14 @@ RESERVATION_CONTEXT_UNAVAILABLE_DETAIL = (
 # INCOMPLETE_AFTER_TOOLS_ANSWER when a side effect landed but its iteration
 # never made it into `segments` (see _closing_incomplete_text below).
 INCOMPLETE_LANDED_ACTIONS_HEADER = "Actions that landed before the failure:"
+
+# Issue #2265 (AI-TURN-10): the second list of the closing text, one line for each entry of
+# dispatcher.unknown_writes. Fixed text around the tool's name and the section of the
+# device's page that lists what it writes (WRITE_SUBJECTS).
+INCOMPLETE_UNKNOWN_ACTIONS_HEADER = "Actions whose outcome is not known:"
+INCOMPLETE_UNKNOWN_ACTION_LINE = (
+    "- {tool}: look under {where} on the device's page before asking for it again"
+)
 
 # Fallback tool name per dispatcher.side_effects `kind`, used only when an
 # entry has no `tool` key of its own (every entry ToolDispatcher records
@@ -261,6 +269,11 @@ def _closing_incomplete_text(*, segments: list[TurnSegment], dispatcher: ToolDis
     any side effect left unmatched is named explicitly in an appended,
     deterministic list, so the closing message is never a dangling reference
     to nothing.
+
+    A second list names every write whose outcome is not known
+    (dispatcher.unknown_writes, issue #2265), stored iteration or not: a stored
+    one holds the warning only in a tool result, which the person does not read
+    as the answer.
     """
     # Only a tool_use whose paired tool_result succeeded can have recorded a
     # side effect; an errored call (refused, 403/409/422) landed nothing, so
@@ -288,11 +301,17 @@ def _closing_incomplete_text(*, segments: list[TurnSegment], dispatcher: ToolDis
         else:
             unrecorded.append(name)
 
-    if not unrecorded:
-        return INCOMPLETE_AFTER_TOOLS_ANSWER
-
-    landed_lines = "\n".join(f"- {name}" for name in unrecorded)
-    return f"{INCOMPLETE_AFTER_TOOLS_ANSWER}\n\n{INCOMPLETE_LANDED_ACTIONS_HEADER}\n{landed_lines}"
+    parts = [INCOMPLETE_AFTER_TOOLS_ANSWER]
+    if unrecorded:
+        landed_lines = [f"- {name}" for name in unrecorded]
+        parts.append("\n".join([INCOMPLETE_LANDED_ACTIONS_HEADER, *landed_lines]))
+    if dispatcher.unknown_writes:
+        unknown_lines = [
+            INCOMPLETE_UNKNOWN_ACTION_LINE.format(tool=name, where=WRITE_SUBJECTS[name][1])
+            for name in dispatcher.unknown_writes
+        ]
+        parts.append("\n".join([INCOMPLETE_UNKNOWN_ACTIONS_HEADER, *unknown_lines]))
+    return "\n\n".join(parts)
 
 
 async def _persist_turn(
@@ -342,7 +361,8 @@ async def _finalize_incomplete_turn(
     returning an error status here would tell the user the call failed while
     hiding the only record of what ran (see issue #848 for the sibling case
     inside the loop itself, and docs/AI_ASSISTANT.md's Errors section for the
-    user-facing contract).
+    user-facing contract). A write whose outcome is not known keeps the turn too
+    (issue #2265): it may have landed, and only the closing text says so.
 
     Persists whatever complete segments the loop produced before the failure,
     then closes the turn with one more assistant message carrying a real
@@ -352,11 +372,11 @@ async def _finalize_incomplete_turn(
     tool_calls and pending_apply, `stop_reason="incomplete"`, and
     `incomplete` set to the caller's reason code.
 
-    Returns None when there is no dispatcher or it recorded no side effect:
-    the caller falls through to today's rollback-and-raise behavior,
-    unchanged.
+    Returns None when there is no dispatcher, or it recorded no side effect and
+    holds no write of unknown outcome: the caller falls through to today's
+    rollback-and-raise behavior, unchanged.
     """
-    if dispatcher is None or not dispatcher.side_effects:
+    if dispatcher is None or not (dispatcher.side_effects or dispatcher.unknown_writes):
         return None
 
     for segment in segments:
@@ -370,8 +390,9 @@ async def _finalize_incomplete_turn(
     # rule, so the conversation never ends on a dangling tool_use/tool_result
     # pair and the next turn's reconstructed history is always replayable.
     # _closing_incomplete_text names any side effect the loop's segments
-    # never recorded (the mid-dispatch cancellation gap), so this message is
-    # never a bare reference to nothing when that happened.
+    # never recorded (the mid-dispatch cancellation gap) and any write of
+    # unknown outcome, so this message is never a bare reference to nothing
+    # when that happened.
     closing_text = _closing_incomplete_text(segments=segments, dispatcher=dispatcher)
     await conversation_repo.append_assistant_turn(
         db,
