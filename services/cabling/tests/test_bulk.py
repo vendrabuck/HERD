@@ -3109,3 +3109,86 @@ async def test_a_row_replaces_a_stored_canvas_no_export_could_hold(fmt):
     assert (row["action"], row["reason"]) == ("update", None)
     after = (await lab.stored(TestSessionLocal))[own]
     assert _device_names(after["canvas_data"]) == ["led", "led "]
+
+
+# A row that says nothing of the canvas changes no stored canvas (issue #2443) -------------
+
+NO_CANVAS_REASON = (
+    "the row has no canvas, so it does not say what the topology holds; add the canvas, which "
+    'an export writes, or write an empty one, {"nodes": [], "edges": []}, to empty the topology'
+)
+_EMPTY = {"nodes": [], "edges": []}
+_NO_CANVAS_ROWS = {
+    "absent": {},
+    "null": {"canvas": None},
+    "under_another_key": {"canvas_data": lab.pair_canvas("led", "sw-b")},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("by", ["id", "name"])
+@pytest.mark.parametrize("kind", sorted(_NO_CANVAS_ROWS))
+async def test_a_row_with_no_canvas_never_updates_a_topology(kind, by, dry_run):
+    """Its row is rejected, whichever way it names the topology, and nothing stored
+    changes. The row after it, which has a canvas, is still written, so the import ran."""
+    await lab.cable_every_pair(TestSessionLocal)
+    own = await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    other = await lab.store(TestSessionLocal, "Other", lab.ONE, lab.pair_canvas("sw-a", "led"))
+    before = await lab.stored(TestSessionLocal)
+    row = {"name": "Lab", **({"id": own} if by == "id" else {}), **_NO_CANVAS_ROWS[kind]}
+    changed = {"id": other, "name": "Other", "canvas": lab.pair_canvas("led", "sw-b")}
+    async with _client_as("one") as client:
+        rows = await lab.import_file(client, [row, changed], "json", dry_run)
+    assert [(r["action"], r["identity"], r["reason"]) for r in rows] == [
+        ("reject", "Lab", NO_CANVAS_REASON),
+        ("update", "Other", None),
+    ]
+    after = await lab.stored(TestSessionLocal)
+    assert after[own] == before[own]
+    assert (after[other] == before[other]) == dry_run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("fields", [*_NO_CANVAS_ROWS.values(), {"canvas": _EMPTY}])
+async def test_a_row_with_no_canvas_still_creates_an_empty_topology(fields, dry_run):
+    kept = await lab.store(TestSessionLocal, "Other", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    before = await lab.stored(TestSessionLocal)
+    async with _client_as("one") as client:
+        [row] = await lab.import_file(client, [{"name": "Lab", **fields}], "json", dry_run)
+    assert (row["action"], row["reason"]) == ("create", None)
+    after = await lab.stored(TestSessionLocal)
+    assert after.pop(kept) == before[kept]
+    assert [(t["name"], t["canvas_data"], len(t["versions"])) for t in after.values()] == (
+        [] if dry_run else [("Lab", _EMPTY, 1)]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_an_empty_canvas_that_the_file_writes_out_empties_the_topology(dry_run):
+    own = await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    before = await lab.stored(TestSessionLocal)
+    async with _client_as("one") as client:
+        item = {"id": own, "name": "Lab", "canvas": _EMPTY}
+        [row] = await lab.import_file(client, [item], "json", dry_run)
+    assert (row["action"], row["reason"]) == ("update", None)
+    after = await lab.stored(TestSessionLocal)
+    if dry_run:
+        assert after == before
+    else:
+        assert after[own]["canvas_data"] == _EMPTY
+        assert [v["canvas_data"] for v in after[own]["versions"]] == [
+            lab.pair_canvas("sw-a", "sw-b"),
+            _EMPTY,
+        ]
+
+
+@pytest.mark.asyncio
+async def test_a_row_with_no_canvas_for_another_users_topology_is_refused_as_not_theirs():
+    """Whose topology it is comes first, as for a row that has a canvas."""
+    theirs = await lab.store(TestSessionLocal, "Lab", lab.TWO, lab.pair_canvas("sw-a", "sw-b"))
+    async with _client_as("one") as client:
+        [row] = await lab.import_file(client, [{"id": theirs, "name": "Lab"}], "json", False)
+    assert (row["action"], row["reason"]) == ("reject", NOT_OWNED_REASON)

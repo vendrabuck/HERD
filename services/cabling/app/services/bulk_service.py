@@ -158,6 +158,14 @@ NAME_DIFFERS_BY_OUTER_SPACE_REASON = (
     "space at the start or end; correct the name, or give a new topology another name"
 )
 
+# A JSON row that would update a topology and whose `canvas` is absent or null (issue
+# #2443): it says nothing of the canvas, so it changes none. A row that creates a topology
+# may leave it out, and creates an empty one.
+NO_CANVAS_REASON = (
+    "the row has no canvas, so it does not say what the topology holds; add the canvas, which "
+    'an export writes, or write an empty one, {"nodes": [], "edges": []}, to empty the topology'
+)
+
 # A row whose handling raised something other than an HTTPException: the reason and
 # the log carry the exception's class name.
 ROW_FAILED_REASON_PREFIX = "row could not be imported: "
@@ -950,6 +958,8 @@ async def _import_topology_rows(
             existing, refusal = await _row_target(
                 db, _topology_id(rec.get("id")), name, fmt, actor_id, is_admin, created
             )
+            if existing is not None and rec.get("canvas") is None:
+                refusal = NO_CANVAS_REASON
             if refusal is not None:
                 report.rows.append(
                     RowResult(row=index, action="reject", identity=identity, reason=refusal)
