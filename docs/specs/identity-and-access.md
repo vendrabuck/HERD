@@ -1528,7 +1528,7 @@ user can see (`inventory.md`) and which resources ACL grants open to them (secti
   `1 ticked item left the list, so it was unticked.`, or, with their number,
   `2 ticked items left the list, so they were unticked.` The number counts every
   tick dropped since the last tick, untick, or move in that pane, any of which empties
-  the line; the line stays when a dropped item is listed again. The rule is the page's:
+  the line, as does the answer that an add was taken; the line stays when a dropped item is listed again. The rule is the page's:
   the bulk routes judge the ids alone and cannot know what was listed (IAM-GROUP-8,
   IAM-GROUP-9, IAM-GROUP-13). The device group page's two lists are the same component
   (`inventory.md`, INV-GRP-22). \
@@ -1542,12 +1542,13 @@ user can see (`inventory.md`) and which resources ACL grants open to them (secti
   stays as the server sent it, and a failure that names no offered user reads as
   `errorDetail` words it. The add's ticks stay (issue #2333): the ones on users still
   listed go with the next press, and the one on a user the read took away is dropped and
-  counted in the pane's status line (IAM-GROUP-15). From the press of an add until its
+  counted in the pane's status line (IAM-GROUP-15), also when it left before the
+  refusal came. To the list, an add whose promise rejects was not taken. From the press of an add until its
   answer both move buttons are disabled; the page shows `Loading...` in place of the
   panes meanwhile. The device group page's two lists do the same (`inventory.md`,
   INV-GRP-23). \
   Enforced in: `frontend/src/api/groups.ts` (`useBulkAddMembers`); `frontend/src/pages/admin/GroupDetailPage.tsx` (`handleAssign`); `frontend/src/lib/refusedAdd.ts` (`toastRefusedAdd`); `frontend/src/components/ui/TransferList.tsx` (`moveOnceTaken`) \
-  Pinned by: `frontend/src/test/pages/refusedAdd.test.tsx` (`names the refused item, drops it from the list, and keeps the rest ticked for a second press`, `with a failure that names nothing, shows its fallback and still reads again and keeps the rest ticked`); `frontend/src/test/components/TransferList.test.tsx` (`a refused add keeps its ticks, and the next press sends what is still listed`, `an add that was taken drops the ticks it sent and no other`, `an item an add took is not said to be unticked when it leaves before the answer`, `both buttons are disabled until the answer (%s) is there`, `a removal drops its ticks at the press, before any answer`); `frontend/src/test/lib/refusedAdd.test.ts` (`writes each listed id as its name, and leaves an id the list does not hold`, `keeps the rest of the sentence, the count of the ids it does not list included`, `puts a name in as it is: an id, a replacement pattern, or an open isolate in it changes nothing else`, `names every id of a sentence whose ids alone pass the length bound`, `%s shows what it showed before, with no options`)
+  Pinned by: `frontend/src/test/pages/refusedAdd.test.tsx` (`names the refused item, drops it from the list, and keeps the rest ticked for a second press`, `with a failure that names nothing, shows its fallback and still reads again and keeps the rest ticked`); `frontend/src/test/components/TransferList.test.tsx` (`a refused add keeps its ticks, and the next press sends what is still listed`, `an item that leaves before the refusal is counted as unticked, and the rest stay ticked`, `an add whose promise rejects counts as not taken: the ticks stay and the buttons are freed`, `an add that was taken drops the ticks it sent and no other`, `an item an add took is not said to be unticked when it leaves before the answer`, `both buttons are disabled until the answer (%s) is there`, `a removal drops its ticks at the press, before any answer`); `frontend/src/test/lib/refusedAdd.test.ts` (`writes each listed id as its name, and leaves an id the list does not hold`, `keeps the rest of the sentence, the count of the ids it does not list included`, `puts a name in as it is: an id, a replacement pattern, or an open isolate in it changes nothing else`, `names every id of a sentence whose ids alone pass the length bound`, `%s shows what it showed before, with no options`)
 
 **Out of scope.** Device groups and device visibility are in `inventory.md`.
 

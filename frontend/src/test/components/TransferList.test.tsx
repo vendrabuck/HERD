@@ -345,8 +345,10 @@ describe.each([
 // when it was refused.
 describe("an add's ticks wait for its answer (issue #2333)", () => {
   function mount(onUnassign: (ids: string[]) => void = vi.fn()) {
-    const answers: ((taken: boolean) => void)[] = [];
-    const onAssign = vi.fn((_ids: string[]) => new Promise<boolean>((resolve) => answers.push(resolve)));
+    const answers: { resolve: (taken: boolean) => void; reject: (err: Error) => void }[] = [];
+    const onAssign = vi.fn(
+      (_ids: string[]) => new Promise<boolean>((resolve, reject) => answers.push({ resolve, reject })),
+    );
     const ui = (now: TransferItem[]) => (
       <TransferList availableItems={now} assignedItems={assigned} onAssign={onAssign} onUnassign={onUnassign} />
     );
@@ -354,7 +356,8 @@ describe("an add's ticks wait for its answer (issue #2333)", () => {
     return {
       onAssign,
       setItems: (now: TransferItem[]) => view.rerender(ui(now)),
-      answer: (at: number, value: boolean) => act(async () => answers[at](value)),
+      answer: (at: number, value: boolean) => act(async () => answers[at].resolve(value)),
+      reject: (at: number) => act(async () => answers[at].reject(new Error("lost"))),
     };
   }
 
@@ -406,6 +409,33 @@ describe("an add's ticks wait for its answer (issue #2333)", () => {
     setItems(available.filter((p) => p.label !== "Alice"));
     await answer(0, true);
     expect(said()).toEqual(["", ""]);
+  });
+
+  it("an item that leaves before the refusal is counted as unticked, and the rest stay ticked", async () => {
+    const { setItems, answer } = mount();
+    tick("Alice");
+    tick("Bob");
+    fireEvent.click(add());
+    setItems(available.filter((p) => p.label !== "Alice"));
+    await answer(0, false);
+    expect(said()).toEqual(["1 ticked item left the list, so it was unticked.", ""]);
+    expect(box("Bob")).toBeChecked();
+    expect(box("Charlie")).not.toBeChecked();
+  });
+
+  it("an add whose promise rejects counts as not taken: the ticks stay and the buttons are freed", async () => {
+    const { onAssign, reject } = mount();
+    tick("Alice");
+    tick("Diana");
+    fireEvent.click(add());
+    expect(add()).toBeDisabled();
+    await reject(0);
+    expect(box("Alice")).toBeChecked();
+    expect(box("Bob")).not.toBeChecked();
+    expect(add()).toBeEnabled();
+    expect(remove()).toBeEnabled();
+    fireEvent.click(add());
+    expect(onAssign.mock.calls).toEqual([[["1"]], [["1"]]]);
   });
 
   it.each([true, false])("both buttons are disabled until the answer (%s) is there", async (value) => {

@@ -13,7 +13,8 @@ interface TransferListProps {
    * Sends an add and answers whether it was taken. The ticks it was sent with go
    * only when it was (issue #2333); a refused one leaves them, so the page can take
    * what can no longer be added from `availableItems` and the rest is sent again
-   * with one press. The page reports the refusal itself.
+   * with one press. The page reports the refusal itself; a rejection counts as not
+   * taken and is not reported here.
    */
   onAssign: (ids: string[]) => Promise<boolean>;
   onUnassign: (ids: string[]) => void;
@@ -85,16 +86,18 @@ function usePane(items: TransferItem[]) {
     const sent = new Set(ticked);
     setDropped(0);
     setSending(true);
+    let taken = false;
     try {
-      if (await send([...sent])) {
-        // Only what was sent: a tick set meanwhile was not part of the move.
-        setTicks((now) => new Set([...now].filter((id) => !sent.has(id))));
-        // An item the move took may have left the list before the answer: it was moved, not unticked.
-        setDropped(0);
-      }
-    } finally {
-      setSending(false);
+      taken = await send([...sent]);
+    } catch {
+      // No answer: not known to be taken, so the ticks stay as after a refusal.
     }
+    setSending(false);
+    if (!taken) return;
+    // Only what was sent: a tick set meanwhile was not part of the move.
+    setTicks((now) => new Set([...now].filter((id) => !sent.has(id))));
+    // An item the move took may have left the list before the answer: it was moved, not unticked.
+    setDropped(0);
   };
 
   return { search, setSearch, listed, ticked, dropped, sending, toggle, move, moveOnceTaken };
