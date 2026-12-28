@@ -291,8 +291,9 @@ def _worst_case_action_ms(timeout: int) -> int:
 def test_the_one_row_budget_is_unchanged_for_l1_and_l2():
     """Issue #1482 must not move the L1 and L2 budget: the default is still three
     actions (login, op, logout), 5 minutes at the default timeout and 19 at 120s,
-    and for every whole-second timeout up to an hour it is the plain round-up of
-    3 x (3 x timeout + 0.6s) it was before."""
+    and for every whole-second timeout from 7s up to an hour it is the plain round-up of
+    3 x (3 x timeout + 0.6s) it was before. Below that the time a result is tried for
+    decides (issue #2386)."""
     assert ROW_DRIVER_ACTIONS == 3
     assert claim_budget() == claim_budget(3) == timedelta(minutes=5)
     assert WiringRowClaims().budget == timedelta(minutes=5)
@@ -300,7 +301,7 @@ def test_the_one_row_budget_is_unchanged_for_l1_and_l2():
         assert claim_budget() == timedelta(minutes=19)
         assert WiringRowClaims().budget == timedelta(minutes=19)
     slacks = []
-    for timeout in range(1, 3601):
+    for timeout in range(7, 3601):
         with patch.object(settings, "execution_timeout_seconds", timeout):
             before = -(-(3 * _worst_case_action_ms(timeout)) // 60_000)  # ceil
             assert claim_budget() == timedelta(minutes=before), timeout
@@ -317,6 +318,64 @@ ALLOWANCE_MS = 1000
 # The dependency install's own timeout (issue #1495); a literal here, so a change to
 # the constant is seen.
 INSTALL_MS = 60_000
+
+# How long a run's result can be tried for once its call has ended (CFG-EXEC-25): the
+# window, and the drop of the connection its last try hung on. A literal here, so a
+# change to the window is seen.
+RESULT_MS = 60_000 + 2_000
+
+
+@pytest.mark.parametrize("install_ms", [0, INSTALL_MS], ids=["no_install", "install"])
+def test_a_rows_budget_outlives_its_calls_and_the_tries_for_their_results(install_ms):
+    """Issue #2386: an L1 row or an L2 remove is claimed for one call and an L2 add for
+    two (the add and the undo of a lost join), each at its worst case and each with its
+    result tried for to the end. The login and the logout are outside the claim. For
+    every whole-second timeout up to an hour the claim outlives them."""
+    longer = {3: [], 4: []}
+    with patch.object(settings, "allow_driver_pip_install", bool(install_ms)):
+        for timeout in range(1, 3601):
+            action = install_ms + _worst_case_action_ms(timeout)
+            with patch.object(settings, "execution_timeout_seconds", timeout):
+                for driver_actions, timeouts in longer.items():
+                    budget = claim_budget(driver_actions) // timedelta(milliseconds=1)
+                    assert budget > (driver_actions - 2) * (action + RESULT_MS), timeout
+                    if budget != (driver_actions * action // 60_000 + 1) * 60_000:
+                        timeouts.append(timeout)
+    # Where the results' windows decide: at no other timeout did the budget move.
+    expected = {3: [], 4: []} if install_ms else {3: [*range(1, 7)], 4: [*range(1, 15)]}
+    assert longer == expected
+
+
+@pytest.mark.parametrize("timeout", [1, 6])
+@pytest.mark.parametrize(
+    ("layer", "build"), [("l1", True), ("l1", False), ("l2", True), ("l2", False)]
+)
+async def test_no_other_pass_takes_a_row_while_its_result_is_tried_for(layer, build, timeout):
+    """Issue #2386: the call ran three attempts to the timeout and its result is tried for
+    to the end of the window. Another retry pass that comes then loses the claim: with it,
+    the driver would be called a second time for a call that has already been made."""
+    row_id = await _seed_layer(layer, intended="ACTIVE" if build else "RELEASED")
+    model = {"l1": L1ConnectionAssignment, "l2": L2PortAssignment}[layer]
+    clock = _VirtualClock()
+    taken = []
+
+    async def tried_to_the_end(db, run, status, **fields):
+        clock.advance((_worst_case_action_ms(timeout) + RESULT_MS) / 1000)
+        async with TestSessionLocal() as s:
+            rival = WiringRowClaims()
+            taken.append(
+                await rival.claim(s, model, row_id, intended="ACTIVE" if build else "RELEASED")
+            )
+        return run
+
+    with ExitStack() as stack:
+        _virtual_clock_patches(clock, stack)
+        stack.enter_context(patch.object(settings, "execution_timeout_seconds", timeout))
+        stack.enter_context(
+            patch("app.services.execution_service.update_execution_run", tried_to_the_end)
+        )
+        await _drive_one(layer, row_id, WiringRowClaims(), SUCCESS, build=build)
+    assert taken == [False]
 
 
 def test_with_pip_install_on_the_budget_counts_one_install_per_action():
@@ -412,8 +471,8 @@ def test_l3_pin_claim_budget_outlives_every_drive_and_by_at_most_a_minute(timeou
     """The invariant, enumerated: for every route-operation count R from 0 to 300 and
     a few far larger ones, the budget is strictly longer than the worst case of the
     whole drive (R + 2 actions) plus the allowance for each action, never under the
-    one-row budget, and at most one minute longer than that sum or the one-row worst
-    case, whichever is longer: the bound on how long a dead holder can keep a pin."""
+    one-row budget, and at most one minute longer than that sum unless it is the one-row
+    budget: the bound on how long a dead holder can keep a pin."""
     per_action = _worst_case_action_ms(timeout)
     with patch.object(settings, "execution_timeout_seconds", timeout):
         one_row = claim_budget() // timedelta(milliseconds=1)
@@ -422,7 +481,7 @@ def test_l3_pin_claim_budget_outlives_every_drive_and_by_at_most_a_minute(timeou
             drive = (route_operations + 2) * (per_action + ALLOWANCE_MS)
             assert budget > drive, route_operations
             assert budget >= one_row, route_operations
-            assert budget <= max(drive, 3 * per_action) + 60_000, route_operations
+            assert budget <= max(drive + 60_000, one_row), route_operations
 
 
 def test_the_route_limit_puts_a_number_on_the_longest_claim_at_the_defaults():

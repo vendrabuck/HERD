@@ -1917,7 +1917,9 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   passed. A try that hangs, in its write or in the rollback after it, is cut after 20
   seconds, and any try at the 60th second; dropping a silent connection takes about 2
   seconds more. The caller waits meanwhile, a request, a poll, or a wiring pass; a consumed
-  message is kept from a second delivery by its heartbeat. The write moves only a run that is `PENDING` or `RUNNING`: a run another writer
+  message is kept from a second delivery by its heartbeat, and an L1 or L2 row that a retry
+  drives is kept from another pass by its claim (WIRE-CLAIM-3, which names the limit for an
+  L3 pin). The write moves only a run that is `PENDING` or `RUNNING`: a run another writer
   finished meanwhile keeps what is stored, logged at WARNING (`run_already_finished`), and
   an on-demand call answers that stored run.
   When every try failed, or the row is gone, the result is logged at ERROR
