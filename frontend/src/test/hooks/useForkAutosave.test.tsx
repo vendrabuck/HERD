@@ -383,6 +383,75 @@ describe("useForkAutosave", () => {
       expect(putForkCanvasMock).toHaveBeenCalledTimes(3);
     });
 
+    // Sends a draft of each label, none answered yet: the ends come back in that order.
+    async function outInOrder(...sent: string[]) {
+      const ends: { take: () => void; lose: () => void }[] = [];
+      const hook = open();
+      for (const label of sent) {
+        putForkCanvasMock.mockImplementationOnce(
+          () =>
+            new Promise((resolve, reject) => {
+              ends.push({
+                take: () => resolve({ id: "f-1", valid: true, invalid_edges: [] }),
+                lose: () => reject(new Error("Network Error")),
+              });
+            }),
+        );
+        hook.rerender({ canvas: canvasWith(label) });
+        await act(async () => void hook.result.current.flush());
+      }
+      expect(putForkCanvasMock).toHaveBeenCalledTimes(sent.length);
+      const last = () => putForkCanvasMock.mock.lastCall?.[1] as CanvasData;
+      return { ...hook, ends, last };
+    }
+
+    it("and is answered after a newer one, a still older one before it: it is sent again", async () => {
+      const { result, rerender, ends, last } = await outInOrder("b", "c", "d");
+      ends[2].take();
+      await pass(0);
+      rerender({ canvas: canvasWith("c") });
+      ends[0].lose();
+      await pass(0);
+      ends[1].take();
+      await pass(2000);
+      expect(putForkCanvasMock).toHaveBeenCalledTimes(4);
+      expect(last()).toEqual(canvasWith("c"));
+      expect(result.current.status).toBe("saved");
+    });
+
+    it("and was sent twice, the second one lost: the answer to the first one sends it again", async () => {
+      const { result, ends } = await outInOrder("b", "b");
+      ends[1].lose();
+      await pass(0);
+      expect(result.current.status).toBe("error");
+      ends[0].take();
+      await pass(0);
+      await pass(2000);
+      expect(putForkCanvasMock).toHaveBeenCalledTimes(3);
+      expect(result.current.status).toBe("saved");
+    });
+
+    it("and is taken after a newer edit was made and undone at once: the canvas on screen is sent", async () => {
+      const { rerender, ends, last } = await outInOrder("b");
+      rerender({ canvas: canvasWith("c") });
+      await pass(1000);
+      rerender({ canvas: canvasWith("a") });
+      ends[0].take();
+      await pass(0);
+      await pass(2000);
+      expect(putForkCanvasMock).toHaveBeenCalledTimes(2);
+      expect(last()).toEqual(canvasWith("a"));
+    });
+
+    it("and is committed then, and stored: the failure no longer stands", async () => {
+      const { result, ends } = await outInOrder("b");
+      ends[0].lose();
+      await pass(0);
+      expect(result.current.status).toBe("error");
+      act(() => result.current.markClean(canvasWith("b")));
+      expect(result.current.status).toBe("saved");
+    });
+
     // The draft of "b" is out and its edit is undone to "a". Then a Commit ends first.
     describe("and a Commit that ends before it", () => {
       const labels = () =>
