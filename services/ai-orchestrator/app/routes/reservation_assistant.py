@@ -476,7 +476,7 @@ class _Turn:
     dispatcher: ToolDispatcher | None = None
     # Issue #871: shared-mutable output params (see AIClient's docstring), mutated in
     # place by the loop, so they still hold whatever completed if a later failure
-    # raises out of it, letting the routes' except branches persist a real, non-empty turn
+    # raises out of it, letting _settle_failed_turn persist a real, non-empty turn
     # instead of rolling back writes that already landed.
     segments: list[TurnSegment] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
@@ -573,11 +573,103 @@ class _NoResultError(AIError):
     """The streamed loop ended with neither a result nor an exception."""
 
 
-def _stream_failure_detail(exc: AIError) -> str:
-    """The fixed text of the `error` frame for `exc`, never the exception's own."""
-    if isinstance(exc, _NoResultError):
-        return ASSISTANT_NO_ANSWER_DETAIL
-    return ASSISTANT_CALL_FAILED_DETAIL
+@dataclass(frozen=True)
+class _TurnFailure:
+    """What a rolled-back turn tells the client: the buffered route's status and detail;
+    the streamed route sends the detail alone, in its `error` frame."""
+
+    status_code: int
+    detail: str
+
+
+@dataclass(frozen=True)
+class _FailureLines:
+    """The log messages of a failed turn, which differ between the routes."""
+
+    unreachable: str
+    ai_error: str
+    unexpected: str
+    # Whether the unexpected error's line also names the reservation and the class.
+    unexpected_detail: bool
+
+
+_BUFFERED_LINES = _FailureLines(
+    unreachable="ai_assistant_provider_unreachable: %s",
+    ai_error="ai_assistant_failed",
+    unexpected="ai_assistant_unexpected_error",
+    unexpected_detail=True,
+)
+_STREAM_LINES = _FailureLines(
+    unreachable="ai_assistant_stream_provider_unreachable: %s",
+    ai_error="ai_assistant_stream_failed",
+    unexpected="ai_assistant_stream_failed",
+    unexpected_detail=False,
+)
+
+
+async def _settle_failed_turn(
+    turn: _Turn, exc: Exception, lines: _FailureLines
+) -> AssistantResponse | _TurnFailure:
+    """THE one place a turn whose loop raised is ended, for both routes: kept and
+    answered as incomplete when a write landed or may have (_finalize_incomplete_turn,
+    issue #871), else rolled back, metered, and answered with a fixed detail.
+
+    The answer and the stored rows never carry the exception's own text (CWE-209); the
+    log does. An exception class with no branch of its own (issues #1037, #1280: a bug
+    in a tool handler, a database error inside the loop) is a bug by definition, so it
+    is logged with its traceback even when the turn is kept; an AIError or an
+    unreachable provider is logged only when the turn is rolled back.
+    """
+    if isinstance(exc, TimeoutError):
+        reason = INCOMPLETE_REASON_TIMEOUT
+        failure = _TurnFailure(
+            status.HTTP_504_GATEWAY_TIMEOUT,
+            f"Assistant did not respond within {settings.assistant_overall_deadline_s:.0f}s",
+        )
+    elif isinstance(exc, AIProviderUnavailableError):
+        # Configured but unreachable endpoint: a 503 (issue #131).
+        reason = INCOMPLETE_REASON_PROVIDER_UNAVAILABLE
+        failure = _TurnFailure(status.HTTP_503_SERVICE_UNAVAILABLE, AI_PROVIDER_UNREACHABLE_DETAIL)
+    else:
+        reason = INCOMPLETE_REASON_AI_ERROR
+        no_result = isinstance(exc, _NoResultError)
+        failure = _TurnFailure(
+            status.HTTP_502_BAD_GATEWAY,
+            ASSISTANT_NO_ANSWER_DETAIL if no_result else ASSISTANT_CALL_FAILED_DETAIL,
+        )
+    if not isinstance(exc, (TimeoutError, AIError)):
+        extra = {"reservation_id": str(turn.reservation_id), "error_class": type(exc).__name__}
+        logger.exception(
+            lines.unexpected, exc_info=exc, extra=extra if lines.unexpected_detail else None
+        )
+
+    incomplete_response = await _finalize_incomplete_turn(
+        db=turn.db,
+        conversation=turn.conversation,
+        dispatcher=turn.dispatcher,
+        segments=turn.segments,
+        usage=turn.usage,
+        user_id=turn.user_id,
+        question=turn.question,
+        reason=reason,
+    )
+    if incomplete_response is not None:
+        return incomplete_response
+
+    # Wedge-bug fix: discard the flushed-but-uncommitted user turn so a failed turn
+    # leaves no orphan trailing user message. If we committed the user turn without the
+    # assistant reply, the next turn's reconstructed message history would have two
+    # consecutive user messages, causing a 400 from the provider and permanently jamming
+    # the conversation.
+    await turn.db.rollback()
+    # Issue #1034: the turn is discarded but the provider calls it made are metered, in
+    # a fresh transaction.
+    await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
+    if isinstance(exc, AIProviderUnavailableError):
+        logger.warning(lines.unreachable, exc)
+    elif isinstance(exc, AIError):
+        logger.exception(lines.ai_error, exc_info=exc)
+    return failure
 
 
 @router.post("/{reservation_id}/assistant", response_model=AssistantResponse)
@@ -602,114 +694,11 @@ async def reservation_assistant(
         async with asyncio.timeout(settings.assistant_overall_deadline_s):
             async with turn.new_dispatcher() as turn.dispatcher:
                 result = await ai.answer_reservation_question_with_tools(**turn.loop_arguments())
-    except asyncio.TimeoutError as exc:
-        incomplete_response = await _finalize_incomplete_turn(
-            db=turn.db,
-            conversation=turn.conversation,
-            dispatcher=turn.dispatcher,
-            segments=turn.segments,
-            usage=turn.usage,
-            user_id=turn.user_id,
-            question=turn.question,
-            reason=INCOMPLETE_REASON_TIMEOUT,
-        )
-        if incomplete_response is not None:
-            return incomplete_response
-        # Wedge-bug fix: discard the flushed-but-uncommitted user turn so a
-        # timed-out turn leaves no orphan trailing user message. If we committed
-        # the user turn without the assistant reply, the next turn's reconstructed
-        # message history would have two consecutive user messages, causing a 400
-        # from the provider and permanently jamming the conversation.
-        await turn.db.rollback()
-        # Issue #1034, on every rollback below as well: the turn is discarded
-        # but the provider calls it made are metered, in a fresh transaction.
-        await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
-        raise HTTPException(
-            status.HTTP_504_GATEWAY_TIMEOUT,
-            f"Assistant did not respond within {settings.assistant_overall_deadline_s:.0f}s",
-        ) from exc
-    except AIProviderUnavailableError as exc:
-        incomplete_response = await _finalize_incomplete_turn(
-            db=turn.db,
-            conversation=turn.conversation,
-            dispatcher=turn.dispatcher,
-            segments=turn.segments,
-            usage=turn.usage,
-            user_id=turn.user_id,
-            question=turn.question,
-            reason=INCOMPLETE_REASON_PROVIDER_UNAVAILABLE,
-        )
-        if incomplete_response is not None:
-            return incomplete_response
-        # Configured but unreachable endpoint: a 503, matching the issue #131
-        # standardization. Caught before AIError (its subclass); rolls back the
-        # flushed user turn like the other failure branches so no orphan persists.
-        await turn.db.rollback()
-        await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
-        logger.warning("ai_assistant_provider_unreachable: %s", exc)
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            AI_PROVIDER_UNREACHABLE_DETAIL,
-        ) from exc
-    except AIError as exc:
-        incomplete_response = await _finalize_incomplete_turn(
-            db=turn.db,
-            conversation=turn.conversation,
-            dispatcher=turn.dispatcher,
-            segments=turn.segments,
-            usage=turn.usage,
-            user_id=turn.user_id,
-            question=turn.question,
-            reason=INCOMPLETE_REASON_AI_ERROR,
-        )
-        if incomplete_response is not None:
-            return incomplete_response
-        # Roll back first so the failed turn's user message never persists, then
-        # log the exception detail server-side and return a generic message so a
-        # backend exception string is never exposed to the client (CWE-209).
-        await turn.db.rollback()
-        await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
-        logger.exception("ai_assistant_failed")
-        raise HTTPException(
-            status.HTTP_502_BAD_GATEWAY,
-            ASSISTANT_CALL_FAILED_DETAIL,
-        ) from exc
     except Exception as exc:
-        # Issue #1280, the buffered twin of the streaming route's outer guard
-        # (#1037): an exception class none of the branches above names (a bug
-        # in a tool handler, a database error inside the loop) answers the
-        # same neutral 502 as an AIError instead of FastAPI's plain 500. The
-        # #871 carve-out holds: a write that already landed keeps the turn and
-        # answers 200 with `incomplete: "ai_error"`. The response and the
-        # stored rows carry no exception text (an unnamed exception's text can
-        # carry an internal URL or upstream body); the log line carries the
-        # traceback for the operator, like the streaming guard, since an
-        # unnamed exception is a bug by definition.
-        logger.exception(
-            "ai_assistant_unexpected_error",
-            extra={
-                "reservation_id": str(reservation_id),
-                "error_class": type(exc).__name__,
-            },
-        )
-        incomplete_response = await _finalize_incomplete_turn(
-            db=turn.db,
-            conversation=turn.conversation,
-            dispatcher=turn.dispatcher,
-            segments=turn.segments,
-            usage=turn.usage,
-            user_id=turn.user_id,
-            question=turn.question,
-            reason=INCOMPLETE_REASON_AI_ERROR,
-        )
-        if incomplete_response is not None:
-            return incomplete_response
-        await turn.db.rollback()
-        await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
-        raise HTTPException(
-            status.HTTP_502_BAD_GATEWAY,
-            ASSISTANT_CALL_FAILED_DETAIL,
-        ) from exc
+        settled = await _settle_failed_turn(turn, exc, _BUFFERED_LINES)
+        if isinstance(settled, _TurnFailure):
+            raise HTTPException(settled.status_code, settled.detail) from exc
+        return settled
 
     response = await _finish_turn(turn, result)
     logger.info(
@@ -773,8 +762,8 @@ async def reservation_assistant_stream(
 async def _event_stream(turn: _Turn, ai: AIClient) -> AsyncIterator[str]:
     """The frames of _turn_frames, ending in exactly one `done` or `error` frame.
 
-    Issue #1037: the handlers of _turn_frames cover the failures of the loop; this outer guard
-    covers everything else, an exception raised BY one of them or by persistence
+    Issue #1037: _turn_frames settles every failure of the loop; this outer guard
+    covers everything else, an exception raised while settling one or by persistence
     (a database failure while committing the turn). `terminal_sent` records whether a
     terminal frame already went out, so the guard never adds a second one.
     """
@@ -812,7 +801,7 @@ async def _turn_frames(turn: _Turn, ai: AIClient) -> AsyncIterator[str]:
     try:
         # Issue #946: no yield may sit inside a timeout scope. A deadline
         # that fires while this generator is suspended at a yield cancels
-        # the CONSUMER, so the handlers below never run and the stream ends
+        # the CONSUMER, so the handler below never runs and the stream ends
         # with no terminal frame. So the deadline is ONE absolute instant
         # and only the wait for the NEXT event is bounded by it; each frame
         # is yielded after that scope has closed. Time spent suspended at a
@@ -839,107 +828,20 @@ async def _turn_frames(turn: _Turn, ai: AIClient) -> AsyncIterator[str]:
 
                 if result is None:
                     # The stream ended without a done event: one more failure of the
-                    # loop, so the AIError branch below keeps the turn or rolls it back.
+                    # loop, settled like any other.
                     raise _NoResultError(ASSISTANT_NO_ANSWER_DETAIL)
             finally:
                 # Close the inner generator on every exit (timeout, error,
                 # consumer disconnect): a no-op once it has finished.
                 await events.aclose()
-    except asyncio.TimeoutError:
-        incomplete_response = await _finalize_incomplete_turn(
-            db=turn.db,
-            conversation=turn.conversation,
-            dispatcher=turn.dispatcher,
-            segments=turn.segments,
-            usage=turn.usage,
-            user_id=turn.user_id,
-            question=turn.question,
-            reason=INCOMPLETE_REASON_TIMEOUT,
-        )
-        if incomplete_response is not None:
-            yield _sse("done", incomplete_response.model_dump(mode="json"))
-            return
-        # Discard the flushed-but-uncommitted user turn so a timed-out turn
-        # leaves no orphan trailing user message.
-        await turn.db.rollback()
-        await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
-        yield _sse(
-            "error",
-            {
-                "message": (
-                    f"Assistant did not respond within {settings.assistant_overall_deadline_s:.0f}s"
-                )
-            },
-        )
-    except AIProviderUnavailableError as exc:
-        incomplete_response = await _finalize_incomplete_turn(
-            db=turn.db,
-            conversation=turn.conversation,
-            dispatcher=turn.dispatcher,
-            segments=turn.segments,
-            usage=turn.usage,
-            user_id=turn.user_id,
-            question=turn.question,
-            reason=INCOMPLETE_REASON_PROVIDER_UNAVAILABLE,
-        )
-        if incomplete_response is not None:
-            yield _sse("done", incomplete_response.model_dump(mode="json"))
-            return
-        # A configured-but-unreachable provider that fails once the stream has
-        # already opened: a 503 status line is no longer possible, so surface
-        # it as the existing `error` event shape with a diagnosable message
-        # rather than dropping the connection. Roll back the flushed user turn
-        # so no orphan persists, exactly as the AIError branch does.
-        await turn.db.rollback()
-        await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
-        logger.warning("ai_assistant_stream_provider_unreachable: %s", exc)
-        yield _sse("error", {"message": AI_PROVIDER_UNREACHABLE_DETAIL})
-    except AIError as exc:
-        incomplete_response = await _finalize_incomplete_turn(
-            db=turn.db,
-            conversation=turn.conversation,
-            dispatcher=turn.dispatcher,
-            segments=turn.segments,
-            usage=turn.usage,
-            user_id=turn.user_id,
-            question=turn.question,
-            reason=INCOMPLETE_REASON_AI_ERROR,
-        )
-        if incomplete_response is not None:
-            yield _sse("done", incomplete_response.model_dump(mode="json"))
-            return
-        # Log the exception detail server-side; the client-facing error frame
-        # carries a generic message so no backend exception string leaks
-        # (CWE-209 stack-trace exposure). Roll back first so the failed turn's
-        # user message never persists.
-        await turn.db.rollback()
-        await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
-        logger.exception("ai_assistant_stream_failed")
-        yield _sse("error", {"message": _stream_failure_detail(exc)})
-    except Exception:
-        # Issue #1037: an exception class none of the branches above
-        # names (a bug in a tool handler, a database error inside the
-        # loop). Logged in full here; the client gets the same neutral
-        # frame as an AIError. The #871 carve-out holds: a write that
-        # already landed keeps the turn and ends it in `done`.
-        logger.exception("ai_assistant_stream_failed")
-        incomplete_response = await _finalize_incomplete_turn(
-            db=turn.db,
-            conversation=turn.conversation,
-            dispatcher=turn.dispatcher,
-            segments=turn.segments,
-            usage=turn.usage,
-            user_id=turn.user_id,
-            question=turn.question,
-            reason=INCOMPLETE_REASON_AI_ERROR,
-        )
-        if incomplete_response is not None:
-            yield _sse("done", incomplete_response.model_dump(mode="json"))
-            return
-        await turn.db.rollback()
-        await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
-        yield _sse("error", {"message": ASSISTANT_CALL_FAILED_DETAIL})
-    else:
-        # The `done` frame follows persistence.
-        response = await _finish_turn(turn, result)
-        yield _sse("done", response.model_dump(mode="json"))
+    except Exception as exc:
+        settled = await _settle_failed_turn(turn, exc, _STREAM_LINES)
+        if isinstance(settled, _TurnFailure):
+            yield _sse("error", {"message": settled.detail})
+        else:
+            yield _sse("done", settled.model_dump(mode="json"))
+        return
+
+    # The `done` frame follows persistence.
+    response = await _finish_turn(turn, result)
+    yield _sse("done", response.model_dump(mode="json"))
