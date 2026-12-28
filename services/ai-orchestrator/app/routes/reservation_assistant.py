@@ -19,6 +19,8 @@ import logging
 import uuid
 from collections import Counter
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
@@ -27,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import get_db
+from app.models.conversation import AssistantConversation
 from app.routes.bearer import bearer_token
 from app.schemas.assistant import (
     AssistantRequest,
@@ -42,11 +45,18 @@ from app.services.ai_client import (
     AIClient,
     AIError,
     AIProviderUnavailableError,
+    AssistantTurnResult,
     TurnSegment,
     ai_is_configured,
     get_ai_client,
 )
-from app.services.llm_provider import TextBlock, ToolResultBlock, ToolUseBlock, Usage
+from app.services.llm_provider import (
+    Message,
+    TextBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+    Usage,
+)
 from app.services.reservation_context import (
     ContextDeadlineExceededError,
     ContextUpstreamUnavailableError,
@@ -449,16 +459,60 @@ async def _finalize_incomplete_turn(
     )
 
 
-@router.post("/{reservation_id}/assistant", response_model=AssistantResponse)
-async def reservation_assistant(
+@dataclass
+class _Turn:
+    """One request's turn, as both routes run it: who asked what, and what its loop
+    has done so far."""
+
+    reservation_id: uuid.UUID
+    user_id: uuid.UUID
+    caller_name: str | None
+    token: str
+    question: str
+    db: AsyncSession
+    conversation: AssistantConversation
+    messages: list[Message]
+    # None until the dispatcher is open.
+    dispatcher: ToolDispatcher | None = None
+    # Issue #871: shared-mutable output params (see AIClient's docstring), mutated in
+    # place by the loop, so they still hold whatever completed if a later failure
+    # raises out of it, letting the routes' except branches persist a real, non-empty turn
+    # instead of rolling back writes that already landed.
+    segments: list[TurnSegment] = field(default_factory=list)
+    usage: Usage = field(default_factory=Usage)
+
+    def new_dispatcher(self) -> ToolDispatcher:
+        return ToolDispatcher(
+            token=self.token,
+            reservation_id=self.reservation_id,
+            char_cap=settings.assistant_tool_result_char_cap,
+            caller_id=self.user_id,
+            caller_name=self.caller_name,
+        )
+
+    def loop_arguments(self) -> dict[str, Any]:
+        """What either AIClient loop method is called with."""
+        return {
+            "messages": self.messages,
+            "dispatcher": self.dispatcher,
+            "max_iterations": settings.assistant_max_tool_iterations,
+            "per_call_timeout_s": settings.assistant_per_call_timeout_s,
+            "segments": self.segments,
+            "usage": self.usage,
+        }
+
+
+async def _begin_turn(
+    *,
     reservation_id: uuid.UUID,
     body: AssistantRequest,
-    user=Depends(get_current_user),
-    token: str = Depends(bearer_token),
-    ai: AIClient = Depends(get_ai_client),
-    db: AsyncSession = Depends(get_db),
-    seed_gatherer=Depends(get_reservation_seed_dep),
-) -> AssistantResponse:
+    user: dict[str, Any],
+    token: str,
+    db: AsyncSession,
+    seed_gatherer,
+) -> _Turn:
+    """What both routes do before the loop: refuse when no provider is configured, then
+    _prepare_turn."""
     if not ai_is_configured():
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -473,42 +527,90 @@ async def reservation_assistant(
         db=db,
         seed_gatherer=seed_gatherer,
     )
+    return _Turn(
+        reservation_id=reservation_id,
+        user_id=user_id,
+        caller_name=user.get("username"),
+        token=token,
+        question=body.question,
+        db=db,
+        conversation=conversation,
+        messages=messages,
+    )
 
-    dispatcher: ToolDispatcher | None = None
-    # Issue #871: shared-mutable output params (see AIClient's docstring).
-    # partial_segments/partial_usage are mutated in place by the loop below,
-    # so they still hold whatever completed if a later failure raises out of
-    # it, letting the except branches persist a real, non-empty turn instead
-    # of rolling back writes that already landed.
-    partial_segments: list[TurnSegment] = []
-    partial_usage = Usage()
+
+async def _finish_turn(turn: _Turn, result: AssistantTurnResult) -> AssistantResponse:
+    """Persist a turn whose loop returned, and answer it.
+
+    Issue #904: the overall deadline bounds only the model-and-tool loop. The routes
+    call this outside it, so a deadline can never interrupt the commit or persist the
+    same segments a second time as an incomplete turn (persistence happens at most once
+    per turn). dispatcher.call_log and side_effects stay readable after its async-with
+    exits (__aexit__ closes the HTTP client and times the calls still closing).
+    """
+    pending_apply = await _persist_turn(
+        db=turn.db,
+        conversation=turn.conversation,
+        turn=result,
+        user_id=turn.user_id,
+        question=turn.question,
+        dispatcher=turn.dispatcher,
+    )
+    return AssistantResponse(
+        answer=result.answer,
+        model=settings.ai_model,
+        input_tokens=result.usage.input_tokens,
+        output_tokens=result.usage.output_tokens,
+        stop_reason=result.stop_reason,
+        tool_calls=_tool_call_summaries(turn.dispatcher.call_log),
+        tool_iterations=result.iteration,
+        conversation_id=str(turn.conversation.id),
+        pending_apply=pending_apply,
+    )
+
+
+class _NoResultError(AIError):
+    """The streamed loop ended with neither a result nor an exception."""
+
+
+def _stream_failure_detail(exc: AIError) -> str:
+    """The fixed text of the `error` frame for `exc`, never the exception's own."""
+    if isinstance(exc, _NoResultError):
+        return ASSISTANT_NO_ANSWER_DETAIL
+    return ASSISTANT_CALL_FAILED_DETAIL
+
+
+@router.post("/{reservation_id}/assistant", response_model=AssistantResponse)
+async def reservation_assistant(
+    reservation_id: uuid.UUID,
+    body: AssistantRequest,
+    user=Depends(get_current_user),
+    token: str = Depends(bearer_token),
+    ai: AIClient = Depends(get_ai_client),
+    db: AsyncSession = Depends(get_db),
+    seed_gatherer=Depends(get_reservation_seed_dep),
+) -> AssistantResponse:
+    turn = await _begin_turn(
+        reservation_id=reservation_id,
+        body=body,
+        user=user,
+        token=token,
+        db=db,
+        seed_gatherer=seed_gatherer,
+    )
     try:
         async with asyncio.timeout(settings.assistant_overall_deadline_s):
-            async with ToolDispatcher(
-                token=token,
-                reservation_id=reservation_id,
-                char_cap=settings.assistant_tool_result_char_cap,
-                caller_id=user_id,
-                caller_name=user.get("username"),
-            ) as dispatcher:
-                turn = await ai.answer_reservation_question_with_tools(
-                    messages=messages,
-                    dispatcher=dispatcher,
-                    max_iterations=settings.assistant_max_tool_iterations,
-                    per_call_timeout_s=settings.assistant_per_call_timeout_s,
-                    segments=partial_segments,
-                    usage=partial_usage,
-                )
-                call_log = list(dispatcher.call_log)
+            async with turn.new_dispatcher() as turn.dispatcher:
+                result = await ai.answer_reservation_question_with_tools(**turn.loop_arguments())
     except asyncio.TimeoutError as exc:
         incomplete_response = await _finalize_incomplete_turn(
-            db=db,
-            conversation=conversation,
-            dispatcher=dispatcher,
-            segments=partial_segments,
-            usage=partial_usage,
-            user_id=user_id,
-            question=body.question,
+            db=turn.db,
+            conversation=turn.conversation,
+            dispatcher=turn.dispatcher,
+            segments=turn.segments,
+            usage=turn.usage,
+            user_id=turn.user_id,
+            question=turn.question,
             reason=INCOMPLETE_REASON_TIMEOUT,
         )
         if incomplete_response is not None:
@@ -518,23 +620,23 @@ async def reservation_assistant(
         # the user turn without the assistant reply, the next turn's reconstructed
         # message history would have two consecutive user messages, causing a 400
         # from the provider and permanently jamming the conversation.
-        await db.rollback()
+        await turn.db.rollback()
         # Issue #1034, on every rollback below as well: the turn is discarded
         # but the provider calls it made are metered, in a fresh transaction.
-        await usage_repo.record_failed_usage(db, user_id, partial_usage)
+        await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
         raise HTTPException(
             status.HTTP_504_GATEWAY_TIMEOUT,
             f"Assistant did not respond within {settings.assistant_overall_deadline_s:.0f}s",
         ) from exc
     except AIProviderUnavailableError as exc:
         incomplete_response = await _finalize_incomplete_turn(
-            db=db,
-            conversation=conversation,
-            dispatcher=dispatcher,
-            segments=partial_segments,
-            usage=partial_usage,
-            user_id=user_id,
-            question=body.question,
+            db=turn.db,
+            conversation=turn.conversation,
+            dispatcher=turn.dispatcher,
+            segments=turn.segments,
+            usage=turn.usage,
+            user_id=turn.user_id,
+            question=turn.question,
             reason=INCOMPLETE_REASON_PROVIDER_UNAVAILABLE,
         )
         if incomplete_response is not None:
@@ -542,8 +644,8 @@ async def reservation_assistant(
         # Configured but unreachable endpoint: a 503, matching the issue #131
         # standardization. Caught before AIError (its subclass); rolls back the
         # flushed user turn like the other failure branches so no orphan persists.
-        await db.rollback()
-        await usage_repo.record_failed_usage(db, user_id, partial_usage)
+        await turn.db.rollback()
+        await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
         logger.warning("ai_assistant_provider_unreachable: %s", exc)
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -551,13 +653,13 @@ async def reservation_assistant(
         ) from exc
     except AIError as exc:
         incomplete_response = await _finalize_incomplete_turn(
-            db=db,
-            conversation=conversation,
-            dispatcher=dispatcher,
-            segments=partial_segments,
-            usage=partial_usage,
-            user_id=user_id,
-            question=body.question,
+            db=turn.db,
+            conversation=turn.conversation,
+            dispatcher=turn.dispatcher,
+            segments=turn.segments,
+            usage=turn.usage,
+            user_id=turn.user_id,
+            question=turn.question,
             reason=INCOMPLETE_REASON_AI_ERROR,
         )
         if incomplete_response is not None:
@@ -565,8 +667,8 @@ async def reservation_assistant(
         # Roll back first so the failed turn's user message never persists, then
         # log the exception detail server-side and return a generic message so a
         # backend exception string is never exposed to the client (CWE-209).
-        await db.rollback()
-        await usage_repo.record_failed_usage(db, user_id, partial_usage)
+        await turn.db.rollback()
+        await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
         logger.exception("ai_assistant_failed")
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY,
@@ -591,79 +693,41 @@ async def reservation_assistant(
             },
         )
         incomplete_response = await _finalize_incomplete_turn(
-            db=db,
-            conversation=conversation,
-            dispatcher=dispatcher,
-            segments=partial_segments,
-            usage=partial_usage,
-            user_id=user_id,
-            question=body.question,
+            db=turn.db,
+            conversation=turn.conversation,
+            dispatcher=turn.dispatcher,
+            segments=turn.segments,
+            usage=turn.usage,
+            user_id=turn.user_id,
+            question=turn.question,
             reason=INCOMPLETE_REASON_AI_ERROR,
         )
         if incomplete_response is not None:
             return incomplete_response
-        await db.rollback()
-        await usage_repo.record_failed_usage(db, user_id, partial_usage)
+        await turn.db.rollback()
+        await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY,
             ASSISTANT_CALL_FAILED_DETAIL,
         ) from exc
 
-    # Issue #904: the overall deadline bounds only the model-and-tool loop
-    # above. Persisting a completed turn runs outside it, so a deadline can
-    # never interrupt the commit or re-enter _finalize_incomplete_turn with
-    # the same segments (persistence happens at most once per turn).
-    # dispatcher.call_log and side_effects stay readable after its async-with
-    # exits (__aexit__ closes the HTTP client and times the calls still closing).
-    pending_apply = await _persist_turn(
-        db=db,
-        conversation=conversation,
-        turn=turn,
-        user_id=user_id,
-        question=body.question,
-        dispatcher=dispatcher,
-    )
-
-    tool_calls = _tool_call_summaries(call_log)
-
+    response = await _finish_turn(turn, result)
     logger.info(
         "ai_reservation_assistant",
         extra={
             "reservation_id": str(reservation_id),
-            "conversation_id": str(conversation.id),
-            "model": settings.ai_model,
-            "input_tokens": turn.usage.input_tokens,
-            "output_tokens": turn.usage.output_tokens,
-            "stop_reason": turn.stop_reason,
+            "conversation_id": response.conversation_id,
+            "model": response.model,
+            "input_tokens": response.input_tokens,
+            "output_tokens": response.output_tokens,
+            "stop_reason": response.stop_reason,
             "question_length": len(body.question),
-            "tool_iterations": turn.iteration,
-            "tool_call_count": len(call_log),
-            "turn_count": conversation.turn_count,
+            "tool_iterations": response.tool_iterations,
+            "tool_call_count": len(response.tool_calls),
+            "turn_count": turn.conversation.turn_count,
         },
     )
-
-    return AssistantResponse(
-        answer=turn.answer,
-        model=settings.ai_model,
-        input_tokens=turn.usage.input_tokens,
-        output_tokens=turn.usage.output_tokens,
-        stop_reason=turn.stop_reason,
-        tool_calls=tool_calls,
-        tool_iterations=turn.iteration,
-        conversation_id=str(conversation.id),
-        pending_apply=pending_apply,
-    )
-
-
-class _NoResultError(AIError):
-    """The streamed loop ended with neither a result nor an exception."""
-
-
-def _stream_failure_detail(exc: AIError) -> str:
-    """The fixed text of the `error` frame for `exc`, never the exception's own."""
-    if isinstance(exc, _NoResultError):
-        return ASSISTANT_NO_ANSWER_DETAIL
-    return ASSISTANT_CALL_FAILED_DETAIL
+    return response
 
 
 def _sse(event: str, data: dict) -> str:
@@ -681,7 +745,7 @@ async def reservation_assistant_stream(
     db: AsyncSession = Depends(get_db),
     seed_gatherer=Depends(get_reservation_seed_dep),
 ) -> StreamingResponse:
-    """Streaming twin of POST .../assistant.
+    """The turn of POST .../assistant, sent as it happens.
 
     Emits Server-Sent Events: `status` (analyzing / running tools, with an
     `interim` flag telling the client to discard provisional tokens before a
@@ -691,239 +755,191 @@ async def reservation_assistant_stream(
     resolution) happens BEFORE the stream so 404/503/quota still surface as real
     HTTP statuses; only post-setup failures become an `error` event.
     """
-    if not ai_is_configured():
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            AI_NOT_CONFIGURED_DETAIL,
-        )
-
-    user_id = uuid.UUID(user["sub"])
-    conversation, messages = await _prepare_turn(
+    turn = await _begin_turn(
         reservation_id=reservation_id,
         body=body,
-        user_id=user_id,
+        user=user,
+        token=token,
         db=db,
         seed_gatherer=seed_gatherer,
     )
-
-    async def _event_stream() -> AsyncIterator[str]:
-        # Issue #1037: every streamed turn ends in exactly one `done` or
-        # `error` frame. The inner handlers below cover the failures they
-        # name; this outer guard covers everything else, including an
-        # exception raised BY one of those handlers or by persistence (a
-        # database failure while committing the turn). `terminal_sent`
-        # records whether a terminal frame already went out, so the guard
-        # never adds a second one.
-        terminal_sent = False
-        frames = _turn_frames()
-        try:
-            async for frame in frames:
-                if frame.startswith(("event: done\n", "event: error\n")):
-                    terminal_sent = True
-                yield frame
-        except Exception:
-            logger.exception("ai_assistant_stream_unexpected_error")
-            try:
-                await db.rollback()
-            except Exception:
-                logger.exception("ai_assistant_stream_rollback_failed")
-            if not terminal_sent:
-                terminal_sent = True
-                yield _sse("error", {"message": ASSISTANT_CALL_FAILED_DETAIL})
-        finally:
-            # Close the inner generator on every exit, a consumer that left
-            # at a yield included, so its own finally (closing the AI
-            # stream) runs now rather than at garbage collection.
-            await frames.aclose()
-        if not terminal_sent:
-            # Defensive: every path of _turn_frames ends in a terminal frame
-            # or raises, so this is unreachable today; it keeps the invariant
-            # if a future branch forgets one.
-            yield _sse("error", {"message": ASSISTANT_CALL_FAILED_DETAIL})
-
-    async def _turn_frames() -> AsyncIterator[str]:
-        dispatcher: ToolDispatcher | None = None
-        # Issue #871: same shared-mutable-output-param plumbing as the
-        # buffered endpoint; see the comment there and AIClient's docstring.
-        partial_segments: list[TurnSegment] = []
-        partial_usage = Usage()
-        turn = None
-        try:
-            # Issue #946: no yield may sit inside a timeout scope. A deadline
-            # that fires while this generator is suspended at a yield cancels
-            # the CONSUMER, so the handlers below never run and the stream ends
-            # with no terminal frame. So the deadline is ONE absolute instant
-            # and only the wait for the NEXT event is bounded by it; each frame
-            # is yielded after that scope has closed. Time spent suspended at a
-            # yield still counts against the deadline: the next wait then
-            # raises at once.
-            deadline = asyncio.get_running_loop().time() + settings.assistant_overall_deadline_s
-            async with ToolDispatcher(
-                token=token,
-                reservation_id=reservation_id,
-                char_cap=settings.assistant_tool_result_char_cap,
-                caller_id=user_id,
-                caller_name=user.get("username"),
-            ) as dispatcher:
-                agen = ai.answer_reservation_question_streaming(
-                    messages=messages,
-                    dispatcher=dispatcher,
-                    max_iterations=settings.assistant_max_tool_iterations,
-                    per_call_timeout_s=settings.assistant_per_call_timeout_s,
-                    segments=partial_segments,
-                    usage=partial_usage,
-                )
-                try:
-                    while True:
-                        async with asyncio.timeout_at(deadline):
-                            ev = await anext(agen, _STREAM_END)
-                        if ev is _STREAM_END:
-                            break
-                        if ev.type == "status":
-                            yield _sse(
-                                "status",
-                                {"message": ev.message, "tools": ev.tools, "interim": ev.interim},
-                            )
-                        elif ev.type == "token":
-                            yield _sse("token", {"text": ev.text})
-                        elif ev.type == "done":
-                            turn = ev.result
-
-                    if turn is None:
-                        # The stream ended without a done event: one more failure of the
-                        # loop, so the AIError branch below keeps the turn or rolls it back.
-                        raise _NoResultError(ASSISTANT_NO_ANSWER_DETAIL)
-                finally:
-                    # Close the inner generator on every exit (timeout, error,
-                    # consumer disconnect): a no-op once it has finished.
-                    await agen.aclose()
-        except asyncio.TimeoutError:
-            incomplete_response = await _finalize_incomplete_turn(
-                db=db,
-                conversation=conversation,
-                dispatcher=dispatcher,
-                segments=partial_segments,
-                usage=partial_usage,
-                user_id=user_id,
-                question=body.question,
-                reason=INCOMPLETE_REASON_TIMEOUT,
-            )
-            if incomplete_response is not None:
-                yield _sse("done", incomplete_response.model_dump(mode="json"))
-                return
-            # Discard the flushed-but-uncommitted user turn so a timed-out turn
-            # leaves no orphan trailing user message.
-            await db.rollback()
-            await usage_repo.record_failed_usage(db, user_id, partial_usage)
-            yield _sse(
-                "error",
-                {
-                    "message": (
-                        f"Assistant did not respond within "
-                        f"{settings.assistant_overall_deadline_s:.0f}s"
-                    )
-                },
-            )
-        except AIProviderUnavailableError as exc:
-            incomplete_response = await _finalize_incomplete_turn(
-                db=db,
-                conversation=conversation,
-                dispatcher=dispatcher,
-                segments=partial_segments,
-                usage=partial_usage,
-                user_id=user_id,
-                question=body.question,
-                reason=INCOMPLETE_REASON_PROVIDER_UNAVAILABLE,
-            )
-            if incomplete_response is not None:
-                yield _sse("done", incomplete_response.model_dump(mode="json"))
-                return
-            # A configured-but-unreachable provider that fails once the stream has
-            # already opened: a 503 status line is no longer possible, so surface
-            # it as the existing `error` event shape with a diagnosable message
-            # rather than dropping the connection. Roll back the flushed user turn
-            # so no orphan persists, exactly as the AIError branch does.
-            await db.rollback()
-            await usage_repo.record_failed_usage(db, user_id, partial_usage)
-            logger.warning("ai_assistant_stream_provider_unreachable: %s", exc)
-            yield _sse("error", {"message": AI_PROVIDER_UNREACHABLE_DETAIL})
-        except AIError as exc:
-            incomplete_response = await _finalize_incomplete_turn(
-                db=db,
-                conversation=conversation,
-                dispatcher=dispatcher,
-                segments=partial_segments,
-                usage=partial_usage,
-                user_id=user_id,
-                question=body.question,
-                reason=INCOMPLETE_REASON_AI_ERROR,
-            )
-            if incomplete_response is not None:
-                yield _sse("done", incomplete_response.model_dump(mode="json"))
-                return
-            # Log the exception detail server-side; the client-facing error frame
-            # carries a generic message so no backend exception string leaks
-            # (CWE-209 stack-trace exposure). Roll back first so the failed turn's
-            # user message never persists.
-            await db.rollback()
-            await usage_repo.record_failed_usage(db, user_id, partial_usage)
-            logger.exception("ai_assistant_stream_failed")
-            yield _sse("error", {"message": _stream_failure_detail(exc)})
-        except Exception:
-            # Issue #1037: an exception class none of the branches above
-            # names (a bug in a tool handler, a database error inside the
-            # loop). Logged in full here; the client gets the same neutral
-            # frame as an AIError. The #871 carve-out holds: a write that
-            # already landed keeps the turn and ends it in `done`.
-            logger.exception("ai_assistant_stream_failed")
-            incomplete_response = await _finalize_incomplete_turn(
-                db=db,
-                conversation=conversation,
-                dispatcher=dispatcher,
-                segments=partial_segments,
-                usage=partial_usage,
-                user_id=user_id,
-                question=body.question,
-                reason=INCOMPLETE_REASON_AI_ERROR,
-            )
-            if incomplete_response is not None:
-                yield _sse("done", incomplete_response.model_dump(mode="json"))
-                return
-            await db.rollback()
-            await usage_repo.record_failed_usage(db, user_id, partial_usage)
-            yield _sse("error", {"message": ASSISTANT_CALL_FAILED_DETAIL})
-        else:
-            # Issue #904: persist AFTER the deadline-bounded loop, never inside
-            # it, so the overall deadline cannot interrupt the commit or make
-            # a timeout handler persist the same segments a second time. The
-            # `done` frame follows persistence. dispatcher.call_log and
-            # side_effects remain readable after its async-with exits.
-            pending_apply = await _persist_turn(
-                db=db,
-                conversation=conversation,
-                turn=turn,
-                user_id=user_id,
-                question=body.question,
-                dispatcher=dispatcher,
-            )
-            payload = AssistantResponse(
-                answer=turn.answer,
-                model=settings.ai_model,
-                input_tokens=turn.usage.input_tokens,
-                output_tokens=turn.usage.output_tokens,
-                stop_reason=turn.stop_reason,
-                tool_calls=_tool_call_summaries(dispatcher.call_log),
-                tool_iterations=turn.iteration,
-                conversation_id=str(conversation.id),
-                pending_apply=pending_apply,
-            )
-            yield _sse("done", payload.model_dump(mode="json"))
-
     return StreamingResponse(
-        _event_stream(),
+        _event_stream(turn, ai),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
-# --- helpers ---
+async def _event_stream(turn: _Turn, ai: AIClient) -> AsyncIterator[str]:
+    """The frames of _turn_frames, ending in exactly one `done` or `error` frame.
+
+    Issue #1037: the handlers of _turn_frames cover the failures of the loop; this outer guard
+    covers everything else, an exception raised BY one of them or by persistence
+    (a database failure while committing the turn). `terminal_sent` records whether a
+    terminal frame already went out, so the guard never adds a second one.
+    """
+    terminal_sent = False
+    frames = _turn_frames(turn, ai)
+    try:
+        async for frame in frames:
+            if frame.startswith(("event: done\n", "event: error\n")):
+                terminal_sent = True
+            yield frame
+    except Exception:
+        logger.exception("ai_assistant_stream_unexpected_error")
+        try:
+            await turn.db.rollback()
+        except Exception:
+            logger.exception("ai_assistant_stream_rollback_failed")
+        if not terminal_sent:
+            terminal_sent = True
+            yield _sse("error", {"message": ASSISTANT_CALL_FAILED_DETAIL})
+    finally:
+        # Close the inner generator on every exit, a consumer that left
+        # at a yield included, so its own finally (closing the AI
+        # stream) runs now rather than at garbage collection.
+        await frames.aclose()
+    if not terminal_sent:
+        # Defensive: every path of _turn_frames ends in a terminal frame
+        # or raises, so this is unreachable today; it keeps the invariant
+        # if a future branch forgets one.
+        yield _sse("error", {"message": ASSISTANT_CALL_FAILED_DETAIL})
+
+
+async def _turn_frames(turn: _Turn, ai: AIClient) -> AsyncIterator[str]:
+    """The turn as frames: the loop's events as they come, then `done` or `error`."""
+    result = None
+    try:
+        # Issue #946: no yield may sit inside a timeout scope. A deadline
+        # that fires while this generator is suspended at a yield cancels
+        # the CONSUMER, so the handlers below never run and the stream ends
+        # with no terminal frame. So the deadline is ONE absolute instant
+        # and only the wait for the NEXT event is bounded by it; each frame
+        # is yielded after that scope has closed. Time spent suspended at a
+        # yield still counts against the deadline: the next wait then
+        # raises at once.
+        deadline = asyncio.get_running_loop().time() + settings.assistant_overall_deadline_s
+        async with turn.new_dispatcher() as turn.dispatcher:
+            events = ai.answer_reservation_question_streaming(**turn.loop_arguments())
+            try:
+                while True:
+                    async with asyncio.timeout_at(deadline):
+                        ev = await anext(events, _STREAM_END)
+                    if ev is _STREAM_END:
+                        break
+                    if ev.type == "status":
+                        yield _sse(
+                            "status",
+                            {"message": ev.message, "tools": ev.tools, "interim": ev.interim},
+                        )
+                    elif ev.type == "token":
+                        yield _sse("token", {"text": ev.text})
+                    elif ev.type == "done":
+                        result = ev.result
+
+                if result is None:
+                    # The stream ended without a done event: one more failure of the
+                    # loop, so the AIError branch below keeps the turn or rolls it back.
+                    raise _NoResultError(ASSISTANT_NO_ANSWER_DETAIL)
+            finally:
+                # Close the inner generator on every exit (timeout, error,
+                # consumer disconnect): a no-op once it has finished.
+                await events.aclose()
+    except asyncio.TimeoutError:
+        incomplete_response = await _finalize_incomplete_turn(
+            db=turn.db,
+            conversation=turn.conversation,
+            dispatcher=turn.dispatcher,
+            segments=turn.segments,
+            usage=turn.usage,
+            user_id=turn.user_id,
+            question=turn.question,
+            reason=INCOMPLETE_REASON_TIMEOUT,
+        )
+        if incomplete_response is not None:
+            yield _sse("done", incomplete_response.model_dump(mode="json"))
+            return
+        # Discard the flushed-but-uncommitted user turn so a timed-out turn
+        # leaves no orphan trailing user message.
+        await turn.db.rollback()
+        await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
+        yield _sse(
+            "error",
+            {
+                "message": (
+                    f"Assistant did not respond within {settings.assistant_overall_deadline_s:.0f}s"
+                )
+            },
+        )
+    except AIProviderUnavailableError as exc:
+        incomplete_response = await _finalize_incomplete_turn(
+            db=turn.db,
+            conversation=turn.conversation,
+            dispatcher=turn.dispatcher,
+            segments=turn.segments,
+            usage=turn.usage,
+            user_id=turn.user_id,
+            question=turn.question,
+            reason=INCOMPLETE_REASON_PROVIDER_UNAVAILABLE,
+        )
+        if incomplete_response is not None:
+            yield _sse("done", incomplete_response.model_dump(mode="json"))
+            return
+        # A configured-but-unreachable provider that fails once the stream has
+        # already opened: a 503 status line is no longer possible, so surface
+        # it as the existing `error` event shape with a diagnosable message
+        # rather than dropping the connection. Roll back the flushed user turn
+        # so no orphan persists, exactly as the AIError branch does.
+        await turn.db.rollback()
+        await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
+        logger.warning("ai_assistant_stream_provider_unreachable: %s", exc)
+        yield _sse("error", {"message": AI_PROVIDER_UNREACHABLE_DETAIL})
+    except AIError as exc:
+        incomplete_response = await _finalize_incomplete_turn(
+            db=turn.db,
+            conversation=turn.conversation,
+            dispatcher=turn.dispatcher,
+            segments=turn.segments,
+            usage=turn.usage,
+            user_id=turn.user_id,
+            question=turn.question,
+            reason=INCOMPLETE_REASON_AI_ERROR,
+        )
+        if incomplete_response is not None:
+            yield _sse("done", incomplete_response.model_dump(mode="json"))
+            return
+        # Log the exception detail server-side; the client-facing error frame
+        # carries a generic message so no backend exception string leaks
+        # (CWE-209 stack-trace exposure). Roll back first so the failed turn's
+        # user message never persists.
+        await turn.db.rollback()
+        await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
+        logger.exception("ai_assistant_stream_failed")
+        yield _sse("error", {"message": _stream_failure_detail(exc)})
+    except Exception:
+        # Issue #1037: an exception class none of the branches above
+        # names (a bug in a tool handler, a database error inside the
+        # loop). Logged in full here; the client gets the same neutral
+        # frame as an AIError. The #871 carve-out holds: a write that
+        # already landed keeps the turn and ends it in `done`.
+        logger.exception("ai_assistant_stream_failed")
+        incomplete_response = await _finalize_incomplete_turn(
+            db=turn.db,
+            conversation=turn.conversation,
+            dispatcher=turn.dispatcher,
+            segments=turn.segments,
+            usage=turn.usage,
+            user_id=turn.user_id,
+            question=turn.question,
+            reason=INCOMPLETE_REASON_AI_ERROR,
+        )
+        if incomplete_response is not None:
+            yield _sse("done", incomplete_response.model_dump(mode="json"))
+            return
+        await turn.db.rollback()
+        await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
+        yield _sse("error", {"message": ASSISTANT_CALL_FAILED_DETAIL})
+    else:
+        # The `done` frame follows persistence.
+        response = await _finish_turn(turn, result)
+        yield _sse("done", response.model_dump(mode="json"))
