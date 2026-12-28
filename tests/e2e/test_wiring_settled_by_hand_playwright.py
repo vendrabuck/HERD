@@ -23,7 +23,7 @@ from .test_wiring_switch_name_playwright import (
     _poll,
 )
 
-HINT = "An admin can settle it after checking the switch by hand"
+HINT = "an admin can settle it after checking the switch by hand"
 REASON = "e2e: the mock switch is gone"
 
 

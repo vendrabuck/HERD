@@ -92,15 +92,17 @@ function rowDetail(conn: WiringConnectionStatus): string {
 
 // What to do about a FAILED row that a retry does not help, or null. Once the
 // wiring is frozen no save can change it and HERD builds nothing, so a pending
-// build is left as it is too, whatever its reason (issues #2177 and #2191).
+// build gets the hint too, whatever its reason (issues #2177 and #2191). The
+// answer does not say when the teardown is done, so the hint names that condition.
 function rowHint(conn: WiringConnectionStatus, frozen: boolean): string | null {
   if (conn.status !== "FAILED") return null;
   if (frozen && (!conn.retryable || conn.intended === "ACTIVE")) {
     return (
-      "This reservation has ended, so its wiring cannot be saved again and HERD does not " +
-      "retry this row. An admin can settle it after checking the switch by hand. A removal " +
-      "that failed on a broken driver package, a missing template, or withheld field data " +
-      "can be driven again by an admin once that is fixed."
+      "This reservation has ended, so its wiring cannot be saved again. If this row is still " +
+      "failed once HERD has finished releasing the wiring, HERD does not retry it, and an " +
+      "admin can settle it after checking the switch by hand. A removal that failed on a " +
+      "broken driver package, a missing template, or withheld field data can be driven again " +
+      "by an admin once that is fixed."
     );
   }
   if (frozen || conn.retryable) return null;

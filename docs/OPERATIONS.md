@@ -341,17 +341,24 @@ believes what the admin says, so the check comes first. It is an API call; the w
 control for it.
 
 1. Wait until HERD is done with the row: the hourly `wiring_frozen_unsettled` line names the
-   reservation, or its Wiring tab says that HERD does not retry the row. The call does not
-   refuse a row HERD would still drive. Settled too early, just after the reservation ended,
+   reservation, which it does from an hour after the end. The Wiring tab is no such sign: it
+   cannot tell when HERD has finished releasing the wiring. The call does not refuse a row HERD would still drive. Settled too early, just after the reservation ended,
    the removal HERD was about to drive never runs, and what is on the switch stays there.
 2. Read the row with `GET /api/reservations/{id}/wiring-status`: its `id`, `layer`, switch,
    ports, VLAN number, `last_error`, and `settle_token`.
 3. Check the switch, unless it is gone for good. L1: the two ports are not cross-connected.
-   L2: the row's port is not in the row's VLAN, nor in another VLAN of this reservation, and
-   no other port of the reservation is in the row's VLAN. A row intended `ACTIVE` is a join
-   HERD never saw confirmed, and it may have landed: look at the port itself. L3: the routes
-   are not installed. Remove what is left. Do it before step 4, which can delete the VLAN and
-   lets HERD assign its number to another reservation.
+   L2: list the members of the row's VLAN on every switch of its allocation, and settle only
+   when no port of this reservation is left in it, whether or not a wiring row names that
+   port. The row's port is not in another VLAN of this reservation either. A row intended
+   `ACTIVE` is a join HERD never saw confirmed, and it may have landed: look at the port
+   itself. L3: the routes are not installed. Remove what is left. Do it before step 4, which
+   can delete the VLAN and lets HERD assign its number to another reservation. For L2, this
+   lists the switches (`vlan_assignment_id` is in the row of step 2):
+
+   ```sql
+   SELECT vlan_id, status, switch_device_ids, defined_switch_ids
+   FROM execution.vlan_assignments WHERE id = '<vlan_assignment_id>';
+   ```
 4. Settle the row:
 
    ```
@@ -371,7 +378,7 @@ What the answer says:
 
 | Answer | Meaning |
 |---|---|
-| 200, `outcome` `settled` | The row is `RELEASED`. On L2, `allocations` says for each VLAN number whether it is `released`. A number another row still names is not: settle that row too. `defined_on` lists the switches where HERD may have left the VLAN defined (gone, not answering, or where the VLAN was there before HERD): remove it by hand if it is not wanted. |
+| 200, `outcome` `settled` | The row is `RELEASED`. On L2, `allocations` says for each VLAN number whether it is `released`. A number another row still names is not: settle that row too. `defined_on` lists the switches where HERD may have left the VLAN defined (gone, not answering, or where the VLAN was there before HERD). The number can have been assigned again since: before you remove the VLAN from a switch by hand, check that no `ACTIVE` allocation holds the number there, as below. |
 | 200, `allocation_check` `failed` | The row is settled, and its VLAN number may still be held. Send the same call again. |
 | 200, `outcome` `already_settled` | The row was settled by this call before. Nothing was written, and the VLAN check ran again. |
 | 409 `vlan_numbers_not_checked` | Nothing was written. A port of this reservation may be in the VLANs listed in `vlan_ids`, and no wiring row says so. Check every port of the reservation on its switches, take it out of those VLANs, and send the call again with `"checked_vlan_ids": [...]` naming them. |
@@ -386,6 +393,14 @@ VLAN delete that was cut off is not tried again; the answer lists its switch in 
 Send the call again too when `released` is `false` and no other row of the reservation names
 the number: another pending join of the reservation was being driven, and it can be that
 nothing else looks at the number later.
+
+To check a switch of `defined_on`, list the `ACTIVE` allocations with the number. When one
+names the switch in either list, the VLAN is in use there: leave it.
+
+```sql
+SELECT reservation_id, switch_device_ids, defined_switch_ids
+FROM execution.vlan_assignments WHERE vlan_id = <number> AND status = 'ACTIVE';
+```
 
 A settled row no longer counts as holding its ports, so a connection on them can be made
 shared again.

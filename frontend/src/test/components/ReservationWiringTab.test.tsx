@@ -202,7 +202,8 @@ describe("ReservationWiringTab", () => {
   });
 
   describe("a FAILED row of an ended reservation (issues #2177 and #2191)", () => {
-    const SETTLE = /An admin can settle it after checking the switch by hand/;
+    const SETTLE =
+      /still failed once HERD has finished releasing the wiring, .* an admin can settle it after checking the switch by hand/;
     const show = (row: WiringConnectionStatus, frozen = true) => {
       setStatus({ data: status({ frozen, connections: [conn({ id: "c-ok" }), row] }) });
       render(<ReservationWiringTab reservation={resv("COMPLETED")} statusLive />);
@@ -218,8 +219,9 @@ describe("ReservationWiringTab", () => {
       expect(screen.queryByText(/re-save/i)).not.toBeInTheDocument();
     });
 
-    it("a removal HERD still retries shows no hint", () => {
-      show(l2Conn({ status: "FAILED", intended: "RELEASED", retryable: true, last_error: "boom" }));
+    it.each([3, 12])("a removal with a retryable reason shows no hint, whatever its attempts", (attempts) => {
+      const owed = { intended: "RELEASED", retryable: true, attempts } as const;
+      show(l2Conn({ status: "FAILED", last_error: "boom", ...owed }));
       expect(screen.getByText("boom")).toBeInTheDocument();
       expect(screen.queryByText(SETTLE)).not.toBeInTheDocument();
       expect(screen.queryByText(/re-save/i)).not.toBeInTheDocument();
