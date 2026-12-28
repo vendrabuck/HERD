@@ -7,6 +7,7 @@ This file collects the developer-workflow rules for HERD: how to install, run, b
 - Install and run
 - Seeding
 - Lint and format
+- Function size budget
 - Migrations and shells
 - Validation pipelines (the gates)
 - Gateway, ports guard, and Traefik
@@ -60,6 +61,30 @@ This file collects the developer-workflow rules for HERD: how to install, run, b
 - CI lints the same paths with `ruff format --check` (no mutation), so run `make format` before pushing; a new tracked repo-root Python script must be added to `ROOT_PY` and the CI lint lines or it goes unlinted. Everything under `tests/` and `drivers/` is covered without a list edit (#1557); the two lists are kept identical by hand, no guard compares them. Python code blocks in markdown are not in either list, but ruff 0.17 formats them, so a bare `ruff format .` from the root also rewrites a block such as the one in `docs/EXTERNAL_API.md`; keep those blocks in the formatter's style.
 - `make audit` runs `pip-audit` (Python) and `npm audit` (frontend) for known-vulnerability scanning; set `AUDIT_STRICT=1` to make it fail on findings.
 - ruff config (root `pyproject.toml`): line length 100, lint rules `E`, `F`, `I`. Frontend eslint runs with `--max-warnings 0`, so warnings break the build.
+
+## Function size budget
+
+A product function has at most 100 code lines and complexity 20. The functions over a
+limit are listed in `tests/unit/function_budget.txt` with their numbers; they may shrink,
+and grow only with a reason in the file. `tests/unit/test_function_budget.py`, in
+`make test-root`, enforces it, and its message says what to do (OPS-GUARD-22). The module
+docstring of `tests/unit/function_budget.py` defines both counts.
+
+- A function grew, or a new one is over the limit: extract a function first, in a commit
+  that changes no behavior, then make the change.
+- A listed function shrank, is within the limit now, or is gone: run `make function-budget`
+  and commit the file. It writes smaller numbers only and adds no function. It also moves
+  the entry of a function that was moved or renamed.
+- A function must be over its number: put the line the message prints into the file, with
+  a reason of three words or more in that line. The reviewer judges the reason.
+- A conflict in the file (two branches changed one line, or one removed the line next to
+  it): keep either side of each line, both when each side has a line of its own, then run
+  `make function-budget`.
+- The limits are two constants at the top of `tests/unit/function_budget.py`. To change
+  them, change the constants, delete the budget file, and run
+  `uv run --frozen python -I tests/unit/function_budget.py record`.
+
+The frontend is not covered.
 
 ## Migrations and shells
 
