@@ -4,6 +4,7 @@ import { forkWriteMayBeStored, putForkCanvas } from "@/api/reservations";
 import { errorDetail, responseStatus } from "@/lib/errors";
 import { canvasSignature, isForkCanvasSuperseded } from "@/lib/forkWriteOrder";
 import { isSignedInAs } from "@/lib/signedInAccount";
+import { StoredForkCanvas, UNKNOWN_STORED } from "@/lib/storedForkCanvas";
 import { useAuthStore } from "@/stores/authStore";
 import type { ForkCanvasDraftResult } from "@/types/reservation.types";
 import type { CanvasData } from "@/types/topology.types";
@@ -51,10 +52,6 @@ export interface ForkAutosaveController {
   // one stored before.
   storedIsUnknown: () => void;
 }
-
-// In place of the stored canvas's signature while no answer says which one is stored.
-// No canvas has this signature.
-const UNKNOWN_STORED = "";
 
 /**
  * `report`, callable when an answer arrives (an async moment, outside any render): always
@@ -117,15 +114,12 @@ export function useForkAutosave(params: {
   const [refused, setRefused] = useState<{ signature: string; text: string } | null>(null);
   const [editedAs] = useState(() => useAuthStore.getState().accessToken);
 
-  // The newest PUT's sequence number.
-  const putSeqRef = useRef(0);
+  // What is known to be stored, whatever the canvas held now.
+  const knownRef = useRef(new StoredForkCanvas());
   const tellValidated = useWhileMounted(onDraftValidated);
 
   const signature = useMemo(() => canvasSignature(canvas), [canvas]);
 
-  // The last signature we have persisted (or seeded as the baseline), or UNKNOWN_STORED.
-  // null means "no baseline yet": autosave stays inert until it is seeded on first enable.
-  const lastSavedRef = useRef<string | null>(null);
   // Latest values, mirrored into a ref so the unmount cleanup (a stable closure)
   // can flush the current draft rather than a stale one. Synced in an effect
   // (never during render) so it reflects each committed render.
@@ -142,32 +136,17 @@ export function useForkAutosave(params: {
   // (an imperative call, not a render-time effect) can cancel it directly.
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const enabledRef = useRef(false);
-  // The draft PUTs with no answer yet, by their sequence numbers.
-  const inFlightRef = useRef(new Map<number, Promise<void>>());
-  // The newest draft PUT that has been settled, or that a settled Commit came after.
-  const settledSeqRef = useRef(0);
   // THE answer to "is there something to send?": the canvas held now, or null when it is
-  // stored or nothing may be sent. A draft still on its way that was sent after the stored
-  // canvas may replace it, so the canvas held now is then sent once more, as the newest.
+  // stored or nothing may be sent.
   const owedDraft = useCallback(() => {
     const { id, signature: held, canvas: current } = latestRef.current;
-    if (!id || !enabledRef.current || lastSavedRef.current === null) return null;
-    const newerOut = [...inFlightRef.current.keys()].some((seq) => seq > settledSeqRef.current);
-    if (held === lastSavedRef.current && !newerOut) return null;
+    if (!id || !enabledRef.current || !knownRef.current.hasBaseline()) return null;
+    if (knownRef.current.isStored(held)) return null;
     return { id, signature: held, canvas: current };
   }, []);
   // Bumped to arm the debounce for a canvas that did not change just now.
   const [owedDrafts, setOwedDrafts] = useState(0);
 
-  // THE way the end of a write changes what is known to be stored: `stored` is the
-  // canvas it stored, or UNKNOWN_STORED when no answer says whether it did. `seq` is the
-  // draft PUT's own; a Commit has none, and is newer than every draft sent before it ended.
-  // A draft settled after a newer write does not say which of the two is stored.
-  const settle = useCallback((stored: string, seq?: number) => {
-    const late = seq !== undefined && seq <= settledSeqRef.current;
-    if (!late) settledSeqRef.current = seq ?? putSeqRef.current;
-    lastSavedRef.current = late && stored !== lastSavedRef.current ? UNKNOWN_STORED : stored;
-  }, []);
   // Arms the timer of the canvas held now, if it has none left.
   const armOwed = useCallback(() => {
     if (timeoutRef.current === null) setOwedDrafts((n) => n + 1);
@@ -176,23 +155,23 @@ export function useForkAutosave(params: {
   // A canvas that was sent and taken is the baseline. When it is not the canvas held now,
   // that one is still owed (its draft went out, and the answer to an older one came after it).
   const recordStored = useCallback((stored: string, seq?: number) => {
-    settle(stored, seq);
-    if (latestRef.current.signature !== lastSavedRef.current) armOwed();
-  }, [armOwed, settle]);
+    knownRef.current.settle(stored, seq);
+    if (!knownRef.current.isLastKnown(latestRef.current.signature)) armOwed();
+  }, [armOwed]);
 
   // Sends one draft PUT and settles it: the baseline and status on success,
   // the validation callback under the rules above. Shared by the debounce and
   // flush(); the unmount flush stays fire-and-forget.
   const putDraft = useCallback((target: { id: string; signature: string; canvas: CanvasData }) => {
     if (!isSignedInAs(editedAs)) return;
-    const seq = ++putSeqRef.current;
+    const seq = knownRef.current.nextSeq();
     setStatus("saving");
     const settled: Promise<void> = putForkCanvas(target.id, target.canvas)
       .then((result) => {
         recordStored(target.signature, seq);
         setStatus("saved");
         setRefused(null);
-        if (seq === putSeqRef.current && target.signature === latestRef.current.signature) {
+        if (knownRef.current.isNewest(seq) && target.signature === latestRef.current.signature) {
           tellValidated(result);
         }
       })
@@ -201,11 +180,11 @@ export function useForkAutosave(params: {
           // A newer canvas of this page is stored, so this one is not wanted, and nothing
           // is said. The canvas held now, when it is not known to be stored, has a timer or
           // a request of its own, whose answer sets the status.
-          if (latestRef.current.signature === lastSavedRef.current) setStatus("saved");
+          if (knownRef.current.isLastKnown(latestRef.current.signature)) setStatus("saved");
           return;
         }
         if (forkWriteMayBeStored(err)) {
-          settle(UNKNOWN_STORED, seq);
+          knownRef.current.settle(UNKNOWN_STORED, seq);
           // Edited since it was sent. The same canvas waits for the next edit instead, or
           // it would be sent for as long as no answer comes.
           if (latestRef.current.signature !== target.signature) armOwed();
@@ -214,17 +193,17 @@ export function useForkAutosave(params: {
         setRefused(refusalOf(err, target.signature));
       })
       .finally(() => {
-        inFlightRef.current.delete(seq);
+        knownRef.current.answered(seq);
       });
-    inFlightRef.current.set(seq, settled);
-  }, [armOwed, editedAs, recordStored, settle, tellValidated]);
+    knownRef.current.track(seq, settled);
+  }, [armOwed, editedAs, recordStored, tellValidated]);
 
   // Seed the baseline when autosave is enabled and holds none: the first time, and
   // after `forgetBaseline`. Kept while disabled, see the hook's own comment.
   useEffect(() => {
     enabledRef.current = enabled;
-    if (enabled && lastSavedRef.current === null) {
-      lastSavedRef.current = signature;
+    if (enabled && !knownRef.current.hasBaseline()) {
+      knownRef.current.setBaseline(signature);
       setStatus("idle");
     }
   }, [enabled, signature]);
@@ -233,8 +212,8 @@ export function useForkAutosave(params: {
   // after `delay` ms of quiet, PUTting the latest canvas.
   useEffect(() => {
     if (!enabled || !reservationId) return;
-    if (lastSavedRef.current === null) return; // baseline not seeded yet
-    if (signature === lastSavedRef.current) {
+    if (!knownRef.current.hasBaseline()) return; // baseline not seeded yet
+    if (knownRef.current.isLastKnown(signature)) {
       // No unsaved change: the canvas is back to the stored draft (say, the refused
       // device was removed), so a failed PUT no longer stands.
       setStatus((current) => (current === "error" ? "saved" : current));
@@ -258,12 +237,13 @@ export function useForkAutosave(params: {
   // Flush an unsaved draft on unmount (navigate-away). Fire-and-forget: cleanup
   // cannot await, but the loose PUT is idempotent and never appends a version.
   useEffect(() => {
+    const known = knownRef.current;
     return () => {
       if (!isSignedInAs(editedAs)) return;
       const owed = owedDraft();
       if (!owed) return;
       void putForkCanvas(owed.id, owed.canvas).catch(() => undefined);
-      lastSavedRef.current = owed.signature;
+      known.setBaseline(owed.signature);
     };
   }, [editedAs, owedDraft]);
 
@@ -280,20 +260,20 @@ export function useForkAutosave(params: {
     }
     const owed = owedDraft();
     if (owed) putDraft(owed);
-    return Promise.all(inFlightRef.current.values()).then(() => undefined);
+    return knownRef.current.allAnswered();
   }, [owedDraft, putDraft]);
 
   const forgetBaseline = useCallback(() => {
-    lastSavedRef.current = null;
+    knownRef.current.setBaseline(null);
   }, []);
 
   const storedIsUnknown = useCallback(() => {
-    if (lastSavedRef.current === null) return;
-    settle(UNKNOWN_STORED);
+    if (!knownRef.current.hasBaseline()) return;
+    knownRef.current.settle(UNKNOWN_STORED);
     // A draft on its way may be refused as older than the Commit, and then no answer
     // would settle the status.
-    if (inFlightRef.current.size > 0) armOwed();
-  }, [armOwed, settle]);
+    if (knownRef.current.hasUnanswered()) armOwed();
+  }, [armOwed]);
 
   const refusal = refused !== null && refused.signature === signature ? refused.text : null;
 
