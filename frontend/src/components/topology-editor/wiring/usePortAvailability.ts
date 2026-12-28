@@ -11,12 +11,11 @@ import type { Connection } from "@/types/connection.types";
 // a BRAND NEW `[]` on every single render for as long as `data` is
 // `undefined` (before the query resolves, or on error), because a
 // destructuring default re-evaluates its expression each time, unlike a
-// module-level constant. That fresh reference flows into portIndexBySide's
-// useMemo in WiringDialog, which then differs every render, which reruns the
-// line-geometry useLayoutEffect every render forever: a real, confirmed
-// "Maximum update depth exceeded" crash on the very first mount, before any
-// query has resolved. Every "no data yet" case must resolve to the SAME
-// object reference.
+// module-level constant. A fresh reference defeats every memo built on it and
+// renders both port columns again, and in a component that also sets state from
+// an effect on it (as the wiring dialog once did for its lines) it is a
+// "Maximum update depth exceeded" crash on the first mount. Every "no data
+// yet" case must resolve to the SAME object reference.
 const NO_PORTS: Port[] = [];
 const NO_CONNECTIONS: Connection[] = [];
 
@@ -120,8 +119,8 @@ function useSideLoadError(
 }
 
 /**
- * Shared ports+connections+availability derivation for both wiring surfaces
- * (WiringDialog and QuickConnectPopover), issue #517 review item 10.
+ * Shared ports+connections+availability derivation for every surface that picks
+ * ports (issue #517 review item 10).
  *
  * The whole per-side object and the overall result are memoized (review item
  * 10b) so a caller downstream (WiringDialog builds several useMemo/

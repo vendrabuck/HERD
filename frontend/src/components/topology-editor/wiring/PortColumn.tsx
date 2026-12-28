@@ -177,7 +177,7 @@ export interface PortColumnProps {
   deviceName: string;
   topologyType: TopologyType;
   // Already filtered (issue #517 review round 3 item 12.2): the caller
-  // (WiringDialog) computes filterPorts once per side and passes the result
+  // (usePortPicker) computes filterPorts once per side and passes the result
   // straight through, rather than PortColumn calling filterPorts again on
   // its own copy of the same ports array. totalCount is the UNFILTERED
   // count, needed for the header line and the "No ports configured" vs
@@ -201,10 +201,10 @@ export interface PortColumnProps {
   onScroll: (e: React.UIEvent<HTMLDivElement>) => void;
 }
 
-// Memoized (issue #517 review item 10c): scrolling one column bumps only
-// that side's scroll tick in WiringDialog, so as long as this column's own
-// props stay referentially stable, it should not re-render just because its
-// sibling column scrolled.
+// Memoized (issue #517 review item 10c): scrolling either column renders
+// PortPicker again to move the lines, so as long as this column's own props
+// stay referentially stable, it does not re-render just because its sibling
+// column scrolled.
 function PortColumnImpl({
   side,
   deviceName,
