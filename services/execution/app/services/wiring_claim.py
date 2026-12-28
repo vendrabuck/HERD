@@ -15,6 +15,8 @@ Shape, and why it is this shape:
     held that long would pin a connection and a transaction per row in flight. A
     stamp costs one short transaction, and a process that dies mid-drive leaves a
     stamp that expires by itself: no reaper, no heartbeat, no liveness protocol.
+  - An L2 join is claimed by the write that starts it, in every pass, the reconcile's too
+    (`l2_join_start`, WIRE-L2-9); what follows is the claim of every other drive.
   - The claim is taken PER ROW, immediately before that row's own driver call, not
     once at selection. A selected batch is driven sequentially (up to
     `wiring_retry_batch_size` rows, each behind a per-switch login), so the last row
@@ -308,6 +310,13 @@ def unclaimed(model, now: datetime):
     return or_(model.claimed_until.is_(None), model.claimed_until <= now)
 
 
+def join_claim_until() -> datetime:
+    """When the claim of an L2 join started now ends (`l2_join_start`, WIRE-L2-9): the budget
+    of one more driver action than a row's own, for the undo a lost join may drive (issue
+    #1413). 7 minutes at the defaults."""
+    return datetime.now(timezone.utc) + claim_budget(ROW_DRIVER_ACTIONS + 1)
+
+
 def switch_preparation_ms() -> int:
     """The worst case, in whole milliseconds, of what a wiring apply does for one switch
     before that switch's login (issue #1823): the switch read and the template read,
@@ -439,10 +448,10 @@ class ParkHolds:
     own step (`is_lost`) to drive and write nothing for it.
 
     On L1 the wiring_changed reconcile holds the FAILED rows it connects the same way
-    (`l1_assignment_service.hold_l1_build`, issue #2283). `opposed` is the L1 pairs it left
-    to a retry pass that was driving them the other way: connecting a pair the fork no
-    longer asks for, or disconnecting one it asks for. The reconcile stamps no version
-    while there is one (`nats_consumer.WiringPairHeld`).
+    (`l1_assignment_service.hold_l1_build`, issue #2283). `opposed` is the L1 pairs and the L2
+    ports (WIRE-L2-9) it left to another pass that was driving them the other way: building
+    one the fork no longer asks for, or removing one it asks for. The reconcile stamps no
+    version while there is one (`nats_consumer.WiringPairHeld`).
     """
 
     def __init__(self) -> None:
@@ -803,14 +812,15 @@ class WiringRowClaims:
     `left_by_error` (issue #2232) holds the rows still as loaded after their reservation's
     L2 apply raised anything but a TransientUpstreamError; the tick reports their number.
 
-    The ordinary consumer path never constructs one of these and never claims, so on L2
-    and L3 a reconcile can still write a row a retry pass holds (its key-based failure
-    write clears `claimed_until`, and so does its stale park of a row still intended
-    ACTIVE under a retry pass's build claim; a stale park of a row another pass holds in
-    the release direction writes nothing, issue #1823). On L1 it drives and records no
-    pair a retry pass holds (issue #2283: `hold_l1_build`, `park_stale_l1_build`), but for
-    a refused protected port, whose failure write drives nothing. See
-    `claim_write_clauses` for exactly what is and is not covered.
+    The ordinary consumer path claims only the L2 joins it starts (`l2_join_start`), so on L3
+    a reconcile can still write a row a retry pass holds (its key-based failure write clears
+    `claimed_until`, and so does its stale park of a row still intended ACTIVE under a retry
+    pass's build claim; a stale park of a row another pass holds in the release direction
+    writes nothing, issue #1823). On L1 it drives and records no pair a retry pass holds
+    (issue #2283: `hold_l1_build`, `park_stale_l1_build`), but for a refused protected port,
+    whose failure write drives nothing. On L2 no pass but the holder writes, parks, or
+    releases a started join (WIRE-L2-9). See `claim_write_clauses` for exactly what is and is
+    not covered.
     """
 
     def __init__(self, budget: timedelta | None = None) -> None:
@@ -875,12 +885,13 @@ class WiringRowClaims:
 
         `budget`, when given, replaces this pass's `self.budget` for this one claim:
         the stamp written is now plus `budget`. The L3 apply passes it, sized by
-        `l3_pin_claim_budget` from the pin's drive sequence (issue #1482), and so does
-        the L2 apply for an add_to_vlan, `claim_budget(ROW_DRIVER_ACTIONS + 1)`, for the
-        undo a lost join may drive (issue #1413); the L1 apply and an L2 remove claim
-        with `self.budget`. A row this pass already holds is
+        `l3_pin_claim_budget` from the pin's drive sequence (issue #1482); the L1 apply and
+        an L2 remove claim with `self.budget`. A row this pass already holds is
         answered without a write, so a later, larger `budget` for it is not
         applied: its stamp stays the one the first claim wrote.
+
+        An L2 join is claimed by its start instead, in the write that names its allocation
+        (`l2_join_start.start_l2_join`), so on L2 this takes removals only.
         """
         if intended not in ("ACTIVE", "RELEASED"):
             raise ValueError(f"claim direction must be ACTIVE or RELEASED, got {intended!r}")
@@ -928,9 +939,14 @@ class WiringRowClaims:
         if not _same_instant(found[0], stamp):
             self.refuse_wrong_direction(model, row_id, intended)
             return False
+        self.hold(row_id, stamp, intended)
+        return True
+
+    def hold(self, row_id: uuid.UUID, stamp: datetime, intended: str) -> None:
+        """Remember a claim this pass committed on `row_id`: by `claim`, or with the write of
+        an L2 join's start (`l2_join_start`), which stamps the row itself."""
         self.held[row_id] = stamp
         self.held_direction[row_id] = intended
-        return True
 
     def refuse_wrong_direction(self, model, row_id: uuid.UUID, intended: str) -> None:
         """Record a claim or a failure write refused for its direction (issue #1496)."""

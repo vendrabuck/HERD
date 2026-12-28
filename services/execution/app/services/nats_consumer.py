@@ -3920,6 +3920,7 @@ async def _join_switch_ports(
     *,
     claims: "WiringRowClaims | None",
     clearances: dict[tuple[str, str], PortClearance],
+    holds: "ParkHolds | None",
 ) -> set[uuid.UUID]:
     """The joins of one switch in `_apply_l2_memberships`, in its logged-in session: each
     port not already ACTIVE is joined. Answers the allocations the gate released a pending
@@ -3959,6 +3960,7 @@ async def _join_switch_ports(
             retry_row_id=a.get("row_id"),
             claims=claims,
             clearance=clearances.get((str(a["switch_device_id"]), a["port"])),
+            holds=holds,
         )
     return settled
 
@@ -4024,7 +4026,7 @@ async def _apply_l2_memberships(
     `claims` (issue #817) is the retry pass's per-row claim ledger, passed together with
     those row ids: each retried row is claimed by a compare-and-swap on `claimed_until`
     immediately before its own driver call, so the manual channel and the background tick
-    can never drive one row at once. The reconcile path passes neither and claims nothing.
+    can never drive one row at once. The reconcile passes neither; its joins claim their row.
 
     `parks` (issue #1823) is passed only by the wiring_changed reconcile: the stale
     FAILED joins it settles (WIRE-STALE-2), keyed by (switch_id, port, allocation id).
@@ -4352,6 +4354,7 @@ async def _apply_l2_memberships(
                 res_uuid,
                 claims=claims,
                 clearances=add_clearances,
+                holds=parks.holds if parks is not None else None,
             )
 
             logout_run = await create_execution_run(
@@ -4527,27 +4530,19 @@ async def _undo_lost_join(
     return ok
 
 
-async def _vlan_op_is_due(
+async def _vlan_removal_is_due(
     db,
-    action: str,
-    intended: str,
     row_id: uuid.UUID | None,
     vlan_assignment_id,
     vlan_id: int,
     claims: "WiringRowClaims | None",
 ) -> bool:
-    """The two checks before one membership op's driver call in `_apply_one_vlan_action`: the
-    retry's claim on the row, and, for a removal under it, the own-number rule. True when the
-    call is due."""
+    """The two checks before one removal's driver call in `_apply_one_vlan_action`: the
+    retry's claim on the row, and the own-number rule under it. True when the call is due."""
     from app.services.l2_membership_service import settle_removal_if_number_held
-    from app.services.wiring_claim import ROW_DRIVER_ACTIONS, claim_budget
 
-    # Issue #1413: an add may be followed by one more driver action on the same row, the
-    # undo of a join that lost to the release of its allocation, so its claim is sized
-    # for that action too.
-    budget = claim_budget(ROW_DRIVER_ACTIONS + 1) if action == "add_to_vlan" else None
     if claims is not None and not await claims.claim(
-        db, L2PortAssignment, row_id, intended=intended, budget=budget
+        db, L2PortAssignment, row_id, intended="RELEASED"
     ):
         return False
 
@@ -4557,9 +4552,7 @@ async def _vlan_op_is_due(
             await settle_removal_if_number_held(db, row, vlan_id)
         )
 
-    return action != "remove_from_vlan" or await _claimed_release_is_due(
-        db, L2PortAssignment, row_id, claims, _settle_removal
-    )
+    return await _claimed_release_is_due(db, L2PortAssignment, row_id, claims, _settle_removal)
 
 
 async def _apply_one_vlan_action(
@@ -4578,6 +4571,7 @@ async def _apply_one_vlan_action(
     retry_row_id: uuid.UUID | None = None,
     claims: "WiringRowClaims | None" = None,
     clearance: PortClearance | None = None,
+    holds: "ParkHolds | None" = None,
 ) -> None:
     """Apply one add_to_vlan/remove_from_vlan membership op, flipping its ledger row.
 
@@ -4589,14 +4583,13 @@ async def _apply_one_vlan_action(
     `retry_row_id` (issue #814) is the id of the FAILED row a retry channel loaded for
     this membership; it makes the failure write a row-identity compare-and-swap, so a
     row a concurrent writer flipped or released while this driver call ran is left
-    alone instead of being resurrected as a new FAILED row. None on the reconcile path.
+    alone instead of being resurrected as a new FAILED row. None on the reconcile path,
+    whose join records its outcome on the row its start wrote (`l2_join_start`, WIRE-L2-9).
 
-    `claims` (issue #817) claims `retry_row_id` immediately before the driver call: a
-    row the other retry channel already holds returns without an execution_run, a
-    driver call, or a ledger write, and so does a row that no longer intends this
-    action's direction (issue #1496). Taken here rather than at selection because a
-    selected batch is driven sequentially behind a per-switch login. An add's claim is
-    sized for one more driver action (issue #1413). A removal is then checked under that
+    `claims` (issue #817) holds the row from before the driver call, an add's by its start:
+    a row another pass holds returns without an execution_run, a driver call, or a ledger
+    write, and so does a row that no longer intends this action's direction (issue #1496).
+    `holds` is told of such a drive of a save's port. A removal is then checked under that
     claim, as a disconnect is (`_claimed_release_is_due`), by the own-number rule alone
     (`settle_removal_if_number_held`): it is settled with no driver call when an ACTIVE
     membership on the port holds the number it names, while its row is on the allocation
@@ -4612,19 +4605,35 @@ async def _apply_one_vlan_action(
     for this action, switch, and port; `_run_driver_with_retry` starts no driver child
     without one that admits the call.
     """
+    from app.services import l2_join_start
     from app.services.l2_membership_service import (
         record_l2_failed,
         record_l2_membership_active,
         release_l2_membership,
         settle_undone_join,
     )
+    from app.services.wiring_claim import WiringRowClaims
 
     # The direction this call drives (issue #1496): the claim requires the row to
     # intend it, and a failure write records it (WIRE-LEDGER-5).
     intended = "ACTIVE" if action == "add_to_vlan" else "RELEASED"
-    if not await _vlan_op_is_due(
-        db, action, intended, retry_row_id, vlan_assignment_id, vlan_id, claims
-    ):
+    if action == "add_to_vlan":
+        # WIRE-L2-9: the row is committed under its claim before the switch is asked, and
+        # the outcome is recorded on that row.
+        claims = claims if claims is not None else WiringRowClaims()
+        retry_row_id = await l2_join_start.start_l2_join(
+            db,
+            res_uuid,
+            vlan_assignment_id,
+            switch_uuid,
+            port,
+            claims=claims,
+            row_id=retry_row_id,
+            holds=holds,
+        )
+        if retry_row_id is None:
+            return
+    elif not await _vlan_removal_is_due(db, retry_row_id, vlan_assignment_id, vlan_id, claims):
         return
 
     method_kwargs = (
@@ -4687,6 +4696,7 @@ async def _apply_one_vlan_action(
                 switch_uuid,
                 port,
                 expected_vlan_assignment_id=vlan_assignment_id,
+                own_claim=claims.held.get(retry_row_id) if claims is not None else None,
             )
     else:
         await record_l2_failed(
@@ -6268,9 +6278,9 @@ class WiringPassLockLost(Exception):
 
 
 class WiringPairHeld(TransientUpstreamError):
-    """A retry pass was driving an L1 pair the other way when a wiring_changed pass
-    reached it (`ParkHolds.opposed`, issue #2283): connecting one the fork no longer asks
-    for, or disconnecting one it asks for. The pass left the pair to it, so once that
+    """Another pass was driving an L1 pair (issue #2283) or an L2 port (WIRE-L2-9) the other
+    way when a wiring_changed pass reached it (`ParkHolds.opposed`): building one the fork no
+    longer asks for, or removing one it asks for. The pass left it to that drive, so once the
     drive ends the switch may not hold what the fork asks for. Raised after the pass did
     everything else and before its stamp, so the event is applied again like one whose
     upstream did not answer: nacked with the usual delays, then the lag sweep's."""
@@ -6610,8 +6620,8 @@ async def _apply_wiring_changed(
         )
         if holds.opposed:
             raise WiringPairHeld(
-                f"{len(holds.opposed)} L1 pair(s) of reservation {reservation_id} are being "
-                "driven the other way by a retry"
+                f"{len(holds.opposed)} pair(s) or port(s) of reservation {reservation_id} are "
+                "being driven the other way by a retry"
             )
 
     # Advance the monotonic marker: the version was processed (Decision 4/6), even if
@@ -6699,8 +6709,8 @@ async def _teardown_from_ledgers(
     A FAILED intended-ACTIVE row on any layer is a build that did not confirm, which may
     still have landed (a timed-out driver call), so it is parked intended RELEASED and
     removed with the ACTIVE rows (L3 since issue #1001, L1 and L2 since issue #1501).
-    On L1 and L2, rows with a pinned reason, rows another retry pass holds a live claim
-    on, and rows whose key also has an ACTIVE row are left as they are; an L2 row with
+    On L1 and L2, rows with a pinned reason, rows another pass holds a live claim on (an L2
+    join then owes its removal), and rows whose key also has an ACTIVE row stay; an L2 row with
     a nil or dangling allocation, or an L3 pin with no routes, is released with no
     driver call (WIRE-TEARDOWN-6). Issue #2081: an L2 row of this kind, or one that
     owes the removal of a lost join (JOIN_UNDO_PENDING_REMOVAL) or of a landed one
@@ -6763,7 +6773,9 @@ async def _park_l2_for_teardown(
     removals: True when the row is parked and held for this pass's removal of `vlan_id`.
     False when the pass must drive nothing for it: another pass holds its claim, a live
     membership holds the number on the port (`settle_removal_if_number_held`), or the row is
-    no longer FAILED."""
+    no longer FAILED. A join another pass has started then owes the removal, under that
+    pass's claim (`owe_a_started_join`)."""
+    from app.services.l2_join_start import owe_a_started_join
     from app.services.l2_membership_service import (
         TEARDOWN_PENDING_VLAN_REMOVAL,
         park_stale_l2_build,
@@ -6780,6 +6792,9 @@ async def _park_l2_for_teardown(
             parked = await park_stale_l2_build(
                 db, row.id, TEARDOWN_PENDING_VLAN_REMOVAL, hold=holds, hold_budget=budget
             )
+    if not unclaimed_now and row.intended == "ACTIVE":
+        async with get_db_session() as db:
+            await owe_a_started_join(db, row.id)
     return parked is not None and parked.status == "FAILED"
 
 
