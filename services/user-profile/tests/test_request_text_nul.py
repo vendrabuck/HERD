@@ -29,15 +29,22 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
-CLASSIFICATION = {
-    f"{model}.{field}": (JSONB_COLUMN, f"user_preferences.{field}")
-    for model in ("PreferencesReplaceRequest", "PreferencesPatchRequest")
-    for field in ("saved_filters", "page_sizes", "extras")
-} | {
-    # Page and field names, only compared with the keys of saved_filters.
-    f"PreferencesPatchRequest.saved_filter_fields{leaf}": (NOT_STORED, "names what changes")
-    for leaf in ("{key}", "{value}[]")
-}
+CLASSIFICATION = (
+    {
+        f"{model}.{field}": (JSONB_COLUMN, f"user_preferences.{field}")
+        for model in ("PreferencesReplaceRequest", "PreferencesPatchRequest")
+        for field in ("saved_filters", "page_sizes", "extras")
+    }
+    | {
+        # Page and field names, only compared with the keys of saved_filters.
+        f"PreferencesPatchRequest.saved_filter_fields{leaf}": (NOT_STORED, "names what changes")
+        for leaf in ("{key}", "{value}[]")
+    }
+    | {
+        f"NotificationSwitches.{group}{{key}}": (JSONB_COLUMN, "keys of extras.notifications")
+        for group in ("channels", "events")
+    }
+)
 
 
 # The `String(n)` columns no request string is written to, each with the reason

@@ -145,36 +145,37 @@ async def put_preferences(
     credentials: HTTPAuthorizationCredentials = Depends(get_bearer_credentials),
     payload: dict = Depends(get_current_user_payload),
 ):
-    current = await _fetch_prefs_via_jwt(credentials)
-    new_events = dict(current.events)
-    if body.events is not None:
-        new_events.update(body.events)
-    new_channels = body.channels if body.channels is not None else current.channels
-    merged = NotificationPreferences(channels=new_channels, events=new_events)
+    """Store the switches the body names and answer all of them as stored.
 
-    payload_body = {"extras": {"notifications": merged.model_dump(mode="json")}}
+    user-profile merges them under its row lock (INTEG-PREFS-4), so nothing is read
+    first: a copy read here could be older than what another save stored.
+    """
+    changed = {
+        "channels": body.channels.model_dump(exclude_unset=True) if body.channels else {},
+        "events": body.events or {},
+    }
+    defaults = NotificationPreferences.with_defaults(None).model_dump()
     try:
         resp = await call_service(
             settings.user_profile_service_url.rstrip("/"),
             "PATCH",
             "/preferences",
-            json_body=payload_body,
+            json_body={"notification_switches": {"changed": changed, "defaults": defaults}},
             timeout=settings.user_profile_timeout_seconds,
             auth=_forwarded_auth(credentials),
         )
     except httpx.HTTPError as exc:
         logger.warning("Failed to write preferences", exc_info=True)
         raise HTTPException(status_code=503, detail="user-profile unreachable") from exc
+    finally:
+        # Whatever the answer: one that did not arrive may follow a save that did.
+        get_preferences_client().invalidate(_caller_id(payload))
 
     if resp.status_code == 413:
-        # The merged preferences were over user-profile's request body limit (issue
-        # #1466): a client error, relayed as one, never as the service being down.
+        # The update was over user-profile's request body limit (issue #1466): a client
+        # error, relayed as one, never as the service being down.
         raise HTTPException(status_code=413, detail=PREFERENCES_TOO_LARGE_DETAIL)
-    if resp.status_code >= 400:
-        raise HTTPException(status_code=503, detail=f"user-profile error: {resp.status_code}")
-
-    get_preferences_client().invalidate(_caller_id(payload))
-    return merged
+    return _preferences_in(resp)
 
 
 async def _fetch_prefs_via_jwt(
@@ -191,14 +192,19 @@ async def _fetch_prefs_via_jwt(
     except httpx.HTTPError as exc:
         logger.warning("Failed to read preferences", exc_info=True)
         raise HTTPException(status_code=503, detail="user-profile unreachable") from exc
+    return _preferences_in(resp)
 
+
+def _preferences_in(resp: httpx.Response) -> NotificationPreferences:
+    """The preferences in user-profile's answer to a read or a save, or the 503 for an
+    answer that holds none (INTEG-PREFS-3)."""
     if resp.status_code >= 400:
         raise HTTPException(status_code=503, detail=f"user-profile error: {resp.status_code}")
     try:
         return read_stored_preferences(resp)
     except UpstreamBodyUnusable as exc:
         logger.warning(
-            "user-profile answered the preferences read with an unusable body (%s)",
+            "user-profile answered a preferences request with an unusable body (%s)",
             exc.reason,
             extra={"action": "prefs_read_malformed", "reason": exc.reason},
         )
