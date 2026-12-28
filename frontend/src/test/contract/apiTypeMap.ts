@@ -387,6 +387,8 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "reservations.ProvisionResultRequest",
       "reservations.ReservationNamesRequest",
       "secrets.InternalSecretCreate",
+      "user-profile.NotificationSwitches",
+      "user-profile.NotificationSwitchesPatch",
       "user-profile.PreferencesReplaceRequest",
     ],
     "The integration facade's reservation routes (/api/v1/reservations) for external clients, which the UI does not call": [
