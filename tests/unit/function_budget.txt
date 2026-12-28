@@ -144,8 +144,6 @@ services/reservations/app/routers/reservations.py::get_my_reservations 115 9 748
 
 services/reservations/app/services/purpose_service.py::classify_purpose_one 142 15 b3896de1
 
-services/reservations/app/services/reporting_service.py::build_utilization_report 324 58 a58d1b28
-
 services/reservations/app/services/reporting_service.py::report_to_csv 107 21 5d836e98
 
 services/reservations/app/services/reservation_service.py::_judge_validation_answer 49 23 44786824
