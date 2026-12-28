@@ -141,14 +141,14 @@ export function useForkAutosave(params: {
   // The pending debounce timer's handle, mirrored outside the effect so flush()
   // (an imperative call, not a render-time effect) can cancel it directly.
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // THE answer to "is there something to send?": the draft the canvas held now is owed as,
-  // or null when it is stored, or when nothing may be sent. A draft still on its way, sent
-  // after the canvas that is stored, may replace that one, and then only a newer one helps.
   const enabledRef = useRef(false);
   // The draft PUTs with no answer yet, by their sequence numbers.
   const inFlightRef = useRef(new Map<number, Promise<void>>());
   // The newest draft PUT that has been settled, or that a settled Commit came after.
   const settledSeqRef = useRef(0);
+  // THE answer to "is there something to send?": the canvas held now, or null when it is
+  // stored or nothing may be sent. A draft still on its way that was sent after the stored
+  // canvas may replace it, so the canvas held now is then sent once more, as the newest.
   const owedDraft = useCallback(() => {
     const { id, signature: held, canvas: current } = latestRef.current;
     if (!id || !enabledRef.current || lastSavedRef.current === null) return null;

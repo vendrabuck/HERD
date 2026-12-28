@@ -3111,8 +3111,8 @@ reservation's fork opens read-only.
   answer to a draft that arrives after a newer write has ended does not say which of the two
   is stored, so the canvas on screen is sent unless both carried it. It is sent as well when
   a Commit that may be stored ends while a draft is on its way, and on leaving the page
-  while a draft sent after the stored canvas is on its way. A canvas whose own draft got no answer is not sent again by itself: the next
-  edit, or leaving, sends it.
+  while a draft sent after the stored canvas is on its way. A canvas whose own draft got no
+  answer is not sent again by itself: the next edit, or leaving, sends it.
 
   What stays open. A save sent before a reload belongs to another session than what is drawn
   after it, so it can still replace a draft made since, for as long as its `apply_by` leaves
