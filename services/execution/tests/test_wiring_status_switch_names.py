@@ -378,6 +378,8 @@ async def test_the_row_shape_is_the_old_shape_plus_switch_name(client, real_name
             "retryable",
             "created_at",
             "released_at",
+            "settle_token",
+            "settled_by_hand",
         }
         # The id stays where it was, and the name never stands in its place.
         assert row["switch_device_id"] == str(SWITCH_A)

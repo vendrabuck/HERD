@@ -53,6 +53,7 @@ from app.schemas.fork import (
     ForkPrunePermitResponse,
     ForkPruneRequest,
     ForkPruneResponse,
+    ForkRestoreRequest,
     ForkRestoreResponse,
     ForkSaveRequest,
     ForkSaveResponse,
@@ -69,10 +70,12 @@ from app.services.canvas_shape import (
     stored_canvas_problem,
 )
 from app.services.fork_save_service import (
+    DEVICE_TYPES_UNAVAILABLE_DETAIL,
     LINKS_UNWIREABLE_MESSAGE,
     PATH_CHOICE_ATTEMPTS,
     ForkLines,
     RestartPathChoice,
+    UnwireableEdge,
     WireSpec,
     assert_endpoints_are_members,
     fork_prune_permit,
@@ -89,6 +92,7 @@ from app.services.fork_save_service import (
     wired_ports_from_specs,
 )
 from app.services.fork_service import create_fork
+from app.services.fork_write_order import commit_in_time, forget_marks, take_turn
 from app.services.l3_intent import merge_candidates_by_device, walk_l3_nodes
 from app.services.topology_validation import validate_canvas_edges, validate_fork_wiring
 from app.services.visible_devices import resolve_caller_visibility
@@ -106,6 +110,14 @@ EMPTY_CANVAS_OVER_UNREADABLE_DRAFT_DETAIL = (
     "version, or rebuild the canvas, before saving a canvas with no nodes"
 )
 
+
+# The save's 503 when path choice cannot read device types. An object with an `error`, as
+# every 503 of a save that stored nothing: the editor reads any other 503 of a Commit as
+# one that may still be stored (TOPO-UIFORK-19).
+SAVE_DEVICE_TYPES_UNAVAILABLE_DETAIL = {
+    "error": "device_types_unavailable",
+    "message": DEVICE_TYPES_UNAVAILABLE_DETAIL,
+}
 
 # The 412 of a prune whose permit is not the newest, or whose fork was written since it
 # was given (TOPO-PRUNE-5). Reservations asks for a new one on its next attempt.
@@ -190,6 +202,28 @@ async def _refuse_empty_canvas_over_unreadable_draft(
 def _check_internal_token(token: str) -> None:
     if not internal_token_matches(token, settings.internal_api_token):
         raise HTTPException(status_code=403, detail="Invalid internal token")
+
+
+def _refuse_archived(fork: ReservationFork) -> None:
+    """Raise the 409 of a write to a frozen fork (ADR 0006 Decision 5)."""
+    if fork.status == ForkStatus_ARCHIVED:
+        raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+
+
+def _refuse_unwireable(edges: tuple[UnwireableEdge, ...]) -> None:
+    """Raise the 409 of a save with lines that have no path (BB-PATH-3), in validation's
+    form, before anything is built."""
+    if edges:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "fork_links_unwireable",
+                "message": LINKS_UNWIREABLE_MESSAGE,
+                "invalid_edges": [
+                    edge.model_dump(mode="json") for edge in unwireable_as_invalid_edges(edges)
+                ],
+            },
+        )
 
 
 async def _load_fork(
@@ -674,6 +708,7 @@ async def get_fork_version_internal(
 async def restore_fork_version_internal(
     reservation_id: uuid.UUID,
     version_id: uuid.UUID,
+    body: ForkRestoreRequest | None = None,
     x_internal_token: str = Header(..., alias="X-Internal-Token"),
     db: AsyncSession = Depends(get_db),
 ):
@@ -706,11 +741,15 @@ async def restore_fork_version_internal(
     regardless", so it must never make an inventory call or 503 on an unsaved
     draft. ``valid``/``invalid_edges`` are therefore edge-only, unchanged in
     shape and behavior from before ADR 0014.
+
+    A restore takes a place among its page session's canvases like a draft or a save, and
+    has the same time limit (``fork_write_order``); a caller that sends no body has neither.
     """
     _check_internal_token(x_internal_token)
+    limits = body or ForkRestoreRequest()
     fork = await _load_fork(db, reservation_id, for_update=True)
-    if fork.status == ForkStatus_ARCHIVED:
-        raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+    _refuse_archived(fork)
+    await take_turn(db, fork.id, limits.write_order, limits.apply_by)
     version = await _load_fork_version(db, fork.id, version_id)
     await require_readable_canvas(version.canvas_data, kind="fork_version", row_id=version.id)
 
@@ -726,7 +765,7 @@ async def restore_fork_version_internal(
     edge_validation = await validate_canvas_edges(restored_canvas, db)
     fork_id = fork.id
     draft_restored_from_id = fork.draft_restored_from_id
-    await db.commit()
+    await commit_in_time(db, limits.apply_by)
 
     return ForkRestoreResponse(
         id=fork_id,
@@ -760,8 +799,9 @@ async def update_fork_canvas_internal(
 
     Loads the fork row FOR UPDATE (issue #626): this writes canvas_data after a
     plain load same as the other mutators, so it is locked for consistency even
-    though it never touches draft_restored_from_id and the canvas itself stays
-    last-writer-wins by design.
+    though it never touches draft_restored_from_id. The canvas stays last-writer-wins
+    between two sessions by design; within one, an older canvas is refused, and so is a
+    write past its time (``fork_write_order``).
 
     Runs ONLY the edge pass (``validate_canvas_edges``, R1 review fix on
     2ade362c), never the L3 pass, for the same "the draft stores regardless"
@@ -770,15 +810,15 @@ async def update_fork_canvas_internal(
     """
     _check_internal_token(x_internal_token)
     fork = await _load_fork(db, reservation_id, for_update=True)
-    if fork.status == ForkStatus_ARCHIVED:
-        raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+    _refuse_archived(fork)
+    await take_turn(db, fork.id, body.write_order, body.apply_by)
     await _refuse_empty_canvas_over_unreadable_draft(db, fork, body.canvas_data)
 
     stripped_canvas = strip_device_nodes(body.canvas_data)
     fork.canvas_data = stripped_canvas
     edge_validation = await validate_canvas_edges(stripped_canvas, db)
     fork_id = fork.id
-    await db.commit()
+    await commit_in_time(db, body.apply_by)
 
     return ForkCanvasUpdateResponse(
         id=fork_id,
@@ -867,8 +907,7 @@ async def save_fork_internal(
     """
     _check_internal_token(x_internal_token)
     fork = await _load_fork(db, reservation_id)
-    if fork.status == ForkStatus_ARCHIVED:
-        raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+    _refuse_archived(fork)
     # Judged before the lock, against the draft and the latest saved version as
     # this request reads them, as the fork read an editor opened judged them.
     await _refuse_empty_canvas_over_unreadable_draft(db, fork, body.canvas_data)
@@ -901,21 +940,13 @@ async def save_fork_internal(
     for attempt in range(1, PATH_CHOICE_ATTEMPTS + 1):
         graph, path_context = await load_fork_path_inputs(db, fork.id, stripped_canvas)
         wiring_resolution = await resolve_canvas_wiring(
-            db, stripped_canvas, graph=graph, context=path_context
+            db,
+            stripped_canvas,
+            graph=graph,
+            context=path_context,
+            unavailable_detail=SAVE_DEVICE_TYPES_UNAVAILABLE_DETAIL,
         )
-        if wiring_resolution.unwireable_edges:
-            # BB-PATH-3: refused before anything is built, in validation's form.
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "error": "fork_links_unwireable",
-                    "message": LINKS_UNWIREABLE_MESSAGE,
-                    "invalid_edges": [
-                        edge.model_dump(mode="json")
-                        for edge in unwireable_as_invalid_edges(wiring_resolution.unwireable_edges)
-                    ],
-                },
-            )
+        _refuse_unwireable(wiring_resolution.unwireable_edges)
 
         validated_config_version_ids: dict[uuid.UUID, uuid.UUID | None] = {}
         if intended_routes:
@@ -933,8 +964,7 @@ async def save_fork_internal(
                 )
 
         fork = await _load_fork(db, reservation_id, for_update=True, refresh=True)
-        if fork.status == ForkStatus_ARCHIVED:
-            raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+        _refuse_archived(fork)
 
         try:
             result = await save_fork(
@@ -947,6 +977,8 @@ async def save_fork_internal(
                 validated_config_version_ids=validated_config_version_ids,
                 created_by=body.created_by or "system",
                 context=path_context,
+                write_order=body.write_order,
+                apply_by=body.apply_by,
             )
             break
         except RestartPathChoice as restart:
@@ -954,10 +986,7 @@ async def save_fork_internal(
             if attempt == PATH_CHOICE_ATTEMPTS:
                 raise restart.refusal from None
             fork = await _load_fork(db, reservation_id, refresh=True)
-            if fork.status == ForkStatus_ARCHIVED:
-                raise HTTPException(
-                    status_code=409, detail="Fork is archived and cannot be edited"
-                ) from None
+            _refuse_archived(fork)
 
     return ForkSaveResponse(
         fork_id=result.fork_id,
@@ -1033,8 +1062,7 @@ async def issue_fork_prune_permit_internal(
     """
     _check_internal_token(x_internal_token)
     fork = await _load_fork(db, reservation_id, for_update=True)
-    if fork.status == ForkStatus_ARCHIVED:
-        raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+    _refuse_archived(fork)
     return ForkPrunePermitResponse(fork_id=fork.id, permit=await issue_fork_prune_permit(db, fork))
 
 
@@ -1065,16 +1093,15 @@ async def prune_fork_devices_internal(
     Loads the fork row FOR UPDATE (issue #626): this appends a fork_versions row
     through the same commit_fork_with_new_version retry loop as save, so an
     unlocked prune racing a locked save could still force save into a
-    version-conflict retry; the retry rolls back and reapplies save's own captured
-    field values without reacquiring the lock, which reopens the exact window a
-    concurrent restore could land in. Locking every writer that can append a
+    version-conflict retry; the retry rolls back, which gives up the lock, and takes it
+    again to reapply save's own captured field values, so a concurrent restore could
+    land in between and lose its marker. Locking every writer that can append a
     fork_versions row removes the only source of that retry for a shared fork, so
     the retry path is effectively unreachable here in normal operation.
     """
     _check_internal_token(x_internal_token)
     fork = await _load_fork(db, reservation_id, for_update=True)
-    if fork.status == ForkStatus_ARCHIVED:
-        raise HTTPException(status_code=409, detail="Fork is archived and cannot be edited")
+    _refuse_archived(fork)
 
     if body.permit != await fork_prune_permit(db, fork):
         raise HTTPException(status_code=412, detail=PRUNE_PERMIT_VOID)
@@ -1115,6 +1142,10 @@ async def archive_fork_internal(
 
     if fork.status != ForkStatus_ARCHIVED:
         fork.status = ForkStatus_ARCHIVED
+        # The UPDATE first: it waits for a write that holds the row, whose mark the
+        # delete then sees. No later write is taken.
+        await db.flush()
+        await forget_marks(db, fork.id)
         await db.commit()
 
     return ForkArchiveResponse(

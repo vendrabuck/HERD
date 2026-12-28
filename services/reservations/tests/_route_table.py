@@ -76,7 +76,8 @@ def otherwise_valid_request(
     for body in route.dependant.body_params:
         model = body.field_info.annotation
         assert model in bodies, (
-            f"{route.path}: add a minimal valid {model.__name__} body to {bodies_name}"
+            f"{route.path}: add a minimal valid {getattr(model, '__name__', model)} body to "
+            f"{bodies_name}"
         )
         request["json"] = bodies[model]
     return request

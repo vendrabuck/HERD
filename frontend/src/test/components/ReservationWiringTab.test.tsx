@@ -201,6 +201,61 @@ describe("ReservationWiringTab", () => {
     expect(screen.queryByRole("button", { name: /Retry failed/i })).not.toBeInTheDocument();
   });
 
+  it("a retryable failed row of a live reservation shows no re-save hint", () => {
+    const failed = l2Conn({ status: "FAILED", last_error: "boom", retryable: true });
+    setStatus({ data: status({ frozen: false, connections: [failed] }) });
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
+    expect(screen.getByText("boom")).toBeInTheDocument();
+    expect(screen.queryByText(/re-save/i)).not.toBeInTheDocument();
+  });
+
+  describe("a FAILED row of an ended reservation (issues #2177 and #2191)", () => {
+    const SETTLE =
+      /still failed once HERD has finished releasing the wiring, .* an admin can settle it after checking the switch by hand/;
+    const show = (row: WiringConnectionStatus, frozen = true) => {
+      setStatus({ data: status({ frozen, connections: [conn({ id: "c-ok" }), row] }) });
+      render(<ReservationWiringTab reservation={resv("COMPLETED")} statusLive />);
+    };
+
+    it.each([
+      ["a pinned removal", { intended: "RELEASED", retryable: false }],
+      ["a pinned pending join", { intended: "ACTIVE", retryable: false }],
+      ["a pending join with a retryable reason", { intended: "ACTIVE", retryable: true }],
+    ] as const)("%s names the admin's step and not a re-save", (_what, row) => {
+      show(l2Conn({ status: "FAILED", last_error: "boom", ...row }));
+      expect(screen.getAllByText(SETTLE)).toHaveLength(1);
+      expect(screen.getByText(/^This reservation has ended, so its wiring cannot be saved again\./)).toBeInTheDocument();
+      expect(screen.queryByText(/re-save/i)).not.toBeInTheDocument();
+      // The re-drive only removes: a pending build is not offered it.
+      expect(screen.queryAllByText(/can be driven again by an admin once that is fixed/)).toHaveLength(
+        row.intended === "RELEASED" ? 1 : 0,
+      );
+    });
+
+    it.each([3, 12])("a removal with a retryable reason shows no hint, whatever its attempts", (attempts) => {
+      const owed = { intended: "RELEASED", retryable: true, attempts } as const;
+      show(l2Conn({ status: "FAILED", last_error: "boom", ...owed }));
+      expect(screen.getByText("boom")).toBeInTheDocument();
+      expect(screen.queryByText(SETTLE)).not.toBeInTheDocument();
+      expect(screen.queryByText(/re-save/i)).not.toBeInTheDocument();
+    });
+
+    it("a row settled by hand says so, with its text shown as text", () => {
+      const reason = "settled by an admin, HERD drove no removal; reason: <b>checked</b>";
+      show(l2Conn({ status: "RELEASED", intended: "RELEASED", settled_by_hand: true, last_error: reason }));
+      expect(screen.getAllByText("settled by hand")).toHaveLength(1);
+      expect(screen.getByText(reason)).toBeInTheDocument();
+      expect(document.querySelector("b")).toBeNull();
+      expect(screen.queryByText(SETTLE)).not.toBeInTheDocument();
+    });
+
+    it("a removed row that keeps a reason shows neither", () => {
+      show(l2Conn({ status: "RELEASED", intended: "RELEASED", last_error: "settled by migration" }));
+      expect(screen.queryByText("settled by hand")).not.toBeInTheDocument();
+      expect(screen.queryByText("settled by migration")).not.toBeInTheDocument();
+    });
+  });
+
   it("a failed row's reason leaves out the switch's id, which the heading names (issue #2152)", () => {
     const id = "3f2b9c1e-1111-4222-8333-444455556666";
     setStatus({

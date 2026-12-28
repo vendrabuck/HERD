@@ -78,7 +78,10 @@ describe("reservation fork api", () => {
     );
     const result = await putForkCanvas(RES_ID, EMPTY_CANVAS);
     expect(method).toBe("PUT");
-    expect(body).toEqual({ canvas_data: EMPTY_CANVAS });
+    expect(body).toEqual({
+      canvas_data: EMPTY_CANVAS,
+      write_order: { session_id: expect.stringMatching(/^[0-9a-f-]{36}$/), number: expect.any(Number) },
+    });
     expect(result.valid).toBe(true);
   });
 

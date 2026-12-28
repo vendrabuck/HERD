@@ -417,6 +417,15 @@ export interface ForkConnectionDelta {
   edge_key: string | null;
 }
 
+/**
+ * `write_order` of a fork's draft PUT, save, and restore: the place of one canvas among
+ * those one page load sends to the fork (TOPO-ORDER-1).
+ */
+export interface ForkWriteOrder {
+  session_id: string;
+  number: number;
+}
+
 // POST /reservations/{id}/fork/save: the reconcile result. The parent topology's
 // history is untouched; the released/built delta and the new fork version are the
 // only durable effects.
@@ -545,7 +554,8 @@ export type WiringLayer = "l1" | "l2" | "l3";
 // `retryable` is true only for a FAILED row whose failure is a transient driver
 // error (hardware-retryable); a FAILED row with retryable=false is an
 // unresolvable/not-a-simple-chain intent whose recovery is a fork re-save
-// (ADR 0007 Decision 5/6), not a hardware retry.
+// (ADR 0007 Decision 5/6), not a hardware retry, and once the reservation has ended an
+// admin's re-drive or settle.
 export interface WiringConnectionStatus {
   id: string;
   switch_device_id: string;
@@ -570,6 +580,13 @@ export interface WiringConnectionStatus {
   retryable: boolean;
   created_at: string | null;
   released_at: string | null;
+  // True for a RELEASED row an admin settled by hand after the reservation ended: HERD
+  // drove no removal, and `last_error` says who settled it and why. Absent from a server
+  // older than the field.
+  settled_by_hand?: boolean;
+  // What an admin sends back to settle this FAILED row through execution's API; null on any
+  // other row. The page has no control for it.
+  settle_token?: string | null;
 }
 
 // GET /reservations/{id}/wiring-status: the reservation's layered applied

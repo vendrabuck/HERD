@@ -53,6 +53,10 @@
       "/reservations/{reservation_id}/wiring/redrive-pinned-releases"
     ],
     [
+      "POST",
+      "/reservations/{reservation_id}/wiring/{layer}/{row_id}/settle"
+    ],
+    [
       "GET",
       "/runs"
     ],
@@ -324,6 +328,21 @@
       ],
       "type": "object"
     },
+    "SettledAllocation": {
+      "properties": {
+        "defined_on": "array",
+        "id": "string",
+        "released": "boolean",
+        "vlan_id": "integer"
+      },
+      "required": [
+        "defined_on",
+        "id",
+        "released",
+        "vlan_id"
+      ],
+      "type": "object"
+    },
     "UnreleasedPortHold": {
       "properties": {
         "device_id": "string",
@@ -414,6 +433,8 @@
         "released_at": "anyOf",
         "retryable": "boolean",
         "route_count": "anyOf",
+        "settle_token": "anyOf",
+        "settled_by_hand": "boolean",
         "status": "string",
         "switch_device_id": "string",
         "switch_name": "anyOf",
@@ -475,6 +496,39 @@
       "required": [
         "reservation_id",
         "results"
+      ],
+      "type": "object"
+    },
+    "WiringRowSettleRequest": {
+      "properties": {
+        "checked_vlan_ids": "array",
+        "reason": "string",
+        "settle_token": "string"
+      },
+      "required": [
+        "reason",
+        "settle_token"
+      ],
+      "type": "object"
+    },
+    "WiringRowSettleResponse": {
+      "properties": {
+        "allocation_check": "string",
+        "allocations": "array",
+        "id": "string",
+        "layer": "string",
+        "outcome": "string",
+        "reservation_id": "string",
+        "status": "string"
+      },
+      "required": [
+        "allocation_check",
+        "allocations",
+        "id",
+        "layer",
+        "outcome",
+        "reservation_id",
+        "status"
       ],
       "type": "object"
     },
