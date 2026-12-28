@@ -2849,16 +2849,16 @@ layer. Many lines between the same two devices draw as one thick line with a cou
   `containedText` of it and broken anywhere (`BREAK_ANYWHERE_CLASS`; CONVENTIONS, Toasts);
   a line's Delete line and Remove controls keep the raw names in their accessible names
   (issue #1854). \
-  Enforced in: `frontend/src/components/topology-editor/wiring/usePortAvailability.ts` (`usePortAvailability`); `frontend/src/components/topology-editor/wiring/portAvailability.ts` (`computeCabledNames`); `frontend/src/components/topology-editor/wiring/PortColumn.tsx` (`CABLED_PORT_TITLE`, `UNCABLED_PORT_TITLE`); `frontend/src/pages/TopologyEditorPage.tsx` (`existingWiredPortIds`); `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Enforced in: `frontend/src/components/topology-editor/wiring/usePortAvailability.ts` (`usePortAvailability`); `frontend/src/components/topology-editor/wiring/portAvailability.ts` (`computeCabledNames`); `frontend/src/components/topology-editor/wiring/PortColumn.tsx` (`CABLED_PORT_TITLE`, `UNCABLED_PORT_TITLE`); `frontend/src/pages/TopologyEditorPage.tsx` (`existingWiredPortIds`); `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
   Pinned by: `frontend/src/test/components/WiringDialog.test.tsx` (`each tag explains itself on hover and to a screen reader: the row's title is its accessible description`, `a cabled port is fully wireable (not blocked): the fabric shape lands portsCabled true`, `existing canvas-wired ports render WIRED and are unavailable, with a distinct tooltip and error (review item 8)`, `clicking a session-wired port a second time shows the session error and does not add another line`, `is contained in the title, the armed hint, and the line-in-session message`, `the line's controls keep the raw name as their accessible name`, `is contained in the already-connected message`, `is contained in the no-longer-available message`); `frontend/src/test/pages/TopologyEditorWiring.test.tsx` (`a port wired to a THIRD device is canvas-wired too, regardless of who the other end is (review round 3 item 5)`)
 - **TOPO-WIRE-4.** While the cabling query loads, ports are inert and confirm is
   disabled. \
-  Enforced in: `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`) \
+  Enforced in: `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`) \
   Pinned by: `frontend/src/test/components/WiringDialog.test.tsx` (`while connections are loading, ports are inert, 1:1 is disabled, and confirm stays disabled`); `frontend/src/test/components/QuickConnectPopover.test.tsx` (`while connections are loading, both selects are disabled and Connect stays disabled`)
 - **TOPO-WIRE-5.** Connect 1:1 in order pairs the free ports each column's filter leaves
   visible, top to bottom, skipping session-wired and canvas-wired ports, and says so when
   nothing can pair. \
-  Enforced in: `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/wiring/filterPorts.ts` (`filterPorts`) \
+  Enforced in: `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/components/topology-editor/wiring/filterPorts.ts` (`filterPorts`) \
   Pinned by: `frontend/src/test/components/WiringDialog.test.tsx` (`connect 1:1 in order pairs free ports top to bottom, skipping session-wired`, `connect 1:1 in order respects each column's active filter (review item 7)`, `connect 1:1 in order shows the blunt error when nothing can pair`, `existing canvas-wired ports are excluded from Connect 1:1 in order`)
 - **TOPO-WIRE-6.** Two or more edges between one unordered device pair render as one
   bundled line with a count; the store keeps every edge, and proposal, previewed, and
@@ -2883,8 +2883,8 @@ layer. Many lines between the same two devices draw as one thick line with a cou
   Enforced in: `frontend/src/components/topology-editor/ElementAttachDialog.tsx` (`ElementAttachDialog`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleElementAttachConfirm`); `frontend/src/stores/topologyStore.ts` (`normalizeElementDirection`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
   Pinned by: `frontend/src/test/components/ElementAttachDialog.test.tsx` (`multi-select: clicking multiple ports selects all of them (not an arm-then-pair single selection)`, `a port already wired on the canvas (existingWiredPortIds) is unavailable`, `Confirm emits every selected port as one attach selection in a single onConfirm call`); `frontend/src/test/pages/TopologyEditorPage.ElementAttachAndDrop.test.tsx` (`confirm adds one attachment edge per selected port, device as source, and clears the pending state`); `frontend/src/test/stores/topologyStore.test.ts` (`addEnrichedEdge normalizes an element-first connection so the device becomes source`); `frontend/src/test/components/ElementAttachDialog.test.tsx` (`the title holds a device name and an element label with a stray U+2069, an open isolate, and a separator, each contained in its <bdi>`)
 
-**Out of scope.** The admin multi-connect dialog, which shares the port primitives but
-creates real cables, is section 8.19. The shared-shell refactor is issue #539.
+**Out of scope.** The admin multi-connect dialog, which shares the port picker but
+creates real cables, is section 8.19.
 
 ### 8.19 The admin cabling page
 
@@ -2895,6 +2895,7 @@ creating them in one batch, or one pair at a time.
 `frontend/src/components/admin/connections/MultiConnectDialog.tsx`,
 `frontend/src/components/admin/connections/bulkStaging.ts`,
 `frontend/src/components/admin/connections/DeviceSearchPicker.tsx`,
+`frontend/src/components/topology-editor/wiring/` (the port picker, shared with 8.18),
 `frontend/src/components/devices/DeviceSearchResults.tsx`; routes
 `POST /connections/bulk`, `POST /connections`, `DELETE /connections/{id}`.
 
@@ -2906,7 +2907,7 @@ creating them in one batch, or one pair at a time.
   <port>` hold each port's name in a `<bdi>` holding `containedText` of it and broken
   anywhere (`BREAK_ANYWHERE_CLASS`; CONVENTIONS, Toasts); a line's control names keep the
   raw names (issue #1854). \
-  Enforced in: `frontend/src/pages/admin/ConnectionsPage.tsx` (`ConnectionsPage`); `frontend/src/components/admin/connections/MultiConnectDialog.tsx` (`MultiConnectDialog`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Enforced in: `frontend/src/pages/admin/ConnectionsPage.tsx` (`ConnectionsPage`); `frontend/src/components/admin/connections/MultiConnectDialog.tsx` (`MultiConnectDialog`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
   Pinned by: `frontend/src/test/pages/ConnectionsPage.test.tsx` (`defaults to the multi-connection dialog`, `the Single toggle switches the create button back to the single-pair modal`); `frontend/src/test/components/MultiConnectDialog.test.tsx` (`is contained in the armed hint, the line-in-session message, and the selected line`, `is contained in the no-longer-available message`)
 - **TOPO-ADMINUI-2.** A port that already has a cable is tagged but stays selectable, and
   a line duplicating an existing connection is flagged but can still be created. \
@@ -3886,7 +3887,7 @@ any other (TOPO-SHARE-3).
   ends on one (a `shared` end is not a claim). Execution keeps the backbone itself
   safe: such a port never joins a reservation's VLAN and a cross-connect on it is not
   driven (WIRE-PROT-3, WIRE-PROT-4 in `provisioning-and-wiring.md`). \
-  Enforced in: `frontend/src/components/topology-editor/wiring/portAvailability.ts` (`computeBackboneNames`); `frontend/src/components/topology-editor/wiring/usePortAvailability.ts` (`usePortAvailability`); `frontend/src/components/topology-editor/wiring/PortColumn.tsx` (`BACKBONE_PORT_TITLE`); `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`); `frontend/src/components/topology-editor/ElementAttachDialog.tsx` (`ElementAttachDialog`) \
+  Enforced in: `frontend/src/components/topology-editor/wiring/portAvailability.ts` (`computeBackboneNames`); `frontend/src/components/topology-editor/wiring/usePortAvailability.ts` (`usePortAvailability`); `frontend/src/components/topology-editor/wiring/PortColumn.tsx` (`BACKBONE_PORT_TITLE`); `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`); `frontend/src/components/topology-editor/ElementAttachDialog.tsx` (`ElementAttachDialog`) \
   Pinned by: `frontend/src/test/components/WiringBackbone.test.tsx` (`names only the ports of this device that end a shared connection, both ends of a loopback`, `the wiring dialog tags a shared port backbone and never pairs it, by click, drag, or 1:1`, `the quick connect lists a shared port as backbone, disabled, and never connects it`, `the element attach dialog tags a shared port backbone and never selects it`)
 - **TOPO-PCHOICE-1.** Fork save and activation choose each link's path among the
   shortest paths the cabling graph allows (the port constraints of TOPO-FORK-17 applied,
