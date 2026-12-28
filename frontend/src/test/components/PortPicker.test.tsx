@@ -1,0 +1,512 @@
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Port } from "@/types/port.types";
+import {
+  EMPTY_CONNECTIONS,
+  EMPTY_PORTS,
+  SOURCE_DEVICE,
+  SOURCE_PORTS,
+  TARGET_DEVICE,
+  TARGET_PORTS,
+  mockStandardPorts,
+  wholeText,
+} from "../fixtures/wiringFixtures";
+
+const mockUsePorts = vi.fn();
+const mockUseDeviceConnections = vi.fn();
+
+vi.mock("@/api/ports", () => ({ usePorts: (...args: unknown[]) => mockUsePorts(...args) }));
+vi.mock("@/api/connections", () => ({
+  BULK_CONNECTION_LIMIT: 200,
+  useDeviceConnections: (...args: unknown[]) => mockUseDeviceConnections(...args),
+}));
+vi.mock("@/api/inventory", () => ({
+  useDeviceSearch: (term: string) => ({
+    active: term.trim().length >= 2,
+    query: {
+      data: {
+        items: [
+          { id: SOURCE_DEVICE, name: "spine-1", topology_type: "PHYSICAL" },
+          { id: TARGET_DEVICE, name: "leaf-2", topology_type: "PHYSICAL" },
+        ],
+      },
+    },
+  }),
+}));
+
+import { MultiConnectDialog } from "@/components/admin/connections/MultiConnectDialog";
+import { WiringDialog } from "@/components/topology-editor/WiringDialog";
+
+const DEVICE_NAMES: Record<string, string> = { [SOURCE_DEVICE]: "spine-1", [TARGET_DEVICE]: "leaf-2" };
+
+function pickDevice(label: string, deviceId: string) {
+  fireEvent.change(screen.getByLabelText(`Search ${label}`), { target: { value: "de" } });
+  fireEvent.click(screen.getByRole("button", { name: DEVICE_NAMES[deviceId] }));
+}
+
+function openWiring(targetDeviceId = TARGET_DEVICE) {
+  render(
+    <WiringDialog
+      open
+      sourceDeviceId={SOURCE_DEVICE}
+      sourceDeviceName="spine-1"
+      sourceTopologyType="PHYSICAL"
+      targetDeviceId={targetDeviceId}
+      targetDeviceName="leaf-2"
+      targetTopologyType="PHYSICAL"
+      defaultLayer="L2"
+      onConfirm={vi.fn()}
+      onCancel={vi.fn()}
+    />,
+  );
+}
+
+function openMulti(targetDeviceId = TARGET_DEVICE) {
+  // A submit that never answers: the batch stays out.
+  const onSubmit = vi.fn(() => new Promise<never>(() => {}));
+  render(<MultiConnectDialog open onSubmit={onSubmit} onSuccess={vi.fn()} onCancel={vi.fn()} />);
+  pickDevice("Device A", SOURCE_DEVICE);
+  pickDevice("Device B", targetDeviceId);
+}
+
+const row = (portId: string) => screen.getByTestId(`port-row-${portId}`);
+const press = (el: Element, x = 0, y = 0) => fireEvent.mouseDown(el, { clientX: x, clientY: y });
+const move = (x: number, y: number) => fireEvent.mouseMove(window, { clientX: x, clientY: y });
+const release = (el: Element | Window) => fireEvent.mouseUp(el);
+
+function click(el: Element) {
+  press(el);
+  release(el);
+}
+
+function drag(from: Element, onto: Element) {
+  press(from);
+  move(50, 50);
+  release(onto);
+}
+
+const lineCount = () => Number(/\((\d+)\)/.exec(screen.getByRole("button", { name: /^Review/ }).textContent)![1]);
+const DRAGGING = "Release on a highlighted port";
+
+// Both dialogs show one port picker, so each rule of it is held in both.
+describe.each([
+  { dialog: "the wiring dialog", open: openWiring, lines: "wiring-line-" },
+  { dialog: "the multi-connection dialog", open: openMulti, lines: "staged-line-" },
+])("the port picker in $dialog", ({ open, lines }) => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockStandardPorts(mockUsePorts);
+    mockUseDeviceConnections.mockReturnValue({ data: EMPTY_CONNECTIONS, isLoading: false });
+  });
+
+  describe("the gesture", () => {
+    it("a pointer that moves four pixels still clicks, and one that moves five drags", () => {
+      open();
+      press(row("sp1"), 10, 10);
+      move(14, 10);
+      expect(screen.queryByText(DRAGGING)).not.toBeInTheDocument();
+      move(10, 15);
+      expect(screen.getByText(DRAGGING)).toBeInTheDocument();
+    });
+
+    it("the distance counts both directions together", () => {
+      open();
+      press(row("sp1"));
+      move(3, 3);
+      expect(screen.getByText(DRAGGING)).toBeInTheDocument();
+    });
+
+    it("a drag that comes back near its start is still a drag", () => {
+      open();
+      press(row("sp1"));
+      move(50, 50);
+      move(0, 0);
+      release(row("sp1"));
+      expect(row("sp1")).toHaveAttribute("aria-pressed", "false");
+      expect(lineCount()).toBe(0);
+    });
+
+    it("a drag marks its port pressed and highlights the free ports of the other side only", () => {
+      open();
+      press(row("sp1"));
+      move(50, 50);
+      expect(row("sp1")).toHaveAttribute("aria-pressed", "true");
+      expect(row("tp1")).toHaveClass("bg-[#f0f6ff]");
+      expect(row("sp2")).not.toHaveClass("bg-[#f0f6ff]");
+      release(document.body);
+      expect(row("sp1")).toHaveAttribute("aria-pressed", "false");
+      expect(row("tp1")).not.toHaveClass("bg-[#f0f6ff]");
+      expect(screen.queryByText(DRAGGING)).not.toBeInTheDocument();
+    });
+
+    it("a drag from the side across from an armed port marks both ports", () => {
+      open();
+      click(row("sp1"));
+      press(row("tp2"));
+      move(50, 50);
+      expect(row("sp1")).toHaveAttribute("aria-pressed", "true");
+      expect(row("tp2")).toHaveAttribute("aria-pressed", "true");
+      expect(row("tp1")).toHaveClass("bg-[#f0f6ff]");
+      expect(row("sp2")).not.toHaveClass("bg-[#f0f6ff]");
+    });
+
+    it("a drag from the right column to the left keeps source and target", () => {
+      open();
+      drag(row("tp2"), row("sp3"));
+      fireEvent.click(screen.getByRole("button", { name: "Review (1)" }));
+      expect(screen.getByRole("button", { name: "Remove eth3 to 0/0/2" })).toBeInTheDocument();
+    });
+
+    it("clicks from the right column to the left keep source and target", () => {
+      open();
+      click(row("tp2"));
+      click(row("sp3"));
+      fireEvent.click(screen.getByRole("button", { name: "Review (1)" }));
+      expect(screen.getByRole("button", { name: "Remove eth3 to 0/0/2" })).toBeInTheDocument();
+    });
+
+    it.each([
+      ["a port of its own side", () => row("sp2")],
+      ["the port it began on", () => row("sp3")],
+      ["no port", () => document.body],
+    ])("a drop on %s adds no line and drops the armed port", (_where, onto) => {
+      open();
+      click(row("sp1"));
+      drag(row("sp3"), onto());
+      expect(lineCount()).toBe(0);
+      expect(row("sp1")).toHaveAttribute("aria-pressed", "false");
+    });
+
+    it("a drop on a port in use adds no line", () => {
+      open();
+      drag(row("sp1"), row("tp1"));
+      drag(row("sp2"), row("tp1"));
+      expect(lineCount()).toBe(1);
+    });
+
+    it("a drag from a port in use adds no line and leaves the armed port", () => {
+      open();
+      drag(row("sp1"), row("tp1"));
+      click(row("sp2"));
+      drag(row("sp1"), row("tp2"));
+      expect(lineCount()).toBe(1);
+      expect(row("sp2")).toHaveAttribute("aria-pressed", "true");
+    });
+
+    it("a release with no press does nothing", () => {
+      open();
+      release(row("sp1"));
+      expect(row("sp1")).toHaveAttribute("aria-pressed", "false");
+      click(row("sp1"));
+      release(row("sp1"));
+      expect(row("sp1")).toHaveAttribute("aria-pressed", "true");
+    });
+
+    it("a click on another port of the same side arms that one instead", () => {
+      open();
+      click(row("sp1"));
+      click(row("sp2"));
+      expect(row("sp1")).toHaveAttribute("aria-pressed", "false");
+      expect(row("sp2")).toHaveAttribute("aria-pressed", "true");
+      expect(lineCount()).toBe(0);
+    });
+
+    it("arming a port clears the message about the last one", () => {
+      open();
+      drag(row("sp1"), row("tp1"));
+      click(row("sp1"));
+      const message = wholeText("P", "eth1 already has a line in this session");
+      expect(screen.getByText(message)).toBeInTheDocument();
+      click(row("sp2"));
+      expect(screen.queryByText(message)).not.toBeInTheDocument();
+    });
+
+    it("a completed line clears the message about the last port", () => {
+      open();
+      drag(row("sp1"), row("tp1"));
+      click(row("sp1"));
+      drag(row("sp2"), row("tp2"));
+      expect(screen.queryByText(wholeText("P", "eth1 already has a line in this session"))).not.toBeInTheDocument();
+    });
+
+    it("no listener is left on the window once the dialog is gone", () => {
+      const added = vi.spyOn(window, "addEventListener");
+      const removed = vi.spyOn(window, "removeEventListener");
+      open();
+      click(row("sp1"));
+      cleanup();
+      for (const type of ["mousemove", "mouseup"]) {
+        const on = added.mock.calls.filter(([t]) => t === type).map(([, listener]) => listener);
+        const off = removed.mock.calls.filter(([t]) => t === type).map(([, listener]) => listener);
+        expect(on.length).toBeGreaterThan(1);
+        expect(off).toEqual(on);
+      }
+      added.mockRestore();
+      removed.mockRestore();
+    });
+  });
+
+  it.each([
+    ["a click", () => {}],
+    ["a drag", () => move(50, 50)],
+  ])("%s begun before the cabling went unknown does nothing when it ends", (_gesture, onTheWay) => {
+    open();
+    click(row("sp1"));
+    press(row("tp1"));
+    onTheWay();
+    mockUseDeviceConnections.mockReturnValue({ data: EMPTY_CONNECTIONS, isLoading: true });
+    fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "eth" } });
+    expect(row("tp1")).toHaveAttribute("aria-disabled", "true");
+    release(row("tp1"));
+    expect(lineCount()).toBe(0);
+    expect(row("sp1")).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("Connect 1:1 in order starts at the first port each filter shows", () => {
+    open();
+    fireEvent.change(screen.getByLabelText("Filter target ports"), { target: { value: "0/0/3" } });
+    fireEvent.click(screen.getByRole("button", { name: "Connect 1:1 in order" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review (1)" }));
+    expect(screen.getByRole("button", { name: "Remove eth1 to 0/0/3" })).toBeInTheDocument();
+  });
+
+  it("the free counts follow the lines, whatever the filter hides", () => {
+    const four = [...TARGET_PORTS, { ...TARGET_PORTS[0], id: "tp4", name: "0/0/4" }];
+    mockUsePorts.mockImplementation((id: string) => ({
+      data: { [SOURCE_DEVICE]: SOURCE_PORTS, [TARGET_DEVICE]: four }[id] ?? EMPTY_PORTS,
+      isLoading: false,
+    }));
+    open();
+    expect(screen.getByText(/^Free ports: 3 .*4 /)).toBeInTheDocument();
+    drag(row("sp1"), row("tp1"));
+    fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "eth2" } });
+    expect(screen.getByText(/^Free ports: 2 .*3 /)).toBeInTheDocument();
+  });
+
+  it("each column keeps its own filter", () => {
+    open();
+    fireEvent.change(screen.getByLabelText("Filter target ports"), { target: { value: "0/0/3" } });
+    expect(screen.getByLabelText("Filter source ports")).toHaveValue("");
+    expect(row("sp1")).toBeInTheDocument();
+    expect(screen.queryByTestId("port-row-tp1")).not.toBeInTheDocument();
+  });
+
+  it("a click on the empty area lets go of the selected line, a click on its control does not", () => {
+    open();
+    drag(row("sp1"), row("tp1"));
+    fireEvent.click(screen.getByTestId(/^line-pill-/));
+    const remove = screen.getByRole("button", { name: "Delete line eth1 to 0/0/1" });
+    const control = remove.parentElement!;
+    fireEvent.click(control);
+    expect(remove).toBeInTheDocument();
+    fireEvent.click(control.parentElement!.parentElement!);
+    expect(remove).not.toBeInTheDocument();
+  });
+
+  // jsdom lays nothing out: rows 28 pixels high from 100 down, under an area 300
+  // wide and 260 high whose top is at 60.
+  describe("the drawn line", () => {
+    const AREA = { top: 60, width: 300, height: 260 };
+    let area = AREA;
+    let resized: (() => void)[] = [];
+    const scrolled: Record<string, number> = {};
+
+    beforeEach(() => {
+      area = AREA;
+      resized = [];
+      scrolled.source = scrolled.target = 0;
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        if (!this.dataset.portId) return area as DOMRect;
+        const index = Number(this.dataset.portId.replace(/\D+/, "")) - 1;
+        return { top: 100 + index * 28 - scrolled[this.dataset.side!], height: 28 } as DOMRect;
+      });
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          private readonly callback: () => void;
+          constructor(callback: () => void) {
+            this.callback = callback;
+          }
+          observe(el: Element) {
+            if (el.querySelector("svg path, p")) resized.push(this.callback);
+          }
+          unobserve() {}
+          disconnect() {}
+        },
+      );
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    });
+
+    const drawn = () => screen.getByTestId(new RegExp(`^${lines}`));
+    const curve = (y1: number, y2: number, width = 300) =>
+      `M 0 ${y1} C ${width / 2} ${y1}, ${width / 2} ${y2}, ${width} ${y2}`;
+
+    function scroll(side: "source" | "target", top: number) {
+      scrolled[side] = top;
+      const list = within(screen.getByTestId(`port-column-${side}`)).getByRole("list");
+      fireEvent.scroll(list, { target: { scrollTop: top } });
+    }
+
+    /** Forty ports a side, more than a column shows. */
+    function openLong() {
+      const long = (prefix: string, like: Port[]) =>
+        Array.from({ length: 40 }, (_, i) => ({ ...like[0], id: `${prefix}${i + 1}`, name: `${prefix}-${i + 1}` }));
+      const byDevice: Record<string, Port[]> = { [SOURCE_DEVICE]: long("sp", SOURCE_PORTS), [TARGET_DEVICE]: long("tp", TARGET_PORTS) };
+      mockUsePorts.mockImplementation((id: string) => ({ data: byDevice[id] ?? EMPTY_PORTS, isLoading: false }));
+      open();
+    }
+
+    it("runs from the middle of one row to the middle of the other, its control halfway", () => {
+      open();
+      drag(row("sp1"), row("tp3"));
+      expect(drawn()).toHaveAttribute("d", curve(54, 110));
+      expect(drawn()).toHaveAttribute("opacity", "1");
+      expect(drawn()).toHaveAttribute("stroke-width", "2");
+      expect(drawn()).toHaveAttribute("fill", "none");
+      expect(screen.getByTestId(/^line-pill-/).closest("[style*='top']")).toHaveStyle({ top: "82px" });
+    });
+
+    it("follows a scroll of either column", () => {
+      openLong();
+      drag(row("sp3"), row("tp4"));
+      expect(drawn()).toHaveAttribute("d", curve(110, 138));
+      scroll("source", 10);
+      expect(drawn()).toHaveAttribute("d", curve(100, 138));
+      scroll("target", 20);
+      expect(drawn()).toHaveAttribute("d", curve(100, 118));
+    });
+
+    it("an end scrolled out above takes the area's top edge, faded", () => {
+      openLong();
+      drag(row("sp1"), row("tp2"));
+      scroll("source", 700);
+      expect(screen.queryByTestId("port-row-sp1")).not.toBeInTheDocument();
+      expect(drawn()).toHaveAttribute("d", curve(0, 82));
+      expect(drawn()).toHaveAttribute("opacity", "0.35");
+    });
+
+    it("an end scrolled out below takes the area's bottom edge", () => {
+      openLong();
+      scroll("target", 860);
+      const far = row("tp35");
+      drag(row("sp1"), far);
+      scroll("target", 100);
+      expect(screen.queryByTestId("port-row-tp35")).not.toBeInTheDocument();
+      expect(drawn()).toHaveAttribute("d", curve(54, 260));
+      expect(drawn()).toHaveAttribute("opacity", "0.35");
+    });
+
+    it("an end the filter hides takes an edge", () => {
+      open();
+      drag(row("sp1"), row("tp2"));
+      fireEvent.change(screen.getByLabelText("Filter target ports"), { target: { value: "0/0/3" } });
+      expect(drawn()).toHaveAttribute("d", curve(54, 260));
+      expect(drawn()).toHaveAttribute("opacity", "0.35");
+    });
+
+    it("today an end whose row a cleared filter brings back stays at the edge until something is measured again", () => {
+      open();
+      drag(row("sp1"), row("tp2"));
+      const filter = screen.getByLabelText("Filter target ports");
+      fireEvent.change(filter, { target: { value: "0/0/3" } });
+      fireEvent.change(filter, { target: { value: "" } });
+      expect(row("tp2")).toBeInTheDocument();
+      expect(drawn()).toHaveAttribute("d", curve(54, 260));
+      scroll("target", 0);
+      expect(drawn()).toHaveAttribute("d", curve(54, 82));
+      expect(drawn()).toHaveAttribute("opacity", "1");
+    });
+
+    it("is measured again when the area changes size", () => {
+      open();
+      drag(row("sp1"), row("tp1"));
+      area = { top: 50, width: 400, height: 200 };
+      act(() => resized.forEach((callback) => callback()));
+      expect(drawn()).toHaveAttribute("d", curve(64, 64, 400));
+    });
+  });
+});
+
+// What the two dialogs do differently today, each in the words of its own dialog.
+describe("where the dialogs differ", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockStandardPorts(mockUsePorts);
+    mockUseDeviceConnections.mockReturnValue({ data: EMPTY_CONNECTIONS, isLoading: false });
+  });
+
+  it("the multi-connection dialog takes no port while its batch is out", () => {
+    openMulti();
+    drag(row("sp1"), row("tp1"));
+    fireEvent.click(screen.getByRole("button", { name: "Create 1 connection" }));
+    expect(row("sp2")).toHaveAttribute("aria-disabled", "true");
+    fireEvent.keyDown(row("sp2"), { key: "Enter" });
+    drag(row("sp2"), row("tp2"));
+    expect(lineCount()).toBe(1);
+    expect(row("sp2")).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("a drag begun before the batch went out adds no line when it ends", () => {
+    openMulti();
+    drag(row("sp1"), row("tp1"));
+    press(row("sp2"));
+    move(50, 50);
+    fireEvent.click(screen.getByRole("button", { name: "Create 1 connection" }));
+    release(row("tp2"));
+    expect(lineCount()).toBe(1);
+  });
+
+  it("today the wiring dialog asks for a target port even when a target port is armed", () => {
+    openWiring();
+    click(row("tp1"));
+    expect(screen.getByText(wholeText("P", "0/0/1 selected. Click a target port to connect"))).toBeInTheDocument();
+  });
+
+  it("today the wiring dialog lets a port of one device be wired to itself", () => {
+    openWiring(SOURCE_DEVICE);
+    const [left, right] = screen.getAllByTestId("port-row-sp1");
+    click(left);
+    click(right);
+    expect(screen.getByRole("button", { name: "Add 1 connection" })).toBeEnabled();
+  });
+
+  it("today the wiring dialog leaves the far row of a used port free when both sides are one device", () => {
+    openWiring(SOURCE_DEVICE);
+    click(screen.getAllByTestId("port-row-sp1")[0]);
+    click(screen.getAllByTestId("port-row-sp2")[1]);
+    expect(screen.getAllByTestId("port-row-sp1").map((r) => r.dataset.status)).toEqual(["session-wired", "free"]);
+  });
+
+  it("the multi-connection dialog marks a used port in both columns when both sides are one device", () => {
+    openMulti(SOURCE_DEVICE);
+    click(screen.getAllByTestId("port-row-sp1")[0]);
+    click(screen.getAllByTestId("port-row-sp2")[1]);
+    expect(screen.getAllByTestId("port-row-sp1").map((r) => r.dataset.status)).toEqual([
+      "session-wired",
+      "session-wired",
+    ]);
+  });
+
+  it("the multi-connection dialog refuses a drag from a port to itself in words", () => {
+    openMulti(SOURCE_DEVICE);
+    const [left, right] = screen.getAllByTestId("port-row-sp1");
+    drag(left, right);
+    expect(screen.getByText("Cannot connect a port to itself")).toBeInTheDocument();
+    expect(lineCount()).toBe(0);
+  });
+
+  it("a change of device clears that side's filter and the armed port, and keeps the other filter", () => {
+    openMulti();
+    fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "eth" } });
+    fireEvent.change(screen.getByLabelText("Filter target ports"), { target: { value: "0/0" } });
+    click(row("tp1"));
+    fireEvent.click(screen.getAllByRole("button", { name: "Change" })[0]);
+    pickDevice("Device A", SOURCE_DEVICE);
+    expect(screen.getByLabelText("Filter source ports")).toHaveValue("");
+    expect(screen.getByLabelText("Filter target ports")).toHaveValue("0/0");
+    expect(row("tp1")).toHaveAttribute("aria-pressed", "false");
+  });
+});
