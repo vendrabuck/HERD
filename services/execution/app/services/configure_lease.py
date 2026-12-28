@@ -32,6 +32,7 @@ from herd_common.configure_runs import (
     CONFIGURE_SENT_TOO_LATE_ERROR,
     configure_run_bound_seconds,
 )
+from herd_common.read_transaction import end_read_transaction
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -154,8 +155,7 @@ async def latest_start(db: AsyncSession, device_id: uuid.UUID, holder: uuid.UUID
             ConfigureLease.device_id == device_id, ConfigureLease.holder == holder
         )
     )
-    # Ends the read: no pooled connection is held for the length of the driver call.
-    await db.commit()
+    await end_read_transaction(db)
     if held_until is None:
         raise ConfigureLeaseSpent
     if held_until.tzinfo is None:  # SQLite drops the zone
