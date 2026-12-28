@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { TopologyType } from "@/types/device.types";
 import type { Port } from "@/types/port.types";
 import {
   EMPTY_CONNECTIONS,
@@ -36,6 +37,7 @@ vi.mock("@/api/inventory", () => ({
 
 import { MultiConnectDialog } from "@/components/admin/connections/MultiConnectDialog";
 import { WiringDialog } from "@/components/topology-editor/WiringDialog";
+import { LAYER_STYLES } from "@/components/topology-editor/edges/layerStyles";
 
 const DEVICE_NAMES: Record<string, string> = { [SOURCE_DEVICE]: "spine-1", [TARGET_DEVICE]: "leaf-2" };
 
@@ -44,16 +46,16 @@ function pickDevice(label: string, deviceId: string) {
   fireEvent.click(screen.getByRole("button", { name: DEVICE_NAMES[deviceId] }));
 }
 
-function openWiring(targetDeviceId = TARGET_DEVICE) {
+function openWiring(targetDeviceId = TARGET_DEVICE, topologyType: TopologyType = "PHYSICAL") {
   render(
     <WiringDialog
       open
       sourceDeviceId={SOURCE_DEVICE}
       sourceDeviceName="spine-1"
-      sourceTopologyType="PHYSICAL"
+      sourceTopologyType={topologyType}
       targetDeviceId={targetDeviceId}
       targetDeviceName="leaf-2"
-      targetTopologyType="PHYSICAL"
+      targetTopologyType={topologyType}
       defaultLayer="L2"
       onConfirm={vi.fn()}
       onCancel={vi.fn()}
@@ -221,6 +223,42 @@ describe.each([
       expect(screen.queryByText(message)).not.toBeInTheDocument();
     });
 
+    it("a click on a port in use, on either side, leaves the armed port", () => {
+      open();
+      drag(row("sp1"), row("tp1"));
+      click(row("sp2"));
+      click(row("sp1"));
+      click(row("tp1"));
+      expect(screen.getByText(wholeText("P", "0/0/1 already has a line in this session"))).toBeInTheDocument();
+      expect(row("sp2")).toHaveAttribute("aria-pressed", "true");
+    });
+
+    it("a drop that adds no line leaves the message about the last port", () => {
+      open();
+      drag(row("sp1"), row("tp1"));
+      click(row("sp1"));
+      drag(row("sp2"), document.body);
+      expect(screen.getByText(wholeText("P", "eth1 already has a line in this session"))).toBeInTheDocument();
+    });
+
+    it("a drag released outside every element ends", () => {
+      open();
+      press(row("sp1"));
+      move(50, 50);
+      fireEvent.mouseUp(document);
+      expect(screen.queryByText(DRAGGING)).not.toBeInTheDocument();
+      expect(lineCount()).toBe(0);
+    });
+
+    it("an armed port stays the marked one while another port of its side is dragged", () => {
+      open();
+      click(row("sp1"));
+      press(row("sp3"));
+      move(50, 50);
+      expect(row("sp1")).toHaveAttribute("aria-pressed", "true");
+      expect(row("sp3")).toHaveAttribute("aria-pressed", "false");
+    });
+
     it("a completed line clears the message about the last port", () => {
       open();
       drag(row("sp1"), row("tp1"));
@@ -281,6 +319,19 @@ describe.each([
     drag(row("sp1"), row("tp1"));
     fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "eth2" } });
     expect(screen.getByText(/^Free ports: 2 .*3 /)).toBeInTheDocument();
+    drag(row("sp2"), row("tp2"));
+    expect(screen.getByText(/^Free ports: 1 .*2 /)).toBeInTheDocument();
+  });
+
+  it("each column counts its cabled ports, not the ones its filter leaves", () => {
+    const cable = { id: "c1", device_a_id: SOURCE_DEVICE, port_a: "eth1", device_b_id: "device-other", port_b: "x" };
+    const cabled = { data: [cable], isLoading: false };
+    const none = { data: EMPTY_CONNECTIONS, isLoading: false };
+    mockUseDeviceConnections.mockImplementation((id: string) => (id === SOURCE_DEVICE ? cabled : none));
+    open();
+    fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "eth2" } });
+    expect(within(screen.getByTestId("port-column-source")).getByText("3 ports, 1 cabled")).toBeInTheDocument();
+    expect(within(screen.getByTestId("port-column-target")).getByText("3 ports, 0 cabled")).toBeInTheDocument();
   });
 
   it("each column keeps its own filter", () => {
@@ -331,7 +382,9 @@ describe.each([
             if (el.querySelector("svg path, p")) resized.push(this.callback);
           }
           unobserve() {}
-          disconnect() {}
+          disconnect() {
+            resized = resized.filter((callback) => callback !== this.callback);
+          }
         },
       );
     });
@@ -388,6 +441,13 @@ describe.each([
       expect(drawn()).toHaveAttribute("opacity", "0.35");
     });
 
+    it("an end of the right column scrolled out above takes the top edge too", () => {
+      openLong();
+      drag(row("sp1"), row("tp2"));
+      scroll("target", 700);
+      expect(drawn()).toHaveAttribute("d", curve(54, 0));
+    });
+
     it("an end scrolled out below takes the area's bottom edge", () => {
       openLong();
       scroll("target", 860);
@@ -405,6 +465,45 @@ describe.each([
       fireEvent.change(screen.getByLabelText("Filter target ports"), { target: { value: "0/0/3" } });
       expect(drawn()).toHaveAttribute("d", curve(54, 260));
       expect(drawn()).toHaveAttribute("opacity", "0.35");
+    });
+
+    it("a first port the filter hides ends at the bottom edge, on the left too", () => {
+      open();
+      drag(row("sp1"), row("tp1"));
+      fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "eth3" } });
+      expect(drawn()).toHaveAttribute("d", curve(260, 54));
+      expect(drawn()).toHaveAttribute("opacity", "0.35");
+    });
+
+    it("an end whose port left the list is measured again and takes the bottom edge", () => {
+      open();
+      drag(row("sp1"), row("tp3"));
+      const fewer = TARGET_PORTS.slice(0, 2);
+      mockUsePorts.mockImplementation((id: string) => ({
+        data: { [SOURCE_DEVICE]: SOURCE_PORTS, [TARGET_DEVICE]: fewer }[id] ?? EMPTY_PORTS,
+        isLoading: false,
+      }));
+      click(row("sp2"));
+      expect(screen.queryByTestId("port-row-tp3")).not.toBeInTheDocument();
+      expect(drawn()).toHaveAttribute("d", curve(54, 260));
+    });
+
+    it("takes no pointer, is hidden from a screen reader, and centers its control", () => {
+      open();
+      drag(row("sp1"), row("tp1"));
+      expect(drawn().parentElement).toHaveClass("pointer-events-none");
+      expect(drawn().parentElement).toHaveAttribute("aria-hidden", "true");
+      expect(screen.getByTestId(/^line-pill-/).closest("[style*='top']")).toHaveStyle({
+        left: "50%",
+        transform: "translate(-50%, -50%)",
+      });
+    });
+
+    it("the area is not watched once the dialog is gone", () => {
+      open();
+      expect(resized).toHaveLength(1);
+      cleanup();
+      expect(resized).toHaveLength(0);
     });
 
     it("today an end whose row a cleared filter brings back stays at the edge until something is measured again", () => {
@@ -459,6 +558,30 @@ describe("where the dialogs differ", () => {
     expect(lineCount()).toBe(1);
   });
 
+  it("the wiring dialog draws a line in its layer's dash, the multi-connection dialog a duplicate's", () => {
+    openWiring();
+    fireEvent.click(screen.getByTestId("new-line-layer-L3"));
+    drag(row("sp1"), row("tp1"));
+    expect(screen.getByTestId(/^wiring-line-/)).toHaveAttribute("stroke-dasharray", LAYER_STYLES.L3.strokeDasharray);
+    cleanup();
+
+    const cable = { id: "c1", device_a_id: SOURCE_DEVICE, port_a: "eth1", device_b_id: TARGET_DEVICE, port_b: "0/0/1" };
+    mockUseDeviceConnections.mockReturnValue({ data: [cable], isLoading: false });
+    openMulti();
+    drag(row("sp1"), row("tp1"));
+    drag(row("sp2"), row("tp2"));
+    const [duplicate, plain] = screen.getAllByTestId(/^staged-line-/);
+    expect(duplicate).toHaveAttribute("stroke-dasharray", "4 3");
+    expect(plain).not.toHaveAttribute("stroke-dasharray");
+  });
+
+  it("each column of the wiring dialog names its device's topology type", () => {
+    openWiring(TARGET_DEVICE, "CLOUD");
+    for (const side of ["source", "target"]) {
+      expect(within(screen.getByTestId(`port-column-${side}`)).getByText("CLOUD")).toBeInTheDocument();
+    }
+  });
+
   it("today the wiring dialog asks for a target port even when a target port is armed", () => {
     openWiring();
     click(row("tp1"));
@@ -471,6 +594,14 @@ describe("where the dialogs differ", () => {
     click(left);
     click(right);
     expect(screen.getByRole("button", { name: "Add 1 connection" })).toBeEnabled();
+  });
+
+  it("today the wiring dialog's Connect 1:1 wires every port to itself when both sides are one device", () => {
+    openWiring(SOURCE_DEVICE);
+    fireEvent.click(screen.getByRole("button", { name: "Connect 1:1 in order" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review (3)" }));
+    const removes = screen.getAllByRole("button", { name: /^Remove / }).map((b) => b.getAttribute("aria-label"));
+    expect(removes).toEqual(["Remove eth1 to eth1", "Remove eth2 to eth2", "Remove eth3 to eth3"]);
   });
 
   it("today the wiring dialog leaves the far row of a used port free when both sides are one device", () => {
