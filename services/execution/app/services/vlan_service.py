@@ -30,19 +30,18 @@ An allocation is written twice in its life, both here: the INSERT of an ACTIVE r
 find_or_assign_allocation, and the ACTIVE to RELEASED compare-and-swap in
 release_allocation_if_orphaned (issue #1357). Nothing else sets its status. The
 reservation-wide check (issue #1497, ADR 0018 D11) selects its candidates with
-reservation_orphaned_allocations and releases them through that same compare-and-swap,
-with the guard held_by_a_failed_membership added to its WHERE.
+reservation_orphaned_allocations and releases them through that same compare-and-swap.
 
-A number stays assigned while a membership row owes a removal from it, on both sides of
-the allocation. The release's WHERE carries named_by_a_failed_membership for both checks,
-so an allocation is released only when no ACTIVE and no FAILED row names it. The picker
+A number stays assigned while a membership row that is not RELEASED names its allocation:
+the release's WHERE asks named_by_an_unreleased_membership, and nothing else is asked
+anywhere. The picker
 counts as in use the number of every allocation, RELEASED ones included, that a row of
 another reservation still owes a removal on (_owed_removal_allocations), so a number an
 earlier release freed under such a row is not assigned to another reservation in reach of
 the allocation or of the row's switch.
 
 The other side of that release (issue #1413) is here too: hold_active_allocation is
-the share lock a join takes before it writes an ACTIVE membership, and
+the share lock a join's start and its record take before they write the row, and
 record_allocation_defined and trim_allocation_definitions are the only writes of
 defined_switch_ids and created_switch_ids after the INSERT (which stores both empty),
 each under the allocation's row lock. created_switch_ids (issue #1769) is the record
@@ -62,7 +61,7 @@ from herd_common.upstream_body import (
     is_uuid_text,
     read_json_body,
 )
-from sqlalchemy import and_, not_, or_, select, update
+from sqlalchemy import not_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -70,7 +69,6 @@ from app.config import settings
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services.wiring.upstream import PermanentEventError, TransientUpstreamError
-from app.services.wiring_due import reservation_frozen
 
 logger = logging.getLogger(__name__)
 
@@ -243,122 +241,29 @@ async def find_superseding_allocation(
     return None
 
 
-def held_by_a_failed_membership(now: datetime | None = None):
-    """SQL, correlated with the `vlan_assignments` row of the enclosing statement: the
-    reservation-wide check (issue #1497, ADR 0018 D11) keeps this allocation.
+def named_by_an_unreleased_membership():
+    """SQL, correlated with the `vlan_assignments` row of the enclosing statement: THE
+    judgment that keeps an allocation, and so its number, assigned (WIRE-VLAN-4). True while
+    any membership row that is not RELEASED names it.
 
-    True when any of three holds, the first two read for the allocation's own
-    reservation:
+    One question is enough because every add_to_vlan is driven only after such a row is
+    committed (`l2_join_start.start_l2_join`, WIRE-L2-9), and the row leaves that state only
+    when the port's removal succeeded or was settled:
 
-    1. The reservation is not frozen and has a FAILED membership that is intended
-       ACTIVE (a pending join) or owes the removal of a lost join's add
-       (JOIN_UNDO_PENDING_REMOVAL, issue #1413, through #1413's own predicate
-       l2_membership_service._owes_undo).
-    2. A FAILED intended-ACTIVE membership of the reservation holds a live drive claim
-       (`claimed_until` after `now`), frozen or not.
-    3. A FAILED membership, intended ACTIVE or RELEASED, names this allocation.
+    - ACTIVE: the port is a member;
+    - FAILED intended RELEASED: its removal is owed (`l2_membership_service._owes_removal`);
+    - FAILED intended ACTIVE: a join was started, or failed and may have landed (a driver
+      call that timed out); or the row owed a removal before the port was asked for again.
 
-    Clause 1. A failed join may carry a nil allocation until its retry resolves one
-    (WIRE-RETRY-8), so the failed row cannot say which allocation it will use, and any
-    such row keeps every allocation of a live reservation. It is deliberately coarse: a
-    join at the attempts cap, or one with a pinned reason, keeps every allocation of a
-    live reservation until the row is built, parked, or the reservation ends. A row that
-    owes a lost join's undo counts too: it is a join that will be redone once its
-    removal succeeds (settle_undone_join turns it into a pending join, and the build
-    retry re-allocates it, reusing the reservation's ACTIVE allocation in reach). While
-    it owes, the port may also sit in another allocation of the reservation that no row
-    names any more (the #1413 windows in the wiring specification's section 13: a
-    second add that landed, or an ACTIVE row the owed write by key moved off it), and
-    releasing that allocation would free a number the port may still be in. A row
-    parked by a frozen join (FROZEN_JOIN_PENDING_REMOVAL) needs no such term: it is
-    written only once the reservation is frozen, which is never undone, so this clause
-    never applies to its reservation. The clause sees only joins recorded FAILED. A
-    join with no FAILED row at that moment is not seen: a first join in flight (an
-    allocation resolved, its `add_to_vlan` not yet recorded), or a retry whose FAILED
-    row a concurrent save released. Such a join loses to the
-    release at the allocation's row lock (WIRE-VLAN-4, issue #1413): its add is undone,
-    or its removal is left owed, by record_l2_membership_active, and on a frozen
-    reservation it is parked for removal (WIRE-LEDGER-4).
+    A pending join whose port leaves the fork, whose reservation ends, or whose port joins on
+    another allocation becomes a row owing a removal first (WIRE-STALE-2, WIRE-TEARDOWN-6,
+    WIRE-LEDGER-3). No writer moves a FAILED row off an ACTIVE allocation.
 
-    Clause 2. On a frozen reservation the reconcile and both retry channels start no
-    new join, but a pass that read the reservation as not frozen before the freeze may
-    still be inside one: a retry pass that claimed a build row (its `add_to_vlan` may
-    still land, and the terminal teardown leaves that row alone, WIRE-TEARDOWN-6,
-    #1501), or a reconcile's join, which has no row and is the case above. While the
-    claim is live every allocation of the reservation is kept; an expired or cleared
-    claim holds nothing.
-
-    Clause 3 is named_by_a_failed_membership, the one predicate the per-pass check of
-    WIRE-VLAN-4 applies too: a FAILED row's own allocation is kept by both checks,
-    whatever the freeze. Its docstring says why, and which rows no pass drives, whose
-    allocation is then kept until an operator acts.
-
-    The frozen fact is `wiring_due.reservation_frozen`, the correlated EXISTS the
-    #1501 failure writers and the claim read, so it is evaluated inside the statement
-    that uses it. Every part is an EXISTS, two-valued for every row.
-    """
-    from app.services.l2_membership_service import _owes_undo
-    from app.services.wiring_claim import unclaimed
-
-    now = now or datetime.now(timezone.utc)
-
-    def _failed_row(*extra):
-        return (
-            select(L2PortAssignment.id)
-            .where(
-                L2PortAssignment.reservation_id == VlanAssignment.reservation_id,
-                L2PortAssignment.status == "FAILED",
-                *extra,
-            )
-            .exists()
-        )
-
-    pending_join = L2PortAssignment.intended == "ACTIVE"
-    return or_(
-        and_(
-            not_(reservation_frozen(VlanAssignment)),
-            _failed_row(or_(pending_join, _owes_undo())),
-        ),
-        _failed_row(pending_join, not_(unclaimed(L2PortAssignment, now))),
-        # Clause 3: the one predicate both checks apply.
-        named_by_a_failed_membership(),
-    )
-
-
-def named_by_a_failed_membership():
-    """SQL, correlated with the `vlan_assignments` row of the enclosing statement: a
-    FAILED membership row names this allocation, so it is not released (WIRE-VLAN-4).
-
-    True for a FAILED row in either direction, whatever its reason, its attempts, or its
-    reservation's freeze. Both checks apply it, in the release's own UPDATE
-    (release_allocation_if_orphaned), and it is clause 3 of held_by_a_failed_membership.
-
-    - Intended RELEASED: the row owes the removal of its port from this allocation's
-      number (`l2_membership_service._owes_removal`: a failed leave, a failed teardown
-      removal, a parked stale or teardown build, a frozen join, a lost join's owed undo).
-    - Intended ACTIVE, a pending join: its add may have landed on the number (a driver
-      call that timed out), and it may be a row that owed a removal before. A port that
-      joins again on the allocation its owed row names writes on that same row
-      (record_l2_failed, one live row per key), so when the join fails, the pending join
-      is the only record of the removal that was owed.
-
-    What ends the hold is the row leaving FAILED: the removal succeeds or is settled
-    (RELEASED), or a join of the port is recorded ACTIVE (the allocation then has a
-    member). A pending join that the retry or a fork save finds no longer intended, that
-    the terminal teardown meets, or whose port joins on another allocation of the
-    reservation becomes a row owing a removal first (WIRE-STALE-2, WIRE-TEARDOWN-6,
-    WIRE-LEDGER-3), and that removal then ends the hold. No writer moves a FAILED row off
-    an ACTIVE allocation.
-
-    The retry tick drives no row at the attempts cap or with a pinned reason, and no
-    pending join of an ended reservation. The allocation is then kept until something
-    else ends the hold, the fail-closed result: for a row at the cap a manual retry; for
-    a pinned removal the admin re-drive of an ended reservation (#1199); for any of them
-    on a live reservation, a fork save that keeps or puts back the port, which drives its
-    join whatever the row's attempts or reason. A pending join left on an ended
-    reservation, one with a pinned reason or one another pass was still driving while the
-    teardown ran (WIRE-TEARDOWN-6), is driven by no channel of HERD, and its allocation
-    stays ACTIVE for good.
+    The retry tick drives no row at the attempts cap or with a pinned reason, so such a row
+    keeps its allocation until something else ends the hold: a manual retry for one at the
+    cap; the admin re-drive for a pinned removal of an ended reservation (#1199); a fork save
+    that keeps or puts back the port. A pending join with a pinned reason on an ended
+    reservation is driven by no channel of HERD.
 
     An EXISTS, two-valued for every row.
     """
@@ -366,20 +271,7 @@ def named_by_a_failed_membership():
         select(L2PortAssignment.id)
         .where(
             L2PortAssignment.vlan_assignment_id == VlanAssignment.id,
-            L2PortAssignment.status == "FAILED",
-        )
-        .exists()
-    )
-
-
-def _has_active_member():
-    """SQL, correlated with the enclosing `vlan_assignments` row: an ACTIVE membership
-    references it."""
-    return (
-        select(L2PortAssignment.id)
-        .where(
-            L2PortAssignment.vlan_assignment_id == VlanAssignment.id,
-            L2PortAssignment.status == "ACTIVE",
+            L2PortAssignment.status != "RELEASED",
         )
         .exists()
     )
@@ -389,12 +281,12 @@ async def reservation_orphaned_allocations(
     db: AsyncSession, reservation_id: uuid.UUID | str
 ) -> list[uuid.UUID]:
     """The reservation-wide check's candidates (issue #1497, ADR 0018 D11): the ids of
-    the reservation's ACTIVE allocations that no ACTIVE membership references and that
-    `held_by_a_failed_membership` does not hold, oldest first.
+    the reservation's ACTIVE allocations that no unreleased membership names
+    (`named_by_an_unreleased_membership`), oldest first.
 
-    One read, the same predicate the guarded release then re-checks in its own UPDATE
-    (release_allocation_if_orphaned with reservation_wide=True). Another reservation's
-    rows are never returned. A failed read raises, so the caller releases nothing.
+    One read; the release asks the same question again in its own UPDATE
+    (release_allocation_if_orphaned). Another reservation's rows are never returned. A failed
+    read raises, so the caller releases nothing.
     """
     res_uuid = (
         reservation_id if isinstance(reservation_id, uuid.UUID) else uuid.UUID(str(reservation_id))
@@ -404,60 +296,40 @@ async def reservation_orphaned_allocations(
         .where(
             VlanAssignment.reservation_id == res_uuid,
             VlanAssignment.status == "ACTIVE",
-            not_(_has_active_member()),
-            not_(held_by_a_failed_membership()),
+            not_(named_by_an_unreleased_membership()),
         )
         .order_by(VlanAssignment.created_at, VlanAssignment.id)
     )
     return list(result.scalars().all())
 
 
-async def release_allocation_if_orphaned(
-    db: AsyncSession, allocation_id: uuid.UUID, *, reservation_wide: bool = False
-) -> bool:
-    """Release an orphaned allocation: the ONE ACTIVE to RELEASED write (issue #1357).
+async def release_allocation_if_orphaned(db: AsyncSession, allocation_id: uuid.UUID) -> bool:
+    """Release an orphaned allocation: the ONE ACTIVE to RELEASED write (issue #1357), and
+    the one owner of the decision. Its callers choose only which allocations to ask about.
 
-    A compare-and-swap, the discipline every ledger status write follows: one UPDATE
-    whose WHERE names the state the release was decided on, the row still ACTIVE, no
-    ACTIVE membership referencing it, and no FAILED membership naming it
-    (named_by_a_failed_membership, either direction), setting status RELEASED and
+    A compare-and-swap, the discipline every ledger status write follows: one UPDATE whose
+    WHERE names the state the release is decided on, the row still ACTIVE and named by no
+    unreleased membership (named_by_an_unreleased_membership), setting status RELEASED and
     released_at. The row count decides: True when this call released the row (and
-    committed), False when the row was already RELEASED, is absent, gained an ACTIVE
-    membership since the caller's orphan check, or is named by a FAILED row (the session
-    is rolled back and nothing was written). A caller that gets False drives nothing for
-    the allocation: the writer that won (another release pass) owns its delete_vlan, a
-    joined membership keeps it live, and a FAILED row keeps its number assigned until
-    that row leaves FAILED or leaves the allocation.
+    committed), False when it is already RELEASED, is absent, or is named (the session is
+    rolled back and nothing was written). A caller that gets False drives nothing for the
+    allocation: another release pass owns its delete_vlan, or a membership row keeps it.
 
-    The membership predicates are part of the guarded UPDATE, not only of the caller's
-    earlier reads, so a join, or a failure write, that COMMITS after those reads and
-    before this statement takes its snapshot keeps the allocation ACTIVE. A row moves
-    between ACTIVE and FAILED, and between the two directions of FAILED, in one write,
-    so every snapshot sees a row that names the allocation in a state that holds it, and
-    the release matches nothing until the row is RELEASED or names another allocation. A
-    row first written on this allocation after the UPDATE's snapshot (a lost join's owed
-    undo, a frozen join's park, a first join that failed) leaves the allocation RELEASED
-    with that row naming it; from the write that makes it owe a removal, the picker keeps
-    its number from other reservations in reach (find_or_assign_allocation).
+    A membership row changes between ACTIVE and FAILED, and between the two directions of
+    FAILED, in one write, so every snapshot sees a row that names the allocation in a state
+    that holds it, until the row is RELEASED or names another allocation.
 
-    Issue #1413: before the UPDATE the row is locked FOR UPDATE in its own statement.
-    A join holds the row FOR SHARE from its status check to its commit
-    (hold_active_allocation), so the lock waits for a join in flight, and the UPDATE,
-    a later statement, takes a snapshot that sees that join's membership and matches
-    nothing. Without the separate lock the UPDATE would judge the membership predicate
-    on a snapshot taken before the join committed, and a lock wait inside the UPDATE
-    re-checks only the allocation row, never l2_port_assignments. A join that reaches
-    its share lock after this release took the row waits for the release to commit
-    and then finds the row RELEASED. Two concurrent releases of one row serialize on
-    the same lock, and the second UPDATE sees the committed RELEASED row, so exactly
-    one wins. On SQLite (the unit-test database) the lock clause renders nothing.
-
-    `reservation_wide` (issue #1497, ADR 0018 D11) is passed only by the
-    reservation-wide check. It adds `not held_by_a_failed_membership` to the same WHERE, read
-    in the UPDATE's own snapshot, so a failed join committed after the caller's
-    candidate read keeps the allocation ACTIVE and the call returns False like any lost
-    race. The per-pass check of WIRE-VLAN-4 passes nothing and keeps the ACTIVE
-    membership test and the FAILED membership test.
+    Issue #1413: before the UPDATE the row is locked FOR UPDATE in its own statement. A
+    join's start, and its record, hold the row FOR SHARE from their status check to their
+    commit (hold_active_allocation), so the lock waits for one in flight, and the UPDATE, a
+    later statement, takes a snapshot that sees its membership row and matches nothing.
+    Without the separate lock the UPDATE would judge the memberships on a snapshot taken
+    before the join committed, and a lock wait inside the UPDATE re-checks only the
+    allocation row, never l2_port_assignments. A start that reaches its share lock after
+    this release took the row waits for the release to commit and then finds the row
+    RELEASED, so its add is not driven. Two concurrent releases of one row serialize on the
+    same lock, and the second UPDATE sees the committed RELEASED row, so exactly one wins. On
+    SQLite (the unit-test database) the lock clause renders nothing.
 
     Warning to callers: this function ends the caller's transaction either way. On a
     win it commits `db`, so anything the caller left pending in that session is
@@ -468,25 +340,13 @@ async def release_allocation_if_orphaned(
     await db.execute(
         select(VlanAssignment.id).where(VlanAssignment.id == allocation_id).with_for_update()
     )
-    live_member = (
-        select(L2PortAssignment.id)
-        .where(
-            L2PortAssignment.vlan_assignment_id == allocation_id,
-            L2PortAssignment.status == "ACTIVE",
-        )
-        .exists()
-    )
-    guards = [
-        VlanAssignment.id == allocation_id,
-        VlanAssignment.status == "ACTIVE",
-        ~live_member,
-        not_(named_by_a_failed_membership()),
-    ]
-    if reservation_wide:
-        guards.append(not_(held_by_a_failed_membership()))
     result = await db.execute(
         update(VlanAssignment)
-        .where(*guards)
+        .where(
+            VlanAssignment.id == allocation_id,
+            VlanAssignment.status == "ACTIVE",
+            not_(named_by_an_unreleased_membership()),
+        )
         .values(status="RELEASED", released_at=datetime.now(timezone.utc))
         .execution_options(synchronize_session=False)
     )
@@ -500,14 +360,15 @@ async def release_allocation_if_orphaned(
 async def hold_active_allocation(db: AsyncSession, allocation_id: uuid.UUID) -> bool:
     """Lock the allocation row FOR SHARE while it is ACTIVE; True when it is (issue #1413).
 
-    The join side of the release compare-and-swap: record_l2_membership_active calls it
-    before it writes an ACTIVE membership, in the same transaction, and the lock is held
-    until that transaction ends. False when the row is RELEASED or absent; nothing is
-    locked then. On Postgres a release that already took the row FOR UPDATE makes this
-    statement wait and then re-check the status against the released row, so it returns
-    False; a release that arrives later waits for this transaction's commit
-    (release_allocation_if_orphaned). A share lock, not an exclusive one, so joins of
-    one allocation do not wait for each other. On SQLite the lock clause renders nothing.
+    The join side of the release compare-and-swap: start_l2_join calls it before it writes
+    the started join, and record_l2_membership_active before it writes an ACTIVE membership,
+    each in the same transaction, and the lock is held until that transaction ends. False
+    when the row is RELEASED or absent; nothing is locked then. On Postgres a release that
+    already took the row FOR UPDATE makes this statement wait and then re-check the status
+    against the released row, so it returns False; a release that arrives later waits for
+    this transaction's commit (release_allocation_if_orphaned). A share lock, not an
+    exclusive one, so joins of one allocation do not wait for each other. On SQLite the lock
+    clause renders nothing.
     """
     found = await db.execute(
         select(VlanAssignment.id)

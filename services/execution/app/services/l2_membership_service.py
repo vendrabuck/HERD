@@ -2417,26 +2417,3 @@ async def due_failed_l2_rows(
         .with_for_update(skip_locked=True, of=L2PortAssignment.__table__)
     )
     return list(result.scalars().all())
-
-
-async def count_active_memberships_for_vlan(
-    db: AsyncSession,
-    vlan_assignment_id: uuid.UUID | str,
-) -> int:
-    """Count ACTIVE membership rows referencing a vlan_assignment (allocation coupling).
-
-    The allocation lifecycle hinge (ADR 0009 Decision 4): a fabric's VLAN-number
-    allocation is released when its last ACTIVE membership leaves. The reconcile calls
-    this after driving removes and adds; a zero count means the allocation is orphaned
-    and the caller releases the vlan_assignments row.
-    """
-    vlan_uuid = _as_uuid(vlan_assignment_id)
-    result = await db.execute(
-        select(func.count())
-        .select_from(L2PortAssignment)
-        .where(
-            L2PortAssignment.vlan_assignment_id == vlan_uuid,
-            L2PortAssignment.status == "ACTIVE",
-        )
-    )
-    return int(result.scalar_one())
