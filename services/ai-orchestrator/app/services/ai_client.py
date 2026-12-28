@@ -15,12 +15,12 @@ Public methods:
   (see build_topology_tool); template_name is enum-constrained to live inventory.
 - suggest_template_identity: single tool_use against IDENTITY_SUGGEST_TOOL.
 - draft_recipe, classify_purpose: single tool_use against their own tools.
-- answer_reservation_question_with_tools: multi-turn loop dispatching read-only
-  HERD tools via ToolDispatcher; the loop logic, tool-result echoing, and
-  iteration cap all live here, not in the provider.
-- answer_reservation_question_streaming: streaming twin of the above; yields
-  AssistantStatus / AssistantToken / AssistantDone events for a live SSE UI,
-  falling back to the buffered method when the provider has no call_stream.
+- answer_reservation_question_with_tools: multi-turn loop dispatching HERD tools via
+  ToolDispatcher; the loop logic, tool-result echoing, and iteration cap all live
+  here (AIClient._turn_events), not in the provider.
+- answer_reservation_question_streaming: the same loop as the events it yields,
+  AssistantStatus / AssistantToken / AssistantDone, for a live SSE UI, falling back
+  to the buffered method when the provider has no call_stream.
 
 AIError is re-exported from llm_provider for backward compatibility with
 existing route and test imports.
@@ -47,6 +47,8 @@ from app.services.llm_provider import (
     LLMProvider,
     Message,
     ProviderResponse,
+    StreamDone,
+    StreamEvent,
     TextBlock,
     ToolChoiceAuto,
     ToolChoiceNone,
@@ -694,8 +696,8 @@ class AIClient:
         usage: Usage,
         per_call_timeout_s: float,
     ) -> tuple[ProviderResponse, int]:
-        """The assistant's closing call after its tool iteration cap (AI-LOOP-3), for
-        both loops: the reply that ends the turn, and how many requests it took.
+        """The assistant's closing call after its tool iteration cap (AI-LOOP-3):
+        the reply that ends the turn, and how many requests it took.
 
         `messages` gains the "exhausted your tool budget" nudge. The first request
         sends the loop's `tools` with a tool choice of none: the history holds this
@@ -760,7 +762,8 @@ class AIClient:
     ) -> ProviderResponse:
         """The reply a turn that reached its iteration cap ends with, which holds text:
         AIError when the closing call brought none. A reply without a stop reason takes
-        the loop's last one. Only a buffered turn writes the log line (`live` False).
+        the loop's last one. Only a buffered turn writes the log line (`live` as in
+        `_turn_events`).
 
         The call is buffered in a streamed turn too, so no token is yielded before it has
         settled on the reply it keeps: nothing from an attempt it refused or discarded.
@@ -1128,7 +1131,8 @@ class AIClient:
         segments: list[TurnSegment] | None = None,
         usage: Usage | None = None,
     ) -> AssistantTurnResult:
-        """Run a tool-use loop against a pre-built messages list.
+        """Run the assistant's tool loop against a pre-built messages list and
+        return its result.
 
         Branch 3: the caller (route handler) owns message construction so
         multi-turn chat can prepend the conversation's prior turns. For a
@@ -1148,83 +1152,22 @@ class AIClient:
         exception unwinds this call (issue #871). Both default to a fresh,
         loop-local object when omitted, matching the prior behavior exactly.
         """
-        # Defensive copy so the loop's appends do not mutate the caller's list.
-        working_messages: list[Message] = list(messages)
-        segments = segments if segments is not None else []
-        aggregated = usage if usage is not None else Usage()
-        final_stop_reason = ""
-        iteration = 0
-        # Names of every tool dispatched so far THIS call (issue #848): local,
-        # per-turn state, not the dispatcher's own call_log, so the fallback
-        # decision below never depends on whether the dispatcher happens to be
-        # reused across turns.
-        dispatched_tool_names: list[str] = []
-
-        neutral_tools = [_tool_definition_to_schema(t) for t in get_active_tool_definitions()]
-
-        while iteration < max_iterations:
-            iteration += 1
-            resp = await self._call_provider(
-                system=reservation_assistant_system_prompt(),
-                messages=working_messages,
-                tools=neutral_tools,
-                tool_choice=ToolChoiceAuto(),
-                max_tokens=self._max_tokens,
-                timeout_s=per_call_timeout_s,
+        events = [
+            event
+            async for event in self._turn_events(
+                messages=messages,
+                dispatcher=dispatcher,
+                max_iterations=max_iterations,
+                per_call_timeout_s=per_call_timeout_s,
+                segments=segments,
+                usage=usage,
+                live=False,
             )
-            aggregated.add(resp.usage)
-            final_stop_reason = resp.stop_reason
+        ]
+        # A loop that did not raise ended in its AssistantDone.
+        return events[-1].result
 
-            tool_use_blocks = [b for b in resp.content if isinstance(b, ToolUseBlock)]
-            logger.info(
-                "ai_assistant_iteration",
-                extra={
-                    "iteration": iteration,
-                    "stop_reason": final_stop_reason,
-                    "input_tokens": resp.usage.input_tokens,
-                    "output_tokens": resp.usage.output_tokens,
-                    "tool_call_count": len(tool_use_blocks),
-                },
-            )
-
-            if final_stop_reason != "tool_use" or not tool_use_blocks:
-                answer = _extract_text(resp.content)
-                if answer:
-                    # Issue #1929 (AI-LOOP-9): a reply that ends the loop is kept
-                    # without its tool calls, which were never dispatched and so
-                    # have no result; kept, they would wedge every later turn.
-                    kept = without_unanswered_tool_calls(resp.content)
-                    segments.append(TurnSegment(assistant_blocks=kept))
-                else:
-                    answer = _no_summary_answer(iteration, dispatched_tool_names)
-                    segments.append(TurnSegment(assistant_blocks=[TextBlock(text=answer)]))
-                return _done(answer, aggregated, final_stop_reason, iteration, segments).result
-
-            dispatched_tool_names.extend(block.name for block in tool_use_blocks)
-            segment = await _dispatch_calls(dispatcher, resp.content, tool_use_blocks)
-            working_messages.append(Message(role="assistant", content=segment.assistant_blocks))
-            working_messages.append(Message(role="user", content=segment.tool_result_blocks))
-            segments.append(segment)
-
-        # Iteration cap hit; force a final answer through the closing call (AI-LOOP-3).
-        final = await self._closing_reply(
-            messages=working_messages,
-            tools=neutral_tools,
-            usage=aggregated,
-            per_call_timeout_s=per_call_timeout_s,
-            iteration=iteration,
-            max_iterations=max_iterations,
-            last_stop_reason=final_stop_reason,
-            live=False,
-        )
-        # The closing call forbids tool use or offers no tools, but a reply may still
-        # hold a call; like any reply that ends the loop it is kept without it
-        # (AI-LOOP-9).
-        segments.append(TurnSegment(assistant_blocks=without_unanswered_tool_calls(final.content)))
-        answer = _extract_text(final.content)
-        return _done(answer, aggregated, final.stop_reason, iteration, segments).result
-
-    async def answer_reservation_question_streaming(
+    def answer_reservation_question_streaming(
         self,
         *,
         messages: list[Message],
@@ -1234,9 +1177,8 @@ class AIClient:
         segments: list[TurnSegment] | None = None,
         usage: Usage | None = None,
     ) -> "AsyncIterator[AssistantStreamEvent]":
-        """Streaming twin of answer_reservation_question_with_tools.
-
-        Same multi-turn tool loop, but yields incremental events:
+        """The same tool loop as answer_reservation_question_with_tools, as the
+        events it yields:
         - AssistantStatus while reasoning or before dispatching tools,
         - AssistantToken for the FINAL answer's text as it streams,
         - AssistantDone carrying the assembled AssistantTurnResult (identical
@@ -1253,34 +1195,72 @@ class AIClient:
         its result as a single done event.
 
         `segments` and `usage` carry the same shared-mutable-object contract as
-        the buffered method (issue #871): forwarded verbatim to the buffered
-        fallback below, and used directly (not copied) in the native streaming
-        loop, so a caller-supplied object still reflects whatever completed if
-        this call raises partway through.
-        """
-        if not hasattr(self._provider, "call_stream"):
-            result = await self.answer_reservation_question_with_tools(
-                messages=messages,
-                dispatcher=dispatcher,
-                max_iterations=max_iterations,
-                per_call_timeout_s=per_call_timeout_s,
-                segments=segments,
-                usage=usage,
-            )
-            for text in _texts(result.segments[-1].assistant_blocks):
-                yield AssistantToken(text=text)
-            yield AssistantDone(result=result)
-            return
+        the buffered method (issue #871).
 
+        A plain function that returns the loop's own generator: with no generator
+        around it, the caller's `aclose()` closes the loop itself at once.
+        """
+        if hasattr(self._provider, "call_stream"):
+            events = self._turn_events
+        else:
+            events = self._whole_answer_events
+        return events(
+            messages=messages,
+            dispatcher=dispatcher,
+            max_iterations=max_iterations,
+            per_call_timeout_s=per_call_timeout_s,
+            segments=segments,
+            usage=usage,
+        )
+
+    async def _whole_answer_events(self, **turn: Any) -> "AsyncIterator[AssistantStreamEvent]":
+        """The events of a turn whose provider cannot stream: no status, the finished
+        answer's text, and the result (AI-PROV-9)."""
+        result = await self.answer_reservation_question_with_tools(**turn)
+        for text in _texts(result.segments[-1].assistant_blocks):
+            yield AssistantToken(text=text)
+        yield AssistantDone(result=result)
+
+    async def _whole_reply(self, **request: Any) -> "AsyncIterator[StreamEvent]":
+        """One buffered provider call in the shape of a provider's `call_stream`: no text
+        delta, then the finished reply."""
+        yield StreamDone(response=await self._call_provider(**request))
+
+    async def _turn_events(
+        self,
+        *,
+        messages: list[Message],
+        dispatcher: "ToolDispatcher",
+        max_iterations: int,
+        per_call_timeout_s: float,
+        segments: list[TurnSegment] | None,
+        usage: Usage | None,
+        live: bool = True,
+    ) -> "AsyncIterator[AssistantStreamEvent]":
+        """THE assistant's tool loop, for both routes: ends in one AssistantDone, or
+        raises.
+
+        `live` says where a reply comes from: the provider's `call_stream`, whose text
+        is yielded as it arrives, or its buffered `call`. The only other thing it
+        decides is the log: a reply's line differs (`_log_loop_reply`), and only a
+        buffered turn writes one at the iteration cap. The buffered caller reads
+        nothing but the last event.
+
+        No `yield` here may sit inside a cancel scope (issue #946).
+        """
+        # Defensive copy so the loop's appends do not mutate the caller's list.
         working_messages: list[Message] = list(messages)
         segments = segments if segments is not None else []
         aggregated = usage if usage is not None else Usage()
         final_stop_reason = ""
         iteration = 0
-        # Names of every tool dispatched so far THIS call (issue #848); see the
-        # buffered loop's identical tracker for why this stays local state.
+        # Names of every tool dispatched so far THIS call (issue #848): local,
+        # per-turn state, not the dispatcher's own call_log, so the fallback
+        # decision below never depends on whether the dispatcher happens to be
+        # reused across turns.
         dispatched_tool_names: list[str] = []
         neutral_tools = [_tool_definition_to_schema(t) for t in get_active_tool_definitions()]
+        ask = self._provider.call_stream if live else self._whole_reply
 
         while iteration < max_iterations:
             iteration += 1
@@ -1288,7 +1268,7 @@ class AIClient:
             emitted_tokens = False
             resp: ProviderResponse | None = None
             try:
-                async for ev in self._provider.call_stream(
+                async for ev in ask(
                     system=reservation_assistant_system_prompt(),
                     messages=working_messages,
                     tools=neutral_tools,
@@ -1296,15 +1276,14 @@ class AIClient:
                     max_tokens=self._max_tokens,
                     timeout_s=per_call_timeout_s,
                 ):
-                    if ev.type == "text_delta":
+                    if ev.type == "stream_done":
+                        resp = ev.response
+                    elif ev.type == "text_delta" and ev.text:
                         # Stream live. If this turn turns out to be a tool turn,
                         # an interim status below tells the client to discard
                         # these provisional tokens.
-                        if ev.text:
-                            emitted_tokens = True
-                            yield AssistantToken(text=ev.text)
-                    elif ev.type == "stream_done":
-                        resp = ev.response
+                        emitted_tokens = True
+                        yield AssistantToken(text=ev.text)
             except AIError:
                 raise
             except Exception as exc:
@@ -1315,17 +1294,9 @@ class AIClient:
             aggregated.add(resp.usage)
             final_stop_reason = resp.stop_reason
             tool_use_blocks = [b for b in resp.content if isinstance(b, ToolUseBlock)]
-            logger.info(
-                "ai_assistant_stream_iteration",
-                extra={
-                    "iteration": iteration,
-                    "stop_reason": final_stop_reason,
-                    "tool_call_count": len(tool_use_blocks),
-                },
-            )
+            _log_loop_reply(resp, live=live, iteration=iteration, tool_calls=len(tool_use_blocks))
 
             if final_stop_reason != "tool_use" or not tool_use_blocks:
-                # Final answer: tokens already streamed live above.
                 answer = _extract_text(resp.content)
                 if answer:
                     # Issue #1929 (AI-LOOP-9): a reply that ends the loop is kept
@@ -1338,30 +1309,23 @@ class AIClient:
                     segments.append(TurnSegment(assistant_blocks=[TextBlock(text=answer)]))
                     # No live tokens were streamed for this turn (there was no
                     # text to stream), so the client must still receive the
-                    # fallback text before done, same as the no-call_stream
-                    # buffered-fallback branch above.
+                    # fallback text before done.
                     yield AssistantToken(text=answer)
                 yield _done(answer, aggregated, final_stop_reason, iteration, segments)
                 return
 
-            dispatched_tool_names.extend(block.name for block in tool_use_blocks)
+            names = [block.name for block in tool_use_blocks]
+            dispatched_tool_names.extend(names)
             # Tool turn: any tokens streamed this iteration were pre-tool
             # narration. Tell the client to discard them (interim=True) and show
             # which tools are running.
-            yield AssistantStatus(
-                message="running tools",
-                tools=[b.name for b in tool_use_blocks],
-                interim=emitted_tokens,
-            )
+            yield AssistantStatus(message="running tools", tools=names, interim=emitted_tokens)
             segment = await _dispatch_calls(dispatcher, resp.content, tool_use_blocks)
             working_messages.append(Message(role="assistant", content=segment.assistant_blocks))
             working_messages.append(Message(role="user", content=segment.tool_result_blocks))
             segments.append(segment)
 
-        # Iteration cap hit: force a final answer through the closing call, as the
-        # buffered loop does (AI-LOOP-3). It is buffered, since the forced close is
-        # short and not worth streaming, so no frame is sent before it has settled
-        # on the reply it keeps: nothing from an attempt it refused or discarded.
+        # Iteration cap hit; force a final answer through the closing call (AI-LOOP-3).
         final = await self._closing_reply(
             messages=working_messages,
             tools=neutral_tools,
@@ -1370,11 +1334,8 @@ class AIClient:
             iteration=iteration,
             max_iterations=max_iterations,
             last_stop_reason=final_stop_reason,
-            live=True,
+            live=live,
         )
-        # The forced close was buffered (not streamed), so these tokens flush at
-        # once rather than arriving live like the normal final turn above. The
-        # close is short enough that the one-shot flush is acceptable.
         for text in _texts(final.content):
             yield AssistantToken(text=text)
         # The closing call forbids tool use or offers no tools, but a reply may still
@@ -1383,6 +1344,31 @@ class AIClient:
         segments.append(TurnSegment(assistant_blocks=without_unanswered_tool_calls(final.content)))
         answer = _extract_text(final.content)
         yield _done(answer, aggregated, final.stop_reason, iteration, segments)
+
+
+def _log_loop_reply(resp: ProviderResponse, *, live: bool, iteration: int, tool_calls: int) -> None:
+    """The log line of one reply of the assistant's loop. A streamed reply's line has a
+    name of its own and no token counts."""
+    if live:
+        logger.info(
+            "ai_assistant_stream_iteration",
+            extra={
+                "iteration": iteration,
+                "stop_reason": resp.stop_reason,
+                "tool_call_count": tool_calls,
+            },
+        )
+        return
+    logger.info(
+        "ai_assistant_iteration",
+        extra={
+            "iteration": iteration,
+            "stop_reason": resp.stop_reason,
+            "input_tokens": resp.usage.input_tokens,
+            "output_tokens": resp.usage.output_tokens,
+            "tool_call_count": tool_calls,
+        },
+    )
 
 
 def _no_summary_answer(iteration: int, dispatched_tool_names: list[str]) -> str:
