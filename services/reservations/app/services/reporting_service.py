@@ -658,8 +658,10 @@ class _FleetHours:
 
 async def _transit_gear(uses: list[_WindowUse]) -> list[tuple[_WindowUse, set[uuid.UUID]]]:
     """Each reservation's transit gear: the devices its fork's wiring touches that it did
-    not reserve (OPS-REPORT-7), from one lookup over all of them. Asks nothing of
-    cabling when there is no reservation."""
+    not reserve (OPS-REPORT-7), from one lookup over all of them. A reservation with no
+    device of its own is asked about too: the fork of a booking of dynamic instances
+    alone can still touch real gear. Asks nothing of cabling when there is no
+    reservation."""
     if not uses:
         return []
     fork_devices = await _fetch_transit_devices([use.reservation.id for use in uses])
@@ -752,7 +754,9 @@ async def build_utilization_report(
     now: datetime | None = None,
 ) -> UtilizationReport:
     """Aggregate reservation hours over a window: load the reservations once, give each
-    to every section's accumulator in one pass, and read the rows off.
+    to every section's accumulator in one pass, and read the rows off. It is summed here
+    and not in SQL: every section takes the same hours, a reservation's overlap with the
+    window, and a GROUP BY per section would write that arithmetic out again.
 
     The hour sections (user, device, topology type, day, purpose) count `status_filter`.
     The fleet section counts `fleet_status_filter`, which may differ: the route defaults
@@ -964,7 +968,7 @@ def _build_fleet_section(
     under a wider filter is information.
 
     Devices deleted from inventory but present in reservation history are
-    omitted here; they still appear in the legacy by_device section.
+    omitted here; they still appear in the by_device section.
     """
     window_hours = (window_end - window_start).total_seconds() / 3600.0
     buckets: list[FleetDeviceBucket] = []
