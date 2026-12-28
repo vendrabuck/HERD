@@ -1452,6 +1452,20 @@ def _log_landed_add_reason_kept(row: L2PortAssignment, last_error: str) -> None:
     )
 
 
+def _left_by_a_key_failure(row: L2PortAssignment, intended: str) -> str | None:
+    """Why a failure written by key leaves the port's row as it stands, or None when it is
+    written on the row. A build failure leaves an ACTIVE row (the #412 rule), and a row
+    parked for an add known to have landed on its number (issue #1413), which it would
+    otherwise move off that number."""
+    if intended != "ACTIVE":
+        return None
+    if row.status == "ACTIVE":
+        return "row is ACTIVE (a concurrent writer won)"
+    if row.intended == "RELEASED" and row.last_error in _LANDED_ADD_REASONS:
+        return "the row is parked for the removal of an add that landed on its number"
+    return None
+
+
 async def record_l2_failed(
     db: AsyncSession,
     reservation_id: uuid.UUID | str,
@@ -1646,13 +1660,14 @@ async def record_l2_failed(
                 continue
             row = None
         if row is not None:
-            if row.status == "ACTIVE" and intended == "ACTIVE":
+            if (left_because := _left_by_a_key_failure(row, intended)) is not None:
                 logger.warning(
-                    "Ignoring stale L2 build failure for switch %s port %s, reservation %s: "
-                    "row is ACTIVE (a concurrent writer won)",
+                    "Ignoring stale L2 %s failure for switch %s port %s, reservation %s: %s",
+                    "build" if intended == "ACTIVE" else "release",
                     switch_uuid,
                     port,
                     res_uuid,
+                    left_because,
                 )
                 # Nothing is written: end the transaction so the row lock is not held.
                 await db.commit()
@@ -1661,19 +1676,6 @@ async def record_l2_failed(
             owed = row.status == "FAILED" and row.intended == "RELEASED"
             landed_add = owed and row.last_error in _LANDED_ADD_REASONS
             landed_join = owed and owes_a_landed_join(row.last_error)
-            if intended == "ACTIVE" and landed_add:
-                # Issue #1413: a build failure never moves a row off the number an add is
-                # known to have landed on (a lost join's owed removal, or a frozen join);
-                # the row is left as it is.
-                logger.warning(
-                    "Ignoring L2 build failure for switch %s port %s, reservation %s: the "
-                    "row is parked for the removal of an add that landed on its number",
-                    switch_uuid,
-                    port,
-                    res_uuid,
-                )
-                await db.commit()
-                return row
             # A failed removal of such a row keeps its reason, so the own-number rules still
             # apply to it, unless the failure is a pinned non-retryable one (a deleted
             # switch, a broken driver package): that reason is recorded, so the tick stops
