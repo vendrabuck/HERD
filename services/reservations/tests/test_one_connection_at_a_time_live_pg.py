@@ -382,6 +382,8 @@ async def _run(burst, writer, monkeypatch):
         return 1
 
     async def cabling(method, path, **kwargs):
+        if path.endswith("/prune-permit"):
+            return httpx.Response(200, json={"permit": "p"})
         assert path.endswith("/prune-devices"), path
         await burst.meet("prune")
         return httpx.Response(200, json={"changed": True, "version_number": 2, "released": []})
