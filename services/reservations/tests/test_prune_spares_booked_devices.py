@@ -573,16 +573,16 @@ async def test_a_removal_that_finds_no_fork_settles_all_that_is_owed(client, for
     assert await _owed(rid) == SQL_NULL
 
 
-async def test_there_is_no_attempt_for_devices_nothing_is_owed_for(client, fork):
-    """C's debt stands, but its caller did not ask for it: nothing is asked or written."""
-    rid = await _book(A, C)
-    fork.how = "refused"
+async def test_there_is_no_attempt_when_nothing_is_owed(client, fork):
+    """B was removed and settled, and an attempt that had read it comes after: nothing is
+    asked or written."""
+    rid = await _book(A, B)
     await _set_devices(client, rid, A)
+    assert await _owed(rid) == SQL_NULL
     before = await _stamp(rid)
-    fork.asked.clear()
-    fork.how = "ok"
-    await svc._prune_removed_devices_from_fork_best_effort(rid, [uuid.UUID(B)], attempts=1)
-    assert (fork.asked, await _owed(rid), await _stamp(rid)) == ([], [C], before)
+    with patch(f"{SVC}._ask_fork_prune_permit", new=AsyncMock()) as ask:
+        await svc._prune_removed_devices_from_fork_best_effort(rid, [uuid.UUID(B)], attempts=1)
+    assert (ask.await_count, await _owed(rid), await _stamp(rid)) == (0, SQL_NULL, before)
 
 
 @pytest.fixture(params=["runs", "stands_still", "goes_back"])
@@ -911,6 +911,25 @@ async def test_a_removal_settles_all_that_is_owed_so_no_stream_of_edits_can_hold
     await _set_devices(client, rid, A)
     assert fork.asked == [sorted([B, C, new])]
     assert (fork.drawn, await _owed(rid)) == ({A}, SQL_NULL)
+
+
+async def test_a_removal_overtaken_by_an_add_tries_what_else_is_owed(client, fork, full_batch):
+    """Another client adds B back after its removal committed and before the removal's
+    attempt begins. Both edits sent the row to the back of the rotation, so if that attempt
+    ended because B is owed no more, such a pair before every tick would hold C back for
+    good."""
+    rid = await _book(A, B, marker=[C])
+    real = svc._begin_prune_attempt
+
+    async def after_b_was_added(*args):
+        with patch(f"{SVC}._begin_prune_attempt", new=real):
+            await _set_devices(client, rid, A, B)
+        return await real(*args)
+
+    with patch(f"{SVC}._begin_prune_attempt", new=after_b_was_added):
+        await _set_devices(client, rid, A)
+    assert (fork.asked, fork.drawn) == ([[C]], {A, B})
+    assert (await _held(rid), await _owed(rid)) == ({A, B}, SQL_NULL)
 
 
 async def test_adding_owed_devices_back_holds_the_rest_no_longer_than_there_are_some(

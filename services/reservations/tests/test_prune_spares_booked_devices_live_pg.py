@@ -400,9 +400,9 @@ async def test_two_attempts_at_one_instant_hold_two_stamps_and_only_the_later_cl
     begins = _Gate()
     with patch(f"{SVC}.datetime", new=Clock):
         _StopsHoldingTheRow.gate = begins
-        first = actors.start(svc._begin_prune_attempt(rid, [b]))
+        first = actors.start(svc._begin_prune_attempt(rid))
         await asyncio.wait_for(begins.reached.wait(), LIMIT)
-        second = actors.start(svc._begin_prune_attempt(rid, [b]))
+        second = actors.start(svc._begin_prune_attempt(rid))
         await actors.wait_until_it_waits_for_a_lock("the_sweep", second)
         begins.go.set()
         (one, owed), (two, owed_too) = await asyncio.wait_for(asyncio.gather(first, second), LIMIT)

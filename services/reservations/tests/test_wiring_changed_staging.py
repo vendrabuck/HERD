@@ -786,7 +786,7 @@ async def test_patch_remove_calls_prune_devices_and_stages_released_delta():
         "app.services.reservation_service._cabling_fork_call",
         new=GivingPermits(AsyncMock(side_effect=fork_call)),
     ):
-        outcome, *_settled = await _prune_removed_devices_from_fork(rid, [dut_id])
+        outcome, *_settled = await _prune_removed_devices_from_fork(rid)
 
     assert outcome == _PRUNE_OUTCOME_CONVERGED
     assert calls == [
@@ -820,7 +820,7 @@ async def test_patch_remove_unchanged_prune_stages_nothing():
         "app.services.reservation_service._cabling_fork_call",
         new=GivingPermits(AsyncMock(return_value=_fork_resp(200, prune_body))),
     ):
-        outcome, *_settled = await _prune_removed_devices_from_fork(rid, [dut_id])
+        outcome, *_settled = await _prune_removed_devices_from_fork(rid)
 
     assert outcome == _PRUNE_OUTCOME_CONVERGED
     assert await _wiring_rows() == []
@@ -838,7 +838,7 @@ async def test_patch_remove_no_fork_reports_no_fork_outcome():
         "app.services.reservation_service._cabling_fork_call",
         new=GivingPermits(AsyncMock(return_value=_fork_resp(404, {"detail": "Fork not found"}))),
     ):
-        outcome, *_settled = await _prune_removed_devices_from_fork(rid, [dut_id])
+        outcome, *_settled = await _prune_removed_devices_from_fork(rid)
 
     assert outcome == _PRUNE_OUTCOME_NO_FORK
     assert await _wiring_rows() == []
@@ -860,7 +860,7 @@ async def test_patch_remove_archived_409_converges_without_staging():
             )
         ),
     ):
-        outcome, *_settled = await _prune_removed_devices_from_fork(rid, [dut_id])
+        outcome, *_settled = await _prune_removed_devices_from_fork(rid)
 
     assert outcome == _PRUNE_OUTCOME_CONVERGED
     assert await _wiring_rows() == []
@@ -879,7 +879,7 @@ async def test_patch_remove_5xx_raises_for_retry():
         new=GivingPermits(AsyncMock(return_value=_fork_resp(503, text="upstream down"))),
     ):
         with pytest.raises(RuntimeError):
-            await _prune_removed_devices_from_fork(rid, [dut_id])
+            await _prune_removed_devices_from_fork(rid)
 
     assert await _wiring_rows() == []
 
@@ -909,7 +909,7 @@ async def test_patch_remove_staging_failure_still_converges():
             new=AsyncMock(side_effect=RuntimeError("stage boom")),
         ),
     ):
-        outcome, *_settled = await _prune_removed_devices_from_fork(rid, [dut_id])
+        outcome, *_settled = await _prune_removed_devices_from_fork(rid)
 
     assert outcome == _PRUNE_OUTCOME_CONVERGED
     assert await _wiring_rows() == []

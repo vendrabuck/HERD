@@ -1605,16 +1605,16 @@ def _next_prune_stamp(stored: datetime | None) -> datetime:
 
 
 async def _begin_prune_attempt(
-    reservation_id: uuid.UUID, device_ids: list[uuid.UUID]
+    reservation_id: uuid.UUID,
 ) -> tuple[datetime | None, list[uuid.UUID]]:
     """Make this the reservation's newest attempt (RES-FORK-27). Returns its stamp and
     every device the marker names, both under the row lock.
 
-    A device the marker no longer names was settled by another attempt or added again
-    since the caller read it. With none of the given ones left there is no attempt, and
-    nothing is written. Otherwise the attempt is at the whole marker, not only at the given
-    devices: its stamp sends the row to the back of the reconciler's rotation, so what it
-    left out could wait for as long as edits go on (RES-FORK-17).
+    An attempt is at the whole marker, whatever its caller removed or read: an edit that
+    adds a device back sends the row to the back of the reconciler's rotation and tries
+    nothing, so what the attempt of a removal left out could wait for as long as edits go
+    on (RES-FORK-17). A marker that names nothing is owed no attempt, and nothing is
+    written.
     """
     async with AsyncSessionLocal() as db:
         row = (
@@ -1628,7 +1628,7 @@ async def _begin_prune_attempt(
             )
         ).one_or_none()
         marked = _marked_device_ids(row[0]) if row is not None else set()
-        if marked.isdisjoint(device_ids):
+        if not marked:
             return None, []
         stamp = _next_prune_stamp(row[1])
         await db.execute(
@@ -1722,7 +1722,6 @@ async def _devices_due_a_prune(
 
 async def _prune_removed_devices_from_fork(
     reservation_id: uuid.UUID,
-    removed_device_ids: list[uuid.UUID],
 ) -> tuple[str, list[uuid.UUID], datetime | None]:
     """Release removed devices' wiring via cabling's intended-set prune (Decision 6).
 
@@ -1730,7 +1729,7 @@ async def _prune_removed_devices_from_fork(
     late the prune is carried out. The steps, in this order:
 
     1. the attempt stamps the reservation, and takes every device the marker names; when
-       none of the given ones is among them it ends (`_begin_prune_attempt`);
+       it names none the attempt ends (`_begin_prune_attempt`);
     2. cabling gives a permit, which voids every earlier one (TOPO-PRUNE-5);
     3. under the row lock again, it takes what the marker names now, less every device the
        reservation holds, and a new stamp when its own no longer stands
@@ -1768,7 +1767,7 @@ async def _prune_removed_devices_from_fork(
     answer says nothing about the fork, and the next attempt takes a new permit.
     Idempotent: a replay releases nothing, reports changed false, and stages nothing.
     """
-    stamp, owed = await _begin_prune_attempt(reservation_id, removed_device_ids)
+    stamp, owed = await _begin_prune_attempt(reservation_id)
     if stamp is None:
         return _PRUNE_OUTCOME_CONVERGED, [], None
     permit, outcome = await _ask_fork_prune_permit(reservation_id)
@@ -2122,7 +2121,7 @@ async def _prune_removed_devices_from_fork_best_effort(
         return
     try:
         outcome, settled, stamp = await retry_with_backoff(
-            lambda: _prune_removed_devices_from_fork(reservation_id, removed_device_ids),
+            lambda: _prune_removed_devices_from_fork(reservation_id),
             attempts=attempts,
             initial_delay=0.5,
             factor=2.0,
