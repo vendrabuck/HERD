@@ -263,7 +263,7 @@ describe("useForkAutosave", () => {
       rerender({ canvas: canvasWith("b") });
       await pass(2000);
       expect(result.current.status).toBe("saving");
-      // Undone, and committed with an answer that was lost.
+      // Undone while it was out.
       rerender({ canvas: canvasWith("a") });
       refuse(superseded());
       await pass(0);
@@ -469,6 +469,112 @@ describe("useForkAutosave", () => {
         unmount();
         expect(labels()).toEqual(["a"]);
       });
+    });
+  });
+
+  // "Draft saved" is said of the canvas on screen and of no other (TOPO-UIFORK-19).
+  describe("the status when a draft ends that is not the only one", () => {
+    const refusal = (status: number, error: string) =>
+      new AxiosError(String(status), undefined, undefined, undefined, {
+        status,
+        statusText: "",
+        headers: {},
+        config: { headers: new AxiosHeaders() },
+        data: { detail: { error, message: "not stored" } },
+      });
+    const superseded = refusal(409, "fork_canvas_superseded");
+    const expired = refusal(503, "fork_write_expired");
+    const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+    const labels = () =>
+      putForkCanvasMock.mock.calls.map(([, canvas]) => (canvas as CanvasData).nodes[0].data.label);
+
+    // Sends a draft of each label and answers none of them.
+    async function draftsOut(...sent: string[]) {
+      const ends: { take: () => Promise<void>; refuse: (err: unknown) => Promise<void> }[] = [];
+      const hook = renderHook(
+        (props: { canvas: CanvasData }) =>
+          useForkAutosave({ reservationId: RES_ID, canvas: props.canvas, enabled: true, delay: 2000 }),
+        { initialProps: { canvas: canvasWith("a") } },
+      );
+      const show = (label: string) => hook.rerender({ canvas: canvasWith(label) });
+      for (const label of sent) {
+        putForkCanvasMock.mockImplementationOnce(
+          () =>
+            new Promise((resolve, reject) => {
+              ends.push({
+                take: async () => {
+                  resolve({ id: "f-1", valid: true, invalid_edges: [] });
+                  await pass(0);
+                },
+                refuse: async (err) => {
+                  reject(err);
+                  await pass(0);
+                },
+              });
+            }),
+        );
+        show(label);
+        await pass(2000);
+      }
+      expect(labels()).toEqual(sent);
+      return { ends, show, status: () => hook.result.current.status };
+    }
+
+    it("the older one refused as older: not saved while the newer one is out", async () => {
+      const { ends, show, status } = await draftsOut("b", "c");
+      show("a");
+      await ends[0].refuse(superseded);
+      expect(status()).toBe("saving");
+      await ends[1].take();
+      expect(status()).toBe("saving");
+      await pass(2000);
+      expect(labels()).toEqual(["b", "c", "a"]);
+      expect(status()).toBe("saved");
+    });
+
+    it("the older one refused for good, then undone: not saved while the newer one is out", async () => {
+      const { ends, show, status } = await draftsOut("b", "c");
+      await ends[0].refuse(expired);
+      show("a");
+      await pass(5000);
+      expect(status()).not.toBe("saved");
+      await ends[1].refuse(expired);
+      expect(status()).toBe("saved");
+      expect(labels()).toEqual(["b", "c"]);
+    });
+
+    it("the older one taken: not saved while the newer one, on screen, is out", async () => {
+      const { ends, status } = await draftsOut("b", "c");
+      await ends[0].take();
+      expect(status()).toBe("saving");
+      await ends[1].take();
+      expect(status()).toBe("saved");
+    });
+
+    it("taken while a newer edit waits, which is then undone: saved, and nothing is sent", async () => {
+      const { ends, show, status } = await draftsOut("b");
+      show("c");
+      await ends[0].take();
+      expect(status()).toBe("saving");
+      show("b");
+      await pass(5000);
+      expect(status()).toBe("saved");
+      expect(labels()).toEqual(["b"]);
+    });
+
+    it("refused for good after its edit was undone: the stored canvas is on screen, so it is saved", async () => {
+      const { ends, show, status } = await draftsOut("b");
+      show("a");
+      await ends[0].refuse(expired);
+      expect(status()).toBe("saved");
+      await pass(5000);
+      expect(labels()).toEqual(["b"]);
+    });
+
+    it("refused as older though it is the newest: a failure, not saving for good", async () => {
+      const { ends, status } = await draftsOut("b");
+      await ends[0].refuse(superseded);
+      expect(status()).toBe("error");
     });
   });
 

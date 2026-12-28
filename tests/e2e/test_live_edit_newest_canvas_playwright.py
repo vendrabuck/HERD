@@ -8,6 +8,9 @@ TOPO-UIFORK-19).
   has no new version.
 - The same after an edit that is undone: the canvas on screen is the stored draft again, and
   it is sent, so the Commit's canvas is refused when it reaches the server.
+- Two drafts are out and their edits are undone. The newer one is stored, and the answer to
+  the older one comes first: the bar does not say `Draft saved` until the canvas on screen is
+  sent and stored.
 - A draft is held in the browser, the device is moved again, and Commit is pressed. After
   the Commit the page is left, and the held draft goes on: it is refused, and the stored
   canvas is the one the Commit carried.
@@ -27,6 +30,7 @@ from playwright.sync_api import expect
 from .conftest import pw_api, pw_login, pw_token
 from .editor_lab import Cleanup, Lab, StackApi, device_node
 from .test_live_edit_commit_holds_canvas_playwright import (
+    PAST_THE_AUTOSAVE_MS,
     WAIT_MS,
     _box,
     _grab,
@@ -161,6 +165,43 @@ def test_a_commit_stored_late_does_not_replace_the_canvas_its_edit_was_undone_to
     assert late.json()["detail"]["error"] == "fork_canvas_superseded", late.text
     assert _stored(lab, rid)["selectedEdgeLayer"] == "L2"
     assert _versions(lab, rid) == versions
+
+
+def test_an_older_draft_refused_does_not_say_saved_while_a_newer_one_is_out(pw_page, lab, cleanup):
+    page = pw_page
+    rid, _, _ = _open_live_edit(page, lab, cleanup, [device_node("n-own", lab.a, 0, 0)])
+    url = re.compile(rf".*/api/reservations/{rid}/fork/canvas$")
+    saved = page.get_by_text("Draft saved", exact=True)
+
+    def choose(layer: str) -> None:
+        page.get_by_role("button", name=re.compile(rf"^{layer}:")).click()
+
+    with _Held(page, "PUT", url) as put:
+        for layer in ("L1", "L3"):
+            with page.expect_request(put.matches, timeout=WAIT_MS) as sent:
+                choose(layer)
+            assert sent.value.post_data_json["canvas_data"]["selectedEdgeLayer"] == layer
+        choose("L2")
+        older, newer = put.routes
+        put.routes.clear()
+        newer_answer = newer.fetch()
+        assert newer_answer.status == 200, newer_answer.text()
+        older_answer = older.fetch()
+        assert older_answer.status == 409, older_answer.text()
+        with page.expect_response(url, timeout=WAIT_MS):
+            older.fulfill(response=older_answer)
+        # Past the autosave's delay: nothing but the newer draft's answer can settle it.
+        page.wait_for_timeout(PAST_THE_AUTOSAVE_MS)
+        assert _stored(lab, rid)["selectedEdgeLayer"] == "L3"
+        expect(saved).to_have_count(0)
+        newer.fulfill(response=newer_answer)
+        with page.expect_response(lambda r: put.matches(r.request), timeout=WAIT_MS) as last:
+            with page.expect_request(put.matches, timeout=WAIT_MS):
+                pass
+            put.release()
+    assert last.value.status == 200, last.value.text()
+    expect(saved).to_be_visible(timeout=WAIT_MS)
+    assert _stored(lab, rid)["selectedEdgeLayer"] == "L2"
 
 
 def test_a_draft_that_arrives_after_the_commit_does_not_replace_its_canvas(pw_page, lab, cleanup):

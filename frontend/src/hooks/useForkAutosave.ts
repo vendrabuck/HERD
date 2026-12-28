@@ -144,6 +144,12 @@ export function useForkAutosave(params: {
     if (knownRef.current.isStored(held)) return null;
     return { id, signature: held, canvas: current };
   }, []);
+  // THE way the end of a write changes the status: "saved" is said of the canvas held now
+  // and of no other, whichever write ended.
+  const showEnd = useCallback((unlessStored: ForkAutosaveStatus) => {
+    const isStored = knownRef.current.isStored(latestRef.current.signature);
+    setStatus(isStored ? "saved" : unlessStored);
+  }, []);
   // Bumped to arm the debounce for a canvas that did not change just now.
   const [owedDrafts, setOwedDrafts] = useState(0);
 
@@ -167,9 +173,12 @@ export function useForkAutosave(params: {
     const seq = knownRef.current.nextSeq();
     setStatus("saving");
     const settled: Promise<void> = putForkCanvas(target.id, target.canvas)
+      .finally(() => {
+        knownRef.current.answered(seq);
+      })
       .then((result) => {
         recordStored(target.signature, seq);
-        setStatus("saved");
+        showEnd("saving");
         setRefused(null);
         if (knownRef.current.isNewest(seq) && target.signature === latestRef.current.signature) {
           tellValidated(result);
@@ -179,8 +188,9 @@ export function useForkAutosave(params: {
         if (isForkCanvasSuperseded(err)) {
           // A newer canvas of this page is stored, so this one is not wanted, and nothing
           // is said. The canvas held now, when it is not known to be stored, has a timer or
-          // a request of its own, whose answer sets the status.
-          if (knownRef.current.isLastKnown(latestRef.current.signature)) setStatus("saved");
+          // a request of its own, whose answer sets the status; with neither, it is not saved.
+          const isPending = timeoutRef.current !== null || knownRef.current.hasUnanswered();
+          showEnd(isPending ? "saving" : "error");
           return;
         }
         if (forkWriteMayBeStored(err)) {
@@ -189,14 +199,11 @@ export function useForkAutosave(params: {
           // it would be sent for as long as no answer comes.
           if (latestRef.current.signature !== target.signature) armOwed();
         }
-        setStatus("error");
+        showEnd("error");
         setRefused(refusalOf(err, target.signature));
-      })
-      .finally(() => {
-        knownRef.current.answered(seq);
       });
     knownRef.current.track(seq, settled);
-  }, [armOwed, editedAs, recordStored, tellValidated]);
+  }, [armOwed, editedAs, recordStored, showEnd, tellValidated]);
 
   // Seed the baseline when autosave is enabled and holds none: the first time, and
   // after `forgetBaseline`. Kept while disabled, see the hook's own comment.
@@ -216,7 +223,8 @@ export function useForkAutosave(params: {
     if (knownRef.current.isLastKnown(signature)) {
       // No unsaved change: the canvas is back to the stored draft (say, the refused
       // device was removed), so a failed PUT no longer stands.
-      setStatus((current) => (current === "error" ? "saved" : current));
+      const isStored = knownRef.current.isStored(signature);
+      setStatus((current) => (isStored && current !== "idle" ? "saved" : current));
       return;
     }
 
@@ -250,7 +258,7 @@ export function useForkAutosave(params: {
   const markClean = (sent: CanvasData) => {
     if (!enabledRef.current) return;
     recordStored(canvasSignature(sent));
-    setStatus("saved");
+    showEnd("saving");
   };
 
   const flush = useCallback(() => {
