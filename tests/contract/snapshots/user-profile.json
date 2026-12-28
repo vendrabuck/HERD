@@ -30,9 +30,26 @@
     ]
   ],
   "schemas": {
+    "NotificationSwitches": {
+      "properties": {
+        "channels": "object",
+        "events": "object"
+      },
+      "required": [],
+      "type": "object"
+    },
+    "NotificationSwitchesPatch": {
+      "properties": {
+        "changed": "#/components/schemas/NotificationSwitches",
+        "defaults": "#/components/schemas/NotificationSwitches"
+      },
+      "required": [],
+      "type": "object"
+    },
     "PreferencesPatchRequest": {
       "properties": {
         "extras": "anyOf",
+        "notification_switches": "anyOf",
         "page_sizes": "anyOf",
         "saved_filter_fields": "anyOf",
         "saved_filters": "anyOf"

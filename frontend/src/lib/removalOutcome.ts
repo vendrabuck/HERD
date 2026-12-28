@@ -23,8 +23,9 @@ export const REFUSES_WITH_4XX_OR_503: RemovalOutcomeRule = mayHaveBeenCreated;
 /**
  * The rule of a route that may answer 503 after it acted: a proxy that maps
  * the upstream service's 5xx, or a lost upstream answer, to its own 503 (the
- * reservations service's fork version restore). Only a 4xx means nothing
- * changed; every other failure, a 503 included, may have taken effect.
+ * reservations service's fork version restore, the notifications service's
+ * preferences save). Only a 4xx means nothing changed; every other failure, a
+ * 503 included, may have taken effect.
  */
 export const REFUSES_WITH_4XX_ONLY: RemovalOutcomeRule = (err) => {
   const status = responseStatus(err);
@@ -63,13 +64,15 @@ export function removalFailureText(
 /**
  * A failed removal or restore on a page (every page in the removal route
  * table that shows its outcome in a toast: the list pages' deletes, the API
- * Tokens page's revoke, the fork version restore). A refusal shows
+ * Tokens page's revoke, the fork version restore), and a failed save of the
+ * notification settings (INTEG-UI-5). A refusal shows
  * `removalFailureText`'s refusal text in a toast; a failure that may have
  * taken effect shows `lostText` in a toast that stays until dismissed. The
  * caller's hook reads the list again whatever the outcome, and does not make
  * the failure wait for that read, so the message comes first and the list
  * then shows what is stored. `refusalOptions` go to the refusal's toast, for a
- * refusal that holds operator text (`BREAK_ANYWHERE_CLASS`).
+ * refusal that holds operator text (`BREAK_ANYWHERE_CLASS`). `lostToastId` names
+ * the toast that stays, for a caller that takes it down itself.
  */
 export function toastRemovalFailure(
   err: unknown,
@@ -77,8 +80,9 @@ export function toastRemovalFailure(
   refusal: RefusalText,
   rule: RemovalOutcomeRule = REFUSES_WITH_4XX_OR_503,
   refusalOptions?: ToastOptions,
+  lostToastId?: string,
 ): void {
-  if (rule(err)) toastErrorUntilDismissed(lostText);
+  if (rule(err)) toastErrorUntilDismissed(lostText, { id: lostToastId });
   else if (refusalOptions) toast.error(refusalText(err, refusal), refusalOptions);
   else toast.error(refusalText(err, refusal));
 }

@@ -83,6 +83,14 @@ class NotificationPreferences(BaseModel):
 
 
 class NotificationPreferencesUpdate(BaseModel):
-    channels: NotificationChannels | None = None
+    channels: NotificationChannels | None = Field(
+        default=None,
+        description=(
+            "Only the channels named here change. One left out keeps its stored value, not "
+            "the default its schema shows."
+        ),
+    )
     # The keys are written to user-profile's `extras`, a jsonb column (issue #1764).
-    events: dict[ColumnText, bool] | None = None
+    events: dict[ColumnText, bool] | None = Field(
+        default=None, description="Only the events named here change."
+    )
