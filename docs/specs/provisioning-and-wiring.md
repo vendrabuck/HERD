@@ -3240,9 +3240,9 @@ interface in section 8.15.
   `ACTIVE` allocation the check would release that no row names; every number the reservation
   still holds, when the row itself is a pending join whose own allocation is not `ACTIVE`,
   since a retry drives such a join on another one (WIRE-RETRY-8); and the row's own number,
-  while another such join of the reservation is still `FAILED`. No other number is asked for;
-  the admin checks the switches in every case (`docs/OPERATIONS.md`, "Settling a wiring row by
-  hand"). `require_checked_vlans` is the one place that asks. A release drives `delete_vlan` as every release does (WIRE-VLAN-11): a
+  while another such join of the reservation is still `FAILED`. The admin checks the
+  switches before any settle (`docs/OPERATIONS.md`, "Settling a wiring row by hand").
+  `require_checked_vlans` is the one place that asks. A release drives `delete_vlan` as every release does (WIRE-VLAN-11): a
   switch that is gone, does not answer, or refuses keeps its place in `defined_switch_ids`,
   and the allocation is `RELEASED` all the same. When the row's allocation was already
   `RELEASED`, nothing is written to it, and its number, held for the row alone
