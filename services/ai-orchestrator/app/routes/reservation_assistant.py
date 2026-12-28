@@ -55,7 +55,7 @@ from app.services.reservation_context import (
     gather_reservation_seed,
     render_seed_block,
 )
-from app.services.tools import ToolDispatcher
+from app.services.tools import WRITE_SUBJECTS, ToolDispatcher
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +63,7 @@ logger = logging.getLogger(__name__)
 _STREAM_END = object()
 
 # Issue #871: reason codes for AssistantResponse.incomplete, one per except
-# branch below that now checks dispatcher.side_effects before rolling back.
+# branch below that now checks what the dispatcher's write tools did before rolling back.
 # Pinned strings (not the exception's own text) so the client and tests match
 # on an exact, stable value instead of a raw exception message.
 INCOMPLETE_REASON_TIMEOUT = "timeout"
@@ -76,6 +76,10 @@ INCOMPLETE_REASON_AI_ERROR = "ai_error"
 # never the exception's own text (CWE-209); the exception is logged instead.
 ASSISTANT_CALL_FAILED_DETAIL = "Assistant call failed"
 
+# The streamed `error` frame of a loop that ended with neither a result nor an
+# exception (AI-STREAM-4).
+ASSISTANT_NO_ANSWER_DETAIL = "Assistant produced no answer"
+
 # Pinned 503 detail for a first-turn seed read that reservations or inventory
 # could not answer (issue #1035). Never the upstream error text, which names
 # the internal service URL (issue #1036).
@@ -87,6 +91,14 @@ RESERVATION_CONTEXT_UNAVAILABLE_DETAIL = (
 # INCOMPLETE_AFTER_TOOLS_ANSWER when a side effect landed but its iteration
 # never made it into `segments` (see _closing_incomplete_text below).
 INCOMPLETE_LANDED_ACTIONS_HEADER = "Actions that landed before the failure:"
+
+# Issue #2265 (AI-TURN-10): the second list of the closing text, one line for each entry of
+# dispatcher.unknown_writes. Fixed text around the tool's name and the section of the
+# device's page that lists what it writes (WRITE_SUBJECTS).
+INCOMPLETE_UNKNOWN_ACTIONS_HEADER = "Actions whose outcome is not known:"
+INCOMPLETE_UNKNOWN_ACTION_LINE = (
+    "- {tool}: look under {where} on the device's page before asking for it again"
+)
 
 # Fallback tool name per dispatcher.side_effects `kind`, used only when an
 # entry has no `tool` key of its own (every entry ToolDispatcher records
@@ -214,8 +226,11 @@ def _pending_apply_from_side_effects(dispatcher: ToolDispatcher) -> PendingApply
 
     None too when the most recent job's id is not known, because inventory stored the
     job and its answer could not be read (issue #2249): the dialog polls the job by its
-    id, and an earlier job of the turn is not the one just scheduled.
+    id, and an earlier job of the turn is not the one just scheduled. For the same reason
+    None when a later schedule call's outcome is not known (issue #2265).
     """
+    if _last_schedule_is_unknown(dispatcher):
+        return None
     for entry in reversed(dispatcher.side_effects):
         if entry.get("kind") == "scheduled_apply":
             if entry["job_id"] is None:
@@ -228,6 +243,19 @@ def _pending_apply_from_side_effects(dispatcher: ToolDispatcher) -> PendingApply
                 scheduled_for=entry["scheduled_for"],
             )
     return None
+
+
+def _last_schedule_is_unknown(dispatcher: ToolDispatcher) -> bool:
+    """Whether the turn's last schedule_config_apply call that scheduled a job, or may
+    have, is one whose outcome is not known, by the order the calls started. A call that
+    failed scheduled nothing and is passed over."""
+    for record in reversed(dispatcher.call_log):
+        if record.name == "schedule_config_apply":
+            if record.outcome_unknown:
+                return True
+            if record.error is None:
+                return False
+    return False
 
 
 def _tool_call_summaries(call_log) -> list[ToolCallSummary]:
@@ -261,6 +289,11 @@ def _closing_incomplete_text(*, segments: list[TurnSegment], dispatcher: ToolDis
     any side effect left unmatched is named explicitly in an appended,
     deterministic list, so the closing message is never a dangling reference
     to nothing.
+
+    A second list names every write whose outcome is not known
+    (dispatcher.unknown_writes, issue #2265), stored iteration or not: a stored
+    one holds the warning only in a tool result, which the person does not read
+    as the answer.
     """
     # Only a tool_use whose paired tool_result succeeded can have recorded a
     # side effect; an errored call (refused, 403/409/422) landed nothing, so
@@ -288,11 +321,17 @@ def _closing_incomplete_text(*, segments: list[TurnSegment], dispatcher: ToolDis
         else:
             unrecorded.append(name)
 
-    if not unrecorded:
-        return INCOMPLETE_AFTER_TOOLS_ANSWER
-
-    landed_lines = "\n".join(f"- {name}" for name in unrecorded)
-    return f"{INCOMPLETE_AFTER_TOOLS_ANSWER}\n\n{INCOMPLETE_LANDED_ACTIONS_HEADER}\n{landed_lines}"
+    parts = [INCOMPLETE_AFTER_TOOLS_ANSWER]
+    if unrecorded:
+        landed_lines = [f"- {name}" for name in unrecorded]
+        parts.append("\n".join([INCOMPLETE_LANDED_ACTIONS_HEADER, *landed_lines]))
+    if dispatcher.unknown_writes:
+        unknown_lines = [
+            INCOMPLETE_UNKNOWN_ACTION_LINE.format(tool=name, where=WRITE_SUBJECTS[name][1])
+            for name in dispatcher.unknown_writes
+        ]
+        parts.append("\n".join([INCOMPLETE_UNKNOWN_ACTIONS_HEADER, *unknown_lines]))
+    return "\n\n".join(parts)
 
 
 async def _persist_turn(
@@ -342,7 +381,8 @@ async def _finalize_incomplete_turn(
     returning an error status here would tell the user the call failed while
     hiding the only record of what ran (see issue #848 for the sibling case
     inside the loop itself, and docs/AI_ASSISTANT.md's Errors section for the
-    user-facing contract).
+    user-facing contract). A write whose outcome is not known keeps the turn too
+    (issue #2265): it may have landed, and only the closing text says so.
 
     Persists whatever complete segments the loop produced before the failure,
     then closes the turn with one more assistant message carrying a real
@@ -352,11 +392,11 @@ async def _finalize_incomplete_turn(
     tool_calls and pending_apply, `stop_reason="incomplete"`, and
     `incomplete` set to the caller's reason code.
 
-    Returns None when there is no dispatcher or it recorded no side effect:
-    the caller falls through to today's rollback-and-raise behavior,
-    unchanged.
+    Returns None when there is no dispatcher, or it recorded no side effect and
+    holds no write of unknown outcome: the caller falls through to today's
+    rollback-and-raise behavior, unchanged.
     """
-    if dispatcher is None or not dispatcher.side_effects:
+    if dispatcher is None or not (dispatcher.side_effects or dispatcher.unknown_writes):
         return None
 
     for segment in segments:
@@ -370,8 +410,9 @@ async def _finalize_incomplete_turn(
     # rule, so the conversation never ends on a dangling tool_use/tool_result
     # pair and the next turn's reconstructed history is always replayable.
     # _closing_incomplete_text names any side effect the loop's segments
-    # never recorded (the mid-dispatch cancellation gap), so this message is
-    # never a bare reference to nothing when that happened.
+    # never recorded (the mid-dispatch cancellation gap) and any write of
+    # unknown outcome, so this message is never a bare reference to nothing
+    # when that happened.
     closing_text = _closing_incomplete_text(segments=segments, dispatcher=dispatcher)
     await conversation_repo.append_assistant_turn(
         db,
@@ -573,7 +614,7 @@ async def reservation_assistant(
     # never interrupt the commit or re-enter _finalize_incomplete_turn with
     # the same segments (persistence happens at most once per turn).
     # dispatcher.call_log and side_effects stay readable after its async-with
-    # exits (__aexit__ only closes the HTTP client).
+    # exits (__aexit__ closes the HTTP client and times the calls still closing).
     pending_apply = await _persist_turn(
         db=db,
         conversation=conversation,
@@ -612,6 +653,17 @@ async def reservation_assistant(
         conversation_id=str(conversation.id),
         pending_apply=pending_apply,
     )
+
+
+class _NoResultError(AIError):
+    """The streamed loop ended with neither a result nor an exception."""
+
+
+def _stream_failure_detail(exc: AIError) -> str:
+    """The fixed text of the `error` frame for `exc`, never the exception's own."""
+    if isinstance(exc, _NoResultError):
+        return ASSISTANT_NO_ANSWER_DETAIL
+    return ASSISTANT_CALL_FAILED_DETAIL
 
 
 def _sse(event: str, data: dict) -> str:
@@ -738,14 +790,9 @@ async def reservation_assistant_stream(
                             turn = ev.result
 
                     if turn is None:
-                        # No assistant reply assembled (stream ended without a done event):
-                        # wedge-bug fix, same as the buffered endpoint. Roll back the
-                        # flushed user turn so it does not persist without a reply and
-                        # wedge the next turn's role alternation.
-                        await db.rollback()
-                        await usage_repo.record_failed_usage(db, user_id, partial_usage)
-                        yield _sse("error", {"message": "Assistant produced no answer"})
-                        return
+                        # The stream ended without a done event: one more failure of the
+                        # loop, so the AIError branch below keeps the turn or rolls it back.
+                        raise _NoResultError(ASSISTANT_NO_ANSWER_DETAIL)
                 finally:
                     # Close the inner generator on every exit (timeout, error,
                     # consumer disconnect): a no-op once it has finished.
@@ -800,7 +847,7 @@ async def reservation_assistant_stream(
             await usage_repo.record_failed_usage(db, user_id, partial_usage)
             logger.warning("ai_assistant_stream_provider_unreachable: %s", exc)
             yield _sse("error", {"message": AI_PROVIDER_UNREACHABLE_DETAIL})
-        except AIError:
+        except AIError as exc:
             incomplete_response = await _finalize_incomplete_turn(
                 db=db,
                 conversation=conversation,
@@ -821,7 +868,7 @@ async def reservation_assistant_stream(
             await db.rollback()
             await usage_repo.record_failed_usage(db, user_id, partial_usage)
             logger.exception("ai_assistant_stream_failed")
-            yield _sse("error", {"message": ASSISTANT_CALL_FAILED_DETAIL})
+            yield _sse("error", {"message": _stream_failure_detail(exc)})
         except Exception:
             # Issue #1037: an exception class none of the branches above
             # names (a bug in a tool handler, a database error inside the

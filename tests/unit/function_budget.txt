@@ -4,9 +4,9 @@
 
 services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant 164 10 79f36f57
 
-services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant_stream 192 22 98ca322a
+services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant_stream 189 22 4d974048
 
-services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant_stream.<locals>._turn_frames 143 15 ba42ea48
+services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant_stream.<locals>._turn_frames 140 15 42dbd17e
 
 services/ai-orchestrator/app/services/ai_client.py::AIClient.answer_reservation_question_streaming 147 32 ac01321b
 
@@ -143,8 +143,6 @@ services/inventory/app/services/template_service.py::update_template 51 21 bc293
 services/reservations/app/routers/reservations.py::get_my_reservations 115 9 7486b8dd
 
 services/reservations/app/services/purpose_service.py::classify_purpose_one 142 15 b3896de1
-
-services/reservations/app/services/reporting_service.py::build_utilization_report 324 58 a58d1b28
 
 services/reservations/app/services/reporting_service.py::report_to_csv 107 21 5d836e98
 
