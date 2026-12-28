@@ -4,8 +4,8 @@
 Two sides, so the rule holds for new state and for state an earlier release left:
 
 - Release side. Both checks release an allocation through one compare-and-swap whose
-  WHERE carries `vlan_service.named_by_a_failed_membership`: an allocation is not released
-  while a FAILED row names it, one that owes a removal (intended RELEASED) or a pending
+  WHERE carries `vlan_service.named_by_an_unreleased_membership`: an allocation is not
+  released while a FAILED row names it, one that owes a removal (intended RELEASED) or a pending
   join (intended ACTIVE). A pending join counts because a port that joins again on the
   allocation its owed row names writes on that same row, so a join that fails leaves the
   pending join as the only record of the removal that was owed. An allocation that only
@@ -18,8 +18,8 @@ Two sides, so the rule holds for new state and for state an earlier release left
 
 What frees a held number, each pinned below, for each kind of FAILED row, on a live and on
 an ended reservation: a removal that succeeds (the retry tick, the manual retry, a fork
-save, the teardown), a supersession settle, the admin re-drive. What does not, until an
-operator acts: a row at the attempts cap that owes a removal, a row with a pinned reason,
+save, the teardown), a settle beside a holder of the number, the admin re-drive. What does not,
+until an operator acts: a row at the attempts cap that owes a removal, a row with a pinned reason,
 and a pending join left on an ended reservation. The staged sequences of saves live in
 _held_allocation_stage.py, which the live-Postgres suite runs too.
 """
@@ -329,7 +329,7 @@ async def _foreign_unchanged(held, member):
 
 @pytest.mark.parametrize("kind", list(FAILED_ROWS))
 async def test_the_per_pass_check_keeps_an_allocation_while_a_failed_row_names_it(kind, caplog):
-    """The per-pass check (`_release_orphaned_allocations` with no reservation_wide)
+    """The per-pass check (`_release_orphaned_allocations`)
     keeps an allocation with no ACTIVE member while a FAILED row names it, whatever the
     row's direction, reason, or attempts: no release, no delete_vlan, one INFO line with
     the action `vlan_release_held_for_failed_row` and no lost-race line."""
@@ -400,33 +400,20 @@ async def test_the_per_pass_check_goes_on_after_an_allocation_it_keeps(caplog):
     await _foreign_unchanged(*foreign)
 
 
-@pytest.mark.parametrize("reservation_wide", [False, True])
 @pytest.mark.parametrize("intended", ["RELEASED", "ACTIVE"])
-async def test_the_guarded_release_itself_refuses_while_a_failed_row_names_it(
-    intended, reservation_wide
-):
-    """The compare-and-swap's own WHERE carries the guard for both checks and both
-    directions, so a caller that skipped every earlier read still releases nothing."""
+async def test_the_guarded_release_itself_refuses_while_a_failed_row_names_it(intended):
+    """The compare-and-swap's own WHERE asks the question, for both directions, so no caller
+    needs to ask it first."""
     n1 = await _alloc(OWN_VLAN)
     rid = await _row(n1, intended=intended)
     async with TestSessionLocal() as s:
-        assert (
-            await vlan_service.release_allocation_if_orphaned(
-                s, n1, reservation_wide=reservation_wide
-            )
-            is False
-        )
+        assert await vlan_service.release_allocation_if_orphaned(s, n1) is False
     assert await _alloc_status(n1) == "ACTIVE"
     async with TestSessionLocal() as s:
         (await s.get(L2PortAssignment, rid)).status = "RELEASED"
         await s.commit()
     async with TestSessionLocal() as s:
-        assert (
-            await vlan_service.release_allocation_if_orphaned(
-                s, n1, reservation_wide=reservation_wide
-            )
-            is True
-        )
+        assert await vlan_service.release_allocation_if_orphaned(s, n1) is True
 
 
 async def test_a_failed_leave_keeps_its_allocation_through_the_apply_s_tail(caplog):
@@ -604,20 +591,22 @@ async def test_a_failed_retry_keeps_the_number_held():
     assert _deletes(calls) == []
 
 
-async def test_a_supersession_settle_frees_the_number():
-    """Another reservation holds the port ACTIVE in another number: the retry settles
-    the row with no driver call (WIRE-LEDGER-16) and releases N1, the superseded rows'
-    allocation release."""
+@pytest.mark.parametrize("ended", [False, True], ids=["live", "ended"])
+async def test_a_removal_beside_a_holder_in_another_number_is_driven_and_frees_the_number(ended):
+    """Another reservation holds the port ACTIVE in another number: the retry drives the
+    removal from the row's own number (WIRE-LEDGER-16), N1 is released after it, and the
+    holder's membership and allocation stay as they were."""
     from app.services.wiring_retry_service import run_wiring_retry_tick
 
     n1 = await _alloc(OWN_VLAN)
     rid = await _row(n1, err=OWED_REASONS["plain_leave"])
+    await _state(frozen=ended)
     holder_alloc = await _alloc(OTHER_VLAN, reservation_id=OTHER_RES)
     holder = await _row(holder_alloc, status="ACTIVE", intended="ACTIVE", res=OTHER_RES)
     execute_fn, calls = _recorder()
     with _patches(execute_fn, fork_wires=[]) as up:
         await run_wiring_retry_tick(_db_session_factory(), reader=up.reader)
-    assert _ops(calls, ("add_to_vlan", "remove_from_vlan")) == []
+    assert _ops(calls) == [("remove_from_vlan", PORT, OWN_VLAN), ("delete_vlan", None, OWN_VLAN)]
     assert (await _get(rid)).status == "RELEASED"
     assert await _alloc_status(n1) == "RELEASED"
     assert ((await _get(holder)).status, await _alloc_status(holder_alloc)) == ("ACTIVE", "ACTIVE")
@@ -800,40 +789,37 @@ async def test_a_pinned_row_of_a_live_reservation_is_settled_by_joining_the_port
     await stage.check(held=False)
 
 
-async def test_a_build_row_a_retry_held_through_the_teardown_keeps_its_number_for_good():
-    """The teardown leaves a pending join another pass holds a live claim on
-    (WIRE-TEARDOWN-6) and removes the reservation's other port from N1. The
-    reservation-wide check already kept N1 for such a row; the per-pass check released it
-    when the same teardown removed another port of N1, as here, and now keeps it too.
-    When the holder ends without settling the row, no channel drives it: the tick and the
-    manual retry leave it, and the frozen-wiring warning counts the row and the
-    allocation."""
-    from app.services.frozen_wiring import find_frozen_unsettled
-    from app.services.wiring_retry_service import WiringReservationFrozen
-
+async def test_a_join_started_before_the_teardown_is_removed_once_its_claim_has_ended():
+    """The teardown leaves a join another pass has started to that pass (WIRE-TEARDOWN-6),
+    but the row owes the removal from then on, its claim kept: N1 is held while the claim
+    lives, whoever else leaves it. When the holder ends without a record, the tick after the
+    claim's end removes the port and N1 is released."""
     now = datetime.now(timezone.utc)
     stage = HeldStage(TestSessionLocal, OWN_VLAN)
     await stage.seed_n1()
+    held_until = now + timedelta(minutes=5)
     rid = await stage.seed_row(
-        P1, status="FAILED", intended="ACTIVE", claimed_until=now + timedelta(minutes=5)
+        P1, status="FAILED", intended="ACTIVE", attempts=4, claimed_until=held_until
     )
     await stage.seed_row(P2)
     await stage.freeze(frozen_at=now - timedelta(hours=2))
     assert await stage.teardown() == [("remove_from_vlan", P2, OWN_VLAN)]
+    async with TestSessionLocal() as s:
+        row = await s.get(L2PortAssignment, rid)
+        assert (row.status, row.intended, row.attempts) == ("FAILED", "RELEASED", 0)
+        assert row.last_error == TEARDOWN_PENDING_VLAN_REMOVAL
+        assert row.claimed_until.replace(tzinfo=timezone.utc) == held_until
+    await stage.check(held=True)
+    assert await stage.tick() == [], "the claim is live"
     await stage.check(held=True)
     async with TestSessionLocal() as s:
-        (await s.get(L2PortAssignment, rid)).claimed_until = None
+        (await s.get(L2PortAssignment, rid)).claimed_until = now - timedelta(seconds=1)
         await s.commit()
-    assert await stage.tick() == []
-    with pytest.raises(WiringReservationFrozen):
-        await stage.manual_retry()
-    assert await stage.redrive() == []
-    assert await stage.row(rid) == ("FAILED", "ACTIVE", stage.n1)
-    await stage.check(held=True)
-    async with TestSessionLocal() as s:
-        found = await find_frozen_unsettled(s, now)
-    assert found.reservation_ids == [stage.a]
-    assert (found.rows["l2"], found.rows["l2_allocation"]) == (1, 1)
+    assert await stage.tick() == [
+        ("remove_from_vlan", P1, OWN_VLAN),
+        ("delete_vlan", None, OWN_VLAN),
+    ]
+    await stage.check(held=False)
 
 
 @pytest.mark.parametrize("ended", [False, True], ids=["live", "ended"])

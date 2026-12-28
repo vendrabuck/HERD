@@ -70,8 +70,8 @@ async def test_a_tick_applies_the_other_reservations_past_a_raised_apply(stage, 
     await stage.check_the_rest_of_the_batch()
     counts = ("rows_due", "rows_retried", "released", "reconnected", "superseded", "still_failed")
     assert [stats[k] for k in counts] == [6, 6, 1, 1, 2, 2]
-    # A row its own record wrote is not one left as loaded.
-    assert stats["skipped_error"] == {"lost_rounds": 2, "undo_error": 1}[fault]
+    # A row the pass started a join on is not one left as loaded.
+    assert stats["skipped_error"] == 1
     assert stats["skipped_upstream"] == 0
 
 
@@ -197,7 +197,7 @@ def test_a_row_is_left_as_loaded_only_with_its_status_attempts_and_reason(change
 @pytest.mark.parametrize("freeze", [False, True], ids=["live", "frozen"])
 @pytest.mark.parametrize("names", ["released", "none"])
 async def test_a_tick_keeps_the_number_of_a_join_it_could_not_record(stage, names, freeze):
-    """A superseded row of the same reservation was on the allocation the join used."""
+    """Another row of the same reservation left the allocation the join used in the same pass."""
     await stage.seed_landed_join(names)
     with stage.unrecorded_join(freeze=freeze):
         await stage.tick(*stage.wired)
@@ -223,7 +223,7 @@ async def test_every_reservation_whose_apply_raised_keeps_the_numbers_of_its_joi
     await stage.seed_second_raising_reservation()
     with stage.unrecorded_join(also=(stage.b,)):
         stats = await stage.tick(*stage.wired)
-    assert stats["superseded"] == 4
+    assert stats["superseded"] == 2
     assert {("add_to_vlan", P1, V_VLAN), ("add_to_vlan", P4, B2_VLAN)} <= set(stage.drives)
     assert (await stage.get(stage.b2_owed)).status == "RELEASED"
     await stage.check_kept((stage.va_v, V_VLAN), (stage.va_b2, B2_VLAN))
@@ -231,23 +231,28 @@ async def test_every_reservation_whose_apply_raised_keeps_the_numbers_of_its_joi
         assert await stage.va_status(va) == "RELEASED"
 
 
-async def test_a_raised_apply_keeps_the_numbers_of_its_joins_in_every_component(stage):
+async def test_a_raised_apply_keeps_the_number_of_the_join_it_started_and_no_other(stage):
     """A joins on S1 and on S2; the record of the first one driven raises, and either
-    switch may come first."""
+    switch may come first. The allocation of the join that was not started is held only by
+    a row that names it."""
     await stage.seed_landed_join("none")
     await stage.seed_second_component()
     with stage.unrecorded_join():
         stats = await stage.tick(*stage.wired, (stage.s2, P1))
-    assert stats["superseded"] == 3
-    assert set(stage.drives) & {("add_to_vlan", P1, V_VLAN), ("add_to_vlan", P1, A2_VLAN)}
-    for row in (stage.v_owed, stage.a_owed):
-        assert (await stage.get(row)).status == "RELEASED"
-    await stage.check_kept((stage.va_v, V_VLAN), (stage.va_a2, A2_VLAN))
+    assert stats["superseded"] == 2
+    (add,) = [d for d in stage.drives if d[0] == "add_to_vlan" and d[1] == P1]
+    if add[2] == V_VLAN:
+        await stage.check_kept((stage.va_v, V_VLAN))
+        assert await stage.va_status(stage.va_a2) == "RELEASED"
+    else:
+        await stage.check_kept((stage.va_a2, A2_VLAN))
+        assert (await stage.get(stage.v_owed)).status == "FAILED"
+        assert await stage.va_status(stage.va_v) == "ACTIVE"
     await stage.check_the_rest_of_the_batch()
 
 
-async def test_a_frozen_reservation_s_check_does_not_follow_an_unrecorded_join(stage):
-    """Not even when the claim that would hold the allocation has expired."""
+async def test_a_frozen_reservation_s_check_keeps_the_number_of_an_unrecorded_join(stage):
+    """Also when the join's claim has expired: the row names the allocation."""
     await stage.seed_landed_join("none")
     with stage.unrecorded_join(freeze=True, claim_expires=True):
         await stage.tick(*stage.wired)
@@ -358,7 +363,8 @@ async def test_the_manual_retry_answers_the_apply_s_exception_when_the_release_r
 
 
 async def test_a_failed_upstream_read_leaves_no_superseded_allocation_out(stage, monkeypatch):
-    """It falls before any add is driven, so no port can be on V."""
+    """It falls before any join is started, so no row but the owed one names V, and that one
+    keeps it."""
 
     async def _down(_template_id):
         raise TransientUpstreamError("inventory answered 500")
@@ -368,7 +374,9 @@ async def test_a_failed_upstream_read_leaves_no_superseded_allocation_out(stage,
         resp = await _post_retry(stage, monkeypatch)
     assert resp.status_code == 503
     assert not [d for d in stage.drives if d[0] == "add_to_vlan"]
-    assert await stage.va_status(stage.va_v) == "RELEASED"
+    assert await stage.va_status(stage.va_a2) == "RELEASED"
+    assert (await stage.get(stage.v_owed)).status == "FAILED"
+    assert await stage.va_status(stage.va_v) == "ACTIVE"
     assert await stage.va_status(stage.va_d) == "ACTIVE"
 
 
@@ -399,7 +407,7 @@ async def test_the_tick_counts_a_failed_upstream_read_apart_from_a_raised_apply(
 
     with stage.raising("lost_rounds"), patch.object(nats_consumer, "_apply_l2_memberships", _apply):
         stats = await stage.tick(*stage.wired)
-    assert (stats["skipped_error"], stats["skipped_upstream"], stats["still_failed"]) == (2, 2, 4)
+    assert (stats["skipped_error"], stats["skipped_upstream"], stats["still_failed"]) == (1, 2, 4)
     actions = {
         (r.reservation_id, r.action)
         for r in caplog.records

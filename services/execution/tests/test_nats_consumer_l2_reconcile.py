@@ -1375,22 +1375,20 @@ async def test_a_reconcile_dropping_a_port_beside_a_failed_leave_records_the_act
 
 
 async def test_a_join_racing_another_replicas_failed_join_leaves_one_row():
-    """Issue #2029 through the consumer's real reconcile: this replica's join of the
-    port succeeds while another replica's join of the same port on the same allocation
-    failed, and the other's failure write by key commits between this join's reads and
-    its insert. Before #2029 both rows landed (the membership index covers ACTIVE rows
-    only): an ACTIVE row and a FAILED build of one key. Now the join's insert is refused
-    by the one-live-row index and its lost round flips the other replica's FAILED row
-    ACTIVE, its attempts kept: one live row for the key."""
-    from app.services import l2_membership_service as l2svc
+    """Issue #2029 through the consumer's real reconcile: another replica's failure write by
+    key, on the same port and allocation, commits between this join's reads and the insert
+    of its started row. The one-live-row index refuses the insert, and the lost round starts
+    the join on the other replica's FAILED row, its attempts kept: one live row for the key,
+    ACTIVE once the switch answered."""
+    from app.services import l2_join_start
     from app.services.l2_membership_service import record_l2_failed
 
-    real_insert = l2svc.insert_live_row
+    real_insert = l2_join_start.insert_live_row
     raced = []
 
     async def insert_after_the_other_replica(db, row, what):
         if not raced:
-            raced.append(row.status)
+            raced.append((row.status, row.intended))
             async with TestSessionLocal() as other:
                 await record_l2_failed(
                     other,
@@ -1404,9 +1402,9 @@ async def test_a_join_racing_another_replicas_failed_join_leaves_one_row():
                 )
         return await real_insert(db, row, what)
 
-    with patch.object(l2svc, "insert_live_row", new=insert_after_the_other_replica):
+    with patch.object(l2_join_start, "insert_live_row", new=insert_after_the_other_replica):
         calls = await _reconcile([_wire(DUT1, "eth0", SW_L2, "0/0/1")])
-    assert raced == ["ACTIVE"], "the join reached its insert"
+    assert raced == [("FAILED", "ACTIVE")], "the start reached its insert"
     assert [(a, p) for a, p, _v in calls if a == "add_to_vlan"] == [("add_to_vlan", "0/0/1")]
     rows = await _l2_rows()
     assert [(r.status, r.intended, r.attempts, r.last_error) for r in rows] == [

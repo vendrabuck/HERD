@@ -286,10 +286,10 @@ async def test_a_join_whose_pending_join_changed_since_it_was_read_records_its_o
 # --- the consumer's save against the retry tick ---
 
 
-async def test_a_save_parks_the_pending_join_a_tick_is_driving(stage):
-    """The tick claimed the pending join and is inside its add on N1 when the save's join
-    lands on N0 and parks the row. The tick's add then fails: its write is refused, the
-    row still owes the removal, and the next tick drives it once."""
+async def test_a_save_parks_the_pending_join_of_a_tick_whose_claim_has_ended(stage):
+    """The tick started the pending join and is inside its add on N1, its claim ended, when
+    the save's join lands on N0 and parks the row. The tick's add then fails: its write is
+    refused, the row still owes the removal, and the next tick drives it once."""
     p1 = await pending_join_over_an_owed_removal(stage)
     stage.join_components()
     stage.refuse = set()
@@ -302,6 +302,7 @@ async def test_a_save_parks_the_pending_join_a_tick_is_driving(stage):
         try:
             assert await asyncio.to_thread(entered.wait, WAIT_SECONDS)
             stage.refuse.clear()
+            await stage.end_claims()
             await _reconcile_l2_memberships(stage.a, wires, reader.fresh(), stage.factory())
             assert await stage.state() == {stage.n1: OWED, stage.n0: ACTIVE}
             stage.refuse.add((stage.s1, "add_to_vlan"))

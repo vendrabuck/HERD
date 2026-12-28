@@ -84,7 +84,7 @@ from app.services.wiring_claim import (
     write_guard,
 )
 from app.services.wiring_retry_service import reattempt_reservation
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -700,18 +700,31 @@ async def test_l2_row_identity_failure_write_clears_the_claim(db):
     assert await _claimed_until(L2PortAssignment, row_id) is None
 
 
-async def test_l2_key_upsert_failure_write_clears_the_claim(db):
+async def test_an_l2_failure_write_by_key_leaves_a_started_join_to_its_holder(db):
+    """WIRE-L2-9: a row FAILED intended ACTIVE under a live claim is a join its holder is
+    driving, so a failure written by key changes nothing on it, in either direction."""
     va = await _seed_alloc()
-    row_id = await _seed_l2_failed(va, claimed_until=_future())
-    await record_l2_failed(db, RES_ID, va, SWITCH_ID, "0/0/1", 1, "again", intended="ACTIVE")
-    assert await _claimed_until(L2PortAssignment, row_id) is None
+    claim = _future()
+    row_id = await _seed_l2_failed(va, claimed_until=claim)
+    for intended in ("ACTIVE", "RELEASED"):
+        await record_l2_failed(db, RES_ID, va, SWITCH_ID, "0/0/1", 1, "again", intended=intended)
+    assert await _claimed_until(L2PortAssignment, row_id) == claim.replace(tzinfo=None)
+    row = await _ledger_row(L2PortAssignment, row_id)
+    assert (row.status, row.intended, row.attempts, row.last_error) == (
+        "FAILED",
+        "ACTIVE",
+        0,
+        "driver timeout",
+    )
 
 
-async def test_l2_stale_build_park_clears_the_claim(db):
+async def test_an_l2_stale_build_park_leaves_a_started_join_to_its_holder(db):
     va = await _seed_alloc()
-    row_id = await _seed_l2_failed(va, claimed_until=_future())
-    await park_stale_l2_build(db, row_id, "intent gone")
-    assert await _claimed_until(L2PortAssignment, row_id) is None
+    claim = _future()
+    row_id = await _seed_l2_failed(va, claimed_until=claim)
+    assert await park_stale_l2_build(db, row_id, "intent gone") is None
+    assert await _claimed_until(L2PortAssignment, row_id) == claim.replace(tzinfo=None)
+    assert (await _ledger_row(L2PortAssignment, row_id)).intended == "ACTIVE"
 
 
 async def test_l3_success_flip_clears_the_claim(db):
@@ -1017,7 +1030,9 @@ async def _seed_l1_active_other():
 
 async def _seed_l2_active_other():
     async with TestSessionLocal() as s:
-        va = VlanAssignment(reservation_id=OTHER_RES, fabric_id=uuid.uuid4(), vlan_id=200)
+        # The number `_seed_alloc` gives the row under test: on L2 only a holder of the row's
+        # own number settles it (WIRE-LEDGER-16).
+        va = VlanAssignment(reservation_id=OTHER_RES, fabric_id=uuid.uuid4(), vlan_id=100)
         s.add(va)
         await s.flush()
         s.add(
@@ -1270,7 +1285,40 @@ async def _drive_l3(row_id, claims, *, provision, routes, failing=()):
     return driver
 
 
-@pytest.mark.parametrize("layer", ["l1", "l2"])
+@pytest.mark.parametrize("result", [FAILURE, SUCCESS], ids=["fails", "lands"])
+async def test_an_l2_holder_whose_claim_was_taken_over_during_its_call(result):
+    """The rule below for an L2 join, whose claim is taken by its start: during the call the
+    claim ends and another pass starts the join anew. The first holder's failure is refused
+    (the new holder's row and claim stay), and its success is recorded."""
+    from app.services import nats_consumer
+    from app.services.l2_join_start import start_l2_join
+
+    row_id = await _seed_layer("l2")
+    va = (await _ledger_row(L2PortAssignment, row_id)).vlan_assignment_id
+    first, second = WiringRowClaims(), WiringRowClaims()
+    real, before = nats_consumer._run_driver_with_retry, []
+
+    async def _taken_over(*args, **kwargs):
+        async with TestSessionLocal() as s:
+            await s.execute(update(L2PortAssignment).values(claimed_until=_past()))
+            await s.commit()
+            started = await start_l2_join(s, RES_ID, va, SWITCH_ID, "0/0/1", claims=second)
+        assert started == row_id
+        before.append(await _ledger_state("l2", row_id))
+        return await real(*args, **kwargs)
+
+    with patch.object(nats_consumer, "_run_driver_with_retry", new=_taken_over):
+        await _drive_one("l2", row_id, first, result)
+
+    after = await _ledger_state("l2", row_id)
+    if result is FAILURE:
+        assert after == before[0]
+        assert first.lost == {row_id}
+    else:
+        assert after[0] == "ACTIVE"
+
+
+@pytest.mark.parametrize("layer", ["l1"])
 async def test_a_superseded_holders_failure_is_refused_but_its_success_is_recorded(layer):
     """A holder that believes it holds the row (it is in `held`) but whose claim another
     pass took over: its FAILURE write needs its own stamp and is refused (the row and the
@@ -1336,7 +1384,7 @@ async def _cleared_by_the_reconcile(layer, row_id, how):
     assert await _claimed_until(_MODEL[layer], row_id) is None
 
 
-@pytest.mark.parametrize("layer", LAYERS)
+@pytest.mark.parametrize("layer", ["l1", "l3"])
 async def test_after_the_reconcile_clears_the_claim_the_holders_success_is_recorded(layer):
     """Main's behaviour, pinned (issue #1481 owns any change): the holder's successful
     connect, join, or provision is recorded ACTIVE by the unconditional writer even
@@ -1357,9 +1405,9 @@ async def test_after_the_reconcile_clears_the_claim_the_holders_success_is_recor
 
 
 @pytest.mark.parametrize("how", ["failure", "park"])
-@pytest.mark.parametrize("layer", ["l1", "l2"])
+@pytest.mark.parametrize("layer", ["l1"])
 async def test_after_the_reconcile_clears_the_claim_the_holders_failure_is_refused(layer, how):
-    """The one difference from main on the holder's side: an L1 or L2 driver call that
+    """The one difference from main on the holder's side: an L1 driver call that
     failed changed nothing on the device, so its failure write needs the holder's own
     stamp. After the reconcile's failure write or stale park cleared it, the reconcile's
     record stands (main overwrote it: a park became intended ACTIVE again)."""

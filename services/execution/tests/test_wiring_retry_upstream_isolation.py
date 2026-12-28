@@ -156,6 +156,11 @@ def _upstream(layer: str, failing: set[uuid.UUID], exc_type=TransientUpstreamErr
                 "app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")
             ),
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
+            # Every switch in a cabling component of its own.
+            patch(
+                "app.services.vlan_service.fetch_fabric_id",
+                new=AsyncMock(side_effect=lambda _device_id: uuid.uuid4()),
+            ),
         ):
             stack.enter_context(p)
         yield calls, StubUpstreamReader(devices=_device, templates=always(TEMPLATE_DATA))
@@ -488,10 +493,11 @@ async def test_a_row_the_other_channel_holds_is_in_progress_not_skipped_upstream
 
 
 async def _seed_superseded_cleanup_case(cleanup_switch: uuid.UUID) -> tuple:
-    """C: one L2 release row on a port reservation D now holds ACTIVE, so the retry
-    settles it superseded and releases C's allocation afterwards. C's allocation is
-    defined on `cleanup_switch`, so that release runs delete_vlan there and reads the
-    switch from inventory. Returns (res_c, c_id)."""
+    """C: one L2 release row on a port reservation D holds ACTIVE in the row's own number,
+    on an allocation of its own (WIRE-LEDGER-16), so the retry settles it superseded and
+    releases C's allocation afterwards. C's allocation is defined on `cleanup_switch`, so
+    that release runs delete_vlan there and reads the switch from inventory. Returns
+    (res_c, c_id)."""
     res_c, res_d = uuid.uuid4(), uuid.uuid4()
     shared_switch = uuid.uuid4()
     async with TestSessionLocal() as s:
@@ -502,7 +508,7 @@ async def _seed_superseded_cleanup_case(cleanup_switch: uuid.UUID) -> tuple:
             defined_switch_ids=[str(cleanup_switch)],
             created_switch_ids=[str(cleanup_switch)],
         )
-        alloc_d = VlanAssignment(reservation_id=res_d, fabric_id=uuid.uuid4(), vlan_id=1004)
+        alloc_d = VlanAssignment(reservation_id=res_d, fabric_id=uuid.uuid4(), vlan_id=1003)
         s.add_all([alloc_c, alloc_d])
         await s.flush()
         c_row = L2PortAssignment(
@@ -777,6 +783,11 @@ def _blip(once: set[uuid.UUID]):
                 "app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")
             ),
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
+            # Every switch in a cabling component of its own.
+            patch(
+                "app.services.vlan_service.fetch_fabric_id",
+                new=AsyncMock(side_effect=lambda _device_id: uuid.uuid4()),
+            ),
         ):
             stack.enter_context(p)
         yield reads, calls, StubUpstreamReader(devices=_device, templates=always(TEMPLATE_DATA))

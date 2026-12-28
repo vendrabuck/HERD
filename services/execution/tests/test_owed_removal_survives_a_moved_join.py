@@ -184,8 +184,14 @@ async def test_no_writer_moves_a_pending_join_off_an_active_allocation(stage, wr
     """Each writer that names N0 for a port whose row is a pending join on N1 records its
     own row on N0 with its own attempts. The row on N1 keeps N1: a join-direction writer
     parks it as an owed removal the tick drives (retryable reason, no attempts, no claim),
-    a release failure changes nothing on it."""
+    a release failure changes nothing on it. Under a live claim the row is a join another
+    pass has started (WIRE-L2-9): no writer changes it, a build failure of the port is not
+    recorded beside it, and a join that landed on N0 or a removal owed there is."""
     write, frozen, on_n0, on_n1 = WRITERS[writer]
+    if kind == "claimed":
+        on_n1 = PENDING
+        if writer.endswith("join_failure") or writer == "undone_lost_join":
+            on_n0 = None
     values = dict(PENDING_JOINS[kind])
     if "claimed_until" in values:
         values["claimed_until"] += datetime.now(timezone.utc)
@@ -197,9 +203,12 @@ async def test_no_writer_moves_a_pending_join_off_an_active_allocation(stage, wr
         async with TestSessionLocal() as s:
             await write(s, stage)
     rows = await stage.rows_of()
-    assert set(rows) == {stage.n0, stage.n1}
-    n0, n1 = rows[stage.n0], rows[stage.n1]
-    assert (n0.status, n0.intended, n0.attempts, n0.last_error) == on_n0
+    n0, n1 = rows.get(stage.n0), rows[stage.n1]
+    if on_n0 is None:
+        assert set(rows) == {stage.n1}
+    else:
+        assert set(rows) == {stage.n0, stage.n1}
+        assert (n0.status, n0.intended, n0.attempts, n0.last_error) == on_n0
     assert n1.id == p1
     assert (n1.status, n1.intended) == on_n1
     parked = _parked_lines(caplog)
@@ -409,20 +418,21 @@ async def test_a_refused_insert_takes_the_park_back_with_it(stage, writer):
 
 
 @pytest.mark.parametrize("holder_joined", [False, True], ids=["holder_fails", "holder_joins"])
-async def test_a_pending_join_under_a_live_build_claim_is_parked_and_never_dropped(
+async def test_a_pending_join_whose_holder_s_claim_has_ended_is_parked_and_never_dropped(
     unseeded, holder_joined
 ):
-    """A retry holds the pending join and is driving its add on N1 when the save's join is
-    recorded on N0. The park clears the claim. When the retry's add fails, its write is
-    refused; when it lands, the row is not flipped, since it no longer intends the join
-    (WIRE-LEDGER-2). Either way the row goes on owing the removal, which the tick drives,
-    and P1 has one ACTIVE row, on N0."""
+    """A retry has started the pending join and is still driving its add on N1 after its claim
+    has ended, when the save's join is recorded on N0. The park clears the claim. When the
+    retry's add fails, its write is refused; when it lands, the row is not flipped, since it
+    no longer intends the join (WIRE-LEDGER-2). Either way the row goes on owing the removal,
+    which the tick drives, and P1 has one ACTIVE row, on N0."""
     stage = unseeded
     await pending_join_over_an_owed_removal(stage)
     row = (await stage.rows_of())[stage.n1]
     claims = WiringRowClaims()
     async with TestSessionLocal() as s:
         assert await claims.claim(s, L2PortAssignment, row.id, intended="ACTIVE")
+    await stage.end_claims()
     stage.join_components()
     stage.refuse = set()
     await stage.save(P1, stage.far)
@@ -545,11 +555,9 @@ async def test_an_owed_removal_of_the_number_the_join_took_is_settled_with_no_dr
     assert await stage.n1_status() == "RELEASED"
 
 
-async def test_a_parked_row_follows_the_ordinary_supersession_rule(unseeded):
-    """WIRE-LEDGER-16 has two rules for a row owing a removal, and the parked row takes the
-    ordinary one, as a failed leave does: the ACTIVE row below, on an allocation of a third
-    number, settles it with no driver call and N1 is released. The rule of a row parked for
-    a landed add compares the numbers and would drive the removal."""
+async def test_a_parked_row_is_removed_from_its_number_beside_a_holder_in_another(unseeded):
+    """WIRE-LEDGER-16 for the parked row: the ACTIVE row below, on an allocation of a third
+    number, does not settle it. The removal from N1's number is driven, and N1 is released."""
     stage = unseeded
     p1 = await pending_join_over_an_owed_removal(stage)
     stage.join_components()
@@ -583,6 +591,6 @@ async def test_a_parked_row_follows_the_ordinary_supersession_rule(unseeded):
         )
         await s.commit()
     await stage.tick()
-    assert stage.removals() == 0
+    assert stage.removals() == 1
     assert (await stage.row(p1))[0] == "RELEASED"
     await stage.check(held=False)

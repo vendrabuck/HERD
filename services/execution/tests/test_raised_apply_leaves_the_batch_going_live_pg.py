@@ -35,10 +35,8 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._raised_apply_stage import (
-    A2_VLAN,
     B2_VLAN,
     FAULTS,
-    P1,
     V_VLAN,
     RaisedApplyStage,
 )
@@ -112,7 +110,7 @@ async def test_a_tick_applies_the_other_reservations_past_a_raised_apply(stage, 
     await stage.check_a_s_other_rows()
     await stage.check_the_rest_of_the_batch()
     assert (stats["rows_due"], stats["rows_retried"], stats["superseded"]) == (6, 6, 2)
-    assert stats["skipped_error"] == {"lost_rounds": 2, "undo_error": 1}[fault]
+    assert stats["skipped_error"] == 1
 
 
 @pytest.mark.parametrize("fault", FAULTS)
@@ -138,12 +136,12 @@ async def test_a_join_that_could_not_be_recorded_keeps_its_number(stage, names, 
     await stage.check_the_landed_join_keeps_its_number()
 
 
-async def test_two_raised_applies_and_two_components_keep_every_number_a_join_may_be_on(stage):
+async def test_two_raised_applies_keep_the_numbers_of_the_joins_they_started(stage):
     await stage.seed_landed_join("none")
-    await stage.seed_second_component()
     await stage.seed_second_raising_reservation()
     with stage.unrecorded_join(also=(stage.b,)):
-        stats = await stage.tick(*stage.wired, (stage.s2, P1))
-    assert stats["superseded"] == 4
-    await stage.check_kept((stage.va_v, V_VLAN), (stage.va_a2, A2_VLAN), (stage.va_b2, B2_VLAN))
-    assert await stage.va_status(stage.va_c) == "RELEASED"
+        stats = await stage.tick(*stage.wired)
+    assert stats["superseded"] == 2
+    await stage.check_kept((stage.va_v, V_VLAN), (stage.va_b2, B2_VLAN))
+    for va in (stage.va_a2, stage.va_c):
+        assert await stage.va_status(va) == "RELEASED"
