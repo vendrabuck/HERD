@@ -535,6 +535,37 @@ async def test_every_section_lists_its_largest_hours_first(db_session):
     ]
 
 
+async def test_a_suggested_purpose_counts_in_no_confirmed_section(db_session):
+    device = str(uuid.uuid4())
+    await _seed_in_order(
+        db_session, (USER_A, "alice", [device], 3, None), (USER_B, "bob", [device], 1, "qa")
+    )
+    suggested = await db_session.get(Reservation, uuid.UUID(int=1))
+    suggested.purpose_suggestion = {"top_category": "training"}
+    await db_session.commit()
+
+    report = await _report(db_session)
+
+    assert [(b.purpose_category, b.device_hours) for b in report.by_purpose_suggested] == [
+        ("training", 3.0)
+    ]
+    assert [(b.purpose_category, b.device_hours) for b in report.by_purpose] == [("qa", 1.0)]
+    assert [(b.owner_name, b.purpose_category) for b in report.by_user_purpose] == [("bob", "qa")]
+    assert [
+        (str(b.device_id), b.purpose_category, b.device_hours) for b in report.by_device_purpose
+    ] == [(device, "qa", 1.0)]
+
+
+async def test_a_reservation_with_no_device_counts_under_its_purpose_with_no_hours(db_session):
+    await _seed_in_order(db_session, (USER_A, "alice", [], 2, "dev"))
+
+    report = await _report(db_session)
+
+    assert [(b.purpose_category, b.reservations, b.device_hours) for b in report.by_purpose] == [
+        ("dev", 1, 0.0)
+    ]
+
+
 async def test_every_section_gives_hours_to_four_decimals(db_session):
     device, switch = uuid.uuid4(), uuid.uuid4()
     await _seed_in_order(db_session, (USER_A, "alice", [str(device)], 1000 / 3600, "dev"))
