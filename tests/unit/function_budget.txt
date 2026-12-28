@@ -148,6 +148,6 @@ services/reservations/app/services/reservation_service.py::apply_provision_resul
 
 services/reservations/app/services/reservation_service.py::create_reservation 201 43 1c1d9e91
 
-services/reservations/app/services/reservation_service.py::update_reservation 179 44 4f4b3daf
+services/reservations/app/services/reservation_service.py::update_reservation 168 43 fabb4ba5
 
 services/reservations/app/tasks/expiration.py::_run_expiration_cycle 124 16 e8168b4e

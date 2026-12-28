@@ -5275,6 +5275,28 @@ async def _write_prunes_owed_after_edit(
     return discarded_type, discarded_entries
 
 
+def _log_discarded_prune_marker(
+    reservation_id: uuid.UUID, discarded_type: str | None, discarded_entries: int | None
+) -> None:
+    """Log what `_union_prune_marker` discarded of a corrupt stored marker, if anything,
+    once the edit that replaced it stands."""
+    if discarded_type is None:
+        return
+    logger.error(
+        "Reservation %s held a corrupt pending fork-prune marker of type %s; the "
+        "device-set edit kept only its UUID entries and added the removed devices",
+        reservation_id,
+        discarded_type,
+        extra={
+            "action": "pending_prune_corrupt_marker_discarded",
+            "reservation_id": str(reservation_id),
+            "marker_type": discarded_type,
+            # A count for a partly bad list; None when the whole value went.
+            "discarded_entries": discarded_entries,
+        },
+    )
+
+
 async def _commit_reservation_edit(
     db: AsyncSession,
     reservation: Reservation,
@@ -5574,20 +5596,7 @@ async def update_reservation(
         end_time_changed=end_time_changed,
     )
 
-    if discarded_marker_type is not None:
-        logger.error(
-            "Reservation %s held a corrupt pending fork-prune marker of type %s; the "
-            "device-set edit kept only its UUID entries and added the removed devices",
-            reservation.id,
-            discarded_marker_type,
-            extra={
-                "action": "pending_prune_corrupt_marker_discarded",
-                "reservation_id": str(reservation.id),
-                "marker_type": discarded_marker_type,
-                # A count for a partly bad list; None when the whole value went.
-                "discarded_entries": discarded_marker_entries,
-            },
-        )
+    _log_discarded_prune_marker(reservation.id, discarded_marker_type, discarded_marker_entries)
 
     # Inventory follows the committed edit, and only on a row that holds devices
     # (RES-HOLD-1). PENDING_PROVISION is refused above, so that means ACTIVE.
