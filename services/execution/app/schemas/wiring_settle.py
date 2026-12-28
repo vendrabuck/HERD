@@ -21,8 +21,8 @@ REASON_CONTROL_CHARACTER_REFUSAL = "reason must not contain a control character"
 class WiringRowSettleRequest(BaseModel):
     """`reason` is stored on the row and shown to the reservation's owner. `settle_token`
     is the row's own from the wiring status the admin read. `checked_vlan_ids` are the VLAN
-    numbers the admin checked on the switches beside the row's own, JSON integers only; they
-    are read for an L2 row alone."""
+    numbers the admin checked on the switches and confirms, JSON integers only; they are read
+    for an L2 row alone."""
 
     reason: column_text(SETTLE_REASON_MAX_LENGTH)
     settle_token: Annotated[column_text(64), Field(min_length=64)]

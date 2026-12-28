@@ -293,7 +293,7 @@ async def test_the_token_is_a_keyed_digest_of_the_row_s_facts(stage, layer):
 
 
 async def test_two_rows_that_differ_only_in_their_routes_have_different_tokens(stage):
-    """One row read twice, its routes replaced in between: the rest of the answer is equal."""
+    """One row read twice, its routes replaced in between."""
     rid = await stage.layer_row("l3")
     first = (await stage.status_rows())[str(rid)]
     await stage.write("l3", rid, routes=[{"destination": "10.9.0.0/24", "next_hop": "10.0.0.1"}])
@@ -401,6 +401,26 @@ async def test_a_body_outside_the_bounds_is_422(stage, body):
     assert (await stage.read("l2", rid)).status == "FAILED"
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"reason": "r" * 500},
+        {"reason": "a \u202e b"},
+        {"checked_vlan_ids": [1, 4094]},
+        {"checked_vlan_ids": [5] * 100},
+    ],
+    ids=str,
+)
+async def test_a_body_at_its_bounds_is_accepted(stage, body):
+    """The longest reason, a format character, the lowest and highest numbers, and the most
+    numbers, repeated ones included."""
+    await stage.end()
+    rid = await stage.layer_row("l2")
+    resp = await stage.settle("l2", rid, **body)
+    assert resp.status_code == 200, resp.text
+    assert body.get("reason", REASON) in (await stage.read("l2", rid)).last_error
+
+
 async def test_a_token_whose_subject_is_no_user_id_is_401(stage):
     await stage.end()
     rid = await stage.layer_row("l2")
@@ -476,6 +496,24 @@ async def test_an_owed_row_on_a_released_allocation_stops_holding_the_number(sta
     await stage.check(held=False)
 
 
+async def test_the_answer_names_every_confirmed_number_and_where_each_is_defined(stage):
+    """A confirmed number that another row names is listed and kept. `defined_on` holds a
+    switch where the VLAN was there before HERD, which no delete was driven on."""
+    await stage.end()
+    rid = await stage.layer_row("l2")
+    other = await stage.allocation(stage.a, V_VLAN)
+    await stage.layer_row("l2", port=P3, vlan_assignment_id=other)
+    async with stage.sessions() as s:
+        va = await s.get(wiring_settle.VlanAssignment, stage.n1)
+        va.created_switch_ids = [stage.s2]
+        await s.commit()
+    resp = await stage.settle("l2", rid, checked_vlan_ids=[V_VLAN])
+    assert resp.json()["allocations"] == [
+        {"id": str(stage.n1), "vlan_id": VLAN, "released": True, "defined_on": [stage.s1]},
+        {"id": str(other), "vlan_id": V_VLAN, "released": False, "defined_on": [stage.s1]},
+    ]
+
+
 # --- a number a port may be in with no row naming it ---
 
 
@@ -487,6 +525,10 @@ async def _asked_for(stage, rid, *vlans) -> None:
         assert resp.status_code == 409, resp.text
         detail = resp.json()["detail"]
         assert detail["error"] == "vlan_numbers_not_checked"
+        assert detail["message"] == (
+            "Check on the switches that no port of this reservation is in these VLANs, then "
+            "send the numbers in checked_vlan_ids"
+        )
         assert detail["vlan_ids"] == sorted(set(vlans) - set(sent))
         assert await _columns(stage, "l2", rid) == before and stage.driven == []
 
@@ -562,6 +604,17 @@ async def test_a_join_on_its_own_active_number_asks_for_nothing_more(stage):
     await stage.end()
     rid = await stage.layer_row("l2")
     await stage.layer_row("l2", port=P3, intended="ACTIVE")
+    assert (await stage.settle("l2", rid)).status_code == 200
+
+
+async def test_a_row_that_is_not_failed_asks_for_nothing(stage):
+    """Only a FAILED row is a pending join (WIRE-RETRY-29). No writer leaves this ACTIVE row:
+    it is written by hand to show that the row's status is read."""
+    await stage.end()
+    rid = await stage.layer_row("l2")
+    released = await stage.allocation(stage.a, 302, "RELEASED")
+    values = {"status": "ACTIVE", "intended": "ACTIVE", "vlan_assignment_id": released}
+    await stage.layer_row("l2", port=P3, **values)
     assert (await stage.settle("l2", rid)).status_code == 200
 
 

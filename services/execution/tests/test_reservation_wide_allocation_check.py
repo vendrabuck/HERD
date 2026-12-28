@@ -750,6 +750,19 @@ async def test_a_check_limited_to_some_allocations_releases_no_other(limited):
     assert (await _allocations(OTHER))[d].status == "ACTIVE"
 
 
+async def test_a_check_limited_to_no_allocation_releases_none():
+    """An empty `only` is a limit, not the absence of one."""
+    a = await _add_allocation(RES, SEEDED_VLAN, FABRIC_1, [S1])
+    await _freeze()
+    up = _Upstreams()
+    with ExitStack() as stack:
+        up.enter(stack)
+        await nats_consumer._release_reservation_orphaned_allocations(
+            RES_ID, up.reader(), _db_session_factory(), only=set()
+        )
+    assert (await _allocations())[a].status == "ACTIVE"
+
+
 async def test_a_claimed_release_row_holds_nothing_on_a_frozen_reservation():
     """Clause 2 counts a live claim on a FAILED intended-ACTIVE row only. A release
     retry holding its claim on a FAILED intended-RELEASED row of a frozen reservation

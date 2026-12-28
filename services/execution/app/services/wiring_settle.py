@@ -88,8 +88,8 @@ CLAIMED = "Another pass is driving this wiring row; read its status again and re
 CHANGED = "Wiring row changed since it was read; read its status again"
 VLANS_NOT_CHECKED = "vlan_numbers_not_checked"
 VLANS_NOT_CHECKED_MESSAGE = (
-    "A port of this reservation may still be in these VLANs with no wiring row naming them. "
-    "Remove its ports from them on the switches, then send the numbers in checked_vlan_ids"
+    "Check on the switches that no port of this reservation is in these VLANs, then send "
+    "the numbers in checked_vlan_ids"
 )
 
 
@@ -147,7 +147,8 @@ async def require_checked_vlans(db: AsyncSession, row, checked: set[int]) -> set
     A retry drives a join on another allocation than the one its row names when that one is
     not ACTIVE (WIRE-RETRY-8). A number is asked for in three cases:
 
-    - no ACTIVE and no FAILED row names its allocation, which the check would release;
+    - no ACTIVE and no FAILED row names its allocation, which is not the row's own and which
+      the check would release;
     - the row being settled is such a pending join: every ACTIVE number of the reservation;
     - another such pending join is still FAILED: the settled row's own number.
     """

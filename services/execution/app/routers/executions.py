@@ -1222,8 +1222,8 @@ async def settle_wiring_row_by_hand(
 
     Refused with 404 for a row that is not this reservation's on this layer, and with 409
     when the reservation has not ended, when the row is ACTIVE, was RELEASED by anything
-    else, is being driven, or changed since `settle_token` was read, and when VLAN numbers
-    that a port may still be in are missing from `checked_vlan_ids` (the detail names them).
+    else, is being driven, or changed since `settle_token` was read, and when
+    `checked_vlan_ids` lacks a VLAN number this call asks for (the detail names them).
     A refused call writes nothing.
     """
     try:
