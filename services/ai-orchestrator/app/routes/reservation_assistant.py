@@ -734,7 +734,7 @@ async def reservation_assistant_stream(
     db: AsyncSession = Depends(get_db),
     seed_gatherer=Depends(get_reservation_seed_dep),
 ) -> StreamingResponse:
-    """The turn of POST .../assistant, sent as it happens.
+    """Streaming twin of POST .../assistant.
 
     Emits Server-Sent Events: `status` (analyzing / running tools, with an
     `interim` flag telling the client to discard provisional tokens before a
