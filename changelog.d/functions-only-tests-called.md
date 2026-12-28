@@ -1,0 +1,1 @@
+- Build: Four functions that only tests called are gone: `resolve_member` and `user_present_by_email` of auth's LDAP client, with the private halves behind them, and `_parse_supports_dry_run` and `_parse_supports_vrf` of inventory's driver service. A login, a directory sync, and a driver upload run the code they ran before. No route, setting, or stored column changes.

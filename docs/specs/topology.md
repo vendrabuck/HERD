@@ -249,7 +249,8 @@ Every row is guarded by `X-Internal-Token` (TOPO-FORK-1).
 | PUT | `/internal/forks/{reservation_id}/canvas` | `X-Internal-Token` | reservations | `{id, valid, invalid_edges}` | TOPO-FORK-11, TOPO-FVER-3, TOPO-FSTATE-3, TOPO-SHAPE-5, TOPO-SHAPE-8 |
 | POST | `/internal/forks/{reservation_id}/save` | `X-Internal-Token` | reservations | `ForkSaveResponse` | TOPO-FORK-13 to TOPO-FORK-24, TOPO-CLAIM-1 to TOPO-CLAIM-4, TOPO-PCHOICE-1 to TOPO-PCHOICE-5, TOPO-FVER-2, TOPO-MARKER-2, TOPO-FSTATE-4, TOPO-SHAPE-5, TOPO-SHAPE-8, TOPO-SHAPE-11 |
 | POST | `/internal/forks/{reservation_id}/validate` | `X-Internal-Token` | reservations (device-set PATCH of an `ACTIVE` reservation) | `TopologyValidationResponse` | TOPO-FORK-26 |
-| POST | `/internal/forks/{reservation_id}/prune-devices` | `X-Internal-Token` | reservations (device removal) | `{fork_id, version_number, changed, released}` | TOPO-PRUNE-1 to TOPO-PRUNE-4, TOPO-FVER-4, TOPO-SHAPE-8 |
+| POST | `/internal/forks/{reservation_id}/prune-permit` | `X-Internal-Token` | reservations (before each prune, and an edit that adds a device back whose prune is owed) | `{fork_id, permit}` | TOPO-PRUNE-5 |
+| POST | `/internal/forks/{reservation_id}/prune-devices` | `X-Internal-Token` | reservations (device removal) | `{fork_id, version_number, changed, released}` | TOPO-PRUNE-1 to TOPO-PRUNE-5, TOPO-FVER-4, TOPO-SHAPE-8 |
 | POST | `/internal/forks/{reservation_id}/archive` | `X-Internal-Token` | reservations (terminal transitions, sweep) | `{fork_id, reservation_id, status}` or 204 | TOPO-FSTATE-2 |
 
 ## 8. Features
@@ -1366,6 +1367,22 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   with the current version number. \
   Enforced in: `services/cabling/app/services/fork_save_service.py` (`prune_fork_devices`, `ForkPruneResult`) \
   Pinned by: `services/cabling/tests/test_fork_prune.py` (`test_prune_is_idempotent_on_replay`); `services/cabling/tests/test_route_handlers_direct.py` (`test_prune_fork_devices_no_release_no_draft_change_is_a_pure_replay`)
+- **TOPO-PRUNE-5.** A prune names a permit and is carried out only when that permit is the
+  newest given for the fork and nothing has changed the fork since it was given; any other
+  answers 412 and changes nothing (issue #2379). `POST .../prune-permit` gives one, which
+  voids every earlier one; it changes nothing of the fork but its row's `updated_at`,
+  which it moves forward, also past a stored time that is ahead of the clock. The permit
+  is that time and the latest version number. Every write that changes the fork's row moves
+  that time forward too, also one that began before the permit was given, so a void permit
+  never becomes good again. A stored draft, a restore, a save, and a prune therefore void
+  the permit when they change the row or append a version; a draft stored exactly as it
+  was does neither, and the permit stands. Both routes hold the fork's row lock from the
+  read to the commit, so a prune that waited for the row, after its caller gave up for
+  example, is judged by the permit as it stands when it gets the row. No permit is given
+  for a fork that does not exist (404) or is archived (409). A prune that names none is
+  422. Which devices a prune may name is reservations' to judge (RES-FORK-27). \
+  Enforced in: `services/cabling/app/routes/forks.py` (`issue_fork_prune_permit_internal`, `prune_fork_devices_internal`, `PRUNE_PERMIT_VOID`); `services/cabling/app/services/fork_save_service.py` (`issue_fork_prune_permit`, `fork_prune_permit`); `services/cabling/app/models/fork.py` (`ReservationFork`) \
+  Pinned by: `services/cabling/tests/test_fork_prune.py` (`test_a_prune_whose_permit_is_void_changes_nothing`, `test_a_permit_changes_nothing_the_fork_holds_and_is_never_given_twice`, `test_a_permit_stands_when_another_fork_is_written`, `test_a_prune_that_names_no_permit_is_refused`, `test_no_permit_without_the_token_without_a_fork_or_for_an_archived_one`); `services/cabling/tests/test_fork_prune_permit_live_pg.py` (`test_a_prune_that_waited_for_the_row_while_a_newer_permit_was_given_is_refused`, `test_of_many_prunes_that_waited_only_the_newest_permits_is_carried_out`, `test_a_permit_is_good_on_another_connection_until_the_draft_is_stored`, `test_a_draft_that_began_at_a_void_permits_time_does_not_make_it_good_again`, `test_a_write_takes_its_own_time_unless_the_stored_one_is_later`, `test_a_permit_waits_for_a_writer_and_reads_what_it_committed`); `services/cabling/tests/test_forks.py` (`test_fork_mutating_routes_load_the_fork_row_for_update`)
 - **TOPO-LISTF-1.** The active fork listing holds only `ACTIVE` forks, oldest first
   (forks created at the same instant by fork id ascending, issue #1589), with each
   fork's latest version number (0 when none) and `latest_saved_at`, the latest
@@ -2815,16 +2832,16 @@ layer. Many lines between the same two devices draw as one thick line with a cou
   `containedText` of it and broken anywhere (`BREAK_ANYWHERE_CLASS`; CONVENTIONS, Toasts);
   a line's Delete line and Remove controls keep the raw names in their accessible names
   (issue #1854). \
-  Enforced in: `frontend/src/components/topology-editor/wiring/usePortAvailability.ts` (`usePortAvailability`); `frontend/src/components/topology-editor/wiring/portAvailability.ts` (`computeCabledNames`); `frontend/src/components/topology-editor/wiring/PortColumn.tsx` (`CABLED_PORT_TITLE`, `UNCABLED_PORT_TITLE`); `frontend/src/pages/TopologyEditorPage.tsx` (`existingWiredPortIds`); `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Enforced in: `frontend/src/components/topology-editor/wiring/usePortAvailability.ts` (`usePortAvailability`); `frontend/src/components/topology-editor/wiring/portAvailability.ts` (`computeCabledNames`); `frontend/src/components/topology-editor/wiring/PortColumn.tsx` (`CABLED_PORT_TITLE`, `UNCABLED_PORT_TITLE`); `frontend/src/pages/TopologyEditorPage.tsx` (`existingWiredPortIds`); `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
   Pinned by: `frontend/src/test/components/WiringDialog.test.tsx` (`each tag explains itself on hover and to a screen reader: the row's title is its accessible description`, `a cabled port is fully wireable (not blocked): the fabric shape lands portsCabled true`, `existing canvas-wired ports render WIRED and are unavailable, with a distinct tooltip and error (review item 8)`, `clicking a session-wired port a second time shows the session error and does not add another line`, `is contained in the title, the armed hint, and the line-in-session message`, `the line's controls keep the raw name as their accessible name`, `is contained in the already-connected message`, `is contained in the no-longer-available message`); `frontend/src/test/pages/TopologyEditorWiring.test.tsx` (`a port wired to a THIRD device is canvas-wired too, regardless of who the other end is (review round 3 item 5)`)
 - **TOPO-WIRE-4.** While the cabling query loads, ports are inert and confirm is
   disabled. \
-  Enforced in: `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`) \
+  Enforced in: `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`) \
   Pinned by: `frontend/src/test/components/WiringDialog.test.tsx` (`while connections are loading, ports are inert, 1:1 is disabled, and confirm stays disabled`); `frontend/src/test/components/QuickConnectPopover.test.tsx` (`while connections are loading, both selects are disabled and Connect stays disabled`)
 - **TOPO-WIRE-5.** Connect 1:1 in order pairs the free ports each column's filter leaves
   visible, top to bottom, skipping session-wired and canvas-wired ports, and says so when
   nothing can pair. \
-  Enforced in: `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/wiring/filterPorts.ts` (`filterPorts`) \
+  Enforced in: `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/components/topology-editor/wiring/filterPorts.ts` (`filterPorts`) \
   Pinned by: `frontend/src/test/components/WiringDialog.test.tsx` (`connect 1:1 in order pairs free ports top to bottom, skipping session-wired`, `connect 1:1 in order respects each column's active filter (review item 7)`, `connect 1:1 in order shows the blunt error when nothing can pair`, `existing canvas-wired ports are excluded from Connect 1:1 in order`)
 - **TOPO-WIRE-6.** Two or more edges between one unordered device pair render as one
   bundled line with a count; the store keeps every edge, and proposal, previewed, and
@@ -2849,8 +2866,8 @@ layer. Many lines between the same two devices draw as one thick line with a cou
   Enforced in: `frontend/src/components/topology-editor/ElementAttachDialog.tsx` (`ElementAttachDialog`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleElementAttachConfirm`); `frontend/src/stores/topologyStore.ts` (`normalizeElementDirection`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
   Pinned by: `frontend/src/test/components/ElementAttachDialog.test.tsx` (`multi-select: clicking multiple ports selects all of them (not an arm-then-pair single selection)`, `a port already wired on the canvas (existingWiredPortIds) is unavailable`, `Confirm emits every selected port as one attach selection in a single onConfirm call`); `frontend/src/test/pages/TopologyEditorPage.ElementAttachAndDrop.test.tsx` (`confirm adds one attachment edge per selected port, device as source, and clears the pending state`); `frontend/src/test/stores/topologyStore.test.ts` (`addEnrichedEdge normalizes an element-first connection so the device becomes source`); `frontend/src/test/components/ElementAttachDialog.test.tsx` (`the title holds a device name and an element label with a stray U+2069, an open isolate, and a separator, each contained in its <bdi>`)
 
-**Out of scope.** The admin multi-connect dialog, which shares the port primitives but
-creates real cables, is section 8.19. The shared-shell refactor is issue #539.
+**Out of scope.** The admin multi-connect dialog, which shares the port picker but
+creates real cables, is section 8.19.
 
 ### 8.19 The admin cabling page
 
@@ -2861,6 +2878,7 @@ creating them in one batch, or one pair at a time.
 `frontend/src/components/admin/connections/MultiConnectDialog.tsx`,
 `frontend/src/components/admin/connections/bulkStaging.ts`,
 `frontend/src/components/admin/connections/DeviceSearchPicker.tsx`,
+`frontend/src/components/topology-editor/wiring/` (the port picker, shared with 8.18),
 `frontend/src/components/devices/DeviceSearchResults.tsx`; routes
 `POST /connections/bulk`, `POST /connections`, `DELETE /connections/{id}`.
 
@@ -2872,7 +2890,7 @@ creating them in one batch, or one pair at a time.
   <port>` hold each port's name in a `<bdi>` holding `containedText` of it and broken
   anywhere (`BREAK_ANYWHERE_CLASS`; CONVENTIONS, Toasts); a line's control names keep the
   raw names (issue #1854). \
-  Enforced in: `frontend/src/pages/admin/ConnectionsPage.tsx` (`ConnectionsPage`); `frontend/src/components/admin/connections/MultiConnectDialog.tsx` (`MultiConnectDialog`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Enforced in: `frontend/src/pages/admin/ConnectionsPage.tsx` (`ConnectionsPage`); `frontend/src/components/admin/connections/MultiConnectDialog.tsx` (`MultiConnectDialog`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
   Pinned by: `frontend/src/test/pages/ConnectionsPage.test.tsx` (`defaults to the multi-connection dialog`, `the Single toggle switches the create button back to the single-pair modal`); `frontend/src/test/components/MultiConnectDialog.test.tsx` (`is contained in the armed hint, the line-in-session message, and the selected line`, `is contained in the no-longer-available message`)
 - **TOPO-ADMINUI-2.** A port that already has a cable is tagged but stays selectable, and
   a line duplicating an existing connection is flagged but can still be created. \
@@ -3300,12 +3318,6 @@ reservation's fork opens read-only.
   - One that only a version restored in an earlier visit draws, or that a Commit added whose
     save was refused, deleted in that visit, when the page is left before the next Commit: a
     restore does not change the name, and the draft's version does not draw it.
-
-  One device is taken off that nobody took off the canvas: one removed with Edit Resources
-  and added again, when a later Commit saved a version that draws it, the page then stored an
-  edit of that version, and only after that the prune of the first removal, retried by the
-  sweep (RES-FORK-17), took it off the draft. Nothing the page reads tells it from a device
-  deleted in an earlier visit. It is never a dynamic instance, which its first removal destroys.
 
   When the draft's version is needed and cannot be read, nothing
   is sent, and the page says `Could not read the saved version your draft was edited from,
@@ -3801,7 +3813,7 @@ any other (TOPO-SHARE-3).
   ends on one (a `shared` end is not a claim). Execution keeps the backbone itself
   safe: such a port never joins a reservation's VLAN and a cross-connect on it is not
   driven (WIRE-PROT-3, WIRE-PROT-4 in `provisioning-and-wiring.md`). \
-  Enforced in: `frontend/src/components/topology-editor/wiring/portAvailability.ts` (`computeBackboneNames`); `frontend/src/components/topology-editor/wiring/usePortAvailability.ts` (`usePortAvailability`); `frontend/src/components/topology-editor/wiring/PortColumn.tsx` (`BACKBONE_PORT_TITLE`); `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`); `frontend/src/components/topology-editor/ElementAttachDialog.tsx` (`ElementAttachDialog`) \
+  Enforced in: `frontend/src/components/topology-editor/wiring/portAvailability.ts` (`computeBackboneNames`); `frontend/src/components/topology-editor/wiring/usePortAvailability.ts` (`usePortAvailability`); `frontend/src/components/topology-editor/wiring/PortColumn.tsx` (`BACKBONE_PORT_TITLE`); `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`); `frontend/src/components/topology-editor/ElementAttachDialog.tsx` (`ElementAttachDialog`) \
   Pinned by: `frontend/src/test/components/WiringBackbone.test.tsx` (`names only the ports of this device that end a shared connection, both ends of a loopback`, `the wiring dialog tags a shared port backbone and never pairs it, by click, drag, or 1:1`, `the quick connect lists a shared port as backbone, disabled, and never connects it`, `the element attach dialog tags a shared port backbone and never selects it`)
 - **TOPO-PCHOICE-1.** Fork save and activation choose each link's path among the
   shortest paths the cabling graph allows (the port constraints of TOPO-FORK-17 applied,
