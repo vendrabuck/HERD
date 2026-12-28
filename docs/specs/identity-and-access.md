@@ -868,7 +868,7 @@ account automatically.
   email or username; such accounts stay as they are (see the CHANGELOG upgrade note and
   TROUBLESHOOTING). \
   Enforced in: `services/auth/app/services/ldap_service.py` (`_text_value`, `_text_values`, `_first_text_value`, `_REFUSED_CATEGORIES`, `_refused_character`, `_JOINERS`, `EMAIL_MAX_LENGTH`, `USERNAME_MAX_LENGTH`, `_bind_user_sync`, `_resolution_for`, `_fetch_group_sync`, `_paged_user_emails_sync`) \
-  Pinned by: `services/auth/tests/test_ldap_attribute_text.py` (`test_text_value_is_text_or_none`, `test_the_bounds_are_the_columns`, `test_a_value_longer_than_its_column_is_not_text`, `test_ldap3_returns_a_value_that_is_not_utf8_as_bytes`, `test_a_login_whose_only_email_is_not_text_is_refused`, `test_a_login_whose_email_holds_no_usable_text_is_refused`, `test_an_email_longer_than_the_column_is_refused`, `test_two_entries_whose_email_is_a_space_never_share_an_account`, `test_the_first_text_email_is_used`, `test_the_attributes_are_read_only_after_the_user_bind`, `test_the_route_refuses_an_email_that_is_not_text_and_creates_nothing`, `test_the_route_provisions_only_text`, `test_a_member_whose_identity_is_not_text_is_skipped_as_missing`, `test_a_member_with_a_text_value_after_a_binary_one_resolves`, `test_a_group_name_or_member_that_is_not_text_is_left_out`, `test_the_enumeration_leaves_out_what_is_not_text_with_one_line`, `test_a_sync_pass_never_provisions_a_bytes_repr_and_keeps_removals_suppressed`, `test_a_mapping_of_a_group_whose_name_is_not_text_caches_the_dn`); `services/auth/tests/test_ldap_service_live.py` (`test_login_endpoint_binary_email_attribute_is_401`, `test_resolve_member_binary_email_attribute_is_missing_email`, `test_present_emails_leaves_out_a_binary_value`)
+  Pinned by: `services/auth/tests/test_ldap_attribute_text.py` (`test_text_value_is_text_or_none`, `test_the_bounds_are_the_columns`, `test_a_value_longer_than_its_column_is_not_text`, `test_ldap3_returns_a_value_that_is_not_utf8_as_bytes`, `test_a_login_whose_only_email_is_not_text_is_refused`, `test_a_login_whose_email_holds_no_usable_text_is_refused`, `test_an_email_longer_than_the_column_is_refused`, `test_two_entries_whose_email_is_a_space_never_share_an_account`, `test_the_first_text_email_is_used`, `test_the_attributes_are_read_only_after_the_user_bind`, `test_the_route_refuses_an_email_that_is_not_text_and_creates_nothing`, `test_the_route_provisions_only_text`, `test_a_member_whose_identity_is_not_text_is_skipped_as_missing`, `test_a_member_with_a_text_value_after_a_binary_one_resolves`, `test_a_group_name_or_member_that_is_not_text_is_left_out`, `test_the_enumeration_leaves_out_what_is_not_text_with_one_line`, `test_a_sync_pass_never_provisions_a_bytes_repr_and_keeps_removals_suppressed`, `test_a_mapping_of_a_group_whose_name_is_not_text_caches_the_dn`); `services/auth/tests/test_ldap_service_live.py` (`test_login_endpoint_binary_email_attribute_is_401`, `test_resolve_members_binary_email_attribute_is_missing_email`, `test_present_emails_leaves_out_a_binary_value`)
 - **IAM-LDAP-16.** An LDAP login signs in only as the single entry `LDAP_USER_FILTER`
   matches for that name (issue #1447); zero matches and more than one match are both
   refusals that look the same to the client. The login search asks the directory for at
@@ -911,8 +911,8 @@ account automatically.
   `allowed_referral_hosts`; its module docstring lists what it cannot see. An answer
   whose result code is referral is read as the
   directory being unavailable for that operation, whatever entries came with it: a
-  search (the login search, a group fetch, member resolution, the presence probe, and
-  each page of the presence and disabled enumerations), a service-account bind, and a
+  search (the login search, a group fetch, member resolution, and each page of the
+  presence and disabled enumerations), a service-account bind, and a
   StartTLS on either connection raise `LdapUnavailableError` with fixed text (`<operation>:
   the directory answered with a referral, which auth does not follow`, the operation
   being `search`, `paged_search`, `service_bind`, or `start_tls`), never retried on a
@@ -1648,7 +1648,7 @@ removes anyone when the directory could not be read completely.
   (a value of the group's member attribute that is not text, recorded with the
   `member_dn` `(a member value that is not text)`, never the value). \
   Enforced in: `services/auth/app/services/ldap_service.py` (`_resolution_for`); `services/auth/app/services/ldap_sync_service.py` (`_reconcile_mapping`) \
-  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_member_skip_reasons_counted_without_failing_group`); `services/auth/tests/test_ldap_service_live.py` (`test_resolve_member_skip_reasons`)
+  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_member_skip_reasons_counted_without_failing_group`); `services/auth/tests/test_ldap_service_live.py` (`test_resolve_members_skip_reasons`)
 - **IAM-SYNC-5.** When any member of a group skipped as `missing_email`,
   `missing_username`, or `not_text`, no member is removed from that group this pass
   (recorded as `suppressed_removals` when removals were due); a `not_found` skip never

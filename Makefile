@@ -2012,9 +2012,9 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
 	[ "$$sig" = 0 ]
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (eighty-one today,
-# in auth, common, cabling, execution, reservations, inventory, secrets, integration,
-# notifications, and user-profile), each run from its own service directory. They prove what the
+# Postgres-live suites: every services/*/tests/*_live_pg.py (in auth, common, cabling,
+# execution, reservations, inventory, secrets, integration, notifications, and
+# user-profile), each run from its own service directory. They prove what the
 # SQLite engine every unit suite uses cannot: advisory locks, row locks and SKIP
 # LOCKED, native enum and uuid columns, collation, VARCHAR width. It began (issue #572) as the ADR 0011
 # sync surface, where the advisory-lock SQL and _SyncSlot's cross-replica
@@ -2186,6 +2186,8 @@ _gate-pg-live-tests:
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_fork_lines_live_pg.py -v -p no:randomly) && \
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_fork_prune_permit_live_pg.py -v -p no:randomly) && \
+	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_l3_route_key_width_live_pg.py -v -p no:randomly) && \
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_topology_list_order_live_pg.py -v -p no:randomly) && \
@@ -2283,6 +2285,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_sweep_claim_cancel_race_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_pending_fork_prune_live_pg.py -v -p no:randomly) && \
+	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_prune_spares_booked_devices_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_purpose_suggestion_reset_live_pg.py -v -p no:randomly) && \
 	(cd services/reservations && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \

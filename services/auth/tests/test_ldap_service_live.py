@@ -494,16 +494,12 @@ _SYNC_CLIENT_CALLS = [
         id="fetch_group",
     ),
     pytest.param(
-        lambda: ldap_service.resolve_member(f"uid=user1,{PEOPLE_DN}"),
-        id="resolve_member",
-    ),
-    pytest.param(
         lambda: ldap_service.resolve_members([f"uid=user1,{PEOPLE_DN}"]),
         id="resolve_members",
     ),
     pytest.param(
-        lambda: ldap_service.user_present_by_email("user1@company.local"),
-        id="user_present_by_email",
+        lambda: ldap_service.present_emails(),
+        id="present_emails",
     ),
 ]
 
@@ -543,8 +539,8 @@ async def test_fetch_group_unreachable_server_raises(monkeypatch, ldap_settings)
 
 
 @pytest.mark.asyncio
-async def test_resolve_member_returns_identity(ldap_settings):
-    resolution = await ldap_service.resolve_member(f"uid=user1,{PEOPLE_DN}")
+async def test_resolve_members_returns_identity(ldap_settings):
+    (resolution,) = await ldap_service.resolve_members([f"uid=user1,{PEOPLE_DN}"])
     assert resolution.skip_reason is None
     assert resolution.identity is not None
     assert resolution.identity.email == "user1@company.local"
@@ -560,11 +556,11 @@ async def test_resolve_member_returns_identity(ldap_settings):
         pytest.param("cn=nouid1", ldap_service.MEMBER_SKIP_MISSING_USERNAME, id="no-username"),
     ],
 )
-async def test_resolve_member_skip_reasons(ldap_settings, member_rdn, expected_reason):
+async def test_resolve_members_skip_reasons(ldap_settings, member_rdn, expected_reason):
     # ghost1 is listed as a herd-stale member with no entry: the directory
     # answers noSuchObject, which is proof, not an error. The attribute
     # cases are entries that exist but lack what JIT provisioning needs.
-    resolution = await ldap_service.resolve_member(f"{member_rdn},{PEOPLE_DN}")
+    (resolution,) = await ldap_service.resolve_members([f"{member_rdn},{PEOPLE_DN}"])
     assert resolution.identity is None
     assert resolution.skip_reason == expected_reason
 
@@ -587,31 +583,14 @@ async def test_resolve_members_batch_over_one_connection(ldap_settings):
 
 
 @pytest.mark.asyncio
-async def test_user_present_by_email_found(ldap_settings):
-    assert await ldap_service.user_present_by_email("user1@company.local") is True
-
-
-@pytest.mark.asyncio
-async def test_user_present_by_email_proven_absent(ldap_settings):
-    assert await ldap_service.user_present_by_email("ghost1@company.local") is False
-
-
-@pytest.mark.asyncio
-async def test_user_present_by_email_escapes_filter_metacharacters(ldap_settings):
-    # Unescaped, the wildcard would match every seeded user and "prove"
-    # presence for an email that belongs to no one.
-    assert await ldap_service.user_present_by_email("user*@company.local") is False
-
-
-@pytest.mark.asyncio
-async def test_user_present_by_email_bad_base_dn_raises_not_absent(monkeypatch, ldap_settings):
+async def test_present_emails_bad_base_dn_raises_not_absent(monkeypatch, ldap_settings):
     # The asymmetry pin: a base-scope lookup on a missing DN is proof for
-    # fetch_group/resolve_member, but a presence search under a missing BASE
-    # proves nothing about the user. Reporting False here is exactly the
+    # fetch_group/resolve_members, but an enumeration under a missing BASE
+    # proves nothing about any user. An empty set here is exactly the
     # misread that would let a misconfigured base DN mass-deactivate.
     monkeypatch.setattr(settings, "ldap_user_base_dn", f"ou=nowhere,{BASE_DN}", raising=False)
     with pytest.raises(ldap_service.LdapUnavailableError):
-        await ldap_service.user_present_by_email("user1@company.local")
+        await ldap_service.present_emails()
 
 
 # ---------------------------------------------------------------------------
@@ -1163,11 +1142,11 @@ async def test_login_endpoint_binary_email_attribute_is_401(
 
 
 @pytest.mark.asyncio
-async def test_resolve_member_binary_email_attribute_is_missing_email(
+async def test_resolve_members_binary_email_attribute_is_missing_email(
     monkeypatch, ldap_settings, binary_person
 ):
     monkeypatch.setattr(settings, "ldap_email_attribute", "jpegPhoto", raising=False)
-    resolution = await ldap_service.resolve_member(binary_person)
+    (resolution,) = await ldap_service.resolve_members([binary_person])
     assert resolution == ldap_service.LdapMemberResolution(
         None, ldap_service.MEMBER_SKIP_MISSING_EMAIL
     )
