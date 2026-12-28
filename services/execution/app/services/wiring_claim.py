@@ -113,6 +113,9 @@ logger = logging.getLogger(__name__)
 # Driver actions one L1 or L2 row's drive makes: the per-switch login, the row's own
 # op, and the per-switch logout. The default claim budget is sized for this many.
 ROW_DRIVER_ACTIONS = 3
+# Of those, the login and the logout, which run before the row's claim and after the
+# write that ends it.
+_SWITCH_SESSION_ACTIONS = 2
 
 # Issue #1482: an ALLOWANCE, not a measured bound, added per driver action to an L3
 # pin's claim budget only, for the time each action spends outside its sandbox
@@ -199,11 +202,18 @@ def claim_budget(driver_actions: int = ROW_DRIVER_ACTIONS) -> timedelta:
     reclaimable at that instant (`unclaimed` is `claimed_until <= now`). The sum is
     exact, in whole milliseconds, so no float error decides which minute that is. For
     one row (three actions) at any whole-second timeout the sum is never a whole number
-    of minutes (it ends in .8 seconds), so this budget is the plain round-up it always
+    of minutes (it ends in .8 seconds), so the sum's round-up is the plain one it always
     was.
 
+    A result is tried for up to `execution_service.RESULT_WRITE_WINDOW_SECONDS` (60s,
+    CFG-EXEC-25) after its call, and the row stays claimed meanwhile. The sum has room
+    for that in the login and logout it charges, unless the driver timeout is short, so
+    the bound is never less than what the row is held for: every action but those two,
+    each with its result's window. That is the larger of the two up to a timeout of 6s
+    for one row and of 14s for an L2 add, with the install flag off; with it on, never.
+
     Time outside the sum, which this budget does not count: each action's time
-    outside its sandbox timers (the execution-run writes, the worker thread hop, the
+    outside its sandbox timers (the run's insert, the worker thread hop, the
     sandbox's temp-file I/O, the child's fork and exec, the kill and reap after a
     timeout, and with the flag on the same steps of the install child and its worker
     thread hop), covered only by the rounding's slack. Before issue #1495 the install
@@ -222,7 +232,11 @@ def claim_budget(driver_actions: int = ROW_DRIVER_ACTIONS) -> timedelta:
     A deployment that raises `execution_timeout_seconds` gets a proportionally
     longer budget for free, which is the point of deriving it rather than pinning it.
     """
-    return _next_whole_minute_after(_worst_case_ms(driver_actions))
+    from app.services.execution_service import RESULT_WRITE_WINDOW_SECONDS
+
+    held_actions = driver_actions - _SWITCH_SESSION_ACTIONS
+    held_ms = _worst_case_ms(held_actions, RESULT_WRITE_WINDOW_SECONDS * 1000)
+    return _next_whole_minute_after(max(_worst_case_ms(driver_actions), held_ms))
 
 
 def l3_pin_claim_budget(route_operations: int) -> timedelta:
@@ -247,6 +261,10 @@ def l3_pin_claim_budget(route_operations: int) -> timedelta:
     `ALLOW_DRIVER_PIP_INSTALL` on, each action's sum includes its one dependency
     install (`install_ms_per_action`, issue #1495), and the time the install child
     spends outside its own timer is part of what the allowance covers.
+
+    The window a run's result is tried for (CFG-EXEC-25) is not in the sum: a drive that
+    comes within about a minute of this budget outlasts it when one result is tried for
+    to the end.
 
     No cap, deliberately: a cap below the worst-case drive would let a second pass
     claim the pin while this one is still inside the driver, which is the double
