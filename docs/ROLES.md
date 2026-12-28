@@ -155,6 +155,7 @@ The `admin` role is granted by the superadmin. An admin has all user capabilitie
 - Manually execute driver actions (`POST /api/execution/execute`)
 - Retry failed execution runs (`POST /api/execution/runs/{id}/retry`)
 - Re-drive the pinned release wiring rows of an ended reservation (`POST /api/execution/reservations/{id}/wiring/redrive-pinned-releases`, issue #1199)
+- Settle by hand a failed wiring row of an ended reservation that HERD drives no more (`POST /api/execution/reservations/{id}/wiring/{layer}/{row_id}/settle`), after checking the switch
 - Edit, cancel, and release any user's reservation, in the statuses its owner may: its devices, end time, and purpose text (`PATCH /api/reservations/{id}`), its topology fork (the `/fork` routes, from the editor's Edit topology), wiring retry, cancel, and early release (issue #2164). The reservation stays its owner's: the row's `modified_by` names the admin, and the owner is notified as for their own change. A device added to another user's reservation must be one that user can see; an owner who is an admin or superadmin sees every device (RES-PATCH-7). The long-running declaration and the AI Assistant stay the owner's alone, and `GET /api/reservations/{id}` still answers only the owner; the page reads another user's reservation for an admin through the all-reservations list with the exact `id` filter.
 - List all registered user accounts (`GET /api/auth/users`), edit any account's profile, and activate or deactivate an account
 
@@ -1768,7 +1769,7 @@ and `exclude_initiator` (each repeatable; what started the run, one of `user`,
 50, at most 500).
 
 The web UI has no page for this list, for the run detail, or for the manual execute, the
-run retry, and the re-drive below; they are API only.
+run retry, and the re-drive and settle below; they are API only.
 
 Auth: admin or superadmin can list with any combination of filters (including
 the unscoped form with no `reservation_id`). Non-admin callers must supply a
@@ -1849,6 +1850,22 @@ Authorization: Bearer <admin-token>
 ```
 
 For a reservation that has ended (its wiring frozen), drives once each FAILED release row (a disconnect, a VLAN leave, or a route removal) whose reason pins a broken driver package, a missing template of the row's own switch, or a switch whose stored field data inventory withheld in part, rows no retry channel drives (issue #1199). Answers 200 with `{reservation_id, results}`, each result carrying the row's identity and an `outcome` of `released`, `superseded`, `still_failed`, or `in_progress`, and an empty list when no row qualifies; 409 when the reservation's wiring is not frozen; 503 when an inventory read fails; 401 without a token and 403 for a user. Two calls at once never drive one row twice: the second reports it `in_progress`.
+
+### Settle a wiring row by hand
+
+```
+POST /api/execution/reservations/{reservation_id}/wiring/{layer}/{row_id}/settle
+Authorization: Bearer <admin-token>
+Content-Type: application/json
+
+{
+  "reason": "port 0/0/1 is out of VLAN 300, checked on the console",
+  "settle_token": "<the row's settle_token from GET /api/reservations/{id}/wiring-status>",
+  "checked_vlan_ids": []
+}
+```
+
+For a reservation that has ended, marks one FAILED row (`layer` is `l1`, `l2`, or `l3`) RELEASED with the reason and the admin's user id, which the reservation's owner can read (issues #2177 and #2191). HERD drives no removal for the row: check the switch first. On L2 the VLAN allocation is then released when no other row names it. Answers 200 with `outcome` `settled`, or `already_settled` for a row this call settled before, on which it only runs the allocation check again; 404 for a row that is not the reservation's on that layer; 409 when the reservation has not ended, the row is ACTIVE, was RELEASED by anything else, is being driven, or changed since it was read, or when a VLAN number must be confirmed in `checked_vlan_ids` first (`vlan_numbers_not_checked`, with the numbers); 401 without a token and 403 for a user. The steps are in [OPERATIONS.md](OPERATIONS.md), "Settling a wiring row by hand".
 
 ### Trigger device status check (internal)
 
@@ -2495,6 +2512,7 @@ Every route of every service is in the table, with three exceptions: the per-ser
 | `/api/execution/execute` | POST | yes (`configure` only, with device `manage` grant) | yes | yes |
 | `/api/execution/runs/{id}/retry` | POST | | yes | yes |
 | `/api/execution/reservations/{id}/wiring/redrive-pinned-releases` | POST | | yes | yes |
+| `/api/execution/reservations/{id}/wiring/{layer}/{row_id}/settle` | POST | | yes | yes |
 | `/api/execution/execute/internal` | POST | internal | internal | internal |
 | `/api/execution/device-check` | POST | internal | internal | internal |
 | `/api/execution/internal/wiring/unreleased-ports` | POST | internal | internal | internal |
@@ -2719,8 +2737,8 @@ The web UI offers a control the API then refuses:
 The API offers something the web UI has no control for:
 
 - activating and deactivating an account, and the three single sign-on recovery routes;
-- the execution run list and detail, the manual execute, the run retry, and the re-drive of
-  pinned releases;
+- the execution run list and detail, the manual execute, the run retry, the re-drive of
+  pinned releases, and the settle of a wiring row by hand;
 - revealing a secret's value;
 - the ACL permission checks and the list of resources a grant opens;
 - creating a topology template from a canvas, and changing one (the UI saves a topology as

@@ -13,7 +13,7 @@ Flow (when settings.auth_method == "ldap"):
 
 Beyond login binds, this module is the directory client for the ADR 0011
 group sync (docs/design/0011-ldap-group-sync.md): group entry fetch, member
-DN resolution, and the email-keyed user presence search. Every caller needs
+DN resolution, and the email enumerations of the sweep. Every caller needs
 to distinguish "the directory answered" from "the directory could not be
 asked" (proves nothing), so every client function raises LdapUnavailableError
 on the latter. The login path (bind_user) does too since issue #1403: None is
@@ -876,14 +876,14 @@ def _search_user(username: str) -> tuple[str, dict[str, list]] | None:
     misconfigured base DN, a referral, which is never followed, busy, access
     denied); or it returned one entry and ended with any result code but success
     or sizeLimitExceeded (a time limit, say): the search stopped before it
-    finished, so it does not prove the entry is the only match. Like the presence
-    probe, a failed search under the configured base proves nothing about the
-    user. The search_filter is built by render_user_filter with the escaped
-    username to prevent filter injection; a template user_filter_problem refuses
-    raises LdapUnavailableError before any connection (_bind_user_sync refuses
-    one first, so this is the backstop; the verdict is memoized, so asking twice
-    costs nothing). This function is always synchronous (blocking ldap3 calls);
-    callers use anyio.to_thread to dispatch it.
+    finished, so it does not prove the entry is the only match. A failed search
+    under the configured base proves nothing about the user. The search_filter is
+    built by render_user_filter with the escaped username to prevent filter
+    injection; a template user_filter_problem refuses raises LdapUnavailableError
+    before any connection (_bind_user_sync refuses one first, so this is the
+    backstop; the verdict is memoized, so asking twice costs nothing). This
+    function is always synchronous (blocking ldap3 calls); callers use
+    anyio.to_thread to dispatch it.
     """
     problem = user_filter_problem(settings.ldap_user_filter)
     if problem is not None:
@@ -1158,8 +1158,9 @@ async def bind_user(username: str, password: str) -> LdapIdentity | None:
 _DN_PROVEN_ABSENT_CODES = frozenset(
     {RESULT_SUCCESS, RESULT_NO_SUCH_OBJECT, RESULT_INVALID_DN_SYNTAX}
 )
-# For the presence probe, ONLY a plain success with zero entries is proof;
-# see _user_present_by_email_sync for why noSuchObject must raise there.
+# For a search under ldap_user_base_dn, ONLY a plain success with zero entries
+# is proof: even noSuchObject must raise there, because a missing or
+# misconfigured base DN proves nothing about the user being searched for.
 _PRESENCE_PROVEN_ABSENT_CODES = frozenset({RESULT_SUCCESS})
 
 
@@ -1216,10 +1217,10 @@ def _base_entry(conn: Connection, dn: str, attributes: list[str]):
     request; server-side invalidDNSyntax is kept in the benign set as the
     belt for DNs that pass the client parser), an empty success, or
     noSuchObject. Raises LdapUnavailableError on any other outcome: an
-    errored search proves nothing. The presence probe deliberately does NOT
-    get this treatment; its base DN comes from configuration, and a
-    misconfiguration there proves nothing about the user (see
-    _user_present_by_email_sync).
+    errored search proves nothing. A search under ldap_user_base_dn
+    deliberately does NOT get this treatment; that base DN comes from
+    configuration, and a misconfiguration there proves nothing about the user
+    (see _PRESENCE_PROVEN_ABSENT_CODES).
     """
     try:
         safe_dn(dn)
@@ -1537,41 +1538,12 @@ def _resolution_for(conn: Connection, member_dn: str) -> LdapMemberResolution:
     return LdapMemberResolution(LdapIdentity(username=username, email=email, dn=entry.entry_dn))
 
 
-def _resolve_member_sync(member_dn: str) -> LdapMemberResolution:
-    with _service_connection(require_service_account=True) as conn:
-        return _resolution_for(conn, member_dn)
-
-
 def _resolve_members_sync(
     member_dns: tuple[str, ...], holder: "RunConnection | None" = None
 ) -> list[LdapMemberResolution]:
     return _call_with_connection(
         lambda conn: [_resolution_for(conn, dn) for dn in member_dns], holder
     )
-
-
-def _user_present_by_email_sync(email: str, holder: "RunConnection | None" = None) -> bool:
-    """SUBTREE-search ldap_user_base_dn for the email; True iff an entry matched.
-
-    Asymmetric with _base_entry on purpose: here even noSuchObject raises,
-    because a missing or misconfigured user_base_dn proves nothing about the
-    user being searched for, and the deactivation sweep may only act on
-    proven absence.
-    """
-
-    def _do(conn: Connection) -> bool:
-        safe_email = escape_filter_chars(email)
-        return _checked_search(
-            conn,
-            search_base=settings.ldap_user_base_dn,
-            search_filter=f"({settings.ldap_email_attribute}={safe_email})",
-            search_scope=SUBTREE,
-            attributes=[settings.ldap_email_attribute],
-            proven_absent_codes=_PRESENCE_PROVEN_ABSENT_CODES,
-            description=f"presence search for {email}",
-        )
-
-    return _call_with_connection(_do, holder)
 
 
 async def fetch_group(
@@ -1591,22 +1563,6 @@ async def fetch_group(
     return await anyio.to_thread.run_sync(_fetch_group_sync, group_dn, run_holder)
 
 
-async def resolve_member(member_dn: str) -> LdapMemberResolution:
-    """Resolve one group-member DN to the (email, username) JIT provisioning trusts.
-
-    For a single DN (the phase 2 mapping-validation path). Reconcile passes
-    over a whole membership should use resolve_members, which shares one
-    connection. Resolution is a base search on the DN itself, anywhere in
-    the tree; the login path and the presence probe are scoped to
-    ldap_user_base_dn, so a member outside that base resolves here but
-    cannot log in and is invisible to user_present_by_email (the ADR's
-    group-presence credit is what keeps such users from being swept). Never
-    shares a run_connection() holder: this is the single-DN validation path,
-    outside any reconciler run.
-    """
-    return await anyio.to_thread.run_sync(_resolve_member_sync, member_dn)
-
-
 async def resolve_members(
     member_dns: Sequence[str], *, run_holder: "RunConnection | None" = None
 ) -> list[LdapMemberResolution]:
@@ -1619,31 +1575,23 @@ async def resolve_members(
     discards the partial result, which is exactly ADR 0011's
     any-error-skips-the-group rule: the reconciler must not apply a
     half-resolved desired set.
+
+    Resolution is a base search on each DN itself, anywhere in the tree; the
+    login path and the presence enumeration are scoped to ldap_user_base_dn,
+    so a member outside that base resolves here but cannot log in and is not
+    enumerated (the ADR's group-presence credit is what keeps such users from
+    being swept).
     """
     return await anyio.to_thread.run_sync(_resolve_members_sync, tuple(member_dns), run_holder)
 
 
-async def user_present_by_email(email: str, *, run_holder: "RunConnection | None" = None) -> bool:
-    """Email-keyed presence probe; errors raise (never absence).
-
-    Resolved 2026-08-12: the deactivation sweep answers presence via ONE
-    paged enumeration under ldap_user_base_dn (present_emails, below), not
-    per-user calls to this probe. This function's remaining sweep role is
-    the disabled-account check, which needs a variant that conjoins
-    ldap_disabled_filter into the search filter; disabled_emails is that
-    variant, built as a paged enumeration alongside it, since this filter is
-    presence-only.
-    """
-    return await anyio.to_thread.run_sync(_user_present_by_email_sync, email, run_holder)
-
-
 # ---------------------------------------------------------------------------
 # ADR 0011 phase 4: paged presence enumeration. present_emails/disabled_emails
-# replace a per-user presence probe for the deactivation sweep's main pass: a
-# single paged SUBTREE search under ldap_user_base_dn scales with directory
-# size instead of user count, and (the load-bearing rule) a failed or
-# truncated page raises LdapUnavailableError rather than returning whatever
-# was collected so far. A partial enumeration must never be read as a
+# answer presence for the deactivation sweep's main pass with a single paged
+# SUBTREE search under ldap_user_base_dn, never one search per user: it scales
+# with directory size instead of user count, and (the load-bearing rule) a
+# failed or truncated page raises LdapUnavailableError rather than returning
+# whatever was collected so far. A partial enumeration must never be read as a
 # complete one: the sweep would otherwise deactivate everyone the outage
 # happened to cut off before.
 # ---------------------------------------------------------------------------

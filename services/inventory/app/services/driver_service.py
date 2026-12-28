@@ -178,27 +178,6 @@ def _parse_driver_metadata(filename: str, file_data: bytes) -> dict:
     return meta
 
 
-def _parse_supports_dry_run(filename: str, file_data: bytes) -> bool:
-    """The package's `supports_dry_run` claim, False unless explicitly declared.
-
-    Only drivers that declare `supports_dry_run: true` are eligible for dry-run
-    scheduling.
-    """
-    return bool(_parse_driver_metadata(filename, file_data).get("supports_dry_run", False))
-
-
-def _parse_supports_vrf(filename: str, file_data: bytes) -> bool:
-    """The package's `supports_vrf` claim, False unless explicitly declared.
-
-    ADR 0014 addendum X-G (issue #755): a Layer 3 driver that declares this
-    accepts the `virtual_router` keyword on configure_route/remove_route.
-    Execution passes the keyword ONLY to a declaring driver: every shipped L3
-    signature ends in `**_`, so a non-declaring driver would swallow it in
-    silence, install the route in the default table, and report success.
-    """
-    return bool(_parse_driver_metadata(filename, file_data).get("supports_vrf", False))
-
-
 def _inspect_package(filename: str, file_data: bytes) -> tuple[str, dict]:
     """Hash an uploaded package and read its driver_metadata.json, in one blocking call.
 

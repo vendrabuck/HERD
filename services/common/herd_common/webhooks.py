@@ -9,6 +9,9 @@ Factored into herd_common so the integration service (outbound registered
 webhooks, issue #33) and the notifications service (instance-level webhook
 channel) sign identically. The signature is over the raw bytes that go over the
 wire, so the caller must serialize once and sign and send the same bytes.
+
+Execution's settle token (WIRE-RETRY-28) is the same digest, under AUTH_SECRET_KEY and with
+a label of its own first in the message.
 """
 
 import hashlib

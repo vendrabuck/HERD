@@ -75,7 +75,8 @@ that is RELEASED while the device disagrees (a frozen release that drove a stale
 issue #1481), a VLAN definition left on a switch under a RELEASED allocation
 (`defined_switch_ids`; a superseded delete keeps that list by design), and a reservation
 whose terminal event never froze its wiring. There is no acknowledgement: while the
-rows stay as they are, the same line comes back once every FROZEN_UNSETTLED_REPEAT.
+rows stay as they are, the same line comes back once every FROZEN_UNSETTLED_REPEAT. A row
+no pass will settle leaves the count when an admin settles it by hand (wiring_settle).
 """
 
 from __future__ import annotations

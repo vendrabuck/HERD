@@ -357,8 +357,9 @@ def named_by_a_failed_membership():
     on a live reservation, a fork save that keeps or puts back the port, which drives its
     join whatever the row's attempts or reason. A pending join left on an ended
     reservation, one with a pinned reason or one another pass was still driving while the
-    teardown ran (WIRE-TEARDOWN-6), is driven by no channel of HERD, and its allocation
-    stays ACTIVE for good.
+    teardown ran (WIRE-TEARDOWN-6), is driven by no channel of HERD, and neither is a
+    removal owed on a switch inventory no longer has: the allocation stays ACTIVE until an
+    admin settles the row by hand (wiring_settle, WIRE-RETRY-27).
 
     An EXISTS, two-valued for every row.
     """
