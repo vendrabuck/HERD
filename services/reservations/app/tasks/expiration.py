@@ -1050,8 +1050,14 @@ async def _run_pending_prune_reconcile() -> None:
     retries up to _PENDING_PRUNE_BATCH marked reservations with ONE attempt each (the
     PATCH fast path already ran the backoff; a persistent outage retries next tick,
     the same forever-until-converged posture as the wiring heal). The prune replay is
-    idempotent, and success clears exactly the retried ids from the marker
+    idempotent, and success clears exactly what the attempt settled from the marker
     (set-difference under a row lock, so ids a concurrent PATCH unioned in survive).
+
+    An attempt leaves out every device that another attempt settled since the marker was
+    read here, and every one the reservation holds when it judges them, under the row
+    lock; cabling refuses a prune that an edit outran. So a device added again is never
+    pruned (RES-FORK-27, issue #2379); `_prune_removed_devices_from_fork` holds the order
+    of the steps.
 
     A reservation that went terminal meanwhile drops its marker without a prune:
     terminal teardown releases its wiring from execution's intended ledgers and the
@@ -1062,7 +1068,8 @@ async def _run_pending_prune_reconcile() -> None:
     A selected marker with nothing actionable (not a non-empty list) is healed to SQL
     NULL in any status, under its row lock, before the status branch (issue #1522).
 
-    Every selected row is stamped with this tick's time before anything else is done
+    Every selected row is stamped with this tick's time (unless its stamp is not earlier
+    already) before anything else is done
     with it (issue #1528), whichever branch follows: the attempt (which then fails,
     raises, or converges), the heal, the terminal clear, or the bad-entry clear. So the
     next tick's batch starts with the rows this one did not take, and a row whose

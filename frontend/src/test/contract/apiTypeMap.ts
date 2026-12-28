@@ -417,6 +417,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "cabling.ForkByDeviceResponse",
       "cabling.ForkCreateResponse",
       "cabling.ForkDevicesBatchResponse",
+      "cabling.ForkPrunePermitResponse",
       "cabling.ForkPruneResponse",
       "cabling.ProtectedPortsEntry",
       "cabling.ProtectedPortsResponse",
