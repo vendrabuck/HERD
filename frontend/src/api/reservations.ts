@@ -1167,7 +1167,7 @@ export async function retryReservationWiring(
 /**
  * The Wiring tab's rows. With a `poll` context it refreshes while
  * `wiringInFlightSince` says work is in flight (issue #1331): the reservation
- * itself is in flight, a row has a status outside
+ * itself is in flight, a row is `in_progress` or has a status outside
  * `WIRING_ROW_STATUSES_AT_REST`, or a saved fork version is newer than the one
  * execution last applied; every `STATUS_POLL_INTERVAL_MS`, and every
  * `STATUS_POLL_SLOW_INTERVAL_MS` once all of it is older than

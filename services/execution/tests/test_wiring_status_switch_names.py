@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -31,6 +32,7 @@ from app.services import device_names
 from app.services.device_names import fetch_device_names
 from herd_common.internal_client import internal_client_lifespan
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 test_engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
@@ -376,6 +378,7 @@ async def test_the_row_shape_is_the_old_shape_plus_switch_name(client, real_name
             "attempts",
             "last_error",
             "retryable",
+            "in_progress",
             "created_at",
             "released_at",
         }
@@ -482,3 +485,30 @@ async def test_the_name_read_runs_with_no_database_transaction_open(client, monk
     assert (body["last_applied_fork_version"], body["frozen"]) == (7, True)
     assert [c["switch_name"] for c in body["connections"]] == [NAME_A] * 3
     assert {c["layer"] for c in body["connections"]} == {"l1", "l2", "l3"}
+
+
+@pytest.mark.parametrize(
+    ("intended", "claim_minutes", "in_progress"),
+    [("ACTIVE", 5, True), ("ACTIVE", -5, False), ("ACTIVE", None, False), ("RELEASED", 5, False)],
+    ids=["started", "claim_ended", "failed", "being_removed"],
+)
+async def test_an_l2_row_is_in_progress_while_its_join_is_being_driven(
+    client, real_names, intended, claim_minutes, in_progress
+):
+    """WIRE-STATUS-1: the row names the VLAN the port is joining, and reads as in progress
+    until the result is recorded or the claim has ended. Rows of other layers never do."""
+    await _seed_three_layers(SWITCH_A)
+    async with TestSessionLocal() as s:
+        row = await s.scalar(select(L2PortAssignment))
+        row.intended = intended
+        if claim_minutes is not None:
+            row.claimed_until = datetime.now(timezone.utc) + timedelta(minutes=claim_minutes)
+        await s.commit()
+    async with Inventory({SWITCH_A: NAME_A}).lifespan():
+        rows = (await _read_status(client)).json()["connections"]
+    assert {r["layer"]: r["in_progress"] for r in rows} == {
+        "l1": False,
+        "l2": in_progress,
+        "l3": False,
+    }
+    assert [r["vlan"] for r in rows if r["layer"] == "l2"] == [1952]

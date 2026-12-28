@@ -58,7 +58,7 @@ from app.services.l1_assignment_service import (
     all_assignments_for_reservation,
     get_wiring_state,
 )
-from app.services.l2_membership_service import all_memberships_for_reservation
+from app.services.l2_membership_service import all_memberships_for_reservation, is_started_join
 from app.services.nats_consumer import WIRING_SYSTEM_USER
 from app.services.route_service import all_route_assignments_for_reservation
 from app.services.unreleased_ports import unreleased_port_holds
@@ -781,6 +781,10 @@ class WiringConnectionStatus(BaseModel):
     to connect) from a FAILED teardown (still needs to disconnect) instead of the
     row's status alone, which is FAILED either way.
 
+    `in_progress` (additive field) is true while a pass is joining the row's port to its VLAN
+    (an L2 row FAILED intended ACTIVE under a live claim, WIRE-L2-9): the switch was asked, or
+    is about to be, and the result is not recorded yet, so the row has not failed.
+
     `switch_name` (issue #2139; additive field) is the name of the switch the row is
     on, read from inventory once per status read (`device_names.fetch_device_names`),
     so a person reads the unit's name instead of its id. It is null when the name
@@ -809,6 +813,7 @@ class WiringConnectionStatus(BaseModel):
     attempts: int
     last_error: str | None = None
     retryable: bool
+    in_progress: bool = False
     created_at: datetime | None = None
     released_at: datetime | None = None
 
@@ -933,6 +938,7 @@ async def internal_wiring_status(
             port=row.port,
             vlan_assignment_id=row.vlan_assignment_id,
             vlan=vlan_by_va.get(row.vlan_assignment_id),
+            in_progress=is_started_join(row),
             status=row.status,
             intended=row.intended,
             attempts=row.attempts,

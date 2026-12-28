@@ -726,4 +726,41 @@ describe("ReservationWiringTab switch names", () => {
     expect(container.textContent).not.toContain(cableId.slice(0, 8));
     expect(container.textContent).not.toMatch(/cable/i);
   });
+
+  describe("a port that is being joined", () => {
+    const joining = (overrides: Partial<WiringConnectionStatus> = {}) =>
+      l2Conn({
+        status: "FAILED",
+        intended: "ACTIVE",
+        attempts: 0,
+        last_error: "join started; its result is not recorded yet",
+        retryable: true,
+        in_progress: true,
+        ...overrides,
+      });
+
+    const show = (...connections: WiringConnectionStatus[]) => {
+      setStatus({ data: status({ connections }) });
+      render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
+    };
+
+    it("reads as connecting, with its VLAN, and not as failed", () => {
+      show(joining());
+      expect(screen.getByText("CONNECTING")).toHaveClass("bg-amber-100", "text-amber-800");
+      expect(screen.getByText("Adding this port to the VLAN on the switch.")).toBeInTheDocument();
+      expect(screen.getByText(/VLAN 101/)).toBeInTheDocument();
+      expect(screen.queryByText("FAILED")).not.toBeInTheDocument();
+      expect(screen.queryByText(/failed/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/join started/)).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Retry failed" })).not.toBeInTheDocument();
+    });
+
+    it("counts and offers to retry only the row that did fail", () => {
+      show(joining(), joining({ id: "m-2", port: "et9", in_progress: false }));
+      expect(screen.getByText("1 failed")).toBeInTheDocument();
+      expect(screen.getByText("FAILED")).toBeInTheDocument();
+      expect(screen.getByText(/join started/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Retry failed" })).toBeInTheDocument();
+    });
+  });
 });
