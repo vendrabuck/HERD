@@ -317,6 +317,7 @@ async def test_persist_turn_surfaces_pending_apply_from_side_effect():
         await conversation_repo.set_seed_with_question(db, conversation=conv, question="q")
         await db.flush()
         dispatcher = SimpleNamespace(
+            call_log=[],
             side_effects=[
                 {"kind": "noise"},
                 {
@@ -327,7 +328,7 @@ async def test_persist_turn_surfaces_pending_apply_from_side_effect():
                     "dry_run": True,
                     "scheduled_for": scheduled_for,
                 },
-            ]
+            ],
         )
         pending = await _persist_turn(
             db=db,
@@ -358,7 +359,7 @@ async def test_persist_turn_no_side_effect_returns_none():
             turn=_turn(),
             user_id=user_id,
             question="q",
-            dispatcher=SimpleNamespace(side_effects=[]),
+            dispatcher=SimpleNamespace(call_log=[], side_effects=[]),
         )
     assert pending is None
 

@@ -4,8 +4,10 @@ import io
 import logging
 import uuid
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Hashable, Iterable, Sequence, Set
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
+from typing import Self
 
 import httpx
 from herd_common.csv_safety import csv_safe_cell
@@ -42,10 +44,12 @@ from app.schemas.reservation import (
 from app.services.activity_service import (
     ACTIVITY_SCOPE,
     ACTIVITY_STATUSES,
+    LedgerByReservation,
     activity_figures,
     ceil_hour,
     ledger_start,
     measured_window,
+    real_end,
     report_ledger,
     window_in_report,
 )
@@ -256,6 +260,486 @@ async def _fetch_transit_devices(
     return devices
 
 
+@dataclass(frozen=True)
+class _CountedStatuses:
+    """The statuses whose reservations each part of the report counts; None is every
+    status, and an empty set is none."""
+
+    hours: Set[ReservationStatus] | None
+    fleet: Set[ReservationStatus] | None
+    activity: frozenset[ReservationStatus]
+
+    @property
+    def loaded(self) -> Set[ReservationStatus] | None:
+        """The statuses the report query loads: every one that some part counts."""
+        if self.hours is None or self.fleet is None:
+            return None
+        return self.hours | self.fleet | self.activity
+
+
+def _counted_statuses(
+    status_filter: list[ReservationStatus] | None,
+    fleet_status_filter: list[ReservationStatus] | None,
+    activity_status_filter: list[ReservationStatus] | None,
+    *,
+    with_fleet: bool,
+) -> _CountedStatuses:
+    """Read the three filters: an empty one is every status, a missing fleet filter is
+    `status_filter`, and a report without a fleet section counts no status for it."""
+    if fleet_status_filter is None:
+        fleet_status_filter = status_filter
+    if not with_fleet:
+        fleet: Set[ReservationStatus] | None = frozenset()
+    else:
+        fleet = set(fleet_status_filter) if fleet_status_filter else None
+    return _CountedStatuses(
+        hours=set(status_filter) if status_filter else None,
+        fleet=fleet,
+        activity=(
+            frozenset(activity_status_filter) & ACTIVITY_STATUSES
+            if activity_status_filter
+            else ACTIVITY_STATUSES
+        ),
+    )
+
+
+def _is_counted(status: ReservationStatus, statuses: Set[ReservationStatus] | None) -> bool:
+    return statuses is None or status in statuses
+
+
+def _checked_window(window_start: datetime, window_end: datetime) -> tuple[datetime, datetime]:
+    """The window in UTC (a naive bound is UTC), or ValueError when it is empty or
+    longer than `utilization_max_span_days` (0 disables that cap).
+
+    The report query has no LIMIT and no pagination, so without the cap the caller's
+    window would decide how many rows are held in memory.
+    """
+    window_start = to_utc_instant(window_start)
+    window_end = to_utc_instant(window_end)
+    if window_end <= window_start:
+        raise ValueError("window_end must be after window_start")
+
+    max_span_days = settings.utilization_max_span_days
+    if max_span_days > 0 and (window_end - window_start) > timedelta(days=max_span_days):
+        raise ValueError(
+            f"Utilization window cannot exceed {max_span_days} days "
+            f"(requested {window_start.isoformat()} to {window_end.isoformat()})"
+        )
+    return window_start, window_end
+
+
+async def _load_reservations(
+    db: AsyncSession,
+    window_start: datetime,
+    window_end: datetime,
+    statuses: Set[ReservationStatus] | None,
+) -> Sequence[Reservation]:
+    """The reservations some part of the report may count, each with its devices.
+
+    A reservation that starts after the window's end but inside the same UTC hour
+    still has an hour bucket that starts in the window (OPS-REPORT-19), so the query
+    reaches up to the first hour boundary at or after the end; `_use_in_window` skips
+    such a row for the hour sections.
+    """
+    stmt = select(Reservation).where(
+        Reservation.end_time > window_start,
+        Reservation.start_time < ceil_hour(window_end),
+    )
+    if statuses is not None:
+        stmt = stmt.where(Reservation.status.in_(statuses))
+    return (await db.execute(stmt)).scalars().all()
+
+
+@dataclass(frozen=True)
+class _WindowUse:
+    """What one reservation adds to every hour section: its `hours` between `start` and
+    `end` in the window, its reserved devices, and the lab purpose it counts under."""
+
+    reservation: Reservation
+    start: datetime
+    end: datetime
+    hours: float
+    device_ids: list[uuid.UUID]
+    purpose: str
+    purpose_confirmed: bool
+
+
+def _use_in_window(
+    r: Reservation, window_start: datetime, window_end: datetime
+) -> _WindowUse | None:
+    """The reservation's use of the window, or None when it has no hours in it.
+
+    It counts to its real end when it has one (OPS-REPORT-2): a release or cancel
+    before `end_time` stops the hours there, and a sweep that completed it after
+    `end_time` adds none. The report query selects on the booked window, so a row whose
+    real end falls before the window or before its own start is loaded and skipped here.
+    """
+    start = max(to_utc_instant(r.start_time), window_start)
+    end = min(real_end(r.end_time, r.ended_at), window_end)
+    hours = (end - start).total_seconds() / 3600.0
+    if hours <= 0:
+        return None
+    purpose, purpose_confirmed = _counted_purpose(r)
+    return _WindowUse(
+        reservation=r,
+        start=start,
+        end=end,
+        hours=hours,
+        device_ids=_reserved_device_ids(r),
+        purpose=purpose,
+        purpose_confirmed=purpose_confirmed,
+    )
+
+
+def _reserved_device_ids(r: Reservation) -> list[uuid.UUID]:
+    """The reservation's own devices; a value that is not a UUID is skipped."""
+    device_ids: list[uuid.UUID] = []
+    for raw_id in r.device_ids or []:
+        try:
+            device_ids.append(uuid.UUID(str(raw_id)))
+        except (ValueError, TypeError):
+            continue
+    return device_ids
+
+
+def _counted_purpose(r: Reservation) -> tuple[str, bool]:
+    """The purpose the reservation counts under, and whether that is confirmed.
+
+    Its category when it has one, `unclassified` when it has neither a category nor an
+    AI suggestion, and else the suggestion's top category, which is not confirmed and
+    so never counts in the confirmed totals (OPS-REPORT-6).
+    """
+    if r.purpose_category is not None:
+        return r.purpose_category, True
+    suggestion = r.purpose_suggestion
+    if not suggestion:
+        return UNCLASSIFIED_PURPOSE, True
+    top_category = suggestion.get("top_category") if isinstance(suggestion, dict) else None
+    return top_category or UNCLASSIFIED_PURPOSE, False
+
+
+class _Tally[Key: Hashable]:
+    """Hours summed and reservations counted per key, in the order the keys came."""
+
+    def __init__(self) -> None:
+        self.hours: dict[Key, float] = defaultdict(float)
+        self.reservations: dict[Key, int] = defaultdict(int)
+
+    def add(self, key: Key, hours: float) -> None:
+        self.hours[key] += hours
+        self.reservations[key] += 1
+
+    def add_device_hours(self, key: Key, use: _WindowUse) -> None:
+        """Count one reservation, with its hours once for each device it reserved. The
+        hours are added one device at a time because a product rounds differently."""
+        self.reservations[key] += 1
+        for _ in use.device_ids:
+            self.hours[key] += use.hours
+
+    def figures(self, key: Key) -> tuple[int, float]:
+        """The key's reservations and hours, both 0 for a key never counted."""
+        return self.reservations.get(key, 0), self.hours.get(key, 0.0)
+
+
+class _UserHours:
+    """`by_user`: each user's reservations and their hours, with the first name seen."""
+
+    def __init__(self) -> None:
+        self.tally = _Tally[uuid.UUID]()
+        self.names: dict[uuid.UUID, str] = {}
+
+    def add(self, use: _WindowUse) -> None:
+        r = use.reservation
+        self.tally.add(r.user_id, use.hours)
+        self.names.setdefault(r.user_id, r.owner_name or "")
+
+    def rows(self) -> list[UserBucket]:
+        rows = [
+            UserBucket(
+                user_id=uid,
+                owner_name=self.names[uid],
+                reservation_count=self.tally.reservations[uid],
+                hours=round(hours, 4),
+            )
+            for uid, hours in self.tally.hours.items()
+        ]
+        return sorted(rows, key=lambda b: b.hours, reverse=True)
+
+
+class _TopologyTypeHours:
+    """`by_topology_type`: the reservations of each topology type and their hours."""
+
+    def __init__(self) -> None:
+        self.tally = _Tally[TopologyType]()
+
+    def add(self, use: _WindowUse) -> None:
+        self.tally.add(use.reservation.topology_type, use.hours)
+
+    def rows(self) -> list[TopologyTypeBucket]:
+        rows = [
+            TopologyTypeBucket(
+                topology_type=topology_type,
+                reservation_count=self.tally.reservations[topology_type],
+                hours=round(hours, 4),
+            )
+            for topology_type, hours in self.tally.hours.items()
+        ]
+        return sorted(rows, key=lambda b: b.hours, reverse=True)
+
+
+class _DayHours:
+    """`by_day`: the hours of each UTC day and the reservations that touch it. The split
+    names a day once per reservation, so each counts once per day (OPS-REPORT-4)."""
+
+    def __init__(self) -> None:
+        self.tally = _Tally[str]()
+
+    def add(self, use: _WindowUse) -> None:
+        for day, hours in _split_hours_per_day(use.start, use.end):
+            self.tally.add(day, hours)
+
+    def rows(self) -> list[DayBucket]:
+        return [
+            DayBucket(
+                day=day,
+                reservation_count=self.tally.reservations[day],
+                hours=round(self.tally.hours[day], 4),
+            )
+            for day in sorted(self.tally.hours)
+        ]
+
+
+class _DeviceHours:
+    """`by_device`: the hours each device was reserved, and the hours it was transit
+    gear of a reservation that did not reserve it. A row's totals include both; its
+    transit fields give the transit share alone (OPS-REPORT-7)."""
+
+    def __init__(self) -> None:
+        self.reserved = _Tally[uuid.UUID]()
+        self.transit = _Tally[uuid.UUID]()
+
+    def add(self, use: _WindowUse) -> None:
+        for device_id in use.device_ids:
+            self.reserved.add(device_id, use.hours)
+
+    def add_transit(self, use: _WindowUse, transit_ids: set[uuid.UUID]) -> None:
+        for device_id in transit_ids:
+            self.transit.add(device_id, use.hours)
+
+    def rows(self, device_names: dict[uuid.UUID, str]) -> list[DeviceBucket]:
+        rows = []
+        # The union, so a device that was only transit gear has a row too.
+        for device_id in set(self.reserved.hours) | set(self.transit.hours):
+            reservations, hours = self.reserved.figures(device_id)
+            transit_reservations, transit_hours = self.transit.figures(device_id)
+            rows.append(
+                DeviceBucket(
+                    device_id=device_id,
+                    reservation_count=reservations + transit_reservations,
+                    hours=round(hours + transit_hours, 4),
+                    transit_reservations=transit_reservations,
+                    transit_hours=round(transit_hours, 4),
+                    device_name=device_names.get(device_id, ""),
+                )
+            )
+        return sorted(rows, key=lambda b: b.hours, reverse=True)
+
+
+class _PurposeHours:
+    """`by_purpose` or `by_purpose_suggested`: the device-hours of each lab purpose, of
+    the reservations whose purpose is confirmed or of the others (OPS-REPORT-6)."""
+
+    def __init__(self, *, confirmed: bool) -> None:
+        self.confirmed = confirmed
+        self.tally = _Tally[str]()
+
+    def add(self, use: _WindowUse) -> None:
+        if use.purpose_confirmed is self.confirmed:
+            self.tally.add_device_hours(use.purpose, use)
+
+    def rows(self) -> list[PurposeBucket]:
+        # Over the counts: a reservation with no device counts, with no device-hours.
+        rows = [
+            PurposeBucket(
+                purpose_category=purpose,
+                reservations=reservations,
+                device_hours=round(self.tally.hours[purpose], 4),
+            )
+            for purpose, reservations in self.tally.reservations.items()
+        ]
+        return sorted(rows, key=lambda b: b.device_hours, reverse=True)
+
+
+class _UserPurposeHours:
+    """`by_user_purpose`: the device-hours of each user under each confirmed purpose."""
+
+    def __init__(self) -> None:
+        self.tally = _Tally[tuple[uuid.UUID, str]]()
+
+    def add(self, use: _WindowUse) -> None:
+        if use.purpose_confirmed:
+            self.tally.add_device_hours((use.reservation.user_id, use.purpose), use)
+
+    def rows(self, user_names: dict[uuid.UUID, str]) -> list[UserPurposeBucket]:
+        rows = [
+            UserPurposeBucket(
+                user_id=uid,
+                purpose_category=purpose,
+                reservations=reservations,
+                device_hours=round(self.tally.hours[(uid, purpose)], 4),
+                owner_name=user_names[uid],
+            )
+            for (uid, purpose), reservations in self.tally.reservations.items()
+        ]
+        return sorted(rows, key=lambda b: b.device_hours, reverse=True)
+
+
+class _DevicePurposeHours:
+    """`by_device_purpose`: `by_device`'s hours split by confirmed purpose. A reservation
+    with only a suggested purpose adds nothing here, reserved or transit."""
+
+    def __init__(self) -> None:
+        self.reserved = _Tally[tuple[uuid.UUID, str]]()
+        self.transit = _Tally[tuple[uuid.UUID, str]]()
+
+    def add(self, use: _WindowUse) -> None:
+        if use.purpose_confirmed:
+            for device_id in use.device_ids:
+                self.reserved.add((device_id, use.purpose), use.hours)
+
+    def add_transit(self, use: _WindowUse, transit_ids: set[uuid.UUID]) -> None:
+        if use.purpose_confirmed:
+            for device_id in transit_ids:
+                self.transit.add((device_id, use.purpose), use.hours)
+
+    def rows(self, device_names: dict[uuid.UUID, str]) -> list[DevicePurposeBucket]:
+        rows = []
+        for key in set(self.reserved.reservations) | set(self.transit.reservations):
+            device_id, purpose = key
+            reservations, hours = self.reserved.figures(key)
+            transit_reservations, transit_hours = self.transit.figures(key)
+            rows.append(
+                DevicePurposeBucket(
+                    device_id=device_id,
+                    purpose_category=purpose,
+                    reservations=reservations + transit_reservations,
+                    device_hours=round(hours + transit_hours, 4),
+                    transit_reservations=transit_reservations,
+                    transit_device_hours=round(transit_hours, 4),
+                    device_name=device_names.get(device_id, ""),
+                )
+            )
+        return sorted(rows, key=lambda b: b.device_hours, reverse=True)
+
+
+class _FleetHours:
+    """`fleet`: the hours each device was reserved, joined against inventory's device
+    list, or no section when there is no list."""
+
+    def __init__(self, fleet_devices: list[dict] | None) -> None:
+        self.fleet_devices = fleet_devices
+        self.tally = _Tally[uuid.UUID]()
+
+    def add(self, use: _WindowUse) -> None:
+        for device_id in use.device_ids:
+            self.tally.add(device_id, use.hours)
+
+    def section(self, window_start: datetime, window_end: datetime) -> FleetSection | None:
+        if self.fleet_devices is None:
+            return None
+        return _build_fleet_section(
+            self.fleet_devices,
+            self.tally.hours,
+            self.tally.reservations,
+            window_start,
+            window_end,
+        )
+
+
+async def _transit_gear(uses: list[_WindowUse]) -> list[tuple[_WindowUse, set[uuid.UUID]]]:
+    """Each reservation's transit gear: the devices its fork's wiring touches that it did
+    not reserve (OPS-REPORT-7), from one lookup over all of them. A reservation with no
+    device of its own is asked about too: the fork of a booking of dynamic instances
+    alone can still touch real gear. Asks nothing of cabling when there is no
+    reservation."""
+    if not uses:
+        return []
+    fork_devices = await _fetch_transit_devices([use.reservation.id for use in uses])
+    return [
+        (use, set(fork_devices.get(use.reservation.id, [])) - set(use.device_ids)) for use in uses
+    ]
+
+
+@dataclass
+class _ActivitySums:
+    """The `activity` section: per user and per device, [A, R, declared R, cancelled R]
+    (OPS-REPORT-20) over the hours of each reservation's measured window that start in
+    the report window (OPS-REPORT-19)."""
+
+    window_start: datetime
+    window_end: datetime
+    statuses: frozenset[ReservationStatus]
+    now: datetime
+    since: datetime | None
+    ledger: LedgerByReservation
+    users: dict[uuid.UUID, list[int]] = field(default_factory=dict)
+    user_names: dict[uuid.UUID, str] = field(default_factory=dict)
+    devices: dict[uuid.UUID, list[int]] = field(default_factory=dict)
+
+    @classmethod
+    async def over_window(
+        cls,
+        db: AsyncSession,
+        window_start: datetime,
+        window_end: datetime,
+        statuses: frozenset[ReservationStatus],
+        now: datetime | None,
+    ) -> Self:
+        """Empty sums with the section's two reads done: the ledger start, then one
+        grouped read of the window's ledger rows (none without a ledger start)."""
+        now = to_utc_instant(now) if now is not None else datetime.now(timezone.utc)
+        since = await ledger_start(db)
+        ledger: LedgerByReservation = {}
+        if since is not None:
+            ledger = await report_ledger(
+                db,
+                report_start=window_start,
+                report_end=window_end,
+                since=since,
+                now=now,
+                statuses=statuses,
+            )
+        return cls(window_start, window_end, statuses, now, since, ledger)
+
+    def add(self, r: Reservation) -> None:
+        if r.status not in self.statuses:
+            return
+        measured = measured_window(
+            status=r.status,
+            start_time=r.start_time,
+            end_time=r.end_time,
+            ended_at=r.ended_at,
+            since=self.since,
+            now=self.now,
+        )
+        _add_activity(
+            r,
+            window_in_report(measured, self.window_start, self.window_end),
+            self.ledger.get(r.id, {}),
+            self.users,
+            self.user_names,
+            self.devices,
+        )
+
+    def section(self, device_names: dict[uuid.UUID, str]) -> ActivityReportSection:
+        return ActivityReportSection(
+            since=self.since,
+            scope=ACTIVITY_SCOPE,
+            by_user=_activity_rows(self.users, self.user_names),
+            by_device=_activity_rows(self.devices, device_names),
+        )
+
+
 async def build_utilization_report(
     db: AsyncSession,
     window_start: datetime,
@@ -269,451 +753,103 @@ async def build_utilization_report(
     device_names: dict[uuid.UUID, str] | None = None,
     now: datetime | None = None,
 ) -> UtilizationReport:
-    """Aggregate reservation hours over a window.
+    """Aggregate reservation hours over a window: load the reservations once, give each
+    to every section's accumulator in one pass, and read the rows off. It is summed here
+    and not in SQL: every section takes the same hours, a reservation's overlap with the
+    window, and a GROUP BY per section would write that arithmetic out again.
 
-    The legacy sections (by_user/by_device/by_topology_type/by_day) honor
-    status_filter. The fleet section honors fleet_status_filter, which may
-    differ: the route defaults it to ACTIVE+COMPLETED so in-flight usage
-    counts toward utilization, while the legacy default stays COMPLETED.
-    Both are gathered in one query over the union and bucketed per section
-    in the same pass. fleet_devices is inventory's device list (id/name/
-    status dicts); None means inventory was unreachable or was not asked,
-    and the fleet section is omitted (report.fleet stays None).
+    The hour sections (user, device, topology type, day, purpose) count `status_filter`.
+    The fleet section counts `fleet_status_filter`, which may differ: the route defaults
+    it to ACTIVE and COMPLETED so usage in flight counts toward utilization, while the
+    hour sections default to COMPLETED. The activity section (OPS-REPORT-18) counts the
+    statuses of `activity_status_filter` that count activity, every such status when it
+    is None, measured at `now`; the route rolls its group rows up
+    (`rollup_activity_by_group`).
 
-    Raises ValueError (422 at the router) when the requested window's span
-    exceeds utilization_max_span_days (issue #389): the query below has no
-    LIMIT and no pagination, so an unbounded client-controlled window would
-    otherwise load and hold an unbounded result set in memory. 0 disables
-    the cap.
+    `fleet_devices` is inventory's device list (id/name/status dicts); None means
+    inventory was unreachable or was not asked, and `report.fleet` stays None.
 
-    include_transit (issue #646 phase 3, ADR 0013): when True (the default),
-    by_device and by_device_purpose become INCLUSIVE of transit gear, the
-    switches and routers a reservation's fork wiring touched but did not
-    reserve, fetched in bulk from cabling. Raises TransitGearUnavailable
-    (caught at the router, mapped to 503) when cabling cannot answer; the
-    caller passes include_transit=False to skip that call entirely and get
-    back the phase-1, reserved-devices-only semantics with the transit fields
-    all zero.
-
-    window_start and window_end are converted to UTC first (a naive value is
-    taken as UTC), so a mixed naive and aware pair compares, the query bounds
-    do not depend on the driver's or the host's local zone, and the report
-    echoes the window in UTC (issue #1523).
-
-    The activity section (issue #1946, OPS-REPORT-18 to OPS-REPORT-21) counts the
-    reservations whose status is in `activity_status_filter` and counts activity
-    (RES-ACTIVITY-1), every counting status when it is None; for each, the hours of
-    its measured window at `now` (RES-ACTIVITY-7) that start in the report window,
-    from one grouped ledger read (`report_ledger`), summed per user and per device; the
-    group rows are rolled up by the route (`rollup_activity_by_group`).
+    `include_transit` makes the device sections INCLUSIVE of transit gear, the switches
+    and routers a reservation's fork wiring touched but did not reserve, asked of
+    cabling in bulk; False makes no cabling call and leaves the transit fields zero.
 
     `device_names` is inventory's current name of each device it holds. Every device row
     of every section takes that name, else the one the counted reservations kept for
     the device (`_kept_device_names`), else an empty one (OPS-REPORT-25).
+
+    Raises ValueError (422 at the router) for a window `_checked_window` refuses, and
+    TransitGearUnavailable (503) when cabling cannot answer for the transit gear.
     """
-    window_start = to_utc_instant(window_start)
-    window_end = to_utc_instant(window_end)
-    if window_end <= window_start:
-        raise ValueError("window_end must be after window_start")
-
-    max_span_days = settings.utilization_max_span_days
-    if max_span_days > 0 and (window_end - window_start) > timedelta(days=max_span_days):
-        raise ValueError(
-            f"Utilization window cannot exceed {max_span_days} days "
-            f"(requested {window_start.isoformat()} to {window_end.isoformat()})"
-        )
-
-    if fleet_status_filter is None:
-        fleet_status_filter = status_filter
-    legacy_set = set(status_filter) if status_filter else None
-    fleet_set = set(fleet_status_filter) if fleet_status_filter else None
-    activity_set = (
-        ACTIVITY_STATUSES
-        if not activity_status_filter
-        else frozenset(activity_status_filter) & ACTIVITY_STATUSES
+    window_start, window_end = _checked_window(window_start, window_end)
+    counted = _counted_statuses(
+        status_filter,
+        fleet_status_filter,
+        activity_status_filter,
+        with_fleet=fleet_devices is not None,
     )
-    if legacy_set is None or (fleet_devices is not None and fleet_set is None):
-        query_statuses = None  # at least one section wants every status
-    elif fleet_devices is not None:
-        query_statuses = legacy_set | fleet_set | activity_set
-    else:
-        query_statuses = legacy_set | activity_set
-
-    # A reservation that starts after the window's end but inside the same UTC hour
-    # still has an hour bucket that starts in the window (OPS-REPORT-19), so the
-    # query reaches up to the first hour boundary at or after the end; the hour
-    # sections skip such a row, since it has no hours in the window (OPS-REPORT-2).
-    stmt = select(Reservation).where(
-        Reservation.end_time > window_start,
-        Reservation.start_time < ceil_hour(window_end),
-    )
-    if query_statuses:
-        stmt = stmt.where(Reservation.status.in_(query_statuses))
-
-    result = await db.execute(stmt)
-    reservations = result.scalars().all()
+    reservations = await _load_reservations(db, window_start, window_end, counted.loaded)
     device_names = _kept_device_names(reservations) | {
         device_id: name for device_id, name in (device_names or {}).items() if name.strip()
     }
 
-    # The activity section's inputs: the ledger start, then one grouped read of the
-    # window's ledger rows (OPS-REPORT-19).
-    now = to_utc_instant(now) if now is not None else datetime.now(timezone.utc)
-    since = await ledger_start(db)
-    activity_ledger = (
-        await report_ledger(
-            db,
-            report_start=window_start,
-            report_end=window_end,
-            since=since,
-            now=now,
-            statuses=activity_set,
-        )
-        if since is not None
-        else {}
+    activity = await _ActivitySums.over_window(db, window_start, window_end, counted.activity, now)
+    by_user = _UserHours()
+    by_topology_type = _TopologyTypeHours()
+    by_day = _DayHours()
+    by_device = _DeviceHours()
+    by_purpose = _PurposeHours(confirmed=True)
+    by_purpose_suggested = _PurposeHours(confirmed=False)
+    by_user_purpose = _UserPurposeHours()
+    by_device_purpose = _DevicePurposeHours()
+    hour_sections = (
+        by_user,
+        by_topology_type,
+        by_day,
+        by_device,
+        by_purpose,
+        by_purpose_suggested,
+        by_user_purpose,
+        by_device_purpose,
     )
-    # Per user and per device: [A, R, declared R, cancelled R] (OPS-REPORT-20).
-    activity_users: dict[uuid.UUID, list[int]] = {}
-    activity_user_names: dict[uuid.UUID, str] = {}
-    activity_devices: dict[uuid.UUID, list[int]] = {}
-
-    # Aggregate in Python rather than SQL. The per-device hours metric is the
-    # tz-clamped overlap of the reservation with the window, computed once here
-    # and reused across the user/topology/day/device buckets in a single pass;
-    # a separate GROUP BY over reservation_devices would duplicate that
-    # arithmetic in SQL for no real gain at current volumes. Device rows are
-    # eager-loaded (selectin) with each reservation, so r.device_ids is cheap.
-    user_hours: dict[uuid.UUID, float] = defaultdict(float)
-    user_count: dict[uuid.UUID, int] = defaultdict(int)
-    user_names: dict[uuid.UUID, str] = {}
-    device_hours: dict[uuid.UUID, float] = defaultdict(float)
-    device_count: dict[uuid.UUID, int] = defaultdict(int)
-    topology_hours: dict[TopologyType, float] = defaultdict(float)
-    topology_count: dict[TopologyType, int] = defaultdict(int)
-    day_hours: dict[str, float] = defaultdict(float)
-    day_count: dict[str, int] = defaultdict(int)
-    fleet_device_hours: dict[uuid.UUID, float] = defaultdict(float)
-    fleet_device_count: dict[uuid.UUID, int] = defaultdict(int)
+    fleet = _FleetHours(fleet_devices)
+    uses: list[_WindowUse] = []
+    # Added up here, not with sum(), whose float result can differ in the last digits.
     total_hours = 0.0
 
-    # Lab purpose classification breakdowns (issue #646 phase 1). device_hours
-    # here means actual device-hours (a reservation's hours times how many
-    # devices it reserved), not the per-reservation hours the other legacy
-    # buckets track, matching the report's `device_hours` field name. These
-    # dicts stay RESERVED-devices-only; transit is folded in separately below
-    # (phase 3) so the two can be reported as distinct fields.
-    purpose_hours: dict[str, float] = defaultdict(float)
-    purpose_count: dict[str, int] = defaultdict(int)
-    user_purpose_hours: dict[tuple[uuid.UUID, str], float] = defaultdict(float)
-    user_purpose_count: dict[tuple[uuid.UUID, str], int] = defaultdict(int)
-    device_purpose_hours: dict[tuple[uuid.UUID, str], float] = defaultdict(float)
-    device_purpose_count: dict[tuple[uuid.UUID, str], int] = defaultdict(int)
-    # AI-suggested-but-unconfirmed rows (issue #646 phase 2, ADR 0013 point 9):
-    # keyed by the suggestion's top_category, reported in their own bucket
-    # (by_purpose_suggested), never mixed into purpose_hours/purpose_count
-    # above or counted as unclassified.
-    purpose_suggested_hours: dict[str, float] = defaultdict(float)
-    purpose_suggested_count: dict[str, int] = defaultdict(int)
-
-    # Transit-gear inheritance inputs (issue #646 phase 3, ADR 0013 D1/D3):
-    # one entry per in_legacy reservation, gathered in the same pass so the
-    # cabling batch call below can run once, after the loop, rather than per
-    # reservation. legacy_reserved_device_ids seeds the set the fork's device
-    # union is diffed against ("reserved and on a path counts once, as
-    # reserved"); legacy_reservation_hours is the reservation's window-overlap
-    # hours a transit device inherits verbatim; legacy_reservation_category is
-    # present only for a CONFIRMED reservation (category, or the literal
-    # "unclassified"), mirroring exactly which reservations feed
-    # device_purpose_hours/device_purpose_count above.
-    legacy_reserved_device_ids: dict[uuid.UUID, set[uuid.UUID]] = {}
-    legacy_reservation_hours: dict[uuid.UUID, float] = {}
-    legacy_reservation_category: dict[uuid.UUID, str] = {}
-
     for r in reservations:
-        if r.status in activity_set:
-            _add_activity(
-                r,
-                window_in_report(
-                    measured_window(
-                        status=r.status,
-                        start_time=r.start_time,
-                        end_time=r.end_time,
-                        ended_at=r.ended_at,
-                        since=since,
-                        now=now,
-                    ),
-                    window_start,
-                    window_end,
-                ),
-                activity_ledger.get(r.id, {}),
-                activity_users,
-                activity_user_names,
-                activity_devices,
-            )
-
-        effective_start = max(to_utc_instant(r.start_time), window_start)
-        # A reservation counts to its real end when it has one (issue #1938,
-        # OPS-REPORT-2): a release or cancel before end_time stops the hours there,
-        # and a sweep that completed it after end_time adds none. The query above
-        # still selects on the booked window, so a row whose real end falls before
-        # the window or before its own start is loaded and skipped below.
-        real_end = to_utc_instant(r.end_time)
-        if r.ended_at is not None:
-            real_end = min(real_end, to_utc_instant(r.ended_at))
-        effective_end = min(real_end, window_end)
-        hours = (effective_end - effective_start).total_seconds() / 3600.0
-        if hours <= 0:
+        activity.add(r)
+        use = _use_in_window(r, window_start, window_end)
+        if use is None:
             continue
+        if _is_counted(r.status, counted.hours):
+            uses.append(use)
+            total_hours += use.hours
+            for section in hour_sections:
+                section.add(use)
+        if _is_counted(r.status, counted.fleet):
+            fleet.add(use)
 
-        in_legacy = legacy_set is None or r.status in legacy_set
-        in_fleet = fleet_devices is not None and (fleet_set is None or r.status in fleet_set)
-
-        if in_legacy:
-            user_hours[r.user_id] += hours
-            user_count[r.user_id] += 1
-            user_names.setdefault(r.user_id, r.owner_name or "")
-            topology_hours[r.topology_type] += hours
-            topology_count[r.topology_type] += 1
-            total_hours += hours
-
-            seen_days: set[str] = set()
-            for day, day_slice_hours in _split_hours_per_day(effective_start, effective_end):
-                day_hours[day] += day_slice_hours
-                if day not in seen_days:
-                    day_count[day] += 1
-                    seen_days.add(day)
-
-            # Three-way split (issue #646 phase 2, ADR 0013 point 9):
-            # confirmed (purpose_category set) counts toward purpose_count/
-            # purpose_hours under its own value; ai_suggested (no confirmed
-            # category, but a suggestion present) counts toward
-            # purpose_suggested_count/_hours under the suggestion's
-            # top_category and NEVER toward purpose_count; genuinely
-            # unclassified (neither) counts toward purpose_count under the
-            # literal "unclassified" label, same as phase 1.
-            category = r.purpose_category
-            is_confirmed = True
-            suggested_category = None
-            if category is None:
-                suggestion = r.purpose_suggestion
-                if suggestion:
-                    is_confirmed = False
-                    suggested_category = (
-                        suggestion.get("top_category") if isinstance(suggestion, dict) else None
-                    ) or UNCLASSIFIED_PURPOSE
-                else:
-                    category = UNCLASSIFIED_PURPOSE
-
-            if is_confirmed:
-                purpose_count[category] += 1
-                user_purpose_count[(r.user_id, category)] += 1
-            else:
-                purpose_suggested_count[suggested_category] += 1
-
-            # Register this reservation for transit inheritance even if it
-            # reserved zero devices (a dynamic-only booking can still have a
-            # fork whose paths touched real gear); the set starts empty and
-            # the device loop below fills in the reserved ids to diff against.
-            legacy_reserved_device_ids[r.id] = set()
-            legacy_reservation_hours[r.id] = hours
-            if is_confirmed:
-                legacy_reservation_category[r.id] = category
-
-        if not in_legacy and not in_fleet:
-            continue
-        for raw_id in r.device_ids or []:
-            try:
-                device_id = uuid.UUID(str(raw_id))
-            except (ValueError, TypeError):
-                continue
-            if in_legacy:
-                device_hours[device_id] += hours
-                device_count[device_id] += 1
-                legacy_reserved_device_ids[r.id].add(device_id)
-                if is_confirmed:
-                    purpose_hours[category] += hours
-                    user_purpose_hours[(r.user_id, category)] += hours
-                    device_purpose_hours[(device_id, category)] += hours
-                    device_purpose_count[(device_id, category)] += 1
-                else:
-                    purpose_suggested_hours[suggested_category] += hours
-            if in_fleet:
-                fleet_device_hours[device_id] += hours
-                fleet_device_count[device_id] += 1
-
-    # Fold transit gear into the device breakdowns (issue #646 phase 3, D1/D3):
-    # for each in_legacy reservation, the fork's device union minus the
-    # reservation's own reserved ids is the transit set; a transit device
-    # inherits the reservation's window-overlap hours verbatim and, for the
-    # purpose breakdown, the reservation's confirmed category exactly as a
-    # reserved device would (an ai_suggested-only reservation contributes to
-    # by_device's transit fields but never to by_device_purpose, mirroring the
-    # reserved-device is_confirmed gate above). Kept in separate dicts rather
-    # than folded into device_hours/device_purpose_hours in place, so the
-    # per-device transit_* fields can be reported alongside the now-inclusive
-    # totals without a second pass over the reservations.
-    transit_device_hours: dict[uuid.UUID, float] = defaultdict(float)
-    transit_device_count: dict[uuid.UUID, int] = defaultdict(int)
-    transit_device_purpose_hours: dict[tuple[uuid.UUID, str], float] = defaultdict(float)
-    transit_device_purpose_count: dict[tuple[uuid.UUID, str], int] = defaultdict(int)
-
-    if include_transit and legacy_reserved_device_ids:
-        fork_devices = await _fetch_transit_devices(list(legacy_reserved_device_ids.keys()))
-        for rid, reserved_ids in legacy_reserved_device_ids.items():
-            transit_ids = set(fork_devices.get(rid, [])) - reserved_ids
-            if not transit_ids:
-                continue
-            r_hours = legacy_reservation_hours[rid]
-            r_category = legacy_reservation_category.get(rid)
-            for device_id in transit_ids:
-                transit_device_hours[device_id] += r_hours
-                transit_device_count[device_id] += 1
-                if r_category is not None:
-                    transit_device_purpose_hours[(device_id, r_category)] += r_hours
-                    transit_device_purpose_count[(device_id, r_category)] += 1
-
-    by_user = sorted(
-        (
-            UserBucket(
-                user_id=uid,
-                owner_name=user_names.get(uid, ""),
-                reservation_count=user_count[uid],
-                hours=round(user_hours[uid], 4),
-            )
-            for uid in user_hours
-        ),
-        key=lambda b: b.hours,
-        reverse=True,
-    )
-    # INCLUSIVE totals (issue #646 phase 3, D3): reservation_count and hours now
-    # cover reserved plus transit; transit_reservations/transit_hours report the
-    # transit share alone. The comprehension iterates the union of both dicts'
-    # keys so a device that is transit-only (never reserved in this window)
-    # still gets a row, since device_hours/device_count are defaultdicts and
-    # would otherwise silently omit it.
-    by_device = sorted(
-        (
-            DeviceBucket(
-                device_id=did,
-                reservation_count=device_count[did] + transit_device_count.get(did, 0),
-                hours=round(device_hours[did] + transit_device_hours.get(did, 0.0), 4),
-                transit_reservations=transit_device_count.get(did, 0),
-                transit_hours=round(transit_device_hours.get(did, 0.0), 4),
-                device_name=device_names.get(did, ""),
-            )
-            for did in set(device_hours) | set(transit_device_hours)
-        ),
-        key=lambda b: b.hours,
-        reverse=True,
-    )
-
-    by_purpose = sorted(
-        (
-            PurposeBucket(
-                purpose_category=category,
-                reservations=purpose_count[category],
-                device_hours=round(purpose_hours[category], 4),
-            )
-            for category in purpose_count
-        ),
-        key=lambda b: b.device_hours,
-        reverse=True,
-    )
-    by_purpose_suggested = sorted(
-        (
-            PurposeBucket(
-                purpose_category=category,
-                reservations=purpose_suggested_count[category],
-                device_hours=round(purpose_suggested_hours[category], 4),
-            )
-            for category in purpose_suggested_count
-        ),
-        key=lambda b: b.device_hours,
-        reverse=True,
-    )
-    by_user_purpose = sorted(
-        (
-            UserPurposeBucket(
-                user_id=uid,
-                purpose_category=category,
-                reservations=user_purpose_count[(uid, category)],
-                device_hours=round(user_purpose_hours[(uid, category)], 4),
-                owner_name=user_names.get(uid, ""),
-            )
-            for uid, category in user_purpose_count
-        ),
-        key=lambda b: b.device_hours,
-        reverse=True,
-    )
-    by_device_purpose = sorted(
-        (
-            DevicePurposeBucket(
-                device_id=did,
-                purpose_category=category,
-                reservations=device_purpose_count[(did, category)]
-                + transit_device_purpose_count.get((did, category), 0),
-                device_hours=round(
-                    device_purpose_hours[(did, category)]
-                    + transit_device_purpose_hours.get((did, category), 0.0),
-                    4,
-                ),
-                transit_reservations=transit_device_purpose_count.get((did, category), 0),
-                transit_device_hours=round(
-                    transit_device_purpose_hours.get((did, category), 0.0), 4
-                ),
-                device_name=device_names.get(did, ""),
-            )
-            for did, category in set(device_purpose_count) | set(transit_device_purpose_count)
-        ),
-        key=lambda b: b.device_hours,
-        reverse=True,
-    )
-
-    by_topology_type = sorted(
-        (
-            TopologyTypeBucket(
-                topology_type=tt,
-                reservation_count=topology_count[tt],
-                hours=round(topology_hours[tt], 4),
-            )
-            for tt in topology_hours
-        ),
-        key=lambda b: b.hours,
-        reverse=True,
-    )
-
-    by_day = [
-        DayBucket(day=d, reservation_count=day_count[d], hours=round(day_hours[d], 4))
-        for d in sorted(day_hours)
-    ]
-
-    fleet = None
-    if fleet_devices is not None:
-        fleet = _build_fleet_section(
-            fleet_devices, fleet_device_hours, fleet_device_count, window_start, window_end
-        )
+    if include_transit:
+        for use, transit_ids in await _transit_gear(uses):
+            by_device.add_transit(use, transit_ids)
+            by_device_purpose.add_transit(use, transit_ids)
 
     return UtilizationReport(
         window_start=window_start,
         window_end=window_end,
         total_hours=round(total_hours, 4),
-        total_reservations=sum(user_count.values()),
-        by_user=by_user,
-        by_device=by_device,
-        by_topology_type=by_topology_type,
-        by_day=by_day,
-        fleet=fleet,
-        by_purpose=by_purpose,
-        by_user_purpose=by_user_purpose,
-        by_device_purpose=by_device_purpose,
-        by_purpose_suggested=by_purpose_suggested,
+        total_reservations=len(uses),
+        by_user=by_user.rows(),
+        by_device=by_device.rows(device_names),
+        by_purpose=by_purpose.rows(),
+        by_purpose_suggested=by_purpose_suggested.rows(),
+        by_user_purpose=by_user_purpose.rows(by_user.names),
+        by_device_purpose=by_device_purpose.rows(device_names),
+        by_topology_type=by_topology_type.rows(),
+        by_day=by_day.rows(),
+        fleet=fleet.section(window_start, window_end),
         transit_included=include_transit,
-        activity=ActivityReportSection(
-            since=since,
-            scope=ACTIVITY_SCOPE,
-            by_user=_activity_rows(activity_users, activity_user_names),
-            by_device=_activity_rows(activity_devices, device_names),
-        ),
+        activity=activity.section(device_names),
     )
 
 
@@ -832,7 +968,7 @@ def _build_fleet_section(
     under a wider filter is information.
 
     Devices deleted from inventory but present in reservation history are
-    omitted here; they still appear in the legacy by_device section.
+    omitted here; they still appear in the by_device section.
     """
     window_hours = (window_end - window_start).total_seconds() / 3600.0
     buckets: list[FleetDeviceBucket] = []
