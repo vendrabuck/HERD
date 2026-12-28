@@ -965,25 +965,25 @@ async def test_a_removal_overtaken_by_an_add_tries_what_else_is_owed(client, for
 async def test_adding_owed_devices_back_holds_the_rest_no_longer_than_there_are_some(
     client, fork, full_batch
 ):
-    """Each add sends the row to the back and tries nothing. Two devices added back, 21
-    marked rows: C is pruned within (2 + 1) * 2 ticks (RES-FORK-17)."""
+    """Each add sends the row to the back and tries nothing, and costs the most just before
+    the tick that would take the row. Two devices added back, 21 marked rows: C waits
+    2 + 2 * (2 - 1) ticks, the bound of RES-FORK-17, and no more."""
     other = str(uuid.uuid4())
     fork.draw(other)
     rid = await _book(A, B, other, C)
     fork.how = "refused"
     await _set_devices(client, rid, A)
     fork.how = "ok"
-    held, ticks = [A], []
-    for back in (B, other, None, None, None, None):
+    held, taken_by = [A], []
+    for back in (None, B, other, None):
         if back is not None:
             held.append(back)
             await _set_devices(client, rid, *held)
         full_batch.clear()
         await _run_pending_prune_reconcile()
-        ticks.append(bool(full_batch))
-    assert (True in ticks, fork.drawn) == (True, {A, B, other})
-    assert ticks.index(True) >= 2, "the adds held nothing back: the batch was not full"
-    assert await _owed(rid) == SQL_NULL
+        taken_by.append(bool(full_batch))
+    assert taken_by == [False, False, False, True]
+    assert (fork.drawn, await _owed(rid)) == ({A, B, other}, SQL_NULL)
 
 
 async def test_the_sweep_settles_a_marker_that_names_a_held_device(client, fork, caplog):

@@ -51,7 +51,7 @@ numbered rules in section 8; section 5 names the caller condition for each route
 | Outbox event | A lifecycle event written in the same transaction as the state change, published to NATS later | reservations | `outbox` (`OutboxEvent`) |
 | Purpose suggestion | The AI orchestrator's classification of a finished reservation, stored verbatim and reviewed by an admin | reservations (produced by ai-orchestrator) | `reservations.purpose_suggestion` |
 | Pending prune marker | Device ids removed from an ACTIVE reservation, and not added again since (RES-FORK-27), whose fork wiring release has not yet converged; SQL NULL when nothing is pending, otherwise a non-empty list (RES-FORK-20) | reservations | `reservations.pending_fork_prune_device_ids` |
-| Pending prune attempt stamp | When the row was last taken for a prune of its fork: by the pending-prune reconciler, before it handles the row, and by every attempt as it begins; an edit that adds or removes a device whose prune is owed moves it too. It never moves back and is never cleared. The reconciler's batch is ordered by it, never-stamped rows first (RES-FORK-17), and it tells an attempt whether a newer one, or such an edit, came after it (RES-FORK-27). Null on rows never taken, including every row that predates migration 0020 | reservations | `reservations.pending_fork_prune_attempted_at` |
+| Pending prune attempt stamp | When the row was last taken for a prune of its fork: by the pending-prune reconciler, before it handles the row, and by every attempt as it begins, and again as it judges the devices when its stamp was replaced; an edit that adds or removes a device whose prune is owed moves it too. It never moves back and is never cleared. The reconciler's batch is ordered by it, never-stamped rows first (RES-FORK-17), and it tells an attempt whether a newer one, or such an edit, came after it (RES-FORK-27). Null on rows never taken, including every row that predates migration 0020 | reservations | `reservations.pending_fork_prune_attempted_at` |
 | Long-running declaration | The holder's statement that the reservation is running a long unattended test: when it was first declared and an optional note of at most 200 characters, both null when not declared (RES-LONGRUN-3). Written only by the holder's two routes (section 5); nothing else writes it, and no other logic (the sweep, holds, expiry) reads it | reservations | `reservations.long_running_declared_at`, `reservations.long_running_note` |
 | Activity ledger | One row per (reservation, device, UTC hour) in which at least one counted `device.activity` event was attributed to the reservation, with the earliest (`first_at`) and the latest (`last_at`) event of that hour; no counter (RES-ACTIVITY-5). `reservation_id` is a foreign key to `reservations.id` in this schema, ON DELETE CASCADE; `device_id` a bare inventory id | reservations (written from the `device.activity` events of execution and inventory, and from the fork saves this service relays) | `device_activity_hours` (`DeviceActivityHour`, migration 0024) |
 | Activity ledger start | One row, id 1, the instant the ledger began: the time migration 0024 ran, or the time `create_all` built the table on a fresh install. Every activity answer gives it as `since` | reservations | `activity_ledger_start` (`ActivityLedgerStart`) |
@@ -2364,17 +2364,22 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   failed prune never moves, it was never taken). An edit that takes devices off tries their
   prune itself and stamps the row as it does, so its marker, new or written again, waits
   behind every row stamped before; so does the row of an edit that adds a device back whose
-  prune is owed. Edits cannot keep an owed device waiting by this, however often they come:
-  the attempt of an edit that takes devices off is at everything the marker names, also what
-  an earlier edit left owed, and also when its own device was added back before it began,
-  and an edit that adds one back takes it out of the marker. So
-  with such edits, from one attempt at a device to the next are at most (n + 1) *
-  ceil(M / 20) ticks, n being the number of other devices the marker names: each of them can
-  be added back once, and each such edit starts the wait again. Only a marker whose own
-  prune never began (the process ended after the commit, for example) keeps the row's old
-  stamp, or none, and goes ahead of the rows stamped after it, which costs each of them at
-  most one place, once. The bound assumes the stamps are written (a stamp that fails is
-  logged at ERROR with `action` `reservation_fork_prune_attempt_stamp_failed` and the row is
+  prune is owed. This cannot keep an owed device from being tried, however often such edits
+  come, while the attempt of each edit that takes devices off begins before the next tick:
+  that attempt is at everything the marker names, also what an earlier edit left owed, and
+  also when its own device was added back before it began; and an edit that adds one back
+  takes it out of the marker. So with K = ceil(M / 20), from one attempt at a device to the
+  next are at most K + n * (K - 1) ticks, n being the number of other devices the marker
+  still names after the first: each of them can be added back once, at the latest just
+  before the tick that would take the row, which starts the wait again. That counts
+  attempts, not releases: how often in a row an attempt can fail has no bound (RES-FORK-27).
+  Where an edit's attempt begins later than the next tick, or never (the process ended
+  after the commit, for example), the devices that edit took off count in n as well, so n
+  grows with every such edit and has no bound. Unless an edit stamped the row (RES-FORK-27),
+  a marker whose own prune never began keeps the row's old stamp, or none, and goes ahead of
+  the rows stamped after it, which costs each of them at most one place, once.
+  The bound assumes the stamps are written (a stamp that fails is logged at ERROR with
+  `action` `reservation_fork_prune_attempt_stamp_failed` and the row is
   still handled, keeping its place) and that the service's clock does not step back between
   ticks (a row stamped before it did waits behind the others until the clock has passed its
   stamp) and, with more than one reservations instance, that their clocks agree; the ticks
@@ -2423,8 +2428,15 @@ fork reconcile and pending-prune reconcile on the expiration loop.
     So a second reservations instance adds no tick to RES-FORK-17's bound. When another of
     them holds the newest stamp, the marker still names what was pruned, and the next
     attempt settles it with a prune that changes nothing. With more than one instance, or
-    with edits that go on, that can happen again, so the bound in ticks is one for the
-    prune, not for the marker to be empty.
+    with edits that go on, that can happen again, so no number of ticks bounds the wait for
+    the marker to be empty.
+  - Nor does one bound the wait for the release while something voids the permit of every
+    attempt: a write of the fork, or an add of an owed device, each time between the permit
+    and the prune. That is the time of the judgment and of one call, and the next attempt
+    takes a new permit. A tab stores its draft two seconds after the last edit
+    (TOPO-UIFORK-4), so a person who edits voids a permit now and then, not every one. A
+    client that writes the fork without a pause can hold back the release, of that
+    reservation only, for as long as it goes on.
   - An attempt makes at most two calls to cabling, however many devices the marker names, and
     an edit that takes devices off makes at most three attempts, after its commit. So what an
     earlier edit left owed adds no call to a later one.
