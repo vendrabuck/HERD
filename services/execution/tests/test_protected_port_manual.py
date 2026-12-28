@@ -23,6 +23,7 @@ from app.services.execution_service import (
     PROTECTED_PORT_UNDO_DETAIL,
     PROTECTED_PORTS_UNAVAILABLE_DETAIL,
 )
+from app.services.nats_consumer import WIRING_SYSTEM_USER
 from app.services.wiring import upstream
 from app.services.wiring.upstream import ProtectedPortsUnavailable, TransientUpstreamError
 from httpx import ASGITransport, AsyncClient
@@ -296,19 +297,21 @@ async def test_an_action_that_is_not_a_port_action_reads_nothing(client, cabling
     assert cabling.asked == []
 
 
-async def _failed_run(action, port_a=None, port_b=None, kwargs=None) -> str:
+async def _failed_run(
+    action, port_a=None, port_b=None, kwargs=None, *, user=None, initiator="wiring"
+) -> str:
     async with Sessions() as s:
         run = ExecutionRun(
             device_id=uuid.UUID(DEVICE_ID),
             driver_id=uuid.UUID(DEVICE["driver_id"]),
             driver_sha256="abc",
             action=action,
-            user_id=uuid.UUID(ADMIN["sub"]),
+            user_id=user or uuid.UUID(ADMIN["sub"]),
             status="FAILED",
             port_a=port_a,
             port_b=port_b,
             input_params={"dry_run": False, "method_kwargs": kwargs},
-            initiator="wiring",
+            initiator=initiator,
         )
         s.add(run)
         await s.commit()
@@ -343,6 +346,41 @@ async def test_a_run_retry_on_a_protected_port_is_refused_409(
 async def test_a_run_retry_on_an_ordinary_port_runs(client, cabling, driver):
     cabling.answer = ()
     run_id = await _failed_run("connect_ports", "eth1", "eth2")
+    resp = await client.post(f"/runs/{run_id}/retry")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "SUCCESS"
+
+
+# --- a wiring pass's VLAN join is not retried as a run (CFG-RUN-13) ---
+
+
+@pytest.mark.parametrize("initiator", ["wiring", "retry", "unknown"])
+async def test_a_retry_of_a_wiring_join_is_refused_409(client, cabling, driver, initiator):
+    """Whatever started the run last: a retry keeps the user of the run it repeats, and a
+    run older than the initiator column is known by that user too."""
+    cabling.answer = ()
+    kwargs = {"port": "eth1", "vlan_id": 4, "tag": "tagged"}
+    run_id = await _failed_run(
+        "add_to_vlan", "eth1", kwargs=kwargs, user=WIRING_SYSTEM_USER, initiator=initiator
+    )
+    resp = await client.post(f"/runs/{run_id}/retry")
+    assert resp.status_code == 409
+    assert resp.json() == {
+        "detail": "A port's VLAN join made by a reservation's wiring cannot be retried as a run; "
+        "use Retry failed on the reservation's Wiring tab instead"
+    }
+    assert len(await _runs()) == 1, "no new run row"
+    driver.load.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("action", "user"),
+    [("remove_from_vlan", WIRING_SYSTEM_USER), ("add_to_vlan", None)],
+    ids=["a_wiring_removal", "an_admin_s_own_join"],
+)
+async def test_every_other_vlan_run_is_retried_as_before(client, cabling, driver, action, user):
+    cabling.answer = ()
+    run_id = await _failed_run(action, "eth1", kwargs={"port": "eth1", "vlan_id": 4}, user=user)
     resp = await client.post(f"/runs/{run_id}/retry")
     assert resp.status_code == 200, resp.text
     assert resp.json()["status"] == "SUCCESS"
