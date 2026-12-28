@@ -142,21 +142,23 @@ export function useForkAutosave(params: {
   // (an imperative call, not a render-time effect) can cancel it directly.
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // THE answer to "is there something to send?": the draft the canvas held now is owed as,
-  // or null when it is stored, or when nothing may be sent. While a draft is on its way,
-  // that one may be stored after this, and then only a newer one replaces it.
+  // or null when it is stored, or when nothing may be sent. A draft still on its way, sent
+  // after the canvas that is stored, may replace that one, and then only a newer one helps.
   const enabledRef = useRef(false);
-  const inFlightRef = useRef(new Set<Promise<void>>());
+  // The draft PUTs with no answer yet, by their sequence numbers.
+  const inFlightRef = useRef(new Map<number, Promise<void>>());
+  // The newest draft PUT that has been settled, or that a settled Commit came after.
+  const settledSeqRef = useRef(0);
   const owedDraft = useCallback(() => {
     const { id, signature: held, canvas: current } = latestRef.current;
     if (!id || !enabledRef.current || lastSavedRef.current === null) return null;
-    if (held === lastSavedRef.current && inFlightRef.current.size === 0) return null;
+    const newerOut = [...inFlightRef.current.keys()].some((seq) => seq > settledSeqRef.current);
+    if (held === lastSavedRef.current && !newerOut) return null;
     return { id, signature: held, canvas: current };
   }, []);
   // Bumped to arm the debounce for a canvas that did not change just now.
   const [owedDrafts, setOwedDrafts] = useState(0);
 
-  // The newest draft PUT that has been settled, or that a settled Commit came after.
-  const settledSeqRef = useRef(0);
   // THE way the end of a write changes what is known to be stored: `stored` is the
   // canvas it stored, or UNKNOWN_STORED when no answer says whether it did. `seq` is the
   // draft PUT's own; a Commit has none, and is newer than every draft sent before it ended.
@@ -212,9 +214,9 @@ export function useForkAutosave(params: {
         setRefused(refusalOf(err, target.signature));
       })
       .finally(() => {
-        inFlightRef.current.delete(settled);
+        inFlightRef.current.delete(seq);
       });
-    inFlightRef.current.add(settled);
+    inFlightRef.current.set(seq, settled);
   }, [armOwed, editedAs, recordStored, settle, tellValidated]);
 
   // Seed the baseline when autosave is enabled and holds none: the first time, and
@@ -278,7 +280,7 @@ export function useForkAutosave(params: {
     }
     const owed = owedDraft();
     if (owed) putDraft(owed);
-    return Promise.all(inFlightRef.current).then(() => undefined);
+    return Promise.all(inFlightRef.current.values()).then(() => undefined);
   }, [owedDraft, putDraft]);
 
   const forgetBaseline = useCallback(() => {

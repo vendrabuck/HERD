@@ -442,6 +442,14 @@ describe("useForkAutosave", () => {
         expect(labels()).toEqual(["b", "b"]);
       });
 
+      it("that was stored: leaving sends nothing, since the draft out is the older one", async () => {
+        const { result, unmount } = await draftOut();
+        act(() => result.current.markClean(canvasWith("a")));
+        await act(async () => void result.current.flush());
+        unmount();
+        expect(labels()).toEqual(["b"]);
+      });
+
       it("of the draft's own canvas that was stored: nothing is sent again", async () => {
         const { result, rerender, unmount, end } = await draftOut();
         rerender({ canvas: canvasWith("b") });
