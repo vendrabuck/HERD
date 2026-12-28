@@ -12,6 +12,7 @@ from herd_common.auth import make_auth_dependencies
 from herd_common.column_text import ColumnText, column_text
 from herd_common.config_redaction import redact_config
 from herd_common.internal_auth import internal_token_matches
+from herd_common.read_transaction import end_read_transaction
 from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 from herd_common.validation_errors import (
     FORWARD_ENVELOPE_BYTES,
@@ -710,6 +711,9 @@ async def retry_run(
                 "retried; start a new run instead"
             ),
         )
+
+    # The reads of other services below hold no pooled connection (CFG-EXEC-24).
+    await end_read_transaction(db)
 
     # Recover method_kwargs. A row whose stored copy is masked is read back from
     # its config version (CFG-RUN-7); any other row stored its arguments as sent
