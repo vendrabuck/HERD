@@ -5275,6 +5275,44 @@ async def _write_prunes_owed_after_edit(
     return discarded_type, discarded_entries
 
 
+async def _commit_reservation_edit(
+    db: AsyncSession,
+    reservation: Reservation,
+    *,
+    added_ids: list[uuid.UUID],
+    removed_ids: list[uuid.UUID],
+    end_time_changed: bool,
+) -> None:
+    """The last steps of `update_reservation`, once its status guard holds: stage
+    `reservation.updated`, commit, and read the row again."""
+    # Stage reservation.updated in the same transaction as the edit (issue #21),
+    # atomically with the device membership diff. Inventory is written only after
+    # this commit (issue #994).
+    await enqueue_event(
+        db,
+        OutboxEvent,
+        "herd.reservations.updated",
+        {
+            "event": "reservation.updated",
+            "reservation_id": str(reservation.id),
+            # The OWNER, not the acting caller, so notification fan-out reaches the
+            # owner when an admin edits their reservation (issue #2164), as the
+            # cancel event does; on the owner's own edit the two are the same.
+            "user_id": str(reservation.user_id),
+            "device_ids": [str(d) for d in reservation.device_ids],
+            "added_device_ids": [str(d) for d in added_ids],
+            "removed_device_ids": [str(d) for d in removed_ids],
+            # Only signal the end time when it actually changed. A metadata-only
+            # edit (e.g. purpose) must not advertise an unchanged "ends <time>".
+            "end_time_changed": end_time_changed,
+            "end_time": reservation.end_time.isoformat() if end_time_changed else None,
+            "purpose_category": reservation.purpose_category,
+        },
+    )
+    await db.commit()
+    await db.refresh(reservation)
+
+
 async def update_reservation(
     db: AsyncSession,
     reservation_id: uuid.UUID,
@@ -5528,32 +5566,13 @@ async def update_reservation(
     if not await _claim_status_transition(db, reservation.id, (observed_status,), observed_status):
         raise await _lose_edit_race(db, reservation_id, user_id, observed_status)
 
-    # Stage reservation.updated in the same transaction as the edit (issue #21),
-    # atomically with the device membership diff. Inventory is written only after
-    # this commit (issue #994).
-    await enqueue_event(
+    await _commit_reservation_edit(
         db,
-        OutboxEvent,
-        "herd.reservations.updated",
-        {
-            "event": "reservation.updated",
-            "reservation_id": str(reservation.id),
-            # The OWNER, not the acting caller, so notification fan-out reaches the
-            # owner when an admin edits their reservation (issue #2164), as the
-            # cancel event does; on the owner's own edit the two are the same.
-            "user_id": str(reservation.user_id),
-            "device_ids": [str(d) for d in reservation.device_ids],
-            "added_device_ids": [str(d) for d in added_ids],
-            "removed_device_ids": [str(d) for d in removed_ids],
-            # Only signal the end time when it actually changed. A metadata-only
-            # edit (e.g. purpose) must not advertise an unchanged "ends <time>".
-            "end_time_changed": end_time_changed,
-            "end_time": reservation.end_time.isoformat() if end_time_changed else None,
-            "purpose_category": reservation.purpose_category,
-        },
+        reservation,
+        added_ids=added_ids,
+        removed_ids=removed_ids,
+        end_time_changed=end_time_changed,
     )
-    await db.commit()
-    await db.refresh(reservation)
 
     if discarded_marker_type is not None:
         logger.error(
