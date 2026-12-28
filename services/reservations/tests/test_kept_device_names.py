@@ -646,7 +646,12 @@ async def test_a_device_removed_and_added_again_joined_again():
     rid = await insert({FW: "fw-01", SW: "sw-01"}, joined=JOINED)
     before = datetime.now(timezone.utc) - timedelta(seconds=2)  # SQLite keeps whole seconds.
     await _edit(rid, OWNER, "user", record(FW, "fw-01"))
-    with _All(inventory(record(FW, "fw-01"), record(SW, "sw-01"))):
+    # The removal's prune never reached cabling, so the add asks it for a permit.
+    no_fork = AsyncMock(return_value=httpx.Response(404, json={"detail": "Fork not found"}))
+    with (
+        _All(inventory(record(FW, "fw-01"), record(SW, "sw-01"))),
+        patch("app.services.reservation_service._cabling_fork_call", new=no_fork),
+    ):
         async with as_user(OWNER) as client:
             answer = await client.patch(f"/{rid}", json={"device_ids": [str(FW), str(SW)]})
     assert answer.status_code == 200, answer.text

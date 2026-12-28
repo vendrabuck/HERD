@@ -1,16 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Trash2 } from "lucide-react";
 import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
 import { BULK_CONNECTION_LIMIT, useDeviceConnections } from "@/api/connections";
 import { usePortAvailability } from "@/components/topology-editor/wiring/usePortAvailability";
-import {
-  PortColumn,
-  ROW_HEIGHT,
-  type PortRowVisual,
-  type Side,
-} from "@/components/topology-editor/wiring/PortColumn";
-import { filterPorts } from "@/components/topology-editor/wiring/filterPorts";
+import type { PortRowVisual, Side } from "@/components/topology-editor/wiring/PortColumn";
+import { PortPicker } from "@/components/topology-editor/wiring/PortPicker";
+import { usePortPicker } from "@/components/topology-editor/wiring/usePortPicker";
 import { DeviceSearchPicker, type PickedDevice } from "./DeviceSearchPicker";
 import {
   applyBulkResult,
@@ -39,39 +35,9 @@ export interface MultiConnectDialogProps {
   onCancel: () => void;
 }
 
-interface Selection {
-  side: Side;
-  port: Port;
-}
-
-interface PressState {
-  side: Side;
-  port: Port;
-  startX: number;
-  startY: number;
-  moved: boolean;
-}
-
-interface LineGeom {
-  id: string;
-  y1: number;
-  y2: number;
-  sourceClamped: boolean;
-  targetClamped: boolean;
-}
-
-// Pointer movement past this many pixels between mousedown and mouseup turns
-// the gesture into a drag; short of that it is a click. Mirrors WiringDialog's
-// arbitration: one global mousemove/mouseup pair, in-flight press state in a
-// ref rather than reactive state.
-const MOVE_THRESHOLD = 4;
-
-// Module-level stable references (the issue #517 lesson): a fresh `[]` or
-// `new Set()` default evaluated per render feeds unstable values into the memo
-// and layout-effect dependency chains below, which reruns the geometry effect
-// every render, which calls setLineGeoms every render: an infinite render loop
-// jsdom does not catch. Every "no data yet" case must resolve to the SAME
-// object reference.
+// Module-level stable references: a fresh `[]` or `new Set()` evaluated per
+// render would give every memo below a new value on every render. Every "no
+// data yet" case must resolve to the SAME object reference.
 const NO_CONNECTIONS: Connection[] = [];
 const NO_PAIR_KEYS: ReadonlySet<string> = new Set<string>();
 
@@ -105,15 +71,6 @@ function strokeFor(line: StagedLine): string {
   return LINE_STROKE;
 }
 
-function EmptyColumn({ side }: { side: Side }) {
-  return (
-    <div className="flex flex-col w-[240px] shrink-0" data-testid={`port-column-${side}-empty`}>
-      <div className="h-[94px] shrink-0 bg-gray-50 border-b border-gray-200" />
-      <p className="text-xs text-gray-400 p-2">No device selected</p>
-    </div>
-  );
-}
-
 /**
  * Admin multi-connection dialog: pick two devices, stage many cables between
  * them across two virtualized port columns, then register the whole batch in
@@ -125,22 +82,15 @@ function EmptyColumn({ side }: { side: Side }) {
  * double-cabled ports. The only hard block is a port already used by another
  * line in the CURRENT staging session.
  *
- * The gesture arbitration, line geometry, and column plumbing deliberately
- * mirror the topology editor's WiringDialog and reuse its wiring/ primitives
- * unchanged; the duplicated shell is tracked for extraction as a follow-up.
+ * The columns, the gestures, and the drawn lines are the shared `PortPicker` over
+ * `usePortPicker`, which the topology editor's WiringDialog uses too.
  */
 export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: MultiConnectDialogProps) {
   const [deviceA, setDeviceA] = useState<PickedDevice | null>(null);
   const [deviceB, setDeviceB] = useState<PickedDevice | null>(null);
 
-  const { source, target, connectionsUnknown } = usePortAvailability(
-    deviceA?.id ?? "",
-    deviceB?.id ?? "",
-  );
-  const sideData: Record<Side, typeof source> = useMemo(
-    () => ({ source, target }),
-    [source, target],
-  );
+  const availability = usePortAvailability(deviceA?.id ?? "", deviceB?.id ?? "");
+  const { source, target, connectionsUnknown } = availability;
 
   // Same query key as usePortAvailability's own A-side call, so this is a
   // cache read, not a second request. usePortAvailability reduces connections
@@ -148,31 +98,12 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
   const { data: deviceAConnections } = useDeviceConnections(deviceA?.id);
 
   const [lines, setLines] = useState<StagedLine[]>([]);
-  const [pendingSource, setPendingSource] = useState<Selection | null>(null);
-  const [dragFrom, setDragFrom] = useState<Selection | null>(null);
-  const [filter, setFilterState] = useState<Record<Side, string>>({ source: "", target: "" });
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
   const [reviewOpen, setReviewOpen] = useState(false);
-  // A message naming a port holds the name in its own <bdi> (issue #1854).
-  const [errorMessage, setErrorMessage] = useState<ReactNode>(null);
   const [summary, setSummary] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [connectionType, setConnectionType] = useState("ethernet");
   const [notes, setNotes] = useState("");
-  const [lineGeoms, setLineGeoms] = useState<LineGeom[]>([]);
-  // Numeric pixel width for the SVG path data. A percentage inside a path `d`
-  // is not valid path syntax at all; jsdom never parses it, so that class of
-  // bug only shows in a real browser.
-  const [areaWidth, setAreaWidth] = useState(0);
-  const [scrollTick, setScrollTick] = useState<Record<Side, number>>({ source: 0, target: 0 });
-
-  const areaRef = useRef<HTMLDivElement>(null);
-  const rowRefs = useRef<Record<Side, Map<string, HTMLDivElement>>>({
-    source: new Map(),
-    target: new Map(),
-  });
-  const scrollTopRef = useRef<Record<Side, number>>({ source: 0, target: 0 });
-  const pressRef = useRef<PressState | null>(null);
 
   const existingKeys = useMemo(() => {
     if (!deviceA || !deviceB) return NO_PAIR_KEYS;
@@ -203,57 +134,8 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
     [sourceVisuals, targetVisuals],
   );
 
-  // The exact lists PortColumn renders: "Connect 1:1 in order" pairs only what
-  // the user can currently see, never reaching past an active filter.
-  const filteredSourcePorts = useMemo(
-    () => filterPorts(source.ports, filter.source),
-    [source.ports, filter.source],
-  );
-  const filteredTargetPorts = useMemo(
-    () => filterPorts(target.ports, filter.target),
-    [target.ports, filter.target],
-  );
-
-  const sourcePortIndex = useMemo(
-    () => new Map(source.ports.map((p, i) => [p.id, i])),
-    [source.ports],
-  );
-  const targetPortIndex = useMemo(
-    () => new Map(target.ports.map((p, i) => [p.id, i])),
-    [target.ports],
-  );
-  const portIndexBySide: Record<Side, Map<string, number>> = useMemo(
-    () => ({ source: sourcePortIndex, target: targetPortIndex }),
-    [sourcePortIndex, targetPortIndex],
-  );
-
-  const freeCounts = useMemo(
-    () => ({
-      source: source.ports.filter((p) => sourceVisuals.get(p.id)?.status === "free").length,
-      target: target.ports.filter((p) => targetVisuals.get(p.id)?.status === "free").length,
-    }),
-    [source.ports, target.ports, sourceVisuals, targetVisuals],
-  );
-
   const duplicateCount = useMemo(() => lines.filter((l) => l.duplicate).length, [lines]);
   const interactionDisabled = connectionsUnknown || submitting;
-
-  const registerRowRef = useCallback((side: Side, portId: string, el: HTMLDivElement | null) => {
-    if (el) rowRefs.current[side].set(portId, el);
-    else rowRefs.current[side].delete(portId);
-  }, []);
-
-  const sourceScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
-    scrollTopRef.current.source = e.currentTarget.scrollTop;
-    setScrollTick((t) => ({ ...t, source: t.source + 1 }));
-  }, []);
-  const targetScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
-    scrollTopRef.current.target = e.currentTarget.scrollTop;
-    setScrollTick((t) => ({ ...t, target: t.target + 1 }));
-  }, []);
-  const bumpBothScrollTicks = useCallback(() => {
-    setScrollTick((t) => ({ source: t.source + 1, target: t.target + 1 }));
-  }, []);
 
   const buildLine = useCallback(
     (src: Port, tgt: Port): StagedLine => ({
@@ -270,173 +152,21 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
     [existingKeys, source.cabled, target.cabled],
   );
 
-  const completeConnection = useCallback(
-    (a: Selection, b: Selection) => {
-      const src = a.side === "source" ? a.port : b.port;
-      const tgt = a.side === "target" ? a.port : b.port;
+  const addLine = useCallback(
+    (src: Port, tgt: Port) => {
       // Only reachable when the same device is picked on both sides; the
       // backend rejects it with this exact wording, so refuse it up front
       // rather than spending a batch row on a guaranteed rejection.
-      if (src.id === tgt.id) {
-        setPendingSource(null);
-        setErrorMessage("Cannot connect a port to itself");
-        return;
-      }
+      if (src.id === tgt.id) return "Cannot connect a port to itself";
       setLines((prev) => [...prev, buildLine(src, tgt)]);
-      setPendingSource(null);
-      setErrorMessage(null);
+      return null;
     },
     [buildLine],
   );
 
-  // The single activation path, shared by a genuine click (mousedown+mouseup
-  // with no movement) and keyboard Enter/Space on a row.
-  const handlePortActivate = useCallback(
-    (side: Side, port: Port) => {
-      if (interactionDisabled) return;
-      const visual = visuals[side].get(port.id);
-      if (visual?.status === "session-wired") {
-        setErrorMessage(<><bdi className={BREAK_ANYWHERE_CLASS}>{containedText(port.name)}</bdi> already has a line in this session</>);
-        return;
-      }
-      if (!pendingSource) {
-        setPendingSource({ side, port });
-        setErrorMessage(null);
-        return;
-      }
-      if (pendingSource.side === side) {
-        setPendingSource(pendingSource.port.id === port.id ? null : { side, port });
-        setErrorMessage(null);
-        return;
-      }
-      // Re-validate the ARMED port before completing: it can have gone stale
-      // since arming (for instance "Connect 1:1 in order" claimed it) without
-      // pendingSource being explicitly cleared.
-      const armedVisual = visuals[pendingSource.side].get(pendingSource.port.id);
-      if (armedVisual?.status !== "free") {
-        setPendingSource(null);
-        setErrorMessage(
-          <>
-            <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(pendingSource.port.name)}</bdi> is no longer available; pick a source port again
-          </>,
-        );
-        return;
-      }
-      completeConnection(pendingSource, { side, port });
-    },
-    [interactionDisabled, visuals, pendingSource, completeConnection],
-  );
-
-  const handlePortMouseDown = useCallback((side: Side, port: Port, e: React.MouseEvent) => {
-    pressRef.current = { side, port, startX: e.clientX, startY: e.clientY, moved: false };
-  }, []);
-
-  const sourceMouseDown = useCallback(
-    (port: Port, e: React.MouseEvent) => handlePortMouseDown("source", port, e),
-    [handlePortMouseDown],
-  );
-  const targetMouseDown = useCallback(
-    (port: Port, e: React.MouseEvent) => handlePortMouseDown("target", port, e),
-    [handlePortMouseDown],
-  );
-  const sourceRegisterRowRef = useCallback(
-    (portId: string, el: HTMLDivElement | null) => registerRowRef("source", portId, el),
-    [registerRowRef],
-  );
-  const targetRegisterRowRef = useCallback(
-    (portId: string, el: HTMLDivElement | null) => registerRowRef("target", portId, el),
-    [registerRowRef],
-  );
-
-  // One global press tracker decides click vs drag; pressRef survives the
-  // resubscriptions this effect goes through when its closed-over data changes.
-  useEffect(() => {
-    function onMove(e: MouseEvent) {
-      const press = pressRef.current;
-      if (!press || press.moved) return;
-      const dx = e.clientX - press.startX;
-      const dy = e.clientY - press.startY;
-      if (Math.hypot(dx, dy) > MOVE_THRESHOLD) {
-        press.moved = true;
-        setDragFrom({ side: press.side, port: press.port });
-      }
-    }
-
-    function onUp(e: MouseEvent) {
-      const press = pressRef.current;
-      if (!press) return;
-      pressRef.current = null;
-      setDragFrom(null);
-
-      if (press.moved) {
-        if (interactionDisabled) return;
-        const originVisual = visuals[press.side].get(press.port.id);
-        if (originVisual?.status !== "free") return;
-        const el = (e.target as HTMLElement)?.closest?.("[data-port-id]") as HTMLElement | null;
-        if (el) {
-          const portId = el.getAttribute("data-port-id");
-          const side = el.getAttribute("data-side") as Side | null;
-          const status = el.getAttribute("data-status");
-          if (portId && side && side !== press.side && status === "free") {
-            const port = sideData[side].ports.find((p) => p.id === portId);
-            if (port) {
-              completeConnection({ side: press.side, port: press.port }, { side, port });
-              return;
-            }
-          }
-        }
-        setPendingSource(null);
-        return;
-      }
-
-      handlePortActivate(press.side, press.port);
-    }
-
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-    return () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-  }, [interactionDisabled, visuals, sideData, completeConnection, handlePortActivate]);
-
-  // Endpoints come from the mounted row refs; a port scrolled or filtered out
-  // of view has no ref and clamps to whichever edge its estimated position
-  // (index * ROW_HEIGHT - scroll offset) falls past.
-  useLayoutEffect(() => {
-    const area = areaRef.current;
-    if (!area) return;
-    const areaRect = area.getBoundingClientRect();
-
-    function endpointY(side: Side, portId: string): { y: number; clamped: boolean } {
-      const el = rowRefs.current[side].get(portId);
-      if (el) {
-        const r = el.getBoundingClientRect();
-        return { y: r.top + r.height / 2 - areaRect.top, clamped: false };
-      }
-      const idx = portIndexBySide[side].get(portId) ?? 0;
-      const estimatedTop = idx * ROW_HEIGHT - scrollTopRef.current[side];
-      return { y: estimatedTop < 0 ? 0 : areaRect.height, clamped: true };
-    }
-
-    const geoms: LineGeom[] = lines.map((line) => {
-      const s = endpointY("source", line.sourcePortId);
-      const t = endpointY("target", line.targetPortId);
-      return { id: line.id, y1: s.y, y2: t.y, sourceClamped: s.clamped, targetClamped: t.clamped };
-    });
-    setAreaWidth(areaRect.width);
-    setLineGeoms(geoms);
-  }, [lines, filter.source, filter.target, scrollTick.source, scrollTick.target, portIndexBySide]);
-
-  useEffect(() => {
-    const area = areaRef.current;
-    if (!area || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => bumpBothScrollTicks());
-    observer.observe(area);
-    return () => observer.disconnect();
-  }, [bumpBothScrollTicks]);
-
-  const lineGeomById = useMemo(() => new Map(lineGeoms.map((g) => [g.id, g])), [lineGeoms]);
+  const picker = usePortPicker({ availability, visuals, disabled: interactionDisabled, addLine });
+  const { armed, dragFrom, freeShown, freeCounts, errorMessage, setErrorMessage, disarm, onFilterChange } =
+    picker;
 
   const handleRemoveLine = useCallback((lineId: string) => {
     setLines((prev) => prev.filter((l) => l.id !== lineId));
@@ -449,8 +179,6 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
       setErrorMessage("Pick a device on each side first");
       return;
     }
-    const freeSource = filteredSourcePorts.filter((p) => sourceVisuals.get(p.id)?.status === "free");
-    const freeTarget = filteredTargetPorts.filter((p) => targetVisuals.get(p.id)?.status === "free");
     const added: StagedLine[] = [];
     if (deviceA.id === deviceB.id) {
       // Both columns list the same device's ports (loopback cabling), so
@@ -458,8 +186,8 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
       // intersect the two independently-filtered free-port lists by id (in
       // source-column order) and pair adjacent entries: (p1,p2), (p3,p4), ...
       // An odd port left over stays unpaired, and no port appears twice.
-      const freeTargetIds = new Set(freeTarget.map((p) => p.id));
-      const pairable = freeSource.filter((p) => freeTargetIds.has(p.id));
+      const freeTargetIds = new Set(freeShown.target.map((p) => p.id));
+      const pairable = freeShown.source.filter((p) => freeTargetIds.has(p.id));
       if (pairable.length < 2) {
         setErrorMessage("Need at least two free ports to pair");
         return;
@@ -468,28 +196,18 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
         added.push(buildLine(pairable[i], pairable[i + 1]));
       }
     } else {
-      const n = Math.min(freeSource.length, freeTarget.length);
+      const n = Math.min(freeShown.source.length, freeShown.target.length);
       if (n === 0) {
         setErrorMessage("No free ports left to pair");
         return;
       }
       for (let i = 0; i < n; i++) {
-        added.push(buildLine(freeSource[i], freeTarget[i]));
+        added.push(buildLine(freeShown.source[i], freeShown.target[i]));
       }
     }
     setLines((prev) => [...prev, ...added]);
-    setPendingSource(null);
-    setErrorMessage(null);
-  }, [
-    interactionDisabled,
-    deviceA,
-    deviceB,
-    filteredSourcePorts,
-    filteredTargetPorts,
-    sourceVisuals,
-    targetVisuals,
-    buildLine,
-  ]);
+    disarm(null);
+  }, [interactionDisabled, deviceA, deviceB, freeShown, buildLine, setErrorMessage, disarm]);
 
   const handleConfirm = useCallback(async () => {
     if (!deviceA || !deviceB || lines.length === 0 || interactionDisabled) return;
@@ -521,26 +239,19 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
     } finally {
       setSubmitting(false);
     }
-  }, [deviceA, deviceB, lines, interactionDisabled, connectionType, notes, onSubmit, onSuccess]);
-
-  const handleAreaClick = useCallback((e: React.MouseEvent) => {
-    if (e.target === e.currentTarget) setSelectedLineId(null);
-  }, []);
+  }, [deviceA, deviceB, lines, interactionDisabled, connectionType, notes, onSubmit, onSuccess, setErrorMessage]);
 
   const handleDeviceChange = useCallback(
     (side: Side, device: PickedDevice | null) => {
       if (side === "source") setDeviceA(device);
       else setDeviceB(device);
-      setPendingSource(null);
       setSelectedLineId(null);
       setSummary(null);
-      setFilterState((f) => ({ ...f, [side]: "" }));
-      setErrorMessage(
-        lines.length > 0 ? "Staged connections were cleared because the device changed" : null,
-      );
+      onFilterChange[side]("");
+      disarm(lines.length > 0 ? "Staged connections were cleared because the device changed" : null);
       setLines([]);
     },
-    [lines.length],
+    [lines.length, onFilterChange, disarm],
   );
 
   const selectSourceDevice = useCallback(
@@ -554,38 +265,12 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
   );
   const clearTargetDevice = useCallback(() => handleDeviceChange("target", null), [handleDeviceChange]);
 
-  const sourceFilterChange = useCallback(
-    (value: string) => setFilterState((f) => ({ ...f, source: value })),
-    [],
-  );
-  const targetFilterChange = useCallback(
-    (value: string) => setFilterState((f) => ({ ...f, target: value })),
-    [],
-  );
-  const sourceActivate = useCallback(
-    (port: Port) => handlePortActivate("source", port),
-    [handlePortActivate],
-  );
-  const targetActivate = useCallback(
-    (port: Port) => handlePortActivate("target", port),
-    [handlePortActivate],
-  );
-
-  const armedOrDraggedSide = pendingSource?.side ?? dragFrom?.side ?? null;
-  const highlightForSide = (side: Side) => armedOrDraggedSide !== null && armedOrDraggedSide !== side;
-  const armedPortIdForSide = (side: Side) =>
-    pendingSource?.side === side
-      ? pendingSource.port.id
-      : dragFrom?.side === side
-        ? dragFrom.port.id
-        : null;
-
   const hint = !deviceA || !deviceB
     ? "Pick a device on each side to list its ports"
     : dragFrom
       ? "Release on a highlighted port"
-      : pendingSource
-        ? <><bdi className={BREAK_ANYWHERE_CLASS}>{containedText(pendingSource.port.name)}</bdi> selected. Click a port on the other side to connect</>
+      : armed
+        ? <><bdi className={BREAK_ANYWHERE_CLASS}>{containedText(armed.port.name)}</bdi> selected. Click a port on the other side to connect</>
         : "Drag from one port to another, or click one then the other";
 
   const confirmLabel = submitting
@@ -595,33 +280,6 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
       : lines.length === 1
         ? "Create 1 connection"
         : `Create ${lines.length} connections`;
-
-  const filteredPorts: Record<Side, Port[]> = { source: filteredSourcePorts, target: filteredTargetPorts };
-  const devices: Record<Side, PickedDevice | null> = { source: deviceA, target: deviceB };
-  const filterChangeForSide: Record<Side, (value: string) => void> = {
-    source: sourceFilterChange,
-    target: targetFilterChange,
-  };
-
-  function columnDataProps(side: Side) {
-    const device = devices[side];
-    return {
-      side,
-      deviceName: device?.name ?? "",
-      topologyType: device?.topologyType ?? ("PHYSICAL" as const),
-      ports: filteredPorts[side],
-      totalCount: sideData[side].ports.length,
-      isLoading: sideData[side].isLoading,
-      loadError: sideData[side].loadError,
-      visuals: visuals[side],
-      cabledCount: sideData[side].cabled.size,
-      filter: filter[side],
-      onFilterChange: filterChangeForSide[side],
-      armedPortId: armedPortIdForSide(side),
-      highlightFree: highlightForSide(side),
-      interactionDisabled,
-    };
-  }
 
   return (
     <Modal
@@ -656,117 +314,57 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
           </div>
         </div>
 
-        <div className="flex flex-1 min-h-0">
-          {deviceA ? (
-            <PortColumn
-              {...columnDataProps("source")}
-              onPortMouseDown={sourceMouseDown}
-              onPortActivate={sourceActivate}
-              registerRowRef={sourceRegisterRowRef}
-              onScroll={sourceScroll}
-            />
-          ) : (
-            <EmptyColumn side="source" />
-          )}
-
-          <div className="flex-1 flex flex-col border-x border-gray-200 min-w-[240px]">
-            <div className="h-[94px] shrink-0 bg-gray-50 border-b border-gray-200 px-3 py-2 flex flex-col gap-2">
-              <span className="text-xs font-medium text-gray-600">Staged connections</span>
-              <p className="text-[11px] text-gray-500">{hint}</p>
-            </div>
-
-            <div
-              ref={areaRef}
-              onClick={handleAreaClick}
-              className="relative flex-1 min-h-[220px] overflow-hidden bg-white"
-            >
-              {lines.length === 0 ? (
-                <p className="absolute inset-0 flex items-center justify-center text-xs text-gray-400">
-                  No connections staged
-                </p>
-              ) : (
-                <svg className="absolute inset-0 w-full h-full pointer-events-none" aria-hidden="true">
-                  {lines.map((line) => {
-                    const g = lineGeomById.get(line.id);
-                    if (!g) return null;
-                    const opacity = g.sourceClamped || g.targetClamped ? 0.35 : 1;
-                    const midX = areaWidth / 2;
-                    return (
-                      <path
-                        key={g.id}
-                        data-testid={`staged-line-${g.id}`}
-                        d={`M 0 ${g.y1} C ${midX} ${g.y1}, ${midX} ${g.y2}, ${areaWidth} ${g.y2}`}
-                        stroke={strokeFor(line)}
-                        strokeWidth={2}
-                        strokeDasharray={line.duplicate || line.error ? "4 3" : undefined}
-                        fill="none"
-                        opacity={opacity}
-                      />
-                    );
-                  })}
-                </svg>
-              )}
-
-              {lines.map((line) => {
-                const geom = lineGeomById.get(line.id);
-                const midY = geom ? (geom.y1 + geom.y2) / 2 : 0;
-                const isSelected = selectedLineId === line.id;
-                const flag = line.error ? "REJECTED" : line.duplicate ? "DUPLICATE" : null;
-                return (
-                  <div
-                    key={line.id}
-                    style={{ position: "absolute", left: "50%", top: midY, transform: "translate(-50%, -50%)" }}
-                    className="pointer-events-auto"
-                  >
-                    {isSelected ? (
-                      <div className="flex items-center gap-1 bg-white border border-gray-200 rounded-md shadow-xl px-2 py-1">
-                        <span className="font-mono text-[11px] text-gray-700">
-                          <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(line.sourcePortName)}</bdi> to <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(line.targetPortName)}</bdi>
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveLine(line.id)}
-                          aria-label={`Delete line ${line.sourcePortName} to ${line.targetPortName}`}
-                          className="p-1 rounded text-gray-500 hover:text-red-600 hover:bg-red-50"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        data-testid={`line-pill-${line.id}`}
-                        aria-label={`Select line ${line.sourcePortName} to ${line.targetPortName}`}
-                        onClick={() => setSelectedLineId(line.id)}
-                        className="rounded border bg-white px-1 py-0.5 text-[10px] font-medium leading-none"
-                        style={{ borderColor: strokeFor(line), color: strokeFor(line) }}
-                      >
-                        {flag ?? (
-                          <span
-                            className="inline-block w-1.5 h-1.5 rounded-full align-middle"
-                            style={{ background: strokeFor(line) }}
-                          />
-                        )}
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {deviceB ? (
-            <PortColumn
-              {...columnDataProps("target")}
-              onPortMouseDown={targetMouseDown}
-              onPortActivate={targetActivate}
-              registerRowRef={targetRegisterRowRef}
-              onScroll={targetScroll}
-            />
-          ) : (
-            <EmptyColumn side="target" />
-          )}
-        </div>
+        <PortPicker
+          picker={picker}
+          devices={{ source: deviceA, target: deviceB }}
+          header={<span className="text-xs font-medium text-gray-600">Staged connections</span>}
+          hint={hint}
+          lines={lines}
+          emptyText="No connections staged"
+          lineTestId="staged-line"
+          lineStyle={(line) => ({
+            stroke: strokeFor(line),
+            strokeDasharray: line.duplicate || line.error ? "4 3" : undefined,
+          })}
+          onAreaClick={() => setSelectedLineId(null)}
+          renderLineControl={(line) =>
+            selectedLineId === line.id ? (
+              <div className="flex items-center gap-1 bg-white border border-gray-200 rounded-md shadow-xl px-2 py-1">
+                <span className="font-mono text-[11px] text-gray-700">
+                  <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(line.sourcePortName)}</bdi> to <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(line.targetPortName)}</bdi>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleRemoveLine(line.id)}
+                  aria-label={`Delete line ${line.sourcePortName} to ${line.targetPortName}`}
+                  className="p-1 rounded text-gray-500 hover:text-red-600 hover:bg-red-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                data-testid={`line-pill-${line.id}`}
+                aria-label={`Select line ${line.sourcePortName} to ${line.targetPortName}`}
+                onClick={() => setSelectedLineId(line.id)}
+                className="rounded border bg-white px-1 py-0.5 text-[10px] font-medium leading-none"
+                style={{ borderColor: strokeFor(line), color: strokeFor(line) }}
+              >
+                {line.error ? (
+                  "REJECTED"
+                ) : line.duplicate ? (
+                  "DUPLICATE"
+                ) : (
+                  <span
+                    className="inline-block w-1.5 h-1.5 rounded-full align-middle"
+                    style={{ background: strokeFor(line) }}
+                  />
+                )}
+              </button>
+            )
+          }
+        />
 
         {reviewOpen && (
           <div
