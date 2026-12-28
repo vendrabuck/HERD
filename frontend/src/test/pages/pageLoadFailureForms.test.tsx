@@ -15,7 +15,7 @@ import type { ReactElement } from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.mock("react-hot-toast", () => ({
-  default: { success: vi.fn(), error: vi.fn() },
+  default: { success: vi.fn(), error: vi.fn(), remove: vi.fn() },
 }));
 
 // DevicePage's sub-sections fetch on their own and have their own suites.
