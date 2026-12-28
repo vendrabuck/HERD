@@ -219,22 +219,43 @@ recoverable.
 
 ### L2 memberships left by an earlier release
 
-Before the release that carries issue #2132, a VLAN membership row whose removal
-failed (the switch was down during a fork save that dropped the port, for example) was
-moved onto the port's new allocation when a later save put the port back, so no row
-named the old VLAN number any more and nothing removed the port from it. The upgrade
-does not repair those rows: the ledger no longer holds the old number, so they cannot
-be found from it. If your switches had such a failure, check them by hand after the
-upgrade. For each port of a reservation that the Wiring tab lists under "L2 VLAN
-memberships", compare the VLANs the switch shows the port in with the VLAN numbers the
-tab lists for that port; remove the port from any VLAN that no listed row names, with
-the switch's own CLI. The `execution_runs` history narrows the search: a
-`remove_from_vlan` run that ended `FAILED` for a port that later has a successful
-`add_to_vlan` run is such a case. From this release on, a failed removal keeps its own
-row on its VLAN allocation until the retry removes it. A later join of the port on
-another allocation records a row of its own beside it, and the Wiring tab then shows
-both rows for the port; a join on the same allocation, which stays assigned while the
-removal is owed (next section), takes the row back. When that join fails and a cable
+A VLAN join is recorded in a membership row before the switch is asked for it (WIRE-L2-9 of
+`docs/specs/provisioning-and-wiring.md`). The upgrade that brings this rule, execution
+migration 0036, also reads the `execution_runs` history: each port that wiring joined to a
+VLAN, that no later successful `remove_from_vlan` run took out of it, and that no membership
+row names in that VLAN gets a row.
+
+Before the upgrade, stop every execution container, the health poller replicas included
+(`docker compose stop execution`, and the same for any replica you added), then build and
+start the new release as above. Execution's old code must not run beside the migrated tables,
+since it does not follow the rule.
+
+After it, read one line of the execution log, action `l2_rows_written_from_runs`:
+
+- `to_join`: rows of live reservations. The first retry ticks ask the topology of the
+  reservation and join the port, or remove it when the topology no longer has it.
+- `to_remove`: rows that owe one removal. The retry ticks drive it. A port that was out of the
+  VLAN already costs one call, which changes nothing.
+- `without_allocation`: ports the migration writes no row for, because the reservation has no
+  allocation of that number.
+
+The rows are listed on each reservation's Wiring tab under "L2 VLAN memberships", with the last
+error `join found in the run history at an upgrade; its result is not recorded` or `the port's
+join on this VLAN allocation landed or may have landed; pending removal from its number`, and
+leave it, or read `ACTIVE`, as the retry finishes them: at most `WIRING_RETRY_BATCH_SIZE` of
+them each `WIRING_RETRY_INTERVAL_SECONDS`. With all three counts at 0 there is nothing to do.
+A row that is still `FAILED` after that is a removal or a join the switch refuses: its last
+error says why, and the next section says what ends it.
+
+The history does not hold a run that was deleted, nor does the migration count a join made by
+hand through `POST /api/execution/execute`. When `without_allocation` is above 0, or runs were
+deleted, compare the VLANs each switch shows a port in with the numbers the Wiring tab lists
+for it, and remove the port from a VLAN no row names with the switch's own CLI.
+
+A failed removal keeps its own row on its VLAN allocation until the retry removes the port. A
+later join of the port on another allocation records a row of its own beside it, and the Wiring
+tab then shows both rows for the port; a join on the same allocation, which stays assigned while
+the removal is owed (next section), takes the row back. When that join fails and a cable
 change then moves the port's next join to another allocation of the reservation, the row
 owes the removal again, with the last error `the port joins on another VLAN allocation;
 pending removal from this one`, and the retry drives it.
@@ -254,8 +275,9 @@ section). The row is `RELEASED` once the removal succeeds, and leaves the tab.
 
 A VLAN allocation stays assigned while a `FAILED` membership row names it. A row intended
 `RELEASED` still owes the removal of its port from the allocation's number (a failed
-leave, a failed teardown removal, a lost join's undo that failed); a row intended
-`ACTIVE` is a join that has not succeeded yet. The release of the allocation waits until
+leave, a failed teardown removal, a join the switch was still being asked for when the
+reservation ended); a row intended `ACTIVE` is a join that was started or has failed, and has
+not succeeded yet. The release of the allocation waits until
 no such row names it, its VLAN stays defined until then, and allocation does not assign
 the number to another reservation in the same cabling component meanwhile. A reservation
 holds one number per allocation it has there, normally one per component, however many of
@@ -278,12 +300,13 @@ What ends the hold depends on the row:
 
 | Row | What frees the number |
 |---|---|
-| Intended `RELEASED`, attempts below `WIRING_RETRY_MAX_ATTEMPTS` | The retry tick's or a manual retry's removal succeeding: the row is `RELEASED`, then the allocation, and the VLAN is deleted where HERD created it. Or a settlement with no driver call, when another reservation's membership holds the port. |
+| Intended `RELEASED`, attempts below `WIRING_RETRY_MAX_ATTEMPTS` | The retry tick's or a manual retry's removal succeeding: the row is `RELEASED`, then the allocation, and the VLAN is deleted where HERD created it. Or a settlement with no driver call, when another membership holds the port in the same VLAN number. A membership of the port in another number changes nothing: the removal is driven, and by the driver contract it touches only the VLAN it names (`docs/DRIVERS.md`). |
 | Intended `RELEASED`, attempts at the cap | A manual retry; the tick no longer drives the row. |
 | Intended `RELEASED`, pinned by a broken driver package, a missing template, or withheld field data | Once that is fixed and the reservation has ended, the admin re-drive (`POST /api/execution/reservations/{id}/wiring/redrive-pinned-releases`). On a live reservation, a fork save that puts the port back on the same allocation and a later one that removes it. A row whose last error ends with `pending removal from its number` is also driven when the reservation ends, if the cause is fixed by then. |
 | Intended `RELEASED`, its `last_error` says the switch was not found | Nothing in HERD settles the row yet (tracked as issue #2177). It stays listed; the number stays held in a component only while another switch of the allocation is in it. |
+| Intended `ACTIVE`, last error `join started; its result is not recorded yet` | The switch is being asked for the port now, and the Wiring tab reads `CONNECTING`. When the pass ended without a result (the process stopped), the first retry tick after its claim drives the port: at most 7 minutes after the start at the defaults, and one `WIRING_RETRY_INTERVAL_SECONDS`. |
 | Intended `ACTIVE`, live reservation | A fork save without the port, which removes the port from the number, or one whose join takes another allocation of the reservation, which turns the row into an owed removal, the first line of this table. At the attempts cap the tick stops trying the join; a manual retry or a fork save still drives it. With a pinned reason only a fork save that keeps the port drives it, once the cause is fixed; a save without the port leaves the row as it is. |
-| Intended `ACTIVE`, ended reservation | The end of the reservation turns such a row into an owed removal, the first line of this table. Two kinds are left as they are, a row with a pinned reason and one another pass was still driving while the reservation ended, and no HERD channel drives them: the number stays held. Check the switch as `docs/TROUBLESHOOTING.md` describes for `wiring_frozen_unsettled`, step 3. |
+| Intended `ACTIVE`, ended reservation | The end of the reservation turns such a row into an owed removal, the first line of this table. A row another pass was driving at that moment waits for the end of that pass's claim, at most 7 minutes at the defaults, and is then removed by the retry. A row with a pinned reason is left as it is, and no HERD channel drives it: the number stays held. Check the switch as `docs/TROUBLESHOOTING.md` describes for `wiring_frozen_unsettled`, step 3. |
 
 A fork save that puts the port back ends the owed removal; the number stays assigned to
 the reservation. When that join succeeds the row is `ACTIVE`; when it fails the row stays
