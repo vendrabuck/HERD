@@ -1648,7 +1648,7 @@ removes anyone when the directory could not be read completely.
   (a value of the group's member attribute that is not text, recorded with the
   `member_dn` `(a member value that is not text)`, never the value). \
   Enforced in: `services/auth/app/services/ldap_service.py` (`_resolution_for`); `services/auth/app/services/ldap_sync_service.py` (`_reconcile_mapping`) \
-  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_member_skip_reasons_counted_without_failing_group`); `services/auth/tests/test_ldap_service_live.py` (`test_resolve_member_skip_reasons`)
+  Pinned by: `services/auth/tests/test_ldap_sync_service.py` (`test_member_skip_reasons_counted_without_failing_group`); `services/auth/tests/test_ldap_service_live.py` (`test_resolve_members_skip_reasons`)
 - **IAM-SYNC-5.** When any member of a group skipped as `missing_email`,
   `missing_username`, or `not_text`, no member is removed from that group this pass
   (recorded as `suppressed_removals` when removals were due); a `not_found` skip never
