@@ -41,13 +41,14 @@ describe("useForkAutosave", () => {
   });
 
   it("does not autosave the freshly loaded canvas (baseline is not an edit)", async () => {
-    renderHook(
+    const { result } = renderHook(
       (props: { canvas: CanvasData }) =>
         useForkAutosave({ reservationId: RES_ID, canvas: props.canvas, enabled: true, delay: 2000 }),
       { initialProps: { canvas: canvasWith("a") } },
     );
     await vi.advanceTimersByTimeAsync(3000);
     expect(putForkCanvasMock).not.toHaveBeenCalled();
+    expect(result.current.status).toBe("idle");
   });
 
   it("PUTs the draft after the debounce interval elapses following an edit", async () => {
@@ -151,9 +152,12 @@ describe("useForkAutosave", () => {
       const { result } = await editedSince();
       await act(async () => void (await vi.advanceTimersByTimeAsync(2000)));
       expect(putForkCanvasMock.mock.calls).toEqual([DRAFT]);
+      expect(result.current.status).toBe("saved");
       act(() => result.current.markClean(canvasWith("committed")));
+      expect(result.current.status).toBe("saving");
       await act(async () => void (await vi.advanceTimersByTimeAsync(2000)));
       expect(putForkCanvasMock.mock.calls).toEqual([DRAFT, DRAFT]);
+      expect(result.current.status).toBe("saved");
       await act(async () => void (await vi.advanceTimersByTimeAsync(5000)));
       expect(putForkCanvasMock).toHaveBeenCalledTimes(2);
     });
@@ -638,6 +642,16 @@ describe("useForkAutosave", () => {
       expect(status()).toBe("saved");
       await pass(5000);
       expect(labels()).toEqual(["b"]);
+    });
+
+    it("refused as older while a newer edit waits: that one is still to be sent, so no failure", async () => {
+      const { ends, show, status } = await draftsOut("b");
+      show("c");
+      await ends[0].refuse(superseded);
+      expect(status()).toBe("saving");
+      await pass(2000);
+      expect(labels()).toEqual(["b", "c"]);
+      expect(status()).toBe("saved");
     });
 
     it("refused as older though it is the newest: a failure, not saving for good", async () => {
