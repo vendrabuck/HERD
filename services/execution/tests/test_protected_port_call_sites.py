@@ -261,15 +261,18 @@ def test_only_the_manual_path_compares_port_names_without_case():
 
 # The functions that drive a port action through the wiring choke, and the two whose
 # action is a variable that is never a port action (route methods, VLAN definitions).
-PORT_ACTION_DRIVERS = {"_apply_one_port_action", "_apply_one_vlan_action", "_undo_lost_join"}
+PORT_ACTION_DRIVERS = {"_apply_one_port_action", "_drive_vlan_call"}
+# The functions that reach the choke through `_drive_vlan_call`, which hands on their clearance.
+VLAN_CALLERS = {"_apply_one_vlan_action", "_undo_lost_join"}
 VARIABLE_NON_PORT_ACTION = {"_drive_l3_route", "_run_vlan_definition_op"}
 
 
 def test_every_wiring_driver_call_with_a_port_action_passes_a_clearance():
-    """A literal non-port action needs nothing; the three port-action drivers pass a
-    clearance; any other call site is one of the two whose action is a variable that is
-    never a port action. Were one ever given a port action, `_run_driver_with_retry`
-    would refuse it, which the table half below proves."""
+    """A literal non-port action needs nothing; the two port-action drivers pass a
+    clearance, and so does every caller of the one that takes it from its caller; any other
+    call site is one of the two whose action is a variable that is never a port action. Were
+    one ever given a port action, `_run_driver_with_retry` would refuse it, which the table
+    half below proves."""
     seen_drivers = set()
     for module, fn, call in _calls("_run_driver_with_retry"):
         assert module == "services/nats_consumer.py"
@@ -282,6 +285,10 @@ def test_every_wiring_driver_call_with_a_port_action_passes_a_clearance():
         else:
             assert fn in VARIABLE_NON_PORT_ACTION, fn
     assert seen_drivers == PORT_ACTION_DRIVERS
+    vlan_calls = _calls("_drive_vlan_call")
+    assert {fn for _module, fn, _call in vlan_calls} == VLAN_CALLERS
+    for _module, fn, call in vlan_calls:
+        assert any(kw.arg == "clearance" for kw in call.keywords), fn
     definition_actions = {
         _literal(_argument(call, 1, "action"))
         for _m, _fn, call in _calls("_run_vlan_definition_op")

@@ -4410,6 +4410,7 @@ async def _drive_vlan_call(
     res_uuid: uuid.UUID,
     port: str,
     method_kwargs: dict,
+    *,
     clearance: PortClearance | None,
 ) -> tuple[bool, int, str | None]:
     """Drive one add_to_vlan or remove_from_vlan as an execution run of its own: the run
@@ -4511,7 +4512,7 @@ async def _undo_lost_join(
         port,
         {"port": port, "vlan_id": vlan_id},
         # The join this removes was just recorded on the row it undoes (BB-PROT-4).
-        _wiring_undo_clearance(action, switch_uuid, (port,)),
+        clearance=_wiring_undo_clearance(action, switch_uuid, (port,)),
     )
     if not ok:
         logger.error(
@@ -4524,6 +4525,41 @@ async def _undo_lost_join(
             extra={"action": "l2_join_undo_failed", "reservation_id": str(res_uuid)},
         )
     return ok
+
+
+async def _vlan_op_is_due(
+    db,
+    action: str,
+    intended: str,
+    row_id: uuid.UUID | None,
+    vlan_assignment_id,
+    vlan_id: int,
+    claims: "WiringRowClaims | None",
+) -> bool:
+    """The two checks before one membership op's driver call in `_apply_one_vlan_action`: the
+    retry's claim on the row, and, for a removal under it, the own-number rule. True when the
+    call is due."""
+    from app.services.l2_membership_service import settle_removal_if_number_held
+    from app.services.wiring_claim import ROW_DRIVER_ACTIONS, claim_budget
+
+    # Issue #1413: an add may be followed by one more driver action on the same row, the
+    # undo of a join that lost to the release of its allocation, so its claim is sized
+    # for that action too.
+    budget = claim_budget(ROW_DRIVER_ACTIONS + 1) if action == "add_to_vlan" else None
+    if claims is not None and not await claims.claim(
+        db, L2PortAssignment, row_id, intended=intended, budget=budget
+    ):
+        return False
+
+    async def _settle_removal() -> bool:
+        row = await db.get(L2PortAssignment, row_id, populate_existing=True)
+        return row.vlan_assignment_id == vlan_assignment_id and (
+            await settle_removal_if_number_held(db, row, vlan_id)
+        )
+
+    return action != "remove_from_vlan" or await _claimed_release_is_due(
+        db, L2PortAssignment, row_id, claims, _settle_removal
+    )
 
 
 async def _apply_one_vlan_action(
@@ -4580,31 +4616,14 @@ async def _apply_one_vlan_action(
         record_l2_failed,
         record_l2_membership_active,
         release_l2_membership,
-        settle_removal_if_number_held,
         settle_undone_join,
     )
-    from app.services.wiring_claim import ROW_DRIVER_ACTIONS, claim_budget
 
     # The direction this call drives (issue #1496): the claim requires the row to
     # intend it, and a failure write records it (WIRE-LEDGER-5).
     intended = "ACTIVE" if action == "add_to_vlan" else "RELEASED"
-    # Issue #1413: an add may be followed by one more driver action on the same row, the
-    # undo of a join that lost to the release of its allocation, so its claim is sized
-    # for that action too.
-    budget = claim_budget(ROW_DRIVER_ACTIONS + 1) if action == "add_to_vlan" else None
-    if claims is not None and not await claims.claim(
-        db, L2PortAssignment, retry_row_id, intended=intended, budget=budget
-    ):
-        return
-
-    async def _settle_removal() -> bool:
-        row = await db.get(L2PortAssignment, retry_row_id, populate_existing=True)
-        return row.vlan_assignment_id == vlan_assignment_id and (
-            await settle_removal_if_number_held(db, row, vlan_id)
-        )
-
-    if action == "remove_from_vlan" and not await _claimed_release_is_due(
-        db, L2PortAssignment, retry_row_id, claims, _settle_removal
+    if not await _vlan_op_is_due(
+        db, action, intended, retry_row_id, vlan_assignment_id, vlan_id, claims
     ):
         return
 
@@ -4625,7 +4644,7 @@ async def _apply_one_vlan_action(
         res_uuid,
         port,
         method_kwargs,
-        clearance,
+        clearance=clearance,
     )
     if ok:
         if action == "add_to_vlan":

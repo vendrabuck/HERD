@@ -120,8 +120,7 @@ WRITERS: dict[tuple[str, str], list[str]] = {
     ("services/nats_consumer.py", "_apply_one_port_action"): ["RunInitiator.WIRING"],
     ("services/nats_consumer.py", "_run_vlan_definition_op"): ["RunInitiator.WIRING"],
     ("services/nats_consumer.py", "_apply_l2_memberships"): ["RunInitiator.WIRING"] * 2,
-    ("services/nats_consumer.py", "_undo_lost_join"): ["RunInitiator.WIRING"],
-    ("services/nats_consumer.py", "_apply_one_vlan_action"): ["RunInitiator.WIRING"],
+    ("services/nats_consumer.py", "_drive_vlan_call"): ["RunInitiator.WIRING"],
     ("services/nats_consumer.py", "_drive_l3_route"): ["RunInitiator.WIRING"],
     ("services/nats_consumer.py", "_apply_l3_adjacency"): ["RunInitiator.WIRING"] * 2,
 }
