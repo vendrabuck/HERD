@@ -711,7 +711,13 @@ def _scratch(tmp_path, dotenv):
 
 
 STACK_GOALS = "test-integration test-contract test-smoke test-e2e test-e2e-seeded test-load".split()
-PLAIN_GOALS = [*STACK_GOALS, "test-integration-ai", "ai-eval", "test-load-ui"]
+PLAIN_GOALS = [
+    *STACK_GOALS,
+    "test-integration-ai",
+    "ai-eval",
+    "test-load-ui",
+    "test-load-slow-drivers",
+]
 MOVED_DOTENV = "".join(f"{k}={v}\n" for k, v in MOVED.items())
 # What a `.env` line for a port can look like and make and compose still read: the text,
 # and the port it sets.
@@ -760,7 +766,7 @@ def test_every_run_make_starts_is_allowed(tmp_path, dotenv, extra, args):
     # test-smoke, test-e2e, and test-e2e-seeded are the three e2e runs.
     expected = ["integration", "contract", "e2e", "e2e", "e2e", "load"]
     if "ai-eval" in args:
-        expected += ["integration", "ai_eval", "load"]
+        expected += ["integration", "ai_eval", "load", "load"]
     assert _judge_recorded(root, runs) == [(suite, "") for suite in expected]
 
 

@@ -29,6 +29,7 @@ from herd_common.device_config import (
     published_schema_text,
 )
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
+from herd_common.read_transaction import end_read_transaction
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -697,6 +698,9 @@ async def load_driver(
         logger.info("Driver cache hit", extra={"driver_id": str(driver_id)})
         return cached_path
 
+    # The cache read is over: a download, and the child that asks the driver for its config
+    # schema, hold no pooled connection (issue #2386, CFG-EXEC-24).
+    await end_read_transaction(db)
     logger.info("Driver cache miss, downloading", extra={"driver_id": str(driver_id)})
 
     # Download

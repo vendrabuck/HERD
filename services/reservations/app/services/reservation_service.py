@@ -23,6 +23,7 @@ from herd_common import advisory_lock
 from herd_common.internal_client import InternalTokenAuth, call_service
 from herd_common.outbox import enqueue_event
 from herd_common.pagination import paginate
+from herd_common.read_transaction import end_read_transaction
 from herd_common.retry import retry_with_backoff
 from herd_common.timeutil import to_utc_instant
 from herd_common.upstream_body import (
@@ -2931,23 +2932,17 @@ async def _claim_device_windows(db: AsyncSession, claims: list[WindowClaim]) -> 
 
 
 async def _end_read_transaction(db: AsyncSession) -> None:
-    """Give a request's connection back to the pool before a step that takes one of
-    its own (issue #2013), so the request never waits for a second pooled connection
-    while its session holds the first idle in a transaction.
+    """Give a request's connection back to the pool (`end_read_transaction`) before a step
+    that takes one of its own (issue #2013), so the request never waits for a second pooled
+    connection while its session holds the first idle in a transaction.
 
-    The caller has committed every write it owes and only read since (the refresh
-    after a commit opens a transaction again), so this commit writes nothing. It is a
-    commit and never a rollback: a rollback expires every row the session loaded,
-    whatever `expire_on_commit` says, and the answer would then need the database
-    again; a commit under `expire_on_commit=False` leaves the loaded rows as they are.
-
-    Raises no `Exception`: the writes are committed, so a connection lost since they
-    were must not skip a step the caller still owes or change its answer. The failure
+    Raises no `Exception`: the caller's writes are committed, so a connection lost since
+    they were must not skip a step the caller still owes or change its answer. The failure
     is logged at WARNING with its class name. It leaves the session unusable, so the
     caller sends no further statement on it.
     """
     try:
-        await db.commit()
+        await end_read_transaction(db)
     except Exception as exc:
         logger.warning(
             "Could not end a request's read transaction before its next step (%s)",
