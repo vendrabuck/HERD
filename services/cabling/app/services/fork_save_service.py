@@ -1949,6 +1949,62 @@ async def _l3_rows_of_devices(
     )
 
 
+async def _plan_prune(
+    version: ForkVersion | None, rows: list[ForkConnection], removed: set[str]
+) -> tuple[dict | None, list[ForkConnection], dict[uuid.UUID, str | None], bool]:
+    """The saved canvas without the removed devices, the rows that release, the key
+    of each row that stays, and whether the rows are grouped otherwise. A saved canvas
+    that fails the shape check is read as none, and the version appended holds null."""
+    stored = version.canvas_data if version is not None else None
+    saved = (
+        await readable_canvas_or_none(stored, kind="fork_version", row_id=version.id)
+        if version is not None
+        else None
+    )
+    lines = await load_fork_lines(
+        saved,
+        version.link_paths if version is not None else None,
+        rows,
+    )
+    released = _rows_released_by_prune(rows, removed, lines)
+    gone = {row.id for row in released}
+    staying = [row for row in rows if row.id not in gone]
+    # The lines that end on a removed device leave the canvas with it, so what they
+    # shared with another line is that line's now.
+    left = ForkLines(
+        lines=tuple(
+            (idx, info)
+            for idx, info in lines.lines
+            if str(info[0]) not in removed and str(info[1]) not in removed
+        ),
+        paths=None
+        if lines.paths is None
+        else {
+            line: hops
+            for line, hops in lines.paths.items()
+            if not any(device in removed for device, _port in line)
+        },
+    )
+    keys = left.key_by_cable()
+    return (
+        prune_canvas_for_devices(saved, removed)[0],
+        released,
+        {row.id: left.key_of(row, keys) for row in staying},
+        _grouped_otherwise(staying, keys, left),
+    )
+
+
+async def _pruned_draft(
+    draft: dict | None, removed: set[str], fork_id: uuid.UUID
+) -> tuple[dict | None, bool]:
+    # A draft that fails the shape check is left as it is (a later save
+    # replaces it, and its membership check refuses a removed device).
+    readable = await readable_canvas_or_none(draft, kind="fork", row_id=fork_id)
+    if readable is None:
+        return draft, False
+    return prune_canvas_for_devices(readable, removed)
+
+
 async def prune_fork_devices(
     db: AsyncSession,
     fork: ReservationFork,
@@ -1990,65 +2046,13 @@ async def prune_fork_devices(
     removed = {str(d) for d in device_ids}
     fork_id = fork.id
 
-    async def _plan(
-        version: ForkVersion | None, rows: list[ForkConnection]
-    ) -> tuple[dict | None, list[ForkConnection], dict[uuid.UUID, str | None], bool]:
-        """The saved canvas without the removed devices, the rows that release, the key
-        of each row that stays, and whether the rows are grouped otherwise. A saved canvas
-        that fails the shape check is read as none, and the version appended holds null."""
-        stored = version.canvas_data if version is not None else None
-        saved = (
-            await readable_canvas_or_none(stored, kind="fork_version", row_id=version.id)
-            if version is not None
-            else None
-        )
-        lines = await load_fork_lines(
-            saved,
-            version.link_paths if version is not None else None,
-            rows,
-        )
-        released = _rows_released_by_prune(rows, removed, lines)
-        gone = {row.id for row in released}
-        staying = [row for row in rows if row.id not in gone]
-        # The lines that end on a removed device leave the canvas with it, so what they
-        # shared with another line is that line's now.
-        left = ForkLines(
-            lines=tuple(
-                (idx, info)
-                for idx, info in lines.lines
-                if str(info[0]) not in removed and str(info[1]) not in removed
-            ),
-            paths=None
-            if lines.paths is None
-            else {
-                line: hops
-                for line, hops in lines.paths.items()
-                if not any(device in removed for device, _port in line)
-            },
-        )
-        keys = left.key_by_cable()
-        return (
-            prune_canvas_for_devices(saved, removed)[0],
-            released,
-            {row.id: left.key_of(row, keys) for row in staying},
-            _grouped_otherwise(staying, keys, left),
-        )
-
-    async def _pruned_draft(draft: dict | None) -> tuple[dict | None, bool]:
-        # A draft that fails the shape check is left as it is (a later save
-        # replaces it, and its membership check refuses a removed device).
-        readable = await readable_canvas_or_none(draft, kind="fork", row_id=fork_id)
-        if readable is None:
-            return draft, False
-        return prune_canvas_for_devices(readable, removed)
-
     latest = await _latest_fork_version(db, fork_id)
     current_version = latest.version_number if latest is not None else 0
-    _saved, to_release, _keys, grouped_otherwise = await _plan(
-        latest, await _fork_connection_rows(db, fork_id)
+    _saved, to_release, _keys, grouped_otherwise = await _plan_prune(
+        latest, await _fork_connection_rows(db, fork_id), removed
     )
     l3_to_release_precheck = await _l3_rows_of_devices(db, fork_id, device_ids)
-    pruned_draft, draft_changed = await _pruned_draft(fork.canvas_data)
+    pruned_draft, draft_changed = await _pruned_draft(fork.canvas_data, removed, fork_id)
 
     if not to_release and not l3_to_release_precheck and not grouped_otherwise:
         if draft_changed:
@@ -2072,11 +2076,13 @@ async def prune_fork_devices(
                 select(ReservationFork.canvas_data).where(ReservationFork.id == fork_id)
             )
         ).scalar_one()
-        fork.canvas_data = (await _pruned_draft(committed_draft))[0]
+        fork.canvas_data = (await _pruned_draft(committed_draft, removed, fork_id))[0]
 
         latest_now = await _latest_fork_version(db, fork_id)
         rows_now = await _fork_connection_rows(db, fork_id)
-        snapshot.canvas_data, release_rows, keys_now, _ = await _plan(latest_now, rows_now)
+        snapshot.canvas_data, release_rows, keys_now, _ = await _plan_prune(
+            latest_now, rows_now, removed
+        )
         snapshot.link_paths = _link_paths_after_prune(
             latest_now.link_paths if latest_now is not None else None, removed, release_rows
         )
