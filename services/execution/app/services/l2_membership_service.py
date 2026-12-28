@@ -73,10 +73,8 @@ FROZEN_JOIN_PENDING_REMOVAL = "join landed after wiring freeze; pending removal"
 # is parked under this reason. Unlike L1's record-time supersession (issue #461), the
 # row is NOT flipped straight to RELEASED: a successful add_to_vlan proves nothing
 # about whether the stale membership left the hardware (memberships can coexist on a
-# port), so the release-direction retry channels own the settlement, usually via the
-# supersede_l2_release_if_reclaimed no-driver path once the superseding reservation's
-# ACTIVE row exists; the retry pass then releases the settled rows' orphaned
-# allocations. Deliberately outside the non-retryable prefixes.
+# port), so the release-direction retry channels own the settlement: they drive the
+# removal of its own number. Deliberately outside the non-retryable prefixes.
 STALE_JOIN_SUPERSEDED_PENDING_REMOVAL = (
     "superseded at record time by another reservation's membership; pending removal"
 )
@@ -394,13 +392,6 @@ def _landed_join_failure(last_error: str) -> str:
     if is_retryable_failure(last_error):
         return LANDED_JOIN_PENDING_REMOVAL
     return f"{last_error}{PINNED_LANDED_JOIN_ENDING}"
-
-
-def _own_number_pending_removal(model=L2PortAssignment):
-    """SQL: a release-direction row that supersede_l2_release_if_reclaimed judges by its own
-    number only: one parked for a landed add (issue #1413), or one that owes a landed join's
-    removal (issue #2176)."""
-    return _landed_add_pending_removal(model) | _owes_landed_join(model)
 
 
 async def membership_owes_undo(
@@ -2099,116 +2090,37 @@ async def supersede_l2_release_if_reclaimed(
     db: AsyncSession,
     row: L2PortAssignment,
 ) -> bool:
-    """Settle a release-direction FAILED membership as RELEASED, no driver call, when a
-    live membership already accounts for the port; True when it did, False when a
-    driver remove is warranted. The L2 analogue of supersede_release_if_reclaimed.
+    """Settle a release-direction FAILED membership as RELEASED, no driver call, when a live
+    membership already accounts for the port in the row's own number; True when it did,
+    False when a driver remove is warranted.
 
-    Two device models of a membership meet here, and HERD does not know which one a
-    switch follows. On the SR Linux driver (drivers/srl_l2), the only real L2 driver in
-    the repo, an add is a bridged subinterface per VLAN number, so a port can be a
-    member of several numbers at once and a membership in one number leaves it in the
-    others. On a device with one access VLAN per port (classic IOS), a newer add
-    replaces the old number, and `no switchport access vlan <N>` resets the port's
-    access VLAN to the default; whether such a device ignores or rejects a removal
-    naming a number the port is not in is not verified here. What a driver must do then
-    is in the driver contract (docs/DRIVERS.md, "A removal touches only the VLAN it
-    names", issue #2202); HERD cannot tell a driver that ignores it, so the rule below
-    does not assume it is kept. The seeded drivers in
-    seedtools/drivers.py are record-only stubs that send IOS-like command strings
-    (their add sends `switchport mode tagged`, not a real IOS mode), not a model of
-    either device. So the rule depends on the row:
+    Only the row's own number counts: an ACTIVE membership on the same (switch, port), of any
+    reservation, on an ACTIVE allocation holding it (`port_holds_number_live`). A holder in
+    another number, another reservation's or this one's, does not settle the row, and the
+    removal is driven. On a switch where a port is a member of several numbers at once
+    (drivers/srl_l2) the port may still be in the row's number beside the holder's; on a
+    switch with one access VLAN per port the driver contract keeps the holder's membership
+    ("A removal touches only the VLAN it names", docs/DRIVERS.md, issue #2202).
 
-    - An ordinary release row (a failed leave, a parked stale or teardown build, or a
-      pending join parked when its port joined on another allocation):
-      another reservation's ACTIVE membership on the same (switch, port), in any
-      number, supersedes it. On a one-access-VLAN device the holder's add already took
-      the port out of this row's number, and re-firing remove_from_vlan could strip the
-      holder if the driver ignores the contract. On a per-number device the port can
-      stay in this row's number; that window predates issue #1413 and is listed under
-      the spec's Open defects as an owner decision. Issue #2132: such a row is also
-      settled when an ACTIVE membership on that (switch, port), of any reservation, this
-      one included, sits on an ACTIVE allocation holding the row's own number
-      (port_holds_number_live): since a failed leave keeps its row when the port joins
-      again, the port's later join on another allocation of the same number (a
-      re-allocation of the same reservation usually takes the same number, WIRE-VLAN-2)
-      needs that number kept. This reservation's ACTIVE membership in another number
-      does not settle it, and the removal is driven.
-    - A row parked for an add known to have landed on the row's own number, after the
-      add could no longer be recorded ACTIVE (FROZEN_JOIN_PENDING_REMOVAL, issue #461,
-      and JOIN_UNDO_PENDING_REMOVAL, issue #1413), and a row that owes the removal of a
-      join that landed or may have, of a port joined on another allocation
-      (LANDED_JOIN_PENDING_REMOVAL, issue #2176): only an ACTIVE membership on that
-      (switch, port), of any reservation, on an ACTIVE allocation holding the row's own
-      number (port_holds_number_live) supersedes it. A holder in another number does
-      not, and the removal of the row's number is driven; on a one-access-VLAN device
-      whose driver ignores the contract that removal may strip the holder. The two
-      failure writers keep these reasons on a failed removal, so the rule holds across
-      retries; after a pinned non-retryable failure it holds for LANDED_JOIN_PENDING_REMOVAL
-      alone, which stays behind that failure's own reason (`_landed_join_failure`).
-
-    Which rule applies, and the row's number, are read from the row as it stands in
-    `db` (the caller's write_guard holds its lock), not from `row`. A row of the second
-    kind whose allocation no longer resolves to a number is never settled here. An
-    ordinary row is released only if it is still FAILED and on the allocation the caller
-    read (release_l2_membership with that allocation and no driver call); otherwise
-    (moved onto another allocation, or recorded ACTIVE by another pass's join) nothing
-    is written and False sends the caller on to its planned removal, which the claim
-    then refuses for a row that is no longer FAILED.
+    The row's number is read from its allocation as the caller read it, and the row is
+    released only if it is still FAILED on that allocation (release_l2_membership with no
+    driver call); otherwise (moved, or recorded ACTIVE by another pass's join) nothing is
+    written and False sends the caller on to its planned removal, which the claim then
+    refuses for a row that is no longer FAILED. A row whose allocation resolves to no number
+    is never settled here.
     """
     from app.models.vlan_assignment import VlanAssignment
 
-    own_number = (
+    number = (
         await db.execute(
-            select(L2PortAssignment.vlan_assignment_id).where(
-                L2PortAssignment.id == row.id, _own_number_pending_removal()
-            )
+            select(VlanAssignment.vlan_id).where(VlanAssignment.id == row.vlan_assignment_id)
         )
-    ).first()
-    if own_number is not None:
-        number = (
-            await db.execute(
-                select(VlanAssignment.vlan_id).where(VlanAssignment.id == own_number[0])
-            )
-        ).scalar_one_or_none()
-        if number is None or not await port_holds_number_live(
-            db, row.switch_device_id, row.port, number
-        ):
-            return False
-        # Issue #2132: this row only, on its own allocation, never another live row of
-        # the port (an ACTIVE row of the port on another allocation comes first in
-        # KEY_ROW_ORDER and would have been released instead).
-        await release_l2_membership(
-            db,
-            row.reservation_id,
-            row.switch_device_id,
-            row.port,
-            expected_vlan_assignment_id=own_number[0],
-            row_id=row.id,
-        )
-        return True
-    result = await db.execute(
-        select(L2PortAssignment.id).where(
-            L2PortAssignment.switch_device_id == row.switch_device_id,
-            L2PortAssignment.port == row.port,
-            L2PortAssignment.reservation_id != row.reservation_id,
-            L2PortAssignment.status == "ACTIVE",
-        )
-    )
-    if result.first() is None:
-        # Issue #2132: the port holds this row's own number through a live membership
-        # (this reservation's join on another allocation of the same number, most
-        # often), so a removal of that number would take the live membership out.
-        number = (
-            await db.execute(
-                select(VlanAssignment.vlan_id).where(VlanAssignment.id == row.vlan_assignment_id)
-            )
-        ).scalar_one_or_none()
-        if number is None or not await port_holds_number_live(
-            db, row.switch_device_id, row.port, number
-        ):
-            return False
-    # Issue #1413: never a row moved onto another allocation since the caller read it;
-    # such a row is not settled here, and False sends the caller to its removal. Issue
+    ).scalar_one_or_none()
+    if number is None or not await port_holds_number_live(
+        db, row.switch_device_id, row.port, number
+    ):
+        return False
+    # Issue #1413: never a row moved onto another allocation since the caller read it. Issue
     # #2132: this row only (`row_id`), never another live row of the port.
     released = await release_l2_membership(
         db,
