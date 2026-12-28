@@ -3235,13 +3235,14 @@ interface in section 8.15.
   the settle, through the same guarded release, so an allocation another `ACTIVE` or
   `FAILED` row names is kept. It releases only the row's own allocation and those whose
   VLAN number the admin sent in `checked_vlan_ids`. Before anything is written the settle is
-  refused with 409 `vlan_numbers_not_checked`, naming in `vlan_ids` the numbers a port of
-  the reservation may be in with no row saying so (WIRE-RETRY-26): the number of every
+  refused with 409 `vlan_numbers_not_checked` when `checked_vlan_ids` lacks one of these
+  numbers, and `vlan_ids` names those it lacks: the number of every
   `ACTIVE` allocation the check would release that no row names; every number the reservation
   still holds, when the row itself is a pending join whose own allocation is not `ACTIVE`,
-  since such a join is driven on another one (WIRE-RETRY-8); and the row's own number, while
-  another such join of the reservation is still `FAILED`. `require_checked_vlans` is the one
-  place that asks. A release drives `delete_vlan` as every release does (WIRE-VLAN-11): a
+  since a retry drives such a join on another one (WIRE-RETRY-8); and the row's own number,
+  while another such join of the reservation is still `FAILED`. No other number is asked for;
+  the admin checks the switches in every case (`docs/OPERATIONS.md`, "Settling a wiring row by
+  hand"). `require_checked_vlans` is the one place that asks. A release drives `delete_vlan` as every release does (WIRE-VLAN-11): a
   switch that is gone, does not answer, or refuses keeps its place in `defined_switch_ids`,
   and the allocation is `RELEASED` all the same. When the row's allocation was already
   `RELEASED`, nothing is written to it, and its number, held for the row alone
@@ -3261,19 +3262,22 @@ interface in section 8.15.
   a `delete_vlan`, after the allocation's release, is not driven again: the second answer
   lists the switch in `defined_on`. \
   Enforced in: `services/execution/app/services/wiring_settle.py` (`settle_wiring_row`, `_judge`, `_check_allocations`) \
-  Pinned by: `services/execution/tests/test_admin_settles_a_wiring_row.py` (`test_a_repeated_call_writes_nothing_and_can_be_made_any_number_of_times`, `test_a_check_that_raises_leaves_the_row_settled_and_the_repeat_finishes`, `test_a_live_claim_elsewhere_keeps_the_number_until_the_call_is_repeated`, `test_a_call_cancelled_after_the_settle_is_finished_by_a_second_one`, `test_a_cancelled_check_is_not_answered_as_failed`); `services/execution/tests/test_admin_settles_a_wiring_row_live_pg.py` (`test_two_admins_at_once_settle_a_row_once`)
+  Pinned by: `services/execution/tests/test_admin_settles_a_wiring_row.py` (`test_a_repeated_call_writes_nothing_and_can_be_made_any_number_of_times`, `test_a_check_that_raises_leaves_the_row_settled_and_the_repeat_finishes`, `test_a_live_claim_elsewhere_keeps_the_number_until_the_call_is_repeated`, `test_a_claim_taken_after_the_check_read_its_candidates_keeps_the_number`, `test_a_call_cancelled_after_the_settle_is_finished_by_a_second_one`, `test_a_cancelled_check_is_not_answered_as_failed`); `services/execution/tests/test_admin_settles_a_wiring_row_live_pg.py` (`test_two_admins_at_once_settle_a_row_once`)
 - **WIRE-RETRY-31.** `POST /reservations/{reservation_id}/wiring/{layer}/{row_id}/settle` is
   gated by `require_admin`: 401 without a valid token, 403 `Admin or superadmin role
-  required` for a user. The body is `reason` (1 to 500 characters, not blank, on one line,
-  with no control character), `settle_token` (64 characters), and `checked_vlan_ids` (at
-  most 100 numbers from 1 to 4094, none by default); anything else is 422. It answers 200
+  required` for a user. The body is `reason` (1 to 500 characters, not blank, with no
+  control character and no line or paragraph separator, Unicode categories Cc, Zl, and Zp;
+  format characters are allowed, as in a secret's name), `settle_token` (64 characters), and
+  `checked_vlan_ids` (at most 100 JSON integers from 1 to 4094, none by default, and read on
+  L2 only: on L1 and L3 it is checked for shape and has no effect); anything else is 422. A
+  token whose subject is not a user id is 401. It answers 200
   with the row's id, layer, status, `outcome` (`settled` or `already_settled`),
   `allocation_check` (`done`, `failed`, or, on L1 and L3, `not_applicable`), and
   `allocations`: the row's own and the confirmed ones, each with its number, whether it is
   `released`, and `defined_on`, the switches the ledger still lists the VLAN on. The deletes
   run inside the request, so it can take minutes. \
   Enforced in: `services/execution/app/routers/executions.py` (`settle_wiring_row_by_hand`); `services/execution/app/schemas/wiring_settle.py` (`WiringRowSettleRequest`, `WiringRowSettleResponse`) \
-  Pinned by: `services/execution/tests/test_admin_settles_a_wiring_row.py` (`test_only_an_admin_settles`, `test_a_body_outside_the_bounds_is_422`, `test_an_l1_or_l3_row_is_settled_with_no_allocation_check`); `tests/integration/test_admin_settles_a_wiring_row.py` (`test_an_admin_is_refused_with_409_for_a_reservation_that_has_not_ended`, `test_a_user_is_refused_with_403`, `test_no_token_is_refused_with_401`)
+  Pinned by: `services/execution/tests/test_admin_settles_a_wiring_row.py` (`test_only_an_admin_settles`, `test_a_body_outside_the_bounds_is_422`, `test_a_token_whose_subject_is_no_user_id_is_401`, `test_checked_numbers_have_no_effect_on_l1_and_l3`, `test_an_l1_or_l3_row_is_settled_with_no_allocation_check`); `tests/integration/test_admin_settles_a_wiring_row.py` (`test_an_admin_is_refused_with_409_for_a_reservation_that_has_not_ended`, `test_a_user_is_refused_with_403`, `test_no_token_is_refused_with_401`)
 
 **Out of scope.** Reservations' status gate on the proxy (`reservations.md`,
 RES-FORK-18).
@@ -3463,10 +3467,12 @@ reservations' proxy.
   wiring is frozen, a FAILED row that is not retryable or is intended `ACTIVE` (HERD builds
   nothing then, whatever the reason) says instead that an admin can settle it after checking
   the switch by hand, or re-drive a pinned removal (WIRE-RETRY-21, WIRE-RETRY-27); a removal
-  with a retryable reason shows no hint, also at the attempts cap, which the answer does not
-  carry. The tab has no control for either step. \
+  with a retryable reason shows no hint. That is so at the attempts cap too, which the answer
+  does not carry and past which only a manual retry drives the row. The hint says that it holds
+  once HERD has finished releasing the wiring, since the tab cannot tell when the teardown is
+  done. The tab has no control for either step. \
   Enforced in: `frontend/src/components/reservations/ReservationWiringTab.tsx` (`ReservationWiringTab`) \
-  Pinned by: `frontend/src/test/components/ReservationWiringTab.test.tsx` (`groups layered rows into L1/L2/L3 sections with layer-specific detail`, `treats a row without a layer tag as L1 (pre-phase-8 backend tolerance)`, `shows the frozen marker when the wiring state is frozen`, `a FAILED row intended RELEASED shows the release-pending marker`, `a not_retryable FAILED row shows the re-save recovery hint and no retry button`, `%s names the admin's step and not a re-save`, `a removal HERD still retries shows no hint`, `ACTIVE reservation with a retryable FAILED row shows the Retry button and last_error`, `an ended reservation renders read-only (no retry button) even with a retryable FAILED row`)
+  Pinned by: `frontend/src/test/components/ReservationWiringTab.test.tsx` (`groups layered rows into L1/L2/L3 sections with layer-specific detail`, `treats a row without a layer tag as L1 (pre-phase-8 backend tolerance)`, `shows the frozen marker when the wiring state is frozen`, `a FAILED row intended RELEASED shows the release-pending marker`, `a not_retryable FAILED row shows the re-save recovery hint and no retry button`, `%s names the admin's step and not a re-save`, `a removal with a retryable reason shows no hint, whatever its attempts`, `ACTIVE reservation with a retryable FAILED row shows the Retry button and last_error`, `an ended reservation renders read-only (no retry button) even with a retryable FAILED row`)
 - **WIRE-STATUS-5.** Both internal routes answer 403 to a missing or wrong
   `X-Internal-Token`. \
   Enforced in: `services/execution/app/routers/executions.py` (`_require_internal_token`) \

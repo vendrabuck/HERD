@@ -19,10 +19,9 @@ live claim on another row can leave the allocation ACTIVE, and only another sett
 a retry pass that applies another row of the reservation, would look again; either may never
 come. So the same call on a row settled here writes nothing and runs the check again.
 
-A number a port may be in with no row naming it (section 13 of the wiring specification: a
-join that landed and was never recorded) must not be freed unseen. `require_checked_vlans`
-is the one place that asks the admin to confirm such numbers, and the check after the settle
-releases only the row's own allocation and the confirmed ones.
+`require_checked_vlans` is the one place that asks the admin to confirm VLAN numbers before a
+settle, in three cases it judges from the reservation's rows as they stand (WIRE-RETRY-29).
+The check after the settle releases only the row's own allocation and the confirmed ones.
 """
 
 from __future__ import annotations
@@ -146,11 +145,11 @@ async def require_checked_vlans(db: AsyncSession, row, checked: set[int]) -> set
     naming the VLAN numbers the admin has not confirmed.
 
     A retry drives a join on another allocation than the one its row names when that one is
-    not ACTIVE (WIRE-RETRY-8). So a number needs confirming when:
+    not ACTIVE (WIRE-RETRY-8). A number is asked for in three cases:
 
     - no ACTIVE and no FAILED row names its allocation, which the check would release;
-    - the row being settled is such a join: any number of the reservation may hold its port;
-    - another such join is still FAILED: its port may be in the settled row's own number.
+    - the row being settled is such a pending join: every ACTIVE number of the reservation;
+    - another such pending join is still FAILED: the settled row's own number.
     """
     active = await _active_allocations(db, row.reservation_id)
     own = row.vlan_assignment_id
@@ -161,7 +160,6 @@ async def require_checked_vlans(db: AsyncSession, row, checked: set[int]) -> set
         select(L2PortAssignment.id)
         .where(
             L2PortAssignment.reservation_id == row.reservation_id,
-            L2PortAssignment.id != row.id,
             L2PortAssignment.status == "FAILED",
             L2PortAssignment.intended == "ACTIVE",
             L2PortAssignment.vlan_assignment_id.not_in(list(active)),

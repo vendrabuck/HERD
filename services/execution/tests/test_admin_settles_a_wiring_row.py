@@ -314,10 +314,17 @@ async def test_a_token_made_under_another_key_is_refused_as_changed(stage):
     assert (await stage.settle("l2", rid)).status_code == 200
 
 
-@pytest.mark.parametrize("token", ["0" * 64, "\u00e9" * 64], ids=["ascii", "not_ascii"])
-async def test_a_token_that_is_no_digest_of_the_row_is_refused_as_changed(stage, token):
+@pytest.mark.parametrize("case", ["zeros", "not_ascii", "last_digit", "first_digit"])
+async def test_a_token_that_is_no_digest_of_the_row_is_refused_as_changed(stage, case):
     await stage.end()
     rid = await stage.layer_row("l2")
+    own = await stage.token(rid)
+    token = {
+        "zeros": "0" * 64,
+        "not_ascii": "\u00e9" * 64,
+        "last_digit": own[:-1] + ("0" if own[-1] != "0" else "1"),
+        "first_digit": ("0" if own[0] != "0" else "1") + own[1:],
+    }[case]
     resp = await stage.settle("l2", rid, token=token)
     assert (resp.status_code, resp.json()["detail"]) == (409, CHANGED)
     assert (await stage.read("l2", rid)).status == "FAILED"
@@ -378,6 +385,9 @@ async def test_only_an_admin_settles(stage, headers, status, detail):
         {"settle_token": "short"},
         {"settle_token": "0" * 65},
         {"checked_vlan_ids": [4095]},
+        {"checked_vlan_ids": [True]},
+        {"checked_vlan_ids": ["300"]},
+        {"checked_vlan_ids": [300.0]},
         {"checked_vlan_ids": [0]},
         {"checked_vlan_ids": [5] * 101},
     ],
@@ -389,6 +399,24 @@ async def test_a_body_outside_the_bounds_is_422(stage, body):
     resp = await stage.settle("l2", rid, **{"token": None, **body})
     assert resp.status_code == 422, resp.text
     assert (await stage.read("l2", rid)).status == "FAILED"
+
+
+async def test_a_token_whose_subject_is_no_user_id_is_401(stage):
+    await stage.end()
+    rid = await stage.layer_row("l2")
+    resp = await stage.settle("l2", rid, headers=auth(user="not-an-id"))
+    assert (resp.status_code, resp.json()["detail"]) == (401, "Invalid subject in token")
+    assert (await stage.read("l2", rid)).status == "FAILED"
+
+
+@pytest.mark.parametrize("layer", ["l1", "l3"])
+async def test_checked_numbers_have_no_effect_on_l1_and_l3(stage, layer):
+    """N1 has no row, so an L2 settle that sent its number would release it."""
+    await stage.end()
+    rid = await stage.layer_row(layer)
+    resp = await stage.settle(layer, rid, checked_vlan_ids=[VLAN])
+    assert (resp.status_code, resp.json()["allocations"]) == (200, [])
+    assert await stage.n1_status() == "ACTIVE" and stage.driven == []
 
 
 # --- the allocation ---
@@ -632,6 +660,27 @@ async def test_a_live_claim_elsewhere_keeps_the_number_until_the_call_is_repeate
     assert await stage.n1_status() == "ACTIVE"
     await _repeat(stage, rid, checked_vlan_ids=[VLAN])
     assert await stage.n1_status() == "RELEASED"
+
+
+async def test_a_claim_taken_after_the_check_read_its_candidates_keeps_the_number(stage):
+    """A pending join comes under a live claim between the read of the orphans and the
+    release: the release itself judges the reservation's joins again."""
+    await stage.end()
+    rid = await stage.layer_row("l2")
+    join = await stage.layer_row("l2", port=P3, intended="ACTIVE", vlan_assignment_id=NIL)
+    real = nats_consumer._release_orphaned_allocations
+    read = []
+
+    async def _claimed_first(candidates, *args, **kwargs):
+        read.extend(candidates)
+        await stage.write("l2", join, claimed_until=FAR)
+        await real(candidates, *args, **kwargs)
+
+    with patch.object(nats_consumer, "_release_orphaned_allocations", _claimed_first):
+        resp = await stage.settle("l2", rid, checked_vlan_ids=[VLAN])
+    assert read == [stage.n1]
+    assert [a["released"] for a in resp.json()["allocations"]] == [False]
+    assert await stage.n1_status() == "ACTIVE" and stage.driven == []
 
 
 async def test_a_call_cancelled_after_the_settle_is_finished_by_a_second_one(stage):

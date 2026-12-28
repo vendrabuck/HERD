@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from herd_common.acl import user_has_grant
-from herd_common.auth import make_auth_dependencies
+from herd_common.auth import caller_id, make_auth_dependencies
 from herd_common.column_text import ColumnText, column_text
 from herd_common.config_redaction import redact_config
 from herd_common.internal_auth import internal_token_matches
@@ -1231,7 +1231,7 @@ async def settle_wiring_row_by_hand(
             reservation_id,
             layer,
             row_id,
-            uuid.UUID(payload["sub"]),
+            caller_id(payload),
             body,
             make_session_ctx_factory(),
         )

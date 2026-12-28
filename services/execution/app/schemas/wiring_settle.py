@@ -21,11 +21,12 @@ REASON_CONTROL_CHARACTER_REFUSAL = "reason must not contain a control character"
 class WiringRowSettleRequest(BaseModel):
     """`reason` is stored on the row and shown to the reservation's owner. `settle_token`
     is the row's own from the wiring status the admin read. `checked_vlan_ids` are the VLAN
-    numbers the admin checked on the switches beside the row's own."""
+    numbers the admin checked on the switches beside the row's own, JSON integers only; they
+    are read for an L2 row alone."""
 
     reason: column_text(SETTLE_REASON_MAX_LENGTH)
     settle_token: Annotated[column_text(64), Field(min_length=64)]
-    checked_vlan_ids: list[Annotated[int, Field(ge=1, le=4094)]] = Field(
+    checked_vlan_ids: list[Annotated[int, Field(strict=True, ge=1, le=4094)]] = Field(
         default_factory=list, max_length=CHECKED_VLAN_IDS_MAX
     )
 
@@ -41,7 +42,9 @@ class WiringRowSettleRequest(BaseModel):
 
 class SettledAllocation(BaseModel):
     """One VLAN allocation the call checked. `defined_on` are the switches the ledger still
-    lists the VLAN as defined on: once `released`, where the definition may be left."""
+    lists the VLAN as defined on: once `released`, where the definition may be left. The number
+    can have been assigned again since, so before a VLAN is removed by hand from one of them,
+    check that no ACTIVE allocation holds the number on that switch."""
 
     id: uuid.UUID
     vlan_id: int
