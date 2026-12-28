@@ -118,10 +118,11 @@ NO_SUMMARY_FALLBACK_ANSWER = (
 # budget being exhausted after at least one tool already dispatched). Those
 # failures propagate out of the two loop methods below as raised exceptions,
 # so this fix does not live here: the route persists the turn itself once it
-# sees dispatcher.side_effects is non-empty, and uses this string as the
-# closing assistant message. Kept beside NO_SUMMARY_FALLBACK_ANSWER because
-# both stand in for a missing model summary when tool writes already landed;
-# unlike that constant, this one is never chosen by this module.
+# sees that a write landed, or may have (dispatcher.side_effects and
+# unknown_writes), and starts the closing assistant message with this string.
+# Kept beside NO_SUMMARY_FALLBACK_ANSWER because both stand in for a missing
+# model summary when tool writes already ran; unlike that constant, this one is
+# never chosen by this module.
 INCOMPLETE_AFTER_TOOLS_ANSWER = (
     "The steps above ran, but the assistant could not finish this reply. "
     "Review the results before continuing."
