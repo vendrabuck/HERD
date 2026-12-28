@@ -118,7 +118,7 @@ NO_SUMMARY_FALLBACK_ANSWER = (
 # Issue #871: NO_SUMMARY_FALLBACK_ANSWER's sibling for a LATER failure in the
 # same turn (a per-call timeout, an unreachable provider, or the tool-iteration
 # budget being exhausted after at least one tool already dispatched). Those
-# failures propagate out of the two loop methods below as raised exceptions,
+# failures propagate out of the tool loop below as raised exceptions,
 # so this fix does not live here: the route persists the turn itself once it
 # sees that a write landed, or may have (dispatcher.side_effects and
 # unknown_writes), and starts the closing assistant message with this string.

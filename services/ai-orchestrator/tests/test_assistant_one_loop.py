@@ -21,11 +21,13 @@ from app.database import Base, engine
 from app.main import app
 from app.models.ai_usage import AIUsage
 from app.models.conversation import AssistantMessage, MessageRole
+from app.routes import reservation_assistant as route
 from app.services import conversation_repo
 from app.services.ai_client import (
     CLOSING_CALL_NUDGE,
     INCOMPLETE_AFTER_TOOLS_ANSWER,
     NO_SUMMARY_FALLBACK_ANSWER,
+    RESERVATION_ASSISTANT_WRITE_TOOLS_PROMPT,
     AIClient,
     AIError,
     AIProviderUnavailableError,
@@ -48,6 +50,7 @@ from app.services.llm_provider import (
 )
 from app.services.tools import ToolDispatcher, get_active_tool_definitions
 from herd_common.logging import RESERVED_LOG_RECORD_ATTRS
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -194,6 +197,18 @@ async def test_every_request_of_a_turn_carries_the_same_settings_and_the_growing
 
 
 @EVERY_WAY
+async def test_each_loop_request_tells_the_model_of_the_write_tools_when_they_are_on(
+    way, monkeypatch
+):
+    """And the closing request, which forbids a call, does not (AI-LOOP-3, AI-LOOP-7)."""
+    monkeypatch.setattr(settings, "ai_write_tools_enabled", True)
+    replies = _reply(_tool(1), stop="tool_use"), _reply("As far as I know.")
+    run = await _Run(way, *replies, max_iterations=1).go()
+    told = [RESERVATION_ASSISTANT_WRITE_TOOLS_PROMPT in r["system"] for r in run.provider.requests]
+    assert told == [True, False]
+
+
+@EVERY_WAY
 async def test_a_reply_that_asks_for_tools_and_holds_no_call_ends_the_turn(way):
     run = await _Run(way, _reply("Nothing to look up.", stop="tool_use")).go()
     assert len(run.provider.requests) == 1
@@ -253,6 +268,27 @@ async def test_a_streamed_turn_sends_its_events_in_this_order():
         AssistantToken(text="up."),
         AssistantDone(result=run.result),
     ]
+
+
+async def test_the_running_tools_status_is_sent_before_any_call_runs():
+    """The page shows which tools run while they run, so the status never waits for them."""
+    ran: list[str] = []
+
+    class Dispatcher(_Dispatcher):
+        async def dispatch(self, name: str, args: dict) -> dict:
+            ran.append(name)
+            return await super().dispatch(name, args)
+
+    provider = _Streaming(_reply(_tool(1), _tool(2), stop="tool_use"), _reply("Up."))
+    events = AIClient(provider=provider, max_tokens=77).answer_reservation_question_streaming(
+        messages=[Message(role="user", content=[TextBlock(text="q")])], dispatcher=Dispatcher()
+    )
+    assert await anext(events) == AssistantStatus(message="analyzing")
+    assert (await anext(events)).message == "running tools"
+    assert ran == []
+    assert await anext(events) == AssistantStatus(message="analyzing")
+    assert ran == ["get_device", "get_device"]
+    await events.aclose()
 
 
 async def test_a_streamed_turn_at_its_cap_sends_the_closing_replys_text_at_once():
@@ -346,13 +382,17 @@ async def test_the_log_lines_of_a_turn_that_reaches_its_cap(way, caplog):
 @EVERY_WAY
 async def test_the_log_line_of_a_turn_that_ends_without_a_word(way, caplog):
     caplog.set_level(logging.WARNING, logger=CLIENT_LOG)
-    replies = _reply(_tool(1), _tool(2, "find_path"), stop="tool_use"), _reply()
+    replies = (
+        _reply(_tool(1), stop="tool_use"),
+        _reply(_tool(2, "find_path"), stop="tool_use"),
+        _reply(),
+    )
     run = await _Run(way, *replies).go()
     assert run.result.answer == NO_SUMMARY_FALLBACK_ANSWER
     assert _lines(caplog, CLIENT_LOG) == [
         (
             "ai_assistant_no_text_after_tools",
-            {"iteration": 2, "tool_names": ["get_device", "find_path"]},
+            {"iteration": 3, "tool_names": ["get_device", "find_path"]},
         )
     ]
 
@@ -476,6 +516,10 @@ async def test_a_failed_turn_leaves_no_row_books_its_tokens_and_logs_one_line(
     assert await _messages_stored() == 0
     assert await _booked() == [(5, 5)]
     assert _lines(caplog, ROUTE_LOG) == _failure_line(failure, path)
+    # An error's own text is in the log alone: the traceback of these two lines.
+    if failure in ("ai-error", "bug"):
+        (record,) = [r for r in caplog.records if r.name == ROUTE_LOG]
+        assert _TEXT in str(record.exc_info[1])
 
 
 @BOTH_ROUTES
@@ -645,6 +689,25 @@ async def test_a_buffered_turn_that_cannot_be_saved_raises_out_of_the_route_toda
     assert await _messages_stored() == 0
 
 
+async def test_a_stored_buffered_turn_is_logged_before_its_response_is_built(
+    turn,  # noqa: F811
+    clock,  # noqa: F811
+    caplog,
+):
+    """The turn is committed by then, so its line is written also when the response model
+    refuses a value of the result, and holds the counts as the endpoint reported them."""
+    caplog.set_level(logging.INFO, logger=ROUTE_LOG)
+    provider = _Provider(_reply("Done", spent=(5.5, 6)))
+    script = _Script()
+    script.call = provider.call
+    with pytest.raises(ValidationError, match="input_tokens"):
+        await turn("assistant", script, _Inventory(clock))
+    ((message, fields),) = _lines(caplog, ROUTE_LOG)
+    assert message == "ai_reservation_assistant"
+    assert (fields["input_tokens"], fields["output_tokens"]) == (5.5, 6)
+    assert await _messages_stored() == 2
+
+
 # --- The dispatcher's close, after the loop returned -----------------------------------
 
 
@@ -708,6 +771,23 @@ async def test_a_turn_that_wrote_and_whose_dispatcher_fails_to_close_stores_two_
     ]
     texts = [blocks[0]["text"] for _, blocks in stored[-2:]]
     assert texts == [ANSWER, INCOMPLETE_AFTER_TOOLS_ANSWER]
+
+
+async def test_every_wait_of_a_streamed_turn_ends_at_the_same_instant(turn, clock, monkeypatch):  # noqa: F811
+    """The deadline is the turn's (AI-STREAM-5): an event never buys the next one time."""
+    ends: list[float] = []
+
+    class Clock:
+        def __getattr__(self, name: str):
+            return getattr(asyncio, name)
+
+        def timeout_at(self, when: float):
+            ends.append(when)
+            return asyncio.timeout_at(when)
+
+    monkeypatch.setattr(route, "asyncio", Clock())
+    await turn("assistant/stream", _Script(["get_device"]), _Inventory(clock))
+    assert len(ends) > 3 and len(set(ends)) == 1
 
 
 async def test_the_stream_is_sent_unbuffered_and_uncached(turn, clock):  # noqa: F811

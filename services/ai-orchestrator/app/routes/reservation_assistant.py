@@ -69,11 +69,12 @@ from app.services.tools import WRITE_SUBJECTS, ToolDispatcher
 
 logger = logging.getLogger(__name__)
 
-# Sentinel for `anext(agen, _STREAM_END)` in the streaming loop (issue #946).
+# Sentinel for `anext(events, _STREAM_END)` in the streaming loop (issue #946).
 _STREAM_END = object()
 
-# Issue #871: reason codes for AssistantResponse.incomplete, one per except
-# branch below that now checks what the dispatcher's write tools did before rolling back.
+# Issue #871: reason codes for AssistantResponse.incomplete, chosen in
+# _settle_failed_turn, which checks what the dispatcher's write tools did before
+# rolling back.
 # Pinned strings (not the exception's own text) so the client and tests match
 # on an exact, stable value instead of a raw exception message.
 INCOMPLETE_REASON_TIMEOUT = "timeout"
@@ -539,8 +540,12 @@ async def _begin_turn(
     )
 
 
-async def _finish_turn(turn: _Turn, result: AssistantTurnResult) -> AssistantResponse:
-    """Persist a turn whose loop returned, and answer it.
+async def _finish_turn(
+    turn: _Turn, result: AssistantTurnResult, *, logged: bool
+) -> AssistantResponse:
+    """Persist a turn whose loop returned, and answer it. `logged` writes the line of a
+    finished turn, before the response is built: a stored turn leaves its line also when
+    the response model refuses a value of the result.
 
     Issue #904: the overall deadline bounds only the model-and-tool loop. The routes
     call this outside it, so a deadline can never interrupt the commit or persist the
@@ -556,13 +561,30 @@ async def _finish_turn(turn: _Turn, result: AssistantTurnResult) -> AssistantRes
         question=turn.question,
         dispatcher=turn.dispatcher,
     )
+    tool_calls = _tool_call_summaries(turn.dispatcher.call_log)
+    if logged:
+        logger.info(
+            "ai_reservation_assistant",
+            extra={
+                "reservation_id": str(turn.reservation_id),
+                "conversation_id": str(turn.conversation.id),
+                "model": settings.ai_model,
+                "input_tokens": result.usage.input_tokens,
+                "output_tokens": result.usage.output_tokens,
+                "stop_reason": result.stop_reason,
+                "question_length": len(turn.question),
+                "tool_iterations": result.iteration,
+                "tool_call_count": len(tool_calls),
+                "turn_count": turn.conversation.turn_count,
+            },
+        )
     return AssistantResponse(
         answer=result.answer,
         model=settings.ai_model,
         input_tokens=result.usage.input_tokens,
         output_tokens=result.usage.output_tokens,
         stop_reason=result.stop_reason,
-        tool_calls=_tool_call_summaries(turn.dispatcher.call_log),
+        tool_calls=tool_calls,
         tool_iterations=result.iteration,
         conversation_id=str(turn.conversation.id),
         pending_apply=pending_apply,
@@ -700,23 +722,7 @@ async def reservation_assistant(
             raise HTTPException(settled.status_code, settled.detail) from exc
         return settled
 
-    response = await _finish_turn(turn, result)
-    logger.info(
-        "ai_reservation_assistant",
-        extra={
-            "reservation_id": str(reservation_id),
-            "conversation_id": response.conversation_id,
-            "model": response.model,
-            "input_tokens": response.input_tokens,
-            "output_tokens": response.output_tokens,
-            "stop_reason": response.stop_reason,
-            "question_length": len(body.question),
-            "tool_iterations": response.tool_iterations,
-            "tool_call_count": len(response.tool_calls),
-            "turn_count": turn.conversation.turn_count,
-        },
-    )
-    return response
+    return await _finish_turn(turn, result, logged=True)
 
 
 def _sse(event: str, data: dict) -> str:
@@ -843,5 +849,5 @@ async def _turn_frames(turn: _Turn, ai: AIClient) -> AsyncIterator[str]:
         return
 
     # The `done` frame follows persistence.
-    response = await _finish_turn(turn, result)
+    response = await _finish_turn(turn, result, logged=False)
     yield _sse("done", response.model_dump(mode="json"))
