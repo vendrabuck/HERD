@@ -1593,6 +1593,7 @@ class _GatherGapFakeDispatcher:
     def __init__(self, *, token, reservation_id, char_cap=8000, **_kwargs):
         self.call_log: list[ToolCallRecord] = []
         self.side_effects: list[dict] = []
+        self.unknown_writes: list[str] = []
 
     async def __aenter__(self):
         return self
@@ -1974,7 +1975,8 @@ def test_closing_text_names_landed_call_when_earlier_same_tool_call_errored():
         )
     ]
     dispatcher = SimpleNamespace(
-        side_effects=[{"kind": "scheduled_apply", "tool": "schedule_config_apply"}]
+        side_effects=[{"kind": "scheduled_apply", "tool": "schedule_config_apply"}],
+        unknown_writes=[],
     )
     text = _closing_incomplete_text(segments=segments, dispatcher=dispatcher)
     assert text == (
@@ -1996,7 +1998,8 @@ def test_closing_text_omits_call_recorded_by_successful_tool_use():
         )
     ]
     dispatcher = SimpleNamespace(
-        side_effects=[{"kind": "scheduled_apply", "tool": "schedule_config_apply"}]
+        side_effects=[{"kind": "scheduled_apply", "tool": "schedule_config_apply"}],
+        unknown_writes=[],
     )
     assert _closing_incomplete_text(segments=segments, dispatcher=dispatcher) == (
         INCOMPLETE_AFTER_TOOLS_ANSWER
@@ -2006,8 +2009,96 @@ def test_closing_text_omits_call_recorded_by_successful_tool_use():
 def test_closing_text_uses_kind_fallback_name_for_config_version_created():
     from app.routes.reservation_assistant import _closing_incomplete_text
 
-    dispatcher = SimpleNamespace(side_effects=[{"kind": "config_version_created"}])
+    dispatcher = SimpleNamespace(
+        side_effects=[{"kind": "config_version_created"}], unknown_writes=[]
+    )
     assert "- propose_config_change" in _closing_incomplete_text(segments=[], dispatcher=dispatcher)
+
+
+_CREATE_UNKNOWN_LINE = (
+    "- propose_config_change: look under Configuration history on the device's page "
+    "before asking for it again"
+)
+_SCHEDULE_UNKNOWN_LINE = (
+    "- schedule_config_apply: look under Scheduled applies on the device's page "
+    "before asking for it again"
+)
+
+
+@pytest.mark.parametrize(
+    "landed,unknown,lists",
+    [
+        pytest.param(
+            ["schedule_config_apply"],
+            [],
+            ["Actions that landed before the failure:\n- schedule_config_apply"],
+            id="landed-only",
+        ),
+        pytest.param(
+            [],
+            ["propose_config_change", "schedule_config_apply"],
+            [
+                "Actions whose outcome is not known:\n"
+                f"{_CREATE_UNKNOWN_LINE}\n{_SCHEDULE_UNKNOWN_LINE}"
+            ],
+            id="unknown-only",
+        ),
+        pytest.param(
+            ["propose_config_change"],
+            ["schedule_config_apply"],
+            [
+                "Actions that landed before the failure:\n- propose_config_change",
+                f"Actions whose outcome is not known:\n{_SCHEDULE_UNKNOWN_LINE}",
+            ],
+            id="both",
+        ),
+        pytest.param(
+            ["propose_config_change"],
+            ["propose_config_change"],
+            [
+                "Actions that landed before the failure:\n- propose_config_change",
+                f"Actions whose outcome is not known:\n{_CREATE_UNKNOWN_LINE}",
+            ],
+            id="same-tool-in-each",
+        ),
+    ],
+)
+def test_closing_text_lists_landed_and_unknown_actions_apart(landed, unknown, lists):
+    """Issue #2265 (AI-TURN-10): one list for each kind, the landed ones first."""
+    from app.routes.reservation_assistant import _closing_incomplete_text
+
+    dispatcher = SimpleNamespace(
+        side_effects=[{"kind": "write", "tool": tool} for tool in landed], unknown_writes=unknown
+    )
+    text = _closing_incomplete_text(segments=[], dispatcher=dispatcher)
+    assert text.split("\n\n") == [INCOMPLETE_AFTER_TOOLS_ANSWER, *lists]
+
+
+def test_closing_text_names_an_unknown_action_whose_iteration_is_stored():
+    """Issue #2265 (AI-TURN-10): the stored call that errored is the unknown one, and the
+    stored call that succeeded is the landed one, so only the unknown one is listed."""
+    from app.routes.reservation_assistant import _closing_incomplete_text
+
+    name = "propose_config_change"
+    segments = [
+        TurnSegment(
+            assistant_blocks=[
+                ToolUseBlock(id="toolu_a", name=name, input={}),
+                ToolUseBlock(id="toolu_b", name=name, input={}),
+            ],
+            tool_result_blocks=[
+                ToolResultBlock(tool_use_id="toolu_a", content="not known", is_error=True),
+                ToolResultBlock(tool_use_id="toolu_b", content="{}"),
+            ],
+        )
+    ]
+    dispatcher = SimpleNamespace(
+        side_effects=[{"kind": "config_version_created", "tool": name}], unknown_writes=[name]
+    )
+    assert _closing_incomplete_text(segments=segments, dispatcher=dispatcher) == (
+        f"{INCOMPLETE_AFTER_TOOLS_ANSWER}\n\n"
+        f"Actions whose outcome is not known:\n{_CREATE_UNKNOWN_LINE}"
+    )
 
 
 async def test_incomplete_log_carries_reason_as_its_own_key(async_client, caplog):
