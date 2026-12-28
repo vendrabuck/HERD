@@ -494,13 +494,13 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     (
         "services/ai-orchestrator/app/services/tools.py",
         "ToolDispatcher._tool_propose_config_change",
-        'post POST f"{settings.inventory_service_url.rstrip("'
+        'build_request POST f"{settings.inventory_service_url.rstrip("'
         '/")}/devices/{device_id}/config-versions"',
     ): ("bounded", (None, "the model's tool arguments, bounded by AI_MAX_TOKENS output tokens")),
     (
         "services/ai-orchestrator/app/services/tools.py",
         "ToolDispatcher._tool_schedule_config_apply",
-        'post POST f"{settings.inventory_service_url.rstrip("/")}/devices'
+        'build_request POST f"{settings.inventory_service_url.rstrip("/")}/devices'
         '/{device_id}/config-versions/{version_id}/schedule"',
     ): ("bounded", (300, "a timestamp, a flag, and a reservation id")),
     (
