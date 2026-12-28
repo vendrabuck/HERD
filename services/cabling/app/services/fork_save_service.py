@@ -1581,6 +1581,46 @@ async def check_claims_after_choice(
         raise
 
 
+async def _reconcile_l3_rows(
+    db: AsyncSession,
+    fork_id: uuid.UUID,
+    intended_routes: dict[uuid.UUID, list[RouteSpec]],
+    validated_config_version_ids: dict[uuid.UUID, uuid.UUID | None],
+    created_by: str,
+) -> tuple[int, int]:
+    """Make the fork's Layer 3 route rows the ``intended_routes`` (ADR 0014 phase 1,
+    issue #34), and return how many were built and how many released.
+
+    A step of ``save_fork``'s ``reconcile()``, after the wiring release/build staging. The
+    gate already ran, and ``intended_routes`` was already parsed, once, outside that closure
+    (see ``save_fork``'s docstring); this only re-reads the fork's CURRENT ``ForkL3Route``
+    rows fresh and reconciles them, so a version-race retry recomputes the delta against
+    the winner's committed rows without repeating any inventory call.
+    """
+    old_l3_rows = (
+        (await db.execute(select(ForkL3Route).where(ForkL3Route.fork_id == fork_id)))
+        .scalars()
+        .all()
+    )
+    l3_to_release, l3_to_build, _l3_unchanged_count = reconcile_l3_route_sets(
+        old_l3_rows, intended_routes
+    )
+    for row in l3_to_release:
+        await db.delete(row)
+    await db.flush()
+    for device_id, route in l3_to_build:
+        db.add(
+            l3_row_from_spec(
+                fork_id,
+                device_id,
+                route,
+                created_by,
+                validated_config_version_ids.get(device_id),
+            )
+        )
+    return len(l3_to_build), len(l3_to_release)
+
+
 async def save_fork(
     db: AsyncSession,
     fork: ReservationFork,
@@ -1651,11 +1691,7 @@ async def save_fork(
         assert_endpoints_are_members(canvas_data, member_device_ids)
         await take_turn(db, fork_id, write_order, apply_by)
         fork.canvas_data = canvas_data
-        old_rows = (
-            (await db.execute(select(ForkConnection).where(ForkConnection.fork_id == fork_id)))
-            .scalars()
-            .all()
-        )
+        old_rows = await _fork_connection_rows(db, fork_id)
         if context is not None and (
             frozenset(_row_identity(row) for row in old_rows) != context.old_identities
         ):
@@ -1708,36 +1744,9 @@ async def save_fork(
         result["built"] = list(to_build)
         result["unchanged_count"] = unchanged_count
 
-        # ADR 0014 phase 1 (issue #34): Layer 3 routing-intent set reconcile, after
-        # the wiring release/build staging above. The gate already ran, and
-        # ``intended_routes`` was already parsed, once, outside this closure (see
-        # save_fork's docstring); this only re-reads the fork's CURRENT
-        # ForkL3Route rows fresh and reconciles them, so a version-race retry
-        # recomputes the delta against the winner's committed rows without
-        # repeating any inventory call.
-        old_l3_rows = (
-            (await db.execute(select(ForkL3Route).where(ForkL3Route.fork_id == fork_id)))
-            .scalars()
-            .all()
+        result["l3_routes_built"], result["l3_routes_released"] = await _reconcile_l3_rows(
+            db, fork_id, intended_routes, validated_config_version_ids, created_by
         )
-        l3_to_release, l3_to_build, _l3_unchanged_count = reconcile_l3_route_sets(
-            old_l3_rows, intended_routes
-        )
-        for row in l3_to_release:
-            await db.delete(row)
-        await db.flush()
-        for device_id, route in l3_to_build:
-            db.add(
-                l3_row_from_spec(
-                    fork_id,
-                    device_id,
-                    route,
-                    created_by,
-                    validated_config_version_ids.get(device_id),
-                )
-            )
-        result["l3_routes_built"] = len(l3_to_build)
-        result["l3_routes_released"] = len(l3_to_release)
 
     await reconcile()
     # Consume the restore-to-draft marker (issue #622): if the draft being saved was
@@ -1896,6 +1905,50 @@ async def issue_fork_prune_permit(db: AsyncSession, fork: ReservationFork) -> st
     return permit
 
 
+async def _latest_fork_version(db: AsyncSession, fork_id: uuid.UUID) -> ForkVersion | None:
+    """The fork's version with the highest number, its stored link paths included."""
+    return (
+        (
+            await db.execute(
+                select(ForkVersion)
+                .where(ForkVersion.fork_id == fork_id)
+                .order_by(ForkVersion.version_number.desc())
+                .limit(1)
+            )
+        )
+        .scalars()
+        .first()
+    )
+
+
+async def _fork_connection_rows(db: AsyncSession, fork_id: uuid.UUID) -> list[ForkConnection]:
+    return (
+        (await db.execute(select(ForkConnection).where(ForkConnection.fork_id == fork_id)))
+        .scalars()
+        .all()
+    )
+
+
+async def _l3_rows_of_devices(
+    db: AsyncSession, fork_id: uuid.UUID, device_ids: list[uuid.UUID]
+) -> list[ForkL3Route]:
+    """The routes a prune of ``device_ids`` releases (ADR 0014 phase 1, issue #34): a removed
+    device's L3 routing intent releases outright, no edge-incidence reasoning needed (a route
+    belongs to the switch itself, not to any particular edge, unlike a wiring hop that can be
+    a surviving through-hop of a different edge)."""
+    return (
+        (
+            await db.execute(
+                select(ForkL3Route).where(
+                    ForkL3Route.fork_id == fork_id, ForkL3Route.device_id.in_(device_ids)
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
 async def prune_fork_devices(
     db: AsyncSession,
     fork: ReservationFork,
@@ -1936,44 +1989,6 @@ async def prune_fork_devices(
     """
     removed = {str(d) for d in device_ids}
     fork_id = fork.id
-
-    async def _latest_version() -> ForkVersion | None:
-        return (
-            (
-                await db.execute(
-                    select(ForkVersion)
-                    .where(ForkVersion.fork_id == fork_id)
-                    .order_by(ForkVersion.version_number.desc())
-                    .limit(1)
-                )
-            )
-            .scalars()
-            .first()
-        )
-
-    async def _current_rows() -> list[ForkConnection]:
-        return (
-            (await db.execute(select(ForkConnection).where(ForkConnection.fork_id == fork_id)))
-            .scalars()
-            .all()
-        )
-
-    async def _current_l3_rows() -> list[ForkL3Route]:
-        # ADR 0014 phase 1 (issue #34): a removed device's L3 routing intent
-        # releases outright, no edge-incidence reasoning needed (a route belongs
-        # to the switch itself, not to any particular edge, unlike a wiring hop
-        # that can be a surviving through-hop of a different edge).
-        return (
-            (
-                await db.execute(
-                    select(ForkL3Route).where(
-                        ForkL3Route.fork_id == fork_id, ForkL3Route.device_id.in_(device_ids)
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
 
     async def _plan(
         version: ForkVersion | None, rows: list[ForkConnection]
@@ -2027,10 +2042,12 @@ async def prune_fork_devices(
             return draft, False
         return prune_canvas_for_devices(readable, removed)
 
-    latest = await _latest_version()
+    latest = await _latest_fork_version(db, fork_id)
     current_version = latest.version_number if latest is not None else 0
-    _saved, to_release, _keys, grouped_otherwise = await _plan(latest, await _current_rows())
-    l3_to_release_precheck = await _current_l3_rows()
+    _saved, to_release, _keys, grouped_otherwise = await _plan(
+        latest, await _fork_connection_rows(db, fork_id)
+    )
+    l3_to_release_precheck = await _l3_rows_of_devices(db, fork_id, device_ids)
     pruned_draft, draft_changed = await _pruned_draft(fork.canvas_data)
 
     if not to_release and not l3_to_release_precheck and not grouped_otherwise:
@@ -2057,8 +2074,8 @@ async def prune_fork_devices(
         ).scalar_one()
         fork.canvas_data = (await _pruned_draft(committed_draft))[0]
 
-        latest_now = await _latest_version()
-        rows_now = await _current_rows()
+        latest_now = await _latest_fork_version(db, fork_id)
+        rows_now = await _fork_connection_rows(db, fork_id)
         snapshot.canvas_data, release_rows, keys_now, _ = await _plan(latest_now, rows_now)
         snapshot.link_paths = _link_paths_after_prune(
             latest_now.link_paths if latest_now is not None else None, removed, release_rows
@@ -2074,7 +2091,7 @@ async def prune_fork_devices(
         # release just above) so a version-race retry recomputes against the
         # winner's committed rows rather than double-deleting or missing rows a
         # concurrent writer added.
-        l3_release_rows = await _current_l3_rows()
+        l3_release_rows = await _l3_rows_of_devices(db, fork_id, device_ids)
         for row in l3_release_rows:
             await db.delete(row)
 
