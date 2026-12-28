@@ -16,6 +16,7 @@ gate, the X-B trunk-override (explicit intent beats the inter-switch "assumed
 provisioned" skip), and the X-F VRF-route refusal.
 """
 
+import asyncio
 import logging
 import uuid
 from contextlib import ExitStack
@@ -3083,7 +3084,8 @@ async def test_a_failed_provision_whose_pin_the_tick_flips_active_after_its_read
                 lock = getattr(statement, "_for_update_arg", None)
                 if lock is not None and not lock.read and not tick:
                     ok_fn, ok_calls = _l3_recorder()
-                    tick["stats"] = await _retry_tick(ok_fn, l3_routes=intent)
+                    # Another replica's, so a task of its own (tests/conftest.py).
+                    tick["stats"] = await asyncio.create_task(_retry_tick(ok_fn, l3_routes=intent))
                     tick["calls"] = ok_calls
                 return result
 
