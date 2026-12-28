@@ -10,6 +10,8 @@ Three ways: `buffered` (the buffered route's method), `streamed` (a provider wit
 called: the provider answers a list.
 """
 
+import asyncio
+import contextlib
 import logging
 import uuid
 
@@ -18,10 +20,11 @@ from app.config import settings
 from app.database import Base, engine
 from app.main import app
 from app.models.ai_usage import AIUsage
-from app.models.conversation import AssistantMessage
+from app.models.conversation import AssistantMessage, MessageRole
 from app.services import conversation_repo
 from app.services.ai_client import (
     CLOSING_CALL_NUDGE,
+    INCOMPLETE_AFTER_TOOLS_ANSWER,
     NO_SUMMARY_FALLBACK_ANSWER,
     AIClient,
     AIError,
@@ -43,7 +46,7 @@ from app.services.llm_provider import (
     ToolUseBlock,
     Usage,
 )
-from app.services.tools import get_active_tool_definitions
+from app.services.tools import ToolDispatcher, get_active_tool_definitions
 from herd_common.logging import RESERVED_LOG_RECORD_ATTRS
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -53,9 +56,11 @@ from tests.test_assistant_deep_tool_input_route import (
     _post,
     _Session,
     _sse,
+    _stored,
     _use,
 )
 from tests.test_assistant_unknown_write_route import (  # noqa: F401  (`clock` is a fixture)
+    ANSWER,
     DEADLINE,
     _Inventory,
     _Script,
@@ -509,6 +514,8 @@ async def test_a_finished_turn_answers_the_loops_result_and_only_the_buffered_ro
     caplog,
     path,
 ):
+    """The missing line of a finished streamed turn is a known limit: the page uses only
+    that route, so its turns leave no line with their tokens and tool calls."""
     caplog.set_level(logging.INFO, logger=ROUTE_LOG)
     monkeypatch.setattr(settings, "assistant_per_call_timeout_s", 3.5)
     monkeypatch.setattr(settings, "assistant_tool_result_char_cap", 20)
@@ -615,6 +622,92 @@ async def test_a_turn_that_cannot_be_saved_is_rolled_back_logged_and_ends_in_an_
     assert done == ["touch", "rollback"]
     assert _lines(caplog, ROUTE_LOG) == [("ai_assistant_stream_unexpected_error", {})]
     assert await _messages_stored() == 0
+
+
+async def test_a_buffered_turn_that_cannot_be_saved_raises_out_of_the_route_today(
+    turn,  # noqa: F811
+    clock,  # noqa: F811
+    monkeypatch,
+    caplog,
+):
+    """Known limit: the streamed route has an outer guard for this (the test above), the
+    buffered one has none, so the caller gets the framework's plain 500 and the route
+    logs nothing. Nothing is stored either way."""
+    caplog.set_level(logging.INFO, logger=ROUTE_LOG)
+
+    async def broken_touch(*_args, **_kwargs):
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(conversation_repo, "touch", broken_touch)
+    with pytest.raises(RuntimeError, match="^database gone$"):
+        await turn("assistant", _Script(), _Inventory(clock))
+    assert _lines(caplog, ROUTE_LOG) == []
+    assert await _messages_stored() == 0
+
+
+# --- The dispatcher's close, after the loop returned -----------------------------------
+
+
+@BOTH_ROUTES
+async def test_the_deadline_covers_the_dispatchers_close_only_on_the_buffered_route(
+    turn,  # noqa: F811
+    clock,  # noqa: F811
+    monkeypatch,
+    path,
+):
+    """The buffered route's one scope holds the dispatcher; the streamed route bounds only
+    the wait for each event, so its finished turn is saved however long the close takes."""
+    real_aclose = ToolDispatcher.aclose
+
+    async def slow_aclose(self):
+        # The streamed route's last scope is closed by now, and takes no new time.
+        with contextlib.suppress(RuntimeError):
+            clock.run_out()
+        try:
+            await asyncio.sleep(0)
+        finally:
+            await real_aclose(self)
+
+    monkeypatch.setattr(ToolDispatcher, "aclose", slow_aclose)
+    status, body = await turn(path, _Script(), _Inventory(clock))
+    if path == "assistant":
+        assert (status, body) == (504, {"detail": "Assistant did not respond within 90s"})
+        assert await _messages_stored() == 0
+    else:
+        assert (status, body["answer"], body["incomplete"]) == (200, ANSWER, None)
+        assert await _messages_stored() == 2
+
+
+@BOTH_ROUTES
+async def test_a_turn_that_wrote_and_whose_dispatcher_fails_to_close_stores_two_endings_today(
+    turn,  # noqa: F811
+    clock,  # noqa: F811
+    monkeypatch,
+    path,
+):
+    """Known limit: the loop had finished, so its answer is among the segments, and the
+    turn is kept as incomplete all the same. The person reads that it could not finish,
+    and two assistant messages in a row are stored, the answer and the closing text."""
+    real_aclose = ToolDispatcher.aclose
+
+    async def broken_aclose(self):
+        await real_aclose(self)
+        raise RuntimeError("close failed")
+
+    monkeypatch.setattr(ToolDispatcher, "aclose", broken_aclose)
+    status, body = await turn(path, _Script(["schedule_config_apply"]), _Inventory(clock))
+    assert (status, body["incomplete"]) == (200, "ai_error")
+    assert body["answer"] == INCOMPLETE_AFTER_TOOLS_ANSWER
+    stored = await _stored(body["conversation_id"])
+    assert [role for role, _ in stored] == [
+        MessageRole.USER,
+        MessageRole.ASSISTANT,
+        MessageRole.TOOL,
+        MessageRole.ASSISTANT,
+        MessageRole.ASSISTANT,
+    ]
+    texts = [blocks[0]["text"] for _, blocks in stored[-2:]]
+    assert texts == [ANSWER, INCOMPLETE_AFTER_TOOLS_ANSWER]
 
 
 async def test_the_stream_is_sent_unbuffered_and_uncached(turn, clock):  # noqa: F811

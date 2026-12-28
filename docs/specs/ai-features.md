@@ -1729,7 +1729,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
 - **AI-TURN-4.** `ASSISTANT_OVERALL_DEADLINE_S` bounds the model-and-tool loop only;
   saving a finished turn runs outside it, at most once. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant`, `_turn_frames`, `_finish_turn`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_deadline_during_persist_does_not_interrupt_or_duplicate`, `test_buffered_deadline_during_persist_with_side_effect_persists_once`, `test_stream_deadline_during_persist_emits_done_not_error`)
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_deadline_during_persist_does_not_interrupt_or_duplicate`, `test_buffered_deadline_during_persist_with_side_effect_persists_once`, `test_stream_deadline_during_persist_emits_done_not_error`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_the_deadline_covers_the_dispatchers_close_only_on_the_buffered_route`)
 - **AI-TURN-5.** A buffered turn that fails with no write side effect and no write of unknown
   outcome (AI-WRITE-7) is rolled back and answers 504
   `Assistant did not respond within <N>s` on the deadline, 503
