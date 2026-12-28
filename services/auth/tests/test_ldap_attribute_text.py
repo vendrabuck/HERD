@@ -344,7 +344,7 @@ MEMBERS = {
 
 
 @pytest.mark.parametrize("attributes,reason", MEMBERS.values(), ids=MEMBERS.keys())
-def test_a_member_whose_identity_is_not_text_is_skipped_as_missing(
+async def test_a_member_whose_identity_is_not_text_is_skipped_as_missing(
     directory, caplog, attributes, reason
 ):
     dn = directory.add_entry(
@@ -352,16 +352,16 @@ def test_a_member_whose_identity_is_not_text_is_skipped_as_missing(
         {"objectClass": "person", "uid": "gina", "mail": "gina@example.com", **attributes},
     )
     with caplog.at_level(logging.WARNING, logger="app.services.ldap_service"):
-        resolution = ldap_service._resolve_member_sync(dn)
+        (resolution,) = await ldap_service.resolve_members([dn])
     assert resolution == ldap_service.LdapMemberResolution(None, reason)
     assert all(r.action == "ldap_attribute_not_text" for r in caplog.records)
     assert caplog.records, "the value left out is logged"
     _assert_no_value_leaks(caplog, NOT_UTF8)
 
 
-def test_a_member_with_a_text_value_after_a_binary_one_resolves(directory):
+async def test_a_member_with_a_text_value_after_a_binary_one_resolves(directory):
     dn = directory.add_user("hank", PASSWORD, mail=[NOT_UTF8, "hank@example.com"])
-    resolution = ldap_service._resolve_member_sync(dn)
+    (resolution,) = await ldap_service.resolve_members([dn])
     assert resolution.identity == ldap_service.LdapIdentity("hank", "hank@example.com", dn)
 
 

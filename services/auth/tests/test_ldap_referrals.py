@@ -188,16 +188,8 @@ async def _fetch_group(holder):
     return await ldap_service.fetch_group(GROUP_DN, run_holder=holder)
 
 
-async def _resolve_member(_holder):
-    return await ldap_service.resolve_member(ALICE_DN)
-
-
 async def _resolve_members(holder):
     return await ldap_service.resolve_members([ALICE_DN], run_holder=holder)
-
-
-async def _presence_probe(holder):
-    return await ldap_service.user_present_by_email("alice@example.com", run_holder=holder)
 
 
 async def _present_emails(holder):
@@ -211,9 +203,7 @@ async def _disabled_emails(holder):
 _SEARCH_CALLERS = {
     "login_search": (_login, "search"),
     "fetch_group": (_fetch_group, "search"),
-    "resolve_member": (_resolve_member, "search"),
     "resolve_members": (_resolve_members, "search"),
-    "presence_probe": (_presence_probe, "search"),
     "present_emails": (_present_emails, "paged_search"),
     "disabled_emails": (_disabled_emails, "paged_search"),
 }
