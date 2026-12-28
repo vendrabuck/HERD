@@ -116,9 +116,9 @@ The forwarding table. `outbound_body_calls` scans every module under a service's
   `.build_request`, or `Request` (`httpx.Request`) with a `content=`, `data=`,
   `files=`, `body=`, or `json=` keyword, or with a `**` splat;
 - a call to one of HERD's own forwarders in `TRANSPORTS` (`call_service`,
-  `_cabling_fork_call`, `_execution_wiring_call`, `_forward`) with a body passed by
-  keyword, positionally where the forwarder takes it positionally, or through a `**`
-  splat.
+  `_cabling_fork_call`, `_cabling_canvas_write`, `_execution_wiring_call`, `_forward`)
+  with a body passed by keyword, positionally where the forwarder takes it positionally,
+  or through a `**` splat.
 
 Each call site is keyed by its module, the function that makes it, and its receiver:
 the callee, the HTTP method, and the URL or path as written (a local name assigned
@@ -642,8 +642,19 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     ): ("external", "a notification webhook"),
     (
         "services/reservations/app/routers/reservations.py",
+        "_cabling_canvas_write",
+        "_cabling_fork_call METHOD path",
+    ): ("transport", "the canvas write forwarder; its callers are classified"),
+    (
+        "services/reservations/app/routers/reservations.py",
+        "restore_reservation_fork_version",
+        '_cabling_canvas_write POST f"/internal/forks/{reservation_id}/versions/'
+        '{version_id}/restore"',
+    ): ("bounded", (200, "the write's order and its time limit")),
+    (
+        "services/reservations/app/routers/reservations.py",
         "save_reservation_fork",
-        '_cabling_fork_call POST f"/internal/forks/{reservation_id}/save"',
+        '_cabling_canvas_write POST f"/internal/forks/{reservation_id}/save"',
     ): (
         "envelope",
         [
@@ -656,7 +667,7 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     (
         "services/reservations/app/routers/reservations.py",
         "update_reservation_fork_canvas",
-        '_cabling_fork_call PUT f"/internal/forks/{reservation_id}/canvas"',
+        '_cabling_canvas_write PUT f"/internal/forks/{reservation_id}/canvas"',
     ): (
         "envelope",
         [
@@ -1941,6 +1952,7 @@ _BODY_KEYWORDS = {"json", "content", "data", "files", "body"}
 TRANSPORTS = {
     "call_service": (1, 2, None),
     "_cabling_fork_call": (0, 1, 2),
+    "_cabling_canvas_write": (0, 1, 2),
     "_execution_wiring_call": (0, 1, 2),
     "_forward": (0, 1, None),
 }
@@ -2213,10 +2225,12 @@ def test_the_body_call_scan_both_ways(source, found):
 # -- The scan against the review's bypasses (#1466 second review, finding M1) -------------
 
 _FORK_ROUTER = "services/reservations/app/routers/reservations.py"
-_CANVAS_FORWARD = """        resp = await _cabling_fork_call(
+_CANVAS_FORWARD = """        resp = await _cabling_canvas_write(
             "PUT",
             f"/internal/forks/{reservation_id}/canvas",
-            json_body={"canvas_data": body.canvas_data},
+            {"canvas_data": body.canvas_data},
+            write_order=body.write_order,
+            apply_within=FORK_DRAFT_APPLY_SECONDS,
         )
 """
 
@@ -2233,9 +2247,9 @@ def _with_second_forward(source: str, call: str) -> str:
 _BYPASSES = {
     "the_same_forward_again_in_a_classified_function": lambda s: _with_second_forward(
         s,
-        "        await _cabling_fork_call(\n"
+        "        await _cabling_canvas_write(\n"
         '            "PUT", f"/internal/forks/{reservation_id}/canvas",\n'
-        '            json_body={"canvas_data": body.canvas_data},\n'
+        '            {"canvas_data": body.canvas_data},\n'
         "        )\n",
     ),
     "another_forward_in_a_classified_function": lambda s: _with_second_forward(

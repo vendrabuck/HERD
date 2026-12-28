@@ -74,6 +74,7 @@ from typing import Callable, TypeVar
 
 from fastapi import HTTPException
 from herd_common import advisory_lock
+from herd_common.fork_write_order import WriteOrder
 from herd_common.timeutil import to_utc_instant
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -100,6 +101,7 @@ from app.services.device_types import (
     DeviceTypesUnavailable,
     fetch_device_types,
 )
+from app.services.fork_write_order import take_turn
 from app.services.l3_intent import L3NodeCandidate, RouteSpec
 from app.services.l3_validation import route_causes_invalid, validate_canvas_l3
 from app.services.pathfind_service import build_adjacency_graph, choose_path
@@ -874,7 +876,7 @@ async def resolve_canvas_wiring(
     *,
     graph: dict[uuid.UUID, list[tuple[uuid.UUID, str, str]]] | None = None,
     context: "ForkPathContext | None" = None,
-    unavailable_detail: str = DEVICE_TYPES_UNAVAILABLE_DETAIL,
+    unavailable_detail: str | dict[str, str] = DEVICE_TYPES_UNAVAILABLE_DETAIL,
 ) -> CanvasWiringResolution:
     """Resolve a canvas's committed edges to intended physical wiring (WireSpecs).
 
@@ -1180,6 +1182,19 @@ def connection_identity(
     b = (str(device_b_id), port_b)
     lo, hi = sorted((a, b))
     return (lo[0], lo[1], hi[0], hi[1], layer)
+
+
+def _spec_from_row(row: ForkConnection) -> WireSpec:
+    """A stored wire as a plain spec, which can still be read once its row is gone."""
+    return WireSpec(
+        device_a_id=row.device_a_id,
+        port_a=row.port_a,
+        device_b_id=row.device_b_id,
+        port_b=row.port_b,
+        layer=row.layer,
+        physical_connection_id=row.physical_connection_id,
+        edge_key=row.edge_key,
+    )
 
 
 def _row_identity(row: ForkConnection) -> tuple[str, str, str, str, str]:
@@ -1576,6 +1591,8 @@ async def save_fork(
     validated_config_version_ids: dict[uuid.UUID, uuid.UUID | None] | None = None,
     created_by: str = "system",
     context: ForkPathContext | None = None,
+    write_order: WriteOrder | None = None,
+    apply_by: datetime | None = None,
 ) -> ForkSaveResult:
     """Reconcile a fork's wiring against a submitted canvas and append a version.
 
@@ -1614,6 +1631,11 @@ async def save_fork(
     when path choice ran (another fork took it in between). The caller rolls back and
     runs path choice again. A refusal on a port that was already held then is today's
     409, raised unchanged.
+
+    ``write_order`` and ``apply_by`` are the save's place among its session's canvases and
+    the moment its commit must start by (``fork_write_order``). The mark is raised inside
+    ``reconcile()``: a version-race retry rolled it back and gave up the row lock, and a
+    newer canvas may have been stored since.
     """
     # Capture the id up front: a version-race rollback expires ``fork``, and a later
     # lazy ``fork.id`` read inside the reconcile closure would attempt synchronous IO
@@ -1627,6 +1649,7 @@ async def save_fork(
 
     async def reconcile() -> None:
         assert_endpoints_are_members(canvas_data, member_device_ids)
+        await take_turn(db, fork_id, write_order, apply_by)
         fork.canvas_data = canvas_data
         old_rows = (
             (await db.execute(select(ForkConnection).where(ForkConnection.fork_id == fork_id)))
@@ -1681,18 +1704,7 @@ async def save_fork(
 
         # Capture the deltas as plain specs now, while the released rows are still
         # readable (they vanish on commit).
-        result["released"] = [
-            WireSpec(
-                device_a_id=row.device_a_id,
-                port_a=row.port_a,
-                device_b_id=row.device_b_id,
-                port_b=row.port_b,
-                layer=row.layer,
-                physical_connection_id=row.physical_connection_id,
-                edge_key=row.edge_key,
-            )
-            for row in to_release
-        ]
+        result["released"] = [_spec_from_row(row) for row in to_release]
         result["built"] = list(to_build)
         result["unchanged_count"] = unchanged_count
 
@@ -1742,7 +1754,7 @@ async def save_fork(
         restored_from_id=restored_from_id,
         link_paths=link_paths_to_json(wiring_resolution.link_paths),
     )
-    await commit_fork_with_new_version(db, fork, snapshot, reconcile=reconcile)
+    await commit_fork_with_new_version(db, fork, snapshot, reconcile=reconcile, apply_by=apply_by)
 
     return ForkSaveResult(
         fork_id=fork_id,
@@ -2067,18 +2079,7 @@ async def prune_fork_devices(
             await db.delete(row)
 
         await db.flush()
-        result["released"] = [
-            WireSpec(
-                device_a_id=row.device_a_id,
-                port_a=row.port_a,
-                device_b_id=row.device_b_id,
-                port_b=row.port_b,
-                layer=row.layer,
-                physical_connection_id=row.physical_connection_id,
-                edge_key=row.edge_key,
-            )
-            for row in release_rows
-        ]
+        result["released"] = [_spec_from_row(row) for row in release_rows]
 
     await reconcile()
     await commit_fork_with_new_version(db, fork, snapshot, reconcile=reconcile)

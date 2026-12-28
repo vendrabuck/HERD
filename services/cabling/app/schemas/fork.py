@@ -7,7 +7,8 @@ from app.schemas._types import OptionalUUIDStr, UUIDStr, UUIDStrList
 from app.schemas.topology import InvalidEdge
 from app.services.canvas_shape import CanvasData
 from herd_common.column_text import column_text
-from pydantic import BaseModel, Field
+from herd_common.fork_write_order import WriteOrder
+from pydantic import AwareDatetime, BaseModel, Field
 
 
 class ForkCreate(BaseModel):
@@ -160,7 +161,24 @@ class ForkDetailResponse(BaseModel):
     l3_routes: list[ForkL3RouteResponse] = Field(default_factory=list)
 
 
-class ForkCanvasUpdate(BaseModel):
+class ForkWriteLimits(BaseModel):
+    """What orders a write of a fork's draft and bounds it in time (TOPO-ORDER-1,
+    TOPO-ORDER-2). Each may be left out: a write with no order is taken after whatever is
+    stored, and one with no `apply_by` has no time limit.
+    """
+
+    write_order: WriteOrder | None = None
+    # The moment the write's commit must start by. A time of day and not a number of
+    # seconds: a process that was stopped before it read the request would start counting
+    # only when it went on.
+    apply_by: AwareDatetime | None = None
+
+
+class ForkRestoreRequest(ForkWriteLimits):
+    """Optional body for POST /internal/forks/{reservation_id}/versions/{id}/restore."""
+
+
+class ForkCanvasUpdate(ForkWriteLimits):
     """Body for PUT /internal/forks/{reservation_id}/canvas (loose draft edit)."""
 
     canvas_data: CanvasData
@@ -180,7 +198,7 @@ class ForkCanvasUpdateResponse(BaseModel):
     invalid_edges: list[InvalidEdge]
 
 
-class ForkSaveRequest(BaseModel):
+class ForkSaveRequest(ForkWriteLimits):
     """Body for POST /internal/forks/{reservation_id}/save (reconcile-on-save).
 
     member_device_ids (2026-09-04 fork endpoint-membership fix) is the reservation's

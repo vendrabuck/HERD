@@ -24,8 +24,6 @@ services/auth/app/services/ldap_sync_service.py::_reconcile_mapping 128 27 103f3
 
 services/auth/app/services/ldap_sync_service.py::_run_deactivation_sweep 64 23 1e18a9b3
 
-services/cabling/app/routes/forks.py::save_fork_internal 104 16 ca146057
-
 services/cabling/app/routes/topologies.py::update_topology 83 27 6a1985be
 
 services/cabling/app/services/bulk_service.py::_import_topology_rows 136 26 58c81c98
@@ -42,11 +40,11 @@ services/cabling/app/services/connection_service.py::create_connections_bulk 76 
 
 services/cabling/app/services/fork_save_service.py::_cheapest_own_path 58 29 38326108
 
-services/cabling/app/services/fork_save_service.py::prune_fork_devices 137 28 48f1cd60
+services/cabling/app/services/fork_save_service.py::prune_fork_devices 126 28 46cd9784
 
 services/cabling/app/services/fork_save_service.py::resolve_canvas_wiring 191 47 2790d509
 
-services/cabling/app/services/fork_save_service.py::save_fork 116 13 180a90bb
+services/cabling/app/services/fork_save_service.py::save_fork 108 13 e8f2bc45
 
 services/cabling/app/services/link_sharing.py::apply_sharing 114 37 5315b7f3
 
