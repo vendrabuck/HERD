@@ -8,6 +8,7 @@ import weakref
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager, suppress
+from datetime import timedelta
 from typing import TYPE_CHECKING, NamedTuple
 
 import httpx
@@ -3906,6 +3907,62 @@ async def _release_reservation_orphaned_allocations(
         await _release_orphaned_allocations(candidates, get_db_session, ctx, reservation_wide=True)
 
 
+async def _join_switch_ports(
+    db,
+    adds: list[dict],
+    driver_path: str,
+    context: dict,
+    password_keys: set,
+    switch_uuid: uuid.UUID,
+    driver_id: uuid.UUID,
+    driver_sha256: str,
+    res_uuid: uuid.UUID,
+    *,
+    claims: "WiringRowClaims | None",
+    clearances: dict[tuple[str, str], PortClearance],
+) -> set[uuid.UUID]:
+    """The joins of one switch in `_apply_l2_memberships`, in its logged-in session: each
+    port not already ACTIVE is joined. Answers the allocations the gate released a pending
+    join from, for that apply's check of emptied allocations."""
+    from app.services.l2_membership_service import (
+        is_membership_active,
+        settle_pending_join_beside_an_active_row,
+    )
+    from app.services.wiring_claim import write_guard
+
+    settled: set[uuid.UUID] = set()
+    for a in adds:
+        if await is_membership_active(db, res_uuid, switch_uuid, a["port"]):
+            # Issue #2176: a retried row whose port joined on another allocation
+            # since the retry read it is settled here, not left to be selected
+            # again; the row itself found ACTIVE is left as it is.
+            if a.get("row_id") is not None:
+                async with write_guard(db, L2PortAssignment, a.get("row_id"), claims) as writable:
+                    if writable:
+                        freed = await settle_pending_join_beside_an_active_row(db, a.get("row_id"))
+                        if freed is not None:
+                            settled.add(freed)
+            continue
+        await _apply_one_vlan_action(
+            db,
+            "add_to_vlan",
+            driver_path,
+            context,
+            password_keys,
+            switch_uuid,
+            driver_id,
+            driver_sha256,
+            res_uuid,
+            a["port"],
+            a["vlan_id"],
+            a["vlan_assignment_id"],
+            retry_row_id=a.get("row_id"),
+            claims=claims,
+            clearance=clearances.get((str(a["switch_device_id"]), a["port"])),
+        )
+    return settled
+
+
 async def _apply_l2_memberships(
     reservation_id: str,
     removes: list[dict],
@@ -3999,13 +4056,11 @@ async def _apply_l2_memberships(
     )
     from app.services.l2_membership_service import (
         JOIN_LOST_ALLOCATION_RELEASED,
-        is_membership_active,
         membership_needs_remove,
         membership_owes_undo,
         record_l2_failed,
-        settle_pending_join_beside_an_active_row,
     )
-    from app.services.wiring_claim import park_planned, switch_walk_budget, write_guard
+    from app.services.wiring_claim import park_planned, switch_walk_budget
 
     res_uuid = uuid.UUID(reservation_id)
     # The allocations of the pending joins the join gate below released (issue #2176).
@@ -4285,39 +4340,19 @@ async def _apply_l2_memberships(
                     # The gate above found the ledger row this removal undoes.
                     clearance=_wiring_undo_clearance("remove_from_vlan", switch_id, (r["port"],)),
                 )
-            for a in switch_adds:
-                if await is_membership_active(db, res_uuid, switch_uuid, a["port"]):
-                    # Issue #2176: a retried row whose port joined on another allocation
-                    # since the retry read it is settled here, not left to be selected
-                    # again; the row itself found ACTIVE is left as it is.
-                    if _retry_id(a) is not None:
-                        async with write_guard(
-                            db, L2PortAssignment, _retry_id(a), claims
-                        ) as writable:
-                            if writable:
-                                freed = await settle_pending_join_beside_an_active_row(
-                                    db, _retry_id(a)
-                                )
-                                if freed is not None:
-                                    settled_allocations.add(freed)
-                    continue
-                await _apply_one_vlan_action(
-                    db,
-                    "add_to_vlan",
-                    driver_path,
-                    context,
-                    password_keys,
-                    switch_uuid,
-                    driver_id,
-                    driver_sha256,
-                    res_uuid,
-                    a["port"],
-                    a["vlan_id"],
-                    a["vlan_assignment_id"],
-                    retry_row_id=_retry_id(a),
-                    claims=claims,
-                    clearance=add_clearances.get((switch_id, a["port"])),
-                )
+            settled_allocations |= await _join_switch_ports(
+                db,
+                switch_adds,
+                driver_path,
+                context,
+                password_keys,
+                switch_uuid,
+                driver_id,
+                driver_sha256,
+                res_uuid,
+                claims=claims,
+                clearances=add_clearances,
+            )
 
             logout_run = await create_execution_run(
                 db,
@@ -4363,6 +4398,66 @@ async def _apply_l2_memberships(
     await _release_orphaned_allocations(touched_allocations, get_db_session, ctx)
 
 
+async def _drive_vlan_call(
+    db,
+    action: str,
+    driver_path: str,
+    context: dict,
+    password_keys: set,
+    switch_uuid: uuid.UUID,
+    driver_id: uuid.UUID,
+    driver_sha256: str,
+    res_uuid: uuid.UUID,
+    port: str,
+    method_kwargs: dict,
+    clearance: PortClearance | None,
+) -> tuple[bool, int, str | None]:
+    """Drive one add_to_vlan or remove_from_vlan as an execution run of its own: the run
+    row, the call (`_run_driver_with_retry`, gated on the driver RESULT, Decision 3), and
+    the run's result. Answers (succeeded, attempts, error); no ledger row is touched."""
+    from datetime import datetime, timezone
+
+    from app.services.execution_service import (
+        create_execution_run,
+        redact_context_for_logging,
+        store_run_result,
+    )
+
+    run = await create_execution_run(
+        db,
+        switch_uuid,
+        driver_id,
+        driver_sha256,
+        action,
+        WIRING_SYSTEM_USER,
+        redact_context_for_logging(context, password_keys),
+        res_uuid,
+        port,
+        method_kwargs=method_kwargs,
+        initiator=RunInitiator.WIRING,
+    )
+    started = datetime.now(timezone.utc)
+    ok, attempts, err, result = await _run_driver_with_retry(
+        driver_path,
+        action,
+        context,
+        password_keys,
+        method_kwargs=method_kwargs,
+        device_id=switch_uuid,
+        clearance=clearance,
+    )
+    await store_run_result(
+        db,
+        run,
+        "SUCCESS" if ok else "FAILED",
+        output=json.dumps(result["output"], default=str) if ok and result else None,
+        error=None if ok else err,
+        started_at=started,
+        completed_at=datetime.now(timezone.utc),
+    )
+    return ok, attempts, err
+
+
 async def _undo_lost_join(
     db,
     driver_path: str,
@@ -4389,13 +4484,6 @@ async def _undo_lost_join(
     logged with the action `l2_join_undo_failed` and no driver text; the caller records
     the removal as owed.
     """
-    from datetime import datetime, timezone
-
-    from app.services.execution_service import (
-        create_execution_run,
-        redact_context_for_logging,
-        store_run_result,
-    )
     from app.services.l2_membership_service import port_holds_number_live
 
     if await port_holds_number_live(db, switch_uuid, port, vlan_id):
@@ -4410,39 +4498,20 @@ async def _undo_lost_join(
         )
         return True
     action = "remove_from_vlan"
-    method_kwargs = {"port": port, "vlan_id": vlan_id}
-    run = await create_execution_run(
+    ok, _attempts, _err = await _drive_vlan_call(
         db,
+        action,
+        driver_path,
+        context,
+        password_keys,
         switch_uuid,
         driver_id,
         driver_sha256,
-        action,
-        WIRING_SYSTEM_USER,
-        redact_context_for_logging(context, password_keys),
         res_uuid,
         port,
-        method_kwargs=method_kwargs,
-        initiator=RunInitiator.WIRING,
-    )
-    started = datetime.now(timezone.utc)
-    ok, _attempts, err, result = await _run_driver_with_retry(
-        driver_path,
-        action,
-        context,
-        password_keys,
-        method_kwargs=method_kwargs,
-        device_id=switch_uuid,
+        {"port": port, "vlan_id": vlan_id},
         # The join this removes was just recorded on the row it undoes (BB-PROT-4).
-        clearance=_wiring_undo_clearance(action, switch_uuid, (port,)),
-    )
-    await store_run_result(
-        db,
-        run,
-        "SUCCESS" if ok else "FAILED",
-        output=json.dumps(result["output"], default=str) if ok and result else None,
-        error=None if ok else err,
-        started_at=started,
-        completed_at=datetime.now(timezone.utc),
+        _wiring_undo_clearance(action, switch_uuid, (port,)),
     )
     if not ok:
         logger.error(
@@ -4507,13 +4576,6 @@ async def _apply_one_vlan_action(
     for this action, switch, and port; `_run_driver_with_retry` starts no driver child
     without one that admits the call.
     """
-    from datetime import datetime, timezone
-
-    from app.services.execution_service import (
-        create_execution_run,
-        redact_context_for_logging,
-        store_run_result,
-    )
     from app.services.l2_membership_service import (
         record_l2_failed,
         record_l2_membership_active,
@@ -4546,44 +4608,26 @@ async def _apply_one_vlan_action(
     ):
         return
 
-    redacted = redact_context_for_logging(context, password_keys)
     method_kwargs = (
         {"port": port, "vlan_id": vlan_id, "tag": "tagged"}
         if action == "add_to_vlan"
         else {"port": port, "vlan_id": vlan_id}
     )
-    run = await create_execution_run(
+    ok, attempts, err = await _drive_vlan_call(
         db,
+        action,
+        driver_path,
+        context,
+        password_keys,
         switch_uuid,
         driver_id,
         driver_sha256,
-        action,
-        WIRING_SYSTEM_USER,
-        redacted,
         res_uuid,
         port,
-        method_kwargs=method_kwargs,
-        initiator=RunInitiator.WIRING,
-    )
-    started = datetime.now(timezone.utc)
-    ok, attempts, err, result = await _run_driver_with_retry(
-        driver_path,
-        action,
-        context,
-        password_keys,
-        method_kwargs=method_kwargs,
-        device_id=switch_uuid,
-        clearance=clearance,
+        method_kwargs,
+        clearance,
     )
     if ok:
-        await store_run_result(
-            db,
-            run,
-            "SUCCESS",
-            output=json.dumps(result["output"], default=str) if result else None,
-            started_at=started,
-            completed_at=datetime.now(timezone.utc),
-        )
         if action == "add_to_vlan":
 
             async def _undo() -> bool:
@@ -4626,14 +4670,6 @@ async def _apply_one_vlan_action(
                 expected_vlan_assignment_id=vlan_assignment_id,
             )
     else:
-        await store_run_result(
-            db,
-            run,
-            "FAILED",
-            error=err,
-            started_at=started,
-            completed_at=datetime.now(timezone.utc),
-        )
         await record_l2_failed(
             db,
             res_uuid,
@@ -6701,6 +6737,33 @@ async def _teardown_from_ledgers(
         await _teardown_ledger_rows(reservation_id, ctx, get_db_session, holds)
 
 
+async def _park_l2_for_teardown(
+    row, vlan_id: int | None, holds: "ParkHolds", budget: timedelta, get_db_session
+) -> bool:
+    """The terminal teardown's step for one FAILED membership `row` before it drives the
+    removals: True when the row is parked and held for this pass's removal of `vlan_id`.
+    False when the pass must drive nothing for it: another pass holds its claim, a live
+    membership holds the number on the port (`settle_removal_if_number_held`), or the row is
+    no longer FAILED."""
+    from app.services.l2_membership_service import (
+        TEARDOWN_PENDING_VLAN_REMOVAL,
+        park_stale_l2_build,
+        settle_removal_if_number_held,
+    )
+    from app.services.wiring_claim import WiringRowClaims, write_guard
+
+    parked = None
+    async with (
+        get_db_session() as db,
+        write_guard(db, L2PortAssignment, row.id, WiringRowClaims()) as unclaimed_now,
+    ):
+        if unclaimed_now and not await settle_removal_if_number_held(db, row, vlan_id):
+            parked = await park_stale_l2_build(
+                db, row.id, TEARDOWN_PENDING_VLAN_REMOVAL, hold=holds, hold_budget=budget
+            )
+    return parked is not None and parked.status == "FAILED"
+
+
 async def _teardown_ledger_rows(
     reservation_id: str,
     ctx: UpstreamReader,
@@ -6719,13 +6782,10 @@ async def _teardown_ledger_rows(
     )
     from app.services.l2_membership_service import (
         JOIN_UNDO_PENDING_REMOVAL,
-        TEARDOWN_PENDING_VLAN_REMOVAL,
         active_memberships_for_reservation,
         failed_memberships_for_reservation,
         owes_a_landed_join,
-        park_stale_l2_build,
         release_l2_membership,
-        settle_removal_if_number_held,
     )
     from app.services.route_service import (
         TEARDOWN_PENDING_REMOVAL,
@@ -6885,22 +6945,9 @@ async def _teardown_ledger_rows(
         # with no driver call while it is still FAILED on the allocation read here
         # (settle_removal_if_number_held, the own-number check of the undo).
         for row in l2_owed:
-            parked = None
-            async with (
-                get_db_session() as db,
-                write_guard(db, L2PortAssignment, row.id, WiringRowClaims()) as unclaimed_now,
+            if not await _park_l2_for_teardown(
+                row, vlan_by_alloc.get(row.vlan_assignment_id), holds, l2_hold, get_db_session
             ):
-                if unclaimed_now and not await settle_removal_if_number_held(
-                    db, row, vlan_by_alloc.get(row.vlan_assignment_id)
-                ):
-                    parked = await park_stale_l2_build(
-                        db,
-                        row.id,
-                        TEARDOWN_PENDING_VLAN_REMOVAL,
-                        hold=holds,
-                        hold_budget=l2_hold,
-                    )
-            if parked is None or parked.status != "FAILED":
                 continue
             removes.append(
                 {
@@ -6955,22 +7002,9 @@ async def _teardown_ledger_rows(
                 continue
             if (row.last_error or "").startswith(NON_RETRYABLE_REASON_PREFIXES):
                 continue
-            parked = None
-            async with (
-                get_db_session() as db,
-                write_guard(db, L2PortAssignment, row.id, WiringRowClaims()) as unclaimed_now,
+            if not await _park_l2_for_teardown(
+                row, vlan_by_alloc[va_id], holds, l2_hold, get_db_session
             ):
-                if unclaimed_now and not await settle_removal_if_number_held(
-                    db, row, vlan_by_alloc[va_id]
-                ):
-                    parked = await park_stale_l2_build(
-                        db,
-                        row.id,
-                        TEARDOWN_PENDING_VLAN_REMOVAL,
-                        hold=holds,
-                        hold_budget=l2_hold,
-                    )
-            if parked is None or parked.status != "FAILED":
                 continue
             removes.append(
                 {
