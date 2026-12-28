@@ -97,15 +97,18 @@ function rowDetail(conn: WiringConnectionStatus): string {
 function rowHint(conn: WiringConnectionStatus, frozen: boolean): string | null {
   if (conn.status !== "FAILED") return null;
   if (frozen && (!conn.retryable || conn.intended === "ACTIVE")) {
-    return (
+    const settle =
       "This reservation has ended, so its wiring cannot be saved again. If this row is still " +
       "failed once HERD has finished releasing the wiring, HERD does not retry it, and an " +
-      "admin can settle it after checking the switch by hand. A removal that failed on a " +
-      "broken driver package, a missing template, or withheld field data can be driven again " +
-      "by an admin once that is fixed."
+      "admin can settle it after checking the switch by hand.";
+    // The admin's re-drive only removes, so a pending build is not offered it.
+    if (conn.intended !== "RELEASED") return settle;
+    return (
+      `${settle} A removal that failed on a broken driver package, a missing template, or ` +
+      "withheld field data can be driven again by an admin once that is fixed."
     );
   }
-  if (frozen || conn.retryable) return null;
+  if (conn.retryable) return null;
   return (
     "This connection cannot be reapplied to hardware as recorded. Recovery is to re-save " +
     "the fork wiring, which re-resolves the path against current inventory, then retry."

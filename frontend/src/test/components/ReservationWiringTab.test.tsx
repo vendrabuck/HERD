@@ -201,6 +201,14 @@ describe("ReservationWiringTab", () => {
     expect(screen.queryByRole("button", { name: /Retry failed/i })).not.toBeInTheDocument();
   });
 
+  it("a retryable failed row of a live reservation shows no re-save hint", () => {
+    const failed = l2Conn({ status: "FAILED", last_error: "boom", retryable: true });
+    setStatus({ data: status({ frozen: false, connections: [failed] }) });
+    render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
+    expect(screen.getByText("boom")).toBeInTheDocument();
+    expect(screen.queryByText(/re-save/i)).not.toBeInTheDocument();
+  });
+
   describe("a FAILED row of an ended reservation (issues #2177 and #2191)", () => {
     const SETTLE =
       /still failed once HERD has finished releasing the wiring, .* an admin can settle it after checking the switch by hand/;
@@ -216,7 +224,12 @@ describe("ReservationWiringTab", () => {
     ] as const)("%s names the admin's step and not a re-save", (_what, row) => {
       show(l2Conn({ status: "FAILED", last_error: "boom", ...row }));
       expect(screen.getAllByText(SETTLE)).toHaveLength(1);
+      expect(screen.getByText(/^This reservation has ended, so its wiring cannot be saved again\./)).toBeInTheDocument();
       expect(screen.queryByText(/re-save/i)).not.toBeInTheDocument();
+      // The re-drive only removes: a pending build is not offered it.
+      expect(screen.queryAllByText(/can be driven again by an admin once that is fixed/)).toHaveLength(
+        row.intended === "RELEASED" ? 1 : 0,
+      );
     });
 
     it.each([3, 12])("a removal with a retryable reason shows no hint, whatever its attempts", (attempts) => {
