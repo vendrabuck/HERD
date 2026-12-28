@@ -3237,10 +3237,11 @@ interface in section 8.15.
   VLAN number the admin sent in `checked_vlan_ids`. Before anything is written the settle is
   refused with 409 `vlan_numbers_not_checked` when `checked_vlan_ids` lacks one of these
   numbers, and `vlan_ids` names those it lacks: the number of every
-  `ACTIVE` allocation the check would release that no row names; every number the reservation
-  still holds, when the row itself is a pending join whose own allocation is not `ACTIVE`,
-  since a retry drives such a join on another one (WIRE-RETRY-8); and the row's own number,
-  while another such join of the reservation is still `FAILED`. The admin checks the
+  `ACTIVE` allocation but the row's own that no `ACTIVE` and no `FAILED` row names, which the
+  check would release; every number the reservation still holds, when the row itself is a
+  pending join whose own allocation is not `ACTIVE`, since a retry drives such a join on
+  another one (WIRE-RETRY-8); and the row's own number, if its allocation is `ACTIVE`, while
+  another such join of the reservation is still `FAILED`. The admin checks the
   switches before any settle (`docs/OPERATIONS.md`, "Settling a wiring row by hand").
   `require_checked_vlans` is the one place that asks. A release drives `delete_vlan` as every release does (WIRE-VLAN-11): a
   switch that is gone, does not answer, or refuses keeps its place in `defined_switch_ids`,
@@ -3248,7 +3249,7 @@ interface in section 8.15.
   `RELEASED`, nothing is written to it, and its number, held for the row alone
   (WIRE-VLAN-2), can be assigned again. \
   Enforced in: `services/execution/app/services/wiring_settle.py` (`require_checked_vlans`, `_check_allocations`); `services/execution/app/services/nats_consumer.py` (`_release_reservation_orphaned_allocations`) \
-  Pinned by: `services/execution/tests/test_admin_settles_a_wiring_row.py` (`test_a_number_another_row_names_is_kept`, `test_a_deleted_switch_keeps_no_number_and_is_named_in_the_answer`, `test_a_switch_read_that_fails_leaves_the_row_settled_and_the_number_released`, `test_an_owed_row_on_a_released_allocation_stops_holding_the_number`, `test_a_number_no_row_names_is_released_only_once_confirmed`, `test_a_join_that_may_have_landed_elsewhere_asks_for_every_number`, `test_a_join_that_landed_with_no_record_is_named_before_its_number_is_freed`, `test_the_row_s_own_number_is_asked_for_while_such_a_join_is_unsettled`, `test_a_join_on_its_own_active_number_asks_for_nothing_more`, `test_another_reservation_s_pending_join_asks_for_nothing`, `test_an_owed_row_on_a_released_allocation_asks_for_nothing`, `test_a_number_that_lost_its_last_row_after_the_confirmation_is_kept`); `services/execution/tests/test_admin_settles_a_wiring_row_live_pg.py` (`test_a_settle_releases_its_own_and_the_confirmed_numbers_and_no_other`); `services/execution/tests/test_reservation_wide_allocation_check.py` (`test_a_check_limited_to_some_allocations_releases_no_other`); `tests/integration/test_admin_settles_a_wiring_row.py` (`test_a_settled_row_s_number_is_assigned_to_the_next_reservation_that_prefers_it`)
+  Pinned by: `services/execution/tests/test_admin_settles_a_wiring_row.py` (`test_a_number_another_row_names_is_kept`, `test_a_deleted_switch_keeps_no_number_and_is_named_in_the_answer`, `test_a_switch_read_that_fails_leaves_the_row_settled_and_the_number_released`, `test_an_owed_row_on_a_released_allocation_stops_holding_the_number`, `test_a_number_no_row_names_is_released_only_once_confirmed`, `test_a_join_that_may_have_landed_elsewhere_asks_for_every_number`, `test_a_join_that_landed_with_no_record_is_named_before_its_number_is_freed`, `test_the_row_s_own_number_is_asked_for_while_such_a_join_is_unsettled`, `test_a_join_on_its_own_active_number_asks_for_nothing_more`, `test_a_row_that_is_not_failed_asks_for_nothing`, `test_the_answer_names_every_confirmed_number_and_where_each_is_defined`, `test_another_reservation_s_pending_join_asks_for_nothing`, `test_an_owed_row_on_a_released_allocation_asks_for_nothing`, `test_a_number_that_lost_its_last_row_after_the_confirmation_is_kept`); `services/execution/tests/test_admin_settles_a_wiring_row_live_pg.py` (`test_a_settle_releases_its_own_and_the_confirmed_numbers_and_no_other`); `services/execution/tests/test_reservation_wide_allocation_check.py` (`test_a_check_limited_to_some_allocations_releases_no_other`, `test_a_check_limited_to_no_allocation_releases_none`); `tests/integration/test_admin_settles_a_wiring_row.py` (`test_a_settled_row_s_number_is_assigned_to_the_next_reservation_that_prefers_it`)
 - **WIRE-RETRY-30.** Nothing undoes a settle. The allocation check runs after the row's
   commit, in transactions of its own; an `Exception` from it is logged by class name with
   the action `wiring_settle_allocation_check_failed` and answered 200 with
@@ -3277,7 +3278,7 @@ interface in section 8.15.
   `released`, and `defined_on`, the switches the ledger still lists the VLAN on. The deletes
   run inside the request, so it can take minutes. \
   Enforced in: `services/execution/app/routers/executions.py` (`settle_wiring_row_by_hand`); `services/execution/app/schemas/wiring_settle.py` (`WiringRowSettleRequest`, `WiringRowSettleResponse`) \
-  Pinned by: `services/execution/tests/test_admin_settles_a_wiring_row.py` (`test_only_an_admin_settles`, `test_a_body_outside_the_bounds_is_422`, `test_a_token_whose_subject_is_no_user_id_is_401`, `test_checked_numbers_have_no_effect_on_l1_and_l3`, `test_an_l1_or_l3_row_is_settled_with_no_allocation_check`); `tests/integration/test_admin_settles_a_wiring_row.py` (`test_an_admin_is_refused_with_409_for_a_reservation_that_has_not_ended`, `test_a_user_is_refused_with_403`, `test_no_token_is_refused_with_401`)
+  Pinned by: `services/execution/tests/test_admin_settles_a_wiring_row.py` (`test_only_an_admin_settles`, `test_a_body_outside_the_bounds_is_422`, `test_a_body_at_its_bounds_is_accepted`, `test_a_token_whose_subject_is_no_user_id_is_401`, `test_checked_numbers_have_no_effect_on_l1_and_l3`, `test_an_l1_or_l3_row_is_settled_with_no_allocation_check`); `tests/integration/test_admin_settles_a_wiring_row.py` (`test_an_admin_is_refused_with_409_for_a_reservation_that_has_not_ended`, `test_a_user_is_refused_with_403`, `test_no_token_is_refused_with_401`)
 
 **Out of scope.** Reservations' status gate on the proxy (`reservations.md`,
 RES-FORK-18).
@@ -3466,13 +3467,15 @@ reservations' proxy.
   while the wiring is not frozen, and offers Retry only on an ACTIVE reservation with a retryable FAILED row. Once the
   wiring is frozen, a FAILED row that is not retryable or is intended `ACTIVE` (HERD builds
   nothing then, whatever the reason) says instead that an admin can settle it after checking
-  the switch by hand, or re-drive a pinned removal (WIRE-RETRY-21, WIRE-RETRY-27); a removal
+  the switch by hand (WIRE-RETRY-27). On a row intended `RELEASED`, and on no other, it adds
+  that an admin can drive a removal again once its broken driver package, missing template, or
+  withheld field data is fixed (WIRE-RETRY-21); a removal
   with a retryable reason shows no hint. That is so at the attempts cap too, which the answer
   does not carry and past which only a manual retry drives the row. The hint says that it holds
   once HERD has finished releasing the wiring, since the tab cannot tell when the teardown is
   done. The tab has no control for either step. \
   Enforced in: `frontend/src/components/reservations/ReservationWiringTab.tsx` (`ReservationWiringTab`) \
-  Pinned by: `frontend/src/test/components/ReservationWiringTab.test.tsx` (`groups layered rows into L1/L2/L3 sections with layer-specific detail`, `treats a row without a layer tag as L1 (pre-phase-8 backend tolerance)`, `shows the frozen marker when the wiring state is frozen`, `a FAILED row intended RELEASED shows the release-pending marker`, `a not_retryable FAILED row shows the re-save recovery hint and no retry button`, `%s names the admin's step and not a re-save`, `a removal with a retryable reason shows no hint, whatever its attempts`, `ACTIVE reservation with a retryable FAILED row shows the Retry button and last_error`, `an ended reservation renders read-only (no retry button) even with a retryable FAILED row`)
+  Pinned by: `frontend/src/test/components/ReservationWiringTab.test.tsx` (`groups layered rows into L1/L2/L3 sections with layer-specific detail`, `treats a row without a layer tag as L1 (pre-phase-8 backend tolerance)`, `shows the frozen marker when the wiring state is frozen`, `a FAILED row intended RELEASED shows the release-pending marker`, `a not_retryable FAILED row shows the re-save recovery hint and no retry button`, `a retryable failed row of a live reservation shows no re-save hint`, `%s names the admin's step and not a re-save`, `a removal with a retryable reason shows no hint, whatever its attempts`, `ACTIVE reservation with a retryable FAILED row shows the Retry button and last_error`, `an ended reservation renders read-only (no retry button) even with a retryable FAILED row`)
 - **WIRE-STATUS-5.** Both internal routes answer 403 to a missing or wrong
   `X-Internal-Token`. \
   Enforced in: `services/execution/app/routers/executions.py` (`_require_internal_token`) \
@@ -3915,7 +3918,7 @@ validation errors (422) carry `detail` as a list.
 | 409 | `Reservation wiring is not frozen; pinned release rows are re-driven only after the reservation has ended` | the admin re-drive on a reservation whose wiring is not frozen | WIRE-RETRY-22 |
 | 409 | `Reservation wiring is not frozen; a wiring row is settled by hand only after the reservation has ended` | a settle on a reservation whose wiring is not frozen | WIRE-RETRY-28 |
 | 409 | `Wiring row is ACTIVE; only a FAILED row is settled by hand`, `Wiring row is already RELEASED`, `Another pass is driving this wiring row; read its status again and retry later`, or `Wiring row changed since it was read; read its status again` | a settle of a row in that state | WIRE-RETRY-28 |
-| 409 | `{"error": "vlan_numbers_not_checked", "message", "vlan_ids"}` | a settle while a port may be in a VLAN number the admin did not confirm | WIRE-RETRY-29 |
+| 409 | `{"error": "vlan_numbers_not_checked", "message", "vlan_ids"}`, the message `Check on the switches that no port of this reservation is in these VLANs, then send the numbers in checked_vlan_ids` | a settle whose `checked_vlan_ids` lacks a number WIRE-RETRY-29 asks for | WIRE-RETRY-29 |
 | 422 | validation list | `reservation_id` is not a UUID | WIRE-STATUS-1 |
 | 422 | validation list | a settle body or path outside its bounds | WIRE-RETRY-31 |
 | 422 | validation list | an unreleased-ports body with no ports, more than 200, a `device_id` that is not a UUID, or a `port` that is missing, past 255 characters, or holds a NUL | WIRE-PROT-9 |
@@ -4008,7 +4011,8 @@ unit and functional suite `test_admin_settles_a_wiring_row.py` and the live-Post
 `services/execution/tests/_settle_stage.py`, and the integration file
 `tests/integration/test_admin_settles_a_wiring_row.py`. No stack helper breaks a driver
 package that was accepted, so a pinned pending join has no integration test. No load test
-applies (one row for each call), and no browser test drives the tab's new hint.
+applies (one row for each call). `tests/e2e/test_wiring_settled_by_hand_playwright.py` drives
+the tab's hint and the settled row.
 The frozen-wiring warning (WIRE-RETRY-25, issue #1501) has three live-Postgres tests in
 `test_wiring_retry_due_predicate_live_pg.py`, run on a throwaway Postgres 16 migrated
 to head through migration 0022, against an empty execution schema and against one
@@ -4399,11 +4403,7 @@ frozen reservation), and the first record of a reservation makes an insert and o
     `ACTIVE` until a retry pass applies another row of the reservation, which may never
     happen, or an admin settles a row by hand (WIRE-RETRY-27). While the claim is live the
     settle of the join's own row is refused, and the settle of another row releases nothing.
-    After it, neither frees the number unseen: a settle that could release the allocation is
-    refused with its VLAN number, before anything is written, until the admin confirms that
-    the reservation's ports are out of it (WIRE-RETRY-29). That holds while the join's row is
-    `FAILED` intended `ACTIVE`; once another pass has parked or settled that row, only an
-    allocation no row names is asked for;
+    After it, a settle asks for VLAN numbers in the cases of WIRE-RETRY-29;
   - such an exception raised by an L2 retry pass outside the applies ends the pass, the
     tick's whole L2 batch included. Raised before the applies (a settle, the intent or
     fabric reads, a refusal's record) or by the read-back after them, it also leaves
@@ -4553,8 +4553,8 @@ frozen reservation), and the first record of a reservation makes an insert and o
   switch's pinned row, a held build left FAILED intended `ACTIVE`) is reported for as
   long as it is not `RELEASED`, on a line repeated once an hour while nothing changes,
   until an admin settles it by hand (WIRE-RETRY-27). HERD does not check what that admin
-  says: a row settled with its port still in the VLAN reads `RELEASED` while the device
-  disagrees, and its number can be assigned again. An `ACTIVE` row of an ended reservation
+  says, so the switch is checked first (`docs/OPERATIONS.md`, "Settling a wiring row by
+  hand"). An `ACTIVE` row of an ended reservation
   (a terminal event that was dead-lettered after the freeze) is not settled by hand; replay
   the event ("Inspecting the NATS DLQ" in `docs/OPERATIONS.md`).
   - A frozen release drives the content its pass planned (WIRE-CLAIM-1, issue #1481,
