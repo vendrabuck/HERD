@@ -20,6 +20,9 @@ import pytest
 from app.database import Base
 from app.main import app
 from app.models.execution_run import ExecutionRun
+from app.models.l1_connection_assignment import L1ConnectionAssignment
+from app.models.l2_port_assignment import L2PortAssignment
+from app.models.route_assignment import RouteAssignment
 from app.schemas.execution import ManualExecuteRequest
 from fastapi import HTTPException
 from herd_common.column_text import (
@@ -58,6 +61,12 @@ CLASSIFICATION = {
     "ValidatePackageRequest.package_b64": (NOT_STORED, "decoded and validated in a sandbox"),
     "ValidatePackageRequest.filename": (NOT_STORED, "its suffix picks the archive format"),
     "ValidatePackageRequest.connection_type": (FIXED_SET, "SUPPORTED_CONNECTION_TYPES"),
+    "WiringRowSettleRequest.reason": written_to(
+        L1ConnectionAssignment.last_error,
+        L2PortAssignment.last_error,
+        RouteAssignment.last_error,
+    ),
+    "WiringRowSettleRequest.settle_token": (NOT_STORED, "compared with the row's own token"),
     "WiringPortRef.port": (
         COMPARED_WITH_TEXT,
         "l1_connection_assignments.port_a and port_b, l2_port_assignments.port",
