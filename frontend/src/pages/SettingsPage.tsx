@@ -1,16 +1,39 @@
-import { useState } from "react";
+import { useEffect } from "react";
 import toast from "react-hot-toast";
 import { useCurrentUser, useUpdateMyProfile } from "@/api/auth";
 import { ProfileForm } from "@/components/profile/ProfileForm";
 import { profileSaveErrorText } from "@/lib/errors";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
+import { REFUSES_WITH_4XX_ONLY, toastRemovalFailure } from "@/lib/removalOutcome";
 import type { ProfileUpdate } from "@/types/auth.types";
 import {
   useNotificationPreferences,
   useUpdateNotificationPreferences,
-  type NotificationChannels,
 } from "@/api/notifications";
+import { useUnsavedSwitches } from "@/hooks/useUnsavedSwitches";
+import type { NotificationChanges } from "@/lib/notificationChanges";
+
+const SAVE_ANSWER_LOST_TOAST_ID = "notification-settings-save-answer-lost";
+
+// Removed, not dismissed: a dismissed toast fades out for a second, and the next failure
+// would reuse its element with the same text, which a screen reader does not read again.
+const takeDownSaveFailure = () => toast.remove(SAVE_ANSWER_LOST_TOAST_ID);
+
+/**
+ * Says that a save of the notification settings failed. Notifications answers 503 also when
+ * user-profile stored the save and its answer was lost (INTEG-PREFS-3), so only a 4xx says
+ * that nothing was stored.
+ */
+const toastSaveFailure = (err: unknown) =>
+  toastRemovalFailure(
+    err,
+    "No usable answer came back, so your changes may or may not have been saved. Check your choices in Settings, then save again.",
+    "Failed to save preferences",
+    REFUSES_WITH_4XX_ONLY,
+    undefined,
+    SAVE_ANSWER_LOST_TOAST_ID,
+  );
 
 const EVENT_LABELS: Array<{ key: string; label: string }> = [
   { key: "reservation.created", label: "Reservation confirmed" },
@@ -36,13 +59,6 @@ const OUTBOUND_CHANNELS: Array<{
   { key: "chat", label: "Chat", hint: "Post notifications to the configured chat channel." },
   { key: "webhook", label: "Webhook", hint: "POST notifications to the configured webhook." },
 ];
-
-const DEFAULT_CHANNELS: NotificationChannels = {
-  in_app: true,
-  email: false,
-  chat: false,
-  webhook: false,
-};
 
 /**
  * The caller's own profile (issue #1252): name, contact email, phone. A save
@@ -99,42 +115,35 @@ function ProfileSection() {
   );
 }
 
+/**
+ * Save on the Notifications card: sends `changes`, says how it went, and calls `saved`. The
+ * message of a failure that stays goes with the next save, or when the page is left; a save
+ * that fails after the page was left says so on the page shown then.
+ */
+function useSaveSwitches(changes: NotificationChanges, saved: () => void) {
+  const update = useUpdateNotificationPreferences();
+  useEffect(() => takeDownSaveFailure, []);
+
+  const handleSave = async () => {
+    takeDownSaveFailure();
+    try {
+      await update.mutateAsync(changes);
+      saved();
+      toast.success("Preferences saved");
+    } catch (err) {
+      toastSaveFailure(err);
+    }
+  };
+
+  return { handleSave, isSaving: update.isPending };
+}
+
 export function SettingsPage() {
   const prefsQuery = useNotificationPreferences();
   const { data: prefs } = prefsQuery;
   const prefsState = loadState(prefsQuery, undefined, isPlainObject);
-  const update = useUpdateNotificationPreferences();
-
-  const [overrides, setOverrides] = useState<{
-    channels?: Partial<NotificationChannels>;
-    events?: Record<string, boolean>;
-  }>({});
-
-  const channels: NotificationChannels = {
-    ...DEFAULT_CHANNELS,
-    ...(prefs?.channels ?? {}),
-    ...(overrides.channels ?? {}),
-  };
-  const events = overrides.events ?? prefs?.events ?? {};
-
-  const setChannel = (key: keyof NotificationChannels, value: boolean) =>
-    setOverrides((prev) => ({
-      ...prev,
-      channels: { ...(prev.channels ?? {}), [key]: value },
-    }));
-
-  const handleSave = async () => {
-    try {
-      await update.mutateAsync({
-        channels,
-        events,
-      });
-      setOverrides({});
-      toast.success("Preferences saved");
-    } catch {
-      toast.error("Failed to save preferences");
-    }
-  };
+  const { changes, shown, set, saved } = useUnsavedSwitches(prefs);
+  const { handleSave, isSaving } = useSaveSwitches(changes, saved);
 
   // The whole page waits for the preferences, as it did before the Profile
   // section existed: the Settings heading appearing means the Notifications
@@ -177,8 +186,9 @@ export function SettingsPage() {
                 <label className="flex items-center gap-2 text-sm">
                   <input
                     type="checkbox"
-                    checked={channels.in_app}
-                    onChange={(e) => setChannel("in_app", e.target.checked)}
+                    checked={shown("channels", "in_app")}
+                    disabled={isSaving}
+                    onChange={(e) => set("channels", "in_app", e.target.checked)}
                   />
                   <span>Show in-app notifications</span>
                 </label>
@@ -201,8 +211,9 @@ export function SettingsPage() {
                       <label className="flex items-center gap-2 text-sm">
                         <input
                           type="checkbox"
-                          checked={channels[key]}
-                          onChange={(e) => setChannel(key, e.target.checked)}
+                          checked={shown("channels", key)}
+                          disabled={isSaving}
+                          onChange={(e) => set("channels", key, e.target.checked)}
                         />
                         <span>{label}</span>
                       </label>
@@ -219,13 +230,9 @@ export function SettingsPage() {
                     <label key={key} className="flex items-center gap-2 text-sm">
                       <input
                         type="checkbox"
-                        checked={events[key] ?? true}
-                        onChange={(e) =>
-                          setOverrides((prev) => ({
-                            ...prev,
-                            events: { ...(prev.events ?? events), [key]: e.target.checked },
-                          }))
-                        }
+                        checked={shown("events", key)}
+                        disabled={isSaving}
+                        onChange={(e) => set("events", key, e.target.checked)}
                       />
                       <span>{label}</span>
                     </label>
@@ -236,10 +243,10 @@ export function SettingsPage() {
               <button
                 type="button"
                 onClick={handleSave}
-                disabled={update.isPending}
+                disabled={isSaving}
                 className="text-sm px-3 py-1.5 rounded bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
               >
-                {update.isPending ? "Saving..." : "Save"}
+                {isSaving ? "Saving..." : "Save"}
               </button>
             </>
           )}
