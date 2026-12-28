@@ -31,7 +31,7 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException, status
@@ -746,6 +746,43 @@ class AIClient:
         usage.add(second.usage)
         return second, 2
 
+    async def _closing_reply(
+        self,
+        *,
+        messages: list[Message],
+        tools: list[ToolSchema],
+        usage: Usage,
+        per_call_timeout_s: float,
+        iteration: int,
+        max_iterations: int,
+        last_stop_reason: str,
+        live: bool,
+    ) -> ProviderResponse:
+        """The reply a turn that reached its iteration cap ends with, which holds text:
+        AIError when the closing call brought none. A reply without a stop reason takes
+        the loop's last one. Only a buffered turn writes the log line (`live` False).
+
+        The call is buffered in a streamed turn too, so no token is yielded before it has
+        settled on the reply it keeps: nothing from an attempt it refused or discarded.
+        """
+        final, closing_requests = await self._closing_call(
+            messages=messages, tools=tools, usage=usage, per_call_timeout_s=per_call_timeout_s
+        )
+        final = replace(final, stop_reason=final.stop_reason or last_stop_reason)
+        if not live:
+            logger.info(
+                "ai_assistant_iteration_cap",
+                extra={
+                    "iteration": iteration,
+                    "max_iterations": max_iterations,
+                    "closing_requests": closing_requests,
+                    "final_stop_reason": final.stop_reason,
+                },
+            )
+        if not _extract_text(final.content):
+            raise AIError(f"AI exhausted {max_iterations} tool iterations and returned no text")
+        return final
+
     async def _structured_call(
         self, *, system: str, user_content: str, tool: ToolSchema
     ) -> tuple[ProviderResponse, Usage]:
@@ -1139,11 +1176,6 @@ class AIClient:
             final_stop_reason = resp.stop_reason
 
             tool_use_blocks = [b for b in resp.content if isinstance(b, ToolUseBlock)]
-            # Issue #1914 (AI-TOOL-14): what the turn keeps of this reply (the
-            # history resent below and the stored segment) holds a placeholder for
-            # an input with an argument nested too deep; the dispatcher gets the
-            # input as sent and refuses it at dispatch, before any handler runs.
-            kept_content = withhold_deep_tool_inputs(resp.content)
             logger.info(
                 "ai_assistant_iteration",
                 extra={
@@ -1157,89 +1189,40 @@ class AIClient:
 
             if final_stop_reason != "tool_use" or not tool_use_blocks:
                 answer = _extract_text(resp.content)
-                if not answer:
-                    if not dispatched_tool_names:
-                        raise AIError("AI returned no text content")
-                    # A tool already ran and its side effects are real; falling
-                    # back here (instead of raising) is what keeps the route
-                    # from rolling back a turn whose writes already landed.
-                    logger.warning(
-                        "ai_assistant_no_text_after_tools",
-                        extra={
-                            "iteration": iteration,
-                            "tool_names": dispatched_tool_names,
-                        },
-                    )
-                    answer = NO_SUMMARY_FALLBACK_ANSWER
-                    segments.append(TurnSegment(assistant_blocks=[TextBlock(text=answer)]))
-                else:
+                if answer:
                     # Issue #1929 (AI-LOOP-9): a reply that ends the loop is kept
                     # without its tool calls, which were never dispatched and so
                     # have no result; kept, they would wedge every later turn.
-                    segments.append(
-                        TurnSegment(assistant_blocks=without_unanswered_tool_calls(resp.content))
-                    )
-                return AssistantTurnResult(
-                    answer=answer,
-                    usage=aggregated,
-                    stop_reason=final_stop_reason,
-                    iteration=iteration,
-                    segments=segments,
-                )
+                    kept = without_unanswered_tool_calls(resp.content)
+                    segments.append(TurnSegment(assistant_blocks=kept))
+                else:
+                    answer = _no_summary_answer(iteration, dispatched_tool_names)
+                    segments.append(TurnSegment(assistant_blocks=[TextBlock(text=answer)]))
+                return _done(answer, aggregated, final_stop_reason, iteration, segments).result
 
             dispatched_tool_names.extend(block.name for block in tool_use_blocks)
-            working_messages.append(Message(role="assistant", content=kept_content))
-            dispatch_coros = [
-                dispatcher.dispatch(block.name, block.input or {}) for block in tool_use_blocks
-            ]
-            results = await asyncio.gather(*dispatch_coros)
-            tool_result_blocks: list[ContentBlock] = [
-                ToolResultBlock(
-                    tool_use_id=block.id,
-                    content=dispatched["content"],
-                    is_error=dispatched["is_error"],
-                )
-                for block, dispatched in zip(tool_use_blocks, results)
-            ]
-            working_messages.append(Message(role="user", content=tool_result_blocks))
-            segments.append(
-                TurnSegment(
-                    assistant_blocks=kept_content,
-                    tool_result_blocks=tool_result_blocks,
-                )
-            )
+            segment = await _dispatch_calls(dispatcher, resp.content, tool_use_blocks)
+            working_messages.append(Message(role="assistant", content=segment.assistant_blocks))
+            working_messages.append(Message(role="user", content=segment.tool_result_blocks))
+            segments.append(segment)
 
         # Iteration cap hit; force a final answer through the closing call (AI-LOOP-3).
-        final, closing_requests = await self._closing_call(
+        final = await self._closing_reply(
             messages=working_messages,
             tools=neutral_tools,
             usage=aggregated,
             per_call_timeout_s=per_call_timeout_s,
+            iteration=iteration,
+            max_iterations=max_iterations,
+            last_stop_reason=final_stop_reason,
+            live=False,
         )
-        final_stop_reason = final.stop_reason or final_stop_reason
-        logger.info(
-            "ai_assistant_iteration_cap",
-            extra={
-                "iteration": iteration,
-                "max_iterations": max_iterations,
-                "closing_requests": closing_requests,
-                "final_stop_reason": final_stop_reason,
-            },
-        )
-        answer = _extract_text(final.content)
-        if not answer:
-            raise AIError(f"AI exhausted {max_iterations} tool iterations and returned no text")
         # The closing call forbids tool use or offers no tools, but a reply may still
         # hold a call; like any reply that ends the loop it is kept without it
         # (AI-LOOP-9).
         segments.append(TurnSegment(assistant_blocks=without_unanswered_tool_calls(final.content)))
-        return AssistantTurnResult(
-            answer=answer,
-            usage=aggregated,
-            stop_reason=final_stop_reason,
-            iteration=iteration,
-            segments=segments,
-        )
+        answer = _extract_text(final.content)
+        return _done(answer, aggregated, final.stop_reason, iteration, segments).result
 
     async def answer_reservation_question_streaming(
         self,
@@ -1284,9 +1267,8 @@ class AIClient:
                 segments=segments,
                 usage=usage,
             )
-            for block in result.segments[-1].assistant_blocks:
-                if isinstance(block, TextBlock) and block.text:
-                    yield AssistantToken(text=block.text)
+            for text in _texts(result.segments[-1].assistant_blocks):
+                yield AssistantToken(text=text)
             yield AssistantDone(result=result)
             return
 
@@ -1333,11 +1315,6 @@ class AIClient:
             aggregated.add(resp.usage)
             final_stop_reason = resp.stop_reason
             tool_use_blocks = [b for b in resp.content if isinstance(b, ToolUseBlock)]
-            # Issue #1914 (AI-TOOL-14): what the turn keeps of this reply (the
-            # history resent below and the stored segment) holds a placeholder for
-            # an input with an argument nested too deep; the dispatcher gets the
-            # input as sent and refuses it at dispatch, before any handler runs.
-            kept_content = withhold_deep_tool_inputs(resp.content)
             logger.info(
                 "ai_assistant_stream_iteration",
                 extra={
@@ -1350,39 +1327,21 @@ class AIClient:
             if final_stop_reason != "tool_use" or not tool_use_blocks:
                 # Final answer: tokens already streamed live above.
                 answer = _extract_text(resp.content)
-                if not answer:
-                    if not dispatched_tool_names:
-                        raise AIError("AI returned no text content")
-                    # Same two-case rule as the buffered loop: a tool already
-                    # ran, so fall back instead of raising and losing the turn.
-                    logger.warning(
-                        "ai_assistant_no_text_after_tools",
-                        extra={
-                            "iteration": iteration,
-                            "tool_names": dispatched_tool_names,
-                        },
-                    )
-                    answer = NO_SUMMARY_FALLBACK_ANSWER
+                if answer:
+                    # Issue #1929 (AI-LOOP-9): a reply that ends the loop is kept
+                    # without its tool calls, which were never dispatched and so
+                    # have no result; kept, they would wedge every later turn.
+                    kept = without_unanswered_tool_calls(resp.content)
+                    segments.append(TurnSegment(assistant_blocks=kept))
+                else:
+                    answer = _no_summary_answer(iteration, dispatched_tool_names)
                     segments.append(TurnSegment(assistant_blocks=[TextBlock(text=answer)]))
                     # No live tokens were streamed for this turn (there was no
                     # text to stream), so the client must still receive the
                     # fallback text before done, same as the no-call_stream
                     # buffered-fallback branch above.
                     yield AssistantToken(text=answer)
-                else:
-                    # Same rule as the buffered loop (issue #1929, AI-LOOP-9).
-                    segments.append(
-                        TurnSegment(assistant_blocks=without_unanswered_tool_calls(resp.content))
-                    )
-                yield AssistantDone(
-                    result=AssistantTurnResult(
-                        answer=answer,
-                        usage=aggregated,
-                        stop_reason=final_stop_reason,
-                        iteration=iteration,
-                        segments=segments,
-                    )
-                )
+                yield _done(answer, aggregated, final_stop_reason, iteration, segments)
                 return
 
             dispatched_tool_names.extend(block.name for block in tool_use_blocks)
@@ -1394,60 +1353,75 @@ class AIClient:
                 tools=[b.name for b in tool_use_blocks],
                 interim=emitted_tokens,
             )
-            working_messages.append(Message(role="assistant", content=kept_content))
-            dispatch_coros = [
-                dispatcher.dispatch(block.name, block.input or {}) for block in tool_use_blocks
-            ]
-            results = await asyncio.gather(*dispatch_coros)
-            tool_result_blocks: list[ContentBlock] = [
-                ToolResultBlock(
-                    tool_use_id=block.id,
-                    content=dispatched["content"],
-                    is_error=dispatched["is_error"],
-                )
-                for block, dispatched in zip(tool_use_blocks, results)
-            ]
-            working_messages.append(Message(role="user", content=tool_result_blocks))
-            segments.append(
-                TurnSegment(
-                    assistant_blocks=kept_content,
-                    tool_result_blocks=tool_result_blocks,
-                )
-            )
+            segment = await _dispatch_calls(dispatcher, resp.content, tool_use_blocks)
+            working_messages.append(Message(role="assistant", content=segment.assistant_blocks))
+            working_messages.append(Message(role="user", content=segment.tool_result_blocks))
+            segments.append(segment)
 
         # Iteration cap hit: force a final answer through the closing call, as the
         # buffered loop does (AI-LOOP-3). It is buffered, since the forced close is
         # short and not worth streaming, so no frame is sent before it has settled
         # on the reply it keeps: nothing from an attempt it refused or discarded.
-        final, _closing_requests = await self._closing_call(
+        final = await self._closing_reply(
             messages=working_messages,
             tools=neutral_tools,
             usage=aggregated,
             per_call_timeout_s=per_call_timeout_s,
+            iteration=iteration,
+            max_iterations=max_iterations,
+            last_stop_reason=final_stop_reason,
+            live=True,
         )
-        final_stop_reason = final.stop_reason or final_stop_reason
-        answer = _extract_text(final.content)
-        if not answer:
-            raise AIError(f"AI exhausted {max_iterations} tool iterations and returned no text")
         # The forced close was buffered (not streamed), so these tokens flush at
         # once rather than arriving live like the normal final turn above. The
         # close is short enough that the one-shot flush is acceptable.
-        for block in final.content:
-            if isinstance(block, TextBlock) and block.text:
-                yield AssistantToken(text=block.text)
+        for text in _texts(final.content):
+            yield AssistantToken(text=text)
         # The closing call forbids tool use or offers no tools, but a reply may still
         # hold a call; like any reply that ends the loop it is kept without it
         # (AI-LOOP-9).
         segments.append(TurnSegment(assistant_blocks=without_unanswered_tool_calls(final.content)))
-        yield AssistantDone(
-            result=AssistantTurnResult(
-                answer=answer,
-                usage=aggregated,
-                stop_reason=final_stop_reason,
-                iteration=iteration,
-                segments=segments,
+        answer = _extract_text(final.content)
+        yield _done(answer, aggregated, final.stop_reason, iteration, segments)
+
+
+def _no_summary_answer(iteration: int, dispatched_tool_names: list[str]) -> str:
+    """The answer of a turn whose last reply holds no text: AIError when no tool ran.
+    A tool that already ran has real side effects, and the fallback answer (instead of
+    an error) is what keeps the route from rolling back a turn whose writes landed
+    (issue #848)."""
+    if not dispatched_tool_names:
+        raise AIError("AI returned no text content")
+    logger.warning(
+        "ai_assistant_no_text_after_tools",
+        extra={"iteration": iteration, "tool_names": dispatched_tool_names},
+    )
+    return NO_SUMMARY_FALLBACK_ANSWER
+
+
+async def _dispatch_calls(
+    dispatcher: "ToolDispatcher", content: list[ContentBlock], calls: list[ToolUseBlock]
+) -> TurnSegment:
+    """Run the tool calls of one reply concurrently: the iteration as the turn keeps it,
+    each result under its call's id, in the reply's order."""
+    results = await asyncio.gather(
+        *(dispatcher.dispatch(call.name, call.input or {}) for call in calls)
+    )
+    return TurnSegment(
+        # Issue #1914 (AI-TOOL-14): what the turn keeps of the reply (the history
+        # resent to the provider and the stored segment) holds a placeholder for an
+        # input with an argument nested too deep; the dispatcher gets the input as
+        # sent and refuses it at dispatch, before any handler runs.
+        assistant_blocks=withhold_deep_tool_inputs(content),
+        tool_result_blocks=[
+            ToolResultBlock(
+                tool_use_id=call.id,
+                content=result["content"],
+                is_error=result["is_error"],
             )
-        )
+            for call, result in zip(calls, results)
+        ],
+    )
 
 
 def _bounded_proposal(proposal: Any, usage: Usage) -> Any:
@@ -1465,6 +1439,25 @@ def _bounded_proposal(proposal: Any, usage: Usage) -> Any:
 def _extract_text(content: list[ContentBlock]) -> str:
     parts = [b.text for b in content if isinstance(b, TextBlock)]
     return "\n".join(parts).strip()
+
+
+def _texts(content: list[ContentBlock]) -> list[str]:
+    """The text of each text block that holds any, as it is streamed."""
+    return [b.text for b in content if isinstance(b, TextBlock) and b.text]
+
+
+def _done(
+    answer: str, usage: Usage, stop_reason: str, iteration: int, segments: list[TurnSegment]
+) -> AssistantDone:
+    return AssistantDone(
+        result=AssistantTurnResult(
+            answer=answer,
+            usage=usage,
+            stop_reason=stop_reason,
+            iteration=iteration,
+            segments=segments,
+        )
+    )
 
 
 def _tool_definition_to_schema(t: dict[str, Any]) -> ToolSchema:
