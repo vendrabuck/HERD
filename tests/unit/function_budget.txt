@@ -4,9 +4,9 @@
 
 services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant 164 10 79f36f57
 
-services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant_stream 192 22 98ca322a
+services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant_stream 189 22 4d974048
 
-services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant_stream.<locals>._turn_frames 143 15 ba42ea48
+services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant_stream.<locals>._turn_frames 140 15 42dbd17e
 
 services/ai-orchestrator/app/services/ai_client.py::AIClient.answer_reservation_question_streaming 147 32 ac01321b
 
@@ -74,7 +74,7 @@ services/common/herd_common/outbox.py::run_outbox_relay 95 25 43f66b70
 
 services/execution/app/services/driver_sandbox.py::execute_driver_method 165 30 adc6eb91
 
-services/execution/app/services/execution_service.py::_drive_run 171 27 941544ae
+services/execution/app/services/execution_service.py::_drive_run 161 26 fea05f61
 
 services/execution/app/services/health_scheduler.py::fire_poll 146 27 95cc6667
 

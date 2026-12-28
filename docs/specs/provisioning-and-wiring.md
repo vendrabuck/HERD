@@ -1217,10 +1217,17 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   of its own. An L1 row and an L2 remove are three actions (the switch's login, the
   row's own op, the switch's logout): 5 minutes at the defaults (8 with the flag on),
   and for every whole-second timeout the plain round-up of the sum, as before #1482,
-  with at least 1.2 seconds of slack whether the flag is on or off. An L2 add is four, one more for
+  with at least 1.2 seconds of slack whether the flag is on or off, except at the short
+  timeouts named below. An L2 add is four, one more for
   the undo of a join that lost its allocation (#1413, WIRE-VLAN-4), passed as a
   per-call budget of `claim_budget(4)`: 7 minutes at the defaults (11 with the flag
-  on). An L3 pin is claimed once for its whole drive, so
+  on). The row stays claimed while its call's result is tried for, up to 60 seconds
+  (CFG-EXEC-25, #2386), so this budget is never less than the round-up of what the row is
+  held for: every action but the login and the logout, each at its worst case and with 60
+  seconds more. With the flag off that is 2 minutes in place of 1 for a timeout of 1 to 6
+  seconds, and for an L2 add 3 in place of 1 or 2 for 1 to 9 seconds and 4 in place of 3
+  for 10 to 14; at every other whole-second timeout, and with the flag on, it changes
+  nothing. An L3 pin is claimed once for its whole drive, so
   `_apply_l3_adjacency` counts the route operations R it is about to drive (the residue
   removals plus one call per route, or a reconcile's removals plus additions) after the
   driver load and immediately before the login, then claims with
@@ -1233,7 +1240,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   53 days) for 50,000. The sum
   counts every attempt's sandbox timeout, every backoff sleep, and with the flag on each
   action's install timeout; time outside it is each action's time outside those timers
-  (the two execution-run writes, the worker-thread hops, the sandbox's temp-file I/O,
+  (the two execution-run writes, of which the result's can take a minute, the
+  worker-thread hops, the sandbox's temp-file I/O,
   the fork and exec of the install and driver children before their timers start, the
   kill and reap after a timeout). Before #1495 the install ran on every attempt and no
   budget counted it, so one action could spend 180 seconds outside the sum. A 60-second
@@ -1243,9 +1251,11 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   seconds (the allowance) plus the rounding slack; the slack is a multiple of 0.2
   seconds and at least 0.2 seconds at any whole-second timeout, and at the default
   timeout at least 0.4 seconds, first at R of 129 and every 150 after. A larger overhead
-  lets a second pass claim the pin before its logout ends (a pinned known limit).
-  Nothing caps the budget itself: a pin is held for at most one minute more than the
-  larger of its sum plus N seconds and the three-action sum, and a holder that dies
+  lets a second pass claim the pin before its logout ends (a pinned known limit); a result
+  tried for its whole 60 seconds is one, in a drive that came within about a minute of its
+  budget without it.
+  Nothing caps the budget itself: a pin is held for at most one minute more than
+  its sum plus N seconds, or for the three-action budget if that is longer, and a holder that dies
   mid-drive leaves it unclaimable for no longer than that (#1482). What bounds R is
   the per-switch route limit (WIRE-L3-20, #1493): one provision configures at most
   1,000 distinct routes. Only a retry pass claims (the reconcile's own drives take
@@ -1271,7 +1281,7 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   each failed provision records its own set plus the removals that did not confirm (a
   known limit). \
   Enforced in: `services/execution/app/services/wiring_claim.py` (`claim_budget`, `l3_pin_claim_budget`, `install_ms_per_action`, `WiringRowClaims`, `switch_walk_budget`, `switch_preparation_ms`); `services/execution/app/services/nats_consumer.py` (`_apply_l3_adjacency`, `_run_driver_with_retry`); `services/execution/app/services/route_service.py` (`park_stale_route_build`) \
-  Pinned by: `services/execution/tests/test_wiring_claim.py` (`test_with_pip_install_on_the_budget_counts_one_install_per_action`, `test_with_pip_install_on_an_l3_pins_budget_counts_one_install_per_action`, `test_with_pip_install_on_an_l3_pins_claim_outlives_one_install_per_action`, `test_claim_budget_covers_one_row_worst_case_drive`, `test_claim_budget_scales_with_the_driver_timeout`, `test_the_one_row_budget_is_unchanged_for_l1_and_l2`, `test_l3_pin_claim_budget_is_r_plus_two_actions_rounded_up`, `test_l3_pin_claim_budget_outlives_every_drive_and_by_at_most_a_minute`, `test_an_l3_pins_claim_is_still_held_when_its_last_driver_action_finishes`, `test_a_raised_driver_timeout_still_keeps_an_l3_pins_claim_through_its_drive`, `test_l1_and_l2_rows_claim_with_their_row_budget`, `test_a_per_call_budget_sets_only_that_claims_stamp`, `test_a_sized_l3_claim_still_expires_at_its_stamp`, `test_the_smallest_l3_slack_at_the_default_timeout_is_four_tenths_of_a_second`, `test_an_l3_pins_claim_outlives_its_drive_with_overhead_just_under_the_allowance`, `test_known_limit_overhead_far_over_the_allowance_lets_a_rival_claim`, `test_the_route_limit_puts_a_number_on_the_longest_claim_at_the_defaults`); `services/execution/tests/test_frozen_wiring_settles.py` (`test_an_l3_holding_park_is_held_for_the_deprovision_of_its_routes`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_the_switch_walk_budget_at_the_defaults`, `test_the_switch_walk_budget_covers_the_switch_and_never_less_than_a_row`)
+  Pinned by: `services/execution/tests/test_wiring_claim.py` (`test_with_pip_install_on_the_budget_counts_one_install_per_action`, `test_with_pip_install_on_an_l3_pins_budget_counts_one_install_per_action`, `test_with_pip_install_on_an_l3_pins_claim_outlives_one_install_per_action`, `test_claim_budget_covers_one_row_worst_case_drive`, `test_claim_budget_scales_with_the_driver_timeout`, `test_the_one_row_budget_is_unchanged_for_l1_and_l2`, `test_a_rows_budget_outlives_its_calls_and_the_tries_for_their_results`, `test_no_other_pass_takes_a_row_while_its_result_is_tried_for`, `test_l3_pin_claim_budget_is_r_plus_two_actions_rounded_up`, `test_l3_pin_claim_budget_outlives_every_drive_and_by_at_most_a_minute`, `test_an_l3_pins_claim_is_still_held_when_its_last_driver_action_finishes`, `test_a_raised_driver_timeout_still_keeps_an_l3_pins_claim_through_its_drive`, `test_l1_and_l2_rows_claim_with_their_row_budget`, `test_a_per_call_budget_sets_only_that_claims_stamp`, `test_a_sized_l3_claim_still_expires_at_its_stamp`, `test_the_smallest_l3_slack_at_the_default_timeout_is_four_tenths_of_a_second`, `test_an_l3_pins_claim_outlives_its_drive_with_overhead_just_under_the_allowance`, `test_known_limit_overhead_far_over_the_allowance_lets_a_rival_claim`, `test_the_route_limit_puts_a_number_on_the_longest_claim_at_the_defaults`); `services/execution/tests/test_frozen_wiring_settles.py` (`test_an_l3_holding_park_is_held_for_the_deprovision_of_its_routes`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_the_switch_walk_budget_at_the_defaults`, `test_the_switch_walk_budget_covers_the_switch_and_never_less_than_a_row`)
 
 ## 5. API surface
 
