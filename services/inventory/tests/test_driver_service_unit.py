@@ -11,8 +11,7 @@ import pytest
 from app.database import Base
 from app.models.template import DeviceTemplate
 from app.services.driver_service import (
-    _parse_supports_dry_run,
-    _parse_supports_vrf,
+    _parse_driver_metadata,
     _validate_connection_type,
     _validate_filename,
     create_driver,
@@ -86,7 +85,7 @@ def test_validate_connection_type_invalid():
     assert exc.value.status_code == 422
 
 
-# --- _parse_supports_dry_run ---
+# --- _parse_driver_metadata ---
 
 
 def _zip_with_metadata(meta) -> bytes:
@@ -112,93 +111,52 @@ def _targz_with_metadata(meta, *, include_file: bool = True) -> bytes:
     return buf.getvalue()
 
 
-def test_parse_supports_dry_run_zip_true():
-    assert _parse_supports_dry_run("d.zip", _zip_with_metadata({"supports_dry_run": True})) is True
+def test_parse_driver_metadata_reads_a_zip():
+    data = _zip_with_metadata({"supports_dry_run": True})
+    assert _parse_driver_metadata("d.zip", data) == {"supports_dry_run": True}
 
 
-def test_parse_supports_dry_run_zip_default_false_when_field_absent():
-    assert _parse_supports_dry_run("d.zip", _zip_with_metadata({"name": "x"})) is False
+def test_parse_driver_metadata_reads_a_targz():
+    data = _targz_with_metadata({"supports_vrf": True})
+    assert _parse_driver_metadata("d.tar.gz", data) == {"supports_vrf": True}
 
 
-def test_parse_supports_dry_run_zip_missing_metadata_returns_false():
+def test_parse_driver_metadata_zip_missing_metadata_reads_as_empty():
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("readme.txt", "hi")
-    assert _parse_supports_dry_run("d.zip", buf.getvalue()) is False
+    assert _parse_driver_metadata("d.zip", buf.getvalue()) == {}
 
 
-def test_parse_supports_dry_run_targz_true():
-    data = _targz_with_metadata({"supports_dry_run": True})
-    assert _parse_supports_dry_run("d.tar.gz", data) is True
-
-
-def test_parse_supports_dry_run_targz_missing_metadata_returns_false():
+def test_parse_driver_metadata_targz_missing_metadata_reads_as_empty():
     data = _targz_with_metadata({}, include_file=False)
-    assert _parse_supports_dry_run("d.tgz", data) is False
+    assert _parse_driver_metadata("d.tgz", data) == {}
 
 
-def test_parse_supports_dry_run_targz_metadata_is_directory_returns_false():
+def test_parse_driver_metadata_targz_metadata_is_directory_reads_as_empty():
     """A `driver_metadata.json` tar member that is a directory extracts to None."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         info = tarfile.TarInfo(name="driver_metadata.json")
         info.type = tarfile.DIRTYPE
         tf.addfile(info)
-    assert _parse_supports_dry_run("d.tar.gz", buf.getvalue()) is False
+    assert _parse_driver_metadata("d.tar.gz", buf.getvalue()) == {}
 
 
-def test_parse_supports_dry_run_unrecognized_extension_returns_false():
-    assert _parse_supports_dry_run("d.txt", b"whatever") is False
+def test_parse_driver_metadata_unrecognized_extension_reads_as_empty():
+    assert _parse_driver_metadata("d.txt", b"whatever") == {}
 
 
-def test_parse_supports_dry_run_malformed_json_returns_false():
-    assert _parse_supports_dry_run("d.zip", _zip_with_metadata("{not json")) is False
+def test_parse_driver_metadata_malformed_json_reads_as_empty():
+    assert _parse_driver_metadata("d.zip", _zip_with_metadata("{not json")) == {}
 
 
-def test_parse_supports_dry_run_non_dict_metadata_returns_false():
-    assert _parse_supports_dry_run("d.zip", _zip_with_metadata([1, 2, 3])) is False
+def test_parse_driver_metadata_non_dict_metadata_reads_as_empty():
+    assert _parse_driver_metadata("d.zip", _zip_with_metadata([1, 2, 3])) == {}
 
 
-def test_parse_supports_dry_run_corrupt_zip_returns_false():
-    assert _parse_supports_dry_run("d.zip", b"not a zip at all") is False
-
-
-# --- _parse_supports_vrf (ADR 0014 addendum X-G, issue #755) ---
-
-
-def test_parse_supports_vrf_zip_true():
-    assert _parse_supports_vrf("d.zip", _zip_with_metadata({"supports_vrf": True})) is True
-
-
-def test_parse_supports_vrf_targz_true():
-    assert _parse_supports_vrf("d.tar.gz", _targz_with_metadata({"supports_vrf": True})) is True
-
-
-def test_parse_supports_vrf_default_false_when_field_absent():
-    # The load-bearing default: a package that never declared VRF support must
-    # never be handed a `virtual_router` keyword, since every shipped L3
-    # signature ends in **_ and would swallow it in silence.
-    assert _parse_supports_vrf("d.zip", _zip_with_metadata({"supports_dry_run": True})) is False
-
-
-def test_parse_supports_vrf_missing_metadata_returns_false():
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("readme.txt", "hi")
-    assert _parse_supports_vrf("d.zip", buf.getvalue()) is False
-
-
-def test_parse_supports_vrf_corrupt_zip_returns_false():
-    assert _parse_supports_vrf("d.zip", b"not a zip at all") is False
-
-
-def test_the_two_capability_flags_are_read_independently():
-    dry_run_only = _zip_with_metadata({"supports_dry_run": True, "supports_vrf": False})
-    vrf_only = _zip_with_metadata({"supports_dry_run": False, "supports_vrf": True})
-    assert _parse_supports_dry_run("d.zip", dry_run_only) is True
-    assert _parse_supports_vrf("d.zip", dry_run_only) is False
-    assert _parse_supports_dry_run("d.zip", vrf_only) is False
-    assert _parse_supports_vrf("d.zip", vrf_only) is True
+def test_parse_driver_metadata_corrupt_zip_reads_as_empty():
+    assert _parse_driver_metadata("d.zip", b"not a zip at all") == {}
 
 
 # --- create_driver ---
@@ -243,6 +201,37 @@ async def test_create_driver_persists_the_declared_capability_flags():
             )
             assert driver.supports_dry_run is True
             assert driver.supports_vrf is True
+
+
+@pytest.mark.asyncio
+async def test_the_two_capability_flags_are_read_independently():
+    # A flag a package does not declare stays False. That default is load-bearing
+    # for supports_vrf: every shipped L3 signature ends in **_, so a driver handed
+    # a `virtual_router` keyword it never declared would swallow it in silence.
+    async with TestSessionLocal() as db:
+        with patch("app.services.driver_service.upload_object"):
+            dry_run_only = await create_driver(
+                db,
+                "DryRunOnly",
+                "desc",
+                "Layer 3 Switch",
+                "dry.zip",
+                _zip_with_metadata({"supports_dry_run": True}),
+                "admin",
+                10_000_000,
+            )
+            vrf_only = await create_driver(
+                db,
+                "VrfOnly",
+                "desc",
+                "Layer 3 Switch",
+                "vrf.zip",
+                _zip_with_metadata({"supports_vrf": True}),
+                "admin",
+                10_000_000,
+            )
+    assert (dry_run_only.supports_dry_run, dry_run_only.supports_vrf) == (True, False)
+    assert (vrf_only.supports_dry_run, vrf_only.supports_vrf) == (False, True)
 
 
 @pytest.mark.asyncio
