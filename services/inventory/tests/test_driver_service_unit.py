@@ -205,7 +205,7 @@ async def test_create_driver_persists_the_declared_capability_flags():
 
 @pytest.mark.asyncio
 async def test_the_two_capability_flags_are_read_independently():
-    # A flag a package does not declare stays False. That default is load-bearing
+    # A flag a package declares false, or does not declare, stays False. That is load-bearing
     # for supports_vrf: every shipped L3 signature ends in **_, so a driver handed
     # a `virtual_router` keyword it never declared would swallow it in silence.
     async with TestSessionLocal() as db:
@@ -216,7 +216,7 @@ async def test_the_two_capability_flags_are_read_independently():
                 "desc",
                 "Layer 3 Switch",
                 "dry.zip",
-                _zip_with_metadata({"supports_dry_run": True}),
+                _zip_with_metadata({"supports_dry_run": True, "supports_vrf": False}),
                 "admin",
                 10_000_000,
             )
