@@ -27,9 +27,10 @@ function indexById(ports: Port[]): Map<string, number> {
  * scrolled or filtered out of view has no row: its end takes the edge of the area
  * that its estimated position (index * ROW_HEIGHT - scroll offset) falls past.
  *
- * Each argument must keep its reference while its value is unchanged: a fresh one
- * per render runs the measuring effect on every render, and that effect sets
- * state, which loops without end.
+ * The component that calls this must not make `lines` or a port list anew on each
+ * render: the measuring effect would run on every render, and it sets this
+ * component's state, which loops without end. A fresh one from the parent only
+ * measures once more, because that state does not render the parent.
  */
 export function useLineGeometry(
   lines: LineEnds[],

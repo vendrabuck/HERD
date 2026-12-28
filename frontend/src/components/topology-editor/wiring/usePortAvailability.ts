@@ -11,12 +11,11 @@ import type { Connection } from "@/types/connection.types";
 // a BRAND NEW `[]` on every single render for as long as `data` is
 // `undefined` (before the query resolves, or on error), because a
 // destructuring default re-evaluates its expression each time, unlike a
-// module-level constant. That fresh reference flows into useLineGeometry's
-// port indexes, which then differ every render, which reruns its measuring
-// useLayoutEffect every render forever: a real, confirmed
-// "Maximum update depth exceeded" crash on the very first mount, before any
-// query has resolved. Every "no data yet" case must resolve to the SAME
-// object reference.
+// module-level constant. A fresh reference defeats every memo built on it and
+// renders both port columns again, and in a component that also sets state from
+// an effect on it (as the wiring dialog once did for its lines) it is a
+// "Maximum update depth exceeded" crash on the first mount. Every "no data
+// yet" case must resolve to the SAME object reference.
 const NO_PORTS: Port[] = [];
 const NO_CONNECTIONS: Connection[] = [];
 
