@@ -156,9 +156,7 @@ async def test_utilization_report_by_purpose_includes_classified_reservation(
 # reservation that activates immediately. The l1_driver/l1_template session
 # fixtures and the connect/topology helpers are duplicated from
 # test_l1_provisioning.py rather than shared via conftest.py, matching this
-# suite's existing per-file-duplication convention (see the WiringDialog/
-# MultiConnectDialog precedent in CLAUDE.md, tracked there as issue #539: not
-# worth a shared module until a third consumer needs it).
+# suite's existing per-file-duplication convention.
 
 _MOCK_L1_DIR = Path(__file__).resolve().parents[2] / "drivers" / "mock_l1"
 

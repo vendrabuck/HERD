@@ -428,7 +428,7 @@ def test_bulk_partial_success_keeps_rejected_line_staged(pw_page, bulk_fixture_d
         expect(dialog.get_by_role("button", name="Create 1 connection")).to_be_enabled()
 
         # The review strip is collapsed by default but auto-opens on a partial
-        # success (MultiConnectDialog line 502), surfacing the flagged lines
+        # success (MultiConnectDialog `handleConfirm`), surfacing the flagged lines
         # without the admin hunting for them; do NOT click Review here, that
         # would toggle it shut again.
         review = dialog.get_by_test_id("review-strip")
