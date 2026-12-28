@@ -166,7 +166,7 @@ async def require_checked_vlans(db: AsyncSession, row, checked: set[int]) -> set
         )
         .limit(1)
     )
-    if elsewhere is not None and own in active:
+    if elsewhere is not None:
         ask.add(own)
     missing = sorted({active[va_id] for va_id in ask & set(active)} - checked)
     if missing:
