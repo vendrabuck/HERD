@@ -500,6 +500,12 @@ async def test_active_add_still_refuses_a_device_that_is_not_available_now(seams
     assert inv.calls == []
 
 
+async def test_a_removal_from_a_pending_row_owes_no_fork_prune(seams):
+    rid = await _insert(PENDING, [HELD, OTHER])
+    await _patch(rid, device_ids=[HELD])
+    assert (await _row(rid)).pending_fork_prune_device_ids is None
+
+
 async def test_device_added_to_a_pending_row_is_reserved_at_activation(seams):
     rid = await _insert(PENDING, [HELD])
 
