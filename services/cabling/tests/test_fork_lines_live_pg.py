@@ -30,6 +30,8 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, null, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests._fork_prune import prune_fork
+
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
 
@@ -106,7 +108,9 @@ class Lab:
         return await self.post(f"/{rid}/save", canvas_data=canvas, member_device_ids=self.members)
 
     async def prune(self, rid, device) -> dict:
-        return await self.post(f"/{rid}/prune-devices", device_ids=[str(device)])
+        resp = await prune_fork(self.client, rid, [device], HDR)
+        assert resp.status_code == 200, resp.text
+        return resp.json()
 
     async def read(self, rid) -> dict:
         """Each switch port the fork wires, with the key the fork read answers for it."""

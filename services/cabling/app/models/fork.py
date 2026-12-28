@@ -31,7 +31,9 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.sql.functions import FunctionElement
 
 from app.config import settings
 from app.database import Base
@@ -68,6 +70,30 @@ _active_fork_created_at = Index(
 # Base.metadata lazily, at mapper-configuration time, not at class-definition time,
 # so the forward reference is safe.
 _fork_version_fk = f"{_schema}.fork_versions.id" if _schema else "fork_versions.id"
+
+
+class _LaterThanStored(FunctionElement):
+    """The time of a write to a fork's row: the transaction's, and always later than the
+    row's stored `updated_at`.
+
+    A prune's permit names that time (TOPO-PRUNE-5). A write that waited for the row began
+    before the permits given meanwhile, so its transaction's own time could be the one a
+    void permit names, and would make that permit good again.
+    """
+
+    type = DateTime(timezone=True)
+    inherit_cache = True
+
+
+@compiles(_LaterThanStored)
+def _on_any_database(_element, compiler, **kw) -> str:
+    # SQLite, for unit tests: no interval, and `now()` keeps whole seconds.
+    return compiler.process(func.now(), **kw)
+
+
+@compiles(_LaterThanStored, "postgresql")
+def _on_postgres(_element, _compiler, **_kw) -> str:
+    return "greatest(now(), updated_at + interval '1 microsecond')"
 
 
 class ReservationFork(Base):
@@ -120,7 +146,7 @@ class ReservationFork(Base):
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+        DateTime(timezone=True), server_default=func.now(), onupdate=_LaterThanStored()
     )
 
 
