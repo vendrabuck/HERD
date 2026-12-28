@@ -1,0 +1,126 @@
+"""Postgres-live proof of migration 0036 (WIRE-LEDGER-23): the cases of _run_history_rows.py
+on PostgreSQL 16, where the run's arguments are read with its JSON operators, then the real
+retry on the rows written; and the migration's lock, which a writer of a membership waits for.
+
+Used ledger (issue #819, docs/specs/TESTING.md): every test runs in a scratch schema of its
+own (`scratch_schema`), whose tables are built from the models and which also holds a frozen
+reservation's rows of every status, with their runs, asserted unchanged.
+
+Env contract identical to the other execution live-pg suites (HERD_TEST_PG_DSN,
+HERD_TEST_PG_REQUIRED, herd_common.pg_live_suite).
+"""
+
+from __future__ import annotations
+
+import uuid
+
+import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from app.database import Base
+from app.models.l2_port_assignment import L2PortAssignment
+from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
+from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from tests import _run_history_rows as history
+
+_PG = pg_live_target()
+PG_DSN = _PG.dsn
+
+pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
+
+
+@pytest.fixture(autouse=True)
+def _fail_when_pg_live_cannot_run():
+    if _PG.failure is not None:
+        pytest.fail(_PG.failure)
+
+
+class _LiveStage(history.RunHistoryStage):
+    """Beside `foreign`, a reservation with a row of every status, each port joined by a run."""
+
+    async def seed_foreign(self) -> None:
+        self.foreign, named = str(uuid.uuid4()), uuid.uuid4()
+        states = (("ACTIVE", "ACTIVE"), ("FAILED", "RELEASED"), ("RELEASED", "RELEASED"))
+        async with self.sessions() as s:
+            for i, (status, intended) in enumerate(states):
+                s.add(
+                    L2PortAssignment(
+                        reservation_id=uuid.UUID(self.foreign),
+                        vlan_assignment_id=named,
+                        switch_device_id=uuid.uuid4(),
+                        port=f"0/8/{i}",
+                        status=status,
+                        intended=intended,
+                        attempts=1_000_000,
+                    )
+                )
+            await s.commit()
+        self.before = await self.foreign_rows()
+
+    async def foreign_rows(self) -> list[tuple]:
+        async with self.sessions() as s:
+            rows = await s.execute(
+                select(*L2PortAssignment.__table__.c)
+                .where(L2PortAssignment.reservation_id == uuid.UUID(self.foreign))
+                .order_by(L2PortAssignment.id)
+            )
+            return [tuple(map(str, r)) for r in rows]
+
+    async def written(self) -> list[tuple]:
+        return [row for row in await super().written() if not row[0].startswith("0/8/")]
+
+
+@pytest.fixture
+async def stage():
+    async with scratch_schema(PG_DSN, Base.metadata, "run_history") as schema:
+        engine = create_async_engine(
+            PG_DSN,
+            connect_args={"server_settings": {"search_path": schema, "lock_timeout": "500ms"}},
+        )
+        try:
+            await assert_connected_schema(engine, schema)
+            live = _LiveStage(async_sessionmaker(engine, expire_on_commit=False))
+            await live.seed_foreign()
+            yield live
+            assert await live.foreign_rows() == live.before
+        finally:
+            await engine.dispose()
+
+
+@pytest.mark.parametrize("case", history.TAKEN_UP)
+async def test_which_ports_get_a_row(stage, case):
+    await history.taken_up(stage, case)
+
+
+async def test_a_port_a_row_names_is_left_as_it_is(stage):
+    await history.a_port_a_row_names_is_left(stage)
+
+
+@pytest.mark.parametrize("released", [False, True], ids=["active", "released"])
+@pytest.mark.parametrize("ended", [False, True], ids=["live", "ended"])
+async def test_the_row_joins_or_removes(stage, ended, released):
+    await history.the_direction(stage, ended=ended, released=released)
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["live", "ended"])
+async def test_the_retry_finishes_the_rows(stage, ended):
+    await history.the_retry_finishes_the_rows(stage, ended=ended)
+
+
+async def test_no_membership_is_written_while_the_migration_runs(stage):
+    """The ledger is read, and a write waits (here: until its lock timeout)."""
+
+    def _upgrade(session):
+        with Operations.context(MigrationContext.configure(session.connection())):
+            history.migration.upgrade()
+
+    async with stage.sessions() as migrating:
+        await migrating.run_sync(_upgrade)
+        async with stage.sessions() as other:
+            assert await other.scalar(text("SELECT count(*) FROM l2_port_assignments")) == 3
+            with pytest.raises(DBAPIError, match="lock timeout"):
+                await other.execute(text("UPDATE l2_port_assignments SET attempts = attempts"))
+        await migrating.rollback()

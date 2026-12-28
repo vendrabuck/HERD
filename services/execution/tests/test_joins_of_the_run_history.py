@@ -1,0 +1,65 @@
+"""Migration 0036 writes a membership row for each port whose join only the run history
+records (WIRE-LEDGER-23). The cases are in _run_history_rows.py, which the live-Postgres
+suite runs too."""
+
+import logging
+
+import pytest
+from app.database import Base
+from app.services.l2_membership_service import LANDED_JOIN_PENDING_REMOVAL
+from app.services.wiring_retry_service import is_retryable_failure
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
+from tests import _run_history_rows as history
+
+test_engine = create_async_engine(
+    "sqlite+aiosqlite:///:memory:",
+    echo=False,
+    connect_args={"check_same_thread": False},
+    poolclass=StaticPool,
+)
+
+
+@pytest.fixture
+async def stage():
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield history.RunHistoryStage(async_sessionmaker(test_engine, expire_on_commit=False))
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+
+
+@pytest.mark.parametrize("case", history.TAKEN_UP)
+async def test_which_ports_get_a_row(stage, case):
+    await history.taken_up(stage, case)
+
+
+async def test_a_port_a_row_names_is_left_as_it_is(stage):
+    await history.a_port_a_row_names_is_left(stage)
+
+
+@pytest.mark.parametrize("released", [False, True], ids=["active", "released"])
+@pytest.mark.parametrize("ended", [False, True], ids=["live", "ended"])
+async def test_the_row_joins_or_removes(stage, ended, released):
+    await history.the_direction(stage, ended=ended, released=released)
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["live", "ended"])
+async def test_the_retry_finishes_the_rows(stage, ended):
+    await history.the_retry_finishes_the_rows(stage, ended=ended)
+
+
+def test_both_reasons_are_ones_the_retry_drives():
+    assert history.REMOVAL == LANDED_JOIN_PENDING_REMOVAL
+    assert is_retryable_failure(history.JOIN) and is_retryable_failure(history.REMOVAL)
+
+
+async def test_the_counts_are_logged(stage, caplog):
+    await stage.seed_n1()
+    await stage.run_row("add_to_vlan")
+    await stage.run_row("add_to_vlan", port="0/1/9", vlan=77)
+    with caplog.at_level(logging.INFO):
+        await stage.migrate()
+    (line,) = [r for r in caplog.records if getattr(r, "action", "") == "l2_rows_written_from_runs"]
+    assert (line.to_join, line.to_remove, line.without_allocation) == (1, 0, 1)
