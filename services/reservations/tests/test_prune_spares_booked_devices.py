@@ -40,7 +40,7 @@ from tests._harness import override_bearer
 SVC = "app.services.reservation_service"
 Session = async_sessionmaker(engine, expire_on_commit=False)
 OWNER = uuid.uuid4()
-A, B, C, INSTANCE = (str(uuid.uuid4()) for _ in range(4))
+A, B, C, INSTANCE, CLOUD = (str(uuid.uuid4()) for _ in range(5))
 TEMPLATE = str(uuid.uuid4())
 SQL_NULL = "SQL NULL"
 
@@ -250,6 +250,36 @@ async def test_a_dynamic_instance_stays_owed_when_another_device_is_added_again(
     await _run_pending_prune_reconcile()
     assert fork.drawn == {A, B, C}
     assert await _owed(rid) == SQL_NULL
+
+
+async def test_a_dynamic_instance_added_again_is_not_in_conflict_with_its_own_reservation(
+    client, fork
+):
+    """An instance can come back until it is destroyed. Inventory names the dynamic request
+    it was made for, and that request is this reservation's own (RES-CONFLICT-9), so the
+    claim for an added device leaves the reservation itself out."""
+    rid = await _book(INSTANCE, CLOUD, dynamic=True)
+    async with Session() as db:
+        request = await db.scalar(
+            select(ReservationDynamicRequest.id).where(
+                ReservationDynamicRequest.reservation_id == rid
+            )
+        )
+
+    async def fetch(ids, *_args, **_kwargs):
+        records = [_record(str(d)) for d in ids]
+        for record in records:
+            record["topology_type"] = "CLOUD"
+            if record["id"] == INSTANCE:
+                record["request_id"] = str(request)
+        return records
+
+    fork.how = "refused"
+    with patch(f"{SVC}._fetch_devices", new=fetch):
+        await _set_devices(client, rid, CLOUD)
+        assert await _owed(rid) == [INSTANCE]
+        await _set_devices(client, rid, CLOUD, INSTANCE)
+    assert (await _held(rid), await _owed(rid)) == ({CLOUD, INSTANCE}, SQL_NULL)
 
 
 # --- An add that does not stand --------------------------------------------------------
