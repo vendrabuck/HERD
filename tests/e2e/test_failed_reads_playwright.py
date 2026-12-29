@@ -22,7 +22,13 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from playwright.sync_api import expect
 
-from .conftest import HOST_BASE_URL, log_cleanup_failure, pw_api, pw_login
+from .conftest import (
+    HOST_BASE_URL,
+    log_cleanup_failure,
+    pw_api,
+    pw_login,
+    pw_refuse_preference_writes,
+)
 
 pytestmark = pytest.mark.timeout(180)
 
@@ -99,6 +105,8 @@ def test_an_admin_gets_the_menu_back_with_retry(pw_page):
 
 def test_a_classified_reservation_reads_as_classified_while_the_list_fails(pw_page, booked):
     page = pw_page
+    # The search `_open_dialog` types must not be saved for the shared admin.
+    pw_refuse_preference_writes(page)
     url = "**/api/reservations/purpose-categories"
     page.route(url, _refuse)
     dialog = _open_dialog(page, booked)
@@ -118,6 +126,7 @@ def test_a_classified_reservation_reads_as_classified_while_the_list_fails(pw_pa
 
 def test_the_review_never_says_no_commands_when_they_could_not_be_read(pw_page, booked):
     page = pw_page
+    pw_refuse_preference_writes(page)
     now = datetime.now(timezone.utc).isoformat()
     device_id = booked["device_ids"][0]
     turn = {
