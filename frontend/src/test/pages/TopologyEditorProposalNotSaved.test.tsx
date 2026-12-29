@@ -933,7 +933,9 @@ describe("the plain editor sends nothing of a proposal under review (issue #2228
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     const heading = await screen.findByText("Topology changed");
     fireEvent.click(within(heading.closest("dialog") as HTMLElement).getByText("Reload", { selector: "button" }));
-    await waitFor(() => expect(toastDismiss.mock.calls).toEqual([[ID]]));
+    // A Save takes down its own earlier message too, under another id.
+    const leftOutDismissals = () => toastDismiss.mock.calls.filter(([id]) => id === ID);
+    await waitFor(() => expect(leftOutDismissals()).toEqual([[ID]]));
 
     toastDismiss.mockClear();
     view.unmount();

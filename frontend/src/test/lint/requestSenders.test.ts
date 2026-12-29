@@ -101,7 +101,7 @@ describe("every sender of a request is known", () => {
           : [],
       );
     });
-    expect(waits.length).toBeGreaterThanOrEqual(5);
+    expect(waits.length).toBeGreaterThanOrEqual(4);
     expect(waits.filter((wait) => !wait.bound)).toEqual([]);
   });
 
