@@ -947,6 +947,54 @@ async def test_a_write_that_lands_leaves_another_of_its_tool_unknown(tool, write
     assert [r.side_effect is not None for r in dispatcher.call_log] == [lands == 0, lands == 1]
 
 
+LOST = {
+    "no-answer": httpx.ReadTimeout,
+    "no-connection": httpx.ConnectError,
+    "500": 500,
+    "502": 502,
+    "503": 503,
+    "empty": b"",
+    "foreign": b'{"message": "hello"}',
+    "a-list": b"[]",
+    "html": b"<html></html>",
+}
+# What a write did when its own answer is lost: it landed, nobody knows, or neither.
+WRITE_DID = {
+    "no-answer": "unknown",
+    "no-connection": "nothing",
+    "500": "unknown",
+    "502": "unknown",
+    "503": "nothing",
+    **dict.fromkeys(("empty", "foreign", "a-list", "html"), "landed"),
+}
+
+
+@pytest.mark.parametrize("lost", LOST)
+@pytest.mark.parametrize("tool", CALLS)
+async def test_the_record_says_what_a_call_did_whichever_of_its_answers_is_lost(tool, lost):
+    """AI-WRITE-8, over every request of every tool: a call whose read is lost changed
+    nothing, and sent no write; one whose write's answer is lost did what can be known."""
+    usable = Peers()
+    await _call(usable, tool)
+    for request in dict.fromkeys(usable.seen):
+        answer = LOST[lost]
+        if isinstance(answer, int):
+            answer = httpx.Response(answer, text=MARKER)
+        peers = Peers(**{request: answer})
+        result, dispatcher = await _call(peers, tool)
+        (record,) = dispatcher.call_log
+        did = "landed" if record.side_effect is not None else "nothing"
+        if record.outcome_unknown:
+            assert did == "nothing", request
+            did = "unknown"
+        is_write = request in WRITES
+        assert did == (WRITE_DID[lost] if is_write else "nothing"), request
+        assert is_write or peers.writes == [], request
+        assert result["is_error"] is (record.error is not None), request
+        if is_write:
+            assert result["is_error"] is (did != "landed"), request
+
+
 async def test_a_call_still_closing_is_listed_with_the_time_it_has_taken():
     """AI-TURN-2: its own code has not run again when the turn is reported."""
     running = tools.ToolCallRecord("get_device", "", 0, started=time.monotonic() - 5)

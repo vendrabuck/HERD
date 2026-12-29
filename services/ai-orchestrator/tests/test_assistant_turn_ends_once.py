@@ -117,6 +117,8 @@ class _Turn:
 
 
 def _leaves(turn: _Turn) -> None:
+    # The shutdown knows of the turn for as long as it runs.
+    assert len(route._RUNNING) == 1
     turn.left.set()
 
 
@@ -279,6 +281,31 @@ async def test_a_turn_the_server_stops_is_ended_like_any_other(run, path, bounda
     assert names == [f"{prefix}_unexpected_error", "ai_assistant_incomplete_after_tools"]
     assert left["lines"][0][1]["error_class"] == "CancelledError"
     assert left["tokens"] == (10, 10)
+
+
+async def test_one_cancellation_of_the_stream_reaches_its_turn():
+    """The app's middleware repeats a cancellation until the request has ended; the
+    response does not count on it."""
+    begun = asyncio.Event()
+
+    async def turn():
+        begun.set()
+        await asyncio.sleep(60)
+
+    async def receive() -> dict:
+        return await asyncio.Event().wait()
+
+    async def send(_message: dict) -> None:
+        return None
+
+    task = asyncio.create_task(turn())
+    stream = route._TurnStream(task, asyncio.Queue())
+    scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
+    request = asyncio.create_task(stream(scope, receive, send))
+    await begun.wait()
+    request.cancel()
+    await asyncio.wait({request}, timeout=5)
+    assert request.cancelled() and task.cancelled()
 
 
 async def test_a_loop_that_returned_is_finished_though_the_server_stops_before_its_end(

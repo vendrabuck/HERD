@@ -21,6 +21,7 @@ from app.database import Base, engine
 from app.main import app
 from app.models.ai_usage import AIUsage
 from app.models.conversation import AssistantMessage, MessageRole
+from app.routes import reservation_assistant as route
 from app.services import conversation_repo
 from app.services.ai_client import (
     CLOSING_CALL_NUDGE,
@@ -726,11 +727,31 @@ async def test_a_turn_that_cannot_be_rolled_back_is_still_told_as_failed(
         raise RuntimeError("connection gone")
 
     monkeypatch.setattr(AsyncSession, "rollback", broken)
-    code, body = await turn(path, _Script(end=AIError(_TEXT)), _Inventory(clock))
+    code, body = await turn(path, _Script(["get_device"], end=AIError(_TEXT)), _Inventory(clock))
     assert (code, body) == (502, {"detail": "Assistant call failed"})
     assert await _messages_stored() == 0
     assert await _booked() == []
     assert any(r.getMessage().endswith("_rollback_failed") for r in caplog.records)
+
+
+@BOTH_ROUTES
+async def test_a_turn_whose_tools_cannot_be_set_up_is_told_as_failed(
+    turn,  # noqa: F811
+    clock,  # noqa: F811
+    monkeypatch,
+    caplog,
+    path,
+):
+    def broken(_self):
+        raise OSError("no certificates")
+
+    monkeypatch.setattr(route._Turn, "new_dispatcher", broken)
+    code, body = await turn(path, _Script(), _Inventory(clock))
+    assert (code, body) == (502, {"detail": "Assistant call failed"})
+    assert await _messages_stored() == 0
+    prefix = "ai_assistant" if path == "assistant" else "ai_assistant_stream"
+    own = {"reservation_id": str(RESERVATION_ID), "error_class": "OSError"}
+    assert _lines(caplog, ROUTE_LOG) == [(f"{prefix}_unexpected_error", own)]
 
 
 # --- The dispatcher's close, after the loop is over ------------------------------------

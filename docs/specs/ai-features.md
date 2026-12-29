@@ -1830,7 +1830,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   the three bounds of its shutdown together (AI-UPLOAD-29 is the third). A process that is
   killed records nothing. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_run_turn`, `_end_of`, `_TurnStream`, `drain_turns`, `TURNS_DRAIN_SECONDS`); `services/ai-orchestrator/app/services/uncancellable.py` (`uncancellable`); `services/ai-orchestrator/app/main.py` (`lifespan`); `services/ai-orchestrator/Dockerfile` (`CMD`); `docker-compose.yml` (`stop_grace_period`) \
-  Pinned by: `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_turn_the_server_stops_is_ended_like_any_other`, `test_the_shutdown_waits_for_the_turns_the_server_cancelled`, `test_the_lifespan_waits_for_the_turns_before_it_returns`); `tests/unit/test_ai_orchestrator_stop_grace.py` (`test_the_stop_grace_covers_every_bound_of_the_shutdown`)
+  Pinned by: `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_turn_the_server_stops_is_ended_like_any_other`, `test_one_cancellation_of_the_stream_reaches_its_turn`, `test_the_shutdown_waits_for_the_turns_the_server_cancelled`, `test_the_lifespan_waits_for_the_turns_before_it_returns`); `tests/unit/test_ai_orchestrator_stop_grace.py` (`test_the_stop_grace_covers_every_bound_of_the_shutdown`)
 - **AI-STREAM-1.** The streaming route does the token, provider, quota, conversation, and
   seed checks before the stream opens, so their failures are ordinary HTTP statuses. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant_stream`, `_begin_turn`) \
@@ -2327,7 +2327,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   outcome is not known: `outcome_unknown` (AI-WRITE-7). Or it changed nothing: neither.
   A call's place in the list is the order it started in. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`ToolCallRecord`, `_write_answer`, `ToolDispatcher`) \
-  Pinned by: `services/ai-orchestrator/tests/test_write_tools.py` (`test_every_write_tool_records_a_side_effect_on_success`, `test_schedule_config_apply_records_side_effect`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_an_answered_write_is_not_one_of_unknown_outcome`, `test_a_write_that_lands_leaves_another_of_its_tool_unknown`, `test_a_stored_version_whose_answer_cannot_be_read_is_reported_as_done`, `test_a_scheduled_dry_run_whose_answer_cannot_be_read_is_reported_as_done`)
+  Pinned by: `services/ai-orchestrator/tests/test_write_tools.py` (`test_every_write_tool_records_a_side_effect_on_success`, `test_schedule_config_apply_records_side_effect`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_an_answered_write_is_not_one_of_unknown_outcome`, `test_a_write_that_lands_leaves_another_of_its_tool_unknown`, `test_a_stored_version_whose_answer_cannot_be_read_is_reported_as_done`, `test_a_scheduled_dry_run_whose_answer_cannot_be_read_is_reported_as_done`, `test_the_record_says_what_a_call_did_whichever_of_its_answers_is_lost`)
 
 **Out of scope.** Who may create a config version or schedule an apply: inventory's rule,
 which admits a device `manage` grant or an active reservation of the device through

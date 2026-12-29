@@ -565,11 +565,9 @@ async def _run_turn(
 
     The deadline bounds the loop alone (issue #904): neither the close of the
     dispatcher's client nor the end is cut by it. A cancellation, which only the server's
-    shutdown sends, ends the loop like any other failure; the end itself always runs
-    through, and the cancellation is raised after it.
+    shutdown sends, ends the loop like any other failure, and never the end itself.
     """
     outcome: AssistantTurnResult | BaseException | None = None
-    stopped: asyncio.CancelledError | None = None
     try:
         async with turn.new_dispatcher() as turn.dispatcher:
             async with asyncio.timeout(settings.assistant_overall_deadline_s):
@@ -577,11 +575,8 @@ async def _run_turn(
     except (Exception, asyncio.CancelledError) as exc:
         # A loop that returned has finished, whatever is raised after it (issue #2513).
         outcome = outcome or exc
-        stopped = exc if isinstance(exc, asyncio.CancelledError) else None
     end = asyncio.ensure_future(_finish_turn(turn, outcome))
     await uncancellable(end)
-    if stopped is not None:
-        raise stopped
     return end.result()
 
 
