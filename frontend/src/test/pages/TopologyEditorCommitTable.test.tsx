@@ -592,6 +592,30 @@ describe("a Commit whose every step is answered", () => {
       owes: [],
     },
     {
+      name: "with every booked device taken off and one drawn is no empty reservation",
+      edit: () => {
+        draw("n");
+        takeOff("a", "b");
+      },
+      sends: [
+        "GET reservation",
+        "PATCH devices a b n",
+        "SAVE n",
+        "SAVED v2, naming a b n",
+        "GET reservation",
+        "PATCH devices n",
+      ],
+      owes: [],
+    },
+    {
+      name: "with a device taken off that the reservation did not hold names it, for the lines the save released",
+      start: { booked: { a: BOOKED_AT } },
+      edit: () => takeOff("b"),
+      sends: ["SAVE a", "SAVED v2, naming a b"],
+      again: ["SAVE a", "SAVED v3, naming a"],
+      owes: [],
+    },
+    {
       name: "with one taken off in an earlier visit reads the version and the reservation for it first",
       start: { draft: { ...canvasOf(["a"]), draftOfVersion: 1 } },
       sends: [
@@ -697,9 +721,21 @@ describe("a Commit that takes every step", () => {
     lab.hold[step] = new Promise((resolve) => (release = resolve));
     press(lab);
     await waitFor(() => expect(lab.arrived.at(-1)).toBe(step));
-    cleanup();
+    // The canvas is owed until its save is answered, and no longer.
+    expect(await leave(lab)).toEqual(STEPS.indexOf(step) <= STEPS.indexOf("save") ? OWED : []);
     release();
     await waitFor(() => expect(log).toEqual([...TAKES_DOWN, ...WHOLE]));
+  });
+
+  it("the message of the save has a button that closes it and no other", async () => {
+    const lab = startLab();
+    await openEditor(lab);
+    await commit(lab);
+    const message = toasts.custom.mock.calls[0][0] as (t: { id: string }) => React.ReactElement;
+    render(message({ id: "the-saved-toast" }));
+    log.length = 0;
+    fireEvent.click(screen.getByRole("button", { name: /dismiss/i }));
+    expect(log).toEqual(["take down the-saved-toast"]);
   });
 });
 
@@ -868,6 +904,12 @@ describe("the save is refused with the devices added: no device is taken off, an
       conflict: true,
     },
     {
+      name: "a port claim that also names devices opens the conflict dialog alone",
+      answer: says(409, { error: "fork_device_not_member", device_ids: ["n"], message: "Ports are claimed", conflicts: [claim] }),
+      told: [],
+      conflict: true,
+    },
+    {
       name: "a claim that is not in shape is told by its message",
       answer: says(409, { message: "Ports are claimed", conflicts: [{ ...claim, port: 7 }] }),
       told: ["ERROR Ports are claimed"],
@@ -946,6 +988,23 @@ describe("the save is refused with the devices added: no device is taken off, an
       red,
     });
   }
+
+  it("the devices it added are the canvas's: taken off again, they leave with the next save", async () => {
+    const lab = startLab();
+    await openEditor(lab);
+    draw("n");
+    lab.instead.save = says(409, "Fork is not ACTIVE");
+    await commit(lab);
+    takeOff("n");
+    await settle();
+    expect(await commit(lab)).toEqual([
+      ...TAKES_DOWN,
+      "SAVE a b a-b",
+      "SAVED v2, naming a b n",
+      "GET reservation",
+      "PATCH devices a b",
+    ]);
+  });
 
   it("with nothing changed since the last save, a save that may be stored makes the canvas owed, and another refusal does not", async () => {
     for (const [answer, owed] of [
