@@ -363,6 +363,80 @@ async def test_a_device_a_new_holder_has_is_left_to_it(inv, client, ending, hold
     assert await _owed() == set()
 
 
+@pytest.mark.parametrize("holder_status", [PROVISION, ACTIVE])
+async def test_a_release_applied_after_the_new_holders_write_is_put_right(inv, holder_status):
+    """Inventory applied a try it had not answered in time, over the new holder's RESERVED.
+    The debt is still there, so the next tick finds the device AVAILABLE with a holder."""
+    device = _add_device(inv, status="AVAILABLE")
+    await _owe(uuid.uuid4(), device)
+    await _insert(holder_status, [device])
+    await sweep()
+    assert inv.calls == [([str(device)], "RESERVED")]
+    assert inv.status(device) == "RESERVED"
+    assert await _owed() == set()
+
+
+@pytest.mark.parametrize("status", ["MAINTENANCE", "OFFLINE"])
+async def test_an_admins_status_on_a_device_with_a_holder_stands(inv, status):
+    device = _add_device(inv, status=status)
+    await _owe(uuid.uuid4(), device)
+    await _insert(ACTIVE, [device])
+    await sweep()
+    assert (inv.calls, inv.status(device)) == ([], status)
+    assert await _owed() == set()
+
+
+@pytest.mark.parametrize("applied_late", [True, False])
+async def test_a_held_device_that_cannot_be_read_stays_owed(inv, applied_late):
+    """An outage: a try got no answer, a booking has the device since, and the next try
+    cannot read it. The earlier write can still be applied, so the debt outlives this one."""
+    device = _add_device(inv)
+    rid = uuid.uuid4()
+    await _owe(rid, device)
+    await _insert(PROVISION, [device])
+    inv.down = True
+    await sweep()
+    assert await _owed() == {(rid, device)}
+    assert (await _debt(rid, device)).refusals == 0
+
+    inv.down = False
+    if applied_late:
+        inv.devices[device]["status"] = "AVAILABLE"
+    await sweep()
+    assert inv.calls == ([([str(device)], "RESERVED")] if applied_late else [])
+    assert inv.status(device) == "RESERVED"
+    assert await _owed() == set()
+
+
+async def test_a_held_device_whose_read_is_an_error_answer_counts_as_a_refused_try(
+    inv, monkeypatch
+):
+    device, rid = _add_device(inv), uuid.uuid4()
+    await _owe(rid, device)
+    await _insert(ACTIVE, [device])
+
+    async def unusable(device_ids):
+        return [svc.UpstreamBodyUnusable(svc.WRONG_FIELD) for _ in device_ids]
+
+    monkeypatch.setattr(svc, "_fetch_devices_best_effort", unusable)
+    await sweep()
+    assert inv.calls == []
+    assert (await _debt(rid, device)).refusals == 1
+
+
+async def test_a_first_try_leaves_a_held_device_that_reads_available_to_the_sweep(inv, client):
+    """The request makes one write at most; its other device is released all the same."""
+    device, other = _add_device(inv, status="AVAILABLE"), _add_device(inv)
+    rid = await _insert(ACTIVE, [device, other])
+    await _insert(ACTIVE, [device])
+    assert (await client.delete(f"/{rid}")).status_code == 204
+    assert inv.calls == [([str(other)], "AVAILABLE")]
+    assert await _owed() == {(rid, device)}
+    await sweep()
+    assert inv.calls[1:] == [([str(device)], "RESERVED")]
+    assert (inv.status(device), await _owed()) == ("RESERVED", set())
+
+
 @every_ending
 async def test_a_device_inventory_no_longer_has_is_settled_with_no_write(inv, client, ending):
     device = _add_device(inv)

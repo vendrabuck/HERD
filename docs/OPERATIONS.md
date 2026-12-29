@@ -435,7 +435,8 @@ shared again.
 
 A housekeeping step after the upgrade to the release that carries reservations revision 0028.
 From that release on, a release inventory does not take is stored and repeated
-(RES-HOLD-12), so an outage leaves no such device behind. One that an earlier release left
+(RES-HOLD-12), so an outage as a rule leaves no such device behind; section 13 of
+`docs/specs/reservations.md` has the two ways it still can. One that an earlier release left
 `RESERVED`, because inventory did not answer when its reservation ended, is not known to the
 new one and stays as it is until it is set by hand. This query only reads. Run it against the
 stack's database, as a role that reads both schemas (for example

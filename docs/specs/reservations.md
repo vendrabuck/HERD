@@ -1015,8 +1015,9 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
   `PENDING_PROVISION` or `ACTIVE` has at that moment, whichever path ended the hold and
   however long ago, and logs `release_skipped_device_held` for each. The reservation that
   owed the release counts too: one put back to `PENDING` may have been claimed again. The
-  device is settled with that: its status is the holder's, whose own end owes the release
-  anew. The check and the `AVAILABLE` write stand under the devices' advisory locks
+  debt is settled with that, since the status is the holder's, whose own end owes the
+  release anew; it stays when the device reads `AVAILABLE` or could not be read
+  (RES-HOLD-13 has why, and what follows). The check and the `AVAILABLE` write stand under the devices' advisory locks
   (RES-CONFLICT-4), in one transaction. So a create, or an edit that adds the device, has
   committed its hold before the check, or waits and writes `RESERVED` after the release has
   written. A scheduled activation claims its row with no device lock, so it waits on the
@@ -1112,8 +1113,9 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
     it commits the row by itself, then releases (section 13 has what a stop just before
     that leaves).
   - Settled, which deletes the row in the transaction of the release, when inventory has
-    taken `AVAILABLE`; when a reservation has the device by now (RES-HOLD-3); and when
-    inventory has no such device or says that it is not exclusive (RES-HOLD-5, RES-HOLD-6).
+    taken `AVAILABLE`; when a reservation has the device by now (RES-HOLD-3 has the
+    exceptions); and when inventory has no such device or says that it is not exclusive
+    (RES-HOLD-5, RES-HOLD-6). A repeated try settles in two more cases (RES-HOLD-13).
   - Kept, whatever else fails: no answer, an error answer, or the database.
   - A device owed again by the same reservation is a new debt in the same row, which a
     release that read the earlier one does not settle. \
@@ -1123,12 +1125,26 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
   a try, each at most once a tick: never-tried ones first, by when they came to be owed,
   then the one tried longest ago. The row is stamped (`tried_at`) and committed before its
   try, so a try that raises has gone to the back too.
-  - Such a try reads the device's status, which a first try does not: one that is not
-    `RESERVED` any more was set by somebody after the hold ended, and is settled with no
-    write, so an admin's `MAINTENANCE` stands, and a status set to `AVAILABLE` by hand ends
-    the debt.
+  - Such a try goes by what the device reads, where a first try sets a device no
+    reservation has `AVAILABLE` whatever it reads:
+    - `RESERVED`: released, unless a reservation has it (RES-HOLD-3).
+    - Neither `RESERVED` nor `AVAILABLE`: somebody set it after the hold ended. Settled with
+      no write, whether a reservation has it or not, so an admin's `MAINTENANCE` stands.
+    - `AVAILABLE`, and no reservation has it: settled with no write, so a status set by hand
+      ends the debt.
+    - `AVAILABLE`, and a reservation has it: set `RESERVED`, then settled. An earlier try
+      that inventory did not answer in time can have been applied after that reservation's
+      own write.
+    - Not read: released as if it read `RESERVED` when no reservation has it. When one does,
+      the debt stays: the earlier try may still be applied.
+  - It takes the locks of RES-HOLD-3 before it reads, not only before it looks for a holder.
+    So it reads what a release or a `RESERVED` of another try under way has written, and the
+    release of a reservation that ends while the sweep sets its device `RESERVED` comes last.
+  - A first try that finds a holder of a device that reads `AVAILABLE`, or that it could not
+    read, leaves the debt to the sweep, so a request makes no second write (RES-HOLD-7).
   - The step ends when nothing is left; at a try inventory does not answer (no connection,
-    or none within 10 seconds); after 20 tries it answers with an error; and it starts no
+    or no answer within 10 seconds, to the write or to the read of a device a reservation
+    has); after 20 tries it answers with an error; and it starts no
     try after 30 seconds. What it did not reach comes first on the next tick.
   - The bound, once inventory answers again and takes the device, for a debt with S refused
     ones and U unanswered ones ahead of it: it is tried no later than tick
@@ -1144,8 +1160,8 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
     try with no answer counts nothing, so an outage of any length ends none.
   - Two sweeps at once take no debt twice: each passes by a row the other, or a request, has
     locked. \
-  Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_owed_release_reconcile`, `OWED_RELEASES_SECONDS`, `OWED_RELEASES_REFUSED`, `expiration_loop`); `services/reservations/app/services/owed_release.py` (`take_next`, `count_refusal`, `MAX_REFUSALS`); `services/reservations/app/services/reservation_service.py` (`_judge_owed_devices`, `DeviceStatusWriteFailed`) \
-  Pinned by: `services/reservations/tests/test_owed_release.py` (`test_a_status_somebody_set_meanwhile_stands`, `test_the_first_try_releases_whatever_the_status_says`, `test_a_refused_device_holds_back_no_other`, `test_refused_devices_delay_another_by_at_most_ceil_s_over_the_tick_bound`, `test_a_device_with_no_answer_ends_the_tick_and_goes_to_the_back`, `test_no_try_starts_after_the_ticks_time_is_up`, `test_a_try_that_raises_has_gone_to_the_back_of_the_order`, `test_a_debt_ends_after_its_last_refusal_and_says_so`, `test_a_debt_is_tried_for_a_day_at_the_default_interval`, `test_a_debt_owed_anew_starts_its_count_again_and_keeps_its_place`, `test_the_loop_repeats_what_is_owed_on_its_next_tick`); `services/reservations/tests/test_owed_release_live_pg.py` (`test_two_sweeps_at_once_write_each_device_once`, `test_two_sweeps_at_once_count_a_refused_try_once`, `test_the_order_is_never_tried_first_then_longest_ago`)
+  Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_owed_release_reconcile`, `OWED_RELEASES_SECONDS`, `OWED_RELEASES_REFUSED`, `expiration_loop`); `services/reservations/app/services/owed_release.py` (`take_next`, `count_refusal`, `MAX_REFUSALS`); `services/reservations/app/services/reservation_service.py` (`release_owed_devices`, `_judge_owed_devices`, `_writes_owed`, `DeviceStatusWriteFailed`) \
+  Pinned by: `services/reservations/tests/test_owed_release.py` (`test_a_status_somebody_set_meanwhile_stands`, `test_a_release_applied_after_the_new_holders_write_is_put_right`, `test_an_admins_status_on_a_device_with_a_holder_stands`, `test_a_held_device_that_cannot_be_read_stays_owed`, `test_a_held_device_whose_read_is_an_error_answer_counts_as_a_refused_try`, `test_a_first_try_leaves_a_held_device_that_reads_available_to_the_sweep`, `test_the_first_try_releases_whatever_the_status_says`, `test_a_refused_device_holds_back_no_other`, `test_refused_devices_delay_another_by_at_most_ceil_s_over_the_tick_bound`, `test_a_device_with_no_answer_ends_the_tick_and_goes_to_the_back`, `test_no_try_starts_after_the_ticks_time_is_up`, `test_a_try_that_raises_has_gone_to_the_back_of_the_order`, `test_a_debt_ends_after_its_last_refusal_and_says_so`, `test_a_debt_is_tried_for_a_day_at_the_default_interval`, `test_a_debt_owed_anew_starts_its_count_again_and_keeps_its_place`, `test_the_loop_repeats_what_is_owed_on_its_next_tick`); `services/reservations/tests/test_owed_release_live_pg.py` (`test_two_sweeps_at_once_write_each_device_once`, `test_two_sweeps_at_once_count_a_refused_try_once`, `test_a_holder_that_ends_while_its_device_is_set_reserved_again_releases_it_after`, `test_two_sweeps_that_set_one_device_reserved_again_look_for_its_holder_each`, `test_a_repeated_release_reads_its_device_after_a_write_that_is_under_way`, `test_the_order_is_never_tried_first_then_longest_ago`)
 
 **Out of scope.** Wiring teardown on the hardware is execution's
 (`provisioning-and-wiring.md`).
@@ -3740,16 +3756,26 @@ than an integration test's bound.
   - a status an admin sets between a release's read of the device and its write is
     overwritten, and a first try overwrites one set at any time during the hold, since it
     does not read the status;
-  - a write inventory received and did not answer in 10 seconds may be applied after the
-    release has let go of its locks. A booking that reserves the device in between is then
-    shown `AVAILABLE` until its row changes state. The row conflict check still prevents a
-    double booking;
+  - a write inventory received and did not answer in 10 seconds may be applied at any later
+    time, when the locks are gone. An `AVAILABLE` applied after a later booking's `RESERVED`
+    shows that booking's device `AVAILABLE`. The sweep sets it `RESERVED` at its next try
+    that can read the device, since the release is still owed (RES-HOLD-13). One applied only
+    after such a try has read `RESERVED` and settled the debt is not put right: the device
+    reads `AVAILABLE` until that booking ends. The row conflict check prevents a double
+    booking in either case;
+  - a `RESERVED` applied so late, after the release that followed it, leaves the device
+    `RESERVED` with nothing owed. The query named in the next item finds it;
   - a device an admin sets `RESERVED` by hand while its release is owed is released.
 - A create, a scheduled activation, or an edit that loses its row to a cancel while it sets
   devices `RESERVED` owes the release from the moment it finds out (RES-HOLD-11). A process
-  that stops between that write and that moment, a few milliseconds, leaves the devices
-  `RESERVED` with nothing owed, since the cancel has settled its own debt. The query of
+  that stops between that write and that moment, a few milliseconds, or that cannot reach
+  its database then, leaves the devices `RESERVED` with nothing owed, since the cancel has
+  settled its own debt. The same holds of a later edit in place of the cancel. The query of
   `docs/OPERATIONS.md`, "Devices left RESERVED with no reservation", finds them.
+- An edit commits before it reserves the exclusive devices it adds. When inventory takes
+  none of its three tries, or its process stops in between, the edit stands and the device
+  reads `AVAILABLE` until the reservation ends or gives it up (RES-PATCH-10). The row
+  conflict check prevents a double booking.
 - A device that an outage before migration 0028 left `RESERVED` is not found by itself; the
   same query lists it. Comparing inventory's `RESERVED` devices with the live holders on
   every tick would find it, and was not chosen (issue #2384): it cannot tell such a device

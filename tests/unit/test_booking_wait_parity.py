@@ -138,7 +138,8 @@ CALLS = {
     "_lost_activation_race": {"_revert_flipped_devices_best_effort": 1},
     "_revert_flipped_devices_best_effort": {"_release_exclusive_devices_best_effort": 1},
     "_release_exclusive_devices_best_effort": {"release_owed_devices": 1},
-    "release_owed_devices": {"_judge_owed_devices": 1, "_update_device_statuses": 1},
+    # Its second write is of a try the sweep repeats, never of a request's.
+    "release_owed_devices": {"_judge_owed_devices": 1, "_update_device_statuses": 2},
     "_judge_owed_devices": {"_fetch_devices_best_effort": 1},
     "_create_reservation_fork_best_effort": {"_create_reservation_fork": 1, "_one_try": 1},
     "_create_reservation_fork": {"send": 1},

@@ -178,6 +178,13 @@ class _Bench:
         async with self.sessions() as s:
             return await svc.cancel_reservation(s, rid, OWNER, "t")
 
+    async def end_and_stop(self, rid, *device_ids):
+        """`rid` is cancelled in a process that stops right after the commit."""
+        async with self.ledger.sessions() as s:
+            (await s.get(Reservation, rid)).status = ReservationStatus.CANCELLED
+            await owed_release.owe(s, rid, device_ids)
+            await s.commit()
+
     def hold_back(self, status: str) -> _Gate:
         """Stop the next batch that writes `status` before inventory applies it."""
         gate = _Gate()
@@ -306,6 +313,66 @@ async def test_a_scheduled_activation_waits_for_a_release_that_is_being_written(
 
     assert (await bench.status(due), bench.inv.status(device)) == (ACTIVE, "RESERVED")
     assert await bench.owed() == set()
+
+
+async def test_a_holder_that_ends_while_its_device_is_set_reserved_again_releases_it_after(bench):
+    """An earlier try was applied after the holder's RESERVED, and the sweep puts that right.
+    It has the device lock while it writes, so the holder's own release comes last."""
+    device = bench.device(status="AVAILABLE")
+    await bench.owe(uuid.uuid4(), device)
+    holder = await bench.insert(ACTIVE, device)
+    write = bench.hold_back("RESERVED")
+    repair = bench.start("first", sweep)
+    await asyncio.wait_for(write.reached.wait(), LIMIT)
+    cancel = bench.start("second", lambda: bench.cancel(holder))
+    await bench.waits_on("second", cancel, "advisory")
+    assert await bench.status(holder) == ReservationStatus.CANCELLED
+    write.go.set()
+    await _done(repair)
+    await _done(cancel)
+    assert [status for _, status in bench.inv.calls] == ["RESERVED", "AVAILABLE"]
+    assert (bench.inv.status(device), await bench.owed()) == ("AVAILABLE", set())
+
+
+async def test_two_sweeps_that_set_one_device_reserved_again_look_for_its_holder_each(bench):
+    """Two reservations owe one device that reads AVAILABLE under a holder. The holder ends
+    while the first sweep writes: the second, which read AVAILABLE too, writes nothing."""
+    device = bench.device(status="AVAILABLE")
+    await bench.owe(uuid.uuid4(), device)
+    await bench.owe(uuid.uuid4(), device)
+    holder = await bench.insert(ACTIVE, device)
+    write = bench.hold_back("RESERVED")
+    first = bench.start("first", sweep)
+    await asyncio.wait_for(write.reached.wait(), LIMIT)
+    second = bench.start("second", sweep)
+    await bench.waits_on("second", second, "advisory")
+    await bench.end_and_stop(holder, device)
+    write.go.set()
+    await _done(first)
+    await _done(second)
+    await sweep()
+    assert [status for _, status in bench.inv.calls] == ["RESERVED", "AVAILABLE"]
+    assert (bench.inv.status(device), await bench.owed()) == ("AVAILABLE", set())
+
+
+async def test_a_repeated_release_reads_its_device_after_a_write_that_is_under_way(bench):
+    """The process of the holder stopped between its end and its first try, so its debt is a
+    sweep's too. That sweep comes while another sets the device RESERVED for the holder: read
+    before that write, the device would look free already and the debt would be settled."""
+    device = bench.device(status="AVAILABLE")
+    await bench.owe(uuid.uuid4(), device)
+    holder = await bench.insert(ACTIVE, device)
+    write = bench.hold_back("RESERVED")
+    repair = bench.start("first", sweep)
+    await asyncio.wait_for(write.reached.wait(), LIMIT)
+    await bench.end_and_stop(holder, device)
+    release = bench.start("second", sweep)
+    await bench.waits_on("second", release, "advisory")
+    write.go.set()
+    await _done(repair)
+    await _done(release)
+    assert [status for _, status in bench.inv.calls] == ["RESERVED", "AVAILABLE"]
+    assert (bench.inv.status(device), await bench.owed()) == ("AVAILABLE", set())
 
 
 async def test_an_edit_whose_connections_are_lost_while_it_reserves_still_puts_back(bench):
