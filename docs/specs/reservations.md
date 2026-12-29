@@ -1147,7 +1147,8 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
       that inventory did not answer in time can have been applied after that reservation's
       own write.
     - Not read: released as if it read `RESERVED` when no reservation has it. When one does,
-      the debt stays: the earlier try may still be applied.
+      the debt stays: the earlier try may still be applied. Without `INTERNAL_API_TOKEN` no
+      try writes, and the debt ends (RES-HOLD-8).
   - It takes the locks of RES-HOLD-3 before it reads, not only before it looks for a holder.
     So it reads what a release or a `RESERVED` of another try under way has written, and the
     release of a reservation that ends while the sweep sets its device `RESERVED` comes last.

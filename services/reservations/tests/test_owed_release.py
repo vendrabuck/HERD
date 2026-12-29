@@ -911,10 +911,16 @@ async def test_with_nothing_owed_the_sweep_asks_nothing(inv):
     assert inv.calls == []
 
 
-async def test_without_a_token_nothing_is_written_and_nothing_stays_owed(inv, client, monkeypatch):
-    """HERD then writes no status at all (RES-HOLD-8), so it has none to take back."""
+@pytest.mark.parametrize("held", [False, True])
+async def test_without_a_token_nothing_is_written_and_nothing_stays_owed(
+    inv, client, monkeypatch, held
+):
+    """HERD then writes no status at all (RES-HOLD-8), so it has none to take back, whether
+    another reservation has the device or not."""
     device = _add_device(inv)
     rid = await _insert(ACTIVE, [device])
+    if held:
+        await _insert(ACTIVE, [device])
     monkeypatch.setattr(settings, "internal_api_token", "")
     assert (await client.delete(f"/{rid}")).status_code == 204
     assert inv.calls == []

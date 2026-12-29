@@ -3494,7 +3494,9 @@ async def _judge_owed_devices(
                 failure_label(record),
                 exc_info=traceback_for(record),
             )
-            judged.unread.append(debt)
+            # Without the internal token no status is written at all, so no next try could
+            # do more and the debt ends with this one (RES-HOLD-8).
+            (judged.unread if settings.internal_api_token else judged.reserved).append(debt)
         elif not record.get("exclusive", True):
             judged.settled.append(debt)
         elif record.get("status") == "AVAILABLE":
