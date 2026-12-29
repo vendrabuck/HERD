@@ -962,7 +962,7 @@ The transitions are RES-DYN-4 to RES-DYN-9 and RES-SWEEP-6 (section 4).
   Pinned by: `services/reservations/tests/test_dynamic_requests.py` (`test_dynamic_booking_unknown_template_422_wording`, `test_dynamic_booking_non_dynamic_template_422_wording`, `test_dynamic_booking_inventory_unreachable_503_wording`); `services/reservations/tests/test_dynamic_gating.py` (`test_hidden_dynamic_template_refused_exactly_like_an_unknown_id`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_a_dynamic_booking_answers_503_for_a_template_it_cannot_use`)
 - **RES-DYN-2.** A booking carries at most 50 dynamic requests; the create form's
   `MAX_DYNAMIC_REQUESTS` mirrors the cap. \
-  Enforced in: `services/reservations/app/schemas/reservation.py` (`ReservationCreate`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`MAX_DYNAMIC_REQUESTS`) \
+  Enforced in: `services/reservations/app/schemas/reservation.py` (`ReservationCreate`); `frontend/src/lib/dynamicEntries.ts` (`MAX_DYNAMIC_REQUESTS`) \
   Pinned by: `services/reservations/tests/test_schema_bounds.py` (`test_dynamic_requests_at_cap_accepted`, `test_dynamic_requests_over_cap_rejected`); `tests/unit/test_dynamic_request_cap_parity.py` (`test_dynamic_request_cap_is_fifty_on_both_sides`)
 - **RES-DYN-3.** Listing a template N times books N instances, one row each; there is
   no dedupe. \

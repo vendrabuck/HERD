@@ -1,16 +1,8 @@
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { useTopologyStore } from "@/stores/topologyStore";
 import { UNKNOWN_TEMPLATE_LABEL, canvasRecord, canvasText, isFiniteNumber } from "@/lib/canvasValues";
+import { clampCount, MAX_DYNAMIC_REQUESTS } from "@/lib/dynamicEntries";
 import type { DynamicPlaceholderNode as DynamicPlaceholderNodeType } from "@/types/topology.types";
-
-// Mirrors the backend cap: ReservationCreate.dynamic_requests has max_length=50.
-const MAX_DYNAMIC_REQUESTS = 50;
-
-function clampCount(raw: number): number {
-  if (Number.isNaN(raw) || raw < 1) return 1;
-  if (raw > MAX_DYNAMIC_REQUESTS) return MAX_DYNAMIC_REQUESTS;
-  return Math.floor(raw);
-}
 
 // Canvas placeholder for a dynamic (hypervisor-backed) template. Dashed border
 // and purple accent in the ghost-node spirit: it stands for instances that do
