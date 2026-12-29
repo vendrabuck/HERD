@@ -98,7 +98,7 @@ def stamp_purpose_classify_requested(reservation: Reservation) -> None:
     COMPLETED, CANCELLED, or FAILED, in the SAME transaction as the status
     change. The seven sites are cancel_reservation, release_reservation, the
     provision-result failure branch (apply_provision_result), and the create
-    path's inventory-flip failure (create_reservation, issue #996) in
+    path's inventory-flip failure (_fail_create_after_its_flip, issue #996) in
     app/services/reservation_service.py, plus the auto-complete
     (_complete_expired_rows), elapsed-window failure (issue #898), and
     dynamic-timeout failure of the expiration task (app/tasks/expiration.py).

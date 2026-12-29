@@ -1,11 +1,13 @@
 """The housekeeping queries of the operations runbook are the ones a suite runs.
 
-Two steps of the runbook print queries that a suite runs on PostgreSQL from a file beside it:
-`services/reservations/tests/test_fork_device_set_live_pg.py` runs `housekeeping_queries.sql`,
+Three steps of the runbook print queries that a suite runs from a file:
+`services/reservations/tests/test_fork_device_set_live_pg.py` runs `housekeeping_queries.sql`
 and `services/execution/tests/test_allocation_held_while_removal_owed_live_pg.py` runs
-`left_definitions.sql`. A change that touches documents only runs the tests of this directory
-and not those suites, so this holds each step's queries to its file, letter for letter: a query
-is changed in both. A step ends at the next heading and prints no other code block.
+`left_definitions.sql`, each beside it, on PostgreSQL, and
+`tests/integration/test_owed_release_live.py` runs `devices_left_reserved.sql`, beside it, on a
+stack. A change that touches documents only runs the tests of this directory and not those
+suites, so this holds each step's queries to its file, letter for letter: a query is changed in
+both. A step ends at the next heading and prints no other code block.
 """
 
 import re
@@ -20,11 +22,15 @@ STEPS = {
         3,
     ),
     "VLANs that stay defined on a switch": ("services/execution/tests/left_definitions.sql", 1),
+    "Devices left RESERVED with no reservation": (
+        "tests/integration/devices_left_reserved.sql",
+        1,
+    ),
 }
 
 
 @pytest.mark.parametrize("heading", STEPS)
-def test_the_runbook_prints_the_queries_the_live_suite_runs(heading):
+def test_the_runbook_prints_the_queries_the_suites_run(heading):
     name, count = STEPS[heading]
     queries = REPO_ROOT / name
     _before, section = (REPO_ROOT / "docs/OPERATIONS.md").read_text().split(f"### {heading}\n")
