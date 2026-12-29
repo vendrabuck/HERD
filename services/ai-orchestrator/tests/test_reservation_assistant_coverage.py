@@ -317,17 +317,20 @@ async def test_persist_turn_surfaces_pending_apply_from_side_effect():
         await conversation_repo.set_seed_with_question(db, conversation=conv, question="q")
         await db.flush()
         dispatcher = SimpleNamespace(
-            call_log=[],
-            side_effects=[
-                {"kind": "noise"},
-                {
-                    "kind": "scheduled_apply",
-                    "job_id": str(job_id),
-                    "version_id": str(version_id),
-                    "device_id": str(device_id),
-                    "dry_run": True,
-                    "scheduled_for": scheduled_for,
-                },
+            call_log=[
+                ToolCallRecord("propose_config_change", "", 1, side_effect={"version_id": None}),
+                ToolCallRecord(
+                    "schedule_config_apply",
+                    "",
+                    1,
+                    side_effect={
+                        "job_id": str(job_id),
+                        "version_id": str(version_id),
+                        "device_id": str(device_id),
+                        "dry_run": True,
+                        "scheduled_for": scheduled_for,
+                    },
+                ),
             ],
         )
         pending = await _persist_turn(
@@ -359,7 +362,7 @@ async def test_persist_turn_no_side_effect_returns_none():
             turn=_turn(),
             user_id=user_id,
             question="q",
-            dispatcher=SimpleNamespace(call_log=[], side_effects=[]),
+            dispatcher=SimpleNamespace(call_log=[]),
         )
     assert pending is None
 
@@ -486,15 +489,19 @@ async def test_buffered_route_surfaces_pending_apply():
 
     class SchedulingAI:
         async def answer_reservation_question_with_tools(self, *, messages, dispatcher, **kw):
-            dispatcher.side_effects.append(
-                {
-                    "kind": "scheduled_apply",
-                    "job_id": str(job_id),
-                    "version_id": str(version_id),
-                    "device_id": str(device_id),
-                    "dry_run": True,
-                    "scheduled_for": "2026-05-19T10:00:00+00:00",
-                }
+            dispatcher.call_log.append(
+                ToolCallRecord(
+                    "schedule_config_apply",
+                    "",
+                    1,
+                    side_effect={
+                        "job_id": str(job_id),
+                        "version_id": str(version_id),
+                        "device_id": str(device_id),
+                        "dry_run": True,
+                        "scheduled_for": "2026-05-19T10:00:00+00:00",
+                    },
+                )
             )
             return _turn(answer="scheduled")
 
@@ -602,15 +609,19 @@ async def test_stream_route_done_surfaces_pending_apply():
 
     class SchedulingStreamAI:
         async def answer_reservation_question_streaming(self, *, messages, dispatcher, **kw):
-            dispatcher.side_effects.append(
-                {
-                    "kind": "scheduled_apply",
-                    "job_id": str(job_id),
-                    "version_id": str(uuid.uuid4()),
-                    "device_id": str(uuid.uuid4()),
-                    "dry_run": False,
-                    "scheduled_for": "2026-05-19T10:00:00+00:00",
-                }
+            dispatcher.call_log.append(
+                ToolCallRecord(
+                    "schedule_config_apply",
+                    "",
+                    1,
+                    side_effect={
+                        "job_id": str(job_id),
+                        "version_id": str(uuid.uuid4()),
+                        "device_id": str(uuid.uuid4()),
+                        "dry_run": False,
+                        "scheduled_for": "2026-05-19T10:00:00+00:00",
+                    },
+                )
             )
             yield AssistantDone(result=_turn(answer="scheduled"))
 

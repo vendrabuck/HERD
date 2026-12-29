@@ -73,11 +73,10 @@ class _RaiseMidStreamAI:
         usage=None,
     ):
         if self._land_write:
-            tool_calls, side_effects, done_segments = _pre_raise_write_tool_state(
+            tool_calls, done_segments = _pre_raise_write_tool_state(
                 uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
             )
             dispatcher.call_log.extend(tool_calls)
-            dispatcher.side_effects.extend(side_effects)
             segments.extend(done_segments)
         yield AssistantStatus(message="analyzing")
         yield AssistantToken(text="partial ")

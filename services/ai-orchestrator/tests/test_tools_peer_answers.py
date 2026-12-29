@@ -666,8 +666,6 @@ async def test_a_stored_version_whose_answer_cannot_be_read_is_reported_as_done(
     }
     assert dispatcher.side_effects == [
         {
-            "kind": "config_version_created",
-            "tool": "propose_config_change",
             "device_id": DEVICE,
             "version_id": None,
             "version_number": None,
@@ -697,8 +695,6 @@ async def test_a_scheduled_dry_run_whose_answer_cannot_be_read_is_reported_as_do
     (effect,) = dispatcher.side_effects
     asked_for = effect.pop("scheduled_for")
     assert effect == {
-        "kind": "scheduled_apply",
-        "tool": "schedule_config_apply",
         "job_id": None,
         "version_id": VERSION,
         "device_id": DEVICE,
@@ -840,7 +836,8 @@ async def test_an_answered_write_is_not_one_of_unknown_outcome(tool, write, stat
     peers = Peers(**bad)
     _, dispatcher = await _call(peers, tool)
     assert peers.writes == [write]
-    assert [effect["tool"] for effect in dispatcher.side_effects] == [tool] * (status == 201)
+    (record,) = dispatcher.call_log
+    assert (record.name, record.side_effect is not None) == (tool, status == 201)
     assert dispatcher.unknown_writes == []
 
 
@@ -946,8 +943,8 @@ async def test_a_write_that_lands_leaves_another_of_its_tool_unknown(tool, write
         await asyncio.gather(*calls)
     assert held_together == [tool, tool]
     assert while_other_waits == dispatcher.unknown_writes == [tool]
-    assert [effect["tool"] for effect in dispatcher.side_effects] == [tool]
     assert [r.outcome_unknown for r in dispatcher.call_log] == [lands == 1, lands == 0]
+    assert [r.side_effect is not None for r in dispatcher.call_log] == [lands == 0, lands == 1]
 
 
 async def test_a_call_still_closing_is_listed_with_the_time_it_has_taken():

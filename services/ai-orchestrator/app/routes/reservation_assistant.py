@@ -17,7 +17,6 @@ import asyncio
 import json
 import logging
 import uuid
-from collections import Counter
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -53,8 +52,6 @@ from app.services.ai_client import (
 from app.services.llm_provider import (
     Message,
     TextBlock,
-    ToolResultBlock,
-    ToolUseBlock,
     Usage,
 )
 from app.services.reservation_context import (
@@ -65,7 +62,7 @@ from app.services.reservation_context import (
     gather_reservation_seed,
     render_seed_block,
 )
-from app.services.tools import WRITE_SUBJECTS, ToolDispatcher
+from app.services.tools import ToolCallRecord, ToolDispatcher, unknown_writes_text
 
 logger = logging.getLogger(__name__)
 
@@ -102,22 +99,6 @@ RESERVATION_CONTEXT_UNAVAILABLE_DETAIL = (
 # INCOMPLETE_AFTER_TOOLS_ANSWER when a side effect landed but its iteration
 # never made it into `segments` (see _closing_incomplete_text below).
 INCOMPLETE_LANDED_ACTIONS_HEADER = "Actions that landed before the failure:"
-
-# Issue #2265 (AI-TURN-10): the second list of the closing text, one line for each entry of
-# dispatcher.unknown_writes. Fixed text around the tool's name and the section of the
-# device's page that lists what it writes (WRITE_SUBJECTS).
-INCOMPLETE_UNKNOWN_ACTIONS_HEADER = "Actions whose outcome is not known:"
-INCOMPLETE_UNKNOWN_ACTION_LINE = (
-    "- {tool}: look under {where} on the device's page before asking for it again"
-)
-
-# Fallback tool name per dispatcher.side_effects `kind`, used only when an
-# entry has no `tool` key of its own (every entry ToolDispatcher records
-# today does; this only guards a hand-built entry, e.g. in a test double).
-_SIDE_EFFECT_KIND_TOOL_NAMES = {
-    "scheduled_apply": "schedule_config_apply",
-    "config_version_created": "propose_config_change",
-}
 
 get_current_user, _require_admin = make_auth_dependencies(
     secret_key=settings.secret_key,
@@ -229,44 +210,25 @@ async def _prepare_turn(
     return conversation, messages
 
 
-def _pending_apply_from_side_effects(dispatcher: ToolDispatcher) -> PendingApply | None:
-    """Build PendingApply from the most recent scheduled_apply side effect, if
-    any. Shared by the normal persistence path (_persist_turn) and the
-    incomplete-turn path (_finalize_incomplete_turn, issue #871) so both read
-    dispatcher.side_effects the same way.
+def _pending_apply(calls: list[ToolCallRecord]) -> PendingApply | None:
+    """The dry run the page opens its confirmation dialog for: the job of the turn's last
+    schedule_config_apply call that scheduled one, by the order the calls started (issue
+    #2470: calls of one reply run together, and are answered in any order).
 
-    None too when the most recent job's id is not known, because inventory stored the
-    job and its answer could not be read (issue #2249): the dialog polls the job by its
-    id, and an earlier job of the turn is not the one just scheduled. For the same reason
-    None when a later schedule call's outcome is not known (issue #2265).
+    None when that call is one whose outcome is not known (issue #2265), and when its
+    job's id could not be read (issue #2249): the dialog polls the job by its id, and an
+    earlier job of the turn is not the one just asked for. A call that scheduled nothing
+    is passed over.
     """
-    if _last_schedule_is_unknown(dispatcher):
-        return None
-    for entry in reversed(dispatcher.side_effects):
-        if entry.get("kind") == "scheduled_apply":
-            if entry["job_id"] is None:
-                return None
-            return PendingApply(
-                job_id=entry["job_id"],
-                version_id=entry["version_id"],
-                device_id=entry["device_id"],
-                dry_run=entry["dry_run"],
-                scheduled_for=entry["scheduled_for"],
-            )
+    for call in reversed(calls):
+        if call.name != "schedule_config_apply":
+            continue
+        if call.outcome_unknown:
+            return None
+        if call.side_effect is not None:
+            job = call.side_effect
+            return PendingApply(**job) if job["job_id"] is not None else None
     return None
-
-
-def _last_schedule_is_unknown(dispatcher: ToolDispatcher) -> bool:
-    """Whether the turn's last schedule_config_apply call that scheduled a job, or may
-    have, is one whose outcome is not known, by the order the calls started. A call that
-    failed scheduled nothing and is passed over."""
-    for record in reversed(dispatcher.call_log):
-        if record.name == "schedule_config_apply":
-            if record.outcome_unknown:
-                return True
-            if record.error is None:
-                return False
-    return False
 
 
 def _tool_call_summaries(call_log) -> list[ToolCallSummary]:
@@ -282,66 +244,27 @@ def _tool_call_summaries(call_log) -> list[ToolCallSummary]:
 
 
 def _closing_incomplete_text(*, segments: list[TurnSegment], dispatcher: ToolDispatcher) -> str:
-    """The closing assistant text for an incomplete turn (issue #871 review
-    follow-up: the mid-dispatch cancellation gap).
+    """The closing assistant text for an incomplete turn (issue #871).
 
-    Ordinarily this is just INCOMPLETE_AFTER_TOOLS_ANSWER: the normal case is
-    that every side effect's iteration fully completed and was appended to
-    `segments` before the LATER failure struck. But `asyncio.gather` over a
-    multi-tool dispatch (see ToolDispatcher.dispatch's docstring) can be
-    cancelled after one sibling call already landed its side effect and
-    before a concurrent sibling finishes: that whole iteration then never
-    reaches segments.append, so the persisted history holds no tool_use for a
-    write that genuinely happened. Detect that gap by matching each
-    dispatcher.side_effects entry against a tool_use block of the same name
-    recorded in `segments` (a plain per-name count match, since side_effects
-    carries no iteration index to compare against; a tool_use block whose
-    tool_result is an error landed nothing and is not counted, issue #906);
-    any side effect left unmatched is named explicitly in an appended,
-    deterministic list, so the closing message is never a dangling reference
-    to nothing.
+    A write that landed is named only when its iteration is not stored. A reply's calls
+    run together, and the turn's end can cancel one after another landed; that whole
+    iteration then never reaches `segments`, so nothing else in the stored history tells
+    of the write. The stored iterations hold a result for each of their calls, and the
+    calls are recorded in the order they started, so the calls of a cut iteration are the
+    records after those.
 
-    A second list names every write whose outcome is not known
-    (dispatcher.unknown_writes, issue #2265), stored iteration or not: a stored
-    one holds the warning only in a tool result, which the person does not read
-    as the answer.
+    Every write whose outcome is not known is named (AI-TURN-10), stored iteration or
+    not: a stored one holds the warning only in a tool result, which the person does not
+    read as the answer.
     """
-    # Only a tool_use whose paired tool_result succeeded can have recorded a
-    # side effect; an errored call (refused, 403/409/422) landed nothing, so
-    # counting it would make a later landed call of the same tool look
-    # recorded (issue #906).
-    errored_ids = {
-        block.tool_use_id
-        for segment in segments
-        for block in segment.tool_result_blocks
-        if isinstance(block, ToolResultBlock) and block.is_error
-    }
-    recorded_names: Counter[str] = Counter(
-        block.name
-        for segment in segments
-        for block in segment.assistant_blocks
-        if isinstance(block, ToolUseBlock) and block.id not in errored_ids
-    )
-    unrecorded: list[str] = []
-    for entry in dispatcher.side_effects:
-        name = entry.get("tool") or _SIDE_EFFECT_KIND_TOOL_NAMES.get(
-            entry.get("kind"), entry.get("kind") or "a tool"
-        )
-        if recorded_names[name] > 0:
-            recorded_names[name] -= 1
-        else:
-            unrecorded.append(name)
-
+    stored = sum(len(segment.tool_result_blocks) for segment in segments)
+    cut = dispatcher.call_log[stored:]
+    landed = [f"- {call.name}" for call in cut if call.side_effect is not None]
     parts = [INCOMPLETE_AFTER_TOOLS_ANSWER]
-    if unrecorded:
-        landed_lines = [f"- {name}" for name in unrecorded]
-        parts.append("\n".join([INCOMPLETE_LANDED_ACTIONS_HEADER, *landed_lines]))
+    if landed:
+        parts.append("\n".join([INCOMPLETE_LANDED_ACTIONS_HEADER, *landed]))
     if dispatcher.unknown_writes:
-        unknown_lines = [
-            INCOMPLETE_UNKNOWN_ACTION_LINE.format(tool=name, where=WRITE_SUBJECTS[name][1])
-            for name in dispatcher.unknown_writes
-        ]
-        parts.append("\n".join([INCOMPLETE_UNKNOWN_ACTIONS_HEADER, *unknown_lines]))
+        parts.append(unknown_writes_text(dispatcher.unknown_writes))
     return "\n\n".join(parts)
 
 
@@ -371,7 +294,7 @@ async def _persist_turn(
 
     await usage_repo.record_usage(db, user_id, turn.usage, fallback_text=question + turn.answer)
 
-    return _pending_apply_from_side_effects(dispatcher)
+    return _pending_apply(dispatcher.call_log)
 
 
 async def _finalize_incomplete_turn(
@@ -455,7 +378,7 @@ async def _finalize_incomplete_turn(
         # is no way to tell it happened without a text/tool_use block for it.
         tool_iterations=len(segments),
         conversation_id=str(conversation.id),
-        pending_apply=_pending_apply_from_side_effects(dispatcher),
+        pending_apply=_pending_apply(dispatcher.call_log),
         incomplete=reason,
     )
 

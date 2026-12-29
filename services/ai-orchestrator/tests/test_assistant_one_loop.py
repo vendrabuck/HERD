@@ -48,7 +48,7 @@ from app.services.llm_provider import (
     ToolUseBlock,
     Usage,
 )
-from app.services.tools import ToolDispatcher, get_active_tool_definitions
+from app.services.tools import ToolCallRecord, ToolDispatcher, get_active_tool_definitions
 from herd_common.logging import RESERVED_LOG_RECORD_ATTRS
 from pydantic import ValidationError
 from sqlalchemy import select
@@ -119,10 +119,14 @@ class _Streaming(_Provider):
             yield StreamDone(response=reply)
 
 
-class _Dispatcher:
+class _Dispatcher(ToolDispatcher):
     """Answers each call with its own number; an odd one is an error."""
 
+    def __init__(self) -> None:
+        super().__init__(token="t", reservation_id=RESERVATION_ID)
+
     async def dispatch(self, name: str, args: dict) -> dict:
+        self.call_log.append(ToolCallRecord(name, "", 1))
         return {"content": f"result {args['n']}", "is_error": args["n"] % 2 == 1}
 
 

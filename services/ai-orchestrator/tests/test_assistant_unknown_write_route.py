@@ -54,7 +54,16 @@ from tests.test_assistant_deep_tool_input_route import (
     _use,
 )
 from tests.test_assistant_loop_ending_tool_call_route import anthropic_unpaired, openai_unpaired
-from tests.test_tools_peer_answers import CALLS, DEVICE, JOB, MARKER, WRITES, Peers, _read_of
+from tests.test_tools_peer_answers import (
+    CALLS,
+    DEVICE,
+    JOB,
+    JOB_ROW,
+    MARKER,
+    WRITES,
+    Peers,
+    _read_of,
+)
 
 ANSWER = "Noted."
 CREATE, SCHEDULE = "propose_config_change", "schedule_config_apply"
@@ -86,6 +95,7 @@ WRITE_CUT_OFF = {
     ),
 }
 DEADLINE = "deadline"
+SILENT = "silent"
 HANG = "hang"
 
 
@@ -164,7 +174,8 @@ class _Inventory(Peers):
 
 class _Script:
     """Answers each of `steps`, the tools of one reply, then `end`: an exception to raise,
-    DEADLINE for a call that waits until the deadline passes, or None to answer."""
+    DEADLINE for a call that waits until the deadline passes, SILENT for a reply that holds
+    nothing, or None to answer."""
 
     def __init__(self, *steps: list[str], end=None, clock: _Clock | None = None) -> None:
         self.steps = steps
@@ -184,6 +195,8 @@ class _Script:
         if self.end == DEADLINE:
             self.clock.run_out()
             await asyncio.Event().wait()
+        if self.end == SILENT:
+            return ProviderResponse([], "end_turn", Usage(5, 5), "scripted")
         if self.end is not None:
             raise self.end
         return ProviderResponse([TextBlock(text=ANSWER)], "end_turn", Usage(5, 5), "scripted")
@@ -474,6 +487,93 @@ async def test_a_later_job_that_lands_beside_a_cancelled_one_opens_the_dialog(tu
     assert code == 200, body
     assert _calls(body) == [(SCHEDULE, WRITE_CUT_OFF[SCHEDULE]), (SCHEDULE, None)]
     assert body["pending_apply"]["job_id"] == JOB
+
+
+@BOTH_ROUTES
+@pytest.mark.parametrize("order", [[0, 1], [1, 0]], ids=["in-order", "the-first-last"])
+@pytest.mark.parametrize("end", [RuntimeError("later"), None], ids=["fails", "finishes"])
+@pytest.mark.parametrize("last_read", [True, False], ids=["read", "id-not-read"])
+async def test_of_two_jobs_of_one_reply_the_dialog_is_for_the_one_asked_for_last(
+    turn, clock, path, order, end, last_read
+):
+    """AI-TURN-3, issue #2470: whichever inventory answers last. An answer without the
+    last job's id opens none."""
+    jobs = [str(uuid.uuid4()), str(uuid.uuid4())]
+    answered = [asyncio.Event(), asyncio.Event()]
+    peers = _Inventory(clock)
+
+    async def schedule(n: int) -> httpx.Response:
+        if order.index(n) == 1:
+            await answered[order[0]].wait()
+        answered[n].set()
+        body = {**JOB_ROW, "id": jobs[n]}
+        if n == 1 and not last_read:
+            del body["id"]
+        return httpx.Response(201, json=body)
+
+    def handler(request: httpx.Request):
+        if _read_of(request) != "schedule":
+            return peers(request)
+        peers.seen.append("schedule")
+        return schedule(peers.seen.count("schedule") - 1)
+
+    code, body = await turn(path, _Script([SCHEDULE, SCHEDULE], end=end), handler)
+    assert code == 200, body
+    pending = body["pending_apply"]
+    assert (pending and pending["job_id"]) == (jobs[1] if last_read else None)
+
+
+@BOTH_ROUTES
+@BOTH_WRITES
+@pytest.mark.parametrize("status", [422, 403])
+async def test_a_write_that_lands_after_a_refused_one_is_named_when_its_iteration_is_cut(
+    turn, clock, path, tool, status
+):
+    """AI-TURN-7, issue #2469: a refusal the tool hands the model as a result, not as an
+    error (a 422 of propose_config_change), is no landed write either."""
+    refusal = httpx.Response(status, json={"detail": "no"})
+    peers = _Inventory(clock, ports=[HANG], **{WRITE_OF[tool]: [refusal, None]})
+    code, body = await turn(path, _Script([tool], [tool, "get_device_ports"]), peers)
+    assert code == 200, body
+    text = f"{INCOMPLETE_AFTER_TOOLS_ANSWER}\n\nActions that landed before the failure:\n- {tool}"
+    await _assert_kept(turn, path, body, text, "timeout")
+    assert peers.writes == [WRITE_OF[tool]] * 2
+
+
+@BOTH_ROUTES
+@pytest.mark.parametrize(
+    "tools,answers,named",
+    [
+        ([CREATE], [httpx.ReadTimeout], [CREATE]),
+        ([SCHEDULE], [httpx.ReadTimeout], [SCHEDULE]),
+        ([CREATE, "get_device", SCHEDULE], [500, 500], [CREATE, SCHEDULE]),
+        ([CREATE, CREATE], [None, httpx.ReadTimeout], [CREATE]),
+        ([CREATE], [None], []),
+        ([SCHEDULE], [403], []),
+        (["get_device"], [], []),
+    ],
+    ids=["version", "dry-run", "both", "one-of-two", "landed", "refused", "a-read"],
+)
+async def test_a_turn_that_ends_without_a_word_names_its_writes_of_unknown_outcome(
+    turn, clock, path, tools, answers, named
+):
+    """AI-LOOP-5, issue #2468: it does not invite the person to ask again for a write that
+    may be done. With no such write the sentence is the one it was."""
+    answers = [
+        httpx.Response(a, json={"detail": "no"}) if isinstance(a, int) else a for a in answers
+    ]
+    plan: dict[str, list] = {}
+    for tool in (t for t in tools if t in WRITE_OF):
+        plan.setdefault(WRITE_OF[tool], []).append(answers.pop(0))
+    code, body = await turn(path, _Script(tools, end=SILENT), _Inventory(clock, **plan))
+    sentence = "I ran the steps above but did not produce a summary. Check the tool results for "
+    text = f"{sentence}what was done, or ask me again."
+    if named:
+        lines = ["Actions whose outcome is not known:", *(UNKNOWN_LINE[tool] for tool in named)]
+        text = "\n".join([f"{sentence}what was done.", "", *lines])
+    assert (code, body["answer"], body["incomplete"]) == (200, text, None)
+    stored = await _stored(body["conversation_id"])
+    assert stored[-1] == (MessageRole.ASSISTANT, [{"type": "text", "text": text}])
 
 
 @BOTH_ROUTES

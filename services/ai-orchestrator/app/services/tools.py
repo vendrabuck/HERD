@@ -194,6 +194,11 @@ WRITE_SUBJECTS = {
     ),
     "schedule_config_apply": ("the dry run was scheduled", "Scheduled applies"),
 }
+# What a person is told of the writes whose outcome is not known (issue #2265, AI-TURN-10):
+# one line a call, fixed text around the tool's name and the section of the device's page
+# that lists what it writes.
+UNKNOWN_WRITES_HEADER = "Actions whose outcome is not known:"
+UNKNOWN_WRITE_LINE = "- {tool}: look under {where} on the device's page before asking for it again"
 # What stands in for the text of a refusal that cannot be read (AI-WRITE-6).
 REFUSAL_UNREADABLE_TEXT = (
     "inventory refused this (HTTP {status}) and its reason could not be read ({reason})"
@@ -218,9 +223,13 @@ class ToolCallRecord:
     error: str | None = None
     # When the call started, by time.monotonic, while it runs; None once it has ended.
     started: float | None = None
-    # A write whose request was sent, or may have been sent, and whose outcome is not known
-    # (AI-WRITE-7). Only _write_answer sets it.
+    # What the call did to inventory (AI-WRITE-9). Only _write_answer sets the two, and
+    # never both. `outcome_unknown`: a write whose request was sent, or may have been sent,
+    # and whose outcome is not known (AI-WRITE-7). `side_effect`: what a write that inventory
+    # took left there, its ids None where the answer could not be read. A call with
+    # neither changed nothing: a read, or a write that was refused or never sent.
     outcome_unknown: bool = False
+    side_effect: dict[str, Any] | None = None
 
 
 # --- Tool definitions in Anthropic tool-use format ---
@@ -1041,11 +1050,6 @@ class ToolDispatcher:
         self._reservation_device_ids: frozenset[uuid.UUID] | None = None
         self._device_scope_lock = asyncio.Lock()
         self.call_log: list[ToolCallRecord] = []
-        # Side-effects produced by write tools (e.g. scheduled dry-run apply).
-        # The route handler reads the most recent scheduled_apply entry and
-        # surfaces it as `pending_apply` on the response so the frontend can
-        # render the confirmation modal.
-        self.side_effects: list[dict[str, Any]] = []
 
     async def aclose(self) -> None:
         if self._owned_client:
@@ -1064,9 +1068,13 @@ class ToolDispatcher:
     @property
     def unknown_writes(self) -> list[str]:
         """The tool of each write whose outcome is not known (issue #2265, AI-WRITE-7), one
-        name a call, in the order the calls started. None of these calls is in
-        side_effects. The route keeps a failed turn for either."""
+        name a call, in the order the calls started."""
         return [record.name for record in self.call_log if record.outcome_unknown]
+
+    @property
+    def side_effects(self) -> list[dict[str, Any]]:
+        """What each write that landed left in inventory, in the order the calls started."""
+        return [record.side_effect for record in self.call_log if record.side_effect is not None]
 
     @property
     def _auth_headers(self) -> dict[str, str]:
@@ -1108,12 +1116,10 @@ class ToolDispatcher:
         not known), and re-raises out of dispatch() and out of the gather, which
         does not wait for a sibling still closing its connection: the caller's
         per-iteration bookkeeping after that gather call (appending a TurnSegment)
-        never runs, even though a call that landed before the cancellation (its side
-        effect already recorded) is real. A write whose POST was in flight stays in
-        unknown_writes: its record was marked before the POST was awaited. See
-        ai_client.py's _dispatch_calls and
-        reservation_assistant.py's _finalize_incomplete_turn for how the route
-        surfaces that gap rather than silently losing it.
+        never runs, even though a call that landed before the cancellation is real. Its
+        record says so, and a write whose POST was in flight stays marked as one of
+        unknown outcome: the record, never the stored iteration, is what the route's
+        _closing_incomplete_text reads.
         """
         started = time.monotonic()
         error: str | None = None
@@ -1842,6 +1848,7 @@ class ToolDispatcher:
                 headers=self._auth_headers,
             ),
             record,
+            effect={"device_id": str(device_id), "version_id": None, "version_number": None},
         )
         if resp.status_code == 403:
             raise ToolError(
@@ -1863,23 +1870,10 @@ class ToolDispatcher:
             ):
                 raise UpstreamBodyUnusable(WRONG_FIELD)
             version_id, version_number = body["id"], body["version_number"]
+            record.side_effect.update(version_id=version_id, version_number=version_number)
         except UpstreamBodyUnusable as exc:
             _log_unread_answer("created_config_version", exc, resp.status_code)
             unread = exc.reason
-        # Record the durable write before returning (issue #903) so a later
-        # timeout or provider failure in the same turn persists the turn
-        # (issue #871) instead of rolling back a config version that exists.
-        # Kind is deliberately not "scheduled_apply": it must not set
-        # pending_apply.
-        self.side_effects.append(
-            {
-                "kind": "config_version_created",
-                "tool": "propose_config_change",
-                "device_id": str(device_id),
-                "version_id": version_id,
-                "version_number": version_number,
-            }
-        )
         result = {
             "validation": "ok",
             "version_id": version_id,
@@ -1923,6 +1917,13 @@ class ToolDispatcher:
             self._http,
             self._http.build_request("POST", url, json=body, headers=self._auth_headers),
             record,
+            effect={
+                "job_id": None,
+                "version_id": str(version_id),
+                "device_id": str(device_id),
+                "dry_run": dry_run,
+                "scheduled_for": scheduled_for,
+            },
         )
         if resp.status_code in (403, 409, 422):
             # A 409 driver_cannot_configure detail (issue #839) is a structured
@@ -1961,26 +1962,9 @@ class ToolDispatcher:
             # The note is for a job whose id is not known; the dialog opens by the id.
             unread = exc.reason if job_id is None else None
 
-        # Record the side effect for the route handler to surface as
-        # `pending_apply` on the response. The frontend uses this to render
-        # the confirm-or-cancel modal. `tool` names the dispatched tool
-        # verbatim (issue #871 review follow-up): the route uses it to name a
-        # landed side effect in the closing message if the mid-dispatch
-        # cancellation gap (see ToolDispatcher.dispatch's docstring, and
-        # the gather call of ai_client.py's _dispatch_calls) meant this
-        # iteration was never persisted. A `job_id` of None (the answer could not
-        # be read) makes `pending_apply` null: the modal polls the job by its id.
-        self.side_effects.append(
-            {
-                "kind": "scheduled_apply",
-                "tool": "schedule_config_apply",
-                "job_id": job_id,
-                "version_id": str(version_id),
-                "device_id": str(device_id),
-                "dry_run": dry_run,
-                "scheduled_for": scheduled_for,
-            }
-        )
+        # What the route builds `pending_apply` from: the page's dialog polls the job by its
+        # id, so a job whose id could not be read opens none.
+        record.side_effect.update(job_id=job_id, dry_run=dry_run, scheduled_for=scheduled_for)
         if unread is not None:
             result |= {"answer_unreadable": unread, "note": DRY_RUN_SCHEDULED_UNREAD_NOTE}
         return result
@@ -2127,6 +2111,12 @@ _HERD_RUN_USERS = {
 }
 
 
+def unknown_writes_text(tool_names: list[str]) -> str:
+    """What a person is told of these calls, whose outcome is not known (AI-TURN-10)."""
+    lines = [UNKNOWN_WRITE_LINE.format(tool=n, where=WRITE_SUBJECTS[n][1]) for n in tool_names]
+    return "\n".join([UNKNOWN_WRITES_HEADER, *lines])
+
+
 def _write_outcome_unknown(tool_name: str, cause: str) -> str:
     """WRITE_OUTCOME_UNKNOWN_ERROR for one write tool; `cause` is a status or a class."""
     what, where = WRITE_SUBJECTS[tool_name]
@@ -2134,7 +2124,11 @@ def _write_outcome_unknown(tool_name: str, cause: str) -> str:
 
 
 async def _write_answer(
-    client: httpx.AsyncClient, request: httpx.Request, record: ToolCallRecord
+    client: httpx.AsyncClient,
+    request: httpx.Request,
+    record: ToolCallRecord,
+    *,
+    effect: dict[str, Any],
 ) -> httpx.Response:
     """Inventory's answer to a write tool's one write, `request`, which its caller has
     already built: a payload or a URL no request can be made of raises before this.
@@ -2151,7 +2145,11 @@ async def _write_answer(
     without anything having to run after the failure. A call the turn's deadline cancels
     in flight is the case that needs this: the client closes its connection first, and by
     the time the cancellation comes out of the await here the route may already have read
-    the record."""
+    the record.
+
+    A 2xx means that inventory took the write, whatever its body, so `effect`, what is
+    known of the write before its answer is read, goes on the record here, before any of
+    the caller's code runs."""
     record.outcome_unknown = True
     record.error = _write_outcome_unknown(record.name, WRITE_CUT_OFF_CAUSE)
     try:
@@ -2164,9 +2162,10 @@ async def _write_answer(
         raise ToolError(_write_outcome_unknown(record.name, type(exc).__name__)) from exc
     if resp.status_code >= 500 and resp.status_code != 503:
         raise ToolError(_write_outcome_unknown(record.name, f"HTTP {resp.status_code}"))
-    # Known from here on. No await stands between this and the side effect the caller
-    # records for a 2xx, so a cancellation never finds the call as neither.
+    # Known from here on.
     record.outcome_unknown = False
+    if resp.is_success:
+        record.side_effect = effect
     return resp
 
 
