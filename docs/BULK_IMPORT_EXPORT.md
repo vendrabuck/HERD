@@ -129,13 +129,14 @@ Every import returns a `BulkImportReport`:
   importer, which all report `update` on an identity match (the topology
   importer treats a re-import that changes nothing as a no-op update rather than a
   `skip`).
-- `reject`: the row failed validation or reference resolution. The `reason`
-  explains why. A reject never aborts the batch; every other row is still
-  processed. The one thing that stops a topology import partway is a HERD service it
-  needs for a row not answering: the request then answers 503 with no report, and the
-  rows before that one stay written (a dry run writes none), so run the import again.
-  Import is per-row transactional: a rejected row is rolled back and
-  leaves no partial write. In a JSON import, an item that is not an object is
+- `reject`: no change was saved for this row. The `reason` explains why.
+  The import continues after a rejection. Each row commits on its
+  own except in a topology CSV, where records with exactly the same name commit
+  together. If one is rejected, none of that name's changes are saved. Other
+  names can still be imported. If a service needed to judge a topology stops
+  answering, the request returns 503 with no report. The group in progress
+  rolls back. Earlier commits stand, so run the import again. A dry run writes
+  nothing. In a JSON import, an item that is not an object is
   rejected with `row is not an object`, and one whose `name` is not a string with
   `name: must be a string`. A topology row whose `id` is present and not a UUID is
   rejected with `id: must be a topology id as an export writes it; without one, the row is
@@ -389,13 +390,18 @@ from, or none:
 | has no id | none with the name | creates it |
 | would create a topology | none with the name, but one with the name less the spaces at its ends | rejected: correct the name |
 
-And within one file, two rows with one id are both rejected, and so is a row with no id
-whose name another row has. In a CSV, a row with an id is rejected too when other lines of
-its name have no id, or one that is not a topology id: they may be lines of its topology,
-which would be written without them. Every rejection shows in the dry run, with its
-reason, and writes nothing. The name is taken exactly as the file writes it, spaces and
-upper and lower case included, and a created topology keeps it so. An import never renames
-a topology: rename it on its page.
+Within one file, two rows with one id are both rejected, as is a row with no id
+whose name another row has. In a CSV, a wrong or missing id can split one topology
+into several records. If any record is rejected, the importer keeps no changes for
+that exact name, even when the other lines have valid ids. A new topology keeps
+the name as written, including spaces and letter case. Each rejection appears in
+the dry run with its reason. An unchanged record that needs no write can still
+report `update`.
+
+For example, if you and another user each own a topology named `Lab`, the other
+user's lines can block your changes. Correct any mistakes in the rejected lines or
+remove those that belong to the other topology, then import again. To rename a
+topology, use its page.
 
 What this means for the usual files:
 
@@ -413,7 +419,8 @@ What this means for the usual files:
   registered again; when none has, the row is rejected.) With
   an older export, a topology that you may update and that was edited since gets what the
   file holds, with a new version; one renamed since is rejected; and one deleted since is
-  created again and is yours, unless another topology has its name now.
+  created again and is yours, unless another topology has its name now. In a CSV,
+  a rejection still prevents changes to any other record with that exact name.
 - **A file from another HERD** carries ids this one does not have. Each of its topologies
   is created, those that share a name too, and importing the file a second time rejects
   every row instead of overwriting or duplicating. To update the topologies here from it,

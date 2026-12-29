@@ -23,18 +23,24 @@ importer with a dry run should use this helper rather than its own copy.
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+
+
+async def savepoint_connection(db: AsyncSession) -> AsyncConnection:
+    """Ensure releasing a savepoint cannot commit the outer transaction on SQLite."""
+    conn = await db.connection()
+    if conn.dialect.name == "sqlite":
+        raw = await conn.get_raw_connection()
+        if not raw.driver_connection.in_transaction:
+            await conn.exec_driver_sql("BEGIN")
+    return conn
 
 
 @asynccontextmanager
 async def rehearsal_session(db: AsyncSession) -> AsyncIterator[AsyncSession]:
     """Yield a session joined to `db`'s connection whose commits are savepoint
     releases; the outer transaction is always rolled back on exit."""
-    conn = await db.connection()
-    if conn.dialect.name == "sqlite":
-        raw = await conn.get_raw_connection()
-        if not raw.driver_connection.in_transaction:
-            await conn.exec_driver_sql("BEGIN")
+    conn = await savepoint_connection(db)
     rehearsal = AsyncSession(
         bind=conn, join_transaction_mode="create_savepoint", expire_on_commit=False
     )
