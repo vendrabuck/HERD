@@ -1442,6 +1442,13 @@ describe("CreateReservationModal beforeCreate: the caller's check before a booki
     expect(toastSuccess).toHaveBeenCalledTimes(1);
   });
 
+  it("names revision 0, of a topology nobody has saved", async () => {
+    const { sent, onClose, create } = openWithCheck(vi.fn().mockResolvedValue(0));
+    fireEvent.click(create);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(sent.map((body) => body.topology_revision)).toEqual([0]);
+  });
+
   it("sends no second booking when the check then answers null", async () => {
     const check = vi.fn().mockResolvedValueOnce(5).mockResolvedValueOnce(null);
     const { sent, onClose, create } = openWithCheck(check, CHANGED);

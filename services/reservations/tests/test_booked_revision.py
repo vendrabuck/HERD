@@ -190,9 +190,12 @@ async def test_a_changed_topology_is_said_to_be_changed_whatever_its_canvas_hold
     assert await _nothing_written()
 
 
-async def test_a_topology_that_is_gone_is_refused_only_when_a_revision_was_named(network, client):
+@pytest.mark.parametrize("seen", [0, SEEN])
+async def test_a_topology_that_is_gone_is_refused_only_when_a_revision_was_named(
+    network, client, seen
+):
     _cabling_answers(network, 404, {"detail": "Topology not found"})
-    named = await _book(client, topology_revision=SEEN)
+    named = await _book(client, topology_revision=seen)
     assert named.status_code == 409
     assert named.json() == {"detail": GONE}
     assert await _nothing_written()
