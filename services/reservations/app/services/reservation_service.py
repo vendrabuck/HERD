@@ -3648,6 +3648,66 @@ async def _lost_activation_race(
     return reservation
 
 
+async def _fail_create_after_its_flip(
+    db: AsyncSession,
+    reservation: Reservation,
+    tried: list[uuid.UUID],
+    user_id: uuid.UUID,
+    exc: Exception,
+) -> bool:
+    """End a create whose exclusive devices inventory did not set RESERVED: the row lands
+    FAILED with its event, and `tried` is released. False, with nothing done, when a
+    cancel took the row first.
+
+    `tried` is what the create may have reserved (RES-HOLD-11): the whole batch when an
+    attempt's outcome is unknown (a timeout after inventory committed may have reserved
+    every device), nothing when every attempt was refused with a 4xx or never reached
+    inventory. Releasing devices no attempt wrote could free a device another booking took
+    since, or overwrite a status an admin set, so a known refusal releases nothing.
+    """
+    # Compare-and-swap out of PENDING_PROVISION (issue #899): the flip window is seconds
+    # long, and a cancel committed inside it owns the row.
+    if not await _claim_provision_transition(
+        db, reservation.id, ReservationStatus.FAILED, ended_at=datetime.now(timezone.utc)
+    ):
+        return False
+    await db.refresh(reservation)
+    # A terminal-transition site (ADR 0013 point 8): mark the row eligible for background
+    # purpose classification in the same transaction as the FAILED write (issue #996).
+    stamp_purpose_classify_requested(reservation)
+    # Stage reservation.failed in the same transaction that lands the row in FAILED
+    # (issue #21), so the event exists iff the failure committed. This is the
+    # webhook/notification signal that provisioning gave up (issue #33 lists
+    # reservation.failed among the delivered events).
+    await enqueue_event(
+        db,
+        OutboxEvent,
+        "herd.reservations.failed",
+        _reservation_failed_event(reservation),
+    )
+    await db.commit()
+    await db.refresh(reservation)
+    # A FAILED row holds nothing (RES-HOLD-1), so devices left RESERVED would be orphaned
+    # and unbookable (issues #996, #1351). One attempt, failure logged.
+    await _revert_flipped_devices_best_effort(
+        reservation.id,
+        tried,
+        db=db,
+        log_action="reservation_provision_revert_failed",
+    )
+    logger.error(
+        "Reservation provisioning failed: %s",
+        reservation.id,
+        extra={
+            "action": "reservation_provision_failed",
+            "reservation_id": str(reservation.id),
+            "user_id": str(user_id),
+        },
+        exc_info=traceback_for(exc),
+    )
+    return True
+
+
 async def create_reservation(
     db: AsyncSession,
     data: ReservationCreate,
@@ -3865,57 +3925,9 @@ async def create_reservation(
                 max_delay=5.0,
             )
         except Exception as exc:
-            # What this call may have reserved (RES-HOLD-11): the whole batch when
-            # an attempt's outcome is unknown (a timeout after inventory committed
-            # may have reserved every device), nothing when every attempt was
-            # refused with a 4xx or never reached inventory. Releasing devices no
-            # attempt wrote could free a device another booking took since, or
-            # overwrite a status an admin set, so a known refusal releases nothing.
             tried = exclusive_uuid_ids if outcome.may_have_applied else []
-            # Compare-and-swap out of PENDING_PROVISION (issue #899): the flip
-            # window is seconds long, and a cancel committed inside it owns the
-            # row. Losing means stage nothing and return the row as it now is.
-            if not await _claim_provision_transition(
-                db, reservation.id, ReservationStatus.FAILED, ended_at=datetime.now(timezone.utc)
-            ):
+            if not await _fail_create_after_its_flip(db, reservation, tried, user_id, exc):
                 return await _lost_activation_race(db, reservation, tried)
-            await db.refresh(reservation)
-            # A terminal-transition site (ADR 0013 point 8): mark the row eligible
-            # for background purpose classification in the same transaction as
-            # the FAILED write (issue #996).
-            stamp_purpose_classify_requested(reservation)
-            # Stage reservation.failed in the same transaction that lands the row
-            # in FAILED (issue #21), so the event exists iff the failure committed.
-            # This is the webhook/notification signal that provisioning gave up
-            # (issue #33 lists reservation.failed among the delivered events).
-            await enqueue_event(
-                db,
-                OutboxEvent,
-                "herd.reservations.failed",
-                _reservation_failed_event(reservation),
-            )
-            await db.commit()
-            await db.refresh(reservation)
-            # Release what the batch may have reserved, holder-aware (issues #996,
-            # #1351): a FAILED row holds nothing (RES-HOLD-1), so devices left
-            # RESERVED would be orphaned and unbookable. Nothing when every attempt
-            # was a known refusal. One attempt, failure logged.
-            await _revert_flipped_devices_best_effort(
-                reservation.id,
-                tried,
-                db=db,
-                log_action="reservation_provision_revert_failed",
-            )
-            logger.error(
-                "Reservation provisioning failed: %s",
-                reservation.id,
-                extra={
-                    "action": "reservation_provision_failed",
-                    "reservation_id": str(reservation.id),
-                    "user_id": str(user_id),
-                },
-                exc_info=traceback_for(exc),
-            )
             raise UpstreamUnavailable(INVENTORY_RESERVE_FAILED) from exc
 
         if has_dynamic:
