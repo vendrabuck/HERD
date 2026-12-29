@@ -46,7 +46,6 @@ from app.services.reservation_service import (
     is_fork_membership_refused,
     name_live_instance_devices,
     prune_fork_membership_refused,
-    release_devices_not_held_by_others,
     stage_wiring_changed,
 )
 from app.services.upstream_failure import failure_label, traceback_for
@@ -550,30 +549,18 @@ async def _run_expiration_cycle() -> None:
     # Release the completed reservations' devices BEFORE activating the claimed
     # rows (issue #898): inventory status writes are absolute, so a release that
     # ran after a same-tick successor activation would leave the successor's
-    # device AVAILABLE. Only exclusive devices are released. Uses the same
-    # best-effort fetch + internal-token status update as the cancel/release
-    # paths.
+    # device AVAILABLE.
     for res in completed:
-        device_ids = list(res.device_ids)
-        fetch_results = await _fetch_devices_best_effort(device_ids)
-        exclusive_ids: list[uuid.UUID] = []
-        for did, result in zip(device_ids, fetch_results):
-            if isinstance(result, BaseException):
-                logger.warning(
-                    "Auto-expire: could not fetch device %s; assuming exclusive (%s)",
-                    did,
-                    failure_label(result),
-                    exc_info=traceback_for(result),
-                )
-                exclusive_ids.append(did)
-            elif result.get("exclusive", True):
-                exclusive_ids.append(did)
         # Holder-aware (issue #898): a successor claimed above (R2.start == R1.end)
         # is PENDING_PROVISION and holds the device, so it is skipped here rather
         # than flipped to AVAILABLE under the successor's activation.
-        exclusive_ids = await release_devices_not_held_by_others(res.id, exclusive_ids)
-        if exclusive_ids:
-            await _update_device_statuses(exclusive_ids, "AVAILABLE")
+        await _release_exclusive_devices_best_effort(
+            res.id,
+            list(res.device_ids),
+            "auto_complete_release_failed",
+            context_label="auto-complete",
+            attempts=1,
+        )
         # Freeze the fork as the as-built record now the reservation is COMPLETED
         # (ADR 0006 Decision 5). Best-effort, mirroring the manual release path.
         await _archive_reservation_fork_best_effort(res.id)

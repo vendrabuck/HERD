@@ -3496,6 +3496,7 @@ async def _release_exclusive_devices_best_effort(
     context_label: str = "provision failure",
     user_id: uuid.UUID | None = None,
     db: AsyncSession | None = None,
+    attempts: int = 3,
 ) -> None:
     """Release a FAILED reservation's exclusive devices back to AVAILABLE.
 
@@ -3513,7 +3514,7 @@ async def _release_exclusive_devices_best_effort(
     when supplied it is added to the retry-exhausted error log's `extra`;
     when omitted (the provision-result and expiration-timeout callers have no
     acting user in scope) `extra` is unchanged from before this parameter
-    existed.
+    existed. `attempts` is 1 for the sweep's auto-complete.
     """
     fetch_results = await _fetch_devices_best_effort(device_ids)
     exclusive_ids: list[uuid.UUID] = []
@@ -3549,7 +3550,7 @@ async def _release_exclusive_devices_best_effort(
     try:
         await retry_with_backoff(
             lambda: _update_device_statuses(exclusive_ids, "AVAILABLE", raise_on_failure=True),
-            attempts=3,
+            attempts=attempts,
             initial_delay=0.5,
             factor=2.0,
             max_delay=5.0,

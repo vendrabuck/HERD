@@ -762,7 +762,7 @@ async def test_an_auto_expire_whose_device_read_fails_logs_no_error_status_text(
     async with Session() as s:
         assert (await s.get(Reservation, rid)).status == ReservationStatus.COMPLETED
     assert flip.call_count == 1
-    (read,) = [r for r in _records(caplog) if "Auto-expire: could not fetch" in r.getMessage()]
+    (read,) = [r for r in _records(caplog) if "Could not fetch device" in r.getMessage()]
     assert read.getMessage().endswith("assuming exclusive (HTTP 503)")
     assert read.exc_info is None
     _assert_absent(caplog, await _stored_text())

@@ -1788,9 +1788,9 @@ async def test_expiration_cycle_completes_expired():
     mock_update = AsyncMock()
     with (
         patch("app.tasks.expiration.AsyncSessionLocal", TestSessionLocal),
-        patch("app.tasks.expiration._update_device_statuses", new=mock_update),
+        patch("app.services.reservation_service._update_device_statuses", new=mock_update),
         patch(
-            "app.tasks.expiration._fetch_devices_best_effort",
+            "app.services.reservation_service._fetch_devices_best_effort",
             new=AsyncMock(return_value=[_make_device(DEVICE_A)]),
         ),
     ):
