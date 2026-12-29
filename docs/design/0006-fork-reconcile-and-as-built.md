@@ -382,8 +382,8 @@ Issue #626 closed this with a row lock rather than a version column:
 that issues `SELECT ... FOR UPDATE` (a no-op on SQLite, since SQLAlchemy
 only emits it on dialects that support it). Every route that mutates the
 fork row loads it locked and holds that lock from the load through its own
-final commit or rollback: restore, the loose canvas PUT, save,
-prune-permit, and prune-devices. The two GET routes stay unlocked. Canvas overwrites remain
+final commit or rollback: restore, the loose canvas PUT, save, and
+prune-devices. The two GET routes stay unlocked. Canvas overwrites remain
 last-writer-wins by design; the lock's job is only to stop the marker field
 from being lost mid-flight, not to change that. A writer is one editing
 session. Within a session the newest canvas wins, whatever order its writes
@@ -393,7 +393,7 @@ Tests: `services/cabling/tests/test_fork_restore_save_race_live_pg.py`
 proves the lock genuinely serializes two independent Postgres sessions in
 both commit orders (a live database is required, since SQLite cannot
 exercise real blocking); `test_fork_mutating_routes_load_the_fork_row_for_update`
-in `test_forks.py` is a source-level guard pinning that each of the five
+in `test_forks.py` is a source-level guard pinning that each of the four
 mutating routes actually passes `for_update=True`, closing the gap a live
 concurrency test alone would leave (it drives the loader directly and would
 keep passing even if a route's own call site regressed).
@@ -770,3 +770,41 @@ end had moved, and any other reader could match the wrong line.
 
 **Rules.** `docs/specs/topology.md` TOPO-FORK-19, TOPO-FORK-26, TOPO-FORK-27, TOPO-FVER-4,
 and TOPO-PRUNE-1.
+
+## Amendment: a reservation's device set has a number (2026-12-29)
+
+A fork save, a fork create, and a prune are each made for one device set: the first two
+send it as `member_device_ids`, the third names the devices that left it. Reservations owns
+the set and cabling owns the fork, and a call can reach cabling after the set has changed.
+A number now says which set a call was made for.
+
+- **Decided.** Reservations keeps one number for each reservation's device set. Every change
+  of the set raises it, in the transaction of the change, so a number names one set. Each of
+  the three calls carries the number of the set it was made for. Cabling keeps the highest
+  number it was told for each reservation and refuses a lower one with 409
+  `fork_device_set_changed`, in the transaction of the write.
+- **An edit tells cabling first.** An edit of an `ACTIVE` reservation's devices sends its new
+  number to cabling (`PUT /internal/forks/{reservation_id}/device-set`) as its last step
+  before it commits, under its row lock. When cabling does not take it, the edit answers 503
+  and changes nothing. So an edit that only takes devices off needs cabling too, with or
+  without a topology.
+- **A refused call is sent again** for the set there is by then, at most three times. When
+  the refusal names a number the reservation never had, the edit that told it did not
+  commit, and the reservation's number goes past it. A number that only goes up therefore
+  holds nothing back for good.
+- **The number goes up with the set, not with an attempt.** Two prunes for one set carry one
+  number, and both are taken; the second finds nothing to release.
+- **It is kept by reservation, not on the fork's row.** An edit can tell it before there is a
+  fork, and the fork's create is judged by it like every other write.
+- **What it does not decide.** Which of one page's canvases is the newest, and whether a
+  caller still waits for its save, stay with the session mark and the time limit
+  (TOPO-ORDER-1, TOPO-ORDER-2). A draft and a restore carry no number: they wire nothing. The
+  end of a reservation raises none: the archive freezes the fork, and a save already on its
+  way is stored until then, at most 20 seconds after it was sent.
+- **Not taken.** Cabling could ask reservations for the set inside the save, but the answer
+  can be old by the time the save commits, and the two services would call each other in a
+  circle. Cabling could keep the set itself instead of its number; that changes which wires a
+  prune releases, and can still follow, since the number stays the same.
+
+**Rules.** `docs/specs/reservations.md` RES-FORK-17, RES-FORK-27, and the new RES-FORK-28;
+`docs/specs/topology.md` TOPO-PRUNE-5 and the new TOPO-ORDER-3.

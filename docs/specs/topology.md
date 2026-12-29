@@ -53,6 +53,7 @@ each route.
 | Fork connection | One physical hop of the wiring the fork's last save asks for (its intended set), with the key of the line it serves (`edge_key`, TOPO-FORK-27) and the backing connection id | cabling | `fork_connections` (`ForkConnection`) |
 | Fork version | An immutable snapshot of a fork canvas at create, save, or prune | cabling | `fork_versions` (`ForkVersion`) |
 | Canvas mark | The number of the newest canvas a fork has stored from one page session (TOPO-ORDER-1): a random session id, the number, and when it was last raised. It names no person | cabling | `fork_canvas_marks` (`ForkCanvasMark`, migration 0018) |
+| Told device set number | The highest number of a reservation's device set that cabling was told (TOPO-ORDER-3), kept by reservation, also before it has a fork | cabling | `fork_device_sets` (`ForkDeviceSet`, migration 0019) |
 | Fork route | One resolved route of the fork's routing intent, keyed by device and route identity | cabling | `fork_l3_routes` (`ForkL3Route`) |
 | Restore marker | `draft_restored_from_id`: the fork version the current draft was restored from, until the next save | cabling | `reservation_fork.draft_restored_from_id` |
 | Port claim | A physical `(device, port)` endpoint held by a fork connection of an `ACTIVE` fork, unless it is an end of a `shared` connection | cabling (derived) | `fork_connections` joined to `reservation_fork` |
@@ -240,7 +241,7 @@ Every row is guarded by `X-Internal-Token` (TOPO-FORK-1).
 | GET | `/fabric/internal?device_id` | `X-Internal-Token` | execution (VLAN allocation scope) | `{device_id, fabric_id, component_size}` | TOPO-FABRIC-1 |
 | GET | `/internal/protected-ports?device_id&device_id` | `X-Internal-Token` | execution (protected-port check, ADR 0019; not yet called on main) | `{devices: [{device_id, ports}]}` | TOPO-SHARE-10 |
 | POST | `/topologies/{id}/validate/internal?l3` | `X-Internal-Token` | reservations (create, and a device-set PATCH while there is no fork) | `TopologyValidationResponse` | TOPO-VAL-12, TOPO-VAL-14, TOPO-SHAPE-6 |
-| POST | `/internal/forks` | `X-Internal-Token` | reservations (activation, sweep backstop, lazy read) | `{fork_id, version_number}` (201) | TOPO-FSTATE-1, TOPO-FVER-1, TOPO-FORK-2 to TOPO-FORK-8, TOPO-SHAPE-8, TOPO-SHAPE-11, TOPO-PCHOICE-1 to TOPO-PCHOICE-5 |
+| POST | `/internal/forks` | `X-Internal-Token` | reservations (activation, sweep backstop, lazy read) | `{fork_id, version_number}` (201) | TOPO-FSTATE-1, TOPO-FVER-1, TOPO-FORK-2 to TOPO-FORK-8, TOPO-ORDER-3, TOPO-SHAPE-8, TOPO-SHAPE-11, TOPO-PCHOICE-1 to TOPO-PCHOICE-5 |
 | GET | `/internal/forks?skip&limit` | `X-Internal-Token` | reservations (archive reconcile, wiring heal) | `{reservation_ids, forks, total, skip, limit}` | TOPO-LISTF-1 |
 | GET | `/internal/forks/by-device/{device_id}` | `X-Internal-Token` | inventory (device delete guard) | `{reservation_ids, connection_count, connection_ids}` | TOPO-BYDEV-1, TOPO-BYDEV-2 |
 | POST | `/internal/forks/devices/batch` | `X-Internal-Token` | reservations (utilization report) | `{devices: {reservation_id: [device_id]}}` | TOPO-DEVB-1 |
@@ -250,8 +251,8 @@ Every row is guarded by `X-Internal-Token` (TOPO-FORK-1).
 | PUT | `/internal/forks/{reservation_id}/canvas` | `X-Internal-Token` | reservations | `{id, valid, invalid_edges}` | TOPO-FORK-11, TOPO-ORDER-1, TOPO-ORDER-2, TOPO-FVER-3, TOPO-FSTATE-3, TOPO-SHAPE-5, TOPO-SHAPE-8 |
 | POST | `/internal/forks/{reservation_id}/save` | `X-Internal-Token` | reservations | `ForkSaveResponse` | TOPO-FORK-13 to TOPO-FORK-24, TOPO-ORDER-1, TOPO-ORDER-2, TOPO-CLAIM-1 to TOPO-CLAIM-4, TOPO-PCHOICE-1 to TOPO-PCHOICE-5, TOPO-FVER-2, TOPO-MARKER-2, TOPO-FSTATE-4, TOPO-SHAPE-5, TOPO-SHAPE-8, TOPO-SHAPE-11 |
 | POST | `/internal/forks/{reservation_id}/validate` | `X-Internal-Token` | reservations (device-set PATCH of an `ACTIVE` reservation) | `TopologyValidationResponse` | TOPO-FORK-26 |
-| POST | `/internal/forks/{reservation_id}/prune-permit` | `X-Internal-Token` | reservations (before each prune, and an edit that adds a device back whose prune is owed) | `{fork_id, permit}` | TOPO-PRUNE-5 |
-| POST | `/internal/forks/{reservation_id}/prune-devices` | `X-Internal-Token` | reservations (device removal) | `{fork_id, version_number, changed, released}` | TOPO-PRUNE-1 to TOPO-PRUNE-5, TOPO-FVER-4, TOPO-SHAPE-8 |
+| PUT | `/internal/forks/{reservation_id}/device-set` | `X-Internal-Token` | reservations (an edit of an `ACTIVE` reservation's devices, before it commits) | 204 | TOPO-ORDER-3 |
+| POST | `/internal/forks/{reservation_id}/prune-devices` | `X-Internal-Token` | reservations (device removal) | `{fork_id, version_number, changed, released}` | TOPO-PRUNE-1 to TOPO-PRUNE-5, TOPO-ORDER-3, TOPO-FVER-4, TOPO-SHAPE-8 |
 | POST | `/internal/forks/{reservation_id}/archive` | `X-Internal-Token` | reservations (terminal transitions, sweep) | `{fork_id, reservation_id, status}` or 204 | TOPO-FSTATE-2 |
 
 ## 8. Features
@@ -1355,6 +1356,28 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   services' clocks must share). \
   Enforced in: `services/cabling/app/services/fork_write_order.py` (`take_turn`, `refuse_expired`, `commit_in_time`, `FORK_WRITE_EXPIRED_DETAIL`); `services/cabling/app/schemas/fork.py` (`ForkWriteLimits`); `services/cabling/app/services/version_service.py` (`_commit_with_new_version`) \
   Pinned by: `services/cabling/tests/test_fork_write_order.py` (`test_a_write_past_its_time_changes_nothing`, `test_a_write_whose_time_runs_out_while_it_works_changes_nothing`, `test_a_write_whose_time_runs_out_as_it_is_sent_to_the_database_changes_nothing`, `test_the_second_try_of_a_save_is_held_to_its_time_too`, `test_a_save_that_chooses_its_paths_again_is_judged_again`, `test_a_save_already_late_at_the_row_lock_does_not_wait_for_ports`, `test_an_older_canvas_that_is_also_late_is_answered_as_older`, `test_an_order_or_a_time_out_of_shape_is_422`); `services/cabling/tests/test_fork_write_order_live_pg.py` (`test_a_save_that_waits_for_its_ports_past_its_time_stores_nothing`)
+- **TOPO-ORDER-3.** Cabling takes a fork write for a device set only when it was told no
+  higher number for that reservation. The comparison is made in the transaction of the write.
+  - A save, a fork create, and a prune may each carry `device_set_number`, the number of the
+    reservation's device set they were made for (`reservations.md`, RES-FORK-28), and
+    `PUT .../device-set` tells one alone, before the edit it belongs to commits. Cabling
+    keeps the highest for each reservation, also before there is a fork, and never drops it.
+  - A lower one is refused with 409 `{"error": "fork_device_set_changed", "message": "The
+    reservation's devices changed, so this was not stored.", "number": <the highest told>}`
+    and changes nothing: no draft, restore marker, wiring, route, or version, and no mark of
+    TOPO-ORDER-1. The same or a higher one is taken.
+  - One statement compares, raises, and locks the reservation's number to the commit. So a
+    higher number waits for a write under way, and a write that waited for it is refused
+    once it is told. A write that fails leaves the number as it was. A save and a prune that
+    try again after a version race take it again, and a save and a create take it before the
+    port locks of TOPO-CLAIM-2.
+  - A create that finds the fork made already answers it whatever its number: it writes
+    nothing. A draft and a restore carry no number: neither wires anything.
+  - A write that carries none is compared with nothing, as from a reservations service from
+    before this rule. A number is a whole number from 0 to 2,147,483,647; anything else is
+    422, and so is a `PUT .../device-set` with none. \
+  Enforced in: `services/cabling/app/services/fork_device_set.py` (`take_device_set`); `services/cabling/app/models/fork.py` (`ForkDeviceSet`); `services/cabling/app/schemas/fork.py` (`NamesDeviceSet`, `DeviceSetTold`); `services/cabling/app/services/fork_save_service.py` (`save_fork`, `prune_fork_devices`); `services/cabling/app/services/fork_service.py` (`create_fork`); `services/cabling/app/routes/forks.py` (`tell_device_set_internal`); `services/common/herd_common/fork_device_set.py` (`FORK_DEVICE_SET_CHANGED_ERROR`, `MAX_DEVICE_SET_NUMBER`); `services/cabling/migrations/versions/0019_fork_device_sets.py` (`upgrade`) \
+  Pinned by: `services/cabling/tests/test_fork_device_set.py` (`test_the_highest_number_is_kept`, `test_a_lower_number_is_refused_and_the_highest_named`, `test_the_numbers_come_in_any_order_and_the_highest_stays`, `test_a_number_belongs_to_the_transaction_that_took_it`, `test_an_edit_tells_the_number_with_or_without_a_fork`, `test_an_edits_call_needs_the_token`, `test_an_edits_call_that_names_no_number_is_refused`, `test_a_save_for_an_older_device_set_stores_nothing`, `test_a_save_for_the_newest_device_set_or_that_names_none_is_stored`, `test_a_save_that_fails_leaves_the_number_as_it_was`, `test_the_first_fork_is_judged_by_a_number_told_before_there_was_one`, `test_a_create_asked_for_again_answers_the_fork_there_is`, `test_every_body_that_is_judged_by_the_device_set_carries_its_number`, `test_a_number_no_column_holds_is_refused`); `services/cabling/tests/test_fork_device_set_live_pg.py` (`test_a_write_waits_for_a_higher_number_and_is_refused_once_it_is_told`, `test_a_write_that_waited_for_a_number_given_up_is_carried_out`, `test_a_higher_number_waits_for_a_write_under_way`, `test_a_write_that_lost_its_version_number_takes_the_number_again`, `test_a_save_and_a_create_take_the_number_before_the_ports`, `test_of_twenty_numbers_at_once_the_highest_stays`); `services/cabling/tests/test_fork_prune.py` (`test_a_prune_for_an_older_device_set_changes_nothing`, `test_a_prune_for_the_newest_device_set_is_carried_out_each_time_it_comes`, `test_a_prune_that_carries_no_number_is_carried_out`); `services/cabling/tests/test_migration_chain.py` (`test_head_is_0019_fork_device_sets`)
 - **TOPO-CLAIM-1.** A wire to build whose `(device, port)` endpoint is already in a wire
   of another `ACTIVE` fork refuses the save or create with 409
   `{message, conflicts: [{reservation_id, device_id, port}]}`, conflicts sorted;
@@ -1401,22 +1424,15 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   with the current version number. \
   Enforced in: `services/cabling/app/services/fork_save_service.py` (`prune_fork_devices`, `ForkPruneResult`) \
   Pinned by: `services/cabling/tests/test_fork_prune.py` (`test_prune_is_idempotent_on_replay`); `services/cabling/tests/test_route_handlers_direct.py` (`test_prune_fork_devices_no_release_no_draft_change_is_a_pure_replay`)
-- **TOPO-PRUNE-5.** A prune names a permit and is carried out only when that permit is the
-  newest given for the fork and nothing has changed the fork since it was given; any other
-  answers 412 and changes nothing (issue #2379). `POST .../prune-permit` gives one, which
-  voids every earlier one; it changes nothing of the fork but its row's `updated_at`,
-  which it moves forward, also past a stored time that is ahead of the clock. The permit
-  is that time and the latest version number. Every write that changes the fork's row moves
-  that time forward too, also one that began before the permit was given, so a void permit
-  never becomes good again. A stored draft, a restore, a save, and a prune therefore void
-  the permit when they change the row or append a version; a draft stored exactly as it
-  was does neither, and the permit stands. Both routes hold the fork's row lock from the
-  read to the commit, so a prune that waited for the row, after its caller gave up for
-  example, is judged by the permit as it stands when it gets the row. No permit is given
-  for a fork that does not exist (404) or is archived (409). A prune that names none is
-  422. Which devices a prune may name is reservations' to judge (RES-FORK-27). \
-  Enforced in: `services/cabling/app/routes/forks.py` (`issue_fork_prune_permit_internal`, `prune_fork_devices_internal`, `PRUNE_PERMIT_VOID`); `services/cabling/app/services/fork_save_service.py` (`issue_fork_prune_permit`, `fork_prune_permit`); `services/cabling/app/models/fork.py` (`ReservationFork`) \
-  Pinned by: `services/cabling/tests/test_fork_prune.py` (`test_a_prune_whose_permit_is_void_changes_nothing`, `test_a_permit_changes_nothing_the_fork_holds_and_is_never_given_twice`, `test_a_permit_stands_when_another_fork_is_written`, `test_a_prune_that_names_no_permit_is_refused`, `test_no_permit_without_the_token_without_a_fork_or_for_an_archived_one`); `services/cabling/tests/test_fork_prune_permit_live_pg.py` (`test_a_prune_that_waited_for_the_row_while_a_newer_permit_was_given_is_refused`, `test_of_many_prunes_that_waited_only_the_newest_permits_is_carried_out`, `test_a_permit_is_good_on_another_connection_until_the_draft_is_stored`, `test_a_draft_that_began_at_a_void_permits_time_does_not_make_it_good_again`, `test_a_write_takes_its_own_time_unless_the_stored_one_is_later`, `test_a_permit_waits_for_a_writer_and_reads_what_it_committed`); `services/cabling/tests/test_fork_write_order_live_pg.py` (`test_a_refused_write_leaves_a_prunes_permit_good`); `services/cabling/tests/test_forks.py` (`test_fork_mutating_routes_load_the_fork_row_for_update`)
+- **TOPO-PRUNE-5.** A prune is carried out for the device set its devices were judged
+  against, and for no older one: it carries that set's number, and TOPO-ORDER-3 decides
+  (issue #2379). So a prune that waited for the fork's row, after its caller gave up for
+  example, is judged by the highest number told when it gets there. The same prune sent
+  twice is taken twice, and the second finds nothing to release (TOPO-PRUNE-4). A fork that
+  does not exist is 404 and an archived one 409, before the number is read. Which devices a
+  prune may name is reservations' to judge (RES-FORK-27). \
+  Enforced in: `services/cabling/app/routes/forks.py` (`prune_fork_devices_internal`); `services/cabling/app/services/fork_save_service.py` (`prune_fork_devices`) \
+  Pinned by: `services/cabling/tests/test_fork_prune.py` (`test_a_prune_for_an_older_device_set_changes_nothing`, `test_a_prune_for_the_newest_device_set_is_carried_out_each_time_it_comes`, `test_a_prune_that_carries_no_number_is_carried_out`); `services/cabling/tests/test_fork_device_set_live_pg.py` (`test_a_write_waits_for_a_higher_number_and_is_refused_once_it_is_told`, `test_a_write_that_lost_its_version_number_takes_the_number_again`); `services/cabling/tests/test_forks.py` (`test_fork_mutating_routes_load_the_fork_row_for_update`)
 - **TOPO-LISTF-1.** The active fork listing holds only `ACTIVE` forks, oldest first
   (forks created at the same instant by fork id ascending, issue #1589), with each
   fork's latest version number (0 when none) and `latest_saved_at`, the latest
@@ -4039,6 +4055,7 @@ other error carries `detail` as a string or the object shown.
 | 503 | `Could not read the chain's devices from inventory; nothing was changed. Retry the request.`, `Could not check the wiring of the chain's ports; nothing was changed. Retry the request.` | a sharing change or chain read with inventory or execution unable to answer; a create with a `shared` cable at an end, or the delete of a `shared` cable, with inventory unable to answer | TOPO-SHARE-4, TOPO-SHARE-9, TOPO-SHARE-12, TOPO-SHARE-13 |
 | 409 | `{"error": "fork_canvas_superseded", "message"}` | a fork save, canvas PUT, or version restore older than the newest canvas the fork has stored from the same page session | TOPO-ORDER-1 |
 | 409 | `{"error": "fork_write_expired", "message"}` | one of these past the `apply_by` it carries | TOPO-ORDER-2 |
+| 409 | `{"error": "fork_device_set_changed", "message", "number"}` | a fork save, create, prune, or told number lower than the highest cabling was told for the reservation | TOPO-ORDER-3 |
 | 503 | `Could not read device types from inventory to choose the wiring paths; nothing was changed. Retry the request.`, for a save as the `message` of `{"error": "device_types_unavailable", "message"}` | a fork save or activation whose links of two device pairs meet on one cable, with inventory unable to answer | TOPO-PCHOICE-4 |
 | 503 | `Could not read device types from inventory to check the wiring paths. Retry the request.` | a validation or import whose edges of two device pairs meet on one cable, with inventory unable to answer | TOPO-VAL-15 |
 | 503 | `{"error": "l3_config_unavailable"}` | the routing pass could not read inventory in time | TOPO-L3-11, TOPO-BULK-13 |

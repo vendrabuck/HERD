@@ -191,6 +191,14 @@ reservations whose fork prune keeps failing no longer hold every batch (RES-FORK
 are taken first. With `DB_MIGRATE_ON_START=false`, like any column add, the reservations
 service's reads of the table fail on the missing column from the recreate onto the new
 image until the migration runs, so run it right after (the upgrade order above).
+`make migrate-reservations` revision 0027 adds `reservations.device_set_number` with the
+constant default 0, and `make migrate-cabling` revision 0019 adds the empty table
+`fork_device_sets`; neither rewrites a row (RES-FORK-28, TOPO-ORDER-3). Upgrade cabling
+before reservations, and stop the old reservations process before the new one starts: an old
+one changes a reservation's devices without raising the number. Until cabling is upgraded,
+an edit of an active reservation's devices answers 503 and changes nothing; saves, creates,
+and releases go on. Once both are upgraded, run the housekeeping step below ("Wires of
+devices a reservation no longer holds").
 `make migrate-secrets` revision 0003 (issue #1650) adds `secrets.managed_by` and sets it
 to `integration` on every existing secret whose name starts with `webhook-signing-key-`
 (exactly and case sensitively). The secrets service runs it when it starts on the new
@@ -332,6 +340,84 @@ number stays held in a component only while another switch of the allocation is 
 row with another pinned reason stays listed until the step the table above gives for it.
 Do not set an allocation back to `ACTIVE` by hand: allocation status moves only from
 `ACTIVE` to `RELEASED`.
+
+### Wires of devices a reservation no longer holds
+
+A housekeeping step after the upgrade to the release that carries reservations revision 0027,
+once both reservations and cabling run it. Run both queries against the stack's database (for
+example `docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"`), as a role
+that reads both schemas. Do not run the second one on v0.9.2 or earlier.
+
+The first only reads. It lists, for each active reservation, every device that its last saved
+live-edit canvas draws and that the reservation does not hold: the version and the time of
+that save, how many wires (`wires`) and Layer 3 routes (`routes`) the device has there, and
+the active reservations that hold the device now (`now_held_by`). It leaves out a device
+whose release is already owed, transit switches, which are no part of the canvas, and a
+canvas that holds no list of nodes. No rows means there is nothing to do.
+
+```sql
+WITH latest AS (
+  SELECT DISTINCT ON (v.fork_id) v.fork_id, v.version_number, v.created_at, v.canvas_data::jsonb AS canvas
+  FROM cabling.fork_versions v ORDER BY v.fork_id, v.version_number DESC
+), drawn AS (
+  SELECT f.reservation_id, l.fork_id, l.version_number, l.created_at,
+         lower(n->'data'->'device'->>'id') AS device_id
+  FROM latest l
+  JOIN cabling.reservation_fork f ON f.id = l.fork_id AND f.status = 'ACTIVE'
+  CROSS JOIN LATERAL jsonb_array_elements(
+    CASE WHEN jsonb_typeof(l.canvas->'nodes') = 'array' THEN l.canvas->'nodes' ELSE '[]'::jsonb END) n
+  WHERE n->'data'->'device'->>'id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+)
+SELECT DISTINCT d.reservation_id, d.device_id, d.version_number AS saved_in_version, d.created_at AS saved_at,
+       (SELECT count(*) FROM cabling.fork_connections c WHERE c.fork_id = d.fork_id
+          AND d.device_id::uuid IN (c.device_a_id, c.device_b_id)) AS wires,
+       (SELECT count(*) FROM cabling.fork_l3_routes l3 WHERE l3.fork_id = d.fork_id
+          AND l3.device_id = d.device_id::uuid) AS routes,
+       (SELECT string_agg(o.reservation_id::text, ', ') FROM reservations.reservation_devices o
+          JOIN reservations.reservations r2 ON r2.id = o.reservation_id AND r2.status = 'ACTIVE'
+          WHERE o.device_id = d.device_id::uuid) AS now_held_by
+FROM drawn d
+JOIN reservations.reservations r ON r.id = d.reservation_id AND r.status = 'ACTIVE'
+WHERE NOT EXISTS (SELECT 1 FROM reservations.reservation_devices m
+                  WHERE m.reservation_id = d.reservation_id AND m.device_id = d.device_id::uuid)
+  AND NOT coalesce(r.pending_fork_prune_device_ids::jsonb ? d.device_id, false)
+ORDER BY 1, 2;
+```
+
+The second writes the same devices into the owed releases of their reservations and answers
+each reservation it wrote with everything it owes now. It releases nothing itself: the
+expiration sweep releases the wires within the next ticks (RES-FORK-17), saves a version of
+the canvas without the devices, and tells execution, which takes the wires off the switches.
+
+```sql
+WITH latest AS (
+  SELECT DISTINCT ON (v.fork_id) v.fork_id, v.canvas_data::jsonb AS canvas
+  FROM cabling.fork_versions v ORDER BY v.fork_id, v.version_number DESC
+), gone AS (
+  SELECT DISTINCT f.reservation_id, lower(n->'data'->'device'->>'id') AS device_id
+  FROM latest l
+  JOIN cabling.reservation_fork f ON f.id = l.fork_id AND f.status = 'ACTIVE'
+  CROSS JOIN LATERAL jsonb_array_elements(
+    CASE WHEN jsonb_typeof(l.canvas->'nodes') = 'array' THEN l.canvas->'nodes' ELSE '[]'::jsonb END) n
+  WHERE n->'data'->'device'->>'id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+    AND NOT EXISTS (SELECT 1 FROM reservations.reservation_devices m WHERE m.reservation_id = f.reservation_id
+                    AND m.device_id = (n->'data'->'device'->>'id')::uuid)
+), owed AS (
+  SELECT r.id, (SELECT json_agg(DISTINCT x ORDER BY x) FROM (
+      SELECT device_id AS x FROM gone s WHERE s.reservation_id = r.id
+      UNION SELECT jsonb_array_elements_text(CASE WHEN jsonb_typeof(r.pending_fork_prune_device_ids::jsonb) = 'array'
+                   THEN r.pending_fork_prune_device_ids::jsonb ELSE '[]'::jsonb END)) u) AS ids
+  FROM reservations.reservations r
+  WHERE r.status = 'ACTIVE' AND EXISTS (SELECT 1 FROM gone s WHERE s.reservation_id = r.id)
+)
+UPDATE reservations.reservations r SET pending_fork_prune_device_ids = owed.ids
+FROM owed WHERE owed.id = r.id AND r.status = 'ACTIVE'
+RETURNING r.id, r.pending_fork_prune_device_ids;
+```
+
+A minute or two later the first query lists nothing, and the released wires show in the
+reservation's Wiring tab. A device that stays listed has a release that fails: look for
+`reservation_fork_prune_failed` in the reservations log.
 
 ## Remote access to NATS and Postgres
 
