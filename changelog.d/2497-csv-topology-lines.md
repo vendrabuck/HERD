@@ -1,0 +1,1 @@
+- Fixed: A CSV topology import keeps the stored connections when a rejected line with the same name has the wrong topology id (#2497).
