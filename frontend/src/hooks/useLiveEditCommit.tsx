@@ -349,6 +349,7 @@ export function useLiveEditCommit(inputs: LiveEditCommitInputs) {
         .filter(isDeviceNode)
         .map((node) => [(node.data as DeviceNodeData).device.id, nodeDisplayName(node)]),
     );
+    // What an earlier Commit left on screen no longer stands.
     dismissDeviceSetAfterSave();
     toast.dismiss(OFFLINE_COMMIT_TOAST_ID);
     toast.dismiss(COMMIT_MAY_BE_STORED_TOAST_ID);

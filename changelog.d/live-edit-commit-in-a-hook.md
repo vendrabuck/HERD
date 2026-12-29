@@ -1,0 +1,2 @@
+- Build: Live edit's Commit is a hook of its own (`useLiveEditCommit`) with one function per step, and one function (`forkSaveRefusal`) says which of seven kinds a refused fork save is; nothing changes in what the editor shows, sends, or says.
+- Tests: A table test pins, for each state of the live editor, whether Commit is offered and what a press does, and for each step of a Commit what goes out and is said when that step fails.

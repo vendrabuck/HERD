@@ -1379,10 +1379,10 @@ describe("TopologyEditorPage live-edit fork mode", () => {
   });
 });
 
-describe("TopologyEditorPage handleCommitToReservation error branches", () => {
+describe("TopologyEditorPage useLiveEditCommit error branches", () => {
   it("disables the Commit button with the invalid-edge count when an edge has no physical path, and never calls the fork save", async () => {
     // LiveEditBar itself disables the Commit button under the identical
-    // invalidEdgeCount > 0 condition handleCommitToReservation guards
+    // invalidEdgeCount > 0 condition useLiveEditCommit guards
     // against, so this scenario is unreachable via a real click; the
     // page-level check is defense in depth. This test pins the reachable,
     // user-visible half of that guard: the button is disabled and titled
