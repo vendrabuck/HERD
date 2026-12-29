@@ -7200,7 +7200,7 @@ async def process_reservation_message(
         # dedupes; fall back to "<stream>:<sequence>" for pre-outbox events.
         await handler(event_data, session_factory, event_dedupe_key(event_data, msg))
     except PermanentEventError as exc:
-        # Non-retryable (e.g. VLAN pool exhausted, or a dynamic recipe's missing
+        # Non-retryable (e.g. a dynamic recipe's missing
         # template/hypervisor/secret): the condition is unchanged between
         # attempts, so retrying only burns max_deliver and delays the DLQ. Route
         # to the DLQ on the FIRST delivery with a distinct phrase.

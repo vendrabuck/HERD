@@ -92,9 +92,10 @@ _ALLOCATION_LOCK_KEY = advisory_lock.advisory_key_from_string("herd-execution-vl
 class NoFreeVlanNumber(PermanentEventError):
     """Every number of the component is in use or held (WIRE-VLAN-3).
 
-    A PermanentEventError, so a reconcile's event is dead-lettered on its first
-    delivery. A retry pass records `row_reason` on the pending joins that needed the
-    number and goes on (WIRE-RETRY-8, issue #2190). The reason is fixed text, and it is
+    Every pass, a save's and a retry's, records `row_reason` on the joins that needed the
+    number and goes on (l2_join_numbers.record_refused_join), so none lets it out. It is a
+    PermanentEventError for a caller that would: a redelivery finds the same numbers in use.
+    The reason is fixed text, and it is
     retryable (outside nats_consumer.NON_RETRYABLE_REASON_PREFIXES): a number may be
     freed before a later tick.
     """
@@ -652,10 +653,6 @@ async def find_or_assign_allocation(
                     break
             if vlan_id is None:
                 await db.rollback()
-                # Pool exhausted: the in-use set is fixed for this component, so a
-                # NATS redelivery would recompute the identical empty free set.
-                # Raise a permanent error so the consumer DLQs on first delivery
-                # instead of burning the full max_deliver backoff schedule.
                 raise NoFreeVlanNumber(
                     f"No free VLAN IDs in fabric {fabric_id} (all {VLAN_MAX - VLAN_MIN + 1} in use)"
                 )

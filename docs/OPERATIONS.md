@@ -327,13 +327,15 @@ The manual retry is "Retry failed" in the Wiring tab of an active reservation, o
 ended one. Run it when the switch answers again.
 
 Allocation refuses only when every number from 2 to 4094 in the component is in use or
-held, so a few held numbers do not stop new reservations. When it does refuse, the fork
-save itself is answered as usual, its event is dead-lettered with
-`No free VLAN IDs in fabric ...`, and the Wiring tab's applied fork version stays at the
-earlier save. When it refuses in a retry, only the row that needed the number fails: it
-shows `no free VLAN number in the switch's cabling component`, and every other row is
-driven. Each pass logs one warning with action `wiring_retry_allocation_refused` per row
-it was assigned no number for, also when it then records nothing on the row because
+held, so a few held numbers do not stop new reservations. When it does refuse, in a fork
+save or in a retry, only the ports that needed the number fail: each has a `FAILED` row in
+the Wiring tab with `no free VLAN number in the switch's cabling component` and no VLAN
+number. Everything else of the save is applied, its removals, its ports in other cabling
+components, and its routes; the applied fork version moves to that save, and nothing is
+dead-lettered. No switch was asked for a refused port, so nothing is owed for it when the
+reservation ends. Each pass logs one warning per port
+it was assigned no number for, with action `wiring_save_allocation_refused` in a save and
+`wiring_retry_allocation_refused` in a retry, also when it then records nothing on the row because
 another pass holds the row or has written it since. Each refusal recorded on the row
 counts one attempt. Below `WIRING_RETRY_MAX_ATTEMPTS` the tick tries the row again, and
 joins the port if a number is free by then. At the cap no tick drives the row again, also
