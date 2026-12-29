@@ -244,7 +244,7 @@ If the feed feels noisy or too quiet:
 - Toggle the **Show in-app notifications** channel off to silence the bell entirely without losing existing history.
 - Under **Outbound channels**, toggle **Email**, **Chat**, or **Webhook** on to also receive notifications outside the app. They start off, so you only get what you opt into.
 - Use the per-event checkboxes (Reservation confirmed / updated / cancelled / completed / expiring soon / failed, Wiring not set up, which also covers "Wiring no longer blocked", and Device health changes) to opt out of individual event types. Missing entries default to on, so you only need to uncheck the ones you don't want. The expiring-soon reminder fires once, ahead of a reservation's end time.
-- Hit **Save**. The change applies to new events immediately; no restart needed.
+- Hit **Save**. Only the checkboxes you changed on this page are saved, so a choice saved from another tab or browser for a checkbox you did not touch stays, and the page then shows every choice as it is stored. The change applies to new events immediately; no restart needed.
 
 LDAP-authenticated and local accounts share the same notification prefs; they live under your profile in HERD, not in the directory.
 

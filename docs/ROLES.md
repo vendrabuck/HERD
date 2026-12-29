@@ -1542,6 +1542,12 @@ POST /api/reservations/{reservation_id}/fork/versions/{version_id}/restore  # ow
 Authorization: Bearer <token>
 ```
 
+A draft, a save, and a restore may carry `write_order` (`session_id` and `number`), which
+orders the canvases of one editing session: a number lower than one already stored from that
+session is refused with `409 fork_canvas_superseded` and changes nothing. A write the server
+could not commit in its time is a `503` `fork_write_expired`, and that write is not stored
+(issue #2425; TOPO-ORDER-1, TOPO-ORDER-2).
+
 Read the reservation's per-connection wiring status, and reattempt its
 hardware-retryable FAILED rows. After a fork save reconciles the intended
 wiring, the execution service applies each row connection-by-connection and
