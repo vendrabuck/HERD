@@ -25,9 +25,9 @@ SQLite-test no-op gate before a third service invents a third variant.
   still holds the lock (a lost connection releases it silently).
 - Transaction-scoped, blocking acquire, key derived from a Python-computed
   int via SHA256 (reservations._acquire_device_locks, serializing
-  concurrent creates on the same device set): xact_lock, keyed through
-  advisory_key_from_string. Auto-releases on the session's next commit or
-  rollback.
+  concurrent creates on the same device set): xact_lock, or xact_locks for
+  several keys in one statement, keyed through advisory_key_from_string.
+  Auto-releases on the session's next commit or rollback.
 
 is_postgres_dialect is the shared no-op gate (SQLite unit tests run with no
 real DB and no advisory-lock support). Both styles self-gate: xact_lock and
@@ -55,7 +55,7 @@ this module.
 import contextlib
 import hashlib
 import weakref
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, create_async_engine
@@ -88,6 +88,20 @@ async def xact_lock(session: AsyncSession, key: int) -> None:
     if not is_postgres_dialect(dialect_name):
         return
     await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+
+
+async def xact_locks(session: AsyncSession, keys: Sequence[int]) -> None:
+    """`xact_lock` for each of `keys`, in the order given, in one statement: a set of locks
+    costs one round trip however large it is. Two callers whose sets cross cannot deadlock
+    when both give theirs in one order."""
+    if not keys or not is_postgres_dialect(session.bind.dialect.name if session.bind else None):
+        return
+    # unnest answers the array's elements in their order, and nothing in the plan reorders
+    # them, so each lock is taken, and waited for, before the next.
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(key) FROM unnest(CAST(:keys AS bigint[])) AS key"),
+        {"keys": list(keys)},
+    )
 
 
 async def session_try_lock(conn: AsyncConnection, key: str) -> bool:

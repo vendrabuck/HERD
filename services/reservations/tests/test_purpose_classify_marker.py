@@ -386,7 +386,7 @@ def test_every_terminal_status_write_stamps_the_marker():
     into a terminal status. A new terminal write without a stamp fails here, and
     so does a new site nobody added to this list."""
     assert _sites() == {
-        ("services/reservation_service.py", "create_reservation"): (1, 1),
+        ("services/reservation_service.py", "_fail_create_after_its_flip"): (1, 1),
         ("services/reservation_service.py", "apply_provision_result"): (1, 1),
         ("services/reservation_service.py", "cancel_reservation"): (1, 1),
         ("services/reservation_service.py", "release_reservation"): (1, 1),

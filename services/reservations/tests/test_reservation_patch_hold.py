@@ -200,12 +200,12 @@ async def test_active_add_inventory_failure_is_retried_logged_and_the_edit_stand
     assert rec.reservation_id == str(rid)
 
 
-async def test_active_remove_inventory_failure_is_retried_logged_and_the_edit_stands(seams, caplog):
+async def test_active_remove_inventory_failure_is_logged_and_the_edit_stands(seams, caplog):
     rid = await _insert(ACTIVE, [HELD, OTHER])
     inv = Inventory(fail=True)
     with patch(f"{SVC}._update_device_statuses", new=inv), caplog.at_level(logging.ERROR):
         out = await _patch(rid, device_ids=[HELD])
-    assert inv.calls == [([str(OTHER)], "AVAILABLE")] * 3
+    assert inv.calls == [([str(OTHER)], "AVAILABLE")]
     assert [str(d) for d in out.device_ids] == [str(HELD)]
     assert await _subjects() == ["herd.reservations.updated"]
     (rec,) = _actions(caplog, "reservation_update_release_failed")

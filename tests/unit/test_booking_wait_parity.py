@@ -66,7 +66,8 @@ Limits, what it does not see:
   again only for a release, never for the write a create retries), that two calls in `CALLS`
   exclude each other, and the code of `retry_with_backoff` beyond its defaults;
 - the way through a create that fails to mark the devices reserved: it makes the same attempts
-  and then one release, less than the copy of the topology and the read again it leaves out;
+  and then one release, a read of the devices and one write, less than the copy of the
+  topology and the read again it leaves out;
 - any other wait: the locks and the database, for which the margin is. Each request is counted
   once at its timeout, though httpx gives the connect, the write, and each read that long. The
   margin is for a slow connect; an answer that comes in pieces, each within the timeout, has no
@@ -101,8 +102,9 @@ BOOKING_REQUESTS = {
     "_update_device_statuses": "BOOKING_REQUEST_SECONDS",
     "_create_reservation_fork": "BOOKING_REQUEST_SECONDS",
     # Each device the read again's batch left out, one hidden from the caller or deleted since
-    # the create's first read. That first read refuses a create that names one, so these are
-    # reached from the read again alone.
+    # the create's first read. That first read refuses a create that names one, so on the
+    # longest way these are reached from the read again alone. The release of a create that
+    # failed asks for its devices too.
     "_fetch_devices_best_effort": "BOOKING_REQUEST_SECONDS",
 }
 DYNAMIC_ONLY = {"_fetch_dynamic_templates", "_fetch_hypervisor_internal"}
@@ -121,7 +123,7 @@ CALLS = {
         "_validate_dynamic_requests": 1,
         "_reserve_attempt": 1,
         "_lost_activation_race": 3,
-        "_revert_flipped_devices_best_effort": 1,
+        "_fail_create_after_its_flip": 1,
         "_create_reservation_fork_best_effort": 1,
         "_exclusive_read_with_token": 2,
         "_report_overlaps_after_exclusive_flip": 2,
@@ -132,8 +134,13 @@ CALLS = {
     },
     "_fetch_dynamic_templates": {"fetch_one": 1},
     "_reserve_attempt": {"_update_device_statuses": 1},
+    "_fail_create_after_its_flip": {"_release_exclusive_devices_best_effort": 1},
     "_lost_activation_race": {"_revert_flipped_devices_best_effort": 1},
-    "_revert_flipped_devices_best_effort": {"_update_device_statuses": 1},
+    "_revert_flipped_devices_best_effort": {"_release_exclusive_devices_best_effort": 1},
+    "_release_exclusive_devices_best_effort": {"release_owed_devices": 1},
+    # Its second write is of a try the sweep repeats, never of a request's.
+    "release_owed_devices": {"_judge_owed_devices": 1, "_update_device_statuses": 2},
+    "_judge_owed_devices": {"_fetch_devices_best_effort": 1},
     "_create_reservation_fork_best_effort": {"_create_reservation_fork": 1, "_one_try": 1},
     "_create_reservation_fork": {"send": 1},
     "_exclusive_read_with_token": {"judged_devices_or_all_exclusive": 1, "read": 1},

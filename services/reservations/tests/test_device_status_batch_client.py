@@ -14,7 +14,6 @@ applied (RES-HOLD-11): the whole set after an unknown outcome or a success, noth
 after a write every attempt of which was a known refusal (a 4xx, or no connection).
 """
 
-import json
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -40,12 +39,12 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from tests._inventory_stand_in import STATUS_URL, Inventory
+from tests._inventory_stand_in import device_record as _device
+
 Session = async_sessionmaker(engine, expire_on_commit=False)
 
 TOKEN = "internal-token-1351"
-INV = settings.inventory_service_url
-CAB = settings.cabling_service_url
-STATUS_URL = f"{INV}/devices/status/batch"
 OWNER = uuid.uuid4()
 
 
@@ -77,86 +76,6 @@ def _no_backoff(monkeypatch):
 def _clear_overrides():
     yield
     app.dependency_overrides.clear()
-
-
-class Inventory:
-    """Inventory's device table behind respx: the read batch, the per-device internal
-    read, and the status batch, applied all or nothing.
-
-    `mode` decides each status batch: "ok" applies it; "refuse" answers 503 and writes
-    nothing (an outcome the caller cannot know); "reject" answers 422 and writes
-    nothing (a known refusal); "unreachable" raises ConnectError and "connect-timeout"
-    ConnectTimeout, both writing nothing (the request was never sent); "lost" writes
-    the whole batch and then raises ReadTimeout (the answer is lost after the commit).
-    `modes`, when set, is consumed one entry per call before `mode` applies. `on_call`
-    runs (awaited) before each status batch is judged.
-    """
-
-    def __init__(self, router, devices: dict[uuid.UUID, dict]):
-        self.devices = devices
-        self.mode = "ok"
-        self.modes: list[str] = []
-        self.on_call = None
-        self.calls: list[tuple[list[str], str]] = []
-        router.post(f"{INV}/devices/batch").mock(side_effect=self._read_batch)
-        router.get(url__regex=rf"^{INV}/devices/[^/]+/internal$").mock(side_effect=self._read)
-        self.route = router.post(STATUS_URL).mock(side_effect=self._status_batch)
-        router.route(url__startswith=CAB).mock(return_value=httpx.Response(204))
-
-    def status(self, device_id) -> str:
-        return self.devices[device_id]["status"]
-
-    def statuses(self) -> set[str]:
-        return {d["status"] for d in self.devices.values()}
-
-    def _read_batch(self, request):
-        ids = json.loads(request.content)["device_ids"]
-        items = [self.devices[uuid.UUID(i)] for i in ids if uuid.UUID(i) in self.devices]
-        return httpx.Response(200, json={"items": items})
-
-    def _read(self, request):
-        device_id = uuid.UUID(request.url.path.split("/")[-2])
-        if device_id not in self.devices:
-            return httpx.Response(404, json={"detail": "Device not found"})
-        return httpx.Response(200, json=self.devices[device_id])
-
-    async def _status_batch(self, request):
-        body = json.loads(request.content)
-        ids = [uuid.UUID(i) for i in body["device_ids"]]
-        self.calls.append(([str(i) for i in ids], body["status"]))
-        if self.on_call is not None:
-            await self.on_call()
-        mode = self.modes.pop(0) if self.modes else self.mode
-        if mode == "refuse":
-            return httpx.Response(503, json={"detail": "refused"})
-        if mode == "reject":
-            return httpx.Response(422, json={"detail": "rejected"})
-        if mode == "unreachable":
-            raise httpx.ConnectError("unreachable", request=request)
-        if mode == "connect-timeout":
-            raise httpx.ConnectTimeout("no connection", request=request)
-        missing = sorted(str(i) for i in ids if i not in self.devices)
-        if missing:
-            return httpx.Response(
-                404, json={"detail": {"error": "devices_not_found", "device_ids": missing}}
-            )
-        for i in ids:
-            self.devices[i]["status"] = body["status"]
-        if mode == "lost":
-            raise httpx.ReadTimeout("answer lost", request=request)
-        return httpx.Response(
-            200, json={"status": body["status"], "device_ids": sorted(map(str, set(ids)))}
-        )
-
-
-def _device(device_id: uuid.UUID, *, status="AVAILABLE", exclusive=True, topology="PHYSICAL"):
-    return {
-        "id": str(device_id),
-        "name": f"dev-{str(device_id)[:8]}",
-        "topology_type": topology,
-        "status": status,
-        "exclusive": exclusive,
-    }
 
 
 @pytest.fixture

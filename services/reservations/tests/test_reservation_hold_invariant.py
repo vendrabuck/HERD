@@ -15,9 +15,11 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from app.models.owed_release import OwedRelease
 from app.models.reservation import Reservation, ReservationStatus, TopologyType
 from app.schemas.reservation import ReservationUpdate
 from app.services.reservation_service import cancel_reservation, update_reservation
+from sqlalchemy import select
 
 from tests._harness import TestSessionLocal
 
@@ -196,9 +198,14 @@ async def test_release_skips_a_device_another_live_row_holds(spy):
     assert _calls(spy) == [([str(HELD)], "AVAILABLE")]
 
 
-async def test_holder_lookup_failure_falls_back_to_releasing(spy):
+async def test_a_release_whose_holder_lookup_fails_writes_nothing_and_stays_owed(spy):
     async with TestSessionLocal() as db:
         res = await _insert(db, ACTIVE, [HELD])
-        with patch(f"{SVC}._devices_held_by_others", new=AsyncMock(side_effect=RuntimeError("x"))):
-            await cancel_reservation(db, res.id, USER_ID, "token")
-    assert _calls(spy) == [([str(HELD)], "AVAILABLE")]
+        with patch(
+            f"{SVC}._devices_a_reservation_holds", new=AsyncMock(side_effect=RuntimeError("x"))
+        ):
+            cancelled = await cancel_reservation(db, res.id, USER_ID, "token")
+        assert cancelled.status == ReservationStatus.CANCELLED
+        owed = (await db.execute(select(OwedRelease.device_id))).scalars().all()
+    assert _calls(spy) == []
+    assert owed == [HELD]
