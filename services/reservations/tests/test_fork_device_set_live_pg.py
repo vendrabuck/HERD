@@ -9,9 +9,11 @@ reservations sends it. A wait is seen in `pg_stat_activity`, never assumed from 
 
 import asyncio
 import json
+import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -126,8 +128,8 @@ class Bench:
             task.cancel()
         await asyncio.gather(*self._started, return_exceptions=True)
 
-    async def save(self, *lines):
-        drawn = sorted({name for line in lines for name in line})
+    async def save(self, *lines, alone=""):
+        drawn = sorted({name for line in (*lines, alone) for name in line})
         canvas = {
             "nodes": [
                 {"id": n, "type": "device", "data": {"device": {"id": str(self.devices[n])}}}
@@ -494,3 +496,73 @@ async def test_a_create_whose_topology_draws_a_device_an_edit_added_meanwhile_ma
     async with bench.cabling.engine.connect() as conn:
         made = "SELECT count(*) FROM reservation_fork WHERE reservation_id = :r"
         assert await conn.scalar(text(made), {"r": other.rid}) == 1
+
+
+def _housekeeping(ledger_schema: str, cabling_schema: str) -> list[str]:
+    """The three queries of the operations runbook, on this suite's two schemas."""
+    runbook = (Path(__file__).resolve().parents[3] / "docs" / "OPERATIONS.md").read_text()
+    section = runbook.split("### Wires of devices a reservation no longer holds", 1)[1]
+    section = section.split("\n## ", 1)[0]
+    queries = re.findall(r"```sql\n(.*?);\n```", section, re.S)
+    for name, schema in (("reservations", ledger_schema), ("cabling", cabling_schema)):
+        queries = [re.sub(rf"\b{name}\.(?=[a-z])", f'"{schema}".', q) for q in queries]
+    return [q.replace(":", r"\:") for q in queries]
+
+
+async def test_the_housekeeping_queries_keep_what_an_edit_beside_them_owes(bench):
+    """The second waits for an edit under way and adds to what that edit left owed."""
+    find, release, owed = _housekeeping(bench.ledger.schema_name, bench.cabling.schema_name)
+    leave = delete(ReservationDevice).where(ReservationDevice.reservation_id == bench.rid)
+    c, b = (str(bench.devices[n]) for n in "CB")
+    async with bench.ledger.sessions() as db:
+        assert (await db.execute(text(find))).all() == []
+        await db.execute(leave.where(ReservationDevice.device_id == bench.devices["C"]))
+        await db.commit()
+        assert [str(row.device_id) for row in await db.execute(text(find))] == [c]
+
+    async def run():
+        async with bench.ledger.sessions() as db:
+            await db.execute(text(release))
+            await db.commit()
+
+    async with bench.ledger.sessions() as edit:
+        row = await edit.get(Reservation, bench.rid, with_for_update=True)
+        row.pending_fork_prune_device_ids = [b]
+        await edit.execute(leave.where(ReservationDevice.device_id == bench.devices["B"]))
+        await edit.flush()
+        beside = bench.start(run())
+        waiting = text(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+            " AND wait_event_type = 'Lock' AND query LIKE 'WITH latest%'"
+        )
+        async with asyncio.timeout(LIMIT):
+            while not await edit.scalar(waiting):
+                await edit.execute(text("SELECT pg_stat_clear_snapshot()"))
+                await asyncio.sleep(0.02)
+        await edit.commit()
+    await asyncio.wait_for(beside, LIMIT)
+    assert await bench.owed() == "BC"
+    async with bench.ledger.sessions() as db:
+        assert (await db.execute(text(find))).all() == []
+        assert [row.id for row in await db.execute(text(owed))] == [bench.rid]
+        await db.rollback()
+        await bench.tick()
+        assert (await bench.owed(), await bench.wired()) == ("", [])
+        assert (await db.execute(text(find))).all() == (await db.execute(text(owed))).all() == []
+
+
+async def test_a_device_drawn_with_no_wire_is_listed_with_nothing_to_release(bench):
+    """A release of nothing saves no version, so the canvas draws the device still."""
+    find, release, owed = _housekeeping(bench.ledger.schema_name, bench.cabling.schema_name)
+    assert (await bench.save("AB", alone="C")).status_code == 200
+    assert (await bench.edit("AB")).status_code == 200
+    for _ in range(2):
+        assert (await bench.owed(), await bench.wired()) == ("", ["AB"])
+        async with bench.ledger.sessions() as db:
+            [row] = await db.execute(text(find))
+            assert (row.device_id, row.wires, row.routes) == (str(bench.devices["C"]), 0, 0)
+            await db.execute(text(release))
+            await db.commit()
+            assert (await db.execute(text(find))).all() == []
+            assert len((await db.execute(text(owed))).all()) == 1
+        await bench.tick()

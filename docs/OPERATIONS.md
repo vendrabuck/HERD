@@ -196,11 +196,10 @@ image until the migration runs, so run it right after (the upgrade order above).
 `make migrate-reservations` revision 0027 adds `reservations.device_set_number` with the
 constant default 0, and `make migrate-cabling` revision 0019 adds the empty table
 `fork_device_sets`; neither rewrites a row (RES-FORK-28, TOPO-ORDER-3). Upgrade cabling
-before reservations, and stop the old reservations process before the new one starts: an old
-one changes a reservation's devices without raising the number. Until cabling is upgraded,
-an edit of an active reservation's devices answers 503 and changes nothing; saves, creates,
-and releases go on. Once both are upgraded, run the housekeeping step below ("Wires of
-devices a reservation no longer holds").
+before reservations, and stop the old reservations process before the new one starts: only
+the new one raises the number. Until cabling is upgraded, an edit of an active reservation's
+devices answers 503 and changes nothing; saves, creates, and releases go on. Once both are
+upgraded, run the housekeeping step below ("Wires of devices a reservation no longer holds").
 `make migrate-secrets` revision 0003 (issue #1650) adds `secrets.managed_by` and sets it
 to `integration` on every existing secret whose name starts with `webhook-signing-key-`
 (exactly and case sensitively). The secrets service runs it when it starts on the new
@@ -429,16 +428,17 @@ shared again.
 ### Wires of devices a reservation no longer holds
 
 A housekeeping step after the upgrade to the release that carries reservations revision 0027,
-once both reservations and cabling run it. Run both queries against the stack's database (for
+once both reservations and cabling run it. Run the queries against the stack's database (for
 example `docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"`), as a role
 that reads both schemas. Do not run the second one on v0.9.2 or earlier.
 
 The first only reads. It lists, for each active reservation, every device that its last saved
 live-edit canvas draws and that the reservation does not hold: the version and the time of
-that save, how many wires (`wires`) and Layer 3 routes (`routes`) the device has there, and
-the active reservations that hold the device now (`now_held_by`). It leaves out a device
-whose release is already owed, transit switches, which are no part of the canvas, and a
-canvas that holds no list of nodes. No rows means there is nothing to do.
+that save, and how many wires (`wires`) and Layer 3 routes (`routes`) the device has there. It
+leaves out a device whose release is already owed, transit switches, which are no part of the
+canvas, and a canvas that holds no list of nodes. A row with no wires and no routes has
+nothing to release: the device was only drawn. When there is no other row, there is nothing
+to do.
 
 ```sql
 WITH latest AS (
@@ -457,10 +457,7 @@ SELECT DISTINCT d.reservation_id, d.device_id, d.version_number AS saved_in_vers
        (SELECT count(*) FROM cabling.fork_connections c WHERE c.fork_id = d.fork_id
           AND d.device_id::uuid IN (c.device_a_id, c.device_b_id)) AS wires,
        (SELECT count(*) FROM cabling.fork_l3_routes l3 WHERE l3.fork_id = d.fork_id
-          AND l3.device_id = d.device_id::uuid) AS routes,
-       (SELECT string_agg(o.reservation_id::text, ', ') FROM reservations.reservation_devices o
-          JOIN reservations.reservations r2 ON r2.id = o.reservation_id AND r2.status = 'ACTIVE'
-          WHERE o.device_id = d.device_id::uuid) AS now_held_by
+          AND l3.device_id = d.device_id::uuid) AS routes
 FROM drawn d
 JOIN reservations.reservations r ON r.id = d.reservation_id AND r.status = 'ACTIVE'
 WHERE NOT EXISTS (SELECT 1 FROM reservations.reservation_devices m
@@ -470,9 +467,11 @@ ORDER BY 1, 2;
 ```
 
 The second writes the same devices into the owed releases of their reservations and answers
-each reservation it wrote with everything it owes now. It releases nothing itself: the
-expiration sweep releases the wires within the next ticks (RES-FORK-17), saves a version of
-the canvas without the devices, and tells execution, which takes the wires off the switches.
+each reservation it wrote with everything it owes now. It waits for an edit of such a
+reservation that is under way, and adds to what that edit left owed. It releases nothing
+itself: the expiration sweep releases the wires within the next ticks (RES-FORK-17), saves a
+version of the canvas without the devices, and tells execution, which takes the wires off the
+switches.
 
 ```sql
 WITH latest AS (
@@ -494,15 +493,25 @@ WITH latest AS (
                    THEN r.pending_fork_prune_device_ids::jsonb ELSE '[]'::jsonb END)) u) AS ids
   FROM reservations.reservations r
   WHERE r.status = 'ACTIVE' AND EXISTS (SELECT 1 FROM gone s WHERE s.reservation_id = r.id)
+  FOR UPDATE OF r
 )
 UPDATE reservations.reservations r SET pending_fork_prune_device_ids = owed.ids
 FROM owed WHERE owed.id = r.id AND r.status = 'ACTIVE'
 RETURNING r.id, r.pending_fork_prune_device_ids;
 ```
 
-A minute or two later the first query lists nothing, and the released wires show in the
-reservation's Wiring tab. A device that stays listed has a release that fails: look for
-`reservation_fork_prune_failed` in the reservations log.
+The third shows what is still owed. The sweep takes a batch of reservations on each tick, so
+the more of them the second query answered, the more ticks it takes until this one answers
+nothing.
+
+```sql
+SELECT r.id, r.pending_fork_prune_device_ids FROM reservations.reservations r
+WHERE r.status = 'ACTIVE' AND r.pending_fork_prune_device_ids IS NOT NULL ORDER BY r.id;
+```
+
+From then on the first query lists only devices with no wires and no routes, and the released
+wires show in each reservation's Wiring tab. A release that stays owed is one that fails:
+look for `reservation_fork_prune_failed` in the reservations log.
 
 ## Remote access to NATS and Postgres
 
