@@ -589,6 +589,17 @@ async def _validate_dynamic_requests(dynamic_requests, token: str) -> None:
             )
 
 
+def _shared_topology_type(devices: list[dict]) -> str | None:
+    """The one topology type of a booked device set, or None for no devices. Physical and
+    cloud devices never mix in one: more than one type is a ValueError."""
+    topology_types = {d["topology_type"] for d in devices}
+    if len(topology_types) > 1:
+        raise ValueError(
+            f"All devices must share the same topology type. Found: {', '.join(topology_types)}"
+        )
+    return next(iter(topology_types), None)
+
+
 class TopologyDeviceNotMember(ValueError):
     """Raised when topology_id's canvas names a device outside the reservation's
     device_ids (issue #701 phase 2, the early-refusal companion to the fork-save
@@ -3808,15 +3819,7 @@ async def create_reservation(
     # read it from, so it is CLOUD by construction (ADR 0004 materializes dynamic
     # instances as CLOUD inventory devices); issue #274. With physical devices the
     # existing all-or-nothing uniformity rule stands.
-    if devices:
-        topology_types = {d["topology_type"] for d in devices}
-        if len(topology_types) > 1:
-            raise ValueError(
-                f"All devices must share the same topology type. Found: {', '.join(topology_types)}"
-            )
-        topology_type = TopologyType(topology_types.pop())
-    else:
-        topology_type = TopologyType.CLOUD
+    topology_type = TopologyType(_shared_topology_type(devices) or TopologyType.CLOUD)
 
     # 2b. If a topology is referenced, validate every edge maps to a real path
     # in the cabling graph, and (issue #701 phase 2) that every canvas device is
@@ -5497,14 +5500,9 @@ async def update_reservation(
                 # devices alone.
                 judged_devices = [*new_devices, *kept_unseen]
                 instance_ids = _held_instance_device_ids(reservation, judged_devices, old_set)
-                topology_types = {
-                    d["topology_type"] for d in judged_devices if str(d["id"]) not in instance_ids
-                }
-                if len(topology_types) > 1:
-                    raise ValueError(
-                        f"All devices must share the same topology type. "
-                        f"Found: {', '.join(topology_types)}"
-                    )
+                _shared_topology_type(
+                    [d for d in judged_devices if str(d["id"]) not in instance_ids]
+                )
             elif user_id == reservation.user_id:
                 names = await _names_for_nameless(reservation, data.device_ids, token)
 
