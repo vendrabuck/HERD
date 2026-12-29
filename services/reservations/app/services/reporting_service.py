@@ -463,7 +463,7 @@ class _UserHours:
             )
             for uid, hours in self.tally.hours.items()
         ]
-        return sorted(rows, key=lambda b: b.hours, reverse=True)
+        return sorted(rows, key=lambda b: (-b.hours, b.user_id))
 
 
 class _TopologyTypeHours:
@@ -484,7 +484,7 @@ class _TopologyTypeHours:
             )
             for topology_type, hours in self.tally.hours.items()
         ]
-        return sorted(rows, key=lambda b: b.hours, reverse=True)
+        return sorted(rows, key=lambda b: (-b.hours, b.topology_type.value))
 
 
 class _DayHours:
@@ -542,7 +542,7 @@ class _DeviceHours:
                     device_name=device_names.get(device_id, ""),
                 )
             )
-        return sorted(rows, key=lambda b: b.hours, reverse=True)
+        return sorted(rows, key=lambda b: (-b.hours, b.device_id))
 
 
 class _PurposeHours:
@@ -567,7 +567,7 @@ class _PurposeHours:
             )
             for purpose, reservations in self.tally.reservations.items()
         ]
-        return sorted(rows, key=lambda b: b.device_hours, reverse=True)
+        return sorted(rows, key=lambda b: (-b.device_hours, b.purpose_category))
 
 
 class _UserPurposeHours:
@@ -591,7 +591,7 @@ class _UserPurposeHours:
             )
             for (uid, purpose), reservations in self.tally.reservations.items()
         ]
-        return sorted(rows, key=lambda b: b.device_hours, reverse=True)
+        return sorted(rows, key=lambda b: (-b.device_hours, b.user_id, b.purpose_category))
 
 
 class _DevicePurposeHours:
@@ -629,7 +629,7 @@ class _DevicePurposeHours:
                     device_name=device_names.get(device_id, ""),
                 )
             )
-        return sorted(rows, key=lambda b: b.device_hours, reverse=True)
+        return sorted(rows, key=lambda b: (-b.device_hours, b.device_id, b.purpose_category))
 
 
 class _FleetHours:
@@ -1212,7 +1212,7 @@ def rollup_by_group(
         )
         for gid in hours
     ]
-    return sorted(buckets, key=lambda b: b.hours, reverse=True)
+    return sorted(buckets, key=lambda b: (-b.hours, "" if b.group_id is None else str(b.group_id)))
 
 
 # Execution's run initiators (its `RunInitiator`, CFG-RUN-10) the report names. The
