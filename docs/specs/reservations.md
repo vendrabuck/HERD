@@ -1062,10 +1062,12 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
   - a second write, of 10 seconds at most, when a device reads `AVAILABLE` while a
     reservation has it (RES-HOLD-13);
   - the devices' locks (RES-HOLD-3). Another release of one of them holds these while
-    inventory takes its write, and one the sweep repeats while it reads the device too.
+    inventory takes its writes, two at most and 10 seconds each, and one the sweep repeats
+    while it reads the device too. A booking of one of them waits as long.
 
-  So with inventory hanging and many requests at once, some answer later than after 20
-  seconds. A release that gets no connection fails like any other try, and stays owed. \
+  So with inventory hanging, some requests answer later than after 20 seconds (section 13 has
+  the longest of these waits). A release that gets no connection fails like any other try,
+  and stays owed. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_release_exclusive_devices_best_effort`); `services/reservations/app/tasks/expiration.py` (`_run_expiration_cycle`) \
   Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_cancel_reservation_tries_once_and_logs_when_release_fails`, `test_release_reservation_tries_once_and_logs_when_inventory_fails`); `services/reservations/tests/test_owed_release.py` (`test_a_request_tries_the_release_once`)
 - **RES-HOLD-8.** Without `INTERNAL_API_TOKEN` configured, no inventory status write is
@@ -3789,17 +3791,27 @@ than an integration test's bound.
   between the holder check and the `AVAILABLE` write (RES-HOLD-3), but these do:
   - a write inventory received and did not answer in 10 seconds may be applied at any later
     time, when the locks are gone. An `AVAILABLE` applied after a later booking's `RESERVED`
-    shows that booking's device `AVAILABLE`. The sweep sets it `RESERVED` at its next try
-    that can read the device, since the release is still owed (RES-HOLD-13). One applied only
-    after such a try has read `RESERVED` and settled the debt is not put right: the device
-    reads `AVAILABLE` until that booking ends. The row conflict check prevents a double
-    booking in either case;
+    shows that booking's device `AVAILABLE`. A release sends one for every free device it
+    can read, whatever its status, one that is `AVAILABLE` already included (RES-HOLD-13), so
+    each of them can be that late write. Its release is still owed, since it got no answer,
+    and the sweep sets the device `RESERVED` at its next try that can read it. But a try that
+    reads the device before the late write is applied finds the status right and settles the
+    debt. With no release of the device owed, nothing puts right what is applied after that:
+    the device reads `AVAILABLE` until that booking ends or gives it up, or an admin sets it
+    `RESERVED` (issue #2533). The row conflict check prevents a double booking in either case;
   - a `RESERVED` applied so late, after the release that followed it, leaves the device
     `RESERVED` with nothing owed. The query named in the next item finds it;
   - a device an admin sets `RESERVED` by hand while its release is owed is released;
   - a `RESERVED` a hold sets overwrites whatever the status is, so a scheduled reservation
     that starts sets a device an admin has in `MAINTENANCE` or `OFFLINE` `RESERVED`, and its
     end sets it `AVAILABLE`.
+- A release can write twice under the devices' locks (RES-HOLD-7), which takes this rare
+  state: a reservation ends that has a free device and also one that another live reservation
+  has while inventory shows it `AVAILABLE`. When inventory answers the first write after
+  nearly 10 seconds and the second not at all, the cancel takes some 20 seconds, 30 when the
+  read before them is as slow, and a booking of one of the devices waits some 20 for the
+  locks. Before issue #2531 a first try made only the first of these writes, and each
+  waited 10 seconds less.
 - A create, a scheduled activation, or an edit that loses its row to a cancel while it sets
   devices `RESERVED` owes the release from the moment it finds out (RES-HOLD-11). A process
   that stops between that write and that moment, a few milliseconds, or that cannot reach
