@@ -877,7 +877,7 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   the component's. The row's switch counts because the allocation may no longer list it: a
   scope refresh rewrites `switch_device_ids` from the current wiring, and a release
   trims from `defined_switch_ids` the switches it deleted the VLAN on. A `RELEASED`
-  allocation with such a row exists when it was released before the row was first
+  allocation with an owed row exists when it was released before the row was first
   written on it (a lost join's owed undo, a frozen join's park, a first join that
   failed and was parked later) or by a release from before WIRE-VLAN-4 kept it. The
   reservation's own rows do not hold a number from its own re-allocation. Each

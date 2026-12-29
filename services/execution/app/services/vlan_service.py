@@ -37,9 +37,8 @@ A number stays assigned while a membership row that is not RELEASED names its al
 the release's WHERE asks named_by_an_unreleased_membership, and nothing else is asked
 anywhere. The picker counts as in use the number of every allocation, RELEASED ones
 included, that a row of another reservation still owes a removal on, and of every RELEASED
-one such a row is ACTIVE on (_owed_removal_allocations), so a number an earlier release
-freed under such a row is not assigned to another reservation in reach of the allocation or
-of the row's switch.
+one such a row is ACTIVE on (_owed_removal_allocations), so such a number is not assigned to
+another reservation in reach of the allocation or of the row's switch.
 
 The other side of that release (issue #1413) is here too: hold_active_allocation is
 the share lock a join's start and its record take before they write the row, and
