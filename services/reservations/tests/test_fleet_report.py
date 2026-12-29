@@ -22,6 +22,7 @@ from app.main import app
 from app.models.reservation import Reservation, ReservationStatus
 from app.routers.reservations import bearer_scheme
 from app.schemas.reservation import FleetDeviceBucket, FleetSection, UtilizationReport
+from app.services.activity_service import HOUR
 from app.services.reporting_service import (
     _build_fleet_section,
     build_utilization_report,
@@ -291,7 +292,7 @@ def test_fleet_devices_are_listed_busiest_first_then_by_name():
             _inventory_device(lower_a, "a"),
             _inventory_device(upper_b, "B"),
         ],
-        {zz: 6.0, lower_a: 6.0, upper_b: 6.0, d9: 6.0, d10: 6.0, mid: 3.0},
+        {**dict.fromkeys((zz, lower_a, upper_b, d9, d10), 6 * HOUR), mid: 3 * HOUR},
         {zz: 1, lower_a: 2, upper_b: 1, d9: 1, d10: 1, mid: 1},
         WINDOW_START,
         WINDOW_END,
@@ -326,7 +327,7 @@ def test_fleet_order_compares_the_rounded_pct_and_keeps_inventory_order_on_a_ful
             _inventory_device(twins[2], "twin"),
             _inventory_device(bc, "bc"),
         ],
-        {ba: 12.0, bb: 12.001, bc: 12.0024},
+        {ba: 12 * HOUR, bb: 12.001 * HOUR, bc: 12.0024 * HOUR},
         {ba: 1, bb: 1, bc: 1},
         WINDOW_START,
         WINDOW_END,

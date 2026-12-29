@@ -1,6 +1,6 @@
 """The utilization report's day section is split at UTC midnights for any offset (issue #1523).
 
-OPS-REPORT-4. Before the fix, ``_split_hours_per_day`` built "the next UTC midnight"
+OPS-REPORT-4. Before the fix, the split built "the next UTC midnight"
 from the LOCAL date fields of an offset-aware bound and labeled each slice with the
 local date, and the report routes passed ``start`` and ``end`` through as parsed. A
 ``start`` late in its local day with a negative offset (2026-03-31T20:00-08:00, which
@@ -23,7 +23,6 @@ independent date-indexed oracle over a seeded random sample (no new dependency) 
 asserts the sample really covers each shape it claims to.
 """
 
-import math
 import random
 import time
 import uuid
@@ -36,7 +35,8 @@ from app.dependencies.auth import get_current_user_payload, require_admin
 from app.main import app
 from app.models.reservation import Reservation, ReservationStatus
 from app.routers.reservations import bearer_scheme
-from app.services.reporting_service import _split_hours_per_day, build_utilization_report
+from app.services.activity_service import HOUR
+from app.services.reporting_service import _split_per_day, build_utilization_report
 from herd_common.enums import TopologyType
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -53,6 +53,11 @@ def _tz(hours: int, minutes: int = 0) -> timezone:
 
 
 # --- unit: the helper, hand-computed cases ---
+
+
+def _split_hours_per_day(start, end):
+    """`_split_per_day` with each day's time in hours, as the cases below are written."""
+    return [(day, time_used / HOUR) for day, time_used in _split_per_day(start, end)]
 
 
 def test_split_hours_negative_offset_start_late_in_local_day():
@@ -167,9 +172,9 @@ def _render(instant: datetime, offset_minutes: int | None) -> datetime:
     return instant.astimezone(timezone(timedelta(minutes=offset_minutes)))
 
 
-def _oracle(start: datetime, end: datetime) -> list[tuple[str, float]]:
+def _oracle(start: datetime, end: datetime) -> list[tuple[str, timedelta]]:
     """Date-indexed, not cursor-based: the overlap of [start, end) with each UTC day."""
-    out: list[tuple[str, float]] = []
+    out: list[tuple[str, timedelta]] = []
     day = start.date()
     while True:
         lo = datetime(day.year, day.month, day.day, tzinfo=UTC)
@@ -177,7 +182,7 @@ def _oracle(start: datetime, end: datetime) -> list[tuple[str, float]]:
             return out
         hi = lo + timedelta(days=1)
         a, b = max(lo, start), min(hi, end)
-        out.append((day.isoformat(), (b - a).total_seconds() / 3600.0))
+        out.append((day.isoformat(), b - a))
         day += timedelta(days=1)
 
 
@@ -218,21 +223,16 @@ def test_split_hours_property_any_offsets_any_window():
         start_off, end_off = rng.choice(_OFFSETS), rng.choice(_OFFSETS)
         start, end = _render(start_utc, start_off), _render(end_utc, end_off)
 
-        got = _split_hours_per_day(start, end)
+        got = _split_per_day(start, end)
 
         assert got == _oracle(start_utc, end_utc), (start.isoformat(), end.isoformat())
         assert got, (start.isoformat(), end.isoformat())
-        assert all(hours > 0 for _, hours in got)
+        assert all(time_used > timedelta() for _, time_used in got)
         days = [date.fromisoformat(label) for label, _ in got]
         assert days[0] == start_utc.date()
         assert all(b - a == timedelta(days=1) for a, b in zip(days, days[1:]))
-        assert all(hours == 24.0 for _, hours in got[1:-1])
-        assert math.isclose(
-            sum(hours for _, hours in got),
-            (end_utc - start_utc).total_seconds() / 3600.0,
-            rel_tol=1e-12,
-            abs_tol=1e-9,
-        )
+        assert all(time_used == timedelta(days=1) for _, time_used in got[1:-1])
+        assert sum((t for _, t in got), timedelta()) == end_utc - start_utc
 
         crossings = len(got) - 1
         seen[
