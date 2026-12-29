@@ -947,7 +947,7 @@ on the canvas must be part of the booking, and any routing intent must be valid.
   before RES-TOPO-2 to RES-TOPO-4: what a changed canvas holds is nothing the caller saw.
   Nothing is written. Every write of a topology moves its revision, a rename included
   (TOPO-EDIT-8), so a booking can be refused that would have been the same; the editor books
-  again by itself then (TOPO-UI-45). `topology_revision` is a whole number from 0 to
+  again by itself then (TOPO-UI-43). `topology_revision` is a whole number from 0 to
   2147483647, and needs a `topology_id` (422 otherwise); null is the field left out, and
   without it nothing here applies. By decision (issue #2427). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_validate_topology_connectivity`, `_version_at_the_revision_seen`, `TopologyNotAsSeen`); `services/reservations/app/schemas/reservation.py` (`ReservationCreate`); `services/reservations/app/routers/reservations.py` (`create_new_reservation`) \
