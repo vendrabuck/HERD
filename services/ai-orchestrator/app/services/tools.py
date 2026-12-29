@@ -225,7 +225,7 @@ class ToolCallRecord:
     error: str | None = None
     # When the call started, by time.monotonic, while it runs; None once it has ended.
     started: float | None = None
-    # What the call did to inventory (AI-WRITE-9). Only _write_answer sets the two, and
+    # What the call did to inventory (AI-WRITE-8). Only _write_answer sets the two, and
     # never both. `outcome_unknown`: a write whose request was sent, or may have been sent,
     # and whose outcome is not known (AI-WRITE-7). `side_effect`: what a write that inventory
     # took left there, its ids None where the answer could not be read. A call with
