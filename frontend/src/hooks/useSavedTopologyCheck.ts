@@ -26,6 +26,7 @@ export function useSavedTopologyCheck(
     let saved: TopologyDetail;
     try {
       saved = await forTheAccountSignedIn(() => fetchTopology(id));
+      if (!Number.isInteger(saved?.revision)) throw new TypeError("the answer is no topology");
     } catch {
       if (isAwaited()) toast.error(SAVED_TOPOLOGY_UNREAD_TEXT);
       return null;

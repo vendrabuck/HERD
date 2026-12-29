@@ -102,6 +102,7 @@ const STORED: CanvasData = {
   edges: [line("e-ab", "n-a", "n-b", { source_port_name: "eth1", target_port_name: "eth2" })],
   selectedEdgeLayer: "L1",
 };
+const STORED_ROW = { id: TOPO_ID, name: "Shared lab", canvas_data: STORED };
 const THEIRS: CanvasData = { ...STORED, edges: [] };
 
 interface Put {
@@ -606,6 +607,8 @@ describe("the topology saved elsewhere while the reservation form is open (issue
   it.each([
     ["no answer", () => HttpResponse.error()],
     ["the topology is gone", () => HttpResponse.json({ detail: "Topology not found" }, { status: 404 })],
+    ["an answer that is no topology", () => HttpResponse.json(null)],
+    ["an answer that names no revision", () => HttpResponse.json({ ...STORED_ROW, revision: undefined })],
   ])("a topology that cannot be read (%s) books nothing, says so, and keeps the form", async (_label, respond) => {
     const lab = serve();
     await open();

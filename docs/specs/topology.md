@@ -2356,8 +2356,8 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   another clone. While the account is not read yet the save is offered, and cabling judges
   it. \
   Create reads the topology again before it books: when it no longer gives the booking on
-  screen the form closes and the question is asked, and when it cannot be read, or is
-  gone, nothing is booked, the form stays, and a toast reads `Nothing was reserved,
+  screen the form closes and the question is asked, and when it cannot be read, is
+  gone, or is answered with no whole number for its revision, nothing is booked, the form stays, and a toast reads `Nothing was reserved,
   because the saved topology could not be read. Try again.` Cancel while that read is out
   books nothing, and its answer then says and changes nothing. The booking names the
   revision that was read, so a write after the read refuses it (TOPO-UI-43). The drawing
