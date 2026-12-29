@@ -1,9 +1,8 @@
 """Write a VLAN membership row for each port whose join only the run history records.
 
 The rule is WIRE-LEDGER-23. From this release a port's row is committed before the switch is
-asked to join it (WIRE-L2-9), and the ledger alone says which numbers a port may hold. This
-revision brings the ledger to that state. It calls no driver and no other service: the retry
-finishes the rows it writes.
+asked to join it (WIRE-L2-9). This revision writes that row for the joins the run history
+records. It calls no driver and no other service: the retry finishes the rows it writes.
 
 A wiring join is an `execution_runs` row of action `add_to_vlan` under the wiring system user
 (the nil UUID), a retry of such a run included, whatever its status: a call that failed or

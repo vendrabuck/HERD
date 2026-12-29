@@ -313,7 +313,7 @@ def unclaimed(model, now: datetime):
 def join_claim_until() -> datetime:
     """When the claim of an L2 join started now ends (`l2_join_start`, WIRE-L2-9): the budget
     of one more driver action than a row's own, for the undo a lost join may drive (issue
-    #1413). 7 minutes at the defaults."""
+    #1413). 7 minutes at the defaults. A call's wait for a free worker thread is not in it."""
     return datetime.now(timezone.utc) + claim_budget(ROW_DRIVER_ACTIONS + 1)
 
 

@@ -1906,8 +1906,10 @@ goes, the port leaves it.
   cancelled pass leaves it standing while its driver call may still run on its worker
   thread. \
   The claim lasts `claim_budget(4)` (WIRE-CLAIM-3), 420 seconds at the defaults and 660 with
-  `ALLOW_DRIVER_PIP_INSTALL` on, counted from the start. A port whose pass ended without
-  recording an outcome waits until that stamp has passed, and the first retry tick after it
+  `ALLOW_DRIVER_PIP_INSTALL` on, counted from the start. It does not cover the wait of the
+  driver call for a free worker thread (CFG-SBX-12): a call that waits while every worker is
+  busy can start after the claim has ended. A port whose pass ended without recording an
+  outcome waits until that stamp has passed, and the first retry tick after it
   drives the port, at most one `WIRING_RETRY_INTERVAL_SECONDS` later (60 at the default) when
   the tick is not behind; a save or a manual retry made after the stamp drives it too. A tick
   one second before the stamp drives nothing for it. That holds at the attempts cap too, where
@@ -4155,8 +4157,9 @@ real retry. No integration or browser test applies: a stack starts at the head.
 - A port whose pass died while joining it waits for the end of that pass's claim before any
   other pass drives it (WIRE-L2-9): up to 420 seconds from the start at the defaults, and then
   the next retry tick. By the owner's decision of 2026-12-28 the wait is not shortened: the
-  claim covers the worst case of the driver call, which may still be running. Recorded in the
-  docstrings of `start_l2_join` and `join_claim_until`.
+  claim covers the worst case of the driver call once a worker thread has taken it, and the
+  call may still be running. Recorded in the docstrings of `start_l2_join` and
+  `join_claim_until`.
 - An allocation is held from the write that records a row on it (WIRE-VLAN-4),
   and the number of a `RELEASED` one from the write that makes a row owe a removal from
   it (WIRE-VLAN-2). An assignment made before that write is not changed, and the row is

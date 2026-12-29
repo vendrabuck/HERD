@@ -1,8 +1,8 @@
 """Migration 0036 on staged run histories, shared by test_joins_of_the_run_history.py
 (SQLite) and test_joins_of_the_run_history_live_pg.py (PostgreSQL 16) (WIRE-LEDGER-23).
 
-`RunHistoryStage` is `JoinStage` whose joins write no row before the switch is asked, as the
-releases before 0036 made them, and `migrate()` runs the real migration on its database.
+`RunHistoryStage` is `JoinStage` whose joins leave a run and no membership row, which is what
+the migration reads, and `migrate()` runs the real migration on its database.
 """
 
 import uuid
@@ -192,8 +192,7 @@ async def the_direction(stage: RunHistoryStage, *, ended: bool, released: bool) 
 
 
 async def the_retry_finishes_the_rows(stage: RunHistoryStage, *, ended: bool) -> None:
-    """A join of an earlier release whose record was refused: the port is in the number and no
-    row names it. After the migration the number is not assigned to another reservation, and
+    """A port with a run and no row. The migration writes its row, which keeps the number, and
     the retry removes the port, or joins it when the fork still asks for it."""
     await stage.seed_n1()
     with patch.object(l2_join_start, "start_l2_join", new=_no_row_first):

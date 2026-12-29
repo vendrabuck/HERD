@@ -15,6 +15,7 @@ from app.database import Base
 from app.models.l2_port_assignment import L2PortAssignment
 from app.services import nats_consumer
 from app.services.l1_assignment_service import get_wiring_state
+from app.services.l2_membership_service import LANDED_JOIN_PENDING_REMOVAL
 from app.services.wiring_retry_service import WiringReservationFrozen
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -190,3 +191,25 @@ async def test_an_owed_removal_is_driven_beside_the_port_s_next_reservation(stag
     await history._end(history.e)
     assert history.broken_rule == []
     assert await history.left() == (0, 0, 0)
+
+
+async def test_a_row_a_tick_released_since_the_teardown_read_it_is_not_parked(stage):
+    """The tick removes a port whose removal is owed between the teardown's read of the row
+    and the row's own step: the step answers that nothing is left to remove."""
+    await stage.seed_n1()
+    await stage.seed_row(
+        P1, status="FAILED", intended="RELEASED", last_error=LANDED_JOIN_PENDING_REMOVAL
+    )
+    stage.members.add((stage.s1, P1, stage.vlan))
+    await stage.end()
+    real, answers = nats_consumer._park_l2_for_teardown, []
+
+    async def _after_a_tick(*args):
+        await stage.tick()
+        answers.append(await real(*args))
+        return answers[-1]
+
+    with patch.object(nats_consumer, "_park_l2_for_teardown", new=_after_a_tick):
+        await stage.step("teardown", stage.teardown())
+    assert answers == [False]
+    assert stage.members == set() and stage.broken_rule == []
