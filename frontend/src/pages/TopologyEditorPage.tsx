@@ -28,6 +28,8 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   fetchTopology,
   fetchVersion,
+  judgeLostTopologyWrite,
+  TopologySaveUnconfirmed,
   useCloneTopology,
   useTopology,
   useUpdateTopology,
@@ -43,18 +45,20 @@ import {
 } from "@/api/reservations";
 import {
   errorDetail,
-  responseStatus,
   listedBlockers,
   restoreBlockedDetail,
   topologyChangedDetail,
 } from "@/lib/errors";
+import { REFUSES_WITH_4XX_ONLY } from "@/lib/removalOutcome";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import {
   RELOAD_FAILED_FALLBACK,
   restoreAnswerLostText,
   restoreNotTakenText,
   SAVE_REFUSED_AFTER_LANDING_TEXT,
-  sameJson,
+  SAVE_UNCONFIRMED_TEXT,
+  saveUnconfirmedAfterLeavingText,
+  saveUnconfirmedToastId,
 } from "@/lib/topologySaveConflict";
 import { versionOnScreenText } from "@/lib/versionOnScreen";
 import { useForkVersionPreview } from "@/hooks/useForkVersionPreview";
@@ -1792,6 +1796,8 @@ function TopologyEditorInner() {
   // screen; a failure has been said by then.
   const saveNaming = async (expectedRevision: number | null): Promise<boolean> => {
     if (!id || !canvasReady || expectedRevision === null) return false;
+    // What an earlier Save was not known to have done is this one's to say now.
+    toast.dismiss(saveUnconfirmedToastId(id));
     const trimmed = description.trim();
     // Issue #1887 (TOPO-UI-37): the answer to this Save, taken or refused,
     // changes the editor and the cached topology only when no landing (a
@@ -1842,6 +1848,16 @@ function TopologyEditorInner() {
           });
         } else toast.error(SAVE_REFUSED_AFTER_LANDING_TEXT);
         return false;
+      }
+      if (err instanceof TopologySaveUnconfirmed) {
+        const toastId = saveUnconfirmedToastId(id);
+        if (ownsCanvas()) toastErrorUntilDismissed(SAVE_UNCONFIRMED_TEXT[err.found], { id: toastId });
+        else {
+          toastErrorUntilDismissed(saveUnconfirmedAfterLeavingText(topology?.name ?? ""), {
+            id: toastId,
+            className: BREAK_ANYWHERE_CLASS,
+          });
+        }
       }
       // Any other failure: the mutation's onError already surfaced it as a
       // toast. Swallow here so the success path below does not run and the
@@ -2222,38 +2238,24 @@ function TopologyEditorInner() {
     [landStoredCanvas],
   );
 
-  // A Restore that got no usable answer (no answer, an unreadable one, a 5xx,
-  // a gateway 502 or 504) may have been stored (issue #1813, TOPO-UI-11): read
-  // the topology and the version again. When the stored canvas is the
-  // version's (a null canvas included), it goes on screen as a Restore's
-  // answer would; when it is not, the restore was not stored when read, but
-  // may still be (cabling may commit it after this read), so the screen is
-  // kept; when either read fails, the restore may have happened. Either way
-  // the next Save, naming the revision the screen was read at, is refused if
-  // the restore was stored (TOPO-UI-37).
+  // A Restore that got no usable answer may have been stored (issue #1813,
+  // TOPO-UI-11): judged by the topology and the version read again
+  // (`judgeLostTopologyWrite`). A stored one goes on screen as a Restore's answer
+  // would. Otherwise the screen is kept, and the next Save, naming the revision the
+  // screen was read at, is refused if the restore was stored after all (TOPO-UI-37).
   const recheckLostRestore = useCallback(
     async (versionId: string): Promise<RestoreLanding | "not-taken" | "unknown"> => {
       if (!id) return "unknown";
-      let stored: TopologyDetail;
-      let versionCanvas: unknown;
-      try {
-        [stored, versionCanvas] = await forTheAccountSignedIn(() =>
-          Promise.all([
-            queryClient.fetchQuery({
-              queryKey: ["topologies", id],
-              queryFn: () => fetchTopology(id),
-              staleTime: 0,
-            }),
-            fetchVersion(id, versionId).then((v) => v.canvas_data),
-          ]),
-        );
-      } catch {
-        return "unknown";
-      }
-      if (sameJson(stored.canvas_data, versionCanvas)) {
-        return landRestoredTopology(stored);
-      }
-      return "not-taken";
+      const judged = await judgeLostTopologyWrite(
+        id,
+        async (signal) => (await fetchVersion(id, versionId, signal)).canvas_data,
+      );
+      if (judged.kind === "unread") return "unknown";
+      // As after any write: a read already out is dropped for a new one, and what was read
+      // here stands until that lands.
+      queryClient.invalidateQueries({ queryKey: ["topologies", id], exact: true });
+      queryClient.setQueryData(["topologies", id], judged.topology);
+      return judged.kind === "stored" ? landRestoredTopology(judged.topology) : "not-taken";
     },
     [id, queryClient, landRestoredTopology],
   );
@@ -2281,8 +2283,7 @@ function TopologyEditorInner() {
         if (ownDialogOpen()) closeRestoreDialog();
         toastRestoreLanding(landing, target.version_number);
       } catch (err) {
-        const status = responseStatus(err);
-        if (status === null || status >= 500) {
+        if (REFUSES_WITH_4XX_ONLY(err)) {
           // No usable answer: the route refuses only with a 4xx before it
           // writes, so this one may follow a stored restore (issue #1813).
           // The dialog reads Restoring... until the reads below are done.

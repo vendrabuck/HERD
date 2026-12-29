@@ -13,6 +13,7 @@ vi.mock("react-hot-toast", () => ({
   default: { success: toastSuccess, error: toastError },
 }));
 
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { server } from "../mocks/server";
 import {
   useTopology,
@@ -36,10 +37,14 @@ const TOPO = {
   description: null,
   topology_type: "PHYSICAL",
   canvas_data: null,
+  revision: 1,
   version_number: 1,
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-01T00:00:00Z",
 };
+
+// A Save as the editor sends it.
+const SAVE = { id: "t1", canvas_data: { nodes: [], edges: [] }, expected_revision: 1 };
 
 describe("topologies api hooks", () => {
   it("useTopology is disabled without an id", () => {
@@ -97,7 +102,7 @@ describe("topologies api hooks", () => {
     const { result } = renderHook(() => useUpdateTopology(), { wrapper });
     await act(async () => {
       await result.current.mutateAsync({
-        id: "t1",
+        ...SAVE,
         description: "now with rationale",
       });
     });
@@ -185,36 +190,42 @@ describe("topology mutation error toasts (#135)", () => {
     );
     const { result } = renderHook(() => useUpdateTopology(), { wrapper });
     await act(async () => {
-      await result.current.mutateAsync({ id: "t1", description: "x" }).catch(() => {});
+      await result.current.mutateAsync(SAVE).catch(() => {});
     });
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(toastError).toHaveBeenCalledWith("stale version conflict");
     expect(toastSuccess).not.toHaveBeenCalled();
   });
 
-  it("useUpdateTopology toasts the edit lock's sentence, which stands beside its reservations (issue #2343)", async () => {
-    server.use(
-      http.put("/api/cabling/topologies/t1", () =>
-        HttpResponse.json({ detail: { message: "in use by another user", reservations: [] } }, { status: 409 }),
-      ),
-    );
+  const REFUSALS: Array<[string, number, object, unknown[]]> = [
+    ["the edit lock's sentence", 409, { message: "in use by another user", reservations: [] }, ["in use by another user", { className: BREAK_ANYWHERE_CLASS }]],
+    [
+      "the edit lock's sentence and the reservations it names",
+      409,
+      { message: "in use", reservations: [{ status: "ACTIVE", purpose: "Core soak", owner_name: "alice", id: "0123456789" }, { status: "PENDING" }] },
+      ["in use: \u2068Core soak\u2069 (\u2068alice\u2069), ACTIVE; another user's reservation, PENDING", { className: BREAK_ANYWHERE_CLASS }],
+    ],
+    ["the reservations of a lock with no sentence", 409, { reservations: [{ status: "ACTIVE" }] }, ["Failed to save topology: another user's reservation, ACTIVE", { className: BREAK_ANYWHERE_CLASS }]],
+    ["the sentence of a 428 revision_required", 428, { error: "revision_required", message: "send expected_revision" }, ["send expected_revision"]],
+    ["the sentence of a topology_changed with no revision to overwrite", 409, { error: "topology_changed", message: "changed" }, ["changed"]],
+  ];
+  it.each(REFUSALS)("useUpdateTopology toasts %s (issues #1865, #2344)", async (_name, status, detail, shown) => {
+    server.use(http.put("/api/cabling/topologies/t1", () => HttpResponse.json({ detail }, { status })));
     const { result } = renderHook(() => useUpdateTopology(), { wrapper });
     await act(async () => {
-      await result.current.mutateAsync({ id: "t1", description: "x" }).catch(() => {});
+      await result.current.mutateAsync(SAVE).catch(() => {});
     });
-    expect(toastError.mock.calls).toEqual([["in use by another user"]]);
+    expect(toastError.mock.calls).toEqual([shown]);
   });
 
-  it("useUpdateTopology falls back to a generic save error message", async () => {
-    server.use(
-      http.put("/api/cabling/topologies/t1", () => HttpResponse.json({}, { status: 500 })),
-    );
+  it("useUpdateTopology falls back to a generic message for a refusal with no text", async () => {
+    server.use(http.put("/api/cabling/topologies/t1", () => HttpResponse.json({}, { status: 403 })));
     const { result } = renderHook(() => useUpdateTopology(), { wrapper });
     await act(async () => {
-      await result.current.mutateAsync({ id: "t1", description: "x" }).catch(() => {});
+      await result.current.mutateAsync(SAVE).catch(() => {});
     });
     await waitFor(() => expect(result.current.isError).toBe(true));
-    expect(toastError).toHaveBeenCalledWith("Failed to save topology");
+    expect(toastError.mock.calls).toEqual([["Failed to save topology"]]);
   });
 
   it("useCreateTopology toasts on failure", async () => {

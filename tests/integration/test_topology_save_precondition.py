@@ -158,7 +158,14 @@ async def test_a_canvas_naming_no_revision_over_a_stored_canvas_is_428(user_clie
             f"/cabling/topologies/{topology_id}", json={"canvas_data": CANVAS_A}
         )
         assert resp.status_code == 428, resp.text
-        assert resp.json()["detail"]["error"] == "revision_required"
+        # The editor shows the `message` (TOPO-UI-42).
+        assert resp.json()["detail"] == {
+            "error": "revision_required",
+            "message": (
+                "This topology already has a canvas; send expected_revision, the revision "
+                "the canvas was read at, to replace it"
+            ),
+        }
         stored = (await user_client.get(f"/cabling/topologies/{topology_id}")).json()
         assert (stored["revision"], stored["canvas_data"]) == (read_at, CANVAS_1)
     finally:

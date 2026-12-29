@@ -2765,10 +2765,10 @@ plain sentences.
   time. Retry the request.`, for a 504 without one, as a gateway's is; issue #2034),
   prefixes 400s with `Upload rejected:` and 502s with `AI proposal rejected:`, and on a
   429 says `Daily AI limit reached; it resets at <time>`, the quota's `reset_at`
-  (AI-QUOTA-2) in the viewer's own time zone (`dailyAiLimitText`; a string or list detail
-  is shown as text instead, and any other body reads `Daily AI limit reached`). Any other
-  status, AI-UI-19's 422 apart, shows the server's reason through `errorDetail`, a string
-  or a validation list; `Failed to generate topology` is only for an answer with no usable
+  (AI-QUOTA-2) in the viewer's own time zone (`dailyAiLimitText`; a string or list detail,
+  or the `message` of an object, is shown as text instead, and any other body reads `Daily AI limit reached`). Any other
+  status, AI-UI-19's 422 apart, shows the server's reason through `errorDetail`, a string,
+  an object's `message`, or a validation list; `Failed to generate topology` is only for an answer with no usable
   reason, and for no answer (issue #2338).
   Each unwireable connection reads `<role> to <role>`, each role through `isolated`
   (`formatUnconnectableDetail`), and the toast takes `BREAK_ANYWHERE_CLASS` (issue #1854). \

@@ -13,20 +13,24 @@ import type {
 } from "@/types/topology.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
 import type { TopologyOwnerFilter, TopologySortField } from "@/lib/topologyFilters";
-import apiClient from "./client";
+import apiClient, { rejectOnAbort, withClientTimeout } from "./client";
 import { readAgainWithoutWaiting } from "./readAgain";
 import { fetchAllPages, uniqueById } from "./paging";
 import {
-  detailText,
   errorDetail,
+  formatRestoreBlocked,
   formatTopologyInUse,
   restoreBlockedDetail,
   topologyChangedDetail,
   topologyInUseDetail,
+  type NameBlocker,
 } from "@/lib/errors";
-import { AxiosError } from "axios";
+import { AxiosError, type AxiosResponse } from "axios";
 import { UNREADABLE_ANSWER_CODE, UNREADABLE_ANSWER_MESSAGE } from "./answerGuard";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { refusedByReservationLabel } from "@/lib/connectionSharing";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
+import { REFUSES_WITH_4XX_ONLY, toastRemovalFailure } from "@/lib/removalOutcome";
+import { isStoredCanvas } from "@/lib/topologySaveConflict";
 
 // The list controls the Topologies page sends (issue #958). Every field is
 // optional and only a set field becomes a query parameter, so an unset one
@@ -67,6 +71,80 @@ export async function fetchTopology(id: string): Promise<TopologyDetail> {
   return resp.data;
 }
 
+/** The topology a write or a read answered, or the error of an unreadable answer (issue #1813). */
+function usableTopology(resp: AxiosResponse<TopologyDetail>): TopologyDetail {
+  if (isTopologyAnswer(resp.data)) return resp.data;
+  throw new AxiosError(UNREADABLE_ANSWER_MESSAGE, UNREADABLE_ANSWER_CODE, resp.config, resp.request);
+}
+
+/** A topology the editor can hold: a revision, and a canvas or null. */
+function isTopologyAnswer(data: unknown): data is TopologyDetail {
+  if (typeof data !== "object" || data === null) return false;
+  const record = data as Record<string, unknown>;
+  const canvas = record.canvas_data;
+  return (
+    typeof record.id === "string" &&
+    typeof record.revision === "number" &&
+    Number.isInteger(record.revision) &&
+    (canvas === null || (typeof canvas === "object" && !Array.isArray(canvas)))
+  );
+}
+
+/** The longest the reads after a lost answer are waited for: nothing else on the path bounds them. */
+export const LOST_WRITE_READ_TIMEOUT_MS = 15000;
+
+/** What a topology write whose answer was lost turned out to be, by reading the topology again. */
+export type LostTopologyWrite = { kind: "stored" | "not stored"; topology: TopologyDetail } | { kind: "unread" };
+
+/**
+ * THE judgment of a Save or a Restore that got no usable answer: read the topology
+ * again and compare its canvas with the one the write sent (`isStoredCanvas`).
+ *
+ * "stored" when they are equal and, for a Save, the revision moved past
+ * `overRevision`, the one it named: a Save that is taken always moves it, so an equal
+ * canvas at the old revision is the one from before. A Restore names none, and one that
+ * changes nothing moves none (TOPO-EDIT-8). "not stored" is what this one read showed:
+ * cabling may store the write after it. "unread" when a read fails, answers no topology,
+ * or takes longer than LOST_WRITE_READ_TIMEOUT_MS.
+ *
+ * The topology is read past the query cache: a cached read already out may have been
+ * answered before the write was stored. What to do with the cache is the caller's.
+ */
+export async function judgeLostTopologyWrite(
+  id: string,
+  sentCanvas: (signal: AbortSignal) => unknown,
+  overRevision?: number,
+): Promise<LostTopologyWrite> {
+  let topology: TopologyDetail;
+  let sent: unknown;
+  try {
+    [topology, sent] = await withClientTimeout(LOST_WRITE_READ_TIMEOUT_MS, (signal) =>
+      Promise.race([
+        Promise.all([
+          apiClient.get<TopologyDetail>(`/cabling/topologies/${id}`, { signal }).then(usableTopology),
+          sentCanvas(signal),
+        ]),
+        rejectOnAbort(signal),
+      ]),
+    );
+  } catch {
+    return { kind: "unread" };
+  }
+  const moved = overRevision === undefined || topology.revision > overRevision;
+  return { kind: moved && isStoredCanvas(topology.canvas_data, sent) ? "stored" : "not stored", topology };
+}
+
+/**
+ * A Save that got no usable answer and was not found stored. The editor says which
+ * (`SAVE_UNCONFIRMED_TEXT`); the hook shows no toast for it.
+ */
+export class TopologySaveUnconfirmed extends Error {
+  constructor(readonly found: Exclude<LostTopologyWrite["kind"], "stored">) {
+    super(`The topology save got no usable answer: ${found}`);
+    this.name = "TopologySaveUnconfirmed";
+  }
+}
+
 async function createTopology(data: TopologyCreate): Promise<TopologyDetail> {
   const resp = await apiClient.post<TopologyDetail>("/cabling/topologies", data);
   return resp.data;
@@ -84,13 +162,24 @@ async function createTopology(data: TopologyCreate): Promise<TopologyDetail> {
  */
 export type TopologySaveRequest = TopologySave & { id: string; adoptsAnswer?: () => boolean };
 
+/**
+ * Answers the stored topology. A lost answer is part of the Save (TOPO-UI-42): it is
+ * judged before the Save settles, so a Save found stored settles as one that was
+ * answered, whoever sent it.
+ */
 async function updateTopology({
   id,
   adoptsAnswer: _adoptsAnswer,
   ...data
 }: TopologySaveRequest): Promise<TopologyDetail> {
-  const resp = await apiClient.put<TopologyDetail>(`/cabling/topologies/${id}`, data);
-  return resp.data;
+  try {
+    return usableTopology(await apiClient.put<TopologyDetail>(`/cabling/topologies/${id}`, data));
+  } catch (err) {
+    if (!REFUSES_WITH_4XX_ONLY(err)) throw err;
+    const judged = await judgeLostTopologyWrite(id, () => data.canvas_data, data.expected_revision);
+    if (judged.kind === "stored") return judged.topology;
+    throw new TopologySaveUnconfirmed(judged.kind);
+  }
 }
 
 async function deleteTopology(id: string): Promise<void> {
@@ -215,6 +304,8 @@ export function useCreateTopology() {
   });
 }
 
+const SAVE_FAILED_FALLBACK = "Failed to save topology";
+
 export function useUpdateTopology() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -227,14 +318,28 @@ export function useUpdateTopology() {
       queryClient.invalidateQueries({ queryKey: ["topologies"] });
       if (adoptsAnswer?.() ?? true) queryClient.setQueryData(["topologies", data.id], data);
     },
-    // The precondition's 409 (topology_changed, TOPO-EDIT-7) is the editor's to
-    // show: it opens the dialog that offers Reload or Overwrite, so no toast.
-    onError: (err) => {
+    // Two failures are the editor's to show, so no toast: the precondition's 409
+    // (topology_changed, TOPO-EDIT-7), which opens the dialog that offers Reload or
+    // Overwrite, and a Save not found stored after its answer was lost.
+    onError: (err, { id }) => {
+      if (err instanceof TopologySaveUnconfirmed) {
+        // The cached topology is from before the Save. An editor still open on it keeps it
+        // (what its canvas is compared with); with none open it goes, so that the next
+        // editor, which shows the first canvas it is given, reads the topology again.
+        queryClient.removeQueries({ queryKey: ["topologies", id], exact: true, type: "inactive" });
+        return;
+      }
       if (topologyChangedDetail(err)) return;
-      // The edit lock's 409 (TOPO-EDIT-4) carries its sentence beside the reservations.
-      toast.error(
-        detailText(restoreBlockedDetail(err)?.message, errorDetail(err, "Failed to save topology")),
-      );
+      // The edit lock's 409 (TOPO-EDIT-4) names the blocking reservations the person may
+      // see, as a refused restore does. It never refuses an admin, so no name takes the
+      // short id an admin reads.
+      const blocked = restoreBlockedDetail(err);
+      if (blocked) {
+        const nameOf: NameBlocker = (r) => refusedByReservationLabel(r, false);
+        toast.error(formatRestoreBlocked(blocked, nameOf, SAVE_FAILED_FALLBACK), {
+          className: BREAK_ANYWHERE_CLASS,
+        });
+      } else toast.error(errorDetail(err, SAVE_FAILED_FALLBACK));
     },
   });
 }
@@ -307,9 +412,11 @@ async function fetchVersions(
 export async function fetchVersion(
   topologyId: string,
   versionId: string,
+  signal?: AbortSignal,
 ): Promise<TopologyVersionDetail> {
   const resp = await apiClient.get<TopologyVersionDetail>(
     `/cabling/topologies/${topologyId}/versions/${versionId}`,
+    { signal },
   );
   return resp.data;
 }
@@ -335,26 +442,7 @@ async function restoreVersion(
     `/cabling/topologies/${topologyId}/versions/${versionId}/restore`,
     body,
   );
-  // A JSON answer that is not a topology is no usable answer either (issue
-  // #1813): the editor reads the topology again, as after a lost answer.
-  if (!isTopologyAnswer(resp.data)) {
-    throw new AxiosError(UNREADABLE_ANSWER_MESSAGE, UNREADABLE_ANSWER_CODE, resp.config, resp.request);
-  }
-  return resp.data;
-}
-
-/** A restore answer the editor can load: a revision and a canvas or null. */
-function isTopologyAnswer(data: unknown): data is TopologyDetail {
-  if (typeof data !== "object" || data === null) return false;
-  const record = data as Record<string, unknown>;
-  const canvas = record.canvas_data;
-  return (
-    typeof record.id === "string" &&
-    typeof record.revision === "number" &&
-    Number.isInteger(record.revision) &&
-    "canvas_data" in record &&
-    (canvas === null || (typeof canvas === "object" && !Array.isArray(canvas)))
-  );
+  return usableTopology(resp);
 }
 
 // Every version of the topology, newest first, across all pages (issue
