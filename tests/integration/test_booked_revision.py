@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from ._reservation_teardown import cancel_reservations_checked
 from ._topology_teardown import delete_topology_checked
 
 pytestmark = pytest.mark.asyncio
@@ -57,9 +58,7 @@ async def topology(admin_client):
     try:
         yield topology_id
     finally:
-        for reservation_id in await _booked_of(admin_client, topology_id):
-            cancelled = await admin_client.delete(f"/reservations/{reservation_id}")
-            assert cancelled.status_code in (204, 404, 409), cancelled.text
+        await cancel_reservations_checked(admin_client, await _booked_of(admin_client, topology_id))
         await delete_topology_checked(admin_client, topology_id)
 
 
