@@ -60,7 +60,7 @@ redaction) are numbered rules in section 8.
 
 The device status is the only lifecycle inventory stores. A device's status records
 who holds it; the rule for when a device is held is the reservations area's (its rules
-RES-HOLD-1 to RES-HOLD-9 in `reservations.md`). Inventory itself enforces no transition
+RES-HOLD-1 to RES-HOLD-13 in `reservations.md`). Inventory itself enforces no transition
 order: every writer below may set any of the four statuses.
 
 **Statuses.**
