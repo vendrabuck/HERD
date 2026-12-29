@@ -14,8 +14,9 @@ Six FAILED L2 rows, oldest first, so A is applied first:
 
 `raising(fault)` makes the join's record raise in one of two ways:
 
-- `lost_rounds`: every round of the record loses to a concurrent writer, so it raises the real
-  LiveRowWriteRefused;
+- `lost_rounds`: a second writer, on its own session, moves the row from V to A's other
+  allocation X after each round's read, and back before the next, so the record loses its
+  three rounds and raises the real LiveRowWriteRefused;
 - `undo_error`: a second writer releases V once the add has landed, so the join loses its
   allocation and is undone, and the first read of the undo raises a database error.
 
@@ -76,6 +77,8 @@ class RaisedApplyStage(RefusedJoinStage):
         self.c_owed = await self.failed_row(self.c, self.s1, P5, "RELEASED", self.va_c, age=5)
         self.d_row = await self.failed_row(self.d, self.s1, P5, "ACTIVE", self.va_d, **held)
         self.d_row2 = await self.failed_row(self.d, self.s2, P5, "ACTIVE", self.va_d2, **held)
+        # The second writer's moves of the row that raises.
+        self.moves = 0
 
     @property
     def wired(self) -> tuple:
@@ -88,16 +91,29 @@ class RaisedApplyStage(RefusedJoinStage):
 
     @contextmanager
     def _lost_rounds(self):
-        ledger = l2_membership_service
-        real = ledger._record_l2_membership_active_once
+        real = l2_membership_service._find_reusable_failed
 
-        async def _lost(db, res, vlan, switch, port, *, row_id, **kwargs):
-            if row_id == self.raised:
-                await db.rollback()
-                return ledger._ROUND_LOST
-            return await real(db, res, vlan, switch, port, row_id=row_id, **kwargs)
+        async def _move(to) -> None:
+            async with self.sessions() as writer:
+                await writer.execute(
+                    update(L2PortAssignment)
+                    .where(L2PortAssignment.id == self.raised)
+                    .values(vlan_assignment_id=to)
+                )
+                await writer.commit()
 
-        with patch.object(ledger, "_record_l2_membership_active_once", new=_lost):
+        async def _read_then_moved(db, res, switch, port, **kwargs):
+            raised = (str(res), str(switch), port) == (self.a, self.s1, P1)
+            if raised and self.moves:
+                await _move(self.va_v)
+            found = await real(db, res, switch, port, **kwargs)
+            if raised:
+                assert found[0].id == self.raised
+                await _move(self.va_x)
+                self.moves += 1
+            return found
+
+        with patch.object(l2_membership_service, "_find_reusable_failed", new=_read_then_moved):
             yield
 
     @contextmanager
@@ -200,15 +216,17 @@ class RaisedApplyStage(RefusedJoinStage):
 
     async def check_the_row_that_raised(self, fault: str) -> None:
         """Lost rounds leave the row as the join's start wrote it, its attempts as loaded and
-        its drive claim live. A raised undo leaves the owed removal its own record wrote."""
+        its drive claim live, where the second writer moved it. A raised undo leaves the owed
+        removal its own record wrote."""
         status, intended, attempts, reason, claimed_until, va = await self.written(self.raised)
         if fault == "lost_rounds":
+            assert self.moves == 3
             assert (status, intended, attempts, reason, va) == (
                 "FAILED",
                 "ACTIVE",
                 SEEDED_ATTEMPTS,
                 JOIN_STARTED,
-                self.va_v,
+                self.va_x,
             )
             assert claimed_until is not None
         else:

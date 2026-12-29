@@ -3,10 +3,10 @@ stops that reservation alone (issue #2232, WIRE-RETRY-26).
 
 The staged batch of _raised_apply_stage.py on PostgreSQL 16, through the real retry tick and
 manual retry. For `lost_rounds` a second writer, on a connection of its own, commits a move
-of the row that raises after each round's read, so the join's compare-and-swap loses three
-real rounds and the real LiveRowWriteRefused is raised. For `undo_error` a second writer
-commits the release of the allocation before the join's guard, and the undo's first read is
-made to raise a database error.
+of the row that raises after each round's read, and back before the next, so the join's
+compare-and-swap loses three real rounds and the real LiveRowWriteRefused is raised. For
+`undo_error` a second writer commits the release of the allocation before the join's guard,
+and the undo's first read is made to raise a database error.
 
 Used ledger (issue #819 and docs/specs/TESTING.md): every test runs in a scratch schema of
 its own (`herd_common.pg_live_suite.scratch_schema`), whose tables are built from the models
