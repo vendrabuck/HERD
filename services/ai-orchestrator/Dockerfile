@@ -73,4 +73,8 @@ USER appuser
 
 EXPOSE 8000
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# On SIGTERM uvicorn gives the requests in flight this many seconds, then cancels them,
+# so an assistant turn is recorded before the process ends (AI-TURN-12). Without the
+# flag it waits for them with no bound, until the runtime kills the process.
+# docker-compose.yml's stop_grace_period leaves room for the whole of the shutdown.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "10"]
