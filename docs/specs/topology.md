@@ -802,10 +802,10 @@ TOPO-TVER-5 (section 4).
 - **TOPO-VER-6.** The editor's History panel lists every version of the topology, newest
   first, read across all pages of the list route (500 a page), so the oldest version of
   a long history can be viewed, compared, and restored; a failed read of any page, before
-  any list has arrived, shows `Failed to load versions.` and no rows, never the newest
+  any list has arrived, shows `Could not load versions.` with the reason and Retry and no rows, never the newest
   page alone. A failed refresh while the rows are shown (a refetch on window focus, after
   a save, or after a restore) keeps those rows and shows `Could not refresh versions.`
-  with the reason and Retry above them, never `Failed to load versions.` beside them. A
+  with the reason and Retry above them, never the load error beside them. A
   version saved between two page reads, which repeats the boundary version on the next
   page, still lists each version once. By decision (issue #1591, owner option 1 of
   2026-11-28: walk every page rather than add a Load older control). \
@@ -2812,9 +2812,13 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   match the current filters.`; an answer whose every device is already on the canvas
   reads `Every device in this list is already on the canvas.`, or `Every matching device is
   already on the canvas.` under a search or filter. While the devices load, or after the
-  load failed, no empty message shows. \
-  Enforced in: `frontend/src/components/equipment-browser/EquipmentBrowser.tsx` (`EquipmentBrowser`, `emptyReason`); `frontend/src/lib/deviceEmptyState.ts` (`NO_FILTER_MATCH_TEXT`, `ALL_ON_CANVAS_TEXT`, `ALL_MATCHING_ON_CANVAS_TEXT`) \
-  Pinned by: `frontend/src/test/components/EquipmentBrowser.test.tsx` (`says no devices match, for the same empty answer, once a search is typed`, `a %s whose filter matched nothing reads the no-match line, never the role copy`, `says every device is on the canvas when the canvas holds all of them, for any role`, `says every matching device is on the canvas when a search found only placed ones`, `says no devices match when the show-reserved toggle hides the rest`, `shows no empty state to a %s while the devices load`, `shows the failure, not an empty state, to a %s when the load fails`)
+  load failed, no empty message shows. Devices, templates (the template filter), and
+  dynamic templates that could not be read each show `Could not load <what>.` with the
+  reason and Retry where they would stand, and a failed refresh keeps what was read under
+  `Could not refresh <what>.`; the filter's select says that its choices are loading or
+  could not be loaded (issue #2399). \
+  Enforced in: `frontend/src/components/equipment-browser/EquipmentBrowser.tsx` (`EquipmentBrowser`, `emptyReason`); `frontend/src/lib/deviceEmptyState.ts` (`NO_FILTER_MATCH_TEXT`, `ALL_ON_CANVAS_TEXT`, `ALL_MATCHING_ON_CANVAS_TEXT`); `frontend/src/components/ui/ReadFailure.tsx` (`ReadFailure`) \
+  Pinned by: `frontend/src/test/components/EquipmentBrowser.test.tsx` (`says no devices match, for the same empty answer, once a search is typed`, `a %s whose filter matched nothing reads the no-match line, never the role copy`, `says every device is on the canvas when the canvas holds all of them, for any role`, `says every matching device is on the canvas when a search found only placed ones`, `says no devices match when the show-reserved toggle hides the rest`, `shows no empty state to a %s while the devices load`, `shows the failure, not an empty state, to a %s when the load fails`); `frontend/src/test/components/failedReadTable.test.tsx` (`%s: said with its reason, never as absent, and Retry brings it`, `holds a failure only for the filter it was a failure of`)
 - **TOPO-UI-38.** The History panel, a plain topology's and a live edit's fork panel alike,
   opens inside the canvas area, the positioned box below the toolbar: it spans that box's
   height at its right edge and covers part of the canvas, but no toolbar control and none
@@ -3545,9 +3549,11 @@ problems against.
   Pinned by: `frontend/src/test/components/RoutingPanel.test.tsx` (`does not commit to the store until blur`, `commits on Enter`, `blanking next hop and committing stores null, not an empty string`, `clearing destination then blurring does not write an empty string to the store, and shows an inline error`, `refuses a 65th character`, `removing the only row writes an empty list, which the store turns into no intent`)
 - **TOPO-UIL3-3.** Import fetches the switch's config version only when clicked, replaces
   an existing table only after confirmation, and changes nothing for an empty or missing
-  route list or a failed fetch. \
-  Enforced in: `frontend/src/components/topology-editor/RoutingPanel.tsx` (`RoutingPanel`) \
-  Pinned by: `frontend/src/test/components/RoutingPanel.test.tsx` (`fetches the config version lazily: no detail query until Import is clicked`, `asks for confirmation and REPLACES the table when rows already exist`, `an empty routes list toasts and changes nothing (review fix F3)`, `an errored fetch toasts the error and changes nothing (review fix F3)`)
+  route list or a failed fetch. Import is disabled until the switch is known to have a
+  config version, and its title says which holds: the list of versions is out, could not
+  be read (with the reason and Retry under the button), or is empty (issue #2399). \
+  Enforced in: `frontend/src/components/topology-editor/RoutingPanel.tsx` (`RoutingPanel`); `frontend/src/components/ui/ReadFailure.tsx` (`ReadFailure`) \
+  Pinned by: `frontend/src/test/components/RoutingPanel.test.tsx` (`fetches the config version lazily: no detail query until Import is clicked`, `asks for confirmation and REPLACES the table when rows already exist`, `an empty routes list toasts and changes nothing (review fix F3)`, `an errored fetch toasts the error and changes nothing (review fix F3)`); `frontend/src/test/components/failedReadTable.test.tsx` (`%s: said with its reason, never as absent, and Retry brings it`, `is disabled with the true reason when the list %s`)
 - **TOPO-UIL3-4.** Problems attach to the row with the same field values, not the
   original index; a duplicate shows amber and never counts as blocking. \
   Enforced in: `frontend/src/lib/l3.ts` (`matchRouteProblems`, `isBlockingRouteProblem`) \
