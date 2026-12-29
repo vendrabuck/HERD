@@ -7,11 +7,26 @@ from app.schemas._types import OptionalUUIDStr, UUIDStr, UUIDStrList
 from app.schemas.topology import InvalidEdge
 from app.services.canvas_shape import CanvasData
 from herd_common.column_text import column_text
+from herd_common.fork_device_set import MAX_DEVICE_SET_NUMBER
 from herd_common.fork_write_order import WriteOrder
 from pydantic import AwareDatetime, BaseModel, Field
 
 
-class ForkCreate(BaseModel):
+class NamesDeviceSet(BaseModel):
+    """Carries the number of the device set the call was made for (TOPO-ORDER-3). A caller
+    from before the number sends none."""
+
+    device_set_number: int | None = Field(default=None, ge=0, le=MAX_DEVICE_SET_NUMBER)
+
+
+class DeviceSetTold(BaseModel):
+    """Body for PUT /internal/forks/{reservation_id}/device-set: the number of the device
+    set an edit of the reservation is about to commit (TOPO-ORDER-3)."""
+
+    device_set_number: int = Field(ge=0, le=MAX_DEVICE_SET_NUMBER)
+
+
+class ForkCreate(NamesDeviceSet):
     """Body for POST /internal/forks (fork-on-activation).
 
     member_device_ids (2026-09-04 fork endpoint-membership fix) is the reservation's
@@ -198,7 +213,7 @@ class ForkCanvasUpdateResponse(BaseModel):
     invalid_edges: list[InvalidEdge]
 
 
-class ForkSaveRequest(ForkWriteLimits):
+class ForkSaveRequest(ForkWriteLimits, NamesDeviceSet):
     """Body for POST /internal/forks/{reservation_id}/save (reconcile-on-save).
 
     member_device_ids (2026-09-04 fork endpoint-membership fix) is the reservation's

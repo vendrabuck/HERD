@@ -251,6 +251,19 @@ class ForkCanvasMark(Base):
     raised_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
+class ForkDeviceSet(Base):
+    """The highest number of its reservation's device set that cabling was told
+    (TOPO-ORDER-3). Keyed by the reservation and not the fork: an edit tells it before there
+    is a fork, and the fork's create is judged by it. Never deleted, like the fork. Written
+    only by ``app/services/fork_device_set.py``."""
+
+    __tablename__ = "fork_device_sets"
+    __table_args__ = ({"schema": _schema},) if _schema else ()
+
+    reservation_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    number: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class ForkL3Route(Base):
     """Resolved Layer 3 routing intent for one fork (ADR 0014 phase 1, issue #34).
 

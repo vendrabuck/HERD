@@ -101,6 +101,7 @@ from app.services.device_types import (
     DeviceTypesUnavailable,
     fetch_device_types,
 )
+from app.services.fork_device_set import take_device_set
 from app.services.fork_write_order import take_turn
 from app.services.l3_intent import L3NodeCandidate, RouteSpec
 from app.services.l3_validation import route_causes_invalid, validate_canvas_l3
@@ -1633,6 +1634,7 @@ async def save_fork(
     context: ForkPathContext | None = None,
     write_order: WriteOrder | None = None,
     apply_by: datetime | None = None,
+    device_set_number: int | None = None,
 ) -> ForkSaveResult:
     """Reconcile a fork's wiring against a submitted canvas and append a version.
 
@@ -1675,13 +1677,14 @@ async def save_fork(
     ``write_order`` and ``apply_by`` are the save's place among its session's canvases and
     the moment its commit must start by (``fork_write_order``). The mark is raised inside
     ``reconcile()``: a version-race retry rolled it back and gave up the row lock, and a
-    newer canvas may have been stored since.
+    newer canvas may have been stored since. ``device_set_number``, the number of the set
+    ``member_device_ids`` is, is taken there for the same reason (``fork_device_set``).
     """
     # Capture the id up front: a version-race rollback expires ``fork``, and a later
     # lazy ``fork.id`` read inside the reconcile closure would attempt synchronous IO
     # off the async loop. Setting ``fork.canvas_data`` is a plain attribute write and
     # needs no load.
-    fork_id = fork.id
+    fork_id, reservation_id = fork.id, fork.reservation_id
     new_specs = wiring_resolution.specs
     validated_config_version_ids = validated_config_version_ids or {}
 
@@ -1689,6 +1692,7 @@ async def save_fork(
 
     async def reconcile() -> None:
         assert_endpoints_are_members(canvas_data, member_device_ids)
+        await take_device_set(db, reservation_id, device_set_number)
         await take_turn(db, fork_id, write_order, apply_by)
         fork.canvas_data = canvas_data
         old_rows = await _fork_connection_rows(db, fork_id)

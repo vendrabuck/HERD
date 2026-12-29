@@ -38,6 +38,7 @@ from app.models.fork import (
 from app.schemas.fork import (
     ActiveForkEntry,
     ActiveForkListResponse,
+    DeviceSetTold,
     ForkArchiveResponse,
     ForkByDeviceResponse,
     ForkCanvasUpdate,
@@ -69,6 +70,7 @@ from app.services.canvas_shape import (
     require_readable_canvas,
     stored_canvas_problem,
 )
+from app.services.fork_device_set import take_device_set
 from app.services.fork_save_service import (
     DEVICE_TYPES_UNAVAILABLE_DETAIL,
     LINKS_UNWIREABLE_MESSAGE,
@@ -315,6 +317,7 @@ async def create_fork_internal(
         parent_version_id=body.parent_version_id,
         member_device_ids=set(body.member_device_ids),
         created_by=body.created_by or "system",
+        device_set_number=body.device_set_number,
     )
 
     version_number = (
@@ -979,6 +982,7 @@ async def save_fork_internal(
                 context=path_context,
                 write_order=body.write_order,
                 apply_by=body.apply_by,
+                device_set_number=body.device_set_number,
             )
             break
         except RestartPathChoice as restart:
@@ -1044,6 +1048,23 @@ async def validate_fork_internal(
     return await validate_fork_wiring(
         canvas, set(lines.paths or {}), set(body.member_device_ids), db
     )
+
+
+@router.put("/{reservation_id}/device-set", status_code=status.HTTP_204_NO_CONTENT)
+async def tell_device_set_internal(
+    reservation_id: uuid.UUID,
+    body: DeviceSetTold,
+    x_internal_token: str = Header(..., alias="X-Internal-Token"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Take the number of the device set an edit of the reservation is about to commit
+    (TOPO-ORDER-3). From this answer on, no call made for an earlier set changes the
+    reservation's fork, whether it has one yet or not. 409 ``fork_device_set_changed`` when
+    a higher number was told already.
+    """
+    _check_internal_token(x_internal_token)
+    await take_device_set(db, reservation_id, body.device_set_number)
+    await db.commit()
 
 
 @router.post("/{reservation_id}/prune-permit", response_model=ForkPrunePermitResponse)

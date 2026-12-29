@@ -55,6 +55,7 @@ from app.models.fork import (
 from app.models.topology import Topology, TopologyVersion
 from app.services.canvas_nodes import strip_device_nodes
 from app.services.canvas_shape import require_readable_canvas
+from app.services.fork_device_set import take_device_set
 from app.services.fork_save_service import (
     PATH_CHOICE_ATTEMPTS,
     RestartPathChoice,
@@ -154,6 +155,7 @@ async def create_fork(
     parent_version_id: uuid.UUID | None,
     member_device_ids: set[uuid.UUID],
     created_by: str = "system",
+    device_set_number: int | None = None,
 ) -> ReservationFork:
     """Create (or return the existing) fork for a reservation.
 
@@ -188,6 +190,9 @@ async def create_fork(
     id to compare against even though the row has not been added yet; it cannot
     exclude any of this fork's own rows regardless, since none exist until
     ``_snapshot_connections`` runs below.
+
+    ``device_set_number`` is that of the set ``member_device_ids`` is; a lower one than
+    cabling was told refuses the create (``fork_device_set``), also of a first fork.
     """
     existing = (
         await db.execute(
@@ -231,6 +236,9 @@ async def create_fork(
             db, forked_canvas, graph=graph, context=path_context
         )
         specs = resolution.specs
+        # Before the port locks, in the order a save takes the two, and in each round, since
+        # the rollback below gives it up.
+        await take_device_set(db, reservation_id, device_set_number)
         await lock_port_claims(db, specs)
         try:
             await check_claims_after_choice(db, fork_id, specs, path_context)
