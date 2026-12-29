@@ -37,6 +37,7 @@ from app.schemas.reservation import ReservationUpdate
 from app.services import owed_release
 from app.services import reservation_service as svc
 from app.tasks import expiration
+from herd_common.logging import JSONFormatter
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -981,10 +982,27 @@ async def test_a_try_that_raises_has_gone_to_the_back_of_the_order(inv, monkeypa
     assert inv.released() == [str(second), str(first)]
 
 
-async def test_a_debt_ends_after_its_last_refusal_and_says_so(inv, monkeypatch, caplog):
+@pytest.mark.parametrize("stored", [[], ["edge-1"], [None, "old\nname", "new\nname", None]])
+async def test_a_debt_ends_after_its_last_refusal_and_says_so(inv, monkeypatch, caplog, stored):
+    """The line names the device by the newest name any reservation has stored for it, and
+    is written without one too."""
     device = _add_device(inv)
     rid = uuid.uuid4()
     await _owe(rid, device)
+    async with Session() as s:
+        for day, name in enumerate(stored):
+            row = Reservation(
+                user_id=OWNER,
+                topology_type=TopologyType.PHYSICAL,
+                purpose="t",
+                start_time=NOW,
+                end_time=NOW + HOUR,
+                status=ReservationStatus.COMPLETED,
+            )
+            row.add_devices([device, uuid.uuid4()], {device: name} if name else {})
+            row.devices[0].added_at = NOW + timedelta(days=day)
+            s.add(row)
+        await s.commit()
     monkeypatch.setattr(owed_release, "MAX_REFUSALS", 3)
     inv.refused = {device}
     with caplog.at_level(logging.ERROR):
@@ -1001,7 +1019,11 @@ async def test_a_debt_ends_after_its_last_refusal_and_says_so(inv, monkeypatch, 
     assert await _owed() == set()
     [line] = _actions(caplog, "owed_release_given_up")
     assert (line.reservation_id, line.device_id) == (str(rid), str(device))
-    assert "giving up the release of device" in line.getMessage()
+    names = [name for name in stored if name]
+    assert line.device_name == (names[-1] if names else None)
+    shown = f'"{names[-1]}"' if names else "no name stored"
+    assert f"giving up the release of device {device} ({shown}) after 3 tries" in line.getMessage()
+    assert "\n" not in JSONFormatter("reservations").format(line)
     assert "If no reservation has the device" in line.getMessage()
     calls = len(inv.calls)
     await sweep()
@@ -1040,7 +1062,7 @@ async def test_a_try_settles_only_the_debt_it_read(inv):
         async with Session() as s:
             assert await owed_release.confirm(s, [read]) == []
             await owed_release.settle(s, [read])
-            assert await owed_release.count_refusal(s, read) is False
+            assert await owed_release.count_refusal(s, read) is None
         assert (await _debt(rid, device)).refusals == 0
 
 
