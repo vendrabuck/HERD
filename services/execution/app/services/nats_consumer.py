@@ -4631,6 +4631,33 @@ async def _settle_pending_joins_beside_active_rows(reservation_id: str, get_db_s
                     await settle_pending_join_beside_an_active_row(db, row_id)
 
 
+async def _release_stale_join_without_number(row: L2PortAssignment, get_db_session) -> None:
+    """Settle a pending join the save does not want, on its nil or dangling allocation: it is
+    released with no driver call, since there is no number to remove and no switch was asked
+    for the port."""
+    from app.services.l2_membership_service import release_l2_membership
+
+    async with get_db_session() as db:
+        # Issue #1413: only the row this pass read, on its nil or dangling
+        # allocation, never one moved since.
+        await release_l2_membership(
+            db,
+            row.reservation_id,
+            row.switch_device_id,
+            row.port,
+            expected_vlan_assignment_id=row.vlan_assignment_id,
+            removal_driven=False,
+        )
+    logger.warning(
+        "Stale L2 build for reservation %s switch %s port %s has no resolvable "
+        "VLAN allocation (%s); released directly with no driver call (issue #491)",
+        row.reservation_id,
+        row.switch_device_id,
+        row.port,
+        row.vlan_assignment_id,
+    )
+
+
 async def _reconcile_l2_memberships(
     reservation_id: str,
     intended_wires: list[dict],
@@ -4660,7 +4687,6 @@ async def _reconcile_l2_memberships(
         active_memberships_for_reservation,
         failed_memberships_for_reservation,
         park_stale_l2_build_unless_number_held,
-        release_l2_membership,
     )
     from app.services.vlan_service import FabricResolver, NoFreeVlanNumber
     from app.services.wiring_claim import RemovalParks, park_holds_cleared_at_end
@@ -4799,25 +4825,7 @@ async def _reconcile_l2_memberships(
     for row in stale_rows:
         va_id = row.vlan_assignment_id
         if va_id is None or va_id == _nil or va_id not in vlan_by_alloc:
-            async with get_db_session() as db:
-                # Issue #1413: only the row this pass read, on its nil or dangling
-                # allocation, never one moved since.
-                await release_l2_membership(
-                    db,
-                    row.reservation_id,
-                    row.switch_device_id,
-                    row.port,
-                    expected_vlan_assignment_id=va_id,
-                    removal_driven=False,
-                )
-            logger.warning(
-                "Stale L2 build for reservation %s switch %s port %s has no resolvable "
-                "VLAN allocation (%s); released directly with no driver call (issue #491)",
-                reservation_id,
-                row.switch_device_id,
-                row.port,
-                va_id,
-            )
+            await _release_stale_join_without_number(row, get_db_session)
             continue
         stale_by_id[row.id] = (row, vlan_by_alloc[va_id])
         l2_parks.plan((str(row.switch_device_id), row.port, str(va_id)), row.id)

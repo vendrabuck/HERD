@@ -86,7 +86,7 @@ services/execution/app/services/nats_consumer.py::_apply_wiring_pairs 312 48 477
 
 services/execution/app/services/nats_consumer.py::_provision_one_instance 242 32 e3ed01d8
 
-services/execution/app/services/nats_consumer.py::_reconcile_l2_memberships 130 28 59b45317
+services/execution/app/services/nats_consumer.py::_reconcile_l2_memberships 114 28 99a5afc3
 
 services/execution/app/services/nats_consumer.py::_reconcile_l3_adjacency 157 36 e19de2b9
 
