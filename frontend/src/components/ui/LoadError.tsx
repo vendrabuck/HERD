@@ -1,6 +1,10 @@
 import { cn } from "@/lib/cn";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { loadFailureDetail } from "@/lib/errors";
 import { refreshFailed } from "@/lib/loadState";
+
+/** Either strip in a narrow panel or beside one control: stacked, in small text. */
+const COMPACT_CLASS = cn("flex-col items-start gap-2 px-3 py-2 text-xs", BREAK_ANYWHERE_CLASS);
 
 /** The slice of a TanStack Query result `LoadErrorNotice` reads. */
 export interface RefreshableQuery<T = unknown> {
@@ -23,6 +27,7 @@ export function LoadErrorNotice<T>({
   query,
   isEmpty,
   isValid,
+  compact = false,
   className,
 }: {
   what: string;
@@ -30,6 +35,7 @@ export function LoadErrorNotice<T>({
   /** The same predicates the page passes to `loadState`. */
   isEmpty?: (data: T) => boolean;
   isValid?: (data: T) => boolean;
+  compact?: boolean;
   className?: string;
 }) {
   if (!refreshFailed(query, isEmpty, isValid)) return null;
@@ -39,6 +45,7 @@ export function LoadErrorNotice<T>({
       role="status"
       className={cn(
         "flex items-center justify-between gap-4 px-3 py-2 rounded-lg border border-amber-200 bg-amber-50 text-xs text-amber-800",
+        compact && COMPACT_CLASS,
         className,
       )}
     >
@@ -80,6 +87,7 @@ export function LoadError({
   note,
   onRetry,
   retrying = false,
+  compact = false,
   className,
 }: {
   action?: "load" | "save";
@@ -90,6 +98,7 @@ export function LoadError({
   note?: string;
   onRetry: () => void;
   retrying?: boolean;
+  compact?: boolean;
   className?: string;
 }) {
   return (
@@ -97,6 +106,7 @@ export function LoadError({
       role="alert"
       className={cn(
         "flex items-center justify-between gap-4 px-4 py-3 rounded-lg border border-red-200 bg-red-50 text-sm text-red-700",
+        compact && COMPACT_CLASS,
         className,
       )}
     >
