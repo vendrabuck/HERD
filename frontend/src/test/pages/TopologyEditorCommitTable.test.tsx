@@ -346,13 +346,13 @@ const COMMIT = "Commit to reservation";
 const commitButton = () => screen.getByRole("button", { name: COMMIT });
 
 /** Opens the editor of the lab's reservation; without a lab, does not wait for Commit. */
-async function openEditor(lab?: Lab) {
+async function openEditor(lab?: Lab, at = `/topology/${TOPO_ID}?reservationId=${RES_ID}`) {
   const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   render(
     <QueryClientProvider client={client}>
-      <MemoryDataRouter initialEntries={[`/topology/${TOPO_ID}?reservationId=${RES_ID}`]}>
+      <MemoryDataRouter initialEntries={[at]}>
         <Routes>
           <Route path="/topology/:id" element={<TopologyEditorPage />} />
         </Routes>
@@ -861,6 +861,20 @@ describe("the devices drawn are not added: no save goes out, and the canvas is s
       draftState: CLEAN,
     });
   }
+  it("names a device as the canvas draws it, not by the name the fork was stored with", async () => {
+    const lab = startLab();
+    await openEditor(lab);
+    // What hydration leaves of a device renamed in the inventory since the fork was stored.
+    change((s) => ({
+      nodes: (s.nodes as ReturnType<typeof node>[]).map((n) =>
+        n.id === "n-a" ? { ...n, data: { ...n.data, device: { ...n.data.device, name: "renamed-a" } } } : n,
+      ),
+    }));
+    draw("n");
+    lab.instead.add = () => HttpResponse.json(LINE_REFUSED, { status: 400 });
+    expect((await commit(lab)).at(-1)).toContain(`${isolate("renamed-a")} to ${isolate("name-of-b")}: no cable path`);
+  });
+
   // Whether they were added is not known: the reservation is read again without waiting.
   const UNKNOWN: [string, Answer, string][] = [
     ["a 500", says(500, "Internal error"), "Internal error"],
@@ -1004,6 +1018,14 @@ describe("the save is refused with the devices added: no device is taken off, an
       "GET reservation",
       "PATCH devices a b",
     ]);
+  });
+
+  it("today: a save answered with no result says nothing, and gives the canvas back", async () => {
+    const lab = startLab();
+    await openEditor(lab);
+    lab.instead.save = () => HttpResponse.json(null);
+    expect(await commit(lab)).toEqual([...TAKES_DOWN, "SAVE a b a-b"]);
+    expect(flow.props.nodesDraggable).toBe(true);
   });
 
   it("with nothing changed since the last save, a save that may be stored makes the canvas owed, and another refusal does not", async () => {
@@ -1277,7 +1299,16 @@ describe("Commit, by the state of the page", () => {
     expect(log).toEqual([...TAKES_DOWN, "SAVE a b a-b", "SAVED v2, naming a b"]);
   });
 
-  it("an ended reservation's fork and a topology of its own offer no Commit", async () => {
+  it("a topology opened with no reservation offers no Commit", async () => {
+    startLab();
+    await openEditor(undefined, `/topology/${TOPO_ID}`);
+    await waitForCanvasReady();
+    expect(drawnIn(store() as unknown as Canvas)).toEqual(["parent"]);
+    expect(theBar()).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: COMMIT })).not.toBeInTheDocument();
+  });
+
+  it("an ended reservation's fork offers no Commit", async () => {
     startLab();
     server.use(
       http.get(`/api/reservations/${RES_ID}/fork`, () =>
