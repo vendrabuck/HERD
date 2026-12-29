@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from ._reservation_teardown import cancel_reservation_checked
 from ._topology_teardown import delete_topology_checked
 
 pytestmark = pytest.mark.asyncio
@@ -115,7 +116,7 @@ async def test_future_pending_reservation_blocks_delete_until_cancelled(admin_cl
         await _assert_deleted(admin_client, topology_id)
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         await delete_topology_checked(admin_client, topology_id)
 
 
@@ -136,7 +137,7 @@ async def test_active_reservation_blocks_delete_until_cancelled(admin_client, fr
         await _assert_deleted(admin_client, topology_id)
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         await delete_topology_checked(admin_client, topology_id)
 
 
@@ -154,7 +155,7 @@ async def test_non_owner_gets_403_not_the_reservation_ids(admin_client, user_cli
         assert reservation_id not in resp.text
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         await delete_topology_checked(admin_client, topology_id)
 
 
@@ -307,7 +308,7 @@ async def test_owner_no_op_save_under_another_users_reservation_is_not_locked(
         assert versions.json()["total"] == 1
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         await delete_topology_checked(admin_client, topology_id)
         await admin_client.delete(f"/cabling/connections/{connection_id}")
 

@@ -52,6 +52,7 @@ import pytest
 
 from ._device_teardown import delete_device_checked, delete_devices_checked
 from ._nats_helpers import NATS_URL_HOST
+from ._reservation_teardown import cancel_reservation_checked, cancel_reservations_checked
 from ._topology_teardown import delete_topology_checked
 from ._wiring_retry import retire_failed_rows_from_the_tick
 
@@ -440,8 +441,7 @@ async def test_l3_failed_event_removes_pinned_routes_and_redelivery_is_idempoten
             "a redelivered terminal event re-ran teardown"
         )
     finally:
-        for res in reservations:
-            await admin_client.delete(f"/reservations/{res['id']}")
+        await cancel_reservations_checked(admin_client, [res["id"] for res in reservations])
         for topology_id in topology_ids:
             await delete_topology_checked(admin_client, topology_id)
         for connection in connections:
@@ -574,12 +574,11 @@ async def test_l1_failed_event_disconnects_applied_pairs_and_failed_builds(
         after = {r["id"] for r in await _runs(admin_client, res_id, "disconnect_ports")}
         assert after == before_redelivery, "the redelivered terminal event drove a disconnect"
     finally:
-        if anchor:
-            await admin_client.delete(f"/reservations/{anchor['id']}")
+        await cancel_reservations_checked(
+            admin_client, [r["id"] for r in (anchor, reservation) if r]
+        )
         if anchor_topology_id:
             await delete_topology_checked(admin_client, anchor_topology_id)
-        if reservation:
-            await admin_client.delete(f"/reservations/{reservation['id']}")
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for connection in connections:
@@ -655,7 +654,7 @@ async def test_failed_event_without_provisioning_tears_down_nothing_then_l2_tear
         assert str(delete_runs[0]["device_id"]) == switch["id"]
     finally:
         if reservation:
-            await admin_client.delete(f"/reservations/{reservation['id']}")
+            await cancel_reservation_checked(admin_client, reservation["id"])
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:

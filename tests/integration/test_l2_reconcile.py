@@ -68,6 +68,7 @@ import pytest
 
 from ._device_teardown import delete_device_checked
 from ._nats_helpers import probe_nats
+from ._reservation_teardown import cancel_reservation_checked
 from ._topology_teardown import delete_topology_checked
 from ._wiring_retry import poll_wiring_retry
 from .conftest import _psql
@@ -296,7 +297,7 @@ async def test_l2_membership_provisions_then_releases_on_fork_save(
         assert await _poll_run(admin_client, rid, "remove_from_vlan", "2"), "port 2 never left"
     finally:
         if rid:
-            await admin_client.delete(f"/reservations/{rid}")
+            await cancel_reservation_checked(admin_client, rid)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:
@@ -343,7 +344,7 @@ async def test_l2_membership_moves_to_new_port_same_vlan(
         assert vlan_before is not None and vlan_after == vlan_before, "membership kept the VLAN"
     finally:
         if rid:
-            await admin_client.delete(f"/reservations/{rid}")
+            await cancel_reservation_checked(admin_client, rid)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:
@@ -406,7 +407,7 @@ async def test_l2_failed_add_surfaces_and_manual_retry_recovers(
         assert recovered["status"] == "ACTIVE", recovered
     finally:
         if rid:
-            await admin_client.delete(f"/reservations/{rid}")
+            await cancel_reservation_checked(admin_client, rid)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:
@@ -472,7 +473,7 @@ async def test_l2_release_failure_retry_converges_released(
         )
     finally:
         if rid:
-            await admin_client.delete(f"/reservations/{rid}")
+            await cancel_reservation_checked(admin_client, rid)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:

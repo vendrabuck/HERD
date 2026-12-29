@@ -34,6 +34,7 @@ import pytest
 
 from ._device_teardown import delete_device_checked, delete_devices_checked
 from ._nats_helpers import probe_nats
+from ._reservation_teardown import cancel_reservation_checked
 from ._topology_teardown import delete_topology_checked
 from ._wiring_retry import poll_wiring_retry, retire_failed_rows_from_the_tick
 
@@ -362,7 +363,7 @@ async def test_cancel_releases_all_three_ledgers(
         )
     finally:
         if rid:
-            await admin_client.delete(f"/reservations/{rid}")
+            await cancel_reservation_checked(admin_client, rid)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:
@@ -449,7 +450,7 @@ async def test_wiring_with_port_names_of_the_full_width_applies_and_tears_down(
         assert _all_released(status), f"every wide-port row must end RELEASED: {status}"
     finally:
         if rid:
-            await admin_client.delete(f"/reservations/{rid}")
+            await cancel_reservation_checked(admin_client, rid)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:
@@ -570,7 +571,7 @@ async def test_cancel_while_every_build_is_failed_releases_every_row(
         assert _all_released(status), f"every ledger row must end RELEASED: {status}"
     finally:
         if rid:
-            await admin_client.delete(f"/reservations/{rid}")
+            await cancel_reservation_checked(admin_client, rid)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:
@@ -644,7 +645,7 @@ async def test_cancel_teardown_failure_converges_on_terminal_retry(
         )
     finally:
         if rid:
-            await admin_client.delete(f"/reservations/{rid}")
+            await cancel_reservation_checked(admin_client, rid)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:

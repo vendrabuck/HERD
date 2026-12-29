@@ -41,6 +41,7 @@ from ._l3_helpers import create_connection as _create_connection
 from ._l3_helpers import create_device as _create_device
 from ._l3_helpers import create_l3_driver, create_l3_template
 from ._nats_helpers import probe_nats
+from ._reservation_teardown import cancel_reservation_checked
 from ._topology_teardown import delete_topology_checked
 
 pytestmark = pytest.mark.asyncio
@@ -296,7 +297,7 @@ async def test_reservation_with_intent_provisions_exactly_the_intent(
         assert fork["l3_routes"][0]["device_id"] == l3_switch["id"]
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:
@@ -359,7 +360,7 @@ async def test_fork_save_changing_one_route_drives_delta_and_pin_advances(
         assert fork["l3_routes"][0]["destination"] == "10.21.0.0/24"
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:
@@ -416,7 +417,7 @@ async def test_save_removing_all_intent_leaves_the_applied_set(
         assert {r["port_a"] for r in configure_runs} == {"10.20.0.0/24"}
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:
@@ -548,7 +549,7 @@ async def test_cancel_after_a_failed_route_change_removes_every_route_ever_confi
     finally:
         if reservation_id:
             # A no-op when the cancel above already ran (terminal rows are left as is).
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:
@@ -604,7 +605,7 @@ async def test_trunk_hop_with_intent_on_both_ends_drives_both_switches(admin_cli
         assert {r["device_id"] for r in fork["l3_routes"]} == {switch_a["id"], switch_b["id"]}
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:
@@ -670,7 +671,7 @@ async def test_route_on_an_unwired_interface_is_refused_at_save(
             )
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:
@@ -723,7 +724,7 @@ async def test_a_fork_save_over_the_route_limit_is_refused_through_the_gateway(
         assert {r["destination"] for r in fork["l3_routes"]} == {ROUTE_A["destination"]}
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:
@@ -911,7 +912,7 @@ async def test_vrf_route_reaches_a_declaring_driver_with_the_keyword(
         assert run["port_b"].endswith("|blue"), run["port_b"]
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:
@@ -955,7 +956,7 @@ async def test_a_default_table_route_still_carries_no_vrf_to_a_non_declaring_dri
         assert set(kwargs) == {"destination", "next_hop", "interface"}, kwargs
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:
@@ -1011,7 +1012,7 @@ async def test_vrf_route_on_a_non_declaring_driver_parks_l3_vrf_unsupported(
         assert failed[0]["last_error"] == "l3_vrf_unsupported", failed[0]
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:

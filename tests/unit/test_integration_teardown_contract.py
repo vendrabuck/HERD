@@ -1,5 +1,6 @@
 """Repo guard: integration tests delete devices, ports, and topologies only through
-the checked teardown helpers (issue #1158, the TEARDOWN CONTRACT).
+the checked teardown helpers (issue #1158, the TEARDOWN CONTRACT), and send no
+reservation cancel as a bare statement beyond those counted in `DROPPED_CANCELS`.
 
 Inventory refuses a device delete while a live reservation or a cable depends on the
 device (issues #900, #940), a port delete while a cable names the port (#1023), and
@@ -29,6 +30,13 @@ the helpers themselves, and the tests whose SUBJECT is the delete's answer. A ne
 delete in an exempt function, or one fewer, changes its count and fails; an
 exemption nothing matches any more fails as stale.
 
+A reservation cancel (`DELETE /reservations/{id}`, also under `/v1`) is judged by its
+answer instead, because many tests cancel as their subject and assert what came back:
+it is reported when the call, awaited or not, is a bare expression statement, whether
+in a teardown or in a test's body. `cancel_reservation_checked` is the way to cancel
+when the answer is not the subject. The files that dropped answers before the check
+existed are counted in `DROPPED_CANCELS`; a count may only go down.
+
 Limits. The scan reads the source; it does not run it:
 
 - order is not read: every value a scope ever binds to a name is unioned over the
@@ -49,7 +57,14 @@ Limits. The scan reads the source; it does not run it:
 - the answer-returning check below sees only a call to the helper, by its own name,
   that is a bare expression statement: an answer assigned and never read
   (`resp = await ...`), assigned to `_`, handed to `asyncio.gather`, or a call
-  through an alias of the helper is not seen.
+  through an alias of the helper is not seen;
+- the reservation check sees the same bare statement only, with the call and URL
+  spellings above but no local wrapper: a cancel through a wrapper, or whose answer
+  is assigned and never read, handed to `asyncio.gather`, or an item of a
+  comprehension, is not seen, nor is a dropped early release
+  (`PUT /reservations/{id}/release`). A URL collected into a list with `append` is
+  not seen either: the cleanup of `test_config_apply_flow.py` cancels one so. Only a
+  file's number is judged, so a cancel converted beside a new dropped one passes.
 """
 
 import ast
@@ -82,6 +97,9 @@ _MAX_DEPTH = 12
 _MEMBER_RE = re.compile(
     "(" + "|".join(re.escape(p) for p in GUARDED_PATHS) + r")/[^/?#]+/?(?:[?#].*)?$"
 )
+
+# One reservation, reached directly or through the /v1 facade.
+_RESERVATION_RE = re.compile(r"/reservations/[^/?#]+/?(?:[?#].*)?$")
 
 
 def _kind_of(template: str) -> str | None:
@@ -371,6 +389,8 @@ class _Finder(ast.NodeVisitor):
         self.wrappers: dict[str, list[tuple[list[str], set[str]]]] = {}
         # (enclosing function, callee name, call node, scopes at the call)
         self.calls: list[tuple[str, str, ast.Call, list[_Scope]]] = []
+        # Lines of the reservation cancels whose answer is dropped
+        self.dropped_cancels: list[int] = []
         # A lambda assigned to a name is a wrapper under that name.
         self.lambda_names: dict[ast.Lambda, str] = {}
         self.visit(tree)
@@ -396,6 +416,17 @@ class _Finder(ast.NodeVisitor):
             for target in node.targets:
                 if isinstance(target, ast.Name):
                     self.lambda_names[node.value] = target.id
+        self.generic_visit(node)
+
+    def visit_Expr(self, node: ast.Expr) -> None:
+        value = node.value.value if isinstance(node.value, ast.Await) else node.value
+        if isinstance(value, ast.Call):
+            scopes = self._scopes()
+            url = _delete_url(value, scopes)
+            if url is not None and any(
+                _RESERVATION_RE.search(_PARAM_RE.sub(_HOLE, t)) for t in _render(url, scopes)
+            ):
+                self.dropped_cancels.append(node.lineno)
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -990,3 +1021,180 @@ def test_no_caller_drops_the_answer_of_an_exempt_helper():
             )
         dropped = find_discarded_answers((INTEGRATION_DIR / file).read_text(), helpers)
         assert dropped == [], f"{file}: the delete's answer is dropped at line {dropped}"
+
+
+# --- a reservation cancel whose answer is dropped ------------------------------------
+
+# How many dropped cancels each file still holds. Convert one to
+# `cancel_reservation_checked` and lower its count; add no file and raise no count.
+DROPPED_CANCELS: dict[str, int] = {
+    "test_admin_edits_any_reservation.py": 5,
+    "test_admin_settles_a_wiring_row.py": 2,
+    "test_ai_assistant_multi_turn.py": 1,
+    "test_ai_assistant_tools.py": 1,
+    "test_ai_commit_outcomes_live.py": 2,
+    "test_ai_commit_route.py": 3,
+    "test_ai_generate_window.py": 1,
+    "test_backbone_shared_trunk.py": 1,
+    "test_config_apply_flow.py": 2,
+    "test_consumer_start_retry_live.py": 1,
+    "test_device_delete_guard.py": 1,
+    "test_device_set_change_sight.py": 1,
+    "test_device_set_number.py": 1,
+    "test_device_status_batch.py": 1,
+    "test_dlq_and_idempotency.py": 1,
+    "test_dynamic_resources.py": 3,
+    "test_event_verification_gate.py": 2,
+    "test_execution_configure_gate.py": 1,
+    "test_execution_device_scope.py": 1,
+    "test_fork_save_port_resolution.py": 1,
+    "test_health_alerting_flow.py": 1,
+    "test_health_row_of_deleted_device.py": 1,
+    "test_l1_provisioning.py": 3,
+    "test_l2_l3_result_gating.py": 3,
+    "test_l2_reconcile.py": 1,
+    "test_l3_intent_validate_and_fork.py": 1,
+    "test_l3_reconcile.py": 3,
+    "test_notification_channels_flow.py": 1,
+    "test_notifications_flow.py": 2,
+    "test_outbox_durability.py": 2,
+    "test_owed_release_live.py": 3,
+    "test_provisioning_failed.py": 1,
+    "test_purpose_category_flow.py": 4,
+    "test_purpose_review_flow.py": 1,
+    "test_reporting.py": 6,
+    "test_reservation_activity.py": 5,
+    "test_reservation_lifecycle.py": 3,
+    "test_reservation_list_filters.py": 1,
+    "test_reservation_long_running.py": 3,
+    "test_reservation_patch.py": 1,
+    "test_restore_refusals_name_reservations.py": 1,
+    "test_topology_validate_gate.py": 1,
+    "test_v1_facade.py": 3,
+    "test_webhook_slow_receiver_live.py": 1,
+    "test_webhooks_flow.py": 2,
+    "test_wiring_status_switch_names.py": 1,
+}
+
+
+def find_dropped_cancels(source: str) -> list[int]:
+    """Lines where a reservation cancel is a bare expression statement, so nothing
+    reads whether the reservation ended (module docstring)."""
+    return sorted(_Finder(ast.parse(source)).dropped_cancels)
+
+
+def judge_dropped_cancels(found: dict[str, list[int]], counted: dict[str, int]) -> list[str]:
+    """Every file whose dropped cancels are not the number `counted` gives it."""
+    problems = []
+    for file in sorted(found.keys() | counted.keys()):
+        lines, allowed = found.get(file, []), counted.get(file, 0)
+        if len(lines) > allowed:
+            problems.append(
+                f"{file}: {len(lines)} reservation cancels drop their answer where {allowed} "
+                f"may, use cancel_reservation_checked (lines {', '.join(map(str, lines))})"
+            )
+        elif len(lines) < allowed:
+            problems.append(f"{file}: lower its count in DROPPED_CANCELS to {len(lines)}")
+    return problems
+
+
+_DROPPED = {
+    "in a teardown": (
+        "async def t(client, rid):\n"
+        "    try:\n"
+        "        pass\n"
+        "    finally:\n"
+        "        if rid:\n"
+        '            await client.delete(f"/reservations/{rid}")\n',
+        [6],
+    ),
+    "after a fixture's yield": (
+        "async def booking(client, r):\n"
+        "    yield r\n"
+        "    await client.delete(f\"/reservations/{r['id']}\")\n",
+        [3],
+    ),
+    "through the facade": (
+        'async def t(client, rid):\n    await client.delete(f"/v1/reservations/{rid}")\n',
+        [2],
+    ),
+    "url in a variable": (
+        "async def t(client, rid):\n"
+        '    url = "/reservations/" + rid\n'
+        "    await client.delete(url)\n",
+        [3],
+    ),
+    "request with the method named": (
+        'async def t(client, rid):\n    await client.request("DELETE", f"/reservations/{rid}")\n',
+        [2],
+    ),
+    "a slash and a query after the id": (
+        'async def t(client, rid):\n    await client.delete(f"/reservations/{rid}/?a=1")\n',
+        [2],
+    ),
+    "never awaited": (
+        'def t(client, rid):\n    client.delete(f"/api/reservations/{rid}")\n',
+        [2],
+    ),
+}
+
+_ANSWER_READ_OR_NOT_A_CANCEL = {
+    "the checked helper": (
+        "async def t(client, rid):\n    await cancel_reservation_checked(client, rid)\n"
+    ),
+    "answer asserted": (
+        "async def t(client, rid):\n"
+        '    resp = await client.delete(f"/reservations/{rid}")\n'
+        "    assert resp.status_code == 204\n"
+        '    assert (await client.delete(f"/reservations/{rid}")).status_code == 204\n'
+    ),
+    "answer returned": (
+        'async def t(client, rid):\n    return await client.delete(f"/reservations/{rid}")\n'
+    ),
+    "a sub-resource of a reservation": (
+        'async def t(client, rid):\n    await client.delete(f"/reservations/{rid}/long-running")\n'
+    ),
+    "another verb": (
+        "async def t(client, rid):\n"
+        '    await client.get(f"/reservations/{rid}")\n'
+        '    await client.patch(f"/reservations/{rid}", json={})\n'
+    ),
+    "a delete of something else": (
+        'async def t(client, cid):\n    await client.delete(f"/cabling/connections/{cid}")\n'
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_DROPPED))
+def test_a_dropped_cancel_is_seen(name):
+    source, expected = _DROPPED[name]
+    assert find_dropped_cancels(source) == expected
+
+
+@pytest.mark.parametrize("name", sorted(_ANSWER_READ_OR_NOT_A_CANCEL))
+def test_an_honest_cancel_is_not_reported(name):
+    assert find_dropped_cancels(_ANSWER_READ_OR_NOT_A_CANCEL[name]) == []
+
+
+def test_a_count_of_dropped_cancels_only_goes_down():
+    assert judge_dropped_cancels({"test_a.py": [4, 9]}, {"test_a.py": 2}) == []
+    assert judge_dropped_cancels({"test_a.py": [4, 9], "test_new.py": [7]}, {"test_a.py": 1}) == [
+        "test_a.py: 2 reservation cancels drop their answer where 1 may, "
+        "use cancel_reservation_checked (lines 4, 9)",
+        "test_new.py: 1 reservation cancels drop their answer where 0 may, "
+        "use cancel_reservation_checked (lines 7)",
+    ]
+    assert judge_dropped_cancels({"test_a.py": [4]}, {"test_a.py": 2, "test_b.py": 1}) == [
+        "test_a.py: lower its count in DROPPED_CANCELS to 1",
+        "test_b.py: lower its count in DROPPED_CANCELS to 0",
+    ]
+
+
+def test_no_more_integration_tests_drop_the_answer_of_a_cancel():
+    found = {
+        path.name: lines
+        for path in sorted(INTEGRATION_DIR.glob("*.py"))
+        if (lines := find_dropped_cancels(path.read_text()))
+    }
+    problems = judge_dropped_cancels(found, DROPPED_CANCELS)
+    assert problems == [], "\n".join(problems)
