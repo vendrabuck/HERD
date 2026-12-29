@@ -20,6 +20,7 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { isAxiosError } from "axios";
+import { UseAIButton } from "@/components/topology-editor/UseAIButton";
 import { AIStatusFailure } from "@/components/ui/AIStatusFailure";
 import { LoadError } from "@/components/ui/LoadError";
 import { ReadFailure } from "@/components/ui/ReadFailure";
@@ -126,7 +127,6 @@ import { useTopologyStore } from "@/stores/topologyStore";
 import { useAuthStore } from "@/stores/authStore";
 import { reservationReadAs } from "@/lib/reservationStatus";
 import { isAdminRole } from "@/lib/roles";
-import { aiUnavailableReason } from "@/lib/aiUnavailable";
 import { useCanvasDevicesHeld } from "@/hooks/useCanvasDevicesHeld";
 import { useForkAutosave } from "@/hooks/useForkAutosave";
 import { useLiveEditCommit } from "@/hooks/useLiveEditCommit";
@@ -620,8 +620,6 @@ function TopologyEditorInner() {
   const isVersionOnScreen = isHistoryViewActive || previewVersion !== null;
 
   const aiStatusQuery = useAIStatus();
-  const aiStatus = aiStatusQuery.data;
-  const viewerRole = useAuthStore((s) => s.user?.role);
 
   // Resolve a stable map: React Flow node id to inventory device id. Edges store
   // node ids; pathfind needs device ids.
@@ -2594,39 +2592,12 @@ function TopologyEditorInner() {
                 {heldControlText(canvasHold)}
               </span>
             )}
-            {aiStatus?.enabled ? (
-              <button
-                {...holdControl(canvasHold !== null, () => setShowAIDialog(true))}
-                aria-describedby={canvasHold ? HELD_REASON_ID : undefined}
-                title={canvasHold ? heldControlText(canvasHold) : undefined}
-                disabled={!canvasReady}
-                className={`text-sm text-purple-600 hover:text-purple-800 px-2 py-1 rounded hover:bg-purple-50 ${HELD_CONTROL_CLASS}`}
-              >
-                Use AI
-              </button>
-            ) : (
-              aiStatus && (
-                /* AI-UI-1: the status answered and AI is off, so the button
-                   shows disabled with the reason (lib/aiUnavailable.ts) on hover
-                   and as its description. aria-disabled, not disabled, keeps it
-                   in the tab order, so the reason stays reachable by keyboard;
-                   it has no click handler. */
-                <>
-                  <button
-                    type="button"
-                    aria-disabled="true"
-                    aria-describedby="use-ai-off-reason"
-                    title={aiUnavailableReason(aiStatus, isAdminRole(viewerRole))}
-                    className="text-sm text-purple-600 px-2 py-1 rounded opacity-50 cursor-not-allowed"
-                  >
-                    Use AI
-                  </button>
-                  <span id="use-ai-off-reason" className="sr-only">
-                    {aiUnavailableReason(aiStatus, isAdminRole(viewerRole))}
-                  </span>
-                </>
-              )
-            )}
+            <UseAIButton
+              status={aiStatusQuery.data}
+              canvasReady={canvasReady}
+              held={canvasHold ? { reason: heldControlText(canvasHold), reasonId: HELD_REASON_ID } : null}
+              onOpen={() => setShowAIDialog(true)}
+            />
             {versionReason !== undefined && (
               <span id="version-on-screen-reason" className="sr-only">
                 {versionReason}

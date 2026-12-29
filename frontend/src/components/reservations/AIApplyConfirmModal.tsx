@@ -9,12 +9,12 @@ import {
   useConfirmDryRunApply,
   type ApplyJob,
 } from "@/api/deviceConfigJobs";
-import { useCommandLog } from "@/api/executions";
+import { CapturedCommands } from "./CapturedCommands";
 import type { PendingApply } from "@/types/ai.types";
 import { ReadFailure } from "@/components/ui/ReadFailure";
 import { useHeldFailure } from "@/hooks/useHeldFailure";
 import { errorDetail } from "@/lib/errors";
-import { isList, isPlainObject, loadState, noEntries } from "@/lib/loadState";
+import { isPlainObject, loadState } from "@/lib/loadState";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 
@@ -36,8 +36,6 @@ export function AIApplyConfirmModal({ pendingApply, planText, onClose }: Props) 
   const jobRead = useHeldFailure(jobQuery, isJob, pendingApply.job_id);
   const jobState = loadState(jobRead, undefined, isJob);
   const job = jobState === "loaded" ? jobQuery.data : undefined;
-  const transcriptQuery = useCommandLog(job?.run_id, !!job?.run_id);
-  const transcriptState = loadState(transcriptQuery, noEntries);
   const queryClient = useQueryClient();
   const confirm = useConfirmDryRunApply();
   const cancel = useCancelApplyJobById();
@@ -135,70 +133,7 @@ export function AIApplyConfirmModal({ pendingApply, planText, onClose }: Props) 
           )}
         </section>
 
-        <section>
-          <h3 className="text-xs uppercase tracking-wide text-gray-500 mb-1">
-            Captured commands
-          </h3>
-          {job?.run_id && (
-            <ReadFailure
-              what="the captured commands"
-              query={transcriptQuery}
-              isValid={isList}
-              note="The run may have recorded commands that are not shown here."
-              of={job.run_id}
-              compact
-              className="mb-1"
-            />
-          )}
-          {jobState === "error" ? (
-            <div className="text-gray-400 italic">
-              The transcript appears here once the job can be read.
-            </div>
-          ) : jobState === "loading" || (job?.run_id && transcriptState === "loading") ? (
-            <div className="text-gray-400 italic">Loading transcript...</div>
-          ) : !job?.run_id ? (
-            <div className="text-gray-400 italic">
-              No run yet. The transcript appears here once the dry-run completes.
-            </div>
-          ) : transcriptState === "error" ? null : transcriptState === "empty" ? (
-            <div className="text-gray-400 italic">
-              No commands recorded. The driver may not support per-command logging.
-            </div>
-          ) : (
-            <div className="border border-gray-200 rounded overflow-hidden">
-              <table className="w-full text-xs font-mono">
-                <thead className="bg-gray-50 text-gray-500">
-                  <tr>
-                    <th className="text-left px-2 py-1 w-8">#</th>
-                    <th className="text-left px-2 py-1">Command</th>
-                    <th className="text-left px-2 py-1">Response</th>
-                    <th className="text-left px-2 py-1 w-24">Status</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {transcriptQuery.data?.map((row) => (
-                    <tr key={row.id} className="border-t border-gray-100">
-                      <td className="px-2 py-1 text-gray-400">{row.seq}</td>
-                      <td className="px-2 py-1 whitespace-pre-wrap">{row.command}</td>
-                      <td className="px-2 py-1 text-gray-600 whitespace-pre-wrap">
-                        {row.response ?? ""}
-                      </td>
-                      <td className="px-2 py-1">
-                        {row.exit_status === "simulated" ? (
-                          <span className="text-amber-700 font-sans">simulated</span>
-                        ) : row.exit_status === "ok" ? (
-                          <span className="text-green-700 font-sans">ok</span>
-                        ) : (
-                          <span className="text-red-700 font-sans">{row.exit_status}</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
+        <CapturedCommands jobState={jobState} runId={job?.run_id} />
 
         <div className="flex justify-end gap-2 pt-2 border-t border-gray-100">
           <button

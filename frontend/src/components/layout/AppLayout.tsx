@@ -1,28 +1,22 @@
 import { Suspense, useEffect, useId, useRef, useState } from "react";
 import { NavLink, Outlet, useNavigate, useLocation } from "react-router-dom";
-import { useCurrentUser, useLogout } from "@/api/auth";
+import { useLogout } from "@/api/auth";
 import { useAuthStore } from "@/stores/authStore";
 import { NotificationBell } from "@/components/NotificationBell";
 import { HeaderHelpLink } from "@/components/layout/HeaderHelpLink";
 import { RouteErrorBoundary } from "@/components/ui/ErrorBoundary";
 import { PageLoading } from "@/components/layout/PageLoading";
+import { AccountNotice } from "@/components/layout/AccountNotice";
 import { PreferencesNotice } from "@/components/layout/PreferencesNotice";
-import { ReadFailure } from "@/components/ui/ReadFailure";
-import { isPlainObject, loadState } from "@/lib/loadState";
-import type { User } from "@/types/auth.types";
 import { APP_VERSION } from "@/lib/appVersion";
 import { displayName } from "@/lib/profileEdit";
 import { visibleAdminNav, visibleMainNav } from "@/lib/adminNav";
 import { usePreferencesLoad } from "@/hooks/usePreferencesLoad";
+import { useSignedInAccount } from "@/hooks/useSignedInAccount";
 import { useRouteTitle } from "@/hooks/useRouteTitle";
 
-/** `loadState`'s predicate for the answer of `GET /auth/me`: it names the account and its role. */
-const isAccount = (user: User) =>
-  isPlainObject(user) && typeof user.id === "string" && typeof user.role === "string";
-
 export function AppLayout() {
-  const userQuery = useCurrentUser();
-  const user = loadState(userQuery, undefined, isAccount) === "loaded" ? userQuery.data : undefined;
+  const { user, query: accountQuery } = useSignedInAccount();
   const account = useAuthStore((s) => s.lastSubject);
   const logout = useLogout();
   const navigate = useNavigate();
@@ -52,9 +46,6 @@ export function AppLayout() {
     return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [adminOpen]);
 
-  useEffect(() => {
-    useAuthStore.getState().setUser(user ?? null);
-  }, [user]);
   usePreferencesLoad(location.pathname);
 
   const handleLogout = async () => {
@@ -216,14 +207,7 @@ export function AppLayout() {
         </div>
       </header>
 
-      <ReadFailure
-        key={`account ${account}`}
-        what="your account"
-        query={userQuery}
-        isValid={isAccount}
-        note="Your name and any administration pages and buttons stay hidden until it loads."
-        className="shrink-0 rounded-none border-x-0 border-t-0 py-2"
-      />
+      <AccountNotice key={`account ${account}`} query={accountQuery} />
       <PreferencesNotice key={account} />
 
       <main id="main-content" ref={mainRef} tabIndex={-1} className="flex-1 overflow-hidden focus:outline-none">

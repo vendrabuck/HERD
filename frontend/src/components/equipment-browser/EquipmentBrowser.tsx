@@ -263,6 +263,57 @@ interface EquipmentBrowserProps {
   ownerAccess?: OwnerDeviceAccess;
 }
 
+/** The dynamic templates: hypervisor-backed, no physical device. Absent when the list
+ * was read and holds none; a list that could not be read says so. */
+function DynamicTemplatesSection({
+  onAddToCanvas,
+  addDisabled,
+}: Pick<EquipmentBrowserProps, "onAddToCanvas" | "addDisabled">) {
+  const [showDynamic, setShowDynamic] = useState(true);
+  // Separate query on purpose: the device list's dut_only shape stays untouched.
+  const dynamicTemplatesQuery = useTemplates("dynamic");
+  const dynamicTemplates =
+    loadState(dynamicTemplatesQuery, noEntries) === "loaded" ? dynamicTemplatesQuery.data : undefined;
+  return (
+    <>
+      <ReadFailure what="dynamic templates" query={dynamicTemplatesQuery} isValid={isList} compact className="m-2 shrink-0" />
+      {dynamicTemplates && (
+        <div className="border-t border-gray-200 bg-white">
+          <button
+            type="button"
+            onClick={() => setShowDynamic((v) => !v)}
+            aria-expanded={showDynamic}
+            className="w-full flex items-center justify-between px-3 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-50 transition-colors"
+          >
+            Dynamic templates ({dynamicTemplates.length})
+            <ChevronIcon expanded={showDynamic} />
+          </button>
+          {showDynamic && (
+            <div className="px-2 pb-2 space-y-1.5 max-h-40 overflow-y-auto">
+              {dynamicTemplates.map((t) => (
+                <DynamicTemplateCard
+                  key={t.id}
+                  template={t}
+                  onAdd={
+                    onAddToCanvas
+                      ? () =>
+                          onAddToCanvas({
+                            kind: "dynamicTemplate",
+                            template: { id: t.id, name: t.name, icon: t.icon },
+                          })
+                      : undefined
+                  }
+                  disabled={addDisabled}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
 export function EquipmentBrowser({
   canvasDeviceIds = [],
   onAddToCanvas,
@@ -273,17 +324,12 @@ export function EquipmentBrowser({
   const [topoFilter, setTopoFilter] = useState<TopologyType | "">("");
   const [search, setSearch] = useState("");
   const [showReserved, setShowReserved] = useState(true);
-  const [showDynamic, setShowDynamic] = useState(true);
   const [showNetworkElements, setShowNetworkElements] = useState(true);
   const deferredSearch = useDeferredValue(search);
   const isAdmin = isAdminRole(useAuthStore((s) => s.user?.role));
 
   const templatesQuery = useTemplates("device");
   const templates = loadState(templatesQuery, undefined, isList) === "loaded" ? templatesQuery.data : undefined;
-  // Separate query on purpose: the device list's dut_only shape stays untouched.
-  const dynamicTemplatesQuery = useTemplates("dynamic");
-  const dynamicTemplates =
-    loadState(dynamicTemplatesQuery, noEntries) === "loaded" ? dynamicTemplatesQuery.data : undefined;
   const deviceSearch = deferredSearch.trim();
   const devicesQuery = useAllDevices({
     template_id: templateFilter || undefined,
@@ -446,42 +492,7 @@ export function EquipmentBrowser({
         ))}
       </div>
 
-      {/* Dynamic templates: hypervisor-backed, no physical device. Absent when
-          the list was read and holds none; a list that was not read says so. */}
-      <ReadFailure what="dynamic templates" query={dynamicTemplatesQuery} isValid={isList} compact className="m-2 shrink-0" />
-      {dynamicTemplates && (
-        <div className="border-t border-gray-200 bg-white">
-          <button
-            type="button"
-            onClick={() => setShowDynamic((v) => !v)}
-            aria-expanded={showDynamic}
-            className="w-full flex items-center justify-between px-3 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-50 transition-colors"
-          >
-            Dynamic templates ({dynamicTemplates.length})
-            <ChevronIcon expanded={showDynamic} />
-          </button>
-          {showDynamic && (
-            <div className="px-2 pb-2 space-y-1.5 max-h-40 overflow-y-auto">
-              {dynamicTemplates.map((t) => (
-                <DynamicTemplateCard
-                  key={t.id}
-                  template={t}
-                  onAdd={
-                    onAddToCanvas
-                      ? () =>
-                          onAddToCanvas({
-                            kind: "dynamicTemplate",
-                            template: { id: t.id, name: t.name, icon: t.icon },
-                          })
-                      : undefined
-                  }
-                  disabled={addDisabled}
-                />
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+      <DynamicTemplatesSection onAddToCanvas={onAddToCanvas} addDisabled={addDisabled} />
 
       {/* Network elements: the four v1 types are static, not fetched, so
           unlike the dynamic-templates section this one always renders (ADR

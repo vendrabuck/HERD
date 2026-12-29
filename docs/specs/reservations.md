@@ -2093,7 +2093,7 @@ routes in section 5; background work `purpose_classify_loop` every
   could not be read (then with the reason and Retry beside it), and after the category was
   taken out of the list; the create dialog and the review page show a list that could not
   be read the same way (issue #2399). \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`set_purpose_category`); `frontend/src/lib/purposeCategories.ts` (`purposeCategoryChoices`) \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`set_purpose_category`); `frontend/src/lib/purposeCategories.ts` (`purposeCategoryChoices`); `frontend/src/components/reservations/PurposeCategoryRow.tsx` (`PurposeCategoryRow`); `frontend/src/hooks/usePurposeCategoryEdit.ts` (`usePurposeCategoryEdit`) \
   Pinned by: `services/reservations/tests/test_purpose_category.py` (`test_patch_purpose_category_by_admin`, `test_patch_purpose_category_allowed_on_completed_reservation`, `test_patch_purpose_category_by_third_user_is_403`, `test_patch_purpose_category_writes_only_the_named_row`, `test_patch_purpose_category_by_a_third_user_is_403_and_writes_nothing`); `frontend/src/test/components/failedReadTable.test.tsx` (`%s: said with its reason, never as absent, and Retry brings it`, `a stored category (issue #2399)`, `say so in Accept as... when the category list %s`); `tests/e2e/test_failed_reads_playwright.py` (`test_a_classified_reservation_reads_as_classified_while_the_list_fails`)
 - **RES-PURPOSE-3.** A null category clears the category, its setter, and its time
   together. \

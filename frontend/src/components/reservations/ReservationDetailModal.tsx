@@ -6,10 +6,8 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import {
   useCancelReservation,
   useClassifyPurpose,
-  usePurposeCategories,
   useReleaseReservation,
   useReservation,
-  useSetPurposeCategory,
 } from "@/api/reservations";
 import { useTemplates } from "@/api/templates";
 import { useDeviceNames } from "@/hooks/useDeviceNames";
@@ -37,21 +35,17 @@ import {
   suggestionTopCategory,
   suggestionTopShare,
 } from "@/lib/purposeClassify";
-import {
-  isCategoryAnswer,
-  purposeCategoryChoices,
-  purposeCategoryLabel,
-} from "@/lib/purposeCategories";
+import { purposeCategoryLabel } from "@/lib/purposeCategories";
 import { loadState } from "@/lib/loadState";
 import { useHeldFailure } from "@/hooks/useHeldFailure";
 import { AIStatusFailure } from "@/components/ui/AIStatusFailure";
 import { LoadErrorNotice } from "@/components/ui/LoadError";
-import { ReadFailure, UnreadChoicesOption } from "@/components/ui/ReadFailure";
 import { EDIT_TOPOLOGY_REFUSED_TEXT, shownWiringRefusal } from "@/lib/wiringRefusal";
 import { NameOrWords } from "@/components/ui/NameOrWords";
 import { templateLabel } from "@/lib/nameLabels";
 import { ValuesWithheldBadge } from "@/components/devices/ValuesWithheldBadge";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
+import { usePurposeCategoryEdit } from "@/hooks/usePurposeCategoryEdit";
 import { useReservationLocks } from "@/hooks/useReservationLocks";
 import { ReservationInventoryTab } from "./ReservationInventoryTab";
 import { ReservationRoutesTab } from "./ReservationRoutesTab";
@@ -63,7 +57,7 @@ import { AIAssistantTab } from "./AIAssistantTab";
 import { EditDevicesModal } from "./EditDevicesModal";
 import { ActivitySection } from "./ActivitySection";
 import { LongRunningSection } from "./LongRunningSection";
-import { PurposeCategoryTag } from "./PurposeCategoryTag";
+import { PurposeCategoryRow } from "./PurposeCategoryRow";
 import type { PendingApply } from "@/types/ai.types";
 import type { DynamicRequestResponse, Reservation } from "@/types/reservation.types";
 
@@ -158,24 +152,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   const dynamicTemplatesQuery = useTemplates("dynamic", {
     enabled: dynamicRequests.length > 0,
   });
-  // Lab purpose classification (issue #646 phase 1). `value` is the optimistic
-  // display value; it reverts on a failed PATCH. Keyed on reservation id
-  // (adjusting state during render, not an effect) so switching to a
-  // different reservation resets it to that reservation's server value,
-  // while staying on the same one preserves an in-flight local edit across
-  // unrelated prop refetches (e.g. another reservation's list invalidation).
-  const [purposeCategoryState, setPurposeCategoryState] = useState(() => ({
-    id: reservation?.id,
-    value: reservation?.purpose_category ?? null,
-  }));
-  if (reservation && purposeCategoryState.id !== reservation.id) {
-    setPurposeCategoryState({ id: reservation.id, value: reservation.purpose_category ?? null });
-  }
-  const localPurposeCategory = purposeCategoryState.value;
-  const setLocalPurposeCategory = (value: string | null) =>
-    setPurposeCategoryState((s) => ({ ...s, value }));
-  const categoriesQuery = usePurposeCategories();
-  const setPurposeCategory = useSetPurposeCategory();
+  const purposeCategory = usePurposeCategoryEdit(reservation);
   // On-demand purpose classification (issue #822). A reservation that was just
   // classified (or refused as already suggested or not eligible) is remembered
   // here to hide the button at once: a refusal changes nothing the reservation
@@ -207,17 +184,6 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   // exactly these callers.
   const canEditPurposeCategory = actsOnReservationAs(reservation, user);
   const canViewActivity = actsOnReservationAs(reservation, user);
-  const handlePurposeCategoryChange = async (value: string) => {
-    const next = value === "" ? null : value;
-    const previous = localPurposeCategory;
-    setLocalPurposeCategory(next);
-    try {
-      await setPurposeCategory.mutateAsync({ id: reservation.id, purposeCategory: next });
-    } catch (err) {
-      setLocalPurposeCategory(previous);
-      toast.error(errorDetail(err, "Failed to update purpose category"));
-    }
-  };
   // A suggestion answered with keys withheld (RES-PURPOSE-17) can miss its top
   // category or its distribution; each is shown only when the answer holds it,
   // and the share shown is the top category's own entry, never another one's.
@@ -417,36 +383,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
               <span className="text-gray-500">Purpose</span>
               <span>{reservation.purpose || "-"}</span>
             </div>
-            <div className="flex justify-between items-center">
-              <span className="text-gray-500">Purpose category</span>
-              {canEditPurposeCategory ? (
-                <select
-                  aria-label="Purpose category"
-                  value={localPurposeCategory ?? ""}
-                  disabled={setPurposeCategory.isPending}
-                  onChange={(e) => handlePurposeCategoryChange(e.target.value)}
-                  className="border border-gray-300 rounded-md px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
-                >
-                  <option value="">Unclassified</option>
-                  {purposeCategoryChoices(categoriesQuery, localPurposeCategory).map((c) => (
-                    <option key={c} value={c}>
-                      {purposeCategoryLabel(c)}
-                    </option>
-                  ))}
-                  <UnreadChoicesOption query={categoriesQuery} isValid={isCategoryAnswer} />
-                </select>
-              ) : (
-                <PurposeCategoryTag category={localPurposeCategory} />
-              )}
-            </div>
-            {canEditPurposeCategory && (
-              <ReadFailure
-                what="the purpose categories"
-                query={categoriesQuery}
-                isValid={isCategoryAnswer}
-                compact
-              />
-            )}
+            <PurposeCategoryRow edit={purposeCategory} canEdit={canEditPurposeCategory} />
             {reservation.purpose_suggestion && (
               <div className="flex justify-end -mt-2">
                 <span
