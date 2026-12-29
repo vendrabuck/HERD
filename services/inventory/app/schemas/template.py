@@ -12,13 +12,19 @@ from herd_common.driver_context import (
 )
 from pydantic import BaseModel, ValidationInfo, field_validator, model_validator
 
-from app.schemas.column_bounds import NON_FINITE_NUMBER_MESSAGE, ColumnText, column_string
+from app.schemas.column_bounds import (
+    NON_FINITE_NUMBER_MESSAGE,
+    ColumnText,
+    FilledText,
+    filled_string,
+    is_blank,
+)
 from app.schemas.device import PollInterval, _validate_poll_interval
 from app.schemas.explicit_null import refuse_explicit_null
 
 # The device_templates columns' widths (String(255), app/models/template.py).
 TEMPLATE_STRING_MAX_LENGTH = 255
-TemplateString = column_string(TEMPLATE_STRING_MAX_LENGTH)
+TemplateString = filled_string(TEMPLATE_STRING_MAX_LENGTH)
 
 
 FIELD_KEY_CHARACTERS_MESSAGE = "Field key must contain only alphanumeric characters and underscores"
@@ -73,7 +79,7 @@ class FieldDefinition(BaseModel):
             if not self.options or len(self.options) == 0:
                 raise ValueError("Dropdown fields must have an options list")
             for opt in self.options:
-                if not opt or not opt.strip():
+                if is_blank(opt):
                     raise ValueError("Dropdown options must not contain empty strings")
         else:
             if self.options is not None:
@@ -100,15 +106,8 @@ class FieldDefinition(BaseModel):
 
 
 class SectionDefinition(BaseModel):
-    name: str
+    name: FilledText
     fields: list[FieldDefinition]
-
-    @field_validator("name")
-    @classmethod
-    def validate_name_not_empty(cls, v: str) -> str:
-        if not v or not v.strip():
-            raise ValueError("Section name must not be empty")
-        return v
 
     @model_validator(mode="after")
     def validate_unique_field_keys(self):
@@ -142,24 +141,6 @@ class TemplateCreate(BaseModel):
     sections: list[SectionDefinition]
     poll_interval_seconds: PollInterval | None = None
 
-    @field_validator("vendor", "model")
-    @classmethod
-    def validate_identity_not_whitespace(cls, v: str | None) -> str | None:
-        if v is None:
-            return v
-        if not v.strip():
-            raise ValueError("Value must not be blank or whitespace")
-        return v
-
-    @field_validator("part_number")
-    @classmethod
-    def validate_part_number_not_whitespace(cls, v: str | None) -> str | None:
-        if v is None:
-            return v
-        if not v.strip():
-            raise ValueError("part_number must not be blank or whitespace")
-        return v
-
     @field_validator("poll_interval_seconds")
     @classmethod
     def _check_poll_interval(cls, v: int | None) -> int | None:
@@ -186,9 +167,9 @@ class TemplateCreate(BaseModel):
         # vendor/model identity is required only for device templates; dynamic
         # templates are exempt from the "unknown" identity rule.
         if self.template_type == "device":
-            if not self.vendor or not self.vendor.strip():
+            if self.vendor is None:
                 raise ValueError("vendor is required for device templates")
-            if not self.model or not self.model.strip():
+            if self.model is None:
                 raise ValueError("model is required for device templates")
         return self
 
@@ -240,14 +221,6 @@ class TemplateUpdate(BaseModel):
         # read could not answer. An omitted field is still left unchanged; null
         # still clears icon, description, part_number, and the poll interval.
         return refuse_explicit_null(v, info)
-
-    @field_validator("vendor", "model")
-    @classmethod
-    def validate_identity_not_whitespace(cls, v: str) -> str:
-        # A null never reaches here: _refuse_explicit_null runs first.
-        if not v.strip():
-            raise ValueError("Value must not be blank or whitespace")
-        return v
 
     @field_validator("poll_interval_seconds")
     @classmethod

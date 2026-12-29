@@ -4,12 +4,12 @@ from typing import Any
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
-from app.schemas.column_bounds import JsonObject, column_string
+from app.schemas.column_bounds import JsonObject, column_string, filled_string
 from app.schemas.explicit_null import refuse_explicit_null
 
 # Matches the ports.name column width (String(255), app/models/port.py).
 PORT_NAME_MAX_LENGTH = 255
-PortName = column_string(PORT_NAME_MAX_LENGTH, min_length=1)
+PortName = filled_string(PORT_NAME_MAX_LENGTH)
 
 
 class PortCreate(BaseModel):
@@ -20,7 +20,8 @@ class PortCreate(BaseModel):
 
 class BulkPortCreate(BaseModel):
     # The final port name is name_prefix + index, so cap the prefix below the
-    # 255 column width to leave room for the suffix.
+    # 255 column width to leave room for the suffix. A blank prefix is taken: the
+    # index after it makes every name hold a character that is not white space.
     name_prefix: column_string(200, min_length=1)
     starting_index: int = Field(..., ge=0)
     instances: int = Field(..., ge=1, le=200)

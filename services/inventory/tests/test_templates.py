@@ -426,7 +426,7 @@ async def test_create_template_empty_section_name(client):
     )
     resp = await client.post("/templates", json=payload)
     assert resp.status_code == 422
-    assert _error_messages(resp) == ["Value error, Section name must not be empty"]
+    assert _error_messages(resp) == ["Value error, must not be blank or whitespace"]
 
 
 @pytest.mark.asyncio

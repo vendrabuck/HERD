@@ -48,6 +48,7 @@ from tests._names_apart import (
     add_hypervisor,
     add_template,
     assert_round_trip_changes_nothing,
+    before_blank_names_were_refused,
     import_file,
     seed_every_name,
 )
@@ -913,9 +914,11 @@ async def test_an_export_names_the_template_a_device_is_on_whatever_its_outer_sp
     """The API stores a template name with an outer space as sent, and the export writes
     it so, one of nothing but spaces included. The import reads the name as written
     first, so the export of a device on `Twin ` is an update beside a template `Twin`; a
-    name no template has as written is still trimmed."""
+    name no template has as written is still trimmed. The name of nothing but spaces is a
+    row stored before the API refused one (INV-COL-8)."""
     for index, name in enumerate(["Twin", "Twin ", " Lone", "  "]):
-        template = await _create_template(client, name=name)
+        with before_blank_names_were_refused():
+            template = await _create_template(client, name=name)
         await _create_device(client, template["id"], name=f"FW-{index}")
     exported = await client.get("/devices/export", params={"format": fmt})
     assert exported.status_code == 200, exported.text
@@ -3653,8 +3656,9 @@ async def test_a_row_the_database_refuses_is_reported_by_its_class_through_the_r
     real = getattr(bulk_service, service_function)
 
     async def refusing(db, *args, **kwargs):
-        # The schema object is the last positional argument of all four.
-        if args[-1].name == "bad":
+        # The schema object is the last positional argument of all four. An update names
+        # no row name (it is the stored one), and only the first row is an update.
+        if updating or args[-1].name == "bad":
             raise _refused_statement(sqlstate, "devices_name_key")
         return await real(db, *args, **kwargs)
 

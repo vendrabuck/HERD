@@ -1,0 +1,3 @@
+- Fixed: A device, port, template, device group, or driver can no longer be stored under a name of nothing but white space, nor a template under an empty one: create, update, the internal device create, and an import row answer `must not be blank or whitespace`. A row stored so before is read, exported, and deleted as it is, and can be updated; an update that sends the blank name again is refused (#2407).
+- Fixed: A template update, and an import row of a template that exists, refuse a blank part number as a create does; null still clears it (#2494).
+- Changed: The refusal of a blank value reads `must not be blank or whitespace` for every field, a template section's name and a hypervisor's fields included; the entry's location names the field (#2407, #2494).
