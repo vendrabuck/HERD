@@ -1,0 +1,1 @@
+- Fixed: Rows with equal hours in the utilization report and its CSV exports keep the same order across restarts (#2476).
