@@ -22,7 +22,16 @@ import {
   type WindowConflictDetail,
 } from "@/lib/errors";
 import { isBlockingRouteProblem } from "@/lib/l3";
-import { purposeCategoryLabel } from "@/lib/purposeCategories";
+import {
+  isCategoryAnswer,
+  purposeCategoryChoices,
+  purposeCategoryLabel,
+} from "@/lib/purposeCategories";
+import { ReadFailure } from "@/components/ui/ReadFailure";
+import { isList, loadState, noEntries } from "@/lib/loadState";
+import { templateLabel } from "@/lib/nameLabels";
+import { isAdminRole } from "@/lib/roles";
+import { useAuthStore } from "@/stores/authStore";
 import { createAvailabilityRequest } from "@/lib/availability";
 import { defaultWindowInputs } from "@/lib/localDateTimeInput";
 import type { DeviceAvailability, DynamicRequestSpec, Reservation } from "@/types/reservation.types";
@@ -138,11 +147,16 @@ export function CreateReservationModal({
 
   // Only fetch dynamic templates while the modal is open; this component stays
   // mounted (closed) on pages like the topology editor.
-  const { data: dynamicTemplates } = useTemplates("dynamic", { enabled: open });
+  const dynamicTemplatesQuery = useTemplates("dynamic", { enabled: open });
+  const dynamicTemplatesState = loadState(dynamicTemplatesQuery, noEntries);
+  const dynamicTemplates =
+    dynamicTemplatesState === "loaded" ? (dynamicTemplatesQuery.data ?? []) : [];
+  const isAdmin = isAdminRole(useAuthStore((s) => s.user?.role));
   // A loading or failed category fetch must never block submission: the
   // select just stays disabled at its "Unclassified" default (issue #646).
   const purposeCategories = usePurposeCategories();
-  const categoryOptions = purposeCategories.data?.categories ?? [];
+  const categoryOptions = purposeCategoryChoices(purposeCategories);
+  const categoriesRead = loadState(purposeCategories, undefined, isCategoryAnswer) === "loaded";
 
   const { data: aiStatus } = useAIStatus();
   const purposeClassificationEnabled = !!aiStatus?.purpose_classification;
@@ -200,7 +214,7 @@ export function CreateReservationModal({
   const hasResources = deviceIds.length > 0 || totalDynamic > 0;
 
   const addEntry = () => {
-    if (!dynamicTemplates || dynamicTemplates.length === 0) return;
+    if (dynamicTemplates.length === 0) return;
     setDynamicEntries((entries) => [...entries, { templateId: dynamicTemplates[0].id, count: 1 }]);
   };
 
@@ -300,7 +314,7 @@ export function CreateReservationModal({
       // that cannot be wired, is named here; the server's sentence holds ids.
       const byName =
         refusedByNameText(err, "Reservation refused", names.nameOf, (id) =>
-          usableName(dynamicTemplates?.find((t) => t.id === id)?.name),
+          usableName(dynamicTemplates.find((t) => t.id === id)?.name),
         ) ??
         topologyKeepsDeviceOnCreateText(
           err,
@@ -342,7 +356,14 @@ export function CreateReservationModal({
                   onChange={(e) => updateEntry(i, { templateId: e.target.value })}
                   className="flex-1 border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
                 >
-                  {(dynamicTemplates ?? []).map((t) => (
+                  {/* An entry the canvas brought is shown as itself, also while the
+                      list is out, after it failed, and when the list lacks it. */}
+                  {!dynamicTemplates.some((t) => t.id === entry.templateId) && (
+                    <option value={entry.templateId}>
+                      {templateLabel(entry.templateId, dynamicTemplatesQuery, isAdmin).text}
+                    </option>
+                  )}
+                  {dynamicTemplates.map((t) => (
                     <option key={t.id} value={t.id}>
                       {t.name}
                     </option>
@@ -371,14 +392,24 @@ export function CreateReservationModal({
           <button
             type="button"
             onClick={addEntry}
-            disabled={!dynamicTemplates || dynamicTemplates.length === 0}
+            disabled={dynamicTemplates.length === 0}
             className="mt-2 text-sm font-medium text-blue-600 hover:text-blue-800 disabled:opacity-50 disabled:cursor-not-allowed"
           >
             Add dynamic instance
           </button>
-          {dynamicTemplates && dynamicTemplates.length === 0 && (
+          {dynamicTemplatesState === "loading" && (
+            <p className="text-xs text-gray-400 mt-1">Loading dynamic templates...</p>
+          )}
+          {dynamicTemplatesState === "empty" && (
             <p className="text-xs text-gray-400 mt-1">No dynamic templates available</p>
           )}
+          <ReadFailure
+            what="dynamic templates"
+            query={dynamicTemplatesQuery}
+            isValid={isList}
+            compact
+            className="mt-1"
+          />
           {overCap && (
             <p role="alert" className="text-xs text-red-600 mt-1">
               A reservation can include at most {MAX_DYNAMIC_REQUESTS} dynamic instances
@@ -455,7 +486,7 @@ export function CreateReservationModal({
           <select
             id="res-purpose-category"
             value={purposeCategory}
-            disabled={purposeCategories.isLoading || purposeCategories.isError}
+            disabled={!categoriesRead}
             onChange={(e) => handlePurposeCategorySelect(e.target.value)}
             className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
           >
@@ -466,6 +497,14 @@ export function CreateReservationModal({
               </option>
             ))}
           </select>
+          <ReadFailure
+            what="the purpose categories"
+            query={purposeCategories}
+            isValid={isCategoryAnswer}
+            note="You can create the reservation without a category."
+            compact
+            className="mt-1"
+          />
           {purposeClassificationEnabled && (
             <div className="mt-1.5">
               {suggestion ? (

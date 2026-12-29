@@ -9,6 +9,8 @@ import type { NetworkElementType } from "@/types/topology.types";
 import { ADD_TO_CANVAS_HINT, addToCanvasLabel, type CanvasAddRequest } from "@/lib/canvasAdd";
 import { isAdminRole } from "@/lib/roles";
 import { useAuthStore } from "@/stores/authStore";
+import { ReadFailure, UnreadChoicesOption } from "@/components/ui/ReadFailure";
+import { isList, loadState, noEntries } from "@/lib/loadState";
 import { NoDevicesMessage } from "@/components/devices/NoDevicesMessage";
 import { OwnerAccessNotice } from "@/components/devices/OwnerDeviceAccess";
 import {
@@ -276,22 +278,27 @@ export function EquipmentBrowser({
   const deferredSearch = useDeferredValue(search);
   const isAdmin = isAdminRole(useAuthStore((s) => s.user?.role));
 
-  const { data: templates } = useTemplates("device");
+  const templatesQuery = useTemplates("device");
+  const templates = loadState(templatesQuery, undefined, isList) === "loaded" ? templatesQuery.data : undefined;
   // Separate query on purpose: the device list's dut_only shape stays untouched.
-  const { data: dynamicTemplates } = useTemplates("dynamic");
-  const { data: devices, isLoading, isError } = useAllDevices({
+  const dynamicTemplatesQuery = useTemplates("dynamic");
+  const dynamicTemplates =
+    loadState(dynamicTemplatesQuery, noEntries) === "loaded" ? dynamicTemplatesQuery.data : undefined;
+  const deviceSearch = deferredSearch.trim();
+  const devicesQuery = useAllDevices({
     template_id: templateFilter || undefined,
     topology_type: topoFilter || undefined,
     dut_only: true,
-    search: deferredSearch.trim() || undefined,
+    search: deviceSearch || undefined,
   });
+  const { data: devices } = devicesQuery;
 
   const canvasIdSet = useMemo(() => new Set(canvasDeviceIds), [canvasDeviceIds]);
 
   // Distinguish "inventory is genuinely empty" from "a filter matched nothing".
   // deferredSearch mirrors the value the device query actually ran with.
   const hasActiveFilter =
-    Boolean(templateFilter) || Boolean(topoFilter) || deferredSearch.trim().length > 0;
+    Boolean(templateFilter) || Boolean(topoFilter) || deviceSearch.length > 0;
 
   const filteredDevices = useMemo(() => {
     if (!devices) return [];
@@ -366,7 +373,9 @@ export function EquipmentBrowser({
               {t.name}
             </option>
           ))}
+          <UnreadChoicesOption query={templatesQuery} isValid={isList} />
         </select>
+        <ReadFailure what="templates" query={templatesQuery} isValid={isList} compact className="mb-1.5" />
 
         {/* Topology filter */}
         <label htmlFor="eq-topo-filter" className="sr-only">Topology type filter</label>
@@ -400,13 +409,16 @@ export function EquipmentBrowser({
 
       {/* Device list */}
       <div ref={listRef} className="flex-1 overflow-y-auto p-2 space-y-1.5">
-        {isLoading && (
+        {loadState(devicesQuery) === "loading" && (
           <p role="status" aria-live="polite" className="text-xs text-gray-500 text-center py-4">Loading devices...</p>
         )}
-        {isError && (
-          <p className="text-xs text-red-500 text-center py-4">Failed to load devices</p>
-        )}
-        {!isLoading && !isError && devices && filteredDevices.length === 0 && (
+        <ReadFailure
+          what="devices"
+          query={devicesQuery}
+          of={`${templateFilter} ${topoFilter} ${deviceSearch}`}
+          compact
+        />
+        {devices && filteredDevices.length === 0 && (
           <p data-testid="equipment-empty" className="text-xs text-gray-500 text-center py-4">
             {paletteEmptyReason === "none" ? (
               <NoDevicesMessage isAdmin={isAdmin} scope="managed" />
@@ -432,8 +444,9 @@ export function EquipmentBrowser({
       </div>
 
       {/* Dynamic templates: hypervisor-backed, no physical device. Absent when
-          no dynamic templates exist. */}
-      {dynamicTemplates && dynamicTemplates.length > 0 && (
+          the list was read and holds none; a list that was not read says so. */}
+      <ReadFailure what="dynamic templates" query={dynamicTemplatesQuery} isValid={isList} compact />
+      {dynamicTemplates && (
         <div className="border-t border-gray-200 bg-white">
           <button
             type="button"

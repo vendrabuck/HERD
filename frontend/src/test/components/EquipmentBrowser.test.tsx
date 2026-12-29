@@ -203,7 +203,7 @@ describe("EquipmentBrowser", () => {
 
     renderWithProviders(<EquipmentBrowser />);
 
-    expect(await screen.findByText("Failed to load devices")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load devices. boom");
   });
 
   it("renders a device card per returned device with its topology badge", async () => {
@@ -606,7 +606,7 @@ describe("EquipmentBrowser empty states (issue #1334)", () => {
 
     renderWithProviders(<EquipmentBrowser />);
 
-    expect(await screen.findByText("Failed to load devices")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load devices. boom");
     expect(screen.queryByTestId("equipment-empty")).not.toBeInTheDocument();
   });
 });
