@@ -305,7 +305,7 @@ describe("ConnectionsPage", () => {
       );
       await openSingleForm();
       fireEvent.click(await searchAndPickDevice(0, "sp", "spine-1"));
-      expect(await screen.findByText(/Could not load this device's ports\./)).toBeInTheDocument();
+      expect(await screen.findByText("Could not load this device's ports.", { exact: false })).toBeInTheDocument();
       expect(portASelect().querySelectorAll("option")).toHaveLength(1);
       expect(screen.queryByText("No ports configured on this device")).not.toBeInTheDocument();
     });
@@ -353,7 +353,7 @@ describe("ConnectionsPage", () => {
       expect(screen.queryByRole("dialog", { name: "Create Connection", hidden: true })).toBe(null);
     });
 
-    it("a port to itself is refused in the picker's words and never sent; another port of the device is sent", async () => {
+    it("a port to itself is refused in the picker's words and never sent, while another port of the device is", async () => {
       const sent: unknown[] = [];
       const port = (id: string, name: string) => ({ id, name, device_id: "dev-a", template_id: "t", template_name: null, template_icon: null, field_data: {}, created_at: "", updated_at: "" });
       server.use(
