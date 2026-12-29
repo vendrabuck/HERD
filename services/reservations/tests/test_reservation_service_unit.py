@@ -1048,6 +1048,8 @@ async def test_create_reservation_flip_failure_releases_the_whole_batch():
         mock_client.__aenter__ = AsyncMock(return_value=mock_client)
         mock_client.__aexit__ = AsyncMock(return_value=False)
         mock_client.post = AsyncMock(side_effect=fake_post)
+        # The release reads each device first; one it cannot read counts as exclusive.
+        mock_client.get = AsyncMock(side_effect=Exception("inventory 503"))
 
         with (
             patch(
@@ -1448,12 +1450,10 @@ async def test_release_non_active():
 
 
 @pytest.mark.asyncio
-async def test_cancel_reservation_retries_and_logs_when_release_fails(caplog):
-    """Repro for the state-leak bug: when inventory keeps failing the AVAILABLE
-    write during cancel, we want a bounded retry, a structured failure log so
-    ops can see it, and the reservation still flipped to CANCELLED (the booking
-    is cancelled from the user's POV; the inventory leak is a separate problem
-    a future sweeper will reconcile).
+async def test_cancel_reservation_tries_once_and_logs_when_release_fails(caplog):
+    """When inventory fails the AVAILABLE write during cancel, the request tries it
+    once, logs it, and the reservation is CANCELLED all the same; the release stays owed
+    and the sweep repeats it (issue #2384, tests/test_owed_release.py).
     """
     async with TestSessionLocal() as db:
         res = await _insert_reservation(db)
@@ -1472,7 +1472,7 @@ async def test_cancel_reservation_retries_and_logs_when_release_fails(caplog):
             cancelled = await cancel_reservation(db, res.id, USER_ID, "token")
 
     assert cancelled.status == ReservationStatus.CANCELLED
-    assert update_mock.await_count == 3, "expected retry_with_backoff(attempts=3)"
+    assert update_mock.await_count == 1
     release_failed = [
         rec
         for rec in caplog.records
@@ -1485,38 +1485,7 @@ async def test_cancel_reservation_retries_and_logs_when_release_fails(caplog):
 
 
 @pytest.mark.asyncio
-async def test_cancel_reservation_release_succeeds_after_one_retry(caplog):
-    """Transient inventory failure: first attempt fails, second succeeds. The
-    reservation cancels normally and NO failure log is emitted.
-    """
-    async with TestSessionLocal() as db:
-        res = await _insert_reservation(db)
-        update_mock = AsyncMock(side_effect=[RuntimeError("inventory 503"), None])
-        with (
-            patch(
-                "app.services.reservation_service._fetch_devices",
-                new=AsyncMock(return_value=[_make_device(DEVICE_A)]),
-            ),
-            patch(
-                "app.services.reservation_service._update_device_statuses",
-                new=update_mock,
-            ),
-            caplog.at_level("ERROR", logger="app.services.reservation_service"),
-        ):
-            cancelled = await cancel_reservation(db, res.id, USER_ID, "token")
-
-    assert cancelled.status == ReservationStatus.CANCELLED
-    assert update_mock.await_count == 2
-    release_failed = [
-        rec
-        for rec in caplog.records
-        if getattr(rec, "action", None) == "reservation_cancel_release_failed"
-    ]
-    assert not release_failed, "transient failure should not emit the failure log"
-
-
-@pytest.mark.asyncio
-async def test_release_reservation_retries_and_logs_when_inventory_fails(caplog):
+async def test_release_reservation_tries_once_and_logs_when_inventory_fails(caplog):
     """Same shape as the cancel test, applied to release_reservation."""
     async with TestSessionLocal() as db:
         res = await _insert_reservation(db)
@@ -1535,7 +1504,7 @@ async def test_release_reservation_retries_and_logs_when_inventory_fails(caplog)
             released = await release_reservation(db, res.id, USER_ID, "token")
 
     assert released.status == ReservationStatus.COMPLETED
-    assert update_mock.await_count == 3
+    assert update_mock.await_count == 1
     release_failed = [
         rec
         for rec in caplog.records
@@ -1717,10 +1686,15 @@ async def test_release_exclusive_devices_drops_404_fetch_result(caplog):
             new=AsyncMock(return_value=fetch_results),
         ),
         patch("app.services.reservation_service._update_device_statuses", new=update_mock),
+        patch("app.services.reservation_service.AsyncSessionLocal", TestSessionLocal),
         caplog.at_level("INFO", logger="app.services.reservation_service"),
     ):
         await _release_exclusive_devices_best_effort(
-            uuid.uuid4(), [DEVICE_A, DEVICE_B], "test_release", context_label="release"
+            uuid.uuid4(),
+            [DEVICE_A, DEVICE_B],
+            "test_release",
+            context_label="release",
+            owe_first=True,
         )
 
     update_mock.assert_awaited_once()
@@ -1788,6 +1762,7 @@ async def test_expiration_cycle_completes_expired():
     mock_update = AsyncMock()
     with (
         patch("app.tasks.expiration.AsyncSessionLocal", TestSessionLocal),
+        patch("app.services.reservation_service.AsyncSessionLocal", TestSessionLocal),
         patch("app.services.reservation_service._update_device_statuses", new=mock_update),
         patch(
             "app.services.reservation_service._fetch_devices_best_effort",

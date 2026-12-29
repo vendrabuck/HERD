@@ -978,29 +978,30 @@ async def test_cancel_reservation_all_non_exclusive_skips_inventory():
         update_mock.assert_not_called()
 
 
-# --- _release_exclusive_devices_best_effort retry-exhaustion parity (issue #571 item 4) --
+# --- _release_exclusive_devices_best_effort failed-try parity (issue #571 item 4) --
 #
 # The exclusivity filtering itself is exercised above (via cancel/release); this pins
-# the retry-exhaustion logging branch, which the sibling cancel/release paths pin at
-# test_reservation_service_unit.py:1194 and :1257 (await_count == 3 plus a structured
-# log). _release_exclusive_devices_best_effort is the shared helper both the
+# the logging branch of a try inventory does not take, which the sibling cancel/release
+# paths pin in test_reservation_service_unit.py (one try plus a structured log).
+# _release_exclusive_devices_best_effort is the shared helper both the
 # provision-result-failed path (reservation_service.py, log_action=
 # "reservation_provision_failed_release") and the expiration sweep's timeout backstop
-# (expiration.py, log_action="provision_timeout_release") call; it swallows after
-# retries rather than raising, so the caller's already-committed FAILED transition is
+# (expiration.py, log_action="provision_timeout_release") call; it swallows the
+# failure rather than raising, so the caller's already-committed FAILED transition is
 # never revisited.
 
 
 @pytest.mark.asyncio
-async def test_release_exclusive_devices_best_effort_retries_and_swallows_on_exhaustion(
+async def test_release_exclusive_devices_best_effort_tries_once_and_swallows_the_failure(
     caplog,
 ):
-    """A persistently failing inventory release retries 3 times, swallows the
-    final exception, and emits the structured failure log the caller passes in
+    """A persistently failing inventory release is tried once (the sweep repeats it,
+    issue #2384), swallows the exception, and emits the structured failure log the caller passes in
     as log_action."""
     reservation_id = uuid.uuid4()
     update_mock = AsyncMock(side_effect=RuntimeError("inventory 503"))
     with (
+        patch("app.services.reservation_service.AsyncSessionLocal", TestSessionLocal),
         patch(
             "app.services.reservation_service._fetch_devices_best_effort",
             new=AsyncMock(return_value=[_make_device(DEVICE_A, exclusive=True)]),
@@ -1009,10 +1010,13 @@ async def test_release_exclusive_devices_best_effort_retries_and_swallows_on_exh
         caplog.at_level("ERROR", logger="app.services.reservation_service"),
     ):
         await _release_exclusive_devices_best_effort(
-            reservation_id, [DEVICE_A], "reservation_provision_failed_release"
+            reservation_id,
+            [DEVICE_A],
+            owe_first=True,
+            log_action="reservation_provision_failed_release",
         )
 
-    assert update_mock.await_count == 3, "expected retry_with_backoff(attempts=3)"
+    assert update_mock.await_count == 1
     failed = [
         rec
         for rec in caplog.records
@@ -1033,6 +1037,7 @@ async def test_release_exclusive_devices_best_effort_honors_caller_log_action(ca
     reservation_id = uuid.uuid4()
     update_mock = AsyncMock(side_effect=RuntimeError("inventory 503"))
     with (
+        patch("app.services.reservation_service.AsyncSessionLocal", TestSessionLocal),
         patch(
             "app.services.reservation_service._fetch_devices_best_effort",
             new=AsyncMock(return_value=[_make_device(DEVICE_A, exclusive=True)]),
@@ -1041,10 +1046,10 @@ async def test_release_exclusive_devices_best_effort_honors_caller_log_action(ca
         caplog.at_level("ERROR", logger="app.services.reservation_service"),
     ):
         await _release_exclusive_devices_best_effort(
-            reservation_id, [DEVICE_A], "provision_timeout_release"
+            reservation_id, [DEVICE_A], owe_first=True, log_action="provision_timeout_release"
         )
 
-    assert update_mock.await_count == 3
+    assert update_mock.await_count == 1
     actions = {getattr(rec, "action", None) for rec in caplog.records}
     assert "provision_timeout_release" in actions
     assert "reservation_provision_failed_release" not in actions
@@ -1052,13 +1057,14 @@ async def test_release_exclusive_devices_best_effort_honors_caller_log_action(ca
 
 @pytest.mark.asyncio
 async def test_release_exclusive_devices_best_effort_includes_user_id_when_supplied(caplog):
-    """When a caller passes user_id, it lands in the retry-exhausted error
+    """When a caller passes user_id, it lands in the failed-release error
     log's extra (issue #599 part 1, gap 3: cancel/release both include the
     acting user, which the helper did not carry before)."""
     reservation_id = uuid.uuid4()
     user_id = uuid.uuid4()
     update_mock = AsyncMock(side_effect=RuntimeError("inventory 503"))
     with (
+        patch("app.services.reservation_service.AsyncSessionLocal", TestSessionLocal),
         patch(
             "app.services.reservation_service._fetch_devices_best_effort",
             new=AsyncMock(return_value=[_make_device(DEVICE_A, exclusive=True)]),
@@ -1071,6 +1077,7 @@ async def test_release_exclusive_devices_best_effort_includes_user_id_when_suppl
             [DEVICE_A],
             "reservation_cancel_release_failed",
             user_id=user_id,
+            owe_first=True,
         )
 
     failed = [
@@ -1084,13 +1091,14 @@ async def test_release_exclusive_devices_best_effort_includes_user_id_when_suppl
 
 @pytest.mark.asyncio
 async def test_release_exclusive_devices_best_effort_omits_user_id_by_default(caplog):
-    """Without a user_id argument, the retry-exhausted error log's extra has no
+    """Without a user_id argument, the failed-release error log's extra has no
     user_id key at all, byte-for-byte matching the helper's behavior before
     this parameter existed (the provision-result and expiration-timeout
     callers have no acting user in scope and must keep passing none)."""
     reservation_id = uuid.uuid4()
     update_mock = AsyncMock(side_effect=RuntimeError("inventory 503"))
     with (
+        patch("app.services.reservation_service.AsyncSessionLocal", TestSessionLocal),
         patch(
             "app.services.reservation_service._fetch_devices_best_effort",
             new=AsyncMock(return_value=[_make_device(DEVICE_A, exclusive=True)]),
@@ -1099,7 +1107,10 @@ async def test_release_exclusive_devices_best_effort_omits_user_id_by_default(ca
         caplog.at_level("ERROR", logger="app.services.reservation_service"),
     ):
         await _release_exclusive_devices_best_effort(
-            reservation_id, [DEVICE_A], "reservation_provision_failed_release"
+            reservation_id,
+            [DEVICE_A],
+            owe_first=True,
+            log_action="reservation_provision_failed_release",
         )
 
     failed = [
@@ -1124,8 +1135,8 @@ class _StopLoop(Exception):
 # times). Two tests hold it:
 #
 # - a guard on the loop's source (`_per_tick_awaits`, its Limits in its docstring):
-#   the awaited calls in the while body must be exactly the five steps plus
-#   asyncio.sleep, so a sixth awaited call of any spelling it reads fails until it is
+#   the awaited calls in the while body must be exactly the steps plus
+#   asyncio.sleep, so one more awaited call of any spelling it reads fails until it is
 #   added to `_LOOP_AWAITS` and, if it is a step, to `EXPIRATION_STEPS` in
 #   tests/_loop_steps.py, which every test that runs the real loop fakes its steps from;
 # - a runtime test over `_LOOP_STEPS`: one tick with no step, each step, and every step
@@ -1230,7 +1241,7 @@ def _expiration_loop_source() -> str:
     return inspect.getsource(expiration.expiration_loop)
 
 
-def test_expiration_loop_awaits_exactly_the_five_named_steps_and_the_sleep():
+def test_expiration_loop_awaits_exactly_the_named_steps_and_the_sleep():
     assert sorted(_per_tick_awaits(_expiration_loop_source())) == sorted(_LOOP_AWAITS)
 
 
@@ -1240,6 +1251,10 @@ _SCAN_BASE = textwrap.dedent(
     """\
     async def expiration_loop(interval_seconds=60):
         while True:
+            try:
+                await _run_owed_release_reconcile()
+            except Exception:
+                pass
             try:
                 await _run_expiration_cycle()
             except Exception:
@@ -1280,12 +1295,12 @@ def _with(*added: str, without: str | None = None) -> list[str]:
 
 # Spellings the scan sees: each changes the keys, so the guard fails.
 _SCAN_SEES = {
-    "sixth_step_bare_name": (_before_sleep("await _run_new_step()"), _with("_run_new_step")),
-    "sixth_step_to_thread": (
+    "new_step_bare_name": (_before_sleep("await _run_new_step()"), _with("_run_new_step")),
+    "new_step_to_thread": (
         _before_sleep("await asyncio.to_thread(int)"),
         _with("asyncio.to_thread"),
     ),
-    "sixth_step_module_attribute": (
+    "new_step_module_attribute": (
         _before_sleep("await expiration._run_reminder_cycle()"),
         _with("expiration._run_reminder_cycle"),
     ),

@@ -265,6 +265,7 @@ async def _patch(client):
     with patch(f"{SVC}._cabling_fork_call", new=TakingNumbers(AsyncMock(return_value=pruned))):
         resp = await client.patch(f"/{mine}", json={"device_ids": [str(keep), str(D)]})
     prune = [
+        "_release_exclusive_devices_best_effort",
         "device_set_to_send",
         "_devices_marked_for_a_prune",
         "_prune_removed_devices_from_fork",

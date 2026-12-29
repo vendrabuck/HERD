@@ -8,6 +8,7 @@ plus Alembic autogenerate, pick them up.
 from app.models.activity_ledger import ActivityLedgerStart, DeviceActivityHour
 from app.models.fork_wiring_ledger import ForkWiringLedger
 from app.models.outbox import OutboxEvent
+from app.models.owed_release import OwedRelease
 from app.models.reservation import (
     Reservation,
     ReservationDevice,
@@ -19,6 +20,7 @@ __all__ = [
     "DeviceActivityHour",
     "ForkWiringLedger",
     "OutboxEvent",
+    "OwedRelease",
     "Reservation",
     "ReservationDevice",
     "ReservationStatus",

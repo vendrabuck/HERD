@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 import uuid
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
@@ -21,8 +22,10 @@ from app.models.reservation import (
     ReservationDynamicRequest,
     ReservationStatus,
 )
+from app.services import owed_release
 from app.services.purpose_service import classify_purpose_one, stamp_purpose_classify_requested
 from app.services.reservation_service import (
+    DeviceStatusWriteFailed,
     _archive_reservation_fork_best_effort,
     _claim_provision_transition,
     _claim_status_transition,
@@ -44,8 +47,10 @@ from app.services.reservation_service import (
     _update_device_statuses,
     clear_fork_membership_refused,
     is_fork_membership_refused,
+    let_releases_under_way_end,
     name_live_instance_devices,
     prune_fork_membership_refused,
+    release_owed_devices,
     stage_wiring_changed,
 )
 from app.services.upstream_failure import failure_label, traceback_for
@@ -166,6 +171,7 @@ async def _activate_pending_reservation(reservation_id: uuid.UUID) -> bool:
 
     if exclusive_ids:
         try:
+            await let_releases_under_way_end(exclusive_ids)
             await retry_with_backoff(
                 lambda: _update_device_statuses(exclusive_ids, "RESERVED", raise_on_failure=True),
                 attempts=3,
@@ -188,9 +194,8 @@ async def _activate_pending_reservation(reservation_id: uuid.UUID) -> bool:
             # whose outcome is unknown may have reserved the whole batch (issue
             # #1351). Unlike the create and PATCH paths (RES-HOLD-11), this release
             # does not depend on whether this call's write may have applied. Whether
-            # or not the CAS won, these devices belong to nobody now. Best-effort:
-            # the retry-next-tick claim re-flips them, so a failed release
-            # self-heals unless the row is cancelled first.
+            # or not the CAS won, these devices belong to nobody now; a claim of the
+            # row on a later tick re-flips them.
             await _revert_flipped_devices_best_effort(reservation_id, exclusive_ids)
             logger.warning(
                 "Scheduled activation deferred for %s: inventory flip failed; retry next tick",
@@ -559,7 +564,6 @@ async def _run_expiration_cycle() -> None:
             list(res.device_ids),
             "auto_complete_release_failed",
             context_label="auto-complete",
-            attempts=1,
         )
         # Freeze the fork as the as-built record now the reservation is COMPLETED
         # (ADR 0006 Decision 5). Best-effort, mirroring the manual release path.
@@ -599,6 +603,65 @@ async def _run_expiration_cycle() -> None:
         # record (ADR 0006 Decision 5). A FAILED reservation still archives: the
         # fork records intended wiring even though provisioning never completed.
         await _archive_reservation_fork_best_effort(res.id)
+
+
+# What ends a tick's repeated releases before it has tried every one that is owed, so that
+# the steps after it are not held up: no try starts after this many seconds, and none after
+# this many that inventory answered with an error. What is left comes first next tick.
+OWED_RELEASES_SECONDS = 30.0
+OWED_RELEASES_REFUSED = 20
+
+
+async def _run_owed_release_reconcile() -> None:
+    """Repeat the releases still owed (issue #2384, RES-HOLD-13): each device once a tick,
+    by itself, the one tried longest ago first, until inventory has taken it.
+
+    One device a try, where a transition sends all of its devices at once: inventory takes
+    a batch whole or not at all, so one device it refuses would hold back the others. A try
+    inventory did not answer ends the step, since the next one would wait for it too.
+    """
+    tick = datetime.now(timezone.utc)
+    ends = time.monotonic() + OWED_RELEASES_SECONDS
+    refused = 0
+    while refused < OWED_RELEASES_REFUSED and time.monotonic() < ends:
+        async with AsyncSessionLocal() as db:
+            debt = await owed_release.take_next(db, tick)
+            if debt is None:
+                return
+            extra = {
+                "reservation_id": str(debt.reservation_id),
+                "device_id": str(debt.device_id),
+            }
+            try:
+                await release_owed_devices(
+                    db,
+                    debt.reservation_id,
+                    [debt.device_id],
+                    context_label="a repeated release",
+                    repeated=True,
+                )
+            except DeviceStatusWriteFailed as exc:
+                if not exc.answered:
+                    return
+                refused += 1
+            else:
+                logger.info(
+                    "Reservation %s: the release of device %s is settled",
+                    debt.reservation_id,
+                    debt.device_id,
+                    extra={"action": "owed_release_settled", **extra},
+                )
+                continue
+        async with AsyncSessionLocal() as db:
+            if await owed_release.count_refusal(db, debt):
+                logger.error(
+                    "Reservation %s: inventory refused the release of device %s %d times; "
+                    "giving it up. The device may still show RESERVED: set its status by hand",
+                    debt.reservation_id,
+                    debt.device_id,
+                    owed_release.MAX_REFUSALS,
+                    extra={"action": "owed_release_given_up", **extra},
+                )
 
 
 # Issue #710: an ACTIVE fork whose reservation_id this DB does not know (cabling
@@ -1233,6 +1296,12 @@ async def expiration_loop(interval_seconds: int = 60) -> None:
     logger.info("Expiration loop started, interval=%ds", interval_seconds)
     names_after: tuple[uuid.UUID, uuid.UUID] | None = None
     while True:
+        try:
+            await _run_owed_release_reconcile()
+        except Exception as exc:
+            logger.error(
+                "Owed release cycle failed (%s)", failure_label(exc), exc_info=traceback_for(exc)
+            )
         try:
             await _run_expiration_cycle()
         except Exception as exc:

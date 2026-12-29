@@ -1,0 +1,798 @@
+"""A release inventory did not take stays owed, and the sweep repeats it until inventory
+has taken it (issue #2384, RES-HOLD-12, RES-HOLD-13).
+
+An exclusive device is RESERVED in inventory only while a reservation in PENDING_PROVISION
+or ACTIVE has it. ENDINGS is every way such a hold ends; each is run with inventory away
+at the release, through the real route or the real sweep, over the fake device table of
+`tests/_inventory_stand_in.py`, and the assertions are about that table and about
+`owed_releases`. The order against a concurrent booking is proven on PostgreSQL by
+test_owed_release_live_pg.py.
+"""
+
+import asyncio
+import logging
+import uuid
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import herd_common.retry as retry_module
+import pytest
+import respx
+from app.config import settings
+from app.database import Base, engine, get_db
+from app.dependencies.auth import get_current_user_payload
+from app.main import app
+from app.models.owed_release import OwedRelease
+from app.models.reservation import (
+    ENDED_STATUSES,
+    Reservation,
+    ReservationDynamicRequest,
+    ReservationStatus,
+    TopologyType,
+)
+from app.routers.reservations import bearer_scheme
+from app.services import owed_release
+from app.services import reservation_service as svc
+from app.tasks import expiration
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from tests._harness import override_bearer
+from tests._inventory_stand_in import Inventory, device_record
+
+Session = async_sessionmaker(engine, expire_on_commit=False)
+
+TOKEN = "internal-token-2384"
+OWNER = uuid.uuid4()
+PENDING = ReservationStatus.PENDING
+PROVISION = ReservationStatus.PENDING_PROVISION
+ACTIVE = ReservationStatus.ACTIVE
+HOUR = timedelta(hours=1)
+
+
+@pytest.fixture(autouse=True)
+def _clock():
+    """Read the clock when each test starts, never at import (#1561)."""
+    global NOW
+    NOW = datetime.now(timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+async def setup_db():
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+
+
+@pytest.fixture(autouse=True)
+def _no_backoff(monkeypatch):
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr(retry_module.asyncio, "sleep", no_sleep)
+
+
+@pytest.fixture
+def inv(monkeypatch):
+    monkeypatch.setattr(settings, "internal_api_token", TOKEN)
+    with respx.mock(assert_all_called=False) as router:
+        yield Inventory(router, {})
+
+
+@pytest.fixture
+async def client():
+    async def sessions():
+        async with Session() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = sessions
+    app.dependency_overrides[bearer_scheme] = override_bearer
+    app.dependency_overrides[get_current_user_payload] = lambda: {
+        "sub": str(OWNER),
+        "username": "owner",
+        "role": "admin",
+    }
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        yield ac
+
+
+def _add_device(inv, status="RESERVED", **kwargs) -> uuid.UUID:
+    device_id = uuid.uuid4()
+    inv.devices[device_id] = device_record(device_id, status=status, **kwargs)
+    return device_id
+
+
+async def _insert(status, device_ids, *, start=None, end=None, **fields) -> uuid.UUID:
+    async with Session() as s:
+        row = Reservation(
+            id=uuid.uuid4(),
+            user_id=OWNER,
+            device_ids=list(device_ids),
+            topology_type=TopologyType.PHYSICAL,
+            purpose="t",
+            start_time=start or NOW - HOUR,
+            end_time=end or NOW + HOUR,
+            status=status,
+            **fields,
+        )
+        s.add(row)
+        await s.commit()
+        return row.id
+
+
+async def _owed() -> set[tuple[uuid.UUID, uuid.UUID]]:
+    async with Session() as s:
+        rows = (await s.execute(select(OwedRelease))).scalars()
+        return {(r.reservation_id, r.device_id) for r in rows}
+
+
+async def _debt(rid, device_id) -> OwedRelease:
+    async with Session() as s:
+        return await s.get(OwedRelease, (rid, device_id))
+
+
+async def _owe(rid, *device_ids):
+    async with Session() as s:
+        await owed_release.owe(s, rid, device_ids)
+        await s.commit()
+
+
+async def _status_of(rid) -> ReservationStatus:
+    async with Session() as s:
+        return await s.scalar(select(Reservation.status).where(Reservation.id == rid))
+
+
+async def _force(rid, **values):
+    async with Session() as s:
+        await s.execute(update(Reservation).where(Reservation.id == rid).values(**values))
+        await s.commit()
+
+
+def _booking(*device_ids) -> dict:
+    return {
+        "device_ids": [str(d) for d in device_ids],
+        "purpose": "t",
+        "start_time": NOW.isoformat(),
+        "end_time": (NOW + HOUR).isoformat(),
+    }
+
+
+def _actions(caplog, action):
+    return [r for r in caplog.records if getattr(r, "action", None) == action]
+
+
+sweep = expiration._run_owed_release_reconcile
+
+
+# --- every way a hold ends ----------------------------------------------------------------
+#
+# Each takes the device (RESERVED for the reservation), ends the hold while inventory does
+# not take the release, and returns the reservation's id.
+
+
+async def _cancel(inv, client, device):
+    rid = await _insert(ACTIVE, [device])
+    inv.down = True
+    assert (await client.delete(f"/{rid}")).status_code == 204
+    return rid
+
+
+async def _cancel_while_provisioning(inv, client, device):
+    rid = await _insert(PROVISION, [device])
+    inv.down = True
+    assert (await client.delete(f"/{rid}")).status_code == 204
+    return rid
+
+
+async def _early_release(inv, client, device):
+    rid = await _insert(ACTIVE, [device])
+    inv.down = True
+    resp = await client.put(f"/{rid}/release")
+    assert (resp.status_code, resp.json()["status"]) == (200, "COMPLETED")
+    return rid
+
+
+async def _taken_off_by_an_edit(inv, client, device):
+    kept = _add_device(inv)
+    rid = await _insert(ACTIVE, [device, kept])
+    inv.down = True
+    resp = await client.patch(f"/{rid}", json={"device_ids": [str(kept)]})
+    assert (resp.status_code, resp.json()["status"]) == (200, "ACTIVE")
+    return rid
+
+
+async def _failed_provision(inv, client, device):
+    rid = await _insert(PROVISION, [device])
+    inv.down = True
+    resp = await client.post(
+        f"/internal/{rid}/provision-result",
+        json={"succeeded": False, "device_ids": []},
+        headers={"X-Internal-Token": TOKEN},
+    )
+    assert (resp.status_code, resp.json()["status"]) == (200, "FAILED")
+    return rid
+
+
+async def _provision_timeout(inv, client, device):
+    long_ago = NOW - timedelta(seconds=settings.provision_timeout_seconds + 60)
+    rid = await _insert(PROVISION, [device], provision_started_at=long_ago)
+    async with Session() as s:
+        s.add(ReservationDynamicRequest(reservation_id=rid, template_id=uuid.uuid4()))
+        await s.commit()
+    inv.down = True
+    await expiration._run_expiration_cycle()
+    assert await _status_of(rid) == ReservationStatus.FAILED
+    return rid
+
+
+async def _restart_backstop(inv, client, device):
+    long_ago = NOW - timedelta(seconds=settings.provision_timeout_seconds + 60)
+    rid = await _insert(PROVISION, [device], provision_started_at=long_ago)
+    inv.down = True
+    await expiration._run_expiration_cycle()
+    assert await _status_of(rid) == PENDING
+    # Not due again before its device is looked at: a claim would hold it anew.
+    await _force(rid, start_time=NOW + HOUR, end_time=NOW + 2 * HOUR)
+    return rid
+
+
+async def _end_time_reached(inv, client, device):
+    rid = await _insert(ACTIVE, [device], start=NOW - 2 * HOUR, end=NOW - HOUR)
+    inv.down = True
+    await expiration._run_expiration_cycle()
+    assert await _status_of(rid) == ReservationStatus.COMPLETED
+    return rid
+
+
+async def _create_whose_answers_were_lost(inv, client, device):
+    inv.devices[device]["status"] = "AVAILABLE"
+    inv.modes = ["lost"] * 3 + ["refuse"]
+    resp = await client.post("/", json=_booking(device))
+    assert resp.status_code == 503
+    [rid] = {rid for rid, _ in await _owed()}
+    assert await _status_of(rid) == ReservationStatus.FAILED
+    inv.down = True
+    return rid
+
+
+async def _create_that_lost_to_a_cancel(inv, client, device):
+    """The cancel's own release comes first and is taken; then the create's RESERVED is
+    written, which the create has to take back."""
+    inv.devices[device]["status"] = "AVAILABLE"
+    inv.modes = ["ok", "ok", "refuse"]
+    cancelled = []
+
+    async def cancel_during_the_flip():
+        if cancelled:
+            return
+        async with Session() as s:
+            cancelled.append(await s.scalar(select(Reservation.id)))
+        assert (await client.delete(f"/{cancelled[0]}")).status_code == 204
+
+    inv.on_call = cancel_during_the_flip
+    resp = await client.post("/", json=_booking(device))
+    assert resp.json()["status"] == "CANCELLED"
+    inv.down = True
+    return cancelled[0]
+
+
+async def _scheduled_activation_that_failed(inv, client, device):
+    rid = await _insert(PENDING, [device])
+    inv.modes = ["lost"] * 3 + ["refuse"]
+    await expiration._run_expiration_cycle()
+    assert await _status_of(rid) == PENDING
+    await _force(rid, start_time=NOW + HOUR, end_time=NOW + 2 * HOUR)
+    inv.down = True
+    return rid
+
+
+async def _added_device_of_a_row_that_ended(inv, client, device):
+    """The row ended while the edit was still reserving what it had added."""
+    rid = await _insert(ReservationStatus.COMPLETED, [device])
+    inv.modes = ["ok", "refuse"]
+    async with Session() as s:
+        await svc._hold_added_devices_after_edit(s, rid, [device], OWNER)
+    inv.down = True
+    return rid
+
+
+ENDINGS = [
+    _cancel,
+    _cancel_while_provisioning,
+    _early_release,
+    _taken_off_by_an_edit,
+    _failed_provision,
+    _provision_timeout,
+    _restart_backstop,
+    _end_time_reached,
+    _create_whose_answers_were_lost,
+    _create_that_lost_to_a_cancel,
+    _scheduled_activation_that_failed,
+    _added_device_of_a_row_that_ended,
+]
+every_ending = pytest.mark.parametrize("ending", ENDINGS, ids=lambda f: f.__name__.strip("_"))
+
+
+@every_ending
+async def test_the_device_is_released_once_inventory_answers_again(inv, client, ending):
+    device = _add_device(inv)
+    rid = await ending(inv, client, device)
+    assert inv.status(device) == "RESERVED"
+    assert await _owed() == {(rid, device)}
+
+    for _ in range(3):
+        await sweep()
+    assert inv.status(device) == "RESERVED"
+    assert await _owed() == {(rid, device)}
+
+    inv.down = False
+    await sweep()
+    assert inv.status(device) == "AVAILABLE"
+    assert await _owed() == set()
+
+    before = len(inv.calls)
+    await sweep()
+    assert len(inv.calls) == before
+
+
+@every_ending
+@pytest.mark.parametrize("holder_status", [PROVISION, ACTIVE])
+async def test_a_device_a_new_holder_has_is_left_to_it(inv, client, ending, holder_status, caplog):
+    """The debt was written before the new holder booked and is looked at after."""
+    device = _add_device(inv)
+    rid = await ending(inv, client, device)
+    holder = await _insert(holder_status, [device])
+    inv.down = False
+    inv.calls.clear()
+
+    with caplog.at_level(logging.INFO):
+        await sweep()
+    assert inv.status(device) == "RESERVED"
+    assert inv.released() == []
+    assert await _owed() == set()
+    [skip] = _actions(caplog, "release_skipped_device_held")
+    assert (skip.reservation_id, skip.device_id) == (str(rid), str(device))
+
+    # The device is the holder's now: its own end releases it.
+    assert (await client.delete(f"/{holder}")).status_code == 204
+    assert inv.status(device) == "AVAILABLE"
+    assert await _owed() == set()
+
+
+@every_ending
+async def test_a_device_inventory_no_longer_has_is_settled_with_no_write(inv, client, ending):
+    device = _add_device(inv)
+    await ending(inv, client, device)
+    del inv.devices[device]
+    inv.down = False
+    inv.calls.clear()
+    await sweep()
+    assert inv.calls == []
+    assert await _owed() == set()
+
+
+async def test_a_reservation_that_holds_its_device_again_keeps_it(inv, client):
+    """The restart backstop puts a row back to PENDING, and a later tick claims it again:
+    the debt of the first hold must not release the device of the second."""
+    device = _add_device(inv)
+    rid = await _restart_backstop(inv, client, device)
+    await _force(rid, start_time=NOW - HOUR, end_time=NOW + HOUR)
+    inv.down = False
+    await expiration._run_expiration_cycle()
+    assert (await _status_of(rid), inv.status(device)) == (ACTIVE, "RESERVED")
+    inv.calls.clear()
+    await sweep()
+    assert (inv.status(device), inv.calls) == ("RESERVED", [])
+    assert await _owed() == set()
+
+
+async def test_a_pending_booking_is_no_holder(inv, client):
+    device = _add_device(inv)
+    await _cancel(inv, client, device)
+    await _insert(PENDING, [device], start=NOW + HOUR, end=NOW + 2 * HOUR)
+    inv.down = False
+    await sweep()
+    assert inv.status(device) == "AVAILABLE"
+
+
+async def test_after_the_sweep_the_device_can_be_booked_from_now(inv, client):
+    """Functional: cancel with inventory away, one sweep, and a booking that starts now."""
+    device = _add_device(inv, status="AVAILABLE")
+    first = await client.post("/", json=_booking(device))
+    assert (first.status_code, first.json()["status"]) == (201, "ACTIVE")
+    inv.down = True
+    assert (await client.delete(f"/{first.json()['id']}")).status_code == 204
+    inv.down = False
+    refused = await client.post("/", json=_booking(device))
+    assert refused.status_code == 422
+    assert "not available" in refused.json()["detail"]
+
+    await sweep()
+    second = await client.post("/", json=_booking(device))
+    assert (second.status_code, second.json()["status"]) == (201, "ACTIVE")
+    assert inv.status(device) == "RESERVED"
+    await sweep()
+    assert inv.status(device) == "RESERVED"
+
+
+# --- the debt goes with the change that ends the hold --------------------------------------
+
+
+@pytest.mark.parametrize("ending", ENDINGS[:9], ids=lambda f: f.__name__.strip("_"))
+async def test_a_stop_between_the_commit_and_the_release_loses_nothing(
+    inv, client, ending, monkeypatch
+):
+    """The process goes away right after the commit: no try is made at all."""
+    device = _add_device(inv)
+
+    async def never(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(svc, "_release_exclusive_devices_best_effort", never)
+    monkeypatch.setattr(expiration, "_release_exclusive_devices_best_effort", never)
+    rid = await ending(inv, client, device)
+    assert await _owed() == {(rid, device)}
+    monkeypatch.undo()
+    monkeypatch.setattr(settings, "internal_api_token", TOKEN)
+    inv.down = False
+    inv.modes = []
+    await sweep()
+    assert inv.status(device) == "AVAILABLE"
+
+
+@pytest.mark.parametrize("leaving", list(ReservationStatus))
+@pytest.mark.parametrize("entering", list(ReservationStatus))
+async def test_a_claim_owes_the_devices_exactly_when_it_ends_their_hold(leaving, entering):
+    device = uuid.uuid4()
+    rid = await _insert(leaving, [device])
+    ended_at = NOW if entering in ENDED_STATUSES else None
+    async with Session() as s:
+        assert await svc._claim_status_transition(s, rid, (leaving,), entering, ended_at=ended_at)
+        await s.commit()
+    holding = {PROVISION, ACTIVE}
+    ends = leaving in holding and entering not in holding
+    assert await _owed() == ({(rid, device)} if ends else set())
+
+
+async def test_a_lost_or_rolled_back_claim_owes_nothing():
+    device = uuid.uuid4()
+    rid = await _insert(ReservationStatus.COMPLETED, [device])
+    async with Session() as s:
+        assert not await svc._claim_status_transition(
+            s, rid, (ACTIVE,), ReservationStatus.CANCELLED, ended_at=NOW
+        )
+        await s.commit()
+    held = await _insert(ACTIVE, [device])
+    async with Session() as s:
+        assert await svc._claim_status_transition(
+            s, held, (ACTIVE,), ReservationStatus.CANCELLED, ended_at=NOW
+        )
+        await s.rollback()
+    assert await _owed() == set()
+
+
+async def test_an_edit_cabling_refuses_owes_nothing(inv, client, edits_tell_cabling):
+    device, kept = _add_device(inv), _add_device(inv)
+    rid = await _insert(ACTIVE, [device, kept])
+    inv.cabling_answer = 500
+    resp = await client.patch(f"/{rid}", json={"device_ids": [str(kept)]})
+    assert resp.status_code == 503
+    assert await _owed() == set()
+    assert inv.calls == []
+
+
+async def test_an_edit_of_a_pending_reservation_owes_nothing(inv, client):
+    device, kept = _add_device(inv), _add_device(inv)
+    rid = await _insert(PENDING, [device, kept], start=NOW + HOUR, end=NOW + 2 * HOUR)
+    resp = await client.patch(f"/{rid}", json={"device_ids": [str(kept)]})
+    assert resp.status_code == 200
+    assert await _owed() == set()
+    assert inv.calls == []
+
+
+@pytest.mark.parametrize("mode", ["reject", "unreachable"])
+async def test_a_create_that_reserved_nothing_owes_nothing(inv, client, mode):
+    device = _add_device(inv, status="AVAILABLE")
+    inv.modes = [mode] * 3
+    assert (await client.post("/", json=_booking(device))).status_code == 503
+    assert await _owed() == set()
+    assert inv.released() == []
+
+
+async def test_with_inventory_well_one_write_settles_every_device_at_once(inv, client):
+    """Two exclusive devices, a shared one, and one that is gone: one status batch, of the
+    exclusive ones, in the request itself, and nothing left owed."""
+    first, second = _add_device(inv), _add_device(inv)
+    shared = _add_device(inv, status="AVAILABLE", exclusive=False)
+    rid = await _insert(ACTIVE, [first, second, shared, uuid.uuid4()])
+    assert (await client.delete(f"/{rid}")).status_code == 204
+    [(sent, status)] = inv.calls
+    assert (sorted(sent), status) == (sorted([str(first), str(second)]), "AVAILABLE")
+    assert await _owed() == set()
+
+
+async def test_a_request_tries_the_release_once(inv, client, caplog):
+    device = _add_device(inv)
+    rid = await _insert(ACTIVE, [device])
+    inv.mode = "refuse"
+    with caplog.at_level(logging.ERROR):
+        assert (await client.delete(f"/{rid}")).status_code == 204
+    assert inv.released() == [str(device)]
+    [line] = _actions(caplog, "reservation_cancel_release_failed")
+    assert line.getMessage().startswith(
+        f"Reservation cancel: inventory release not done for {rid}; the sweep repeats it"
+    )
+    assert line.device_ids == [str(device)]
+
+
+async def test_a_shared_device_is_settled_with_no_write_once_it_can_be_read(inv, client):
+    """With inventory away nobody knows it is shared, so it is owed like the others."""
+    shared = _add_device(inv, status="MAINTENANCE", exclusive=False)
+    rid = await _insert(ACTIVE, [shared])
+    inv.down = True
+    await client.delete(f"/{rid}")
+    assert await _owed() == {(rid, shared)}
+    inv.down = False
+    inv.calls.clear()
+    await sweep()
+    assert (inv.status(shared), inv.calls) == ("MAINTENANCE", [])
+    assert await _owed() == set()
+
+
+# --- the repeated try ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", ["AVAILABLE", "OFFLINE", "MAINTENANCE"])
+async def test_a_status_somebody_set_meanwhile_stands(inv, client, status):
+    device = _add_device(inv)
+    await _cancel(inv, client, device)
+    inv.down = False
+    inv.devices[device]["status"] = status
+    inv.calls.clear()
+    await sweep()
+    assert (inv.status(device), inv.calls) == (status, [])
+    assert await _owed() == set()
+
+
+async def test_the_first_try_releases_whatever_the_status_says(inv, client):
+    """As every release did before a debt was stored: only a later try reads the status."""
+    device = _add_device(inv, status="MAINTENANCE")
+    rid = await _insert(ACTIVE, [device])
+    await client.delete(f"/{rid}")
+    assert inv.status(device) == "AVAILABLE"
+
+
+async def test_a_refused_device_holds_back_no_other(inv, client):
+    """Both belong to one reservation, whose own release sends them in one batch."""
+    refused, other = _add_device(inv), _add_device(inv)
+    inv.refused = {refused}
+    rid = await _insert(ACTIVE, [refused, other])
+    await client.delete(f"/{rid}")
+    assert (inv.status(refused), inv.status(other)) == ("RESERVED", "RESERVED")
+    await sweep()
+    assert (inv.status(refused), inv.status(other)) == ("RESERVED", "AVAILABLE")
+    assert await _owed() == {(rid, refused)}
+    assert (await _debt(rid, refused)).refusals == 1
+
+
+async def test_refused_devices_delay_another_by_at_most_ceil_s_over_the_tick_bound(inv):
+    """45 refused devices owed before one more: it is reached on the third tick, and from
+    then on every one has its turn once in three ticks."""
+    bad = [_add_device(inv) for _ in range(45)]
+    inv.refused = set(bad)
+    good = _add_device(inv)
+    for device in [*bad, good]:
+        await _owe(uuid.uuid4(), device)
+    tries = []
+    for _ in range(3):
+        inv.calls.clear()
+        await sweep()
+        tries.append(inv.released())
+    assert [len(t) for t in tries] == [20, 20, 6 + 15]
+    assert inv.status(good) == "AVAILABLE"
+    assert sorted(sum(tries, [])[:46]) == sorted(str(d) for d in [*bad, good])
+    # The third tick went on with those tried longest ago.
+    assert tries[2][6:] == tries[0][:15]
+
+
+async def test_a_device_with_no_answer_ends_the_tick_and_goes_to_the_back(inv, caplog):
+    silent, other = _add_device(inv), _add_device(inv)
+    inv.silent = {silent}
+    a, b = uuid.uuid4(), uuid.uuid4()
+    await _owe(a, silent)
+    await _owe(b, other)
+    await sweep()
+    assert inv.released() == [str(silent)]
+    assert (await _debt(a, silent)).refusals == 0
+    await sweep()
+    assert inv.released() == [str(silent), str(other), str(silent)]
+    assert inv.status(other) == "AVAILABLE"
+
+
+async def test_no_try_starts_after_the_ticks_time_is_up(inv, monkeypatch):
+    devices = [_add_device(inv) for _ in range(5)]
+    for device in devices:
+        await _owe(uuid.uuid4(), device)
+    clock = iter([0.0, 0.0, 29.9, 30.0])
+    monkeypatch.setattr(expiration, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    await sweep()
+    assert inv.released() == [str(d) for d in devices[:2]]
+    assert len(await _owed()) == 3
+
+
+async def test_a_try_that_raises_has_gone_to_the_back_of_the_order(inv, monkeypatch):
+    first, second = _add_device(inv), _add_device(inv)
+    await _owe(uuid.uuid4(), first)
+    await _owe(uuid.uuid4(), second)
+    real = svc._devices_a_reservation_holds
+
+    async def broken(db, device_ids):
+        raise RuntimeError("no database")
+
+    monkeypatch.setattr(svc, "_devices_a_reservation_holds", broken)
+    with pytest.raises(RuntimeError, match="no database"):
+        await sweep()
+    monkeypatch.setattr(svc, "_devices_a_reservation_holds", real)
+    await sweep()
+    assert inv.released() == [str(second), str(first)]
+
+
+async def test_a_debt_ends_after_its_last_refusal_and_says_so(inv, monkeypatch, caplog):
+    device = _add_device(inv)
+    rid = uuid.uuid4()
+    await _owe(rid, device)
+    monkeypatch.setattr(owed_release, "MAX_REFUSALS", 3)
+    inv.refused = {device}
+    with caplog.at_level(logging.ERROR):
+        await sweep()
+        # Time without an answer counts for nothing.
+        inv.down = True
+        for _ in range(5):
+            await sweep()
+        inv.down = False
+        await sweep()
+        assert (await _debt(rid, device)).refusals == 2
+        assert _actions(caplog, "owed_release_given_up") == []
+        await sweep()
+    assert await _owed() == set()
+    [line] = _actions(caplog, "owed_release_given_up")
+    assert (line.reservation_id, line.device_id) == (str(rid), str(device))
+    assert "refused the release of device" in line.getMessage()
+    calls = len(inv.calls)
+    await sweep()
+    assert len(inv.calls) == calls
+
+
+def test_a_debt_is_tried_for_a_day_at_the_default_interval():
+    interval = type(settings).model_fields["expiration_interval_seconds"].default
+    assert owed_release.MAX_REFUSALS * interval == 24 * 3600
+
+
+async def test_a_debt_owed_anew_starts_its_count_again_and_keeps_its_place(inv):
+    device = _add_device(inv)
+    rid = uuid.uuid4()
+    await _owe(rid, device)
+    inv.refused = {device}
+    await sweep()
+    before = await _debt(rid, device)
+    assert (before.refusals, before.tried_at is None) == (1, False)
+    await _owe(rid, device)
+    after = await _debt(rid, device)
+    assert (after.refusals, after.tried_at) == (0, before.tried_at)
+    assert after.owed_at > before.owed_at
+
+
+async def test_a_try_settles_only_the_debt_it_read(inv):
+    """The reservation came to owe the device anew while the try read inventory: the later
+    debt stays, whether the try would settle the earlier one with a write or without."""
+    for exclusive in (True, False):
+        device = _add_device(inv, exclusive=exclusive)
+        rid = uuid.uuid4()
+        await _owe(rid, device)
+        async with Session() as s:
+            [read] = await owed_release.read(s, rid, [device])
+        await _owe(rid, device)
+        async with Session() as s:
+            assert await owed_release.confirm(s, [read]) == []
+            await owed_release.settle(s, [read])
+            assert await owed_release.count_refusal(s, read) is False
+        assert (await _debt(rid, device)).refusals == 0
+
+
+async def test_a_device_that_is_owed_no_longer_is_not_written(inv):
+    device = _add_device(inv)
+    async with Session() as s:
+        await svc.release_owed_devices(s, uuid.uuid4(), [device], context_label="t")
+    assert inv.calls == []
+
+
+async def test_with_nothing_owed_the_sweep_asks_nothing(inv):
+    inv.down = True
+    await sweep()
+    assert inv.calls == []
+
+
+async def test_without_a_token_nothing_is_written_and_nothing_stays_owed(inv, client, monkeypatch):
+    """HERD then writes no status at all (RES-HOLD-8), so it has none to take back."""
+    device = _add_device(inv)
+    rid = await _insert(ACTIVE, [device])
+    monkeypatch.setattr(settings, "internal_api_token", "")
+    assert (await client.delete(f"/{rid}")).status_code == 204
+    assert inv.calls == []
+    assert await _owed() == set()
+
+
+# --- beside the rest of the service -------------------------------------------------------
+
+
+async def test_a_scheduled_activation_lets_releases_end_before_it_reserves(inv, monkeypatch):
+    """Its claim takes no device lock, so it waits on the locks before its first write."""
+    device = _add_device(inv, status="AVAILABLE")
+    await _insert(PENDING, [device])
+    steps = []
+    real = svc._acquire_device_locks
+
+    async def locks(db, device_ids):
+        steps.append(("locks", list(device_ids)))
+        await real(db, device_ids)
+
+    async def write():
+        steps.append(("write", None))
+
+    monkeypatch.setattr(svc, "_acquire_device_locks", locks)
+    inv.on_call = write
+    await expiration._run_expiration_cycle()
+    assert steps == [("locks", [device]), ("write", None)]
+
+
+@pytest.mark.parametrize("ending", [_cancel, _early_release, _taken_off_by_an_edit])
+async def test_the_request_holds_no_transaction_while_the_release_runs(
+    inv, client, ending, monkeypatch
+):
+    """The release has a session of its own, so the request gives its connection back
+    first (RES-POOL-1)."""
+    requests = []
+
+    async def sessions():
+        async with Session() as session:
+            requests.append(session)
+            yield session
+
+    app.dependency_overrides[get_db] = sessions
+    seen = []
+    real = svc.release_owed_devices
+
+    async def release(db, *args, **kwargs):
+        seen.append((db is requests[0], requests[0].in_transaction()))
+        await real(db, *args, **kwargs)
+
+    monkeypatch.setattr(svc, "release_owed_devices", release)
+    await ending(inv, client, _add_device(inv))
+    assert seen == [(False, False)]
+
+
+async def test_the_loop_repeats_what_is_owed_on_its_next_tick(inv, client, monkeypatch):
+    """The step through the real loop, whose other steps are faked."""
+    from tests._loop_steps import EXPIRATION_STEPS
+
+    device = _add_device(inv)
+    await _cancel(inv, client, device)
+    inv.down = False
+
+    async def nothing(*args):
+        return None
+
+    for name in EXPIRATION_STEPS:
+        if name != "_run_owed_release_reconcile":
+            monkeypatch.setattr(expiration, name, nothing)
+
+    async def stop(_):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(expiration.asyncio, "sleep", stop)
+    with pytest.raises(asyncio.CancelledError):
+        await expiration.expiration_loop(60)
+    assert inv.status(device) == "AVAILABLE"

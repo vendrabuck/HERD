@@ -717,18 +717,20 @@ async def test_a_release_whose_device_read_and_status_update_fail_logs_no_error_
 ):
     """The release path's device read and status update both answer 500: each line
     names the status, none attaches the error status's traceback, and the final
-    RuntimeError's traceback holds only HERD's text."""
+    error's traceback holds only HERD's text."""
     rid = await _insert(ReservationStatus.FAILED)
     network.get(f"{INV}/devices/{DEVICE}/internal").mock(return_value=_error_status(500))
     flip = network.post(f"{INV}/devices/status/batch").mock(return_value=_error_status(502))
     caplog.set_level(logging.DEBUG)
-    await _release_exclusive_devices_best_effort(rid, [DEVICE], "release_wording_test")
-    assert flip.call_count == 3
+    await _release_exclusive_devices_best_effort(
+        rid, [DEVICE], "release_wording_test", owe_first=True
+    )
+    assert flip.call_count == 1
     (read,) = [r for r in _records(caplog) if "assuming exclusive" in r.getMessage()]
     assert read.getMessage().endswith("assuming exclusive (HTTP 500)")
     assert read.exc_info is None
     updates = [r for r in _records(caplog) if "status to AVAILABLE (HTTP 502)" in r.getMessage()]
-    assert len(updates) == 3 and all(r.exc_info is None for r in updates)
+    assert len(updates) == 1 and all(r.exc_info is None for r in updates)
     (final,) = [r for r in _records(caplog) if r.__dict__.get("action") == "release_wording_test"]
     assert final.exc_info is not None
     _assert_absent(caplog)
