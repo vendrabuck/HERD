@@ -34,7 +34,9 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from herd_common.db_refusal import sqlstate_of
 from sqlalchemy import delete, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -166,6 +168,14 @@ async def create(
     return conv
 
 
+# PostgreSQL's lock_not_available: what NOWAIT answers on a row another turn holds.
+LOCK_NOT_AVAILABLE = "55P03"
+
+
+class ConversationBusyError(Exception):
+    """Another turn of the conversation is still running."""
+
+
 async def get_or_404(
     db: AsyncSession,
     *,
@@ -179,21 +189,34 @@ async def get_or_404(
     to a different reservation. The route turns None into 404 rather than 403 to avoid
     leaking conversation existence.
 
-    The row lock makes the turns of one conversation take turns (AI-CONV-14): a turn
-    builds on the messages it reads here and stores its own after them, so one that read
-    while another ran would store over it. The owner is part of the statement, so a
-    caller who is refused waits for nobody.
+    The row lock keeps the turns of one conversation apart (AI-CONV-14): a turn builds on
+    the messages it reads here and stores its own after them, so one that read while
+    another ran would store over it. A question that finds the row locked is refused at
+    once with ConversationBusyError. Waiting would hold a pooled connection for as long as
+    the other turn takes, and a person who asks and leaves again and again would queue
+    every one of those questions before the next.
     """
-    result = await db.execute(
+    try:
+        result = await db.execute(_turn_lock(user_id, reservation_id, conversation_id))
+    except DBAPIError as exc:
+        if sqlstate_of(exc) != LOCK_NOT_AVAILABLE:
+            raise
+        raise ConversationBusyError from exc
+    return result.scalar_one_or_none()
+
+
+def _turn_lock(user_id: uuid.UUID, reservation_id: uuid.UUID, conversation_id: uuid.UUID):
+    """The owner is part of the statement, so a caller who does not own the conversation
+    is never told that it is busy."""
+    return (
         select(AssistantConversation)
         .where(
             AssistantConversation.id == conversation_id,
             AssistantConversation.user_id == user_id,
             AssistantConversation.reservation_id == reservation_id,
         )
-        .with_for_update()
+        .with_for_update(nowait=True)
     )
-    return result.scalar_one_or_none()
 
 
 async def load_messages(db: AsyncSession, *, conversation_id: uuid.UUID) -> list[Message]:

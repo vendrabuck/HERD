@@ -26,7 +26,14 @@ from herd_common.logging import RESERVED_LOG_RECORD_ATTRS
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tests.test_assistant_deep_tool_input_route import RESERVATION_ID, _Session, _sse, _token, _use
+from tests.test_assistant_deep_tool_input_route import (
+    RESERVATION_ID,
+    _post,
+    _Session,
+    _sse,
+    _token,
+    _use,
+)
 from tests.test_assistant_unknown_write_route import (  # noqa: F401  (fixtures)
     ANSWER,
     SCHEDULE,
@@ -41,6 +48,13 @@ from tests.test_tools_peer_answers import WRITES, _read_of
 
 BUFFERED, STREAMED = "assistant", "assistant/stream"
 BOTH_ROUTES = pytest.mark.parametrize("path", [BUFFERED, STREAMED])
+
+# Pinned literally, not read from the product.
+BUSY = {
+    "error": "conversation_busy",
+    "message": "The assistant is still answering an earlier question in this conversation. "
+    "Wait until it has finished, then ask again.",
+}
 
 # Every boundary of the turn, in order. The first four are the loop's before its write is
 # done, `wrote` is the loop's after it, and the last three are the turn's end.
@@ -320,6 +334,26 @@ async def test_one_cancellation_of_the_request_reaches_its_turn_and_is_not_lost(
     await asyncio.sleep(0)
     assert request.cancelled()
     assert order == ["turn", "request"]
+
+
+def _raises(exc: BaseException):
+    async def raising(*_args, **_kwargs):
+        raise exc
+
+    return raising
+
+
+@BOTH_ROUTES
+@pytest.mark.usefixtures("clock")
+async def test_a_question_in_a_busy_conversation_is_told_so(path, monkeypatch):
+    user = uuid.uuid4()
+    _use(_Script())
+    first = await _post(BUFFERED, user, {"question": "q"})
+    body = {"question": "q", "conversation_id": first.json()["conversation_id"]}
+    busy = _raises(conversation_repo.ConversationBusyError())
+    monkeypatch.setattr(conversation_repo, "get_or_404", busy)
+    refused = await _post(path, user, body)
+    assert (refused.status_code, refused.json()) == (429, {"detail": BUSY})
 
 
 async def test_a_loop_that_returned_is_finished_though_the_server_stops_before_its_end(

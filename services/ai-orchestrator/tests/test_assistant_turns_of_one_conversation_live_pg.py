@@ -6,8 +6,8 @@ another window or after leaving the first answer, whose turn goes on (AI-STREAM-
 SQLite, which the unit suites run on, has no row lock to show with what then happens.
 
 The routes run as they are, each request with a session of its own, in a scratch schema.
-The order is forced: the first turn is held inside its model call, and let go once
-`pg_stat_activity` shows the second one waiting for a lock. No model is called.
+The order is forced: the first turn is held inside its model call while the second is
+sent, which is refused at once and waits for no lock. No model is called.
 
 Env contract identical to the other live suites (HERD_TEST_PG_DSN,
 HERD_TEST_PG_REQUIRED).
@@ -24,7 +24,10 @@ from app.config import settings
 from app.database import Base, get_db
 from app.main import app
 from app.models.conversation import AssistantConversation, AssistantMessage
-from app.routes.reservation_assistant import get_reservation_seed_dep
+from app.routes.reservation_assistant import (
+    CONVERSATION_BUSY_DETAIL,
+    get_reservation_seed_dep,
+)
 from app.services.llm_provider import ProviderResponse, StreamDone, TextBlock, Usage
 from app.services.reservation_context import ReservationSeed
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
@@ -126,11 +129,6 @@ class _Live:
         yield turn
         self.model.held[question].set()
 
-    async def until_one_waits(self) -> None:
-        async with asyncio.timeout(10):
-            while await self.waiting() < 1:
-                await asyncio.sleep(0.01)
-
 
 @pytest.fixture
 async def live(monkeypatch):
@@ -186,15 +184,18 @@ def _after_the_seed(stored):
 
 @pytest.mark.parametrize("first", [BUFFERED, STREAMED])
 @pytest.mark.parametrize("second", [BUFFERED, STREAMED])
-async def test_a_question_sent_while_another_is_answered_waits_and_sees_the_whole_turn(
+async def test_a_question_sent_while_another_is_answered_is_refused_and_later_sees_the_whole_turn(
     live, first, second
 ):
     conversation = await _begun(live)
     async with live.while_one_runs("one", conversation, first) as one:
-        two = asyncio.create_task(live.ask("two", conversation, path=second))
-        await live.until_one_waits()
+        for _ in range(3):
+            refused = await asyncio.wait_for(live.ask("two", conversation, path=second), 5)
+            assert refused == (429, {"detail": CONVERSATION_BUSY_DETAIL})
+        assert await live.waiting() == 0
         assert live.model.asked.empty()
-    assert [code for code, _ in await asyncio.gather(one, two)] == [200, 200]
+    assert (await one)[0] == 200
+    assert (await live.ask("two", conversation, path=second))[0] == 200
     assert _after_the_seed(await live.stored(conversation)) == _whole(3, "one", "two")
     assert live.model.histories["two"][1:] == [
         ("assistant", "re: zero"),
@@ -204,13 +205,13 @@ async def test_a_question_sent_while_another_is_answered_waits_and_sees_the_whol
     ]
 
 
-async def test_a_question_that_waited_for_a_turn_that_failed_sees_nothing_of_it(live):
+async def test_a_question_after_a_turn_that_failed_sees_nothing_of_it(live):
     conversation = await _begun(live)
     live.model.failing.add("one")
     async with live.while_one_runs("one", conversation, BUFFERED) as one:
-        two = asyncio.create_task(live.ask("two", conversation))
-        await live.until_one_waits()
-    assert [code for code, _ in await asyncio.gather(one, two)] == [502, 200]
+        assert (await live.ask("two", conversation))[0] == 429
+    assert (await one)[0] == 502
+    assert (await live.ask("two", conversation))[0] == 200
     assert _after_the_seed(await live.stored(conversation)) == _whole(2, "two")
 
 
@@ -230,22 +231,29 @@ async def test_turns_of_other_conversations_do_not_wait(live):
 
 
 async def test_pairs_of_turns_at_the_same_moment_leave_whole_conversations(live):
+    """Of two at once, one may be refused; what is stored is every answered question,
+    each followed by its own answer."""
     conversation = await _begun(live)
-    asked = [str(n) for n in range(2 * ROUNDS)]
-    for n in range(0, len(asked), 2):
-        paths = (BUFFERED, STREAMED) if n % 4 else (STREAMED, BUFFERED)
-        pair = (live.ask(q, conversation, path=p) for q, p in zip(asked[n : n + 2], paths))
-        assert [code for code, _ in await asyncio.gather(*pair)] == [200, 200]
-        # What was evicted is evicted whole; what is left is question and answer in turn.
-        _, messages = await live.stored(conversation)
-        assert [position for position, _, _ in messages] == sorted({p for p, _, _ in messages})
-        assert [role for _, role, _ in messages[1:]][-4:] == ["USER", "ASSISTANT"] * 2
-        assert {words for _, role, words in messages[-4:] if role == "USER"} == set(
-            asked[n : n + 2]
+    turns = 1
+    for n in range(ROUNDS):
+        pair = [f"{n}a", f"{n}b"]
+        paths = (BUFFERED, STREAMED) if n % 2 else (STREAMED, BUFFERED)
+        ends = await asyncio.gather(
+            *(live.ask(q, conversation, path=p) for q, p in zip(pair, paths))
         )
-        for (_, _, question), (_, _, answer) in zip(messages[-4::2], messages[-3::2]):
+        codes = [code for code, _ in ends]
+        assert sorted(codes) in ([200, 200], [200, 429])
+        answered = {q for q, code in zip(pair, codes) if code == 200}
+        turns += len(answered)
+        # What was evicted is evicted whole; what is left is question and answer in turn.
+        count, messages = await live.stored(conversation)
+        assert count == turns
+        assert [position for position, _, _ in messages] == sorted({p for p, _, _ in messages})
+        last = messages[-2 * len(answered) :]
+        assert [role for _, role, _ in last] == ["USER", "ASSISTANT"] * len(answered)
+        assert {words for _, role, words in last if role == "USER"} == answered
+        for (_, _, question), (_, _, answer) in zip(last[::2], last[1::2]):
             assert answer == f"re: {question}"
-    assert (await live.stored(conversation))[0] == 1 + len(asked)
 
 
 async def test_tokens_that_postgresql_refuses_to_book_leave_the_turn_and_its_answer(

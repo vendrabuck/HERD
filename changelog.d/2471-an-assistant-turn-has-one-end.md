@@ -6,6 +6,6 @@
 - Fixed: an assistant turn that ends without a text after a write whose outcome is not known names that write and no longer suggests asking again. (AI-LOOP-5, #2468)
 - Fixed: the closing message of an incomplete assistant turn names a write that landed also when an earlier call of the same tool was refused with a 422. (AI-TURN-7, #2469)
 - Fixed: of two dry runs the assistant schedules in one reply, the confirmation dialog opens for the one asked for last, whichever inventory answered first. (AI-TURN-3, #2470)
-- Fixed: a question sent in an assistant conversation while the one before it is still being answered waits for that answer and builds on it; the two turns were stored over each other. (AI-CONV-14)
+- Fixed: a question sent in an assistant conversation while the one before it is still being answered is refused with a 429 (`conversation_busy`) that says so; the two turns were stored over each other. (AI-CONV-14)
 - Changed: on a stop, ai-orchestrator gives the requests in flight 10 seconds, then cancels them and records the assistant turns among them before it exits; compose gives the service 30 seconds to stop. (AI-TURN-12)
 - Upgrade: a deployment that does not use HERD's compose file should give the ai-orchestrator container at least 25 seconds between SIGTERM and SIGKILL.

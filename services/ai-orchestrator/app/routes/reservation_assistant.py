@@ -95,6 +95,16 @@ RESERVATION_CONTEXT_UNAVAILABLE_DETAIL = (
     "Could not read the reservation or its devices; retry the request."
 )
 
+# Pinned 429 detail: `error` tells it from the daily quota's 429, which has none; the page
+# shows `message`. A question sent while another of its conversation is answered (AI-CONV-14).
+CONVERSATION_BUSY_DETAIL = {
+    "error": "conversation_busy",
+    "message": (
+        "The assistant is still answering an earlier question in this conversation. "
+        "Wait until it has finished, then ask again."
+    ),
+}
+
 # Issue #871 review follow-up: header for the landed-actions list appended to
 # INCOMPLETE_AFTER_TOOLS_ANSWER when a side effect landed but its iteration
 # never made it into `segments` (see _closing_incomplete_text below).
@@ -149,8 +159,8 @@ async def _prepare_turn(
 
     Enforces quota, resolves or creates the conversation, appends the new user
     turn, and returns (conversation, messages) ready for the tool loop. Raises
-    HTTPException on 404/quota exactly as before so both endpoints behave the
-    same up to the point where one buffers and the other streams.
+    HTTPException on 404/quota/busy, so both endpoints behave the same up to
+    the point where one buffers and the other streams.
 
     The new user turn is only FLUSHED here, never committed: the commit is
     deferred to _store_turn, which writes the assistant reply in the same
@@ -179,12 +189,17 @@ async def _prepare_turn(
         )
         is_new_conversation = True
     else:
-        conversation = await conversation_repo.get_or_404(
-            db,
-            user_id=user_id,
-            reservation_id=reservation_id,
-            conversation_id=body.conversation_id,
-        )
+        try:
+            conversation = await conversation_repo.get_or_404(
+                db,
+                user_id=user_id,
+                reservation_id=reservation_id,
+                conversation_id=body.conversation_id,
+            )
+        except conversation_repo.ConversationBusyError as exc:
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS, CONVERSATION_BUSY_DETAIL
+            ) from exc
         if conversation is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
         is_new_conversation = False

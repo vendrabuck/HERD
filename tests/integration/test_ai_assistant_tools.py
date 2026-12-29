@@ -713,7 +713,7 @@ async def test_turns_whose_reader_leaves_on_the_mock_are_stored_whole(
 ):
     """Issue #2471 (AI-STREAM-8) through the gateway and the real server: each streamed
     question is left at its first frame, and the connection closed; every turn still runs
-    its tool and is stored with its answer, after the one before it (AI-CONV-14)."""
+    its tool and is stored with its answer, after the one before it."""
     require_ai_mock()
     reservation, device = admin_reservation
     first = await _ask_on_the_mock(base_url, admin_token, reservation["id"], "hello")
@@ -721,7 +721,7 @@ async def test_turns_whose_reader_leaves_on_the_mock_are_stored_whole(
     question = f"herd-ai-mock:read {device['id']}"
 
     async with httpx.AsyncClient(verify=False, timeout=30.0) as client:
-        for _ in range(3):
+        for turns in range(1, 4):
             async with client.stream(
                 "POST",
                 f"{base_url}/ai/reservations/{reservation['id']}/assistant/stream",
@@ -730,6 +730,10 @@ async def test_turns_whose_reader_leaves_on_the_mock_are_stored_whole(
             ) as resp:
                 assert resp.status_code == 200
                 assert await anext(resp.aiter_lines()) == "event: status"
+            # Until then the next question is refused (AI-CONV-14).
+            async with asyncio.timeout(20):
+                while _stored_texts(conversation).count(f"USER: {question}") < turns:
+                    await asyncio.sleep(0.5)
 
     turn = [
         f"USER: {question}",
@@ -737,10 +741,7 @@ async def test_turns_whose_reader_leaves_on_the_mock_are_stored_whole(
         "TOOL: tool_result",
         f"ASSISTANT: herd-ai-mock answer: the device is named {device['name']}",
     ]
-    async with asyncio.timeout(20):
-        while len(stored := _stored_texts(conversation)[-12:]) < 12 or stored[0] != turn[0]:
-            await asyncio.sleep(0.5)
-    assert stored == turn * 3
+    assert _stored_texts(conversation)[-12:] == turn * 3
 
 
 async def test_assistant_without_a_directive_on_the_mock_gets_the_default_answer(
