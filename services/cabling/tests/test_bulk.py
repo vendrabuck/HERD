@@ -2635,7 +2635,7 @@ _SAME_ID = (
 _OTHER_UNKNOWN_ID = str(uuid.uuid4())
 _REJECTED_LAB_LINES = (
     "other lines named 'Lab' were rejected and may belong to this topology; "
-    "check the topology_id on every line before importing again"
+    "correct them, or remove them if they belong to another topology, and import again"
 )
 
 
@@ -3107,6 +3107,164 @@ async def test_a_rejected_csv_group_leaves_an_interleaved_topology_its_update():
     assert after[ids[0]] == before[ids[0]]
     assert len(after[ids[1]]["versions"]) == len(before[ids[1]]["versions"]) + 1
     assert _device_names(after[ids[1]]["canvas_data"]) == ["led", "led "]
+
+
+async def _changed_csv_records(sessions):
+    """Two changed records sharing a name, followed by a separate change."""
+    await lab.cable_every_pair(sessions)
+    return [
+        (await lab.store(sessions, name, lab.ONE, lab.pair_canvas("sw-a", "sw-b")), name)
+        for name in ("Lab", "Lab", "Next")
+    ]
+
+
+def _assert_only_next_changed(entries, before, after):
+    for tid, _ in entries[:2]:
+        assert after[tid] == before[tid]
+    last = entries[-1][0]
+    assert len(after[last]["versions"]) == 2
+    assert _device_names(after[last]["canvas_data"]) == ["led", "led "]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("unavailable", [True, False], ids=["503", "runtime_error"])
+async def test_a_failure_validating_the_second_csv_record_rolls_back_its_group(
+    dry_run, unavailable
+):
+    """Both Lab records would change. A 503 stops the request, a row error lets Next run."""
+    from app.services import topology_validation
+
+    entries = await _changed_csv_records(TestSessionLocal)
+    before = await lab.stored(TestSessionLocal)
+    validate = topology_validation.run_full_topology_validation
+    calls = 0
+
+    async def fail_second(canvas, db):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            if unavailable:
+                raise HTTPException(503, detail={"error": "l3_config_unavailable"})
+            raise RuntimeError("validation failed")
+        return await validate(canvas, db)
+
+    async with _client_as("one") as client:
+        with patch.object(topology_validation, "run_full_topology_validation", fail_second):
+            response = await _import_csv(
+                client, _row_file("csv", entries).decode(), dry_run=dry_run
+            )
+    after = await lab.stored(TestSessionLocal)
+    if unavailable:
+        assert response.status_code == 503, response.text
+        assert calls == 2
+        assert after == before
+        return
+    assert response.status_code == 200, response.text
+    assert calls == 3
+    assert [(r["action"], r["reason"]) for r in response.json()["rows"]] == [
+        ("reject", _REJECTED_LAB_LINES),
+        ("reject", "row could not be imported: RuntimeError"),
+        ("update", None),
+    ]
+    if dry_run:
+        assert after == before
+    else:
+        _assert_only_next_changed(entries, before, after)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_a_lost_csv_group_connection_rejects_the_group_and_imports_the_next_name(
+    tmp_path, dry_run
+):
+    """Use a file so losing the connection drops the transaction but leaves the tables."""
+    from app.services import topology_validation
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'import.db'}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    validate = topology_validation.run_full_topology_validation
+    calls = 0
+
+    async def lose_connection(canvas, db):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            connection = await db.connection()
+            await connection.invalidate()
+            raise RuntimeError("lost connection")
+        return await validate(canvas, db)
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        entries = await _changed_csv_records(sessions)
+        before = await lab.stored(sessions)
+        with (
+            lab.lab_services(),
+            patch.object(topology_validation, "run_full_topology_validation", lose_connection),
+        ):
+            async with sessions() as db:
+                report = await import_topologies(
+                    db, _row_file("csv", entries), "csv", dry_run, uuid.UUID(lab.ONE["sub"]), "one"
+                )
+        after = await lab.stored(sessions)
+    finally:
+        await engine.dispose()
+    assert report.rejected == 2
+    assert report.updated == 1
+    assert [(r.action, r.reason) for r in report.rows] == [
+        ("reject", "row could not be imported: PendingRollbackError"),
+        ("reject", "row could not be imported: RuntimeError"),
+        ("update", None),
+    ]
+    if dry_run:
+        assert after == before
+    else:
+        _assert_only_next_changed(entries, before, after)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_csv_group_commit_leaves_both_canvases_and_versions_untouched():
+    entries = await _changed_csv_records(TestSessionLocal)
+    before = await lab.stored(TestSessionLocal)
+    with lab.lab_services():
+        async with TestSessionLocal() as db:
+
+            @event.listens_for(db.sync_session, "before_commit", once=True)
+            def fail_first_commit(session):
+                raise RuntimeError("group commit failed")
+
+            report = await import_topologies(
+                db, _row_file("csv", entries), "csv", False, uuid.UUID(lab.ONE["sub"]), "one"
+            )
+    assert [(r.action, r.reason) for r in report.rows] == [
+        ("reject", "row could not be imported: RuntimeError"),
+        ("reject", "row could not be imported: RuntimeError"),
+        ("update", None),
+    ]
+    _assert_only_next_changed(entries, before, await lab.stored(TestSessionLocal))
+
+
+@pytest.mark.asyncio
+async def test_a_csv_change_blocked_by_another_owners_lines_can_be_imported_without_them():
+    """Both ids are right. The caller can omit the other owner's Lab and retry."""
+    await lab.cable_every_pair(TestSessionLocal)
+    own = await lab.store(TestSessionLocal, "Lab", lab.ONE, lab.pair_canvas("sw-a", "sw-b"))
+    other = await lab.store(TestSessionLocal, "Lab", lab.TWO, lab.pair_canvas("led", "led "))
+    before = await lab.stored(TestSessionLocal)
+    content = _row_file("csv", [(own, "Lab"), (other, "Lab")])
+    async with _client_as("one") as client:
+        for dry_run in (True, False):
+            rows = await lab.import_file(client, content, "csv", dry_run)
+            assert [r["reason"] for r in rows] == [_REJECTED_LAB_LINES, NOT_OWNED_REASON]
+            assert await lab.stored(TestSessionLocal) == before
+        [row] = await lab.import_file(client, _row_file("csv", [(own, "Lab")]), "csv", False)
+        assert row["action"] == "update"
+    after = await lab.stored(TestSessionLocal)
+    assert after[other] == before[other]
+    assert len(after[own]["versions"]) == 2
+    assert _device_names(after[own]["canvas_data"]) == ["led", "led "]
 
 
 @pytest.mark.asyncio

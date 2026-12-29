@@ -484,7 +484,9 @@ async def test_topology_csv_roundtrip_preserves_chosen_ports(admin_client, fresh
     """Issue #1006: CSV export writes the ports the editor stored (never a React Flow
     handle id), and importing that CSV writes them back where the fork-save resolver
     reads them, so a round trip keeps every port assignment. The CSV is imported under a
-    new name with no id, so what is read back was written by the import."""
+    new name with no id, so what is read back was written by the import. First change
+    one id in the export and check that the rejected line leaves both connections
+    and the original version history intact (#2497)."""
     a, b = await fresh_devices(2)
     for port in ("eth1", "eth2"):
         cable = await admin_client.post(
