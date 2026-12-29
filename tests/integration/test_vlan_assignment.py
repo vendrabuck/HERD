@@ -42,6 +42,7 @@ import httpx
 import pytest
 
 from ._device_teardown import delete_device_checked, delete_devices_checked
+from ._reservation_teardown import cancel_reservation_checked, cancel_reservations_checked
 from ._topology_teardown import delete_topology_checked
 from .conftest import _psql
 
@@ -289,7 +290,7 @@ async def test_vlan_assigned_on_reservation_create_with_l2_switch(
         assert _vlan_of(create_runs[0]) == vlan_id, "definition and membership share the VLAN id"
     finally:
         if reservation:
-            await admin_client.delete(f"/reservations/{reservation['id']}")
+            await cancel_reservation_checked(admin_client, reservation["id"])
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:
@@ -344,7 +345,7 @@ async def test_vlan_released_on_reservation_cancel(admin_client, l2_template, fr
         assert _vlan_of(delete_runs[0]) == _vlan_of(remove_runs[0])
     finally:
         if reservation:
-            await admin_client.delete(f"/reservations/{reservation['id']}")
+            await cancel_reservation_checked(admin_client, reservation["id"])
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:
@@ -432,8 +433,7 @@ async def test_vlan_ids_are_unique_within_same_fabric(admin_client, l2_template,
             "in the same fabric"
         )
     finally:
-        for res in reservations:
-            await admin_client.delete(f"/reservations/{res['id']}")
+        await cancel_reservations_checked(admin_client, [res["id"] for res in reservations])
         for tid in topology_ids:
             await delete_topology_checked(admin_client, tid)
         for conn in connections:
@@ -575,8 +575,7 @@ async def test_vlan_ids_stay_distinct_across_a_cable_change_between_joins(
             "reachable from S2 since the cable change"
         )
     finally:
-        for res in reservations:
-            await admin_client.delete(f"/reservations/{res['id']}")
+        await cancel_reservations_checked(admin_client, [res["id"] for res in reservations])
         for tid in topology_ids:
             await delete_topology_checked(admin_client, tid)
         for conn in connections:
@@ -762,7 +761,7 @@ async def test_a_cancel_deletes_the_vlan_only_on_the_switch_herd_created_it_on(
         )
     finally:
         if reservation:
-            await admin_client.delete(f"/reservations/{reservation['id']}")
+            await cancel_reservation_checked(admin_client, reservation["id"])
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:

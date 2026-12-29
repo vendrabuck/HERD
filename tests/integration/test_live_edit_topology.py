@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from ._reservation_teardown import cancel_reservation_checked
 from ._topology_teardown import delete_topology_checked
 
 pytestmark = pytest.mark.asyncio
@@ -142,7 +143,7 @@ async def test_owner_can_edit_canvas_of_reserved_topology(admin_client, fresh_de
         )
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         await delete_topology_checked(admin_client, topology_id)
         await admin_client.delete(f"/cabling/connections/{connection_id}")
 
@@ -184,7 +185,7 @@ async def test_non_owner_canvas_edit_of_reserved_topology_is_blocked_409(
         )
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         await delete_topology_checked(user_client, topology_id)
         await admin_client.delete(f"/cabling/connections/{connection_id}")
 
@@ -223,7 +224,7 @@ async def test_non_owner_name_only_edit_of_reserved_topology_is_allowed(
         assert resp.json()["name"] == new_name
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         await delete_topology_checked(user_client, topology_id)
         await admin_client.delete(f"/cabling/connections/{connection_id}")
 
@@ -262,7 +263,7 @@ async def test_patch_device_set_revalidates_topology_and_succeeds_when_connected
         assert sorted(resp.json()["device_ids"]) == sorted(new_ids)
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         await delete_topology_checked(admin_client, topology_id)
         await admin_client.delete(f"/cabling/connections/{connection_id}")
 
@@ -313,7 +314,7 @@ async def test_patch_device_set_rejected_when_topology_edge_unreachable(
         )
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         await delete_topology_checked(admin_client, topology_id)
         if connection_id:
             await admin_client.delete(f"/cabling/connections/{connection_id}")
@@ -351,7 +352,7 @@ async def test_patch_device_set_is_judged_by_the_forks_lines_not_the_topologys(
         assert sorted(resp.json()["device_ids"]) == sorted([a_id, b_id, c_id])
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         await delete_topology_checked(admin_client, topology_id)
         if connection_id:
             await admin_client.delete(f"/cabling/connections/{connection_id}")

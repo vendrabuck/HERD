@@ -34,6 +34,7 @@ import httpx
 import pytest
 
 from ._device_teardown import delete_device_checked
+from ._reservation_teardown import cancel_reservation_checked, cancel_reservations_checked
 from ._topology_teardown import delete_topology_checked
 from .conftest import _psql
 
@@ -325,8 +326,9 @@ async def test_patch_add_wires_nothing_until_fork_save_and_remove_releases(
         kw_b = runs_b[0]["input_params"]["method_kwargs"]
         assert {kw_b["port_a"], kw_b["port_b"]} == {"p2", "p3"}
     finally:
-        for reservation in reservations:
-            await admin_client.delete(f"/reservations/{reservation['id']}")
+        await cancel_reservations_checked(
+            admin_client, [reservation["id"] for reservation in reservations]
+        )
         for topology_id in topology_ids:
             await delete_topology_checked(admin_client, topology_id)
         for connection in connections:
@@ -394,7 +396,7 @@ async def test_a_device_the_topology_names_can_leave_an_active_reservation(
         assert after["revision"] == before["revision"]
     finally:
         if reservation_id is not None:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id is not None:
             await delete_topology_checked(admin_client, topology_id)
         for connection in connections:
@@ -440,7 +442,7 @@ async def wired_line(admin_client, patch_l1_template, fresh_devices):
         yield reservation_id, a, b, c
     finally:
         if reservation_id is not None:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id is not None:
             await delete_topology_checked(admin_client, topology_id)
         for connection in connections:
@@ -537,7 +539,7 @@ async def test_a_device_the_topology_names_cannot_leave_a_pending_reservation(
         assert sorted(row["device_ids"]) == sorted([dut_a["id"], dut_b["id"]])
     finally:
         if reservation_id is not None:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id is not None:
             await delete_topology_checked(admin_client, topology_id)
 
@@ -592,7 +594,7 @@ async def test_a_device_added_again_joined_after_the_version_that_draws_it(
         assert again[dut_b] > when(saved["created_at"])
     finally:
         if reservation_id is not None:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id is not None:
             await delete_topology_checked(admin_client, topology_id)
 
