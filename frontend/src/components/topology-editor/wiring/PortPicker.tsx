@@ -221,6 +221,7 @@ export function PortPicker<Line extends PickedLine>({
         totalCount={data.ports.length}
         isLoading={data.isLoading}
         loadError={data.loadError}
+        refreshError={data.refreshError}
         visuals={picker.visuals[side]}
         cabledCount={data.cabled.size}
         filter={picker.filter[side]}
@@ -272,7 +273,10 @@ export function PortPicker<Line extends PickedLine>({
       <div className="flex items-center gap-3 px-4 py-3 border-t border-gray-200">
         <div className="flex-1 min-w-0">
           <p className="text-xs text-gray-500">
-            Free ports: {freeCounts.source} {sideNames.source}, {freeCounts.target} {sideNames.target}
+            Free ports:{" "}
+            {availability.portsUnknown
+              ? "not known"
+              : `${freeCounts.source} ${sideNames.source}, ${freeCounts.target} ${sideNames.target}`}
           </p>
           {notes}
           <Announcement said={picker.message} />

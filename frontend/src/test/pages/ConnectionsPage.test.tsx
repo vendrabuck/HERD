@@ -298,6 +298,18 @@ describe("ConnectionsPage", () => {
       );
     });
 
+    it("a ports answer that is no list is a load error, not a list of ports", async () => {
+      server.use(
+        connectionsHandler([]),
+        http.get("/api/inventory/devices/dev-a/ports", () => HttpResponse.json({ status: "ok" })),
+      );
+      await openSingleForm();
+      fireEvent.click(await searchAndPickDevice(0, "sp", "spine-1"));
+      expect(await screen.findByText(/Could not load this device's ports\./)).toBeInTheDocument();
+      expect(portASelect().querySelectorAll("option")).toHaveLength(1);
+      expect(screen.queryByText("No ports configured on this device")).not.toBeInTheDocument();
+    });
+
     it("creates a connection with the full payload and closes the modal", async () => {
       let captured: unknown = null;
       server.use(

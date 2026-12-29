@@ -302,12 +302,15 @@ describe.each([
     click(row("sp1"));
     press(row("tp1"));
     onTheWay();
-    mockUseDeviceConnections.mockReturnValue({ data: EMPTY_CONNECTIONS, isLoading: true });
+    mockUseDeviceConnections.mockReturnValue({ data: undefined, isLoading: true });
     fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "eth" } });
-    expect(row("tp1")).toHaveAttribute("aria-disabled", "true");
-    release(row("tp1"));
+    expect(screen.getAllByText("Loading ports...")).toHaveLength(2);
+    release(document.body);
     expect(lineCount()).toBe(0);
+    mockUseDeviceConnections.mockReturnValue({ data: EMPTY_CONNECTIONS, isLoading: false });
+    fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "" } });
     expect(row("sp1")).toHaveAttribute("aria-pressed", "true");
+    expect(row("tp1")).toHaveAttribute("aria-pressed", "false");
   });
 
   it("Connect 1:1 in order starts at the first port each filter shows", () => {

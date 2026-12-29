@@ -58,7 +58,7 @@ export function QuickConnectPopover({
   const [sourcePortId, setSourcePortId] = useState("");
   const [targetPortId, setTargetPortId] = useState("");
 
-  const { source, target, connectionsUnknown } = usePortAvailability(sourceDeviceId, targetDeviceId);
+  const { source, target, portsUnknown } = usePortAvailability(sourceDeviceId, targetDeviceId);
 
   const sourcePort = source.ports.find((p) => p.id === sourcePortId);
   const targetPort = target.ports.find((p) => p.id === targetPortId);
@@ -80,7 +80,7 @@ export function QuickConnectPopover({
   // flight, the whole popover is inert. A port that no longer takes a line, or
   // left the list, since it was picked has no free visual.
   const canConnect =
-    !connectionsUnknown && sourceVisual?.status === "free" && targetVisual?.status === "free";
+    !portsUnknown && sourceVisual?.status === "free" && targetVisual?.status === "free";
 
   const handleConfirm = () => {
     onConfirm({
@@ -108,7 +108,7 @@ export function QuickConnectPopover({
           visuals={visuals.source}
           value={sourcePortId}
           onChange={setSourcePortId}
-          disabled={connectionsUnknown}
+          disabled={portsUnknown}
         />
         <PortSelect
           label="Target port"
@@ -117,7 +117,7 @@ export function QuickConnectPopover({
           visuals={visuals.target}
           value={targetPortId}
           onChange={setTargetPortId}
-          disabled={connectionsUnknown}
+          disabled={portsUnknown}
         />
 
         <div className="flex justify-between items-center pt-2">

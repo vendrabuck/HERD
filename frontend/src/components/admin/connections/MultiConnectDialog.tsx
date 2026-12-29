@@ -2,7 +2,7 @@ import { useCallback, useMemo, useState } from "react";
 import { Trash2 } from "lucide-react";
 import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
-import { BULK_CONNECTION_LIMIT, useDeviceConnections } from "@/api/connections";
+import { BULK_CONNECTION_LIMIT } from "@/api/connections";
 import { usePortAvailability } from "@/components/topology-editor/wiring/usePortAvailability";
 import type { Side } from "@/components/topology-editor/wiring/PortColumn";
 import { PortName } from "@/components/topology-editor/wiring/PortName";
@@ -23,7 +23,6 @@ import { genId } from "@/lib/id";
 import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import type {
   BulkConnectionResult,
-  Connection,
   ConnectionCreate,
 } from "@/types/connection.types";
 import type { Port } from "@/types/port.types";
@@ -37,10 +36,8 @@ export interface MultiConnectDialogProps {
   onCancel: () => void;
 }
 
-// Module-level stable references: a fresh `[]` or `new Set()` evaluated per
-// render would give every memo below a new value on every render. Every "no
-// data yet" case must resolve to the SAME object reference.
-const NO_CONNECTIONS: Connection[] = [];
+// A stable reference: a fresh Set per render would give the memo below a new value
+// on every render.
 const NO_PAIR_KEYS: ReadonlySet<string> = new Set<string>();
 
 // Plain pixel colors, no layer vocabulary: a registered cable carries a
@@ -76,11 +73,6 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
   const availability = usePortAvailability(deviceA?.id ?? "", deviceB?.id ?? "");
   const { source, target } = availability;
 
-  // Same query key as usePortAvailability's own A-side call, so this is a
-  // cache read, not a second request. usePortAvailability reduces connections
-  // to cabled port NAMES; duplicate detection needs the raw pairs.
-  const { data: deviceAConnections } = useDeviceConnections(deviceA?.id);
-
   const [summary, saySummary] = useAnnouncement();
   const [submitting, setSubmitting] = useState(false);
   const [connectionType, setConnectionType] = useState("ethernet");
@@ -88,8 +80,8 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
 
   const existingKeys = useMemo(() => {
     if (!deviceA || !deviceB) return NO_PAIR_KEYS;
-    return existingPairKeys(deviceAConnections ?? NO_CONNECTIONS, deviceA.id, deviceB.id);
-  }, [deviceAConnections, deviceA, deviceB]);
+    return existingPairKeys(source.connections, deviceA.id, deviceB.id);
+  }, [source.connections, deviceA, deviceB]);
 
   const buildLine = useCallback(
     (src: Port, tgt: Port): StagedLine => ({

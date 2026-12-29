@@ -298,13 +298,16 @@ describe("MultiConnectDialog", () => {
 
   it("while connections are loading every path is inert: staging, 1:1, and confirm", () => {
     mockUseDeviceConnections.mockImplementation((deviceId: string | undefined) => {
-      if (deviceId === SOURCE_DEVICE) return { data: EMPTY_CONNECTIONS, isLoading: true };
+      if (deviceId === SOURCE_DEVICE) return { data: undefined, isLoading: true };
       return { data: EMPTY_CONNECTIONS, isLoading: false };
     });
     render(<MultiConnectDialog {...baseProps()} />);
     pickBothDevices();
 
-    connectViaClick("eth1", "0/0/1");
+    expect(screen.getAllByText("Loading ports...")).toHaveLength(1);
+    expect(rowFor("0/0/1")).toHaveAttribute("aria-disabled", "true");
+    clickPort("0/0/1");
+    expect(rowFor("0/0/1")).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByRole("button", { name: "Create connections" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Connect 1:1 in order" })).toBeDisabled();
     expect(screen.queryByText("WIRED")).not.toBeInTheDocument();

@@ -64,7 +64,7 @@ export function ElementAttachDialog({
   onConfirm,
   onCancel,
 }: ElementAttachDialogProps) {
-  const { source, connectionsUnknown } = usePortAvailability(deviceId, deviceId);
+  const { source, portsUnknown } = usePortAvailability(deviceId, deviceId);
   const [selected, setSelected] = useState<Map<string, string>>(new Map());
   const [filter, setFilter] = useState("");
 
@@ -97,19 +97,19 @@ export function ElementAttachDialog({
   // arbitrate, so mousedown toggles directly.
   const handleMouseDown = useCallback(
     (port: Port, _e: React.MouseEvent) => {
-      if (connectionsUnknown) return;
+      if (portsUnknown) return;
       handleToggle(port);
     },
-    [connectionsUnknown, handleToggle],
+    [portsUnknown, handleToggle],
   );
 
   const noopRegisterRowRef = useCallback(() => {}, []);
   const noopScroll = useCallback(() => {}, []);
 
   const handleConfirm = useCallback(() => {
-    if (selected.size === 0 || connectionsUnknown) return;
+    if (selected.size === 0 || portsUnknown) return;
     onConfirm(Array.from(selected, ([portId, portName]) => ({ portId, portName })));
-  }, [selected, connectionsUnknown, onConfirm]);
+  }, [selected, portsUnknown, onConfirm]);
 
   const side: Side = "source";
 
@@ -142,13 +142,14 @@ export function ElementAttachDialog({
             totalCount={source.ports.length}
             isLoading={source.isLoading}
             loadError={source.loadError}
+            refreshError={source.refreshError}
             visuals={visuals}
             cabledCount={source.cabled.size}
             filter={filter}
             onFilterChange={setFilter}
             armedPortId={null}
             highlightFree={false}
-            interactionDisabled={connectionsUnknown}
+            interactionDisabled={portsUnknown}
             onPortMouseDown={handleMouseDown}
             onPortActivate={handleToggle}
             registerRowRef={noopRegisterRowRef}
@@ -180,7 +181,7 @@ export function ElementAttachDialog({
             variant="primary"
             size="sm"
             onClick={handleConfirm}
-            disabled={selected.size === 0 || connectionsUnknown}
+            disabled={selected.size === 0 || portsUnknown}
           >
             {confirmLabel}
           </Button>

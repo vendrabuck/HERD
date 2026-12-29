@@ -6,8 +6,9 @@ import { cn } from "@/lib/cn";
 import type { Port } from "@/types/port.types";
 import type { TopologyType } from "@/types/device.types";
 import { LAYER_STYLES } from "../edges/layerStyles";
-import { LoadError } from "@/components/ui/LoadError";
 import { STATUS_WORDS, type VisualsById } from "./portRule";
+import { LoadError } from "@/components/ui/LoadError";
+import { RefreshFailedNotice } from "./RefreshFailedNotice";
 import type { PortSideLoadError } from "./usePortAvailability";
 
 export type Side = "source" | "target";
@@ -167,6 +168,8 @@ export interface PortColumnProps {
   // Issue #1320: set when this side's ports or connections failed to load;
   // the column then shows the failure with Retry instead of its ports.
   loadError?: PortSideLoadError | null;
+  // Set when the ports or connections shown are an earlier answer's.
+  refreshError?: PortSideLoadError | null;
   visuals: VisualsById;
   cabledCount: number;
   filter: string;
@@ -194,6 +197,7 @@ function PortColumnImpl({
   totalCount,
   isLoading,
   loadError = null,
+  refreshError = null,
   visuals,
   cabledCount,
   filter,
@@ -255,9 +259,10 @@ function PortColumnImpl({
           />
         </div>
         <span className="text-[11px] text-gray-500">
-          {totalCount} port{totalCount === 1 ? "" : "s"}, {cabledCount} cabled
+          {!loadError && !isLoading && `${totalCount} port${totalCount === 1 ? "" : "s"}, ${cabledCount} cabled`}
         </span>
       </div>
+      {refreshError && !loadError && <RefreshFailedNotice failure={refreshError} />}
       <div className="flex-1 min-h-0 overflow-hidden">
         {loadError ? (
           <LoadError

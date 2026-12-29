@@ -2,6 +2,7 @@ import { useId } from "react";
 import { LoadError } from "@/components/ui/LoadError";
 import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
 import { STATUS_WORDS, type VisualsById } from "./portRule";
+import { RefreshFailedNotice } from "./RefreshFailedNotice";
 import type { PortSideData } from "./usePortAvailability";
 
 interface PortSelectProps {
@@ -74,6 +75,7 @@ export function PortSelect({ label, deviceName, data, visuals, value, onChange, 
       <label htmlFor={id} className="block text-sm font-medium text-gray-700 mb-1">
         {label} (<bdi className={BREAK_ANYWHERE_CLASS}>{containedText(deviceName)}</bdi>)
       </label>
+      {data.refreshError && !data.loadError && <RefreshFailedNotice failure={data.refreshError} />}
       {renderField()}
       {picked && !picked.cabled && (
         <p className="text-xs text-red-500 mt-1">This port has no physical cable connected</p>

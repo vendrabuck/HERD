@@ -140,16 +140,15 @@ describe("QuickConnectPopover - cabling semantics", () => {
     expect(connect.disabled).toBe(false);
   });
 
-  it("while connections are loading, both selects are disabled and Connect stays disabled", () => {
+  it("while connections are loading, neither side can be picked and Connect stays disabled", () => {
     mockUseDeviceConnections.mockImplementation((deviceId: string) => {
-      if (deviceId === SOURCE_DEVICE) return { data: [], isLoading: true };
+      if (deviceId === SOURCE_DEVICE) return { data: undefined, isLoading: true };
       return { data: [], isLoading: false };
     });
     render(<QuickConnectPopover {...baseProps()} />);
-    const [sourceSelect, targetSelect] = screen.getAllByRole("combobox", { hidden: true });
-    expect(sourceSelect).toBeDisabled();
+    expect(screen.getByText("Loading ports...")).toBeInTheDocument();
+    const targetSelect = screen.getByRole("combobox", { hidden: true });
     expect(targetSelect).toBeDisabled();
-    fireEvent.change(sourceSelect, { target: { value: "sp1" } });
     fireEvent.change(targetSelect, { target: { value: "tp1" } });
     expect(screen.getByRole("button", { name: "Connect" })).toBeDisabled();
   });

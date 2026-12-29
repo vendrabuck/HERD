@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { usePorts } from "@/api/ports";
 import { useDeviceConnections } from "@/api/connections";
 import { computeBackboneNames, computeCabledNames } from "./portAvailability";
-import { loadState, noEntries } from "@/lib/loadState";
+import { loadState, noEntries, refreshFailed, type LoadState } from "@/lib/loadState";
 import type { Port } from "@/types/port.types";
 import type { Connection } from "@/types/connection.types";
 
@@ -36,7 +36,11 @@ export interface PortSideData {
   // The device whose ports these are; "" while none is chosen.
   deviceId: string;
   ports: Port[];
+  // The ports or the connections are still being read, a read that waits for the
+  // network included: no port is shown before what is known of it can be.
   isLoading: boolean;
+  // The device's connections as cabling answered them.
+  connections: Connection[];
   // Port names with a registered physical connection (see portAvailability).
   cabled: Set<string>;
   // Port names that end a shared connection (ADR 0019 BB-PROT-6): shown as
@@ -45,79 +49,103 @@ export interface PortSideData {
   // Set when this side's ports or its connections failed to load (the ports
   // failure wins when both did); null otherwise.
   loadError: PortSideLoadError | null;
+  // Set when what is shown is an earlier answer and the last read of it failed.
+  refreshError: PortSideLoadError | null;
 }
 
 export interface PortAvailabilityResult {
   source: PortSideData;
   target: PortSideData;
-  // True while either side's physical cabling is not known: its fetch is in
-  // flight, or it failed with nothing loaded (issue #1320). Availability must
-  // never be computed against a connections list that is empty only because
-  // it never arrived (issue #517 review item 6), so callers gate interaction
-  // on this.
-  connectionsUnknown: boolean;
+  // True while the ports of a chosen device, or its connections, are not known:
+  // the read is in flight or waits for the network, or it failed with nothing
+  // loaded (issue #1320). Neither a list that never arrived nor a status worked
+  // out from one may be acted on (issue #517 review item 6), so nothing is picked
+  // or confirmed while this is true.
+  portsUnknown: boolean;
 }
 
 /** The slice of a TanStack Query result this hook reads. */
 interface SideQuery<T> {
   data: T | undefined;
-  isLoading: boolean;
   isError: boolean;
   isFetching: boolean;
   error: unknown;
   refetch: () => unknown;
 }
 
-/** True when the query failed and holds nothing (loadState's `error`). */
-function failed<T>(query: SideQuery<T[]>): boolean {
-  return loadState(query, noEntries) === "error";
+/** One of a side's two reads: its query, and what it holds that the picker can use. */
+interface SideRead<T> {
+  what: string;
+  query: SideQuery<T[]>;
+  state: LoadState;
+  list: T[];
+  refreshFailed: boolean;
 }
 
+/** `none` is the one empty list handed out while there is no usable answer. */
+function sideRead<T>(what: string, query: SideQuery<T[]>, none: T[], isEntry: (entry: T) => boolean): SideRead<T> {
+  const isValid = (list: T[]) => list.every(isEntry);
+  const state = loadState(query, noEntries, isValid);
+  return {
+    what,
+    query,
+    state,
+    list: state === "loaded" ? (query.data ?? none) : none,
+    refreshFailed: refreshFailed(query, noEntries, isValid),
+  };
+}
+
+const isText = (value: unknown) => typeof value === "string";
+const isPort = (port: Port) => isText(port.id) && isText(port.name);
+const isCable = (c: Connection) =>
+  [c.device_a_id, c.port_a, c.device_b_id, c.port_b].every(isText);
+
 /**
- * The side's load error, memoized on the fields it reads so the side object
- * (and every memo chain downstream of it) stays referentially stable while
- * nothing about the failure changes.
+ * How a read failed and the way to try it again, memoized on the fields it reads so
+ * the side object (and every memo chain downstream of it) stays referentially
+ * stable while nothing about the failure changes.
  */
-function useSideLoadError(
-  ports: SideQuery<Port[]>,
-  connections: SideQuery<Connection[]>,
-): PortSideLoadError | null {
-  const portsFailed = failed(ports);
-  const connectionsFailed = failed(connections);
-  const portsError = ports.error;
-  const portsFetching = ports.isFetching;
-  const portsRefetch = ports.refetch;
-  const connectionsError = connections.error;
-  const connectionsFetching = connections.isFetching;
-  const connectionsRefetch = connections.refetch;
-  return useMemo(() => {
-    if (portsFailed) {
-      return {
-        what: "this device's ports",
-        error: portsError,
-        retry: () => void portsRefetch(),
-        retrying: portsFetching,
-      };
-    }
-    if (connectionsFailed) {
-      return {
-        what: "this device's connections",
-        error: connectionsError,
-        retry: () => void connectionsRefetch(),
-        retrying: connectionsFetching,
-      };
-    }
-    return null;
-  }, [
-    portsFailed,
-    portsError,
-    portsFetching,
-    portsRefetch,
-    connectionsFailed,
-    connectionsError,
-    connectionsFetching,
-    connectionsRefetch,
-  ]);
+function useSideFailure(failed: SideRead<Port> | SideRead<Connection> | undefined): PortSideLoadError | null {
+  const what = failed?.what;
+  const { error, isFetching: retrying = false, refetch } = failed?.query ?? {};
+  return useMemo(
+    () => (what && refetch ? { what, error, retrying, retry: () => void refetch() } : null),
+    [what, error, retrying, refetch],
+  );
+}
+
+/** Everything the picker knows of one device's ports. */
+function usePortSide(deviceId: string): { side: PortSideData; unknown: boolean } {
+  const portsRead = sideRead("this device's ports", usePorts(deviceId), NO_PORTS, isPort);
+  const connectionsRead = sideRead(
+    "this device's connections",
+    useDeviceConnections(deviceId),
+    NO_CONNECTIONS,
+    isCable,
+  );
+  // The ports' failure is the one shown when both failed.
+  const reads = [portsRead, connectionsRead];
+  const loadError = useSideFailure(reads.find((r) => r.state === "error"));
+  const refreshError = useSideFailure(reads.find((r) => r.refreshFailed));
+  const unread = (r: (typeof reads)[number]) => r.state === "loading" || r.state === "error";
+  const { list: ports } = portsRead;
+  const { list: connections } = connectionsRead;
+  // No device chosen is nothing to wait for, though its queries never load.
+  const isLoading = deviceId !== "" && reads.some((r) => r.state === "loading");
+  const side = useMemo(
+    () => ({
+      deviceId,
+      ports,
+      isLoading,
+      connections,
+      cabled: computeCabledNames(connections, deviceId),
+      backbone: computeBackboneNames(connections, deviceId),
+      loadError,
+      refreshError,
+    }),
+    [deviceId, ports, isLoading, connections, loadError, refreshError],
+  );
+  return { side, unknown: deviceId !== "" && reads.some(unread) };
 }
 
 /**
@@ -138,68 +166,8 @@ export function usePortAvailability(
   sourceDeviceId: string,
   targetDeviceId: string,
 ): PortAvailabilityResult {
-  const sourcePortsQuery = usePorts(sourceDeviceId);
-  const targetPortsQuery = usePorts(targetDeviceId);
-  const sourceConnsQuery = useDeviceConnections(sourceDeviceId);
-  const targetConnsQuery = useDeviceConnections(targetDeviceId);
-  const { data: sourcePorts, isLoading: sourceLoading } = sourcePortsQuery;
-  const { data: targetPorts, isLoading: targetLoading } = targetPortsQuery;
-  const { data: sourceConns, isLoading: sourceConnsLoading } = sourceConnsQuery;
-  const { data: targetConns, isLoading: targetConnsLoading } = targetConnsQuery;
-
-  const sourceCabled = useMemo(
-    () => computeCabledNames(sourceConns ?? NO_CONNECTIONS, sourceDeviceId),
-    [sourceConns, sourceDeviceId],
-  );
-  const targetCabled = useMemo(
-    () => computeCabledNames(targetConns ?? NO_CONNECTIONS, targetDeviceId),
-    [targetConns, targetDeviceId],
-  );
-
-  const sourceBackbone = useMemo(
-    () => computeBackboneNames(sourceConns ?? NO_CONNECTIONS, sourceDeviceId),
-    [sourceConns, sourceDeviceId],
-  );
-  const targetBackbone = useMemo(
-    () => computeBackboneNames(targetConns ?? NO_CONNECTIONS, targetDeviceId),
-    [targetConns, targetDeviceId],
-  );
-
-  const sourceLoadError = useSideLoadError(sourcePortsQuery, sourceConnsQuery);
-  const targetLoadError = useSideLoadError(targetPortsQuery, targetConnsQuery);
-
-  const source: PortSideData = useMemo(
-    () => ({
-      deviceId: sourceDeviceId,
-      ports: sourcePorts ?? NO_PORTS,
-      isLoading: sourceLoading,
-      cabled: sourceCabled,
-      backbone: sourceBackbone,
-      loadError: sourceLoadError,
-    }),
-    [sourceDeviceId, sourcePorts, sourceLoading, sourceCabled, sourceBackbone, sourceLoadError],
-  );
-  const target: PortSideData = useMemo(
-    () => ({
-      deviceId: targetDeviceId,
-      ports: targetPorts ?? NO_PORTS,
-      isLoading: targetLoading,
-      cabled: targetCabled,
-      backbone: targetBackbone,
-      loadError: targetLoadError,
-    }),
-    [targetDeviceId, targetPorts, targetLoading, targetCabled, targetBackbone, targetLoadError],
-  );
-  // A side whose connections failed reads as unknown, never as "nothing
-  // cabled": every port would otherwise show, and act, as free to cable.
-  const connectionsUnknown =
-    sourceConnsLoading ||
-    targetConnsLoading ||
-    failed(sourceConnsQuery) ||
-    failed(targetConnsQuery);
-
-  return useMemo(
-    () => ({ source, target, connectionsUnknown }),
-    [source, target, connectionsUnknown],
-  );
+  const { side: source, unknown: sourceUnknown } = usePortSide(sourceDeviceId);
+  const { side: target, unknown: targetUnknown } = usePortSide(targetDeviceId);
+  const portsUnknown = sourceUnknown || targetUnknown;
+  return useMemo(() => ({ source, target, portsUnknown }), [source, target, portsUnknown]);
 }

@@ -243,13 +243,15 @@ describe("WiringDialog", () => {
 
   it("while connections are loading, ports are inert, 1:1 is disabled, and confirm stays disabled", () => {
     mockUseDeviceConnections.mockImplementation((deviceId: string) => {
-      if (deviceId === SOURCE_DEVICE) return { data: EMPTY_CONNECTIONS, isLoading: true };
+      if (deviceId === SOURCE_DEVICE) return { data: undefined, isLoading: true };
       if (deviceId === TARGET_DEVICE) return { data: EMPTY_CONNECTIONS, isLoading: false };
       return { data: EMPTY_CONNECTIONS, isLoading: false };
     });
     render(<WiringDialog {...baseProps()} />);
-    clickPort("eth1");
+    expect(screen.getAllByText("Loading ports...")).toHaveLength(1);
+    expect(rowFor("0/0/1")).toHaveAttribute("aria-disabled", "true");
     clickPort("0/0/1");
+    expect(rowFor("0/0/1")).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByRole("button", { name: "Add connections" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Connect 1:1 in order" })).toBeDisabled();
     expect(screen.queryByText("WIRED")).not.toBeInTheDocument();

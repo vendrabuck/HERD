@@ -122,7 +122,7 @@ export function usePortPicker<Line extends PickedLine>({
 }: PortPickerOptions<Line>) {
   const picked = usePickedLines<Line>(busy);
   const { lines, setLines } = picked;
-  const disabled = busy || availability.connectionsUnknown;
+  const disabled = busy || availability.portsUnknown;
   const { source, target } = availability;
   const deviceIds = useMemo(
     () => ({ source: source.deviceId, target: target.deviceId }),

@@ -21,9 +21,11 @@ function sideOf(names: string[], over: Partial<PortSideData> = {}): PortSideData
     deviceId: "d1",
     ports: named(...names),
     isLoading: false,
+    connections: [],
     cabled: new Set(),
     backbone: new Set(),
     loadError: null,
+    refreshError: null,
     ...over,
   };
 }

@@ -95,8 +95,10 @@ export function ConnectionsPage() {
   // Port fetching for selected devices
   const portsAQuery = usePorts(deviceAId || undefined);
   const portsBQuery = usePorts(deviceBId || undefined);
-  const portsA = portsAQuery.data ?? [];
-  const portsB = portsBQuery.data ?? [];
+  const portsStateA = loadState(portsAQuery, noEntries);
+  const portsStateB = loadState(portsBQuery, noEntries);
+  const portsA = portsStateA === "loaded" ? (portsAQuery.data ?? []) : [];
+  const portsB = portsStateB === "loaded" ? (portsBQuery.data ?? []) : [];
 
   const handleCreate = async () => {
     if (!deviceAId) {
@@ -459,7 +461,7 @@ export function ConnectionsPage() {
                 <option key={p.id} value={p.name}>{p.name}</option>
               ))}
             </select>
-            {deviceAId && loadState(portsAQuery, noEntries) === "error" && (
+            {deviceAId && portsStateA === "error" && (
               <LoadError
                 what="this device's ports"
                 error={portsAQuery.error}
@@ -468,7 +470,7 @@ export function ConnectionsPage() {
                 className="mt-2"
               />
             )}
-            {deviceAId && loadState(portsAQuery, noEntries) === "empty" && (
+            {deviceAId && portsStateA === "empty" && (
               <p className="text-xs text-gray-400 mt-1">No ports configured on this device</p>
             )}
           </div>
@@ -523,7 +525,7 @@ export function ConnectionsPage() {
                 <option key={p.id} value={p.name}>{p.name}</option>
               ))}
             </select>
-            {deviceBId && loadState(portsBQuery, noEntries) === "error" && (
+            {deviceBId && portsStateB === "error" && (
               <LoadError
                 what="this device's ports"
                 error={portsBQuery.error}
@@ -532,7 +534,7 @@ export function ConnectionsPage() {
                 className="mt-2"
               />
             )}
-            {deviceBId && loadState(portsBQuery, noEntries) === "empty" && (
+            {deviceBId && portsStateB === "empty" && (
               <p className="text-xs text-gray-400 mt-1">No ports configured on this device</p>
             )}
           </div>
