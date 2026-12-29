@@ -17,9 +17,10 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from app.config import settings
 from app.database import Base
+from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services import vlan_service
-from app.services.l2_join_numbers import SAVE_ALLOCATION_REFUSED_ACTION
+from app.services.l2_join_numbers import SAVE_ALLOCATION_REFUSED_ACTION, record_refused_join
 from app.services.l2_membership_service import (
     JOIN_LOST_ALLOCATION_RELEASED,
     JOIN_MOVED_PENDING_REMOVAL,
@@ -29,6 +30,7 @@ from app.services.l2_membership_service import (
 from app.services.nats_consumer import WIRING_UNRESOLVABLE_REASON
 from app.services.vlan_service import VlanAllocationContended
 from app.services.wiring.upstream import TransientUpstreamError
+from app.services.wiring_claim import WiringRowClaims
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -340,6 +342,26 @@ async def test_a_tick_that_wrote_the_row_after_the_refusal_is_not_overwritten(st
     assert await stage.written(row) == left[0]
     assert await stage.rows_of_port(stage.a, *port) == [row]
     assert left[0][0] == ("ACTIVE" if tick == "joins" else "FAILED")
+
+
+@pytest.mark.parametrize(
+    "change", [{"attempts": 3}, {"last_error": "other"}, {"vlan_assignment_id": uuid.uuid4()}]
+)
+async def test_a_refusal_is_recorded_only_on_the_row_as_read(stage, change):
+    """Any one of the three tells a newer outcome: a second refusal differs from the first
+    in the attempts alone."""
+    row = await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE", last_error=REASON)
+    read = await stage.get(row)
+    async with stage.sessions() as s:
+        await s.execute(update(L2PortAssignment).where(L2PortAssignment.id == row).values(**change))
+        await s.commit()
+    before = await stage.written(row)
+    args = (stage.factory(), stage.a, stage.s1, P1, REASON)
+    kwargs = {"claims": WiringRowClaims(), "action": "test"}
+    await record_refused_join(*args, read=read, **kwargs)
+    assert await stage.written(row) == before
+    await record_refused_join(*args, read=await stage.get(row), **kwargs)
+    assert (await stage.written(row))[2:4] == (before[2] + 1, REASON)
 
 
 # --- what still ends the pass ---

@@ -131,6 +131,22 @@ async def test_every_refused_join_of_a_batch_is_recorded_once(stage):
     assert (await stage.get(owed)).status == "RELEASED"
 
 
+async def test_two_pending_joins_of_one_port_each_record_their_own_refusal(stage):
+    """One names no allocation, the other one that is released: each row counts one attempt."""
+    await stage.seed_refused_join()
+    va = await stage.allocation(stage.a, 200, stage.s2)
+    async with stage.sessions() as s:
+        await s.execute(
+            update(VlanAssignment).where(VlanAssignment.id == va).values(status="RELEASED")
+        )
+        await s.commit()
+    other = await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE", va, age=1)
+    await stage.tick((stage.s1, P1))
+    assert await stage.written(stage.refused) == REFUSED
+    assert await stage.written(other) == (*REFUSED[:-1], va)
+    assert stage.drives == []
+
+
 async def test_an_allocation_lost_to_concurrent_writers_is_contained_the_same_way(stage):
     await stage.seed_batch()
 

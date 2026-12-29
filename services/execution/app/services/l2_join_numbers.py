@@ -161,21 +161,16 @@ async def record_refused_join(
 
 
 async def _is_as_read(db, read: L2PortAssignment) -> bool:
-    """Whether no writer recorded anything on the pending join since the pass read it."""
+    """Whether no writer recorded anything on the pending join since the pass read it. (One
+    that turned its direction refuses the write itself, `direction_admits`.)"""
     now = await db.execute(
         select(
-            L2PortAssignment.intended,
             L2PortAssignment.attempts,
             L2PortAssignment.last_error,
             L2PortAssignment.vlan_assignment_id,
         ).where(L2PortAssignment.id == read.id)
     )
-    return now.first() == (
-        read.intended,
-        read.attempts,
-        read.last_error,
-        read.vlan_assignment_id,
-    )
+    return now.first() == (read.attempts, read.last_error, read.vlan_assignment_id)
 
 
 async def drivable_joins(
