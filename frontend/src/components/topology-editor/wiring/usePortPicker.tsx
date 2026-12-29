@@ -1,25 +1,47 @@
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 import type { Port } from "@/types/port.types";
+import type { EdgeLayerType } from "@/types/topology.types";
 import type { Side } from "./PortColumn";
 import { PortName } from "./PortName";
 import { portRefusal, type VisualsById } from "./portRule";
 import type { PortAvailabilityResult } from "./usePortAvailability";
 import { filterPorts } from "./filterPorts";
 import { useBySide } from "./bySide";
+import type { LineEnds } from "./useLineGeometry";
 import { usePortPress, type DropRow, type PortSelection } from "./usePortPress";
 
-export interface PortPickerOptions {
+/** A line between two ports, not yet confirmed. What else it holds is the dialog's. */
+export interface PickedLine extends LineEnds {
+  sourcePortName: string;
+  targetPortName: string;
+  layer?: EdgeLayerType;
+}
+
+export interface PortPickerOptions<Line extends PickedLine> {
   availability: PortAvailabilityResult;
   /** What each port row shows. A port whose status is not `free` takes no line. */
-  visuals: Record<Side, VisualsById>;
+  visualsOf: (lines: Line[]) => Record<Side, VisualsById>;
   /** While true no port can be picked and no drop counts. */
   disabled: boolean;
-  /** Adds a line between the two ports, or returns why it refuses the pair. */
-  addLine: (source: Port, target: Port) => string | null;
+  newLine: (source: Port, target: Port) => Line;
+  /** Why no line may join the two ports, or null. */
+  pairRefusal: (source: Port, target: Port) => string | null;
 }
 
 function isFree(visuals: VisualsById, port: Port): boolean {
   return visuals.get(port.id)?.status === "free";
+}
+
+/** The lines drawn so far, the one whose control is open, and whether they are listed. */
+function usePickedLines<Line extends PickedLine>() {
+  const [lines, setLines] = useState<Line[]>([]);
+  const [selectedLineId, selectLine] = useState<string | null>(null);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const removeLine = useCallback((lineId: string) => {
+    setLines((prev) => prev.filter((l) => l.id !== lineId));
+    selectLine((current) => (current === lineId ? null : current));
+  }, []);
+  return { lines, setLines, selectedLineId, selectLine, reviewOpen, setReviewOpen, removeLine };
 }
 
 /** The port lists as the user sees them: a filter per side and what it leaves. */
@@ -61,13 +83,22 @@ function usePortLists(
 
 /**
  * The state of a two-column port picker, shared by the topology editor's wiring
- * dialog and the admin multi-connection dialog: the filters, the port armed by a
- * click, the drag in progress, and the message about the last action. A line is
- * asked for through `addLine` by two clicks (or Enter or Space on two rows) or by
- * a drag from a port to a free port on the other side; the lines themselves, and
- * which ports they use, belong to the dialog. `PortPicker` renders it.
+ * dialog and the admin multi-connection dialog: the lines drawn, the filters, the
+ * port armed by a click, the drag in progress, and the message about the last
+ * action. A line is drawn by two clicks (or Enter or Space on two rows) or by a
+ * drag from a port to a free port on the other side. What a line is belongs to the
+ * dialog. `PortPicker` renders it.
  */
-export function usePortPicker({ availability, visuals, disabled, addLine }: PortPickerOptions) {
+export function usePortPicker<Line extends PickedLine>({
+  availability,
+  visualsOf,
+  disabled,
+  newLine,
+  pairRefusal,
+}: PortPickerOptions<Line>) {
+  const picked = usePickedLines<Line>();
+  const { lines, setLines } = picked;
+  const visuals = useMemo(() => visualsOf(lines), [visualsOf, lines]);
   const lists = usePortLists(availability.source.ports, availability.target.ports, visuals);
   const [armed, setArmed] = useState<PortSelection | null>(null);
   // A message naming a port holds the name in its own <bdi> (issue #1854).
@@ -83,9 +114,16 @@ export function usePortPicker({ availability, visuals, disabled, addLine }: Port
   }, []);
 
   const complete = useCallback(
-    (a: PortSelection, b: PortSelection) =>
-      disarm(a.side === "source" ? addLine(a.port, b.port) : addLine(b.port, a.port)),
-    [addLine, disarm],
+    (a: PortSelection, b: PortSelection) => {
+      const [source, target] = a.side === "source" ? [a.port, b.port] : [b.port, a.port];
+      const refusal = pairRefusal(source, target);
+      if (!refusal) {
+        const line = newLine(source, target);
+        setLines((prev) => [...prev, line]);
+      }
+      disarm(refusal);
+    },
+    [pairRefusal, newLine, setLines, disarm],
   );
 
   // The one way a port is picked, by a click and by the keyboard.
@@ -137,6 +175,7 @@ export function usePortPicker({ availability, visuals, disabled, addLine }: Port
 
   return {
     ...lists,
+    ...picked,
     availability,
     visuals,
     disabled,
@@ -150,4 +189,4 @@ export function usePortPicker({ availability, visuals, disabled, addLine }: Port
   };
 }
 
-export type PortPickerState = ReturnType<typeof usePortPicker>;
+export type PortPickerState<Line extends PickedLine> = ReturnType<typeof usePortPicker<Line>>;

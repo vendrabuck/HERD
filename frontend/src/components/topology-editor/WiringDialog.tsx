@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useState } from "react";
 import { Trash2 } from "lucide-react";
 import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
@@ -63,26 +63,7 @@ const LAYER_TOOLTIP =
   "membership and L3 routes from the resolved path, so this selection does not change what is " +
   "configured.";
 
-// Shared by addLine and the "Connect 1:1 in order" loop: both build the exact
-// same SessionConnection shape from a source port, a target port, and the
-// session's current default layer.
-function buildSessionConnection(
-  src: Port,
-  tgt: Port,
-  layer: EdgeLayerType,
-  sourceCabled: Set<string>,
-  targetCabled: Set<string>,
-): SessionConnection {
-  return {
-    id: genId(),
-    sourcePortId: src.id,
-    sourcePortName: src.name,
-    targetPortId: tgt.id,
-    targetPortName: tgt.name,
-    layer,
-    portsCabled: sourceCabled.has(src.name) && targetCabled.has(tgt.name),
-  };
-}
+const NO_REFUSAL = () => null;
 
 export function WiringDialog({
   open,
@@ -101,50 +82,57 @@ export function WiringDialog({
   const availability = usePortAvailability(sourceDeviceId, targetDeviceId);
   const { source, target, connectionsUnknown } = availability;
 
-  const [sessionConnections, setSessionConnections] = useState<SessionConnection[]>([]);
   const [newLineLayer, setNewLineLayer] = useState<EdgeLayerType>(defaultLayer);
-  const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
-  const [reviewOpen, setReviewOpen] = useState(false);
 
-  const visuals = useMemo(() => {
-    const rule = { refusesBackbone: true };
-    const taken = (portIdOf: (c: SessionConnection) => string, deviceId: string) =>
-      new Map(sessionConnections.map((c) => [portKey(deviceId, portIdOf(c)), c.layer]));
-    return {
-      source: portVisuals(source, {
-        ...rule,
-        taken: taken((c) => c.sourcePortId, source.deviceId),
-        canvasWired: existingWiredSourcePortIds,
-      }),
-      target: portVisuals(target, {
-        ...rule,
-        taken: taken((c) => c.targetPortId, target.deviceId),
-        canvasWired: existingWiredTargetPortIds,
-      }),
-    };
-  }, [source, target, sessionConnections, existingWiredSourcePortIds, existingWiredTargetPortIds]);
-
-  const addLine = useCallback(
-    (src: Port, tgt: Port) => {
-      const conn = buildSessionConnection(src, tgt, newLineLayer, source.cabled, target.cabled);
-      setSessionConnections((prev) => [...prev, conn]);
-      return null;
+  const visualsOf = useCallback(
+    (lines: SessionConnection[]) => {
+      const taken = (portIdOf: (c: SessionConnection) => string, deviceId: string) =>
+        new Map(lines.map((c) => [portKey(deviceId, portIdOf(c)), c.layer]));
+      return {
+        source: portVisuals(source, {
+          taken: taken((c) => c.sourcePortId, source.deviceId),
+          canvasWired: existingWiredSourcePortIds,
+          refusesBackbone: true,
+        }),
+        target: portVisuals(target, {
+          taken: taken((c) => c.targetPortId, target.deviceId),
+          canvasWired: existingWiredTargetPortIds,
+          refusesBackbone: true,
+        }),
+      };
     },
+    [source, target, existingWiredSourcePortIds, existingWiredTargetPortIds],
+  );
+
+  const newLine = useCallback(
+    (src: Port, tgt: Port): SessionConnection => ({
+      id: genId(),
+      sourcePortId: src.id,
+      sourcePortName: src.name,
+      targetPortId: tgt.id,
+      targetPortName: tgt.name,
+      layer: newLineLayer,
+      portsCabled: source.cabled.has(src.name) && target.cabled.has(tgt.name),
+    }),
     [newLineLayer, source.cabled, target.cabled],
   );
 
-  const picker = usePortPicker({ availability, visuals, disabled: connectionsUnknown, addLine });
-  const { armed, dragFrom, freeShown, freeCounts, errorMessage, setErrorMessage, disarm } = picker;
+  const picker = usePortPicker({
+    availability,
+    visualsOf,
+    disabled: connectionsUnknown,
+    newLine,
+    pairRefusal: NO_REFUSAL,
+  });
+  const { lines, setLines, armed, dragFrom, freeShown, setErrorMessage, disarm } = picker;
 
-  const handleLayerChange = useCallback((lineId: string, layer: EdgeLayerType) => {
-    setSessionConnections((prev) => prev.map((c) => (c.id === lineId ? { ...c, layer } : c)));
-    setNewLineLayer(layer);
-  }, []);
-
-  const handleRemoveLine = useCallback((lineId: string) => {
-    setSessionConnections((prev) => prev.filter((c) => c.id !== lineId));
-    setSelectedLineId((current) => (current === lineId ? null : current));
-  }, []);
+  const handleLayerChange = useCallback(
+    (lineId: string, layer: EdgeLayerType) => {
+      setLines((prev) => prev.map((c) => (c.id === lineId ? { ...c, layer } : c)));
+      setNewLineLayer(layer);
+    },
+    [setLines],
+  );
 
   const handleConnectOneToOne = useCallback(() => {
     if (connectionsUnknown) return;
@@ -153,20 +141,17 @@ export function WiringDialog({
       setErrorMessage("No free ports left to pair");
       return;
     }
-    const newConns: SessionConnection[] = [];
-    for (let i = 0; i < n; i++) {
-      newConns.push(buildSessionConnection(freeShown.source[i], freeShown.target[i], newLineLayer, source.cabled, target.cabled));
-    }
-    setSessionConnections((prev) => [...prev, ...newConns]);
+    const added = Array.from({ length: n }, (_, i) => newLine(freeShown.source[i], freeShown.target[i]));
+    setLines((prev) => [...prev, ...added]);
     // Whatever was armed may now be part of the batch above. The "nothing to
     // pair" path leaves it: an error should not drop the user's selection.
     disarm(null);
-  }, [connectionsUnknown, freeShown, source.cabled, target.cabled, newLineLayer, setErrorMessage, disarm]);
+  }, [connectionsUnknown, freeShown, newLine, setLines, setErrorMessage, disarm]);
 
   const handleConfirm = useCallback(() => {
-    if (sessionConnections.length === 0 || connectionsUnknown) return;
-    onConfirm(sessionConnections);
-  }, [sessionConnections, connectionsUnknown, onConfirm]);
+    if (lines.length === 0 || connectionsUnknown) return;
+    onConfirm(lines);
+  }, [lines, connectionsUnknown, onConfirm]);
 
   const hint = dragFrom
     ? "Release on a highlighted port"
@@ -174,15 +159,12 @@ export function WiringDialog({
       ? <><PortName name={armed.port.name} /> selected. Click a target port to connect</>
       : "Drag from a source port to a target port, or click one then the other";
 
-  const confirmLabel = useMemo(() => {
-    if (sessionConnections.length === 0) return "Add connections";
-    // The "(keeps 1 per pair)" caveat (issue #517 review item 4) is gone: issue
-    // #531 made resolve_canvas_wiring honor each staged line's own ports, so
-    // provisioning no longer collapses same-pair lines to one wire.
-    return sessionConnections.length === 1
-      ? "Add 1 connection"
-      : `Add ${sessionConnections.length} connections`;
-  }, [sessionConnections.length]);
+  const confirmLabel =
+    lines.length === 0
+      ? "Add connections"
+      : lines.length === 1
+        ? "Add 1 connection"
+        : `Add ${lines.length} connections`;
 
   return (
     <Modal
@@ -216,13 +198,11 @@ export function WiringDialog({
             </div>
           }
           hint={hint}
-          lines={sessionConnections}
           emptyText="No connections yet"
           lineTestId="wiring-line"
           lineStyle={(c) => LAYER_STYLES[c.layer]}
-          onAreaClick={() => setSelectedLineId(null)}
           renderLineControl={(c) =>
-            selectedLineId === c.id ? (
+            picker.selectedLineId === c.id ? (
               <div className="flex items-center gap-1 bg-white border border-gray-200 rounded-md shadow-xl px-1 py-1">
                 <LayerSegmentedControl
                   value={c.layer}
@@ -234,7 +214,7 @@ export function WiringDialog({
                 <div className="w-px h-4 bg-gray-200 mx-0.5" />
                 <button
                   type="button"
-                  onClick={() => handleRemoveLine(c.id)}
+                  onClick={() => picker.removeLine(c.id)}
                   aria-label={`Delete line ${c.sourcePortName} to ${c.targetPortName}`}
                   className="p-1 rounded text-gray-500 hover:text-red-600 hover:bg-red-50"
                 >
@@ -242,80 +222,48 @@ export function WiringDialog({
                 </button>
               </div>
             ) : (
-              <LayerBadge layer={c.layer} onClick={() => setSelectedLineId(c.id)} testId={`line-pill-${c.id}`} />
+              <LayerBadge layer={c.layer} onClick={() => picker.selectLine(c.id)} testId={`line-pill-${c.id}`} />
             )
           }
-        />
-
-        {reviewOpen && (
-          <div
-            data-testid="review-strip"
-            className="bg-gray-50 border-t border-gray-200 max-h-[168px] overflow-y-auto"
-          >
-            {sessionConnections.map((c) => {
-              // The pre-confirm signal restored (issue #517 review round 3
-              // item 6): pathValid is unresolved pre-confirm (the edge is
-              // not on the canvas yet), so this only ever surfaces the
-              // uncabled case, but that is exactly what the review strip
-              // should show before the user commits.
-              const status = resolveEdgeStroke({ layer: c.layer, portsCabled: c.portsCabled });
-              return (
-                <div
-                  key={c.id}
-                  className="flex items-center gap-2 px-3 py-1 text-xs border-b border-gray-100 last:border-b-0"
-                >
-                  <span className="font-mono">{c.sourcePortName}</span>
-                  <span className="text-gray-400">to</span>
-                  <span className="font-mono">{c.targetPortName}</span>
-                  <LayerBadge layer={c.layer} strokeOverride={status.stroke} />
-                  {status.statusLabel && (
-                    <span className="text-[10px]" style={{ color: status.stroke }}>
-                      {status.statusLabel}
-                    </span>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => handleRemoveLine(c.id)}
-                    aria-label={`Remove ${c.sourcePortName} to ${c.targetPortName}`}
-                    className="ml-auto text-gray-400 hover:text-gray-600"
-                  >
-                    &times;
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        <div className="flex items-center gap-3 px-4 py-3 border-t border-gray-200">
-          <div className="flex-1 min-w-0">
-            <p className="text-xs text-gray-500">
-              Free ports: {freeCounts.source} source, {freeCounts.target} target
-            </p>
+          sideNames={{ source: "source", target: "target" }}
+          reviewMarks={(c) => {
+            // A line drawn here has no resolved path yet, so this only ever says
+            // that a port has no cable, before the line is on the canvas.
+            const status = resolveEdgeStroke({ layer: c.layer, portsCabled: c.portsCabled });
+            return (
+              <>
+                <LayerBadge layer={c.layer} strokeOverride={status.stroke} />
+                {status.statusLabel && (
+                  <span className="text-[10px]" style={{ color: status.stroke }}>
+                    {status.statusLabel}
+                  </span>
+                )}
+              </>
+            );
+          }}
+          notes={
             <p data-testid="layer-annotation-note" className="text-[11px] text-gray-500 mt-0.5">
               Layer is recorded on the canvas per line; provisioning derives L2 and L3 from the
               resolved path.
             </p>
-            {errorMessage && <p className="text-xs text-red-600 mt-0.5">{errorMessage}</p>}
-          </div>
-          <Button variant="ghost" size="sm" onClick={() => setReviewOpen((v) => !v)}>
-            Review ({sessionConnections.length})
-          </Button>
-          <Button variant="outline" size="sm" onClick={handleConnectOneToOne} disabled={connectionsUnknown}>
-            Connect 1:1 in order
-          </Button>
-          <Button variant="secondary" size="sm" onClick={onCancel}>
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={handleConfirm}
-            disabled={sessionConnections.length === 0 || connectionsUnknown}
-          >
-            {confirmLabel}
-          </Button>
-        </div>
+          }
+          onConnectInOrder={handleConnectOneToOne}
+          actions={
+            <>
+              <Button variant="secondary" size="sm" onClick={onCancel}>
+                Cancel
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={handleConfirm}
+                disabled={lines.length === 0 || connectionsUnknown}
+              >
+                {confirmLabel}
+              </Button>
+            </>
+          }
+        />
       </div>
     </Modal>
   );

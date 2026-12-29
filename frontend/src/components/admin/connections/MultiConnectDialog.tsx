@@ -48,6 +48,13 @@ const LINE_STROKE = "#2563eb";
 const LINE_STROKE_DUPLICATE = "#d97706";
 const LINE_STROKE_REJECTED = "#dc2626";
 
+// Only reachable when the same device is picked on both sides; the backend
+// rejects it with this exact wording, so refuse it up front rather than
+// spending a batch row on a guaranteed rejection.
+function pairRefusal(source: Port, target: Port): string | null {
+  return source.id === target.id ? "Cannot connect a port to itself" : null;
+}
+
 function strokeFor(line: StagedLine): string {
   if (line.error) return LINE_STROKE_REJECTED;
   if (line.duplicate) return LINE_STROKE_DUPLICATE;
@@ -80,9 +87,6 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
   // to cabled port NAMES; duplicate detection needs the raw pairs.
   const { data: deviceAConnections } = useDeviceConnections(deviceA?.id);
 
-  const [lines, setLines] = useState<StagedLine[]>([]);
-  const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
-  const [reviewOpen, setReviewOpen] = useState(false);
   const [summary, setSummary] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [connectionType, setConnectionType] = useState("ethernet");
@@ -97,17 +101,19 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
   // one claimed-port set instead of two independent per-side ones. The ONE hard
   // block is a port another staged line uses: cabling state never blocks (warn,
   // never block).
-  const visuals = useMemo(() => {
-    const taken = new Map<string, undefined>();
-    for (const line of lines) {
-      taken.set(portKey(source.deviceId, line.sourcePortId), undefined);
-      taken.set(portKey(target.deviceId, line.targetPortId), undefined);
-    }
-    const blocks = { taken, canvasWired: EMPTY_ID_SET, refusesBackbone: false };
-    return { source: portVisuals(source, blocks), target: portVisuals(target, blocks) };
-  }, [lines, source, target]);
+  const visualsOf = useCallback(
+    (staged: StagedLine[]) => {
+      const taken = new Map<string, undefined>();
+      for (const line of staged) {
+        taken.set(portKey(source.deviceId, line.sourcePortId), undefined);
+        taken.set(portKey(target.deviceId, line.targetPortId), undefined);
+      }
+      const blocks = { taken, canvasWired: EMPTY_ID_SET, refusesBackbone: false };
+      return { source: portVisuals(source, blocks), target: portVisuals(target, blocks) };
+    },
+    [source, target],
+  );
 
-  const duplicateCount = useMemo(() => lines.filter((l) => l.duplicate).length, [lines]);
   const interactionDisabled = connectionsUnknown || submitting;
 
   const buildLine = useCallback(
@@ -125,26 +131,16 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
     [existingKeys, source.cabled, target.cabled],
   );
 
-  const addLine = useCallback(
-    (src: Port, tgt: Port) => {
-      // Only reachable when the same device is picked on both sides; the
-      // backend rejects it with this exact wording, so refuse it up front
-      // rather than spending a batch row on a guaranteed rejection.
-      if (src.id === tgt.id) return "Cannot connect a port to itself";
-      setLines((prev) => [...prev, buildLine(src, tgt)]);
-      return null;
-    },
-    [buildLine],
-  );
-
-  const picker = usePortPicker({ availability, visuals, disabled: interactionDisabled, addLine });
-  const { armed, dragFrom, freeShown, freeCounts, errorMessage, setErrorMessage, disarm, onFilterChange } =
-    picker;
-
-  const handleRemoveLine = useCallback((lineId: string) => {
-    setLines((prev) => prev.filter((l) => l.id !== lineId));
-    setSelectedLineId((current) => (current === lineId ? null : current));
-  }, []);
+  const picker = usePortPicker({
+    availability,
+    visualsOf,
+    disabled: interactionDisabled,
+    newLine: buildLine,
+    pairRefusal,
+  });
+  const { lines, setLines, selectLine, setReviewOpen, armed, dragFrom, freeShown } = picker;
+  const { setErrorMessage, disarm, onFilterChange } = picker;
+  const duplicateCount = useMemo(() => lines.filter((l) => l.duplicate).length, [lines]);
 
   const handleConnectOneToOne = useCallback(() => {
     if (interactionDisabled) return;
@@ -180,7 +176,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
     }
     setLines((prev) => [...prev, ...added]);
     disarm(null);
-  }, [interactionDisabled, deviceA, deviceB, freeShown, buildLine, setErrorMessage, disarm]);
+  }, [interactionDisabled, deviceA, deviceB, freeShown, buildLine, setLines, setErrorMessage, disarm]);
 
   const handleConfirm = useCallback(async () => {
     if (!deviceA || !deviceB || lines.length === 0 || interactionDisabled) return;
@@ -205,26 +201,39 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
       // rejected ones stay with their reason so a retry sends only failures.
       setLines(outcome.remaining);
       setSummary(outcome.summary);
-      setSelectedLineId(null);
+      selectLine(null);
       setReviewOpen(true);
     } catch (err: unknown) {
       setErrorMessage(errorDetail(err, "Failed to create connections"));
     } finally {
       setSubmitting(false);
     }
-  }, [deviceA, deviceB, lines, interactionDisabled, connectionType, notes, onSubmit, onSuccess, setErrorMessage]);
+  }, [
+    deviceA,
+    deviceB,
+    lines,
+    interactionDisabled,
+    connectionType,
+    notes,
+    onSubmit,
+    onSuccess,
+    setLines,
+    selectLine,
+    setReviewOpen,
+    setErrorMessage,
+  ]);
 
   const handleDeviceChange = useCallback(
     (side: Side, device: PickedDevice | null) => {
       if (side === "source") setDeviceA(device);
       else setDeviceB(device);
-      setSelectedLineId(null);
+      selectLine(null);
       setSummary(null);
       onFilterChange[side]("");
       disarm(lines.length > 0 ? "Staged connections were cleared because the device changed" : null);
       setLines([]);
     },
-    [lines.length, onFilterChange, disarm],
+    [lines.length, onFilterChange, setLines, selectLine, disarm],
   );
 
   const selectSourceDevice = useCallback(
@@ -292,23 +301,21 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
           devices={{ source: deviceA, target: deviceB }}
           header={<span className="text-xs font-medium text-gray-600">Staged connections</span>}
           hint={hint}
-          lines={lines}
           emptyText="No connections staged"
           lineTestId="staged-line"
           lineStyle={(line) => ({
             stroke: strokeFor(line),
             strokeDasharray: line.duplicate || line.error ? "4 3" : undefined,
           })}
-          onAreaClick={() => setSelectedLineId(null)}
           renderLineControl={(line) =>
-            selectedLineId === line.id ? (
+            picker.selectedLineId === line.id ? (
               <div className="flex items-center gap-1 bg-white border border-gray-200 rounded-md shadow-xl px-2 py-1">
                 <span className="font-mono text-[11px] text-gray-700">
                   <PortName name={line.sourcePortName} /> to <PortName name={line.targetPortName} />
                 </span>
                 <button
                   type="button"
-                  onClick={() => handleRemoveLine(line.id)}
+                  onClick={() => picker.removeLine(line.id)}
                   aria-label={`Delete line ${line.sourcePortName} to ${line.targetPortName}`}
                   className="p-1 rounded text-gray-500 hover:text-red-600 hover:bg-red-50"
                 >
@@ -320,7 +327,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
                 type="button"
                 data-testid={`line-pill-${line.id}`}
                 aria-label={`Select line ${line.sourcePortName} to ${line.targetPortName}`}
-                onClick={() => setSelectedLineId(line.id)}
+                onClick={() => selectLine(line.id)}
                 className="rounded border bg-white px-1 py-0.5 text-[10px] font-medium leading-none"
                 style={{ borderColor: strokeFor(line), color: strokeFor(line) }}
               >
@@ -337,117 +344,83 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
               </button>
             )
           }
-        />
-
-        {reviewOpen && (
-          <div
-            data-testid="review-strip"
-            className="bg-gray-50 border-t border-gray-200 max-h-[168px] overflow-y-auto"
-          >
-            {lines.length === 0 && (
-              <p className="px-3 py-2 text-xs text-gray-400">No connections staged</p>
-            )}
-            {lines.map((line) => (
-              <div
-                key={line.id}
-                className="flex items-center gap-2 px-3 py-1 text-xs border-b border-gray-100 last:border-b-0"
-              >
-                <span className="font-mono">{line.sourcePortName}</span>
-                <span className="text-gray-400">to</span>
-                <span className="font-mono">{line.targetPortName}</span>
-                {line.duplicate && (
-                  <span className="text-[10px] uppercase text-amber-700">duplicate</span>
-                )}
-                {line.error && <span className="text-[11px] text-red-600">{line.error}</span>}
-                <button
-                  type="button"
-                  onClick={() => handleRemoveLine(line.id)}
-                  aria-label={`Remove ${line.sourcePortName} to ${line.targetPortName}`}
-                  className="ml-auto text-gray-400 hover:text-gray-600"
+          sideNames={{ source: "on A", target: "on B" }}
+          reviewMarks={(line) => (
+            <>
+              {line.duplicate && (
+                <span className="text-[10px] uppercase text-amber-700">duplicate</span>
+              )}
+              {line.error && <span className="text-[11px] text-red-600">{line.error}</span>}
+            </>
+          )}
+          details={
+            <div className="flex items-end gap-3 px-4 py-3 border-t border-gray-200">
+              <div className="w-[180px]">
+                <label
+                  htmlFor="multi-connect-type"
+                  className="block text-xs font-medium text-gray-700 mb-1"
                 >
-                  &times;
-                </button>
+                  Connection type
+                </label>
+                <input
+                  id="multi-connect-type"
+                  type="text"
+                  value={connectionType}
+                  onChange={(e) => setConnectionType(e.target.value)}
+                  className="w-full border border-gray-300 rounded-md px-2 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
               </div>
-            ))}
-          </div>
-        )}
-
-        <div className="flex items-end gap-3 px-4 py-3 border-t border-gray-200">
-          <div className="w-[180px]">
-            <label
-              htmlFor="multi-connect-type"
-              className="block text-xs font-medium text-gray-700 mb-1"
-            >
-              Connection type
-            </label>
-            <input
-              id="multi-connect-type"
-              type="text"
-              value={connectionType}
-              onChange={(e) => setConnectionType(e.target.value)}
-              className="w-full border border-gray-300 rounded-md px-2 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
-            />
-          </div>
-          <div className="flex-1 min-w-0">
-            <label
-              htmlFor="multi-connect-notes"
-              className="block text-xs font-medium text-gray-700 mb-1"
-            >
-              Notes
-            </label>
-            <input
-              id="multi-connect-notes"
-              type="text"
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              className="w-full border border-gray-300 rounded-md px-2 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
-            />
-          </div>
-          <p className="text-[11px] text-gray-500 pb-2">Applied to every staged connection</p>
-        </div>
-
-        <div className="flex items-center gap-3 px-4 py-3 border-t border-gray-200">
-          <div className="flex-1 min-w-0">
-            <p className="text-xs text-gray-500">
-              Free ports: {freeCounts.source} on A, {freeCounts.target} on B
-            </p>
-            {duplicateCount > 0 && (
-              <p data-testid="duplicate-notice" className="text-[11px] text-amber-700 mt-0.5">
-                {duplicateCount === 1
-                  ? "1 staged pair duplicates an existing connection"
-                  : `${duplicateCount} staged pairs duplicate an existing connection`}
-              </p>
-            )}
-            {summary && (
-              <p data-testid="submit-summary" className="text-xs text-red-600 mt-0.5">
-                {summary}
-              </p>
-            )}
-            {errorMessage && <p className="text-xs text-red-600 mt-0.5">{errorMessage}</p>}
-          </div>
-          <Button variant="ghost" size="sm" onClick={() => setReviewOpen((v) => !v)}>
-            Review ({lines.length})
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={handleConnectOneToOne}
-            disabled={interactionDisabled}
-          >
-            Connect 1:1 in order
-          </Button>
-          <Button variant="secondary" size="sm" onClick={onCancel}>
-            Cancel
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={handleConfirm}
-            disabled={lines.length === 0 || interactionDisabled || !deviceA || !deviceB}
-          >
-            {confirmLabel}
-          </Button>
-        </div>
+              <div className="flex-1 min-w-0">
+                <label
+                  htmlFor="multi-connect-notes"
+                  className="block text-xs font-medium text-gray-700 mb-1"
+                >
+                  Notes
+                </label>
+                <input
+                  id="multi-connect-notes"
+                  type="text"
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  className="w-full border border-gray-300 rounded-md px-2 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              </div>
+              <p className="text-[11px] text-gray-500 pb-2">Applied to every staged connection</p>
+            </div>
+          }
+          notes={
+            <>
+              {duplicateCount > 0 && (
+                <p data-testid="duplicate-notice" className="text-[11px] text-amber-700 mt-0.5">
+                  {duplicateCount === 1
+                    ? "1 staged pair duplicates an existing connection"
+                    : `${duplicateCount} staged pairs duplicate an existing connection`}
+                </p>
+              )}
+              {summary && (
+                <p data-testid="submit-summary" className="text-xs text-red-600 mt-0.5">
+                  {summary}
+                </p>
+              )}
+            </>
+          }
+          onConnectInOrder={handleConnectOneToOne}
+          actions={
+            <>
+              <Button variant="secondary" size="sm" onClick={onCancel}>
+                Cancel
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={handleConfirm}
+                disabled={lines.length === 0 || interactionDisabled || !deviceA || !deviceB}
+              >
+                {confirmLabel}
+              </Button>
+            </>
+          }
+        />
       </div>
     </Modal>
   );

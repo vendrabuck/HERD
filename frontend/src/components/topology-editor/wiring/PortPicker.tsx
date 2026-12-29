@@ -1,7 +1,8 @@
 import type { MouseEvent, ReactNode, RefObject } from "react";
+import { Button } from "@/components/ui/Button";
 import type { TopologyType } from "@/types/device.types";
 import { PortColumn, type Side } from "./PortColumn";
-import type { PortPickerState } from "./usePortPicker";
+import type { PickedLine, PortPickerState } from "./usePortPicker";
 import { useLineGeometry, type LineEnds, type LineGeom } from "./useLineGeometry";
 
 export interface PickerDevice {
@@ -27,13 +28,25 @@ interface LineAreaProps<Line extends LineEnds> {
   onAreaClick: () => void;
 }
 
-export interface PortPickerProps<Line extends LineEnds> extends LineAreaProps<Line> {
-  picker: PortPickerState;
+export interface PortPickerProps<Line extends PickedLine>
+  extends Omit<LineAreaProps<Line>, "lines" | "onAreaClick"> {
+  picker: PortPickerState<Line>;
   /** The device of each column; null shows a column with no device selected. */
   devices: Record<Side, PickerDevice | null>;
   /** The row above the hint, in the header between the two columns. */
   header: ReactNode;
   hint: ReactNode;
+  /** How the count of free ports names each side: "source", "on A". */
+  sideNames: Record<Side, string>;
+  /** What the review strip says of a line after its two ports. */
+  reviewMarks: (line: Line) => ReactNode;
+  /** A row of the dialog's own above the buttons. */
+  details?: ReactNode;
+  /** What the dialog says under the count of free ports. */
+  notes?: ReactNode;
+  onConnectInOrder: () => void;
+  /** The dialog's own buttons, after the picker's. */
+  actions: ReactNode;
 }
 
 function EmptyColumn({ side }: { side: Side }) {
@@ -113,22 +126,69 @@ function LineArea<Line extends LineEnds>({
   );
 }
 
+/** One row for each line not yet confirmed. */
+function ReviewStrip<Line extends PickedLine>({
+  lines,
+  emptyText,
+  reviewMarks,
+  onRemove,
+}: Pick<PortPickerProps<Line>, "emptyText" | "reviewMarks"> & {
+  lines: Line[];
+  onRemove: (lineId: string) => void;
+}) {
+  return (
+    <div
+      data-testid="review-strip"
+      className="bg-gray-50 border-t border-gray-200 max-h-[168px] overflow-y-auto"
+    >
+      {lines.length === 0 && <p className="px-3 py-2 text-xs text-gray-400">{emptyText}</p>}
+      {lines.map((line) => (
+        <div
+          key={line.id}
+          className="flex items-center gap-2 px-3 py-1 text-xs border-b border-gray-100 last:border-b-0"
+        >
+          <span className="font-mono">{line.sourcePortName}</span>
+          <span className="text-gray-400">to</span>
+          <span className="font-mono">{line.targetPortName}</span>
+          {reviewMarks(line)}
+          <button
+            type="button"
+            onClick={() => onRemove(line.id)}
+            aria-label={`Remove ${line.sourcePortName} to ${line.targetPortName}`}
+            className="ml-auto text-gray-400 hover:text-gray-600"
+          >
+            &times;
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /**
- * Two columns of ports with the lines between them: the shared body of the
- * topology editor's wiring dialog and the admin multi-connection dialog, over the
- * state of `usePortPicker`. What a line is, how it is drawn, and its control are
- * the dialog's.
+ * The shared body of the topology editor's wiring dialog and the admin
+ * multi-connection dialog, over the state of `usePortPicker`: two columns of ports
+ * with the lines between them, the review strip, and the row of buttons with the
+ * message about the last action. What a line is, how it is drawn, its control, and
+ * what is done with the lines are the dialog's.
  */
-export function PortPicker<Line extends LineEnds>({
+export function PortPicker<Line extends PickedLine>({
   picker,
   devices,
   header,
   hint,
+  sideNames,
+  reviewMarks,
+  details,
+  notes,
+  onConnectInOrder,
+  actions,
   ...area
 }: PortPickerProps<Line>) {
-  const { availability, armed, dragFrom } = picker;
+  const { availability, armed, dragFrom, lines, freeCounts, errorMessage, reviewOpen, setReviewOpen } =
+    picker;
   const { areaRef, areaWidth, geomById, registerRow, onScroll } = useLineGeometry(
-    area.lines,
+    lines,
     availability.source.ports,
     availability.target.ports,
     picker.filter,
@@ -168,16 +228,52 @@ export function PortPicker<Line extends LineEnds>({
   }
 
   return (
-    <div className="flex flex-1 min-h-0">
-      {renderColumn("source")}
-      <div className="flex-1 flex flex-col border-x border-gray-200 min-w-[240px]">
-        <div className="h-[94px] shrink-0 bg-gray-50 border-b border-gray-200 px-3 py-2 flex flex-col gap-2">
-          {header}
-          <p className="text-[11px] text-gray-500">{hint}</p>
+    <>
+      <div className="flex flex-1 min-h-0">
+        {renderColumn("source")}
+        <div className="flex-1 flex flex-col border-x border-gray-200 min-w-[240px]">
+          <div className="h-[94px] shrink-0 bg-gray-50 border-b border-gray-200 px-3 py-2 flex flex-col gap-2">
+            {header}
+            <p className="text-[11px] text-gray-500">{hint}</p>
+          </div>
+          <LineArea
+            areaRef={areaRef}
+            areaWidth={areaWidth}
+            geomById={geomById}
+            lines={lines}
+            onAreaClick={() => picker.selectLine(null)}
+            {...area}
+          />
         </div>
-        <LineArea areaRef={areaRef} areaWidth={areaWidth} geomById={geomById} {...area} />
+        {renderColumn("target")}
       </div>
-      {renderColumn("target")}
-    </div>
+
+      {reviewOpen && (
+        <ReviewStrip
+          lines={lines}
+          emptyText={area.emptyText}
+          reviewMarks={reviewMarks}
+          onRemove={picker.removeLine}
+        />
+      )}
+      {details}
+
+      <div className="flex items-center gap-3 px-4 py-3 border-t border-gray-200">
+        <div className="flex-1 min-w-0">
+          <p className="text-xs text-gray-500">
+            Free ports: {freeCounts.source} {sideNames.source}, {freeCounts.target} {sideNames.target}
+          </p>
+          {notes}
+          {errorMessage && <p className="text-xs text-red-600 mt-0.5">{errorMessage}</p>}
+        </div>
+        <Button variant="ghost" size="sm" onClick={() => setReviewOpen(!reviewOpen)}>
+          Review ({lines.length})
+        </Button>
+        <Button variant="outline" size="sm" onClick={onConnectInOrder} disabled={picker.disabled}>
+          Connect 1:1 in order
+        </Button>
+        {actions}
+      </div>
+    </>
   );
 }
