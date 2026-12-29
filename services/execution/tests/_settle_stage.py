@@ -7,13 +7,11 @@ test_admin_settles_a_wiring_row_live_pg.py (PostgreSQL 16).
 second reservation E whose rows and allocations no settle may change. The token is read
 from the wiring status route, as an admin reads it.
 
-`KINDS` stages, through the real teardown, the three kinds of L2 row that stay FAILED:
+`KINDS` stages, through the real teardown, the two kinds of L2 row that stay FAILED:
 
 - `switch_gone`: a teardown removal failed, the switch was then deleted from inventory, and
   the next tick recorded that the switch was not found (issue #2177);
-- `pinned_join`: a pending join whose switch's driver package cannot be loaded (#2191);
-- `held_join`: a pending join another pass held a live claim on while the teardown ran, and
-  whose holder then ended with no record (#2191).
+- `pinned_join`: a pending join whose switch's driver package cannot be loaded (#2191).
 """
 
 import functools
@@ -243,14 +241,4 @@ async def pinned_join(stage: SettleStage):
     return rid, "ACTIVE"
 
 
-async def held_join(stage: SettleStage):
-    held = datetime.now(timezone.utc) + timedelta(minutes=5)
-    rid = await stage.seed_row(P1, status="FAILED", claimed_until=held)
-    await stage.seed_row(P2, switch=stage.s2)
-    await stage.end()
-    await stage.teardown()
-    await stage.write("l2", rid, claimed_until=None)
-    return rid, "ACTIVE"
-
-
-KINDS = {"switch_gone": switch_gone, "pinned_join": pinned_join, "held_join": held_join}
+KINDS = {"switch_gone": switch_gone, "pinned_join": pinned_join}

@@ -240,6 +240,12 @@ describe("ReservationWiringTab", () => {
       expect(screen.queryByText(/re-save/i)).not.toBeInTheDocument();
     });
 
+    it("a port a switch is still being asked for reads as connecting, with no hint", () => {
+      show(l2Conn({ status: "FAILED", intended: "ACTIVE", retryable: true, in_progress: true }));
+      expect(screen.getByText("CONNECTING")).toBeInTheDocument();
+      expect(screen.queryByText(SETTLE)).not.toBeInTheDocument();
+    });
+
     it("a row settled by hand says so, with its text shown as text", () => {
       const reason = "settled by an admin, HERD drove no removal; reason: <b>checked</b>";
       show(l2Conn({ status: "RELEASED", intended: "RELEASED", settled_by_hand: true, last_error: reason }));
@@ -780,5 +786,42 @@ describe("ReservationWiringTab switch names", () => {
     const { container } = render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
     expect(container.textContent).not.toContain(cableId.slice(0, 8));
     expect(container.textContent).not.toMatch(/cable/i);
+  });
+
+  describe("a port that is being joined", () => {
+    const joining = (overrides: Partial<WiringConnectionStatus> = {}) =>
+      l2Conn({
+        status: "FAILED",
+        intended: "ACTIVE",
+        attempts: 0,
+        last_error: "join started; its result is not recorded yet",
+        retryable: true,
+        in_progress: true,
+        ...overrides,
+      });
+
+    const show = (...connections: WiringConnectionStatus[]) => {
+      setStatus({ data: status({ connections }) });
+      render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
+    };
+
+    it("reads as connecting, with its VLAN, and not as failed", () => {
+      show(joining());
+      expect(screen.getByText("CONNECTING")).toHaveClass("bg-amber-100", "text-amber-800");
+      expect(screen.getByText("Adding this port to the VLAN on the switch.")).toBeInTheDocument();
+      expect(screen.getByText(/VLAN 101/)).toBeInTheDocument();
+      expect(screen.queryByText("FAILED")).not.toBeInTheDocument();
+      expect(screen.queryByText(/failed/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/join started/)).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Retry failed" })).not.toBeInTheDocument();
+    });
+
+    it("counts and offers to retry only the row that did fail", () => {
+      show(joining(), joining({ id: "m-2", port: "et9", in_progress: false }));
+      expect(screen.getByText("1 failed")).toBeInTheDocument();
+      expect(screen.getByText("FAILED")).toBeInTheDocument();
+      expect(screen.getByText(/join started/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Retry failed" })).toBeInTheDocument();
+    });
   });
 });

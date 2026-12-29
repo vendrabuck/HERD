@@ -8,6 +8,7 @@ import weakref
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager, suppress
+from datetime import timedelta
 from typing import TYPE_CHECKING, NamedTuple
 
 import httpx
@@ -3267,7 +3268,8 @@ async def _undo_unrecorded_definition(
     place with one line logged with the action `vlan_define_undo_skipped_not_created`,
     and nothing else is asked. Otherwise it is judged by the
     rule the release's own deletes use (WIRE-VLAN-11): when another ACTIVE allocation now
-    holds the number in the switch's current component, no delete runs. When that cannot
+    holds the number in the switch's current component, or a membership row keeps it in use
+    on the switch, no delete runs. When that cannot
     be judged (TransientUpstreamError from the fabric lookup) no delete runs and one line
     is logged with the action `vlan_define_undo_unjudged`. A failed delete is logged and
     the definition lingers, as with a release's failed delete. Anything else raised
@@ -3309,8 +3311,8 @@ async def _undo_unrecorded_definition(
         return
     if winner is not None:
         logger.warning(
-            "Not undoing create_vlan for VLAN %d on switch %s: allocation %s now holds "
-            "the number in the switch's component",
+            "Not undoing create_vlan for VLAN %d on switch %s: allocation %s has the "
+            "number in use there",
             row.vlan_id,
             switch_id,
             winner,
@@ -3593,38 +3595,64 @@ async def _vlan_ids_for(
     return {row.id: row.vlan_id for row in rows}
 
 
+async def _log_kept_allocation(db, va_id: uuid.UUID) -> None:
+    """The one INFO line for an allocation a pass asked about and did not release, when there
+    is something to tell: `vlan_release_held_for_failed_row` when a FAILED row names it
+    (WIRE-VLAN-4), `vlan_release_lost_race` when another pass released it (that pass owns its
+    delete_vlan). An allocation its ACTIVE members alone keep is the ordinary case, and says
+    nothing."""
+    from app.models.vlan_assignment import VlanAssignment
+
+    failed_row = (
+        select(L2PortAssignment.id)
+        .where(
+            L2PortAssignment.vlan_assignment_id == VlanAssignment.id,
+            L2PortAssignment.status == "FAILED",
+        )
+        .exists()
+    )
+    kept = (
+        await db.execute(
+            select(VlanAssignment.vlan_id, VlanAssignment.status, failed_row).where(
+                VlanAssignment.id == va_id
+            )
+        )
+    ).first()
+    if kept is None:
+        return
+    vlan_id, status, held = kept
+    if status != "ACTIVE":
+        action, text = "vlan_release_lost_race", "another pass released it"
+    elif held:
+        action, text = "vlan_release_held_for_failed_row", "a FAILED membership row names it"
+    else:
+        return
+    logger.info(
+        "Did not release VLAN allocation %s (VLAN %d): %s",
+        va_id,
+        vlan_id,
+        text,
+        extra={"action": action, "vlan_assignment_id": str(va_id)},
+    )
+
+
 async def _release_orphaned_allocations(
     vlan_assignment_ids: Iterable[uuid.UUID],
     get_db_session,
     ctx: UpstreamReader,
-    *,
-    reservation_wide: bool = False,
 ) -> None:
-    """Release each vlan_assignment that no ACTIVE and no FAILED membership names
-    (Decision 4, WIRE-VLAN-4), then undefine the freed VLAN on each switch it was defined
-    on (issue #442).
-
-    `reservation_wide` is passed only by _release_reservation_orphaned_allocations
-    (issue #1497, ADR 0018 D11): the guarded release then also requires that
-    vlan_service.held_by_a_failed_membership is false for the allocation, and an allocation
-    that fails that guard in the UPDATE is a lost race like any other.
+    """Release each vlan_assignment that no unreleased membership names (Decision 4,
+    WIRE-VLAN-4), then undefine the freed VLAN on each switch it was defined on (issue #442).
 
     Runs AFTER the whole membership pass (removes and adds both applied), so a port moved
     to a different port on the same fabric leaves the fabric with one member and its
     allocation intact; only a fabric whose last member truly left is freed.
 
-    The release itself is a compare-and-swap (issue #1357) through
-    vlan_service.release_allocation_if_orphaned: one guarded UPDATE that matches only
-    while the row is ACTIVE with no ACTIVE membership and no FAILED membership naming it
-    (vlan_service.named_by_a_failed_membership, WIRE-VLAN-4). An allocation such a row
-    names when this pass reads it is kept with one INFO line, action
-    `vlan_release_held_for_failed_row`, and no delete_vlan; it is released by the pass
-    that settles the row (a removal of the reconcile, the teardown, or the retry; a
-    supersession), or by a later reservation-wide check. Two callers can reach one
-    allocation at once (a reservation's L2 apply tail and the retry channels' release
-    of superseded rows); the one that loses the swap logs the fixed action
-    `vlan_release_lost_race`, drives no delete_vlan, and the pass goes on with the next
-    allocation. A row that is not ACTIVE when first read is skipped silently, as before.
+    Whether an allocation is released is decided by vlan_service.release_allocation_if_orphaned
+    alone, in its compare-and-swap (issue #1357); this pass only asks. One it keeps gets no
+    delete_vlan, and is released by the pass that settles the row naming it (a removal of the
+    reconcile, the teardown, or the retry; a supersession), or by a later reservation-wide
+    check. `_log_kept_allocation` says why it was kept.
 
     The undefine half of the shared allocation-transition step (issue #442, Option B):
     on last-free, delete_vlan runs per switch in defined_switch_ids (what create_vlan
@@ -3642,7 +3670,9 @@ async def _release_orphaned_allocations(
         strip the newer reservation's definition (the #424 supersession rule, applied to
         definitions). The winner's own define pass is idempotent. Reachability is judged
         on the current cabling graph through vlan_service.find_superseding_allocation,
-        the rule allocation uses (issue #1065), never by comparing stored fabric ids.
+        the rule allocation uses (issue #1065), never by comparing stored fabric ids. It
+        answers too for another allocation of the number when a membership row on a delete
+        target owes its port's removal from it, or is ACTIVE on it while it is RELEASED.
       - Unjudgeable: when cabling cannot answer a fabric lookup (TransientUpstreamError)
         supersession cannot be ruled out, so no delete runs for that allocation, its
         switches stay in defined_switch_ids, and the pass continues with the next
@@ -3679,11 +3709,9 @@ async def _release_orphaned_allocations(
     specific to one allocation.
     """
     from app.models.vlan_assignment import VlanAssignment
-    from app.services.l2_membership_service import count_active_memberships_for_vlan
     from app.services.vlan_service import (
         FabricResolver,
         find_superseding_allocation,
-        named_by_a_failed_membership,
         release_allocation_if_orphaned,
         trim_allocation_definitions,
     )
@@ -3693,63 +3721,11 @@ async def _release_orphaned_allocations(
     reads = ReleasePassReads(ctx)
     for va_id in vlan_assignment_ids:
         async with get_db_session() as db:
-            if await count_active_memberships_for_vlan(db, va_id) > 0:
+            if not await release_allocation_if_orphaned(db, va_id):
+                await _log_kept_allocation(db, va_id)
                 continue
-            row = (
-                await db.execute(
-                    select(VlanAssignment).where(
-                        VlanAssignment.id == va_id,
-                        VlanAssignment.status == "ACTIVE",
-                    )
-                )
-            ).scalar_one_or_none()
-            if row is None:
-                continue
-            named = (
-                await db.execute(
-                    select(VlanAssignment.id).where(
-                        VlanAssignment.id == va_id, named_by_a_failed_membership()
-                    )
-                )
-            ).first()
-            if named is not None:
-                # WIRE-VLAN-4: a FAILED membership row (a removal owed, or a pending
-                # join) names this allocation, so it stays ACTIVE; the guarded release
-                # re-checks it.
-                logger.info(
-                    "Kept VLAN allocation %s (VLAN %d): a FAILED membership row names it",
-                    va_id,
-                    row.vlan_id,
-                    extra={
-                        "action": "vlan_release_held_for_failed_row",
-                        "vlan_assignment_id": str(va_id),
-                    },
-                )
-                continue
-            released = await (
-                release_allocation_if_orphaned(db, va_id, reservation_wide=True)
-                if reservation_wide
-                else release_allocation_if_orphaned(db, va_id)
-            )
-            if not released:
-                # Issue #1357: the row changed between the reads above and the guarded
-                # write (another pass released it, a membership joined it, or a failure
-                # was recorded on it, WIRE-VLAN-4; on the reservation-wide check, #1497,
-                # also a join of its reservation that failed since). The winner owns
-                # whatever comes next; this pass drives nothing for it.
-                logger.info(
-                    "Skipped releasing VLAN allocation %s: it was released, joined, or "
-                    "held by a concurrent writer after the orphan check",
-                    va_id,
-                    extra={
-                        "action": "vlan_release_lost_race",
-                        "vlan_assignment_id": str(va_id),
-                    },
-                )
-                continue
-            # Re-read after the claim: the delete pass works from the row as it stood
-            # when this pass released it, not from the copy loaded before the write.
-            await db.refresh(row)
+            # The delete pass works from the row as it stood when this pass released it.
+            row = await db.get(VlanAssignment, va_id, populate_existing=True)
             logger.info("Released orphaned VLAN allocation %s (last membership left)", va_id)
 
         # Issue #1769: delete only where HERD created the VLAN. A switch defined but not
@@ -3794,8 +3770,8 @@ async def _release_orphaned_allocations(
         if winner is not None:
             logger.warning(
                 "Skipping delete_vlan for VLAN %d: the number was re-allocated in the "
-                "current component of switches %s (allocation %s superseded by %s) by "
-                "the time the delete would run",
+                "current component of switches %s, or a port on one of them is in it or "
+                "is still to be removed (allocation %s superseded by %s)",
                 row.vlan_id,
                 targets,
                 row.id,
@@ -3861,13 +3837,8 @@ async def _release_reservation_orphaned_allocations(
     reservation_id: str,
     ctx: UpstreamReader,
     get_db_session,
-    *,
-    only: set[uuid.UUID] | None = None,
 ) -> None:
     """The reservation-wide allocation check (issue #1497, ADR 0018 D11).
-
-    `only`, passed by an admin's settle of one row by hand (wiring_settle,
-    WIRE-RETRY-29), limits the check to those allocations; None means every one.
 
     _apply_l2_memberships checks only the allocations its own removes touched, and only
     when it reaches its last statement. A pass that raises after removing a membership
@@ -3880,25 +3851,13 @@ async def _release_reservation_orphaned_allocations(
     end of the terminal teardown's L2 step (_teardown_from_ledgers, also when it finds
     no L2 row), and, on a frozen reservation, after each retry pass's apply of the
     reservation's L2 rows (wiring_retry_service._apply_l2_reservation, also when that
-    apply raised an Exception, but for one other than TransientUpstreamError from an
-    apply that had joins to drive), since no reconcile or teardown follows a retry of an
-    ended reservation.
+    apply raised an Exception), since no reconcile or teardown follows a retry of an ended
+    reservation; and after an admin's settle of an L2 row by hand (wiring_settle).
 
-    An allocation is released when no ACTIVE membership references it and
-    vlan_service.held_by_a_failed_membership is false: no FAILED membership of the
-    reservation names it; on a reservation that is not frozen, the reservation has no
-    FAILED membership that is intended ACTIVE or owes the removal of a lost join's add
-    (JOIN_UNDO_PENDING_REMOVAL, issue #1413); and none of its FAILED intended-ACTIVE
-    memberships holds a live drive claim (a retry pass that claimed it before the
-    freeze may still land its join, the case the teardown leaves alone,
-    WIRE-TEARDOWN-6). The candidates are one read
-    (vlan_service.reservation_orphaned_allocations); the release is the
-    compare-and-swap of WIRE-VLAN-4 through _release_orphaned_allocations and
-    release_allocation_if_orphaned, which takes the allocation's row lock before its
-    guarded UPDATE, as every release does (issue #1413), re-checks both conditions in
-    that UPDATE, and drives delete_vlan for the winner. A join of the reservation with
-    no FAILED row (a first join in flight) is not seen; it loses at the join's guard
-    (record_l2_membership_active). A read that fails raises before anything is
+    The check differs from the per-pass one only in which allocations it asks about. The
+    candidates are one read (vlan_service.reservation_orphaned_allocations); the release is
+    the compare-and-swap of WIRE-VLAN-4 through _release_orphaned_allocations, which drives
+    delete_vlan for the winner. A read that fails raises before anything is
     released (fail closed): the reconcile's or teardown's message is redelivered, and
     on a retry pass the exception is handled as one from that reservation's apply (the
     tick goes on with the next reservation, the manual channel raises it).
@@ -3907,10 +3866,66 @@ async def _release_reservation_orphaned_allocations(
 
     async with get_db_session() as db:
         candidates = await reservation_orphaned_allocations(db, reservation_id)
-    if only is not None:
-        candidates = [va_id for va_id in candidates if va_id in only]
     if candidates:
-        await _release_orphaned_allocations(candidates, get_db_session, ctx, reservation_wide=True)
+        await _release_orphaned_allocations(candidates, get_db_session, ctx)
+
+
+async def _join_switch_ports(
+    db,
+    adds: list[dict],
+    driver_path: str,
+    context: dict,
+    password_keys: set,
+    switch_uuid: uuid.UUID,
+    driver_id: uuid.UUID,
+    driver_sha256: str,
+    res_uuid: uuid.UUID,
+    *,
+    claims: "WiringRowClaims | None",
+    clearances: dict[tuple[str, str], PortClearance],
+    holds: "ParkHolds | None",
+) -> set[uuid.UUID]:
+    """The joins of one switch in `_apply_l2_memberships`, in its logged-in session: each
+    port not already ACTIVE is joined. Answers the allocations the gate released a pending
+    join from, for that apply's check of emptied allocations."""
+    from app.services.l2_membership_service import (
+        is_membership_active,
+        settle_pending_join_beside_an_active_row,
+    )
+    from app.services.wiring_claim import write_guard
+
+    settled: set[uuid.UUID] = set()
+    for a in adds:
+        if await is_membership_active(db, res_uuid, switch_uuid, a["port"]):
+            # Issue #2176: a retried row whose port joined on another allocation
+            # since the retry read it is settled here, not left to be selected
+            # again; the row itself found ACTIVE is left as it is.
+            if a.get("row_id") is not None:
+                async with write_guard(db, L2PortAssignment, a.get("row_id"), claims) as writable:
+                    if writable:
+                        freed = await settle_pending_join_beside_an_active_row(db, a.get("row_id"))
+                        if freed is not None:
+                            settled.add(freed)
+            continue
+        await _apply_one_vlan_action(
+            db,
+            "add_to_vlan",
+            driver_path,
+            context,
+            password_keys,
+            switch_uuid,
+            driver_id,
+            driver_sha256,
+            res_uuid,
+            a["port"],
+            a["vlan_id"],
+            a["vlan_assignment_id"],
+            retry_row_id=a.get("row_id"),
+            claims=claims,
+            clearance=clearances.get((str(a["switch_device_id"]), a["port"])),
+            holds=holds,
+        )
+    return settled
 
 
 async def _apply_l2_memberships(
@@ -3937,7 +3952,7 @@ async def _apply_l2_memberships(
     exhausted retry lands a FAILED row tagged with its direction (issue #369) and the pass
     continues (Decision 6, never NAKs). A switch that cannot be driven parks its adds and
     still-live removes FAILED. After the whole pass, an allocation its removes named that
-    no ACTIVE and no FAILED membership names any more is released (allocation lifecycle
+    no unreleased membership names any more is released (allocation lifecycle
     coupling, Decision 4, WIRE-VLAN-4). This one apply is
     shared by the reconcile, the terminal teardown, and both retry channels, which is
     exactly why the issue #442 VLAN-definition lifecycle lives here and in the
@@ -3974,7 +3989,7 @@ async def _apply_l2_memberships(
     `claims` (issue #817) is the retry pass's per-row claim ledger, passed together with
     those row ids: each retried row is claimed by a compare-and-swap on `claimed_until`
     immediately before its own driver call, so the manual channel and the background tick
-    can never drive one row at once. The reconcile path passes neither and claims nothing.
+    can never drive one row at once. The reconcile passes neither; its joins claim their row.
 
     `parks` (issue #1823) is passed only by the wiring_changed reconcile: the stale
     FAILED joins it settles (WIRE-STALE-2), keyed by (switch_id, port, allocation id).
@@ -4006,13 +4021,11 @@ async def _apply_l2_memberships(
     )
     from app.services.l2_membership_service import (
         JOIN_LOST_ALLOCATION_RELEASED,
-        is_membership_active,
         membership_needs_remove,
         membership_owes_undo,
         record_l2_failed,
-        settle_pending_join_beside_an_active_row,
     )
-    from app.services.wiring_claim import park_planned, switch_walk_budget, write_guard
+    from app.services.wiring_claim import park_planned, switch_walk_budget
 
     res_uuid = uuid.UUID(reservation_id)
     # The allocations of the pending joins the join gate below released (issue #2176).
@@ -4292,39 +4305,20 @@ async def _apply_l2_memberships(
                     # The gate above found the ledger row this removal undoes.
                     clearance=_wiring_undo_clearance("remove_from_vlan", switch_id, (r["port"],)),
                 )
-            for a in switch_adds:
-                if await is_membership_active(db, res_uuid, switch_uuid, a["port"]):
-                    # Issue #2176: a retried row whose port joined on another allocation
-                    # since the retry read it is settled here, not left to be selected
-                    # again; the row itself found ACTIVE is left as it is.
-                    if _retry_id(a) is not None:
-                        async with write_guard(
-                            db, L2PortAssignment, _retry_id(a), claims
-                        ) as writable:
-                            if writable:
-                                freed = await settle_pending_join_beside_an_active_row(
-                                    db, _retry_id(a)
-                                )
-                                if freed is not None:
-                                    settled_allocations.add(freed)
-                    continue
-                await _apply_one_vlan_action(
-                    db,
-                    "add_to_vlan",
-                    driver_path,
-                    context,
-                    password_keys,
-                    switch_uuid,
-                    driver_id,
-                    driver_sha256,
-                    res_uuid,
-                    a["port"],
-                    a["vlan_id"],
-                    a["vlan_assignment_id"],
-                    retry_row_id=_retry_id(a),
-                    claims=claims,
-                    clearance=add_clearances.get((switch_id, a["port"])),
-                )
+            settled_allocations |= await _join_switch_ports(
+                db,
+                switch_adds,
+                driver_path,
+                context,
+                password_keys,
+                switch_uuid,
+                driver_id,
+                driver_sha256,
+                res_uuid,
+                claims=claims,
+                clearances=add_clearances,
+                holds=parks.holds if parks is not None else None,
+            )
 
             logout_run = await create_execution_run(
                 db,
@@ -4370,6 +4364,67 @@ async def _apply_l2_memberships(
     await _release_orphaned_allocations(touched_allocations, get_db_session, ctx)
 
 
+async def _drive_vlan_call(
+    db,
+    action: str,
+    driver_path: str,
+    context: dict,
+    password_keys: set,
+    switch_uuid: uuid.UUID,
+    driver_id: uuid.UUID,
+    driver_sha256: str,
+    res_uuid: uuid.UUID,
+    port: str,
+    method_kwargs: dict,
+    *,
+    clearance: PortClearance | None,
+) -> tuple[bool, int, str | None]:
+    """Drive one add_to_vlan or remove_from_vlan as an execution run of its own: the run
+    row, the call (`_run_driver_with_retry`, gated on the driver RESULT, Decision 3), and
+    the run's result. Answers (succeeded, attempts, error); no ledger row is touched."""
+    from datetime import datetime, timezone
+
+    from app.services.execution_service import (
+        create_execution_run,
+        redact_context_for_logging,
+        store_run_result,
+    )
+
+    run = await create_execution_run(
+        db,
+        switch_uuid,
+        driver_id,
+        driver_sha256,
+        action,
+        WIRING_SYSTEM_USER,
+        redact_context_for_logging(context, password_keys),
+        res_uuid,
+        port,
+        method_kwargs=method_kwargs,
+        initiator=RunInitiator.WIRING,
+    )
+    started = datetime.now(timezone.utc)
+    ok, attempts, err, result = await _run_driver_with_retry(
+        driver_path,
+        action,
+        context,
+        password_keys,
+        method_kwargs=method_kwargs,
+        device_id=switch_uuid,
+        clearance=clearance,
+    )
+    await store_run_result(
+        db,
+        run,
+        "SUCCESS" if ok else "FAILED",
+        output=json.dumps(result["output"], default=str) if ok and result else None,
+        error=None if ok else err,
+        started_at=started,
+        completed_at=datetime.now(timezone.utc),
+    )
+    return ok, attempts, err
+
+
 async def _undo_lost_join(
     db,
     driver_path: str,
@@ -4396,13 +4451,6 @@ async def _undo_lost_join(
     logged with the action `l2_join_undo_failed` and no driver text; the caller records
     the removal as owed.
     """
-    from datetime import datetime, timezone
-
-    from app.services.execution_service import (
-        create_execution_run,
-        redact_context_for_logging,
-        store_run_result,
-    )
     from app.services.l2_membership_service import port_holds_number_live
 
     if await port_holds_number_live(db, switch_uuid, port, vlan_id):
@@ -4417,39 +4465,20 @@ async def _undo_lost_join(
         )
         return True
     action = "remove_from_vlan"
-    method_kwargs = {"port": port, "vlan_id": vlan_id}
-    run = await create_execution_run(
+    ok, _attempts, _err = await _drive_vlan_call(
         db,
+        action,
+        driver_path,
+        context,
+        password_keys,
         switch_uuid,
         driver_id,
         driver_sha256,
-        action,
-        WIRING_SYSTEM_USER,
-        redact_context_for_logging(context, password_keys),
         res_uuid,
         port,
-        method_kwargs=method_kwargs,
-        initiator=RunInitiator.WIRING,
-    )
-    started = datetime.now(timezone.utc)
-    ok, _attempts, err, result = await _run_driver_with_retry(
-        driver_path,
-        action,
-        context,
-        password_keys,
-        method_kwargs=method_kwargs,
-        device_id=switch_uuid,
+        {"port": port, "vlan_id": vlan_id},
         # The join this removes was just recorded on the row it undoes (BB-PROT-4).
         clearance=_wiring_undo_clearance(action, switch_uuid, (port,)),
-    )
-    await store_run_result(
-        db,
-        run,
-        "SUCCESS" if ok else "FAILED",
-        output=json.dumps(result["output"], default=str) if ok and result else None,
-        error=None if ok else err,
-        started_at=started,
-        completed_at=datetime.now(timezone.utc),
     )
     if not ok:
         logger.error(
@@ -4462,6 +4491,31 @@ async def _undo_lost_join(
             extra={"action": "l2_join_undo_failed", "reservation_id": str(res_uuid)},
         )
     return ok
+
+
+async def _vlan_removal_is_due(
+    db,
+    row_id: uuid.UUID | None,
+    vlan_assignment_id,
+    vlan_id: int,
+    claims: "WiringRowClaims | None",
+) -> bool:
+    """The two checks before one removal's driver call in `_apply_one_vlan_action`: the
+    retry's claim on the row, and the own-number rule under it. True when the call is due."""
+    from app.services.l2_membership_service import settle_removal_if_number_held
+
+    if claims is not None and not await claims.claim(
+        db, L2PortAssignment, row_id, intended="RELEASED"
+    ):
+        return False
+
+    async def _settle_removal() -> bool:
+        row = await db.get(L2PortAssignment, row_id, populate_existing=True)
+        return row.vlan_assignment_id == vlan_assignment_id and (
+            await settle_removal_if_number_held(db, row, vlan_id)
+        )
+
+    return await _claimed_release_is_due(db, L2PortAssignment, row_id, claims, _settle_removal)
 
 
 async def _apply_one_vlan_action(
@@ -4480,6 +4534,7 @@ async def _apply_one_vlan_action(
     retry_row_id: uuid.UUID | None = None,
     claims: "WiringRowClaims | None" = None,
     clearance: PortClearance | None = None,
+    holds: "ParkHolds | None" = None,
 ) -> None:
     """Apply one add_to_vlan/remove_from_vlan membership op, flipping its ledger row.
 
@@ -4491,14 +4546,13 @@ async def _apply_one_vlan_action(
     `retry_row_id` (issue #814) is the id of the FAILED row a retry channel loaded for
     this membership; it makes the failure write a row-identity compare-and-swap, so a
     row a concurrent writer flipped or released while this driver call ran is left
-    alone instead of being resurrected as a new FAILED row. None on the reconcile path.
+    alone instead of being resurrected as a new FAILED row. None on the reconcile path,
+    whose join records its outcome on the row its start wrote (`l2_join_start`, WIRE-L2-9).
 
-    `claims` (issue #817) claims `retry_row_id` immediately before the driver call: a
-    row the other retry channel already holds returns without an execution_run, a
-    driver call, or a ledger write, and so does a row that no longer intends this
-    action's direction (issue #1496). Taken here rather than at selection because a
-    selected batch is driven sequentially behind a per-switch login. An add's claim is
-    sized for one more driver action (issue #1413). A removal is then checked under that
+    `claims` (issue #817) holds the row from before the driver call, an add's by its start:
+    a row another pass holds returns without an execution_run, a driver call, or a ledger
+    write, and so does a row that no longer intends this action's direction (issue #1496).
+    `holds` is told of such a drive of a save's port. A removal is then checked under that
     claim, as a disconnect is (`_claimed_release_is_due`), by the own-number rule alone
     (`settle_removal_if_number_held`): it is settled with no driver call when an ACTIVE
     membership on the port holds the number it names, while its row is on the allocation
@@ -4514,83 +4568,57 @@ async def _apply_one_vlan_action(
     for this action, switch, and port; `_run_driver_with_retry` starts no driver child
     without one that admits the call.
     """
-    from datetime import datetime, timezone
-
-    from app.services.execution_service import (
-        create_execution_run,
-        redact_context_for_logging,
-        store_run_result,
-    )
+    from app.services import l2_join_start
     from app.services.l2_membership_service import (
         record_l2_failed,
         record_l2_membership_active,
         release_l2_membership,
-        settle_removal_if_number_held,
         settle_undone_join,
     )
-    from app.services.wiring_claim import ROW_DRIVER_ACTIONS, claim_budget
+    from app.services.wiring_claim import WiringRowClaims
 
     # The direction this call drives (issue #1496): the claim requires the row to
     # intend it, and a failure write records it (WIRE-LEDGER-5).
     intended = "ACTIVE" if action == "add_to_vlan" else "RELEASED"
-    # Issue #1413: an add may be followed by one more driver action on the same row, the
-    # undo of a join that lost to the release of its allocation, so its claim is sized
-    # for that action too.
-    budget = claim_budget(ROW_DRIVER_ACTIONS + 1) if action == "add_to_vlan" else None
-    if claims is not None and not await claims.claim(
-        db, L2PortAssignment, retry_row_id, intended=intended, budget=budget
-    ):
-        return
-
-    async def _settle_removal() -> bool:
-        row = await db.get(L2PortAssignment, retry_row_id, populate_existing=True)
-        return row.vlan_assignment_id == vlan_assignment_id and (
-            await settle_removal_if_number_held(db, row, vlan_id)
+    if action == "add_to_vlan":
+        # WIRE-L2-9: the row is committed under its claim before the switch is asked, and
+        # the outcome is recorded on that row.
+        claims = claims if claims is not None else WiringRowClaims()
+        retry_row_id = await l2_join_start.start_l2_join(
+            db,
+            res_uuid,
+            vlan_assignment_id,
+            switch_uuid,
+            port,
+            claims=claims,
+            row_id=retry_row_id,
+            holds=holds,
         )
-
-    if action == "remove_from_vlan" and not await _claimed_release_is_due(
-        db, L2PortAssignment, retry_row_id, claims, _settle_removal
-    ):
+        if retry_row_id is None:
+            return
+    elif not await _vlan_removal_is_due(db, retry_row_id, vlan_assignment_id, vlan_id, claims):
         return
 
-    redacted = redact_context_for_logging(context, password_keys)
     method_kwargs = (
         {"port": port, "vlan_id": vlan_id, "tag": "tagged"}
         if action == "add_to_vlan"
         else {"port": port, "vlan_id": vlan_id}
     )
-    run = await create_execution_run(
+    ok, attempts, err = await _drive_vlan_call(
         db,
+        action,
+        driver_path,
+        context,
+        password_keys,
         switch_uuid,
         driver_id,
         driver_sha256,
-        action,
-        WIRING_SYSTEM_USER,
-        redacted,
         res_uuid,
         port,
-        method_kwargs=method_kwargs,
-        initiator=RunInitiator.WIRING,
-    )
-    started = datetime.now(timezone.utc)
-    ok, attempts, err, result = await _run_driver_with_retry(
-        driver_path,
-        action,
-        context,
-        password_keys,
-        method_kwargs=method_kwargs,
-        device_id=switch_uuid,
+        method_kwargs,
         clearance=clearance,
     )
     if ok:
-        await store_run_result(
-            db,
-            run,
-            "SUCCESS",
-            output=json.dumps(result["output"], default=str) if result else None,
-            started_at=started,
-            completed_at=datetime.now(timezone.utc),
-        )
         if action == "add_to_vlan":
 
             async def _undo() -> bool:
@@ -4631,16 +4659,9 @@ async def _apply_one_vlan_action(
                 switch_uuid,
                 port,
                 expected_vlan_assignment_id=vlan_assignment_id,
+                own_claim=claims.held.get(retry_row_id) if claims is not None else None,
             )
     else:
-        await store_run_result(
-            db,
-            run,
-            "FAILED",
-            error=err,
-            started_at=started,
-            completed_at=datetime.now(timezone.utc),
-        )
         await record_l2_failed(
             db,
             res_uuid,
@@ -4849,10 +4870,9 @@ async def _reconcile_l2_memberships(
     # remove_from_vlan against, and a nil allocation proves the build never reached
     # the driver, so such rows flip RELEASED directly with no driver call. Issue #2092:
     # at that step, under the row's lock and before the park, a row whose number a live
-    # membership holds on its port is never removed: under no live claim it is released
-    # with no driver call, and under a retry's live build claim it is parked with that
-    # claim cleared (park_stale_l2_build_unless_number_held, the teardown's own-number
-    # check).
+    # membership holds on its port is never removed, but released with no driver call
+    # (park_stale_l2_build_unless_number_held, the teardown's own-number check). A row under
+    # another pass's live claim is left to that pass (WIRE-L2-9).
     stale_by_id: dict[uuid.UUID, tuple] = {}
 
     async def _park_unless_number_held(db, row_id, reason, *, hold=None):
@@ -6220,9 +6240,9 @@ class WiringPassLockLost(Exception):
 
 
 class WiringPairHeld(TransientUpstreamError):
-    """A retry pass was driving an L1 pair the other way when a wiring_changed pass
-    reached it (`ParkHolds.opposed`, issue #2283): connecting one the fork no longer asks
-    for, or disconnecting one it asks for. The pass left the pair to it, so once that
+    """Another pass was driving an L1 pair (issue #2283) or an L2 port (WIRE-L2-9) the other
+    way when a wiring_changed pass reached it (`ParkHolds.opposed`): building one the fork no
+    longer asks for, or removing one it asks for. The pass left it to that drive, so once the
     drive ends the switch may not hold what the fork asks for. Raised after the pass did
     everything else and before its stamp, so the event is applied again like one whose
     upstream did not answer: nacked with the usual delays, then the lag sweep's."""
@@ -6562,8 +6582,8 @@ async def _apply_wiring_changed(
         )
         if holds.opposed:
             raise WiringPairHeld(
-                f"{len(holds.opposed)} L1 pair(s) of reservation {reservation_id} are being "
-                "driven the other way by a retry"
+                f"{len(holds.opposed)} pair(s) or port(s) of reservation {reservation_id} are "
+                "being driven the other way by a retry"
             )
 
     # Advance the monotonic marker: the version was processed (Decision 4/6), even if
@@ -6651,8 +6671,8 @@ async def _teardown_from_ledgers(
     A FAILED intended-ACTIVE row on any layer is a build that did not confirm, which may
     still have landed (a timed-out driver call), so it is parked intended RELEASED and
     removed with the ACTIVE rows (L3 since issue #1001, L1 and L2 since issue #1501).
-    On L1 and L2, rows with a pinned reason, rows another retry pass holds a live claim
-    on, and rows whose key also has an ACTIVE row are left as they are; an L2 row with
+    On L1 and L2, rows with a pinned reason, rows another pass holds a live claim on (an L2
+    join then owes its removal), and rows whose key also has an ACTIVE row stay; an L2 row with
     a nil or dangling allocation, or an L3 pin with no routes, is released with no
     driver call (WIRE-TEARDOWN-6). Issue #2081: an L2 row of this kind, or one that
     owes the removal of a lost join (JOIN_UNDO_PENDING_REMOVAL) or of a landed one
@@ -6708,6 +6728,38 @@ async def _teardown_from_ledgers(
         await _teardown_ledger_rows(reservation_id, ctx, get_db_session, holds)
 
 
+async def _park_l2_for_teardown(
+    row, vlan_id: int | None, holds: "ParkHolds", budget: timedelta, get_db_session
+) -> bool:
+    """The terminal teardown's step for one FAILED membership `row` before it drives the
+    removals: True when the row is parked and held for this pass's removal of `vlan_id`.
+    False when the pass must drive nothing for it: another pass holds its claim, a live
+    membership holds the number on the port (`settle_removal_if_number_held`), or the row is
+    no longer FAILED. A join another pass has started then owes the removal, under that
+    pass's claim (`owe_a_started_join`)."""
+    from app.services.l2_join_start import owe_a_started_join
+    from app.services.l2_membership_service import (
+        TEARDOWN_PENDING_VLAN_REMOVAL,
+        park_stale_l2_build,
+        settle_removal_if_number_held,
+    )
+    from app.services.wiring_claim import WiringRowClaims, write_guard
+
+    parked = None
+    async with (
+        get_db_session() as db,
+        write_guard(db, L2PortAssignment, row.id, WiringRowClaims()) as unclaimed_now,
+    ):
+        if unclaimed_now and not await settle_removal_if_number_held(db, row, vlan_id):
+            parked = await park_stale_l2_build(
+                db, row.id, TEARDOWN_PENDING_VLAN_REMOVAL, hold=holds, hold_budget=budget
+            )
+    if not unclaimed_now and row.intended == "ACTIVE":
+        async with get_db_session() as db:
+            await owe_a_started_join(db, row.id)
+    return parked is not None and parked.status == "FAILED"
+
+
 async def _teardown_ledger_rows(
     reservation_id: str,
     ctx: UpstreamReader,
@@ -6726,13 +6778,10 @@ async def _teardown_ledger_rows(
     )
     from app.services.l2_membership_service import (
         JOIN_UNDO_PENDING_REMOVAL,
-        TEARDOWN_PENDING_VLAN_REMOVAL,
         active_memberships_for_reservation,
         failed_memberships_for_reservation,
         owes_a_landed_join,
-        park_stale_l2_build,
         release_l2_membership,
-        settle_removal_if_number_held,
     )
     from app.services.route_service import (
         TEARDOWN_PENDING_REMOVAL,
@@ -6892,22 +6941,9 @@ async def _teardown_ledger_rows(
         # with no driver call while it is still FAILED on the allocation read here
         # (settle_removal_if_number_held, the own-number check of the undo).
         for row in l2_owed:
-            parked = None
-            async with (
-                get_db_session() as db,
-                write_guard(db, L2PortAssignment, row.id, WiringRowClaims()) as unclaimed_now,
+            if not await _park_l2_for_teardown(
+                row, vlan_by_alloc.get(row.vlan_assignment_id), holds, l2_hold, get_db_session
             ):
-                if unclaimed_now and not await settle_removal_if_number_held(
-                    db, row, vlan_by_alloc.get(row.vlan_assignment_id)
-                ):
-                    parked = await park_stale_l2_build(
-                        db,
-                        row.id,
-                        TEARDOWN_PENDING_VLAN_REMOVAL,
-                        hold=holds,
-                        hold_budget=l2_hold,
-                    )
-            if parked is None or parked.status != "FAILED":
                 continue
             removes.append(
                 {
@@ -6962,22 +6998,9 @@ async def _teardown_ledger_rows(
                 continue
             if (row.last_error or "").startswith(NON_RETRYABLE_REASON_PREFIXES):
                 continue
-            parked = None
-            async with (
-                get_db_session() as db,
-                write_guard(db, L2PortAssignment, row.id, WiringRowClaims()) as unclaimed_now,
+            if not await _park_l2_for_teardown(
+                row, vlan_by_alloc[va_id], holds, l2_hold, get_db_session
             ):
-                if unclaimed_now and not await settle_removal_if_number_held(
-                    db, row, vlan_by_alloc[va_id]
-                ):
-                    parked = await park_stale_l2_build(
-                        db,
-                        row.id,
-                        TEARDOWN_PENDING_VLAN_REMOVAL,
-                        hold=holds,
-                        hold_budget=l2_hold,
-                    )
-            if parked is None or parked.status != "FAILED":
                 continue
             removes.append(
                 {

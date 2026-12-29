@@ -1073,7 +1073,8 @@ async def test_a_build_over_a_released_row_is_refused_on_a_frozen_reservation(la
     calls = await _apply_one(layer, "ACTIVE", row_id, claims, flip_to=flip_to)
     assert calls == []
     assert (await _state(layer, row_id))[:2] == ("FAILED", "RELEASED")
-    assert claims.wrong_direction == {row_id}
+    # An L2 join's start asks for the freeze first (WIRE-L2-9), so it judges no row.
+    assert claims.wrong_direction == (set() if layer == "l2" else {row_id})
 
 
 async def test_a_frozen_release_refused_by_a_flip_to_active_no_longer_strands_the_pin():
@@ -1164,12 +1165,13 @@ async def test_a_failure_write_on_a_row_the_pass_does_not_hold_compares_the_dire
     assert (claims.wrong_direction, claims.lost) == ({row_id}, set())
 
 
-@pytest.mark.parametrize("layer", LAYERS)
+@pytest.mark.parametrize("layer", ["l1", "l3"])
 async def test_a_failure_write_on_a_row_the_pass_holds_takes_no_direction_compare(layer):
     """A holder's failure write is not compared for direction: its claim compared it.
     Here a writer that never claims (a stale park) moved the row while the holder drove
     it and cleared the holder's stamp, so WIRE-CLAIM-8 refuses the write as `lost`,
-    never as `wrong_direction`, exactly as before #1496."""
+    never as `wrong_direction`, exactly as before #1496. On L2 no park moves a started join
+    (WIRE-L2-9)."""
     model = MODEL[layer]
     row_id = await _seed(layer, "ACTIVE")
     holder = WiringRowClaims()

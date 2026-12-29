@@ -14,14 +14,10 @@ comes after finds a row that is no longer FAILED.
 
 On L2 the reservation-wide allocation check of WIRE-VLAN-4 follows, in its own transactions,
 so an allocation only this row named is released and its VLAN deleted where HERD created it.
-The row stays settled whatever the check does. A process that dies, a database error, or a
-live claim on another row can leave the allocation ACTIVE, and only another settle, or
-a retry pass that applies another row of the reservation, would look again; either may never
-come. So the same call on a row settled here writes nothing and runs the check again.
-
-`require_checked_vlans` is the one place that asks the admin to confirm VLAN numbers before a
-settle, in three cases it judges from the reservation's rows as they stand (WIRE-RETRY-29).
-The check after the settle releases only the row's own allocation and the confirmed ones.
+The row stays settled whatever the check does. A process that dies or a database error can
+leave the allocation ACTIVE, and only another settle, or a retry pass that applies another row
+of the reservation, would look again; either may never come. So the same call on a row settled
+here writes nothing and runs the check again.
 """
 
 from __future__ import annotations
@@ -86,18 +82,13 @@ NOT_FAILED = "Wiring row is ACTIVE; only a FAILED row is settled by hand"
 ALREADY_RELEASED = "Wiring row is already RELEASED"
 CLAIMED = "Another pass is driving this wiring row; read its status again and retry later"
 CHANGED = "Wiring row changed since it was read; read its status again"
-VLANS_NOT_CHECKED = "vlan_numbers_not_checked"
-VLANS_NOT_CHECKED_MESSAGE = (
-    "Check on the switches that no port of this reservation is in these VLANs, then send "
-    "the numbers in checked_vlan_ids"
-)
 
 
 class SettleRefused(Exception):
     """The settle is refused and nothing was written: the answer's status and detail."""
 
-    def __init__(self, status_code: int, detail: str | dict) -> None:
-        super().__init__(str(detail))
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
 
@@ -129,57 +120,6 @@ def settled_text(reason: str, actor_id: uuid.UUID, intended: str, last_error: st
     if len(last_error) > room:
         last_error = last_error[: room - len(CUT_MARK)] + CUT_MARK
     return text + last_error
-
-
-async def _active_allocations(db: AsyncSession, reservation_id) -> dict[uuid.UUID, int]:
-    rows = await db.execute(
-        select(VlanAssignment.id, VlanAssignment.vlan_id).where(
-            VlanAssignment.reservation_id == reservation_id, VlanAssignment.status == "ACTIVE"
-        )
-    )
-    return {va_id: vlan_id for va_id, vlan_id in rows}
-
-
-async def require_checked_vlans(db: AsyncSession, row, checked: set[int]) -> set[uuid.UUID]:
-    """The ACTIVE allocations the check may release beside the row's own, or SettleRefused
-    naming the VLAN numbers the admin has not confirmed.
-
-    A retry drives a join on another allocation than the one its row names when that one is
-    not ACTIVE (WIRE-RETRY-8). A number is asked for in three cases:
-
-    - no ACTIVE and no FAILED row names its allocation, which is not the row's own and which
-      the check would release;
-    - the row being settled is such a pending join: every ACTIVE number of the reservation;
-    - another such pending join is still FAILED: the settled row's own number.
-    """
-    active = await _active_allocations(db, row.reservation_id)
-    own = row.vlan_assignment_id
-    ask = set(await reservation_orphaned_allocations(db, row.reservation_id)) - {own}
-    if row.intended == "ACTIVE" and own not in active:
-        ask |= set(active)
-    elsewhere = await db.scalar(
-        select(L2PortAssignment.id)
-        .where(
-            L2PortAssignment.reservation_id == row.reservation_id,
-            L2PortAssignment.status == "FAILED",
-            L2PortAssignment.intended == "ACTIVE",
-            L2PortAssignment.vlan_assignment_id.not_in(list(active)),
-        )
-        .limit(1)
-    )
-    if elsewhere is not None:
-        ask.add(own)
-    missing = sorted({active[va_id] for va_id in ask & set(active)} - checked)
-    if missing:
-        raise SettleRefused(
-            409,
-            {
-                "error": VLANS_NOT_CHECKED,
-                "message": VLANS_NOT_CHECKED_MESSAGE,
-                "vlan_ids": missing,
-            },
-        )
-    return {va_id for va_id, vlan_id in active.items() if vlan_id in checked}
 
 
 def _judge(layer: str, row, token: str) -> bool:
@@ -236,9 +176,8 @@ async def _write_settled(db: AsyncSession, model, row, text: str) -> None:
 
 async def _settle_row(
     db: AsyncSession, reservation_id, layer: str, row_id, actor_id, body
-) -> tuple[str, set[uuid.UUID]]:
-    """Judge and write the row: the outcome, and on L2 the allocations the check may release
-    (the row's own and the confirmed ones)."""
+) -> tuple[str, uuid.UUID | None]:
+    """Judge and write the row: the outcome, and on L2 the row's own allocation."""
     model = SETTLE_MODELS[layer]
     state = await get_wiring_state(db, reservation_id)
     if state is None or not state.frozen:
@@ -251,28 +190,26 @@ async def _settle_row(
         )
     ).scalar_one_or_none()
     settle = _judge(layer, row, body.settle_token)
-    allocations: set[uuid.UUID] = set()
-    if layer == "l2":
-        allocations = await require_checked_vlans(db, row, set(body.checked_vlan_ids))
-        allocations.add(row.vlan_assignment_id)
+    allocation = row.vlan_assignment_id if layer == "l2" else None
     if not settle:
         await db.rollback()
-        return "already_settled", allocations
+        return "already_settled", allocation
     text = settled_text(body.reason, actor_id, row.intended, row.last_error)
     await _write_settled(db, model, row, text)
-    return "settled", allocations
+    return "settled", allocation
 
 
 async def _check_allocations(
-    reservation_id, allocations: set[uuid.UUID], get_db_session, reader: UpstreamReader | None
+    reservation_id, own: uuid.UUID, get_db_session, reader: UpstreamReader | None
 ) -> list[dict]:
-    """The reservation-wide check, over `allocations` only; what became of each of them."""
+    """The reservation-wide check; what became of the settled row's `own` allocation and of
+    every other one that no unreleased row named when the check began."""
     from app.services.nats_consumer import _release_reservation_orphaned_allocations
 
+    async with get_db_session() as db:
+        allocations = {own, *await reservation_orphaned_allocations(db, reservation_id)}
     async with open_reader(reader) as ctx:
-        await _release_reservation_orphaned_allocations(
-            str(reservation_id), ctx, get_db_session, only=allocations
-        )
+        await _release_reservation_orphaned_allocations(str(reservation_id), ctx, get_db_session)
     async with get_db_session() as db:
         rows = await db.scalars(
             select(VlanAssignment)
@@ -307,7 +244,7 @@ async def settle_wiring_row(
     cancellation propagates, with the row settled, and the same call again finishes the check.
     """
     async with get_db_session() as db:
-        outcome, allocations = await _settle_row(db, reservation_id, layer, row_id, actor_id, body)
+        outcome, allocation = await _settle_row(db, reservation_id, layer, row_id, actor_id, body)
     logger.info(
         "Wiring row %s (%s) of reservation %s by user %s: %s by hand, no removal driven",
         row_id,
@@ -327,7 +264,7 @@ async def settle_wiring_row(
     check, checked = "not_applicable", []
     if layer == "l2":
         try:
-            checked = await _check_allocations(reservation_id, allocations, get_db_session, reader)
+            checked = await _check_allocations(reservation_id, allocation, get_db_session, reader)
             check = "done"
         except Exception as exc:  # noqa: BLE001 - the row is settled; the call can be repeated
             check = "failed"

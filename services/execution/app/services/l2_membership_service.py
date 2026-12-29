@@ -69,14 +69,17 @@ TEARDOWN_PENDING_VLAN_REMOVAL = "reservation ended; pending VLAN removal"
 # the remove_from_vlan. Deliberately outside the non-retryable prefixes.
 FROZEN_JOIN_PENDING_REMOVAL = "join landed after wiring freeze; pending removal"
 
+# The reason of a started join (`l2_join_start`, WIRE-L2-9). Outside the pinned prefixes, so
+# once the claim has ended the retry drives the row, at the attempts cap too
+# (`due_failed_l2_rows`), and the terminal teardown takes it up.
+JOIN_STARTED = "join started; its result is not recorded yet"
+
 # Issue #479: a FROZEN reservation's stale ACTIVE membership discovered at record time
 # is parked under this reason. Unlike L1's record-time supersession (issue #461), the
 # row is NOT flipped straight to RELEASED: a successful add_to_vlan proves nothing
 # about whether the stale membership left the hardware (memberships can coexist on a
-# port), so the release-direction retry channels own the settlement, usually via the
-# supersede_l2_release_if_reclaimed no-driver path once the superseding reservation's
-# ACTIVE row exists; the retry pass then releases the settled rows' orphaned
-# allocations. Deliberately outside the non-retryable prefixes.
+# port), so the release-direction retry channels own the settlement: they drive the
+# removal of its own number. Deliberately outside the non-retryable prefixes.
 STALE_JOIN_SUPERSEDED_PENDING_REMOVAL = (
     "superseded at record time by another reservation's membership; pending removal"
 )
@@ -121,8 +124,7 @@ JOIN_MOVED_PENDING_REMOVAL = (
 # have, of a port the reservation is joined on through another allocation: a retry's add
 # that landed after its row was parked (`record_l2_membership_active`), and a pending join
 # settled beside an ACTIVE row of its port (`settle_pending_join_beside_an_active_row`, or
-# the save that drops the port). Judged by its own number alone, as a row of a landed add
-# is (`_own_number_pending_removal`), and driven by the terminal teardown too. Outside the
+# the save that drops the port). Driven by the terminal teardown too. Outside the
 # non-retryable prefixes. A removal that fails with a pinned non-retryable reason is
 # recorded as that reason followed by "; " and this one (`_landed_join_failure`), so the
 # row keeps both: no tick selects it, and every rule of this reason still applies to it.
@@ -241,6 +243,22 @@ def _is_pending_join_elsewhere(vlan_uuid: uuid.UUID):
     )
 
 
+def is_started_join(row: L2PortAssignment) -> bool:
+    """True for a join another pass is driving: FAILED, intended ACTIVE, under a live claim
+    (`l2_join_start`, WIRE-L2-9). No pass but its holder writes, parks, or releases it; the
+    terminal teardown alone turns its direction."""
+    return (row.status, row.intended) == ("FAILED", "ACTIVE") and claim_is_live(row.claimed_until)
+
+
+def _not_a_started_join():
+    """SQL: the row is not one `is_started_join` answers True for, now."""
+    return ~(
+        (L2PortAssignment.status == "FAILED")
+        & (L2PortAssignment.intended == "ACTIVE")
+        & ~unclaimed(L2PortAssignment, datetime.now(timezone.utc))
+    )
+
+
 async def _pending_join_elsewhere(
     db: AsyncSession, row_id: uuid.UUID, vlan_uuid: uuid.UUID
 ) -> uuid.UUID | None:
@@ -294,9 +312,9 @@ async def _park_moved_join(
 
     The retry drives the removal, so after a join that landed; by decision the save does not
     drive it before the join, and relies on the driver contract for that order
-    (docs/DRIVERS.md, "A removal touches only the VLAN it names", issue #2202). A retry's
-    add that was in flight on this allocation when the claim was cleared, and that then
-    succeeds, leaves the row owing the removal its landed add needs, under
+    (docs/DRIVERS.md, "A removal touches only the VLAN it names", issue #2202). A join that
+    outlived its claim, whose row was parked here since, and that then succeeds, leaves the
+    row owing the removal its landed add needs, under
     LANDED_JOIN_PENDING_REMOVAL (`record_l2_membership_active` compares the direction of
     the retry's own row)."""
     result = await db.execute(
@@ -379,13 +397,6 @@ def _landed_join_failure(last_error: str) -> str:
     if is_retryable_failure(last_error):
         return LANDED_JOIN_PENDING_REMOVAL
     return f"{last_error}{PINNED_LANDED_JOIN_ENDING}"
-
-
-def _own_number_pending_removal(model=L2PortAssignment):
-    """SQL: a release-direction row that supersede_l2_release_if_reclaimed judges by its own
-    number only: one parked for a landed add (issue #1413), or one that owes a landed join's
-    removal (issue #2176)."""
-    return _landed_add_pending_removal(model) | _owes_landed_join(model)
 
 
 async def membership_owes_undo(
@@ -546,7 +557,8 @@ async def _find_reusable_failed(
     port onto it. Issue #2132: a row on another allocation that owes a removal from its
     own (`_owes_removal`) is never offered (`_may_serve_allocation`): the flip or park
     then writes a row of its own, and the owed removal keeps its row. A pending join on
-    another ACTIVE allocation is offered, and the writer parks it instead of moving it.
+    another ACTIVE allocation is offered, and the writer parks it instead of moving it. A
+    join another pass has started on another allocation is not offered (WIRE-L2-9).
     """
     # Refreshed, not the copy an earlier step of the switch walk left in the session: the
     # writers compare the allocation read here.
@@ -558,6 +570,7 @@ async def _find_reusable_failed(
             L2PortAssignment.port == port,
             L2PortAssignment.status == "FAILED",
             _may_serve_allocation(prefer_allocation),
+            (L2PortAssignment.vlan_assignment_id == prefer_allocation) | _not_a_started_join(),
         )
         .order_by(*_allocation_first(prefer_allocation), *KEY_ROW_ORDER)
         .execution_options(populate_existing=True)
@@ -1200,6 +1213,7 @@ async def release_l2_membership(
     expected_vlan_assignment_id: uuid.UUID | str | None = None,
     removal_driven: bool = True,
     row_id: uuid.UUID | None = None,
+    own_claim: datetime | None = None,
 ) -> L2PortAssignment | None:
     """Flip this reservation's ACTIVE (or retried-FAILED) membership for a port to RELEASED.
 
@@ -1237,15 +1251,24 @@ async def release_l2_membership(
     the write never lands on the other one, which the caller did not check and another
     pass may hold a claim on. None means not given, and the key's order picks the row as
     above.
+
+    A join another pass has started (`is_started_join`) is never released: that pass has
+    asked the switch for the port since, or is about to (WIRE-L2-9). `own_claim` is the stamp
+    of the caller's own claim: a retry's removal on an ended reservation may hold a row a
+    late failure write turned back to intended ACTIVE (WIRE-CLAIM-1), and releases it.
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
 
+    releasable = _not_a_started_join()
+    if own_claim is not None:
+        releasable |= L2PortAssignment.claimed_until == own_claim
     stmt = select(L2PortAssignment).where(
         L2PortAssignment.reservation_id == res_uuid,
         L2PortAssignment.switch_device_id == switch_uuid,
         L2PortAssignment.port == port,
         L2PortAssignment.status != "RELEASED",
+        releasable,
     )
     if expected_vlan_assignment_id is not None:
         stmt = stmt.where(
@@ -1332,7 +1355,7 @@ async def _record_l2_failed_for_row(
         if is_retryable_failure(last_error):
             # Issue #1413: a failed removal of a row parked for a landed add keeps its
             # reason (JOIN_UNDO_PENDING_REMOVAL, FROZEN_JOIN_PENDING_REMOVAL), so the
-            # own-number supersession rule and the owed undo's settle still apply to it.
+            # owed undo's settle and the frozen park's rule still apply to it.
             # A pinned non-retryable failure is recorded instead, as on any row, so the
             # tick stops selecting a row it cannot drive.
             kept.append((_landed_add_pending_removal(), L2PortAssignment.last_error))
@@ -1450,6 +1473,28 @@ def _log_landed_add_reason_kept(row: L2PortAssignment, last_error: str) -> None:
             "vlan_assignment_id": str(row.vlan_assignment_id),
         },
     )
+
+
+def _left_by_a_key_failure(
+    row: L2PortAssignment, intended: str, vlan_uuid: uuid.UUID | None
+) -> str | None:
+    """Why a failure written by key leaves the port's row as it stands, or None when it is
+    written on the row. A build failure leaves an ACTIVE row (the #412 rule), and a row
+    parked for an add known to have landed on its number (issue #1413), which it would
+    otherwise move off that number. A join another pass has started is left to its holder
+    (WIRE-L2-9), but for the failed removal of another allocation's number, `vlan_uuid`,
+    which is recorded beside it."""
+    if is_started_join(row) and (
+        intended == "ACTIVE" or vlan_uuid in (None, row.vlan_assignment_id)
+    ):
+        return "another pass has started the port's join"
+    if intended != "ACTIVE":
+        return None
+    if row.status == "ACTIVE":
+        return "row is ACTIVE (a concurrent writer won)"
+    if row.intended == "RELEASED" and row.last_error in _LANDED_ADD_REASONS:
+        return "the row is parked for the removal of an add that landed on its number"
+    return None
 
 
 async def record_l2_failed(
@@ -1634,6 +1679,20 @@ async def record_l2_failed(
             .with_for_update()
         )
         row = result.scalars().first()
+        if row is not None:
+            left_because = _left_by_a_key_failure(row, intended, vlan_uuid)
+            if left_because is not None:
+                logger.warning(
+                    "Ignoring stale L2 %s failure for switch %s port %s, reservation %s: %s",
+                    "build" if intended == "ACTIVE" else "release",
+                    switch_uuid,
+                    port,
+                    res_uuid,
+                    left_because,
+                )
+                # Nothing is written: end the transaction so the row lock is not held.
+                await db.commit()
+                return row
         parked_on = None
         if row is not None and vlan_uuid is not None:
             parked_on = await _pending_join_elsewhere(db, row.id, vlan_uuid)
@@ -1646,34 +1705,10 @@ async def record_l2_failed(
                 continue
             row = None
         if row is not None:
-            if row.status == "ACTIVE" and intended == "ACTIVE":
-                logger.warning(
-                    "Ignoring stale L2 build failure for switch %s port %s, reservation %s: "
-                    "row is ACTIVE (a concurrent writer won)",
-                    switch_uuid,
-                    port,
-                    res_uuid,
-                )
-                # Nothing is written: end the transaction so the row lock is not held.
-                await db.commit()
-                return row
             # Issue #1413: judged on the row as read, before the writes below.
             owed = row.status == "FAILED" and row.intended == "RELEASED"
             landed_add = owed and row.last_error in _LANDED_ADD_REASONS
             landed_join = owed and owes_a_landed_join(row.last_error)
-            if intended == "ACTIVE" and landed_add:
-                # Issue #1413: a build failure never moves a row off the number an add is
-                # known to have landed on (a lost join's owed removal, or a frozen join);
-                # the row is left as it is.
-                logger.warning(
-                    "Ignoring L2 build failure for switch %s port %s, reservation %s: the "
-                    "row is parked for the removal of an add that landed on its number",
-                    switch_uuid,
-                    port,
-                    res_uuid,
-                )
-                await db.commit()
-                return row
             # A failed removal of such a row keeps its reason, so the own-number rules still
             # apply to it, unless the failure is a pinned non-retryable one (a deleted
             # switch, a broken driver package): that reason is recorded, so the tick stops
@@ -1796,30 +1831,31 @@ async def park_stale_l2_build(
     with no resolvable VLAN number there is nothing for the release channel to drive, so
     such rows are settled directly via release_l2_membership instead.
 
+    A row under another pass's live claim is left as it is, and None is answered: that pass
+    is driving the same removal, or it has started the port's join (WIRE-L2-9), which only
+    its holder may settle. In the second case the row's key joins `hold.opposed`: the holder
+    is joining what the pass wants gone, so the reconcile drives nothing for it and is
+    applied again (issue #2283, the L1 rule).
+
     `hold` (a `wiring_claim.ParkHolds`) is passed by the two passes that drive the
     row's remove_from_vlan themselves right after this park, with no claim: the
-    terminal teardown (issue #1814) and the wiring_changed reconcile (issue #1823). A
-    row no pass holds is then left held (`claimed_until` now plus `hold_budget`, or one
-    remove's `claim_budget()` when none is given, `wiring_claim.park_hold_stamp`)
-    instead of unclaimed, so neither the retry tick's due select nor a claim takes it
-    while the pass drives it; a row still intended ACTIVE under a live claim (a retry
-    pass's build claim) is parked with that claim cleared and no hold, as before #1814.
-    Those passes also drive a FAILED row another writer moved into the release
+    terminal teardown (issue #1814) and the wiring_changed reconcile (issue #1823). The
+    row is then left held (`claimed_until` now plus `hold_budget`, or one remove's
+    `claim_budget()` when none is given, `wiring_claim.park_hold_stamp`) instead of
+    unclaimed, so neither the retry tick's due select nor a claim takes it while the pass
+    drives it. Those passes also drive a FAILED row another writer moved into the release
     direction before this park, and the teardown a row that owes a lost join's removal
     (JOIN_UNDO_PENDING_REMOVAL) or a landed join's (LANDED_JOIN_PENDING_REMOVAL), so with
     `hold` such a row is held the same way, with its direction, attempts, and reason kept,
     but for the attempts of a row that owes a landed join's removal, which start at 0 as
-    those of a pending join parked here do; under another pass's live claim it is
-    left as it is and None is answered (issue #1823), since that pass is driving the
-    same removal. A row no longer FAILED is answered as it is after a commit that
-    releases its lock (every caller): the reconcile removes an ACTIVE one (a retry
-    built it since the pass read it) through its ordinary remove gate, unheld, as
-    before #1823, since no retry channel selects or claims an ACTIVE row. Each stamp is
+    those of a pending join parked here do. A row no longer FAILED is answered as it is
+    after a commit that releases its lock (every caller): the reconcile removes an ACTIVE
+    one (a retry built it since the pass read it) through its ordinary remove gate, unheld,
+    as before #1823, since no retry channel selects or claims an ACTIVE row. Each stamp is
     recorded in `hold` after the commit, with the row's key (switch id, port, and
     allocation id), which the teardown's renewals use (`ParkHolds.renew`). The pass's
     release or failure write clears the stamp, and so does `ParkHolds.clear` when the
-    pass ends before either. Every other caller hands the row to the release channels
-    and drops the claim (issue #817).
+    pass ends before either. Every other caller hands the row to the release channels.
     """
     # Issue #1413: read under the row lock (nothing on SQLite), and park only a row that
     # is still a pending build: one another writer moved into the release direction
@@ -1834,13 +1870,15 @@ async def park_stale_l2_build(
         # minutes, in this session.
         await db.commit()
         return row
+    key = (str(row.switch_device_id), row.port, str(row.vlan_assignment_id))
+    if claim_is_live(row.claimed_until):
+        if hold is not None and row.intended == "ACTIVE":
+            hold.opposed.add(key)
+        await db.rollback()
+        return None
     budget = hold_budget if hold_budget is not None else claim_budget()
     stamp = park_hold_stamp(row.claimed_until, budget) if hold is not None else None
-    key = (str(row.switch_device_id), row.port, str(row.vlan_assignment_id))
     if row.intended != "ACTIVE":
-        if hold is not None and stamp is None:
-            await db.rollback()
-            return None
         if stamp is not None:
             row.claimed_until = stamp
             if owes_a_landed_join(row.last_error):
@@ -2057,116 +2095,37 @@ async def supersede_l2_release_if_reclaimed(
     db: AsyncSession,
     row: L2PortAssignment,
 ) -> bool:
-    """Settle a release-direction FAILED membership as RELEASED, no driver call, when a
-    live membership already accounts for the port; True when it did, False when a
-    driver remove is warranted. The L2 analogue of supersede_release_if_reclaimed.
+    """Settle a release-direction FAILED membership as RELEASED, no driver call, when a live
+    membership already accounts for the port in the row's own number; True when it did,
+    False when a driver remove is warranted.
 
-    Two device models of a membership meet here, and HERD does not know which one a
-    switch follows. On the SR Linux driver (drivers/srl_l2), the only real L2 driver in
-    the repo, an add is a bridged subinterface per VLAN number, so a port can be a
-    member of several numbers at once and a membership in one number leaves it in the
-    others. On a device with one access VLAN per port (classic IOS), a newer add
-    replaces the old number, and `no switchport access vlan <N>` resets the port's
-    access VLAN to the default; whether such a device ignores or rejects a removal
-    naming a number the port is not in is not verified here. What a driver must do then
-    is in the driver contract (docs/DRIVERS.md, "A removal touches only the VLAN it
-    names", issue #2202); HERD cannot tell a driver that ignores it, so the rule below
-    does not assume it is kept. The seeded drivers in
-    seedtools/drivers.py are record-only stubs that send IOS-like command strings
-    (their add sends `switchport mode tagged`, not a real IOS mode), not a model of
-    either device. So the rule depends on the row:
+    Only the row's own number counts: an ACTIVE membership on the same (switch, port), of any
+    reservation, on an ACTIVE allocation holding it (`port_holds_number_live`). A holder in
+    another number, another reservation's or this one's, does not settle the row, and the
+    removal is driven. On a switch where a port is a member of several numbers at once
+    (drivers/srl_l2) the port may still be in the row's number beside the holder's; on a
+    switch with one access VLAN per port the driver contract keeps the holder's membership
+    ("A removal touches only the VLAN it names", docs/DRIVERS.md, issue #2202).
 
-    - An ordinary release row (a failed leave, a parked stale or teardown build, or a
-      pending join parked when its port joined on another allocation):
-      another reservation's ACTIVE membership on the same (switch, port), in any
-      number, supersedes it. On a one-access-VLAN device the holder's add already took
-      the port out of this row's number, and re-firing remove_from_vlan could strip the
-      holder if the driver ignores the contract. On a per-number device the port can
-      stay in this row's number; that window predates issue #1413 and is listed under
-      the spec's Open defects as an owner decision. Issue #2132: such a row is also
-      settled when an ACTIVE membership on that (switch, port), of any reservation, this
-      one included, sits on an ACTIVE allocation holding the row's own number
-      (port_holds_number_live): since a failed leave keeps its row when the port joins
-      again, the port's later join on another allocation of the same number (a
-      re-allocation of the same reservation usually takes the same number, WIRE-VLAN-2)
-      needs that number kept. This reservation's ACTIVE membership in another number
-      does not settle it, and the removal is driven.
-    - A row parked for an add known to have landed on the row's own number, after the
-      add could no longer be recorded ACTIVE (FROZEN_JOIN_PENDING_REMOVAL, issue #461,
-      and JOIN_UNDO_PENDING_REMOVAL, issue #1413), and a row that owes the removal of a
-      join that landed or may have, of a port joined on another allocation
-      (LANDED_JOIN_PENDING_REMOVAL, issue #2176): only an ACTIVE membership on that
-      (switch, port), of any reservation, on an ACTIVE allocation holding the row's own
-      number (port_holds_number_live) supersedes it. A holder in another number does
-      not, and the removal of the row's number is driven; on a one-access-VLAN device
-      whose driver ignores the contract that removal may strip the holder. The two
-      failure writers keep these reasons on a failed removal, so the rule holds across
-      retries; after a pinned non-retryable failure it holds for LANDED_JOIN_PENDING_REMOVAL
-      alone, which stays behind that failure's own reason (`_landed_join_failure`).
-
-    Which rule applies, and the row's number, are read from the row as it stands in
-    `db` (the caller's write_guard holds its lock), not from `row`. A row of the second
-    kind whose allocation no longer resolves to a number is never settled here. An
-    ordinary row is released only if it is still FAILED and on the allocation the caller
-    read (release_l2_membership with that allocation and no driver call); otherwise
-    (moved onto another allocation, or recorded ACTIVE by another pass's join) nothing
-    is written and False sends the caller on to its planned removal, which the claim
-    then refuses for a row that is no longer FAILED.
+    The row's number is read from its allocation as the caller read it, and the row is
+    released only if it is still FAILED on that allocation (release_l2_membership with no
+    driver call); otherwise (moved, or recorded ACTIVE by another pass's join) nothing is
+    written and False sends the caller on to its planned removal, which the claim then
+    refuses for a row that is no longer FAILED. A row whose allocation resolves to no number
+    is never settled here.
     """
     from app.models.vlan_assignment import VlanAssignment
 
-    own_number = (
+    number = (
         await db.execute(
-            select(L2PortAssignment.vlan_assignment_id).where(
-                L2PortAssignment.id == row.id, _own_number_pending_removal()
-            )
+            select(VlanAssignment.vlan_id).where(VlanAssignment.id == row.vlan_assignment_id)
         )
-    ).first()
-    if own_number is not None:
-        number = (
-            await db.execute(
-                select(VlanAssignment.vlan_id).where(VlanAssignment.id == own_number[0])
-            )
-        ).scalar_one_or_none()
-        if number is None or not await port_holds_number_live(
-            db, row.switch_device_id, row.port, number
-        ):
-            return False
-        # Issue #2132: this row only, on its own allocation, never another live row of
-        # the port (an ACTIVE row of the port on another allocation comes first in
-        # KEY_ROW_ORDER and would have been released instead).
-        await release_l2_membership(
-            db,
-            row.reservation_id,
-            row.switch_device_id,
-            row.port,
-            expected_vlan_assignment_id=own_number[0],
-            row_id=row.id,
-        )
-        return True
-    result = await db.execute(
-        select(L2PortAssignment.id).where(
-            L2PortAssignment.switch_device_id == row.switch_device_id,
-            L2PortAssignment.port == row.port,
-            L2PortAssignment.reservation_id != row.reservation_id,
-            L2PortAssignment.status == "ACTIVE",
-        )
-    )
-    if result.first() is None:
-        # Issue #2132: the port holds this row's own number through a live membership
-        # (this reservation's join on another allocation of the same number, most
-        # often), so a removal of that number would take the live membership out.
-        number = (
-            await db.execute(
-                select(VlanAssignment.vlan_id).where(VlanAssignment.id == row.vlan_assignment_id)
-            )
-        ).scalar_one_or_none()
-        if number is None or not await port_holds_number_live(
-            db, row.switch_device_id, row.port, number
-        ):
-            return False
-    # Issue #1413: never a row moved onto another allocation since the caller read it;
-    # such a row is not settled here, and False sends the caller to its removal. Issue
+    ).scalar_one_or_none()
+    if number is None or not await port_holds_number_live(
+        db, row.switch_device_id, row.port, number
+    ):
+        return False
+    # Issue #1413: never a row moved onto another allocation since the caller read it. Issue
     # #2132: this row only (`row_id`), never another live row of the port.
     released = await release_l2_membership(
         db,
@@ -2203,7 +2162,7 @@ async def settle_removal_if_number_held(
 
     True when an ACTIVE membership on the row's (switch, port), of any reservation,
     sits on an ACTIVE allocation holding `vlan_id` (port_holds_number_live, the check
-    the lost join's undo and the retry's supersession of a landed add's removal make).
+    the lost join's undo and the retry's supersession make).
     The row is then released with no driver call if, read under its lock, it is still
     FAILED on the allocation the pass read (release_l2_membership with that allocation,
     the row's id, and no driver call, which also clears its claim); otherwise (moved
@@ -2211,9 +2170,8 @@ async def settle_removal_if_number_held(
     as it stands. Either way the caller neither parks nor removes it. False, with
     nothing written, when `vlan_id` is None (a row with no resolvable number is never
     settled here) and when no such membership exists. A membership on the port in
-    another number does not count: the ordinary rule of WIRE-LEDGER-16 is not applied
-    here. The check and the removal the pass drives after a False are two
-    steps, as in the undo.
+    another number does not count. The check and the removal the pass drives after a False
+    are two steps, as in the undo.
     """
     if vlan_id is None:
         return False
@@ -2257,33 +2215,17 @@ async def park_stale_l2_build_unless_number_held(
     `read_row` is the copy of the row the reconcile read, and `vlan_id` the number of
     the allocation it read the row on, the number the reconcile's removal names. The
     row is read `FOR UPDATE` in `db` (nothing on SQLite), at the row's own step in the
-    apply, right before its removal gate. When it is FAILED:
+    apply, right before its removal gate. When it is FAILED under no live claim
+    (`claimed_until` null or expired), `settle_removal_if_number_held` runs: when an ACTIVE
+    membership of any reservation on the row's (switch, port) sits on an ACTIVE allocation
+    holding `vlan_id`, the row is released with no driver call while it is still FAILED on
+    the allocation the reconcile read (its claim cleared), or left as it stands when it
+    moved since, and None is answered.
 
-    - under no live claim (`claimed_until` null or expired), `settle_removal_if_number_held`
-      runs: when an ACTIVE membership of any reservation on the row's (switch, port)
-      sits on an ACTIVE allocation holding `vlan_id`, the row is released with no
-      driver call while it is still FAILED on the allocation the reconcile read (its
-      claim cleared), or left as it stands when it moved since, and None is answered;
-    - under another pass's live claim, the same check (`port_holds_number_live`) runs,
-      and when it holds the row goes to `park_stale_l2_build` (in the same transaction,
-      which still holds the lock) and None is answered whatever the park answers. A row
-      still intended ACTIVE (a build retry's claim) is then parked FAILED intended
-      RELEASED under `reason`, attempts 0, its claim cleared and no hold written,
-      exactly as when no membership holds the number, but no removal is driven. The
-      release-direction retry later settles the parked row by WIRE-LEDGER-16 (another
-      reservation's ACTIVE row on the port: released with no driver call). The build
-      in flight finds its failure write refused (the claim it wrote is gone). Its
-      success finds the allocation it used released by the reservation-wide check that
-      ends the reconcile, and its add is undone, its live-holder check first; or it comes
-      before that check, or the check kept that allocation, and then the parked row is not
-      flipped (`record_l2_membership_active`). An add on the row's own allocation leaves
-      the row owing its removal; one on an allocation the retry resolved afresh records a
-      row of its own there, ACTIVE with its intent gone (the #1481 limit). A row already
-      intended RELEASED (a release retry's claim) is left as it is, nothing written.
-
-    Otherwise, and for a row that is not FAILED, the row goes to `park_stale_l2_build`
-    as before #2092 (in the same transaction, which still holds the lock). A None makes
-    `RemovalParks.park` decline the key, so the apply drives and writes nothing for it.
+    Otherwise the row goes to `park_stale_l2_build` (in the same transaction, which still
+    holds the lock), which leaves a row under another pass's live claim as it is and answers
+    None. A None makes `RemovalParks.park` decline the key, so the apply drives and writes
+    nothing for it.
     """
     locked = (
         await db.execute(
@@ -2293,33 +2235,14 @@ async def park_stale_l2_build_unless_number_held(
             .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
-    if locked is not None and locked.status == "FAILED":
-        if claim_is_live(locked.claimed_until):
-            if await port_holds_number_live(db, locked.switch_device_id, locked.port, vlan_id):
-                # Park a build as the path with no holder does (the claim cleared, no
-                # hold), but drive no removal. The commit ends the transaction whatever
-                # the park wrote, releasing the row lock before the switch walk goes on.
-                build = locked.intended == "ACTIVE"
-                await park_stale_l2_build(db, assignment_id, reason, hold=hold)
-                await db.commit()
-                logger.info(
-                    "Left VLAN %s on switch %s port %s: a live membership holds that "
-                    "number there; reservation %s's row %s, under another pass's claim, "
-                    "is %s with no driver call",
-                    vlan_id,
-                    locked.switch_device_id,
-                    locked.port,
-                    locked.reservation_id,
-                    locked.id,
-                    "parked for the release retry" if build else "left as it stands",
-                    extra={"action": "l2_removal_skipped_for_live_holder"},
-                )
-                return None
-        elif await settle_removal_if_number_held(db, read_row, vlan_id):
-            # The release committed, or (the row moved) nothing was written: either way
-            # end the transaction so the row lock is not held through the switch walk.
-            await db.commit()
-            return None
+    judged = (
+        locked is not None and locked.status == "FAILED" and not claim_is_live(locked.claimed_until)
+    )
+    if judged and await settle_removal_if_number_held(db, read_row, vlan_id):
+        # The release committed, or (the row moved) nothing was written: either way end the
+        # transaction so the row lock is not held through the switch walk.
+        await db.commit()
+        return None
     return await park_stale_l2_build(db, assignment_id, reason, hold=hold)
 
 
@@ -2384,6 +2307,11 @@ async def due_failed_l2_rows(
 ) -> list[L2PortAssignment]:
     """FAILED membership rows still under the attempts cap, oldest first, batch-capped.
 
+    A join that was started and whose pass recorded nothing (JOIN_STARTED, WIRE-L2-9) is a
+    candidate at the cap too, once its claim has ended: a save starts a join whatever the
+    row's attempts, and leaves it to its holder afterwards. The drive records an outcome,
+    which replaces the reason, so the cap holds again from there.
+
     The background auto-retry channel's per-tick L2 candidate set, the due_failed_rows
     analogue. It carries the same drive rule, wiring_due.tick_would_drive (issue
     #1190): a row with a pinned non-retryable reason and a build-direction row of a
@@ -2402,7 +2330,8 @@ async def due_failed_l2_rows(
         select(L2PortAssignment)
         .where(
             L2PortAssignment.status == "FAILED",
-            L2PortAssignment.attempts < max_attempts,
+            (L2PortAssignment.attempts < max_attempts)
+            | (L2PortAssignment.last_error == JOIN_STARTED),
             unclaimed(L2PortAssignment, now),
             tick_would_drive(L2PortAssignment),
         )
@@ -2411,26 +2340,3 @@ async def due_failed_l2_rows(
         .with_for_update(skip_locked=True, of=L2PortAssignment.__table__)
     )
     return list(result.scalars().all())
-
-
-async def count_active_memberships_for_vlan(
-    db: AsyncSession,
-    vlan_assignment_id: uuid.UUID | str,
-) -> int:
-    """Count ACTIVE membership rows referencing a vlan_assignment (allocation coupling).
-
-    The allocation lifecycle hinge (ADR 0009 Decision 4): a fabric's VLAN-number
-    allocation is released when its last ACTIVE membership leaves. The reconcile calls
-    this after driving removes and adds; a zero count means the allocation is orphaned
-    and the caller releases the vlan_assignments row.
-    """
-    vlan_uuid = _as_uuid(vlan_assignment_id)
-    result = await db.execute(
-        select(func.count())
-        .select_from(L2PortAssignment)
-        .where(
-            L2PortAssignment.vlan_assignment_id == vlan_uuid,
-            L2PortAssignment.status == "ACTIVE",
-        )
-    )
-    return int(result.scalar_one())

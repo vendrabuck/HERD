@@ -1045,10 +1045,10 @@ async def test_a_held_allocation_logs_no_lost_race_line(caplog):
     assert (await _allocations_by_id([alloc]))[alloc].status == "ACTIVE"
 
 
-async def test_an_allocation_already_released_is_skipped_with_no_line(caplog):
+async def test_an_allocation_already_released_is_left_with_one_line(caplog):
     """A RELEASED allocation handed to a pass (the retry channels pass allocations of
-    superseded rows that may be released already) is skipped at the ACTIVE read with
-    no line at all, no write, and no driver call: released_at stays as it was."""
+    settled rows that may be released already): the compare-and-swap matches nothing, one
+    INFO line says so, and there is no write and no driver call."""
     from sqlalchemy import update
 
     alloc = await _seed_allocation(RES_ID, uuid.uuid4(), 100, [SW_L2], [SW_L2])
@@ -1062,8 +1062,8 @@ async def test_an_allocation_already_released_is_skipped_with_no_line(caplog):
         calls = await _release_with([alloc])
 
     assert calls == []
-    assert [r for r in caplog.records if str(alloc) in r.getMessage()] == []
-    assert _lost_race_records(caplog) == []
+    assert len([r for r in caplog.records if str(alloc) in r.getMessage()]) == 1
+    assert len(_lost_race_records(caplog)) == 1
     row = (await _allocations_by_id([alloc]))[alloc]
     assert (row.status, row.released_at, row.defined_switch_ids) == ("RELEASED", None, [SW_L2])
 
@@ -1200,9 +1200,10 @@ async def test_release_lost_to_a_concurrent_release_drives_no_delete(caplog):
 
 
 async def test_release_lost_to_a_concurrent_join_keeps_the_allocation_active(caplog):
-    """A membership joins the allocation after the orphan check: the guarded write
-    names "no ACTIVE membership", so it matches nothing, the allocation stays ACTIVE
-    with its definitions, and no delete_vlan strips the VLAN the new member uses."""
+    """A membership joins the allocation as the pass asks about it: the guarded write
+    names "no unreleased membership", so it matches nothing, the allocation stays ACTIVE
+    with its definitions, and no delete_vlan strips the VLAN the new member uses. An
+    allocation its members keep is the ordinary case, so no line is logged."""
     alloc = await _seed_allocation(RES_ID, uuid.uuid4(), 100, [SW_L2], [SW_L2])
 
     with caplog.at_level(logging.INFO, logger="app.services.nats_consumer"):
@@ -1211,7 +1212,7 @@ async def test_release_lost_to_a_concurrent_join_keeps_the_allocation_active(cap
     assert calls == []
     row = (await _allocations_by_id([alloc]))[alloc]
     assert (row.status, row.released_at, row.defined_switch_ids) == ("ACTIVE", None, [SW_L2])
-    assert len(_lost_race_records(caplog)) == 1
+    assert _lost_race_records(caplog) == []
 
 
 async def test_release_loser_never_touches_a_reallocation_of_the_same_number(caplog):
@@ -1479,6 +1480,38 @@ async def test_a_define_undo_is_skipped_when_the_number_was_reallocated_in_reach
     assert (rows[rival].status, rows[rival].defined_switch_ids) == ("ACTIVE", [SW_MID])
 
 
+@pytest.mark.parametrize(
+    "row", [{"status": "ACTIVE"}, {"status": "FAILED", "intended": "RELEASED"}], ids=["in", "owed"]
+)
+async def test_a_define_undo_is_skipped_where_another_allocation_s_row_has_a_port_in_the_number(
+    row,
+):
+    """The same rule for a row on another allocation of the number, a RELEASED one here:
+    cabling is not asked, and the VLAN stays."""
+    alloc = await _seed_allocation(RES_ID, FABRIC, 100, [SW_MID], [])
+    other = await _seed_allocation(OTHER_RES, uuid.uuid4(), 100, [SW_MID], [SW_MID])
+    async with TestSessionLocal() as s:
+        await s.execute(
+            update(VlanAssignment).where(VlanAssignment.id == other).values(status="RELEASED")
+        )
+        s.add(
+            L2PortAssignment(
+                reservation_id=uuid.UUID(OTHER_RES),
+                vlan_assignment_id=other,
+                switch_device_id=uuid.UUID(SW_MID),
+                port="0/0/9",
+                **row,
+            )
+        )
+        await s.commit()
+
+    fetch = AsyncMock(side_effect=AssertionError("cabling is not asked"))
+    failures, calls = await _define([alloc], _release_before_recording(SW_MID), fetch=fetch)
+
+    assert [c[0] for c in calls if c[0] in ("create_vlan", "delete_vlan")] == ["create_vlan"]
+    assert set(failures) == {SW_MID}
+
+
 async def test_a_define_undo_that_cannot_be_judged_is_skipped_and_logged(caplog):
     alloc = await _seed_allocation(RES_ID, FABRIC, 100, [SW_MID], [])
     await _seed_allocation(OTHER_RES, uuid.uuid4(), 100, [SW_L2_C], [SW_L2_C])
@@ -1524,9 +1557,9 @@ async def test_a_failed_define_undo_is_logged_and_the_failures_stand(caplog):
 
 async def test_joins_of_a_switch_whose_define_lost_are_parked_not_driven():
     """Through the shared apply: the add on the switch whose create lost to the release
-    is parked with the lost-join reason (no create_vlan prefix) and no add_to_vlan; the
-    add on the switch recorded before the release is driven and then loses at its own
-    guarded write. No ACTIVE membership ends on the released allocation."""
+    is parked with the lost-join reason (no create_vlan prefix); the add on the switch
+    recorded before the release finds the allocation RELEASED at its start and is recorded
+    under the same reason. Neither is driven (WIRE-L2-9)."""
     from app.services.l2_membership_service import JOIN_LOST_ALLOCATION_RELEASED
     from app.services.nats_consumer import _apply_l2_memberships
 
@@ -1542,12 +1575,7 @@ async def test_joins_of_a_switch_whose_define_lost_are_parked_not_driven():
         stack.enter_context(_release_before_recording(SW_MID))
         await _apply_l2_memberships(RES_ID, [], adds, _reader([]), _db_session_factory())
 
-    adds_driven = [(c[1], c[2]) for c in calls if c[0] == "add_to_vlan"]
-    assert adds_driven == [(SW_L2, "0/0/1")]
-    # Issue #1413: the add driven on the already-defined switch is undone in the pass.
-    assert [(c[0], c[1], c[2], c[3]) for c in calls if c[0] == "remove_from_vlan"] == [
-        ("remove_from_vlan", SW_L2, "0/0/1", 100)
-    ]
+    assert [c for c in calls if c[0] in ("add_to_vlan", "remove_from_vlan")] == []
     rows = {(str(r.switch_device_id), r.port): r for r in await _membership_rows()}
     assert set(rows) == {(SW_L2, "0/0/1"), (SW_MID, "0/0/1")}
     for row in rows.values():
