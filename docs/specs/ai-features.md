@@ -162,7 +162,7 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   Pinned by: `services/ai-orchestrator/tests/test_status.py` (`test_status_purpose_classification_true_only_when_flag_and_enabled`, `test_status_purpose_classification_false_when_unconfigured_even_with_flag_on`); `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_status_reports_recipe_authoring_flag`)
 - **AI-PROV-9.** Streaming is optional per provider: the anthropic provider streams; the
   openai_compat provider has no `call_stream`, so the streaming assistant runs the
-  buffered loop and emits the finished answer as tokens followed by `done`. \
+  loop buffered and emits the finished answer as tokens followed by `done`. \
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`answer_reservation_question_streaming`, `_whole_answer_events`); `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`call_stream`) \
   Pinned by: `services/ai-orchestrator/tests/test_ai_client.py` (`test_streaming_falls_back_when_provider_lacks_call_stream`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_a_provider_that_cannot_stream_sends_no_status_and_the_answers_text`)
 - **AI-PROV-10.** Both providers turn a connection, DNS, TLS, or transport failure into
@@ -1650,7 +1650,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   request. The fallback is logged once as `ai_assistant_closing_call_fallback` with its
   reason and the error's class and status only. The turn's token usage counts every answered
   request, the discarded first reply included, and a refused request reports none;
-  the turn's iteration count is the loop's, and the buffered loop's
+  the turn's iteration count is the loop's, and a buffered turn's
   `ai_assistant_iteration_cap` log names the closing requests made. The closing call
   is buffered on the streaming route as well, so no frame is sent from a request it
   refused or a reply it discarded. A model that returns tool calls in the reply kept
