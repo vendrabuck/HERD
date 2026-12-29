@@ -463,6 +463,22 @@ async def test_a_device_owed_anew_during_its_release_is_still_owed_after(bench):
     assert await bench.owed() == {(rid, device)}
 
 
+async def test_devices_owed_anew_and_their_release_lock_their_rows_in_one_order(bench):
+    """A release locks its rows lowest device first; here it has the first and not yet the
+    second when the reservation comes to owe both again, named the other way round."""
+    low, high = sorted((bench.device(), bench.device()))
+    rid = uuid.uuid4()
+    await bench.owe(rid, low, high)
+    async with bench.ledger.sessions() as s:
+        debts = await owed_release.read(s, rid, [low, high])
+        await owed_release.confirm(s, debts[:1])
+        anew = bench.start("second", lambda: bench.owe(rid, high, low))
+        await bench.waits_on("second", anew, "transactionid")
+        assert await owed_release.confirm(s, debts[1:]) == debts[1:]
+        await s.commit()
+    await _done(anew)
+
+
 async def test_the_order_is_never_tried_first_then_longest_ago(bench):
     now = datetime.now(timezone.utc)
     devices = [bench.device() for _ in range(4)]

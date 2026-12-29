@@ -43,6 +43,9 @@ async def owe(
     Which of them are exclusive is not asked here, since inventory may be the one that is
     away: the release reads it. A device owed already starts again as a new debt and keeps
     its place in the sweep's order, so one that is owed again and again passes no other.
+
+    The rows are written in the order `confirm` locks them, so a reservation that comes to
+    owe its devices anew waits for a release of them under way, and neither deadlocks.
     """
     if device_ids is None:
         members = select(ReservationDevice.device_id).where(
@@ -57,7 +60,7 @@ async def owe(
             "owed_at": owed_at,
             "refusals": 0,
         }
-        for device_id in dict.fromkeys(device_ids)
+        for device_id in sorted(set(device_ids))
     ]
     if not rows:
         return
