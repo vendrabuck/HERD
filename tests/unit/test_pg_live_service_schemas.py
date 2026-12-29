@@ -113,6 +113,9 @@ LISTED: dict[str, dict[str, str]] = {
             "in a scratch schema; the suite it takes its seams from names the migrated one"
         ),
         _INVENTORY + "test_apply_job_put_back_live_pg.py": "older than the helper",
+        _RESERVATIONS + "test_fork_device_set_live_pg.py": (
+            "a scratch ledger, and cabling's process on a scratch schema of its own"
+        ),
         _RESERVATIONS + "test_one_connection_at_a_time_live_pg.py": (
             "older than the helper; it reads that the stack's schema holds none of its rows"
         ),

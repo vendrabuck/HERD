@@ -786,7 +786,6 @@ async def test_callback_success_with_repeated_device_ids_attaches_each_once(
 
     fork_mock.assert_awaited_once()
     assert fork_mock.await_args.args[0] == rid
-    assert sorted(str(d) for d in fork_mock.await_args.kwargs["member_device_ids"]) == expected
 
     other = await _get_reservation(bystander)
     assert other.status == ReservationStatus.PENDING_PROVISION
@@ -853,7 +852,6 @@ async def test_callback_success_attaches_each_spelling_of_one_id_once(
     created = await _outbox_rows("herd.reservations.created")
     assert [sorted(row.payload["device_ids"]) for row in created] == [expected]
     fork_mock.assert_awaited_once()
-    assert sorted(str(d) for d in fork_mock.await_args.kwargs["member_device_ids"]) == expected
 
 
 async def test_callback_success_attaches_every_spelling_together_once(

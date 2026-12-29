@@ -153,9 +153,7 @@ async def test_different_reservation_unaffected():
     stuck = await _insert_active()
     healthy = await _insert_active()
 
-    async def fake_create(
-        reservation_id, topology_id, created_by=None, member_device_ids=None, **_
-    ):
+    async def fake_create(reservation_id, topology_id, created_by=None, **_):
         return reservation_id == healthy
 
     create = AsyncMock(side_effect=fake_create)

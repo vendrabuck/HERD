@@ -602,10 +602,10 @@ async def test_a_runtime_error_no_rule_words_answers_the_fixed_detail(network, c
 @pytest.mark.asyncio
 async def test_a_failed_fork_create_logs_only_the_status(network, caplog):
     """Three attempts on a 500; the ERROR line's traceback holds the fixed message."""
-    rid = uuid.uuid4()
+    rid = await _insert(ReservationStatus.ACTIVE, topology_id=TOPOLOGY)
     create = network.post(f"{CAB}/internal/forks").mock(return_value=_error_status(500))
     caplog.set_level(logging.DEBUG)
-    assert await _create_reservation_fork_best_effort(rid, TOPOLOGY, "u", [DEVICE]) is False
+    assert await _create_reservation_fork_best_effort(rid, TOPOLOGY, "u") is False
     assert create.call_count == 3
     assert "Cabling fork-create returned 500" in caplog.text
     _assert_absent(caplog)
@@ -618,7 +618,7 @@ async def test_a_definitive_fork_refusal_logs_the_status_and_device_ids_only(
 ):
     """The membership shape names a UUID that is logged and a non-UUID entry that is
     not; the rest of cabling's detail is never logged (RES-FORK-2)."""
-    rid = uuid.uuid4()
+    rid = await _insert(ReservationStatus.ACTIVE, topology_id=TOPOLOGY)
     named = str(uuid.uuid4())
     detail = {
         "error": "fork_device_not_member",
@@ -630,7 +630,7 @@ async def test_a_definitive_fork_refusal_logs_the_status_and_device_ids_only(
     )
     caplog.set_level(logging.DEBUG)
     try:
-        assert await _create_reservation_fork_best_effort(rid, TOPOLOGY, "u", [DEVICE]) is True
+        assert await _create_reservation_fork_best_effort(rid, TOPOLOGY, "u") is True
         (record,) = [
             r
             for r in caplog.records
@@ -696,10 +696,10 @@ async def test_a_fork_create_that_cannot_reach_cabling_logs_the_httpx_exception_
 ):
     """The fork create calls httpx directly: the failure line's traceback is the
     transport error itself, kept by decision (RES-UPSTREAM-1 and RES-UPSTREAM-3)."""
-    rid = uuid.uuid4()
+    rid = await _insert(ReservationStatus.ACTIVE, topology_id=TOPOLOGY)
     network.post(f"{CAB}/internal/forks").mock(side_effect=httpx.ConnectError("refused"))
     caplog.set_level(logging.DEBUG)
-    assert await _create_reservation_fork_best_effort(rid, TOPOLOGY, "u", [DEVICE]) is False
+    assert await _create_reservation_fork_best_effort(rid, TOPOLOGY, "u") is False
     (record,) = [
         r for r in _records(caplog) if r.__dict__.get("action") == "reservation_fork_create_failed"
     ]

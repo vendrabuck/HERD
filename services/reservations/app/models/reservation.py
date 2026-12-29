@@ -217,7 +217,9 @@ class Reservation(Base):
     )
     # Goes up with every change of the device set, in its transaction, so that a number
     # names one set (RES-FORK-28, migration 0027). Raised by add_devices and replace_devices,
-    # the only writers of the set.
+    # the only writers of the set, on a value read under the row lock; by
+    # fork_device_set.device_set_to_send past a number cabling was told by an edit that
+    # never committed; and by _tell_device_set for the same reason.
     device_set_number: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )

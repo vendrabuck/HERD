@@ -74,6 +74,12 @@ from app.schemas.reservation import (
     ReservationUpdate,
     check_max_duration,
 )
+from app.services.fork_device_set import (
+    DEVICE_SET_TRIES,
+    DeviceSet,
+    for_device_set,
+    told_number,
+)
 from app.services.purpose_service import (
     stamp_purpose_classify_requested,
     validate_purpose_category,
@@ -1198,11 +1204,15 @@ def prune_fork_membership_refused(current_ids: set[uuid.UUID]) -> None:
         _fork_membership_refused.discard(stale_id)
 
 
+# What one try of a fork create may take, a call sent again for a newer device set included,
+# so that a booking takes no longer than its caller waits for it (AI-COMMIT-12).
+_FORK_CREATE_TIMEOUT_SECONDS = 10.0
+
+
 async def _create_reservation_fork(
     reservation_id: uuid.UUID,
     topology_id: uuid.UUID | None,
     created_by: str | None = None,
-    member_device_ids: list[uuid.UUID] | None = None,
 ) -> int | None:
     """Create the editable per-reservation fork in cabling at activation (issue #25).
 
@@ -1215,11 +1225,10 @@ async def _create_reservation_fork(
     Authenticated as a service-to-service call via X-Internal-Token: the booking
     user does not necessarily own the parent topology.
 
-    ``member_device_ids`` is the reservation's device set (D5, the 2026-09-04 fork
-    endpoint-membership fix), forwarded as cabling's required ``member_device_ids``;
-    a caller with no real device list (there is none in this module's unit tests
-    that exercise unrelated behavior) gets the fail-closed empty list, which makes
-    cabling refuse any real canvas endpoint rather than accept one permissively.
+    The reservation's device set (D5, the 2026-09-04 fork endpoint-membership fix) and
+    its number are read for each try, and go as cabling's ``member_device_ids`` and
+    ``device_set_number`` (`for_device_set`, RES-FORK-28). The reads and every call of one
+    try share `_FORK_CREATE_TIMEOUT_SECONDS`.
 
     Returns the created fork's version_number (v1 for a fresh fork; the current max
     for an idempotent re-create), which the caller uses to stage the initial
@@ -1251,19 +1260,26 @@ async def _create_reservation_fork(
         )
         return None
 
-    async with httpx.AsyncClient() as client:
-        resp = await client.post(
-            f"{settings.cabling_service_url}/internal/forks",
-            headers={"X-Internal-Token": settings.internal_api_token},
-            json={
-                "reservation_id": str(reservation_id),
-                "parent_topology_id": str(topology_id),
-                "parent_version_id": None,
-                "created_by": created_by,
-                "member_device_ids": [str(d) for d in (member_device_ids or [])],
-            },
-            timeout=10.0,
-        )
+    async def send(devices: DeviceSet) -> httpx.Response:
+        async with httpx.AsyncClient() as client:
+            return await client.post(
+                f"{settings.cabling_service_url}/internal/forks",
+                headers={"X-Internal-Token": settings.internal_api_token},
+                json={
+                    "reservation_id": str(reservation_id),
+                    "parent_topology_id": str(topology_id),
+                    "parent_version_id": None,
+                    "created_by": created_by,
+                    **devices.as_fields(),
+                },
+                timeout=_FORK_CREATE_TIMEOUT_SECONDS,
+            )
+
+    try:
+        async with asyncio.timeout(_FORK_CREATE_TIMEOUT_SECONDS):
+            resp, _devices = await for_device_set(reservation_id, send)
+    except TimeoutError as exc:
+        raise unreachable("cabling", exc) from exc
     if resp.status_code in (409, 422):
         # Generalized by issue #721 to any 409; scoped to exactly {409, 422} by
         # the S2 review fix (round 2 on 2ade362c): cabling's fork-create route
@@ -1331,7 +1347,6 @@ async def _create_reservation_fork_best_effort(
     reservation_id: uuid.UUID,
     topology_id: uuid.UUID | None,
     created_by: str | None = None,
-    member_device_ids: list[uuid.UUID] | None = None,
     *,
     attempts: int = 3,
     deadline_seconds: float | None = None,
@@ -1415,9 +1430,7 @@ async def _create_reservation_fork_best_effort(
         return True
 
     async def _one_try() -> int | None:
-        create = _create_reservation_fork(
-            reservation_id, topology_id, created_by, member_device_ids
-        )
+        create = _create_reservation_fork(reservation_id, topology_id, created_by)
         if deadline_seconds is None:
             return await create
         try:
@@ -1591,6 +1604,39 @@ async def _void_fork_prune_permits(reservation_id: uuid.UUID) -> None:
             "reservation_fork_prune_permit_unusable", exc, reservation_id=str(reservation_id)
         )
         raise UpstreamAnswerUnusable(CABLING_PRUNE_PERMIT_ANSWER_UNUSABLE) from None
+
+
+# How long an edit of an ACTIVE reservation's devices waits for cabling to take the number
+# of the new set (RES-FORK-27). Short, because the edit holds the device locks and its
+# reservation's row lock meanwhile.
+_TELL_DEVICE_SET_TIMEOUT_SECONDS = 5.0
+
+
+async def _tell_device_set(reservation: Reservation) -> None:
+    """Tell cabling the number of the device set this edit is about to commit (RES-FORK-27).
+
+    The last step before the commit, under the row lock: from cabling's answer on, no call
+    made for an earlier set changes the fork, and none can be made for this one until the
+    commit. When cabling was told a higher number already, by an edit that never committed,
+    this edit takes the next one after it. Raises UpstreamUnavailable (the edit's 503)
+    unless cabling takes the number within `_TELL_DEVICE_SET_TIMEOUT_SECONDS`, all told.
+    """
+    try:
+        async with asyncio.timeout(_TELL_DEVICE_SET_TIMEOUT_SECONDS):
+            for _ in range(DEVICE_SET_TRIES):
+                resp = await _cabling_fork_call(
+                    "PUT",
+                    f"/internal/forks/{reservation.id}/device-set",
+                    json_body={"device_set_number": reservation.device_set_number},
+                )
+                told = told_number(resp)
+                if told is None:
+                    break
+                reservation.device_set_number = told + 1
+    except TimeoutError as exc:
+        raise unreachable("cabling", exc) from exc
+    if resp.status_code != 204:
+        raise answered("Cabling device set", resp.status_code)
 
 
 def _next_prune_stamp(stored: datetime | None) -> datetime:
@@ -2251,7 +2297,6 @@ async def _lazy_create_reservation_fork(
     reservation_id: uuid.UUID,
     topology_id: uuid.UUID | None,
     created_by: str,
-    member_device_ids: list[uuid.UUID],
 ) -> None:
     """Create the fork on a GET-miss for an ACTIVE reservation (ADR 0006 Decision 2).
 
@@ -2261,9 +2306,9 @@ async def _lazy_create_reservation_fork(
     Case A's "start wiring this reservation" trigger. Same idempotent
     POST /internal/forks; cabling builds a null-canvas fork when parent_topology_id
     is null. Raises RuntimeError on a transport failure or a cabling error (including
-    a 409 endpoint-membership refusal, D5 of the 2026-09-04 fix: this path forwards
-    the reservation's real device set so cabling's check runs, but its own error
-    mapping stays the existing generic one) so the caller maps it to 503. Not
+    a 409 endpoint-membership refusal, D5 of the 2026-09-04 fix: this path sends the
+    reservation's device set (`for_device_set`), so cabling's check runs, but its own
+    error mapping stays the existing generic one) so the caller maps it to 503. Not
     best-effort: the user asked to see the fork, so a creation failure must surface,
     not silently yield a 404.
 
@@ -2273,17 +2318,21 @@ async def _lazy_create_reservation_fork(
     a refusal it clears tells the owner once (RES-FORK-25). Both writes are
     best-effort and never change what the caller is answered.
     """
-    resp = await _cabling_fork_call(
-        "POST",
-        "/internal/forks",
-        json_body={
-            "reservation_id": str(reservation_id),
-            "parent_topology_id": str(topology_id) if topology_id else None,
-            "parent_version_id": None,
-            "created_by": created_by,
-            "member_device_ids": [str(d) for d in member_device_ids],
-        },
-    )
+
+    async def send(devices: DeviceSet) -> httpx.Response:
+        return await _cabling_fork_call(
+            "POST",
+            "/internal/forks",
+            json_body={
+                "reservation_id": str(reservation_id),
+                "parent_topology_id": str(topology_id) if topology_id else None,
+                "parent_version_id": None,
+                "created_by": created_by,
+                **devices.as_fields(),
+            },
+        )
+
+    resp, _devices = await for_device_set(reservation_id, send)
     if resp.status_code in (409, 422):
         refused = _fork_create_refused(resp)
         recorded = await _record_wiring_refusal(reservation_id, refused.refusal)
@@ -4082,7 +4131,6 @@ async def create_reservation(
             reservation.id,
             reservation.topology_id,
             created_by=str(user_id),
-            member_device_ids=list(reservation.device_ids),
         )
 
     # 9. The last step, after every step this create owes: the devices read as shared
@@ -4314,7 +4362,6 @@ async def apply_provision_result(
             reservation.id,
             reservation.topology_id,
             created_by=str(reservation.user_id),
-            member_device_ids=list(reservation.device_ids),
         )
         # The last step, after the fork: the devices read as shared before the lock,
         # read again now the attachment is committed (RES-CONFLICT-10).
@@ -5121,7 +5168,7 @@ async def _lose_edit_race(
 
 async def _assert_row_as_read(
     db: AsyncSession,
-    reservation_id: uuid.UUID,
+    reservation: Reservation,
     user_id: uuid.UUID,
     observed_status: ReservationStatus,
     observed_end: datetime,
@@ -5142,7 +5189,11 @@ async def _assert_row_as_read(
     A moved status is the lost race of RES-PATCH-10 (ReservationStatusChanged), a
     moved end or device set is ReservationChangedDuringEdit; either way nothing is
     kept. On SQLite the row lock is a no-op and the comparison still runs.
+
+    The number of the device set is read onto `reservation` here, since the edit raises it
+    and a refused call may have raised it since the first read (`device_set_to_send`).
     """
+    reservation_id = reservation.id
     row = (
         await db.execute(
             select(Reservation.status, Reservation.end_time)
@@ -5163,6 +5214,7 @@ async def _assert_row_as_read(
         ).scalars()
     }
     if to_utc_instant(row.end_time) == observed_end and held == observed_device_ids:
+        await db.refresh(reservation, ["device_set_number"])
         return
     await db.rollback()
     logger.warning(
@@ -5306,7 +5358,9 @@ async def _commit_reservation_edit(
     end_time_changed: bool,
 ) -> None:
     """The last steps of `update_reservation`, once its status guard holds: stage
-    `reservation.updated`, commit, and read the row again."""
+    `reservation.updated`, tell cabling the number of the new device set when an `ACTIVE`
+    reservation's changed, commit, and read the row again. When cabling does not take the
+    number nothing is kept, and the failure is raised (`_tell_device_set`)."""
     # Stage reservation.updated in the same transaction as the edit (issue #21),
     # atomically with the device membership diff. Inventory is written only after
     # this commit (issue #994).
@@ -5331,6 +5385,12 @@ async def _commit_reservation_edit(
             "purpose_category": reservation.purpose_category,
         },
     )
+    if (added_ids or removed_ids) and reservation.status == ReservationStatus.ACTIVE:
+        try:
+            await _tell_device_set(reservation)
+        except Exception:
+            await db.rollback()
+            raise
     await db.commit()
     await db.refresh(reservation)
 
@@ -5548,7 +5608,7 @@ async def update_reservation(
         # already removed. Held to the commit below. A purpose-only edit writes
         # neither and needs no confirmation.
         await _assert_row_as_read(
-            db, reservation_id, user_id, observed_status, observed_end, observed_device_ids
+            db, reservation, user_id, observed_status, observed_end, observed_device_ids
         )
 
     # The fork prunes the reservation owes after this edit, written with it. ACTIVE only,

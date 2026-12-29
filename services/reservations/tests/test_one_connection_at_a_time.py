@@ -38,7 +38,7 @@ from app.models.reservation import (
 )
 from app.routers import purpose_review
 from app.routers.reservations import bearer_scheme
-from app.services import purpose_service
+from app.services import fork_device_set, purpose_service
 from app.services import reservation_service as svc
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
@@ -121,6 +121,7 @@ class Sessions:
 def sessions(monkeypatch):
     seen = Sessions()
     monkeypatch.setattr(svc, "AsyncSessionLocal", seen._recorded(AsyncSessionLocal))
+    monkeypatch.setattr(fork_device_set, "AsyncSessionLocal", seen._recorded(AsyncSessionLocal))
     monkeypatch.setattr(purpose_service, "AsyncSessionLocal", seen._recorded(AsyncSessionLocal))
     monkeypatch.setattr(purpose_review, "AsyncSessionLocal", seen._recorded(AsyncSessionLocal))
     monkeypatch.setattr(svc, "AsyncSession", seen._recorded(AsyncSession))
@@ -408,7 +409,7 @@ async def test_a_fork_read_that_creates_the_fork_is_in_no_transaction_when_it_st
     ):
         resp = await client.get(f"/{mine}/fork")
     assert resp.status_code == (200 if status_code == 201 else 503), resp.text
-    assert sessions.opened == [("_record_wiring_refusal", False)]
+    assert sessions.opened == [("device_set_to_send", False), ("_record_wiring_refusal", False)]
 
 
 @pytest.mark.parametrize("outcome", ["ok", "failed"])

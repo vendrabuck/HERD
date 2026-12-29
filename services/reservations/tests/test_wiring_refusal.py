@@ -36,7 +36,7 @@ from app.models.reservation import (
     wiring_refusal_answer,
 )
 from app.schemas.reservation import PaginatedReservationResponse, ReservationResponse
-from app.services import reservation_service
+from app.services import fork_device_set, reservation_service
 from app.services.reservation_service import (
     _create_reservation_fork_best_effort,
     _fork_create_refused,
@@ -73,6 +73,7 @@ OLD = datetime(2020, 1, 1, tzinfo=timezone.utc)
 def _one_database():
     with (
         patch.object(reservation_service, "AsyncSessionLocal", TestSessionLocal),
+        patch.object(fork_device_set, "AsyncSessionLocal", TestSessionLocal),
         patch.object(expiration, "AsyncSessionLocal", TestSessionLocal),
     ):
         reservation_service._fork_membership_refused.clear()
@@ -950,7 +951,7 @@ class _FakeCabling:
         self.port_holder: uuid.UUID | None = None
         self.on_create = None
 
-    async def create(self, reservation_id, topology_id, created_by=None, member_device_ids=None):
+    async def create(self, reservation_id, topology_id, created_by=None):
         if self.on_create is not None:
             await self.on_create(reservation_id)
         if self.port_holder not in (None, reservation_id):
@@ -1102,7 +1103,7 @@ async def _by_the_sweeps_listing(rid: uuid.UUID, cabling) -> None:
 
 async def _by_a_lazy_create_on_read(rid: uuid.UUID, cabling) -> None:
     cabling.post(FORKS_URL).mock(return_value=httpx.Response(201, json={"version_number": 1}))
-    await reservation_service._lazy_create_reservation_fork(rid, uuid.uuid4(), str(OWNER), [DEV_A])
+    await reservation_service._lazy_create_reservation_fork(rid, uuid.uuid4(), str(OWNER))
 
 
 # Every writer that clears a stored refusal on the ground that the fork now exists.

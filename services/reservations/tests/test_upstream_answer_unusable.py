@@ -630,10 +630,10 @@ BAD_FORK_CREATES = {
 async def test_a_fork_create_answer_it_cannot_use_is_a_logged_failure(network, caplog, body):
     """One attempt (not retried: a 2xx means cabling committed), False for the sweep's
     give-up counter, nothing staged, and one WARNING with the fixed action."""
-    rid = uuid.uuid4()
+    rid = await _insert(ReservationStatus.ACTIVE, topology_id=TOPOLOGY)
     create = network.post(f"{CAB}/internal/forks").mock(return_value=answer(201, body))
     caplog.set_level(logging.DEBUG)
-    assert await _create_reservation_fork_best_effort(rid, TOPOLOGY, "u", [DEVICE]) is False
+    assert await _create_reservation_fork_best_effort(rid, TOPOLOGY, "u") is False
     assert create.call_count == 1
     (record,) = [
         r for r in caplog.records if r.__dict__.get("action", "").startswith("reservation_fork")
@@ -650,10 +650,10 @@ async def test_a_fork_create_answer_it_cannot_use_is_a_logged_failure(network, c
 async def test_a_fork_refusal_whose_body_it_cannot_use_is_still_final(network, body, status):
     """RES-FORK-2: a 409 or 422 is final whatever its body; a list used to raise
     AttributeError, so the refusal was retried as a failure."""
-    rid = uuid.uuid4()
+    rid = await _insert(ReservationStatus.ACTIVE, topology_id=TOPOLOGY)
     create = network.post(f"{CAB}/internal/forks").mock(return_value=answer(status, body))
     try:
-        assert await _create_reservation_fork_best_effort(rid, TOPOLOGY, "u", [DEVICE]) is True
+        assert await _create_reservation_fork_best_effort(rid, TOPOLOGY, "u") is True
         assert create.call_count == 1
         assert rid in _fork_membership_refused
     finally:

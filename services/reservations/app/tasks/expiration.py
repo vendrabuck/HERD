@@ -255,9 +255,7 @@ async def _activate_pending_reservation(reservation_id: uuid.UUID) -> bool:
     # Editable per-reservation fork (best-effort, never raises), mirroring
     # create_reservation's step 8. The reservation.created event is already
     # staged above and the relay will publish it.
-    await _create_reservation_fork_best_effort(
-        reservation_id, topology_id, created_by=str(user_id), member_device_ids=device_ids
-    )
+    await _create_reservation_fork_best_effort(reservation_id, topology_id, created_by=str(user_id))
     logger.info(
         "Scheduled reservation activated: %s",
         reservation_id,
@@ -970,7 +968,6 @@ async def _backstop_missing_forks(known_fork_ids: set[uuid.UUID]) -> None:
             row.id,
             row.topology_id,
             created_by=str(row.user_id),
-            member_device_ids=list(row.device_ids),
             attempts=1,
             deadline_seconds=_FORK_BACKSTOP_CREATE_DEADLINE_SECONDS,
         )
