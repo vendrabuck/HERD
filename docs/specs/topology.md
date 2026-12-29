@@ -1645,10 +1645,11 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_validation_reasons`, `_node_names`, `_shown_name`) \
   Pinned by: `services/cabling/tests/test_bulk.py` (`test_unreachable_edge_rejected_by_validator`, `test_a_reason_quotes_only_the_names_with_a_blank_at_an_end`); `services/cabling/tests/test_route_handlers_direct.py` (`test_import_validation_failure_rejects_row`, `test_an_import_reason_names_lines_and_switches_and_never_an_id`, `test_import_route_reasons_included_in_reject_message`)
 - **TOPO-BULK-13.** A 503 raised while judging a row (`l3_config_unavailable`) stops the
-  whole request with that 503; on a committing import rows already processed keep their
-  committed writes, and on a dry run the rehearsal is rolled back as always. \
-  Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_import_topology_rows`) \
-  Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_import_l3_config_unavailable_aborts_whole_request`)
+  whole request with that 503. Previously committed rows keep their writes. A group of
+  CSV records still being judged (TOPO-BULK-25) rolls back together. A dry run rolls back
+  the whole rehearsal as always. \
+  Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_import_topology_groups`, `_import_topology_rows`) \
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_a_failure_validating_the_second_csv_record_rolls_back_its_group`); `services/cabling/tests/test_route_handlers_direct.py` (`test_import_l3_config_unavailable_aborts_whole_request`)
 - **TOPO-BULK-14.** A row updates only the topology it came from, or none (issue #2382).
   A row with an `id` (`topology_id` in a CSV), which every export writes, updates the
   topology that has that id and no other, and only under that topology's own name: a row
@@ -1711,13 +1712,17 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   reservation does not block, admins skip the check, and the lookup fails open. \
   Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_LOCKED_TOPOLOGY_REASON`) \
   Pinned by: `services/cabling/tests/test_bulk.py` (`test_update_blocked_by_other_users_active_reservation`, `test_update_allowed_when_reservation_is_own`, `test_admin_bypasses_reservation_lock`, `test_reimport_with_a_real_change_beside_load_derived_fields_is_still_locked`)
-- **TOPO-BULK-18.** Each row commits on its own; any other error rejects only that row,
-  rolled back, and the batch continues; the report counts `created`, `updated`,
+- **TOPO-BULK-18.** Each row commits on its own except for CSV records of the same
+  exact name (TOPO-BULK-25). Any other error rolls back the row or group, and the
+  batch continues. The report counts `created`, `updated`,
   `skipped`, and `rejected`. A row whose handling raised something other than an
   `HTTPException` is rejected `row could not be imported: <class>`, the exception's class
-  name and nothing it carries, and logged at warning with the row's index and the class. \
-  Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_tally`, `ROW_FAILED_REASON_PREFIX`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_one_bad_topology_does_not_abort_batch`); `services/cabling/tests/test_route_handlers_direct.py` (`test_import_unexpected_exception_rejects_row`, `test_import_http_exception_inside_loop_rejects_row`); `services/cabling/tests/test_failure_wording.py` (`test_an_unexpected_row_failure_is_reported_by_class_only`)
+  name and nothing it carries, and logged at warning with the row's index and the class.
+  If the group transaction itself fails, every record in the group is rejected. A record
+  with a reason keeps it. The others get the class of the group failure. A dry run that
+  loses its connection in a CSV group starts a fresh rehearsal for the remaining names. \
+  Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_import_topology_groups`, `_failed_csv_group`, `_tally`, `ROW_FAILED_REASON_PREFIX`); `services/common/herd_common/rehearsal.py` (`savepoint_connection`, `rehearsal_session`) \
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_one_bad_topology_does_not_abort_batch`, `test_a_failure_validating_the_second_csv_record_rolls_back_its_group`, `test_a_lost_csv_group_connection_rejects_the_group_and_imports_the_next_name`, `test_a_failed_csv_group_commit_leaves_both_canvases_and_versions_untouched`); `services/cabling/tests/test_route_handlers_direct.py` (`test_import_unexpected_exception_rejects_row`, `test_import_http_exception_inside_loop_rejects_row`); `services/cabling/tests/test_failure_wording.py` (`test_an_unexpected_row_failure_is_reported_by_class_only`)
 - **TOPO-BULK-19.** A file, CSV or JSON, that is not valid UTF-8 (a Latin-1 file, or a
   surrogate written as raw bytes) answers 422 `Import file must be UTF-8 encoded; re-save
   it as UTF-8 and retry`, the wording inventory's importers use (INV-BULK-20 in
@@ -1859,9 +1864,19 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   The topologies that earlier rows of the same file created do not count against such a
   row, whose id tells it apart from them. So a file from another HERD creates each of its
   topologies once, those that share a name too, and importing it again changes nothing. A
-  row with no id is judged against those earlier rows like any stored topology. \
-  Enforced in: `services/cabling/app/services/bulk_service.py` (`_file_refusals`, `_row_target`, `ID_REPEATED_REASON`, `NAME_REPEATED_REASON`, `LINES_WITHOUT_ID_REASON`, `NAME_IS_ANOTHERS_REASON`, `NAME_AMBIGUOUS_REASON`, `NAME_TAKEN_REASON`, `NAME_DIFFERS_BY_OUTER_SPACE_REASON`) \
-  Pinned by: `services/cabling/tests/test_bulk.py` (`test_a_row_updates_the_topology_it_names_and_no_other`, `test_two_topologies_of_one_file_never_write_the_same_one`, `test_a_csv_topology_is_never_written_without_its_lines_that_have_no_id`, `test_csv_lines_with_no_name_are_told_so_and_not_that_they_share_one`, `test_a_json_file_with_one_name_twice_and_no_id_writes_neither`, `test_a_file_from_another_herd_creates_each_topology_once`, `test_a_file_never_overwrites_a_topology_that_took_the_name_since`, `test_dry_run_sees_an_earlier_rows_create_as_the_commit_does`)
+  row with no id is judged against those earlier rows like any stored topology.
+  In a CSV a wrong but valid id can split the lines of one topology into two records
+  (issue #2497). Records of the same exact name are judged together at the first
+  occurrence of that name. Each keeps its own id. If any is rejected, no change to
+  that group is kept. Each row that would have written a topology is rejected with
+  `other lines named '<name>' were rejected and may belong to this topology;
+  correct them, or remove them if they belong to another topology, and import again`.
+  This includes lines rejected because another user owns that topology. The original
+  refusals and updates that write nothing keep their outcomes. The report lists the
+  rows in file order. This rule applies to a dry run too. Two valid ids with one name
+  still import independently of each other when neither record is rejected. \
+  Enforced in: `services/cabling/app/services/bulk_service.py` (`_file_refusals`, `_row_target`, `_import_topology_rows`, `_import_topology_groups`, `REJECTED_LINES_REASON`, `ID_REPEATED_REASON`, `NAME_REPEATED_REASON`, `LINES_WITHOUT_ID_REASON`, `NAME_IS_ANOTHERS_REASON`, `NAME_AMBIGUOUS_REASON`, `NAME_TAKEN_REASON`, `NAME_DIFFERS_BY_OUTER_SPACE_REASON`) \
+  Pinned by: `services/cabling/tests/test_bulk.py` (`test_a_row_updates_the_topology_it_names_and_no_other`, `test_two_topologies_of_one_file_never_write_the_same_one`, `test_a_csv_topology_is_never_written_without_its_lines_that_have_no_id`, `test_a_rejected_csv_line_cannot_remove_a_connection`, `test_a_rejected_csv_group_leaves_an_interleaved_topology_its_update`, `test_a_csv_change_blocked_by_another_owners_lines_can_be_imported_without_them`, `test_csv_lines_with_no_name_are_told_so_and_not_that_they_share_one`, `test_a_json_file_with_one_name_twice_and_no_id_writes_neither`, `test_a_file_from_another_herd_creates_each_topology_once`, `test_a_file_never_overwrites_a_topology_that_took_the_name_since`, `test_dry_run_sees_an_earlier_rows_create_as_the_commit_does`); `tests/integration/test_bulk_import_export.py` (`test_topology_csv_roundtrip_preserves_chosen_ports`)
 - **TOPO-BULK-26.** An export, JSON or CSV, names each device as inventory names it now,
   not as the canvas does (issue #2442): a canvas stores a device's id and the name it had
   when the canvas was saved, and the editor shows the current one. Inventory is asked by

@@ -484,7 +484,9 @@ async def test_topology_csv_roundtrip_preserves_chosen_ports(admin_client, fresh
     """Issue #1006: CSV export writes the ports the editor stored (never a React Flow
     handle id), and importing that CSV writes them back where the fork-save resolver
     reads them, so a round trip keeps every port assignment. The CSV is imported under a
-    new name with no id, so what is read back was written by the import."""
+    new name with no id, so what is read back was written by the import. First change
+    one id in the export and check that the rejected line leaves both connections
+    and the original version history intact (#2497)."""
     a, b = await fresh_devices(2)
     for port in ("eth1", "eth2"):
         cable = await admin_client.post(
@@ -532,6 +534,29 @@ async def test_topology_csv_roundtrip_preserves_chosen_ports(admin_client, fresh
             ("eth1", "eth1"),
             ("eth2", "eth2"),
         ]
+
+        # A valid but unknown id on just the second line must not leave the first
+        # as the whole stored canvas (#2497). Change no other cell of the export.
+        versions_url = f"/cabling/topologies/{tid}/versions"
+        before = await admin_client.get(versions_url)
+        assert before.status_code == 200, before.text
+        broken = io.StringIO(newline="")
+        writer = csv.DictWriter(broken, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows([rows[0], {**rows[1], "topology_id": str(uuid.uuid4())}])
+        refused = await admin_client.post(
+            "/cabling/topologies/import",
+            params={"format": "csv"},
+            files={"file": ("broken.csv", broken.getvalue().encode(), "text/csv")},
+        )
+        assert refused.status_code == 200, refused.text
+        assert [row["action"] for row in refused.json()["rows"]] == ["reject", "reject"]
+        original = await admin_client.get(f"/cabling/topologies/{tid}")
+        assert original.status_code == 200, original.text
+        assert original.json()["canvas_data"] == upd.json()["canvas_data"]
+        after = await admin_client.get(versions_url)
+        assert after.status_code == 200, after.text
+        assert after.json() == before.json()
 
         body = "topology_name,source_device,source_port,target_device,target_port,layer\n"
         body += "".join(
