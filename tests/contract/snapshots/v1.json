@@ -76,7 +76,8 @@
         "purpose": "anyOf",
         "purpose_category": "anyOf",
         "start_time": "string",
-        "topology_id": "anyOf"
+        "topology_id": "anyOf",
+        "topology_revision": "anyOf"
       },
       "required": [
         "device_ids",
