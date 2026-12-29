@@ -59,7 +59,7 @@ from app.models.reservation import (
 )
 from app.routers import purpose_review, reservations
 from app.schemas.reservation import ReservationCreate, ReservationUpdate
-from app.services import purpose_service
+from app.services import fork_device_set, purpose_service
 from app.services import reservation_service as svc
 from fastapi.security import HTTPAuthorizationCredentials
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
@@ -382,8 +382,6 @@ async def _run(burst, writer, monkeypatch):
         return 1
 
     async def cabling(method, path, **kwargs):
-        if path.endswith("/prune-permit"):
-            return httpx.Response(200, json={"permit": "p"})
         assert path.endswith("/prune-devices"), path
         await burst.meet("prune")
         return httpx.Response(200, json={"changed": True, "version_number": 2, "released": []})
@@ -399,6 +397,7 @@ async def _run(burst, writer, monkeypatch):
     try:
         with (
             patch(f"{SVC}.AsyncSessionLocal", new=sessions),
+            patch("app.services.fork_device_set.AsyncSessionLocal", new=sessions),
             patch(f"{SVC}._holding_windows", new=lookup),
             patch(f"{SVC}._fetch_devices", new=burst.fetch_devices),
             patch(f"{SVC}._fetch_devices_best_effort", new=burst.fetch_devices),
@@ -566,7 +565,7 @@ async def test_a_request_whose_connection_died_before_its_own_session_step_answe
         pool_timeout=POOL_TIMEOUT_SECONDS,
     )
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    for module in (svc, purpose_service, purpose_review):
+    for module in (svc, fork_device_set, purpose_service, purpose_review):
         monkeypatch.setattr(module, "AsyncSessionLocal", sessions)
     monkeypatch.setattr(router, "_end_read_transaction", end_after_the_connection_died)
     try:

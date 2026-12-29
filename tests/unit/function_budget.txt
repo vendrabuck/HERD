@@ -30,11 +30,7 @@ services/cabling/app/services/connection_service.py::create_connections_bulk 76 
 
 services/cabling/app/services/fork_save_service.py::_cheapest_own_path 58 29 38326108
 
-services/cabling/app/services/fork_save_service.py::prune_fork_devices 126 28 46cd9784
-
 services/cabling/app/services/fork_save_service.py::resolve_canvas_wiring 191 47 2790d509
-
-services/cabling/app/services/fork_save_service.py::save_fork 108 13 e8f2bc45
 
 services/cabling/app/services/link_sharing.py::apply_sharing 114 37 5315b7f3
 
@@ -138,10 +134,10 @@ services/reservations/app/services/reservation_service.py::_judge_validation_ans
 
 services/reservations/app/services/reservation_service.py::_record_wiring_refusal 102 12 ca818a36
 
-services/reservations/app/services/reservation_service.py::apply_provision_result 123 17 14b42f77
+services/reservations/app/services/reservation_service.py::apply_provision_result 122 17 fde37058
 
-services/reservations/app/services/reservation_service.py::create_reservation 201 43 1c1d9e91
+services/reservations/app/services/reservation_service.py::create_reservation 200 43 07cb6955
 
-services/reservations/app/services/reservation_service.py::update_reservation 190 48 e41b9a04
+services/reservations/app/services/reservation_service.py::update_reservation 168 43 fabb4ba5
 
 services/reservations/app/tasks/expiration.py::_run_expiration_cycle 124 16 e8168b4e

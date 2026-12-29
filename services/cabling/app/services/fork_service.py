@@ -55,11 +55,12 @@ from app.models.fork import (
 from app.models.topology import Topology, TopologyVersion
 from app.services.canvas_nodes import strip_device_nodes
 from app.services.canvas_shape import require_readable_canvas
+from app.services.fork_device_set import take_device_set
 from app.services.fork_save_service import (
     PATH_CHOICE_ATTEMPTS,
     RestartPathChoice,
     WireSpec,
-    assert_endpoints_are_members,
+    assert_endpoints_are_members_of_the_newest_set,
     check_claims_after_choice,
     l3_row_from_spec,
     link_paths_to_json,
@@ -154,6 +155,7 @@ async def create_fork(
     parent_version_id: uuid.UUID | None,
     member_device_ids: set[uuid.UUID],
     created_by: str = "system",
+    device_set_number: int | None = None,
 ) -> ReservationFork:
     """Create (or return the existing) fork for a reservation.
 
@@ -163,9 +165,9 @@ async def create_fork(
     writes fork_versions v1, all in one transaction.
 
     ``member_device_ids`` is the reservation's device set (D2, the 2026-09-04 fork
-    endpoint-membership fix): ``assert_endpoints_are_members`` runs against the
-    forked canvas BEFORE the fork row is even added to the session, so a parent
-    canvas naming a foreign device raises 409 and writes no reservation_fork,
+    endpoint-membership fix): ``assert_endpoints_are_members_of_the_newest_set`` runs
+    against the forked canvas BEFORE the fork row is even added to the session, so a
+    parent canvas naming a foreign device raises 409 and writes no reservation_fork,
     fork_connections, or fork_versions row. The idempotent early-return above skips
     the check entirely: an existing fork was already validated (or predates this
     check) and is not re-validated on a retried create.
@@ -188,6 +190,9 @@ async def create_fork(
     id to compare against even though the row has not been added yet; it cannot
     exclude any of this fork's own rows regardless, since none exist until
     ``_snapshot_connections`` runs below.
+
+    ``device_set_number`` is that of the set ``member_device_ids`` is; a lower one than
+    cabling was told refuses the create (``fork_device_set``), also of a first fork.
     """
     existing = (
         await db.execute(
@@ -215,7 +220,9 @@ async def create_fork(
     forked_canvas = (
         None if parent_canvas is None else strip_device_nodes(copy.deepcopy(parent_canvas))
     )
-    assert_endpoints_are_members(forked_canvas, member_device_ids)
+    await assert_endpoints_are_members_of_the_newest_set(
+        db, forked_canvas, member_device_ids, reservation_id, device_set_number
+    )
 
     # ADR 0014 phase 1 (issue #34), R4: tolerant parse, no gate, no inventory call.
     intended_routes = parse_l3_intent_tolerant(forked_canvas)
@@ -231,6 +238,9 @@ async def create_fork(
             db, forked_canvas, graph=graph, context=path_context
         )
         specs = resolution.specs
+        # Before the port locks, in the order a save takes the two, and in each round, since
+        # the rollback below gives it up.
+        await take_device_set(db, reservation_id, device_set_number)
         await lock_port_claims(db, specs)
         try:
             await check_claims_after_choice(db, fork_id, specs, path_context)

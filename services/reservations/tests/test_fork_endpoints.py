@@ -43,6 +43,12 @@ def _clock():
     NOW = datetime.now(timezone.utc)
 
 
+@pytest.fixture(autouse=True)
+def _creates_read_this_files_database(monkeypatch):
+    """A lazy create reads the device set in a session of its own (`for_device_set`)."""
+    monkeypatch.setattr("app.services.fork_device_set.AsyncSessionLocal", TestSessionLocal)
+
+
 def _client_as(sub: str, role: str = "user") -> AsyncClient:
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_current_user_payload] = lambda: {
@@ -176,7 +182,7 @@ async def test_get_fork_lazy_creates_on_active_miss():
             resp = await ac.get(f"/{rid}/fork")
     assert resp.status_code == 200
     assert resp.json() == created_body
-    lazy.assert_awaited_once_with(rid, topo, OWNER_ID, ANY)
+    lazy.assert_awaited_once_with(rid, topo, OWNER_ID)
     assert call.await_count == 2
 
 
@@ -193,7 +199,7 @@ async def test_get_fork_lazy_creates_with_no_parent_topology():
         async with _client_as(OWNER_ID) as ac:
             resp = await ac.get(f"/{rid}/fork")
     assert resp.status_code == 200
-    lazy.assert_awaited_once_with(rid, None, OWNER_ID, ANY)
+    lazy.assert_awaited_once_with(rid, None, OWNER_ID)
 
 
 @pytest.mark.asyncio
@@ -436,6 +442,7 @@ async def test_save_active_forwards_and_stamps_created_by():
             "canvas_data": {"nodes": []},
             "created_by": OWNER_ID,
             "member_device_ids": member_device_ids,
+            "device_set_number": 0,
             "apply_by": ANY,
         },
         timeout=ANY,
@@ -703,6 +710,7 @@ async def test_lazy_create_posts_the_reservations_own_parent_topology_and_reread
         "parent_version_id": None,
         "created_by": OWNER_ID,
         "member_device_ids": await _device_ids_of(rid),
+        "device_set_number": 0,
     }
 
 

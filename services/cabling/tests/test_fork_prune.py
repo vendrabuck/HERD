@@ -7,11 +7,10 @@ neither be built nor released by a device removal. The draft is only scrubbed of
 removed devices (every other draft edit survives), and the appended fork_versions
 row snapshots the pruned SAVED canvas, never the draft. A pure release builds
 nothing, so no cross-reservation port claim can 409 it (issue #462's deterministic
-trigger); the only 409 is an ARCHIVED fork.
+trigger); a 409 is an ARCHIVED fork, or a prune made for an older device set.
 """
 
 import uuid
-from datetime import datetime, timedelta, timezone
 
 import pytest
 from app.config import settings
@@ -24,10 +23,8 @@ from app.models.fork import (
     ForkVersion,
     ReservationFork,
 )
-from app.routes.forks import PRUNE_PERMIT_VOID
-from herd_common.timeutil import to_utc_instant
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from tests._fork_prune import prune_fork
@@ -168,7 +165,7 @@ async def _prune(client, reservation_id: uuid.UUID, device_ids: list[str]):
 async def test_prune_requires_internal_token(client):
     resp = await client.post(
         f"/internal/forks/{uuid.uuid4()}/prune-devices",
-        json={"device_ids": [str(uuid.uuid4())], "permit": "any"},
+        json={"device_ids": [str(uuid.uuid4())]},
         headers={"X-Internal-Token": "wrong"},
     )
     assert resp.status_code == 403
@@ -419,21 +416,7 @@ async def test_prune_scrubs_draft_only_content_without_a_version(client):
     assert fork.canvas_data["edges"] == []
 
 
-# --- The permit (TOPO-PRUNE-5, issue #2379) -------------------------------------------
-
-
-async def _permit(client, reservation_id: uuid.UUID) -> str:
-    resp = await client.post(f"/internal/forks/{reservation_id}/prune-permit", headers=_hdr())
-    assert resp.status_code == 200, resp.text
-    return resp.json()["permit"]
-
-
-async def _prune_under(client, reservation_id: uuid.UUID, device_id: str, permit: str):
-    return await client.post(
-        f"/internal/forks/{reservation_id}/prune-devices",
-        json={"device_ids": [device_id], "permit": permit},
-        headers=_hdr(),
-    )
+# --- The number of the device set (TOPO-ORDER-3, TOPO-PRUNE-5) --------------------------
 
 
 async def _stored(reservation_id: uuid.UUID) -> tuple:
@@ -442,110 +425,66 @@ async def _stored(reservation_id: uuid.UUID) -> tuple:
     return fork.canvas_data, [c.id for c in conns], [v.version_number for v in versions]
 
 
-async def _a_newer_permit(client, rid, canvas) -> None:
-    await _permit(client, rid)
-
-
-async def _a_stored_draft(client, rid, canvas) -> None:
-    moved = {**canvas, "viewport": {"x": 1, "y": 2, "zoom": 1}}
-    resp = await client.put(
-        f"/internal/forks/{rid}/canvas", json={"canvas_data": moved}, headers=_hdr()
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drawn", ["saved", "draft_only", "nowhere"])
+async def test_a_prune_for_an_older_device_set_changes_nothing(client, drawn):
+    """Also when the prune would only take the device off the draft, or find nothing."""
+    dut, other = str(uuid.uuid4()), str(uuid.uuid4())
+    canvas = _canvas({"nD": dut, "nO": other}, [("e1", "nD", "nO")])
+    wires = [_row(dut, "eth0", other, "p1", "e1")] if drawn == "saved" else []
+    rid = await _mk_fork(canvas, wires)
+    told = await client.put(
+        f"/internal/forks/{rid}/device-set", json={"device_set_number": 4}, headers=_hdr()
     )
-    assert resp.status_code == 200, resp.text
-
-
-async def _a_new_version(client, rid, canvas) -> None:
-    """A version and nothing on the fork's row: only the version number tells."""
-    async with TestSessionLocal() as db:
-        fork = (
-            await db.execute(select(ReservationFork).where(ReservationFork.reservation_id == rid))
-        ).scalar_one()
-        db.add(ForkVersion(fork_id=fork.id, version_number=2, canvas_data=canvas))
-        await db.commit()
-
-
-async def _the_prune_it_was_given_for(client, rid, canvas) -> None:
-    """The same permit twice: the first prune releases, so the second finds it void."""
-    device = canvas["nodes"][0]["data"]["device"]["id"]
-    resp = await _prune_under(client, rid, device, _the_prune_it_was_given_for.permit)
-    assert resp.status_code == 200, resp.text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "after",
-    [_a_newer_permit, _a_stored_draft, _a_new_version, _the_prune_it_was_given_for],
-    ids=["newer_permit", "stored_draft", "new_version", "used_once"],
-)
-async def test_a_prune_whose_permit_is_void_changes_nothing(client, after):
-    dut, other = str(uuid.uuid4()), str(uuid.uuid4())
-    canvas = _canvas({"nD": dut, "nO": other}, [("e1", "nD", "nO")])
-    rid = await _mk_fork(canvas, [_row(dut, "eth0", other, "p1", "e1")])
-    permit = await _permit(client, rid)
-    _the_prune_it_was_given_for.permit = permit
-    await after(client, rid, canvas)
+    assert told.status_code == 204, told.text
     before = await _stored(rid)
+    named = [str(uuid.uuid4())] if drawn == "nowhere" else [dut]
 
-    resp = await _prune_under(client, rid, dut, permit)
+    resp = await prune_fork(client, rid, named, _hdr(), number=3)
 
-    assert (resp.status_code, resp.json()) == (412, {"detail": PRUNE_PERMIT_VOID})
+    assert resp.status_code == 409, resp.text
+    assert (resp.json()["detail"]["error"], resp.json()["detail"]["number"]) == (
+        "fork_device_set_changed",
+        4,
+    )
     assert await _stored(rid) == before
 
 
 @pytest.mark.asyncio
-async def test_a_permit_stands_when_another_fork_is_written(client):
+@pytest.mark.parametrize("number", [4, 5], ids=["the_newest", "a_newer_one"])
+async def test_a_prune_for_the_newest_device_set_is_carried_out_each_time_it_comes(client, number):
     dut, other = str(uuid.uuid4()), str(uuid.uuid4())
     canvas = _canvas({"nD": dut, "nO": other}, [("e1", "nD", "nO")])
     rid = await _mk_fork(canvas, [_row(dut, "eth0", other, "p1", "e1")])
-    strangers = await _mk_fork(canvas, [])
-    permit = await _permit(client, rid)
-    await _a_new_version(client, strangers, canvas)
-    await _permit(client, strangers)
-    assert (await _prune_under(client, rid, dut, permit)).status_code == 200
+    await client.put(
+        f"/internal/forks/{rid}/device-set", json={"device_set_number": 4}, headers=_hdr()
+    )
+    answers = [await prune_fork(client, rid, [dut], _hdr(), number=number) for _ in range(2)]
+    assert [(a.status_code, a.json()["changed"]) for a in answers] == [(200, True), (200, False)]
 
 
 @pytest.mark.asyncio
-async def test_a_permit_changes_nothing_the_fork_holds_and_is_never_given_twice(client):
-    """Also when the row's stored time is ahead of this host's clock."""
-    dut, other = str(uuid.uuid4()), str(uuid.uuid4())
-    canvas = _canvas({"nD": dut, "nO": other}, [("e1", "nD", "nO")])
-    rid = await _mk_fork(canvas, [_row(dut, "eth0", other, "p1", "e1")])
-    before = await _stored(rid)
-    ahead = datetime.now(timezone.utc) + timedelta(days=1)
-    given = [await _permit(client, rid) for _ in range(3)]
-    async with TestSessionLocal() as db:
-        await db.execute(update(ReservationFork).values(updated_at=ahead))
-        await db.commit()
-    given += [await _permit(client, rid) for _ in range(3)]
-    assert to_utc_instant((await _fork_state(rid))[0].updated_at) > ahead
+async def test_a_prune_that_finds_nothing_leaves_its_number(client):
+    rid = await _mk_fork(_canvas({"nD": str(uuid.uuid4())}, []), [])
+    path = f"/internal/forks/{rid}/device-set"
 
-    assert len(set(given)) == 6
-    assert await _stored(rid) == before
-    assert (await _prune_under(client, rid, dut, given[-1])).status_code == 200
+    resp = await prune_fork(client, rid, [str(uuid.uuid4())], _hdr(), number=6)
+
+    assert (resp.status_code, resp.json()["changed"]) == (200, False)
+    lower = await client.put(path, json={"device_set_number": 5}, headers=_hdr())
+    assert (lower.status_code, lower.json()["detail"]["number"]) == (409, 6)
 
 
 @pytest.mark.asyncio
-async def test_a_prune_that_names_no_permit_is_refused(client):
+async def test_a_prune_that_carries_no_number_is_carried_out(client):
+    """A reservations service from before the number sends none."""
     dut = str(uuid.uuid4())
     rid = await _mk_fork(_canvas({"nD": dut}, []), [])
-    before = await _stored(rid)
+    await client.put(
+        f"/internal/forks/{rid}/device-set", json={"device_set_number": 4}, headers=_hdr()
+    )
     resp = await client.post(
         f"/internal/forks/{rid}/prune-devices", json={"device_ids": [dut]}, headers=_hdr()
     )
-    assert resp.status_code == 422
-    assert await _stored(rid) == before
-
-
-@pytest.mark.asyncio
-async def test_no_permit_without_the_token_without_a_fork_or_for_an_archived_one(client):
-    archived = await _mk_fork(_canvas({}, []), [], status=ForkStatus_ARCHIVED)
-    path = "/internal/forks/{}/prune-permit"
-    refused = await client.post(path.format(archived), headers={"X-Internal-Token": "wrong"})
-    absent = await client.post(path.format(uuid.uuid4()), headers=_hdr())
-    frozen = await client.post(path.format(archived), headers=_hdr())
-    assert refused.status_code == 403
-    assert (absent.status_code, absent.json()) == (404, {"detail": "Fork not found"})
-    assert (frozen.status_code, frozen.json()) == (
-        409,
-        {"detail": "Fork is archived and cannot be edited"},
-    )
+    assert resp.status_code == 200, resp.text
+    assert (await _stored(rid))[0]["nodes"] == []

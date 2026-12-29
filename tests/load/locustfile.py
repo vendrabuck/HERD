@@ -479,9 +479,9 @@ class ReservationEditor(HerdUser):
     task (`finish_when_stopped`). A round is two edits and one list read:
 
     - `[edit devices]` swaps one device for another, so every such edit does the same
-      work: the checks, the locks, the commit, one hold, one release in inventory, and a
-      call to cabling for the prune's permit, which finds no fork because the booking has
-      no topology;
+      work: the checks, the locks, the commit, one hold, one release in inventory, and
+      two calls to cabling: the number of the new device set before the commit, and a
+      prune after it, which finds no fork because the booking has no topology;
     - `[edit end time]` moves the end one minute later;
     - the reservations list, which the page reads again after a save.
 

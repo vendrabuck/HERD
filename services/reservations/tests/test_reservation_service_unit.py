@@ -15,6 +15,7 @@ from app.models.reservation import (
     TopologyType,
 )
 from app.schemas.reservation import ReservationCreate, ReservationUpdate
+from app.services.fork_device_set import DeviceSet
 from app.services.reservation_service import (
     ForkMembershipRefused,
     _acquire_device_locks,
@@ -2030,6 +2031,16 @@ async def test_update_reservation_changed_end_time_is_flagged_and_carried():
 # --- fork-on-activation (issue #25) ---
 
 
+@pytest.fixture
+def device_set_read(monkeypatch):
+    """The set each create below is sent for: its reservation is not stored."""
+    found = DeviceSet(3, (uuid.uuid4(), uuid.uuid4()), ReservationStatus.ACTIVE)
+    monkeypatch.setattr(
+        "app.services.fork_device_set.device_set_to_send", AsyncMock(return_value=found)
+    )
+    return found
+
+
 @pytest.mark.asyncio
 async def test_create_reservation_fork_skips_when_no_topology():
     """No parent topology means no fork at activation (Decision 3 Case A skip).
@@ -2042,7 +2053,7 @@ async def test_create_reservation_fork_skips_when_no_topology():
 
 
 @pytest.mark.asyncio
-async def test_create_reservation_fork_posts_to_cabling():
+async def test_create_reservation_fork_posts_to_cabling(device_set_read):
     """With a topology, we POST /internal/forks with parent_version_id null so
     cabling pins the parent's current version itself (Decision 3 Case B)."""
     reservation_id = uuid.uuid4()
@@ -2071,13 +2082,15 @@ async def test_create_reservation_fork_posts_to_cabling():
     assert kwargs["json"]["reservation_id"] == str(reservation_id)
     assert kwargs["json"]["parent_topology_id"] == str(topology_id)
     assert kwargs["json"]["parent_version_id"] is None
+    assert kwargs["json"]["device_set_number"] == device_set_read.number
+    assert kwargs["json"]["member_device_ids"] == [str(d) for d in device_set_read.device_ids]
     # No booking user supplied: created_by rides as null and cabling defaults it.
     assert kwargs["json"]["created_by"] is None
     assert kwargs["headers"]["X-Internal-Token"] == "tok"
 
 
 @pytest.mark.asyncio
-async def test_create_reservation_fork_threads_created_by():
+async def test_create_reservation_fork_threads_created_by(device_set_read):
     """The booking user is forwarded as created_by in the fork-create body so
     cabling stamps it onto fork_connections instead of "system" (issue #134)."""
     booking_user = str(uuid.uuid4())
@@ -2113,7 +2126,7 @@ async def test_create_reservation_fork_no_token_skips():
 
 
 @pytest.mark.asyncio
-async def test_create_reservation_fork_raises_on_4xx():
+async def test_create_reservation_fork_raises_on_4xx(device_set_read):
     mock_resp = MagicMock()
     mock_resp.status_code = 500
     mock_resp.text = "boom"
@@ -2133,7 +2146,7 @@ async def test_create_reservation_fork_raises_on_4xx():
 
 
 @pytest.mark.asyncio
-async def test_create_reservation_fork_raises_membership_refused_on_any_409():
+async def test_create_reservation_fork_raises_membership_refused_on_any_409(device_set_read):
     """Issue #721: ANY 409 from cabling's fork-create route raises
     ForkMembershipRefused now, not just the fork_device_not_member shape. A
     cross-reservation port-claim conflict (ADR 0006 Decision 4's activation-path
@@ -2170,7 +2183,7 @@ async def test_create_reservation_fork_raises_membership_refused_on_any_409():
 
 
 @pytest.mark.asyncio
-async def test_create_reservation_fork_raises_membership_refused_on_422():
+async def test_create_reservation_fork_raises_membership_refused_on_422(device_set_read):
     """S2 review fix, round 2 on 2ade362c: the definitive-refusal set is exactly
     {409, 422}. A 422 (a request-shape refusal unrelated to L3, which ADR 0014
     phase 1 removed from fork create entirely) is still cabling's definitive
@@ -2199,7 +2212,9 @@ async def test_create_reservation_fork_raises_membership_refused_on_422():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status_code", [403, 404])
-async def test_create_reservation_fork_403_and_404_raise_runtime_error(status_code):
+async def test_create_reservation_fork_403_and_404_raise_runtime_error(
+    status_code, device_set_read
+):
     """S2 review fix, round 2 on 2ade362c: every 4xx OTHER than {409, 422} stays a
     plain RuntimeError (retried, then healed by the sweep backstop), because a
     rotated internal token (403) or a mid-deploy route gap (404) can resolve

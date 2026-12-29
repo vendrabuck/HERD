@@ -24,11 +24,13 @@ tables below say:
 - `CALLS`: how often each definition on the way from the route to a request names the next one,
   itself and a function written inside it included;
 - a loop or a comprehension round a request, or round a step of that way, stands only in
-  `LOOPS` and `AT_ONCE`. In `AT_ONCE`, where the round only starts the requests, nothing is
-  awaited but the request and one `gather`, neither of them in a round, and nothing is entered
-  with `async with` but the client, so one request waits for another only for a
-  connection; and the client is given none of `POOL_ARGUMENTS`, so its connections are as many
-  as httpx's default;
+  `LOOPS`, `AT_ONCE`, and `IN_ONE_LIMIT`, whose rounds together have the timeout of one
+  request: the function that starts them awaits them once, as a step of an `asyncio.timeout`
+  of it, and names no `reschedule`. In `AT_ONCE`, where the round only starts the requests,
+  nothing is awaited but the request and one `gather`, neither of them in a round, and
+  nothing is entered with `async with` but the client, so one request waits for another only
+  for a connection; and the client is given none of `POOL_ARGUMENTS`, so its connections are
+  as many as httpx's default;
 - only `RETRIED` name `retry_with_backoff`, with the attempts and the waits of the
   committer's constants; nothing reached names `sleep`; and no definition on the way but the
   route has a decorator.
@@ -133,6 +135,7 @@ CALLS = {
     "_lost_activation_race": {"_revert_flipped_devices_best_effort": 1},
     "_revert_flipped_devices_best_effort": {"_update_device_statuses": 1},
     "_create_reservation_fork_best_effort": {"_create_reservation_fork": 1, "_one_try": 1},
+    "_create_reservation_fork": {"send": 1},
     "_exclusive_read_with_token": {"judged_devices_or_all_exclusive": 1, "read": 1},
     "judged_devices_or_all_exclusive": {"_fetch_devices": 1, "_judged_as_system": 1},
     "_judged_as_system": {"_fetch_devices_best_effort": 1},
@@ -142,6 +145,9 @@ CALLS = {
 }
 # The hypervisors of dynamic requests, and the status batch.
 LOOPS = {"_validate_dynamic_requests", "_fetch_dynamic_templates", "_update_device_statuses"}
+# Sends the copy of the topology again for a newer device set, and who holds all of it to the
+# committer's constant for one request.
+IN_ONE_LIMIT = {"for_device_set": "_create_reservation_fork"}
 # One request for each device, all started together.
 AT_ONCE = {"_fetch_devices_best_effort"}
 # What gives a client a pool of its own; None is `**` and a name that cannot be read here.
@@ -340,6 +346,10 @@ def _booking_bound() -> float:
     return namespace["booking_bound_seconds"]()
 
 
+def _uses(nodes: list[ast.stmt]) -> set[str]:
+    return {name for node in nodes for name in _used(node)}
+
+
 def _judge_requests(definitions: Definitions) -> None:
     asking = {n for n, nodes in _reached(definitions).items() if any(map(_asks, nodes))}
     counted = set(BOOKING_REQUESTS) | DYNAMIC_ONLY
@@ -399,7 +409,7 @@ def _judge_repeats(definitions: Definitions) -> None:
     way = set(CALLS) | set(BOOKING_REQUESTS) | {name for calls in CALLS.values() for name in calls}
     found = {"retry": set(), "sleep": set(), "loop": set(), "are decorated": set()}
     for name, nodes in _reached(definitions).items():
-        used = {n for node in nodes for n in _used(node)}
+        used = _uses(nodes)
         if "retry_with_backoff" in used:
             found["retry"].add(name)
         if "sleep" in used:
@@ -408,7 +418,7 @@ def _judge_repeats(definitions: Definitions) -> None:
             found["loop"].add(name)
         if name in way - {ROUTE} and any(getattr(n, "decorator_list", None) for n in nodes):
             found["are decorated"].add(name)
-    loops = LOOPS | AT_ONCE
+    loops = LOOPS | AT_ONCE | set(IN_ONE_LIMIT)
     expected = {"retry": RETRIED, "sleep": set(), "loop": loops, "are decorated": set()}
     for what, names in expected.items():
         assert found[what] == names, _told(f"{sorted(found[what])} {what}, not {sorted(names)}")
@@ -433,12 +443,40 @@ def _judge_at_once(definitions: Definitions) -> None:
         assert not pools, _told(f"{name} opens a client with a pool of its own: {pools}")
 
 
+def _judge_one_limit(definitions: Definitions) -> None:
+    for repeats, name in IN_ONE_LIMIT.items():
+        _path, function = _one(definitions, name)
+        named = [n for n in ast.walk(function) if getattr(n, "id", None) == repeats]
+        awaited = {n for n in ast.walk(function) if isinstance(n, ast.Await)}
+        awaited = {n for n in awaited if getattr(n.value, "func", None) in named}
+        limits = [
+            _value(given, name, definitions)
+            for entered in ast.walk(function)
+            if isinstance(entered, ast.AsyncWith)
+            and awaited & {getattr(step, "value", None) for step in entered.body}
+            for item in entered.items
+            if ast.unparse(item.context_expr).startswith("asyncio.timeout(")
+            for given in (*item.context_expr.args, *(k.value for k in item.context_expr.keywords))
+        ]
+        expected = _constants(COMMITTER)[BOOKING_REQUESTS[name]]
+        assert (len(named), limits) == (1, [expected]), _told(
+            f"{name} calls {repeats} {len(named)} times, under {limits}, and not once under "
+            f"{expected}"
+        )
+        assert "reschedule" not in _used(function), _told(
+            f"{name} moves the limit it calls {repeats} under"
+        )
+        callers = {n for n, nodes in _reached(definitions).items() if repeats in _uses(nodes)}
+        assert callers == {name}, _told(f"{sorted(callers)} call {repeats}, and not {name} alone")
+
+
 JUDGES = (
     _judge_requests,
     _judge_timeouts,
     _judge_retries,
     _judge_calls,
     _judge_repeats,
+    _judge_one_limit,
     _judge_at_once,
 )
 
@@ -461,6 +499,61 @@ def test_each_function_on_the_way_to_a_request_calls_the_next_as_often_as_counte
 
 def test_nothing_on_the_way_repeats_or_sleeps_but_the_steps_named_for_it():
     _judge_repeats(_definitions())
+
+
+def test_the_copy_of_the_topology_is_sent_again_within_the_time_of_one_request():
+    _judge_one_limit(_definitions())
+
+
+def _with_the_copy_sent_by(limit: str, inside: str, after: str = "") -> Definitions:
+    """The definitions with the copy of the topology sent by `inside`, under `limit`, and
+    then `after`."""
+    definitions = {n: list(found) for n, found in _definitions().items()}
+    path, function = _one(definitions, "_create_reservation_fork")
+    changed = copy.deepcopy(function)
+    [entered] = [
+        n
+        for n in ast.walk(changed)
+        if isinstance(n, ast.AsyncWith) and "for_device_set" in _used(n)
+    ]
+    code = f"async def _():\n    async with {limit}:\n        {inside}"
+    [written] = ast.parse(code).body[0].body
+    entered.items, entered.body = written.items, written.body
+    changed.body += ast.parse(after).body
+    definitions["_create_reservation_fork"] = [(path, changed)]
+    return definitions
+
+
+COPY = "for_device_set(reservation_id, send)"
+LIMIT = "_FORK_CREATE_TIMEOUT_SECONDS"
+
+
+@pytest.mark.parametrize(
+    ("limit", "inside", "after"),
+    [
+        (f"asyncio.timeout({LIMIT})", f"asked = {COPY}", "await asked"),
+        (f"asyncio.timeout({LIMIT})", f"async def ask(): await {COPY}", "await ask()"),
+        ("asyncio.timeout(60)", f"await {COPY}", ""),
+        ("asyncio.timeout(delay=60)", f"await {COPY}", ""),
+        ("asyncio.timeout(None)", f"await {COPY}", ""),
+        ("turn", f"await {COPY}", ""),
+    ],
+)
+def test_a_copy_of_the_topology_awaited_outside_its_limit_is_found(limit, inside, after):
+    with pytest.raises(AssertionError, match="not once under") as found:
+        _judge_one_limit(_with_the_copy_sent_by(limit, inside, after))
+    assert WHAT_TO_DO in str(found.value)
+
+
+def test_a_limit_that_is_moved_after_it_was_set_is_found():
+    inside = f"limit.reschedule(None); await {COPY}"
+    with pytest.raises(AssertionError, match="moves the limit"):
+        _judge_one_limit(_with_the_copy_sent_by(f"asyncio.timeout({LIMIT}) as limit", inside))
+
+
+@pytest.mark.parametrize("given", [LIMIT, f"delay={LIMIT}", "10.0"])
+def test_a_copy_of_the_topology_awaited_in_its_limit_passes(given):
+    _judge_one_limit(_with_the_copy_sent_by(f"asyncio.timeout({given})", f"await {COPY}"))
 
 
 def test_the_requests_counted_as_made_at_once_are():
@@ -514,6 +607,8 @@ ALL = "return await asyncio.gather(*[fetch_one(one) for one in ids])"
         ("_fetch_visible_device_ids", "await retry_with_backoff(more)"),
         ("create_reservation", "await retry_with_backoff(more)"),
         ("_create_reservation_fork_best_effort", "await _one_try()"),
+        ("_create_reservation_fork", "await for_device_set(reservation_id, send)"),
+        ("create_reservation", "await for_device_set(reservation_id, more)"),
         ("_report_overlaps", "await read_exclusive(ids)"),
         # The devices one by one before the read that refuses a create naming a hidden one.
         ("create_reservation", "await _judged_as_system(data.device_ids)"),

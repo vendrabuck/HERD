@@ -630,10 +630,10 @@ BAD_FORK_CREATES = {
 async def test_a_fork_create_answer_it_cannot_use_is_a_logged_failure(network, caplog, body):
     """One attempt (not retried: a 2xx means cabling committed), False for the sweep's
     give-up counter, nothing staged, and one WARNING with the fixed action."""
-    rid = uuid.uuid4()
+    rid = await _insert(ReservationStatus.ACTIVE, topology_id=TOPOLOGY)
     create = network.post(f"{CAB}/internal/forks").mock(return_value=answer(201, body))
     caplog.set_level(logging.DEBUG)
-    assert await _create_reservation_fork_best_effort(rid, TOPOLOGY, "u", [DEVICE]) is False
+    assert await _create_reservation_fork_best_effort(rid, TOPOLOGY, "u") is False
     assert create.call_count == 1
     (record,) = [
         r for r in caplog.records if r.__dict__.get("action", "").startswith("reservation_fork")
@@ -650,10 +650,10 @@ async def test_a_fork_create_answer_it_cannot_use_is_a_logged_failure(network, c
 async def test_a_fork_refusal_whose_body_it_cannot_use_is_still_final(network, body, status):
     """RES-FORK-2: a 409 or 422 is final whatever its body; a list used to raise
     AttributeError, so the refusal was retried as a failure."""
-    rid = uuid.uuid4()
+    rid = await _insert(ReservationStatus.ACTIVE, topology_id=TOPOLOGY)
     create = network.post(f"{CAB}/internal/forks").mock(return_value=answer(status, body))
     try:
-        assert await _create_reservation_fork_best_effort(rid, TOPOLOGY, "u", [DEVICE]) is True
+        assert await _create_reservation_fork_best_effort(rid, TOPOLOGY, "u") is True
         assert create.call_count == 1
         assert rid in _fork_membership_refused
     finally:
@@ -682,7 +682,6 @@ async def test_a_prune_answer_it_cannot_use_keeps_the_marker_and_logs_a_fixed_ac
     async with Session() as s:
         (await s.get(Reservation, rid)).pending_fork_prune_device_ids = [str(REMOVED)]
         await s.commit()
-    network.post(f"{CAB}/internal/forks/{rid}/prune-permit").respond(json={"permit": "p"})
     prune = network.post(f"{CAB}/internal/forks/{rid}/prune-devices").mock(
         return_value=answer(200, body)
     )
@@ -694,33 +693,6 @@ async def test_a_prune_answer_it_cannot_use_keeps_the_marker_and_logs_a_fixed_ac
     actions = [r.__dict__.get("action") for r in caplog.records]
     assert "reservation_fork_prune_answer_unusable" in actions
     assert "reservation_fork_prune_failed" not in actions
-    assert_nothing_leaked(caplog.text)
-
-
-BAD_PERMITS = {**EVERY_BAD_BODY, **objects({}, {"permit": ""}, {"permit": 5}, {"permit": None})}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("body", BAD_PERMITS.values(), ids=BAD_PERMITS.keys())
-async def test_a_permit_answer_it_cannot_use_prunes_nothing_and_keeps_the_marker(
-    network, caplog, body
-):
-    """RES-FORK-27: with no permit read, no prune is sent."""
-    rid = await _insert(ReservationStatus.ACTIVE, topology_id=TOPOLOGY)
-    async with Session() as s:
-        (await s.get(Reservation, rid)).pending_fork_prune_device_ids = [str(REMOVED)]
-        await s.commit()
-    permit = network.post(f"{CAB}/internal/forks/{rid}/prune-permit").mock(
-        return_value=answer(200, body)
-    )
-    prune = network.post(f"{CAB}/internal/forks/{rid}/prune-devices").respond(503)
-    caplog.set_level(logging.DEBUG)
-    await _prune_removed_devices_from_fork_best_effort(rid, [REMOVED], attempts=1)
-    assert (permit.call_count, prune.call_count) == (1, 0)
-    async with Session() as s:
-        assert (await s.get(Reservation, rid)).pending_fork_prune_device_ids == [str(REMOVED)]
-    actions = [r.__dict__.get("action") for r in caplog.records]
-    assert "reservation_fork_prune_answer_unusable" in actions
     assert_nothing_leaked(caplog.text)
 
 

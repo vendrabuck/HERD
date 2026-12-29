@@ -255,9 +255,7 @@ async def _activate_pending_reservation(reservation_id: uuid.UUID) -> bool:
     # Editable per-reservation fork (best-effort, never raises), mirroring
     # create_reservation's step 8. The reservation.created event is already
     # staged above and the relay will publish it.
-    await _create_reservation_fork_best_effort(
-        reservation_id, topology_id, created_by=str(user_id), member_device_ids=device_ids
-    )
+    await _create_reservation_fork_best_effort(reservation_id, topology_id, created_by=str(user_id))
     logger.info(
         "Scheduled reservation activated: %s",
         reservation_id,
@@ -970,7 +968,6 @@ async def _backstop_missing_forks(known_fork_ids: set[uuid.UUID]) -> None:
             row.id,
             row.topology_id,
             created_by=str(row.user_id),
-            member_device_ids=list(row.device_ids),
             attempts=1,
             deadline_seconds=_FORK_BACKSTOP_CREATE_DEADLINE_SECONDS,
         )
@@ -1053,11 +1050,10 @@ async def _run_pending_prune_reconcile() -> None:
     idempotent, and success clears exactly what the attempt settled from the marker
     (set-difference under a row lock, so ids a concurrent PATCH unioned in survive).
 
-    An attempt leaves out every device that another attempt settled since the marker was
-    read here, and every one the reservation holds when it judges them, under the row
-    lock; cabling refuses a prune that an edit outran. So a device added again is never
-    pruned (RES-FORK-27, issue #2379); `_prune_removed_devices_from_fork` holds the order
-    of the steps.
+    An attempt is at what the marker names when it is made, less every device the
+    reservation holds then, and carries the number of that device set, which cabling
+    refuses once an edit told it a higher one. So a device added again is never pruned
+    (RES-FORK-27, issue #2379; `_prune_removed_devices_from_fork`).
 
     A reservation that went terminal meanwhile drops its marker without a prune:
     terminal teardown releases its wiring from execution's intended ledgers and the
@@ -1068,8 +1064,7 @@ async def _run_pending_prune_reconcile() -> None:
     A selected marker with nothing actionable (not a non-empty list) is healed to SQL
     NULL in any status, under its row lock, before the status branch (issue #1522).
 
-    Every selected row is stamped with this tick's time (unless its stamp is not earlier
-    already) before anything else is done
+    Every selected row is stamped with this tick's time before anything else is done
     with it (issue #1528), whichever branch follows: the attempt (which then fails,
     raises, or converges), the heal, the terminal clear, or the bad-entry clear. So the
     next tick's batch starts with the rows this one did not take, and a row whose

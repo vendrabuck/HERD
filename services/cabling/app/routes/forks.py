@@ -38,6 +38,7 @@ from app.models.fork import (
 from app.schemas.fork import (
     ActiveForkEntry,
     ActiveForkListResponse,
+    DeviceSetTold,
     ForkArchiveResponse,
     ForkByDeviceResponse,
     ForkCanvasUpdate,
@@ -50,7 +51,6 @@ from app.schemas.fork import (
     ForkDevicesBatchRequest,
     ForkDevicesBatchResponse,
     ForkL3RouteResponse,
-    ForkPrunePermitResponse,
     ForkPruneRequest,
     ForkPruneResponse,
     ForkRestoreRequest,
@@ -69,6 +69,7 @@ from app.services.canvas_shape import (
     require_readable_canvas,
     stored_canvas_problem,
 )
+from app.services.fork_device_set import take_device_set
 from app.services.fork_save_service import (
     DEVICE_TYPES_UNAVAILABLE_DETAIL,
     LINKS_UNWIREABLE_MESSAGE,
@@ -77,10 +78,8 @@ from app.services.fork_save_service import (
     RestartPathChoice,
     UnwireableEdge,
     WireSpec,
-    assert_endpoints_are_members,
-    fork_prune_permit,
+    assert_endpoints_are_members_of_the_newest_set,
     gate_l3_intent,
-    issue_fork_prune_permit,
     l3_intent_changed,
     load_fork_lines,
     load_fork_path_inputs,
@@ -118,10 +117,6 @@ SAVE_DEVICE_TYPES_UNAVAILABLE_DETAIL = {
     "error": "device_types_unavailable",
     "message": DEVICE_TYPES_UNAVAILABLE_DETAIL,
 }
-
-# The 412 of a prune whose permit is not the newest, or whose fork was written since it
-# was given (TOPO-PRUNE-5). Reservations asks for a new one on its next attempt.
-PRUNE_PERMIT_VOID = "The prune permit is void: the fork changed, or a newer permit was given"
 
 # `fork_versions.link_paths` grows with the fork's links and every version stores it.
 # Only the latest version's is ever read (path choice, prune, and `_fork_lines`), so
@@ -315,6 +310,7 @@ async def create_fork_internal(
         parent_version_id=body.parent_version_id,
         member_device_ids=set(body.member_device_ids),
         created_by=body.created_by or "system",
+        device_set_number=body.device_set_number,
     )
 
     version_number = (
@@ -879,7 +875,8 @@ async def save_fork_internal(
     naming a device outside the reservation is refused with 409
     ``fork_device_not_member`` and no inventory lookup at all, rather than
     paying for (and potentially leaking a reason through) an L3 validation call
-    against a device this reservation has no business naming. ``save_fork``'s
+    against a device this reservation has no business naming. Such a canvas made for an
+    older device set is refused with 409 ``fork_device_set_changed`` instead. ``save_fork``'s
     own ``reconcile()`` still runs the same check again on every version-race
     retry, since the retry reapplies against freshly-read state.
 
@@ -918,7 +915,9 @@ async def save_fork_internal(
     stripped_canvas = strip_device_nodes(body.canvas_data)
 
     member_device_ids = set(body.member_device_ids)
-    assert_endpoints_are_members(stripped_canvas, member_device_ids)
+    await assert_endpoints_are_members_of_the_newest_set(
+        db, stripped_canvas, member_device_ids, reservation_id, body.device_set_number
+    )
 
     candidates, malformed = walk_l3_nodes(stripped_canvas)
     if malformed:
@@ -979,6 +978,7 @@ async def save_fork_internal(
                 context=path_context,
                 write_order=body.write_order,
                 apply_by=body.apply_by,
+                device_set_number=body.device_set_number,
             )
             break
         except RestartPathChoice as restart:
@@ -1046,24 +1046,21 @@ async def validate_fork_internal(
     )
 
 
-@router.post("/{reservation_id}/prune-permit", response_model=ForkPrunePermitResponse)
-async def issue_fork_prune_permit_internal(
+@router.put("/{reservation_id}/device-set", status_code=status.HTTP_204_NO_CONTENT)
+async def tell_device_set_internal(
     reservation_id: uuid.UUID,
+    body: DeviceSetTold,
     x_internal_token: str = Header(..., alias="X-Internal-Token"),
     db: AsyncSession = Depends(get_db),
 ):
-    """Give the permit a prune of this fork must name, and void every earlier one
-    (TOPO-PRUNE-5, issue #2379).
-
-    Reservations asks before it reads which devices are booked and then prunes, and an
-    edit that books a device whose prune is still owed asks too, for the voiding alone.
-    404 when the reservation has no fork, 409 when it is archived: neither has a prune
-    to permit. Changes nothing of the fork but the row's `updated_at`.
+    """Take the number of the device set an edit of the reservation is about to commit
+    (TOPO-ORDER-3). From this answer on, no call made for an earlier set changes the
+    reservation's fork, whether it has one yet or not. 409 ``fork_device_set_changed`` when
+    a higher number was told already.
     """
     _check_internal_token(x_internal_token)
-    fork = await _load_fork(db, reservation_id, for_update=True)
-    _refuse_archived(fork)
-    return ForkPrunePermitResponse(fork_id=fork.id, permit=await issue_fork_prune_permit(db, fork))
+    await take_device_set(db, reservation_id, body.device_set_number)
+    await db.commit()
 
 
 @router.post("/{reservation_id}/prune-devices", response_model=ForkPruneResponse)
@@ -1081,14 +1078,14 @@ async def prune_fork_devices_internal(
     fork_connections plus the last SAVED version's lines, the draft is only scrubbed of the
     removed devices (all other draft edits survive un-built), and the appended
     version snapshots the pruned SAVED canvas, never the draft. A pure release builds
-    nothing, so no port-claim 409 is possible (issue #462); the only 409 is an
-    ARCHIVED fork, whose release the terminal teardown owns. Idempotent: a replay
-    releases nothing and reports changed false with no version appended (see
+    nothing, so no port-claim 409 is possible (issue #462): a 409 is an ARCHIVED fork,
+    whose release the terminal teardown owns, or a refused number (below). Idempotent: a
+    replay releases nothing and reports changed false with no version appended (see
     ``prune_fork_devices`` for the one prune that appends a version with no release).
 
-    Acts only under the newest permit, on a fork nothing has changed since it was given
-    (TOPO-PRUNE-5); any other answers 412 and changes nothing. The comparison is made
-    under the row lock held to the commit.
+    Carries the number of the device set its devices were judged against; a number lower
+    than the highest cabling was told answers 409 ``fork_device_set_changed`` and changes
+    nothing (TOPO-ORDER-3, TOPO-PRUNE-5).
 
     Loads the fork row FOR UPDATE (issue #626): this appends a fork_versions row
     through the same commit_fork_with_new_version retry loop as save, so an
@@ -1103,10 +1100,7 @@ async def prune_fork_devices_internal(
     fork = await _load_fork(db, reservation_id, for_update=True)
     _refuse_archived(fork)
 
-    if body.permit != await fork_prune_permit(db, fork):
-        raise HTTPException(status_code=412, detail=PRUNE_PERMIT_VOID)
-
-    result = await prune_fork_devices(db, fork, body.device_ids)
+    result = await prune_fork_devices(db, fork, body.device_ids, body.device_set_number)
 
     return ForkPruneResponse(
         fork_id=result.fork_id,

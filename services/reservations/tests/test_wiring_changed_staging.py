@@ -24,7 +24,7 @@ the app engine, so this suite shares that engine (mirrors test_fork_archive_reco
 
 import uuid
 from datetime import datetime, timedelta, timezone
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -51,7 +51,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from tests._fork_prune_permits import GivingPermits
+from tests._fork_stand_in import TakingNumbers
 
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
@@ -574,7 +574,7 @@ async def test_sweep_creates_missing_fork_and_stages_initial_wiring():
     ):
         await _run_fork_archive_reconcile()
 
-    create.assert_awaited_once_with(rid, topology_id, str(USER_ID), ANY)
+    create.assert_awaited_once_with(rid, topology_id, str(USER_ID))
     rows = await _wiring_rows()
     assert len(rows) == 1
     payload = rows[0].payload
@@ -630,7 +630,7 @@ async def test_sweep_backstop_one_failure_does_not_block_the_rest():
     rid_a = await _insert(ReservationStatus.ACTIVE, topology_id=topo_a)
     rid_b = await _insert(ReservationStatus.ACTIVE, topology_id=topo_b)
 
-    async def _create(reservation_id, topology_id, created_by=None, member_device_ids=None):
+    async def _create(reservation_id, topology_id, created_by=None):
         if reservation_id == rid_a:
             raise RuntimeError("cabling down for a")
         return 1
@@ -784,7 +784,7 @@ async def test_patch_remove_calls_prune_devices_and_stages_released_delta():
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=GivingPermits(AsyncMock(side_effect=fork_call)),
+        new=TakingNumbers(AsyncMock(side_effect=fork_call)),
     ):
         outcome, *_settled = await _prune_removed_devices_from_fork(rid)
 
@@ -818,7 +818,7 @@ async def test_patch_remove_unchanged_prune_stages_nothing():
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=GivingPermits(AsyncMock(return_value=_fork_resp(200, prune_body))),
+        new=TakingNumbers(AsyncMock(return_value=_fork_resp(200, prune_body))),
     ):
         outcome, *_settled = await _prune_removed_devices_from_fork(rid)
 
@@ -836,7 +836,7 @@ async def test_patch_remove_no_fork_reports_no_fork_outcome():
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=GivingPermits(AsyncMock(return_value=_fork_resp(404, {"detail": "Fork not found"}))),
+        new=TakingNumbers(AsyncMock(return_value=_fork_resp(404, {"detail": "Fork not found"}))),
     ):
         outcome, *_settled = await _prune_removed_devices_from_fork(rid)
 
@@ -854,7 +854,7 @@ async def test_patch_remove_archived_409_converges_without_staging():
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=GivingPermits(
+        new=TakingNumbers(
             AsyncMock(
                 return_value=_fork_resp(409, {"detail": "Fork is archived and cannot be edited"})
             )
@@ -876,7 +876,7 @@ async def test_patch_remove_5xx_raises_for_retry():
 
     with patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=GivingPermits(AsyncMock(return_value=_fork_resp(503, text="upstream down"))),
+        new=TakingNumbers(AsyncMock(return_value=_fork_resp(503, text="upstream down"))),
     ):
         with pytest.raises(RuntimeError):
             await _prune_removed_devices_from_fork(rid)
@@ -901,7 +901,7 @@ async def test_patch_remove_staging_failure_still_converges():
     with (
         patch(
             "app.services.reservation_service._cabling_fork_call",
-            new=GivingPermits(AsyncMock(return_value=_fork_resp(200, prune_body))),
+            new=TakingNumbers(AsyncMock(return_value=_fork_resp(200, prune_body))),
         ),
         patch.object(
             reservation_service,
