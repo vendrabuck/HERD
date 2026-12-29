@@ -21,6 +21,8 @@ afterEach(() => {
 describe("judgeLostTopologyWrite", () => {
   const READS: Array<[string, unknown, unknown, number | undefined, string]> = [
     ["a Save: moved by one, the sent canvas", topology(4, SENT), SENT, 3, "stored"],
+    // The canvas in the page's memory can hold a key with no value; its JSON text has none.
+    ["a Save: the sent canvas has a key with no value", topology(4, SENT), { ...SENT, viewport: undefined }, 3, "stored"],
     ["a Save: moved further, the sent canvas", topology(9, SENT), SENT, 3, "stored"],
     ["a Save: the sent canvas at the revision it named", topology(3, SENT), SENT, 3, "not stored"],
     ["a Save: the sent canvas at an older revision", topology(2, SENT), SENT, 3, "not stored"],
