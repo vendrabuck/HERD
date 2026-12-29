@@ -1,5 +1,5 @@
 """An assistant turn ends once, whoever is still there when it does (AI-TURN-11,
-AI-TURN-12, AI-STREAM-8, issue #2471).
+AI-TURN-12, AI-STREAM-8, issue #2471), and gives its person's place back (AI-STREAM-9).
 
 One turn is a read, a write, and an answer. A second actor steps in at every boundary of
 it: the reader leaves, or the server stops and cancels the request. The app is driven over
@@ -22,6 +22,7 @@ from app.routes import reservation_assistant as route
 from app.services import conversation_repo
 from app.services.ai_client import INCOMPLETE_AFTER_TOOLS_ANSWER
 from app.services.tools import ToolDispatcher
+from fastapi import HTTPException
 from herd_common.logging import RESERVED_LOG_RECORD_ATTRS
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -49,12 +50,20 @@ from tests.test_tools_peer_answers import WRITES, _read_of
 BUFFERED, STREAMED = "assistant", "assistant/stream"
 BOTH_ROUTES = pytest.mark.parametrize("path", [BUFFERED, STREAMED])
 
-# Pinned literally, not read from the product.
+# Pinned literally, not read from the product: a caller tells the two by `error`.
 BUSY = {
     "error": "conversation_busy",
     "message": "The assistant is still answering an earlier question in this conversation. "
     "Wait until it has finished, then ask again.",
 }
+TOO_MANY = {
+    "error": "too_many_turns",
+    "message": "The assistant is still answering your earlier questions. "
+    "Wait until one of them has finished, then ask again.",
+}
+
+# A person with turns of their own, whose places no other person's turn touches.
+ANOTHER = uuid.uuid4()
 
 # Every boundary of the turn, in order. The first four are the loop's before its write is
 # done, `wrote` is the loop's after it, and the last three are the turn's end.
@@ -78,9 +87,12 @@ class _Turn:
         self.takes.set()
         self.sent: list[dict] = []
         self.request: asyncio.Task | None = None
+        # How many places its person held at each boundary (AI-STREAM-9).
+        self.places: list[int] = []
 
     async def at(self, boundary: str) -> None:
         self.passed.append(boundary)
+        self.places.append(sum(route._TURNS_OF.values()))
         if boundary == self.boundary and self.passed.count(boundary) == 1:
             self.act(self)
             for _ in range(100):
@@ -203,6 +215,8 @@ def run(monkeypatch, clock, caplog):  # noqa: F811
         script.call = call
         _use(script)
         await turn.run(user)
+        # Held from the first step to the last, and given back however the turn ended.
+        assert set(turn.places) == {1} and not route._TURNS_OF
         async with _Session() as db:
             of_user = select(AssistantConversation.id).where(AssistantConversation.user_id == user)
             messages = await db.scalars(
@@ -345,15 +359,69 @@ def _raises(exc: BaseException):
 
 @BOTH_ROUTES
 @pytest.mark.usefixtures("clock")
-async def test_a_question_in_a_busy_conversation_is_told_so(path, monkeypatch):
+async def test_a_turn_whose_end_itself_fails_gives_its_place_back(path, monkeypatch):
+    """No failure is known to leave `_finish_turn`; a place it kept would be lost to its
+    person until the service restarts."""
+    _use(_Script())
+    monkeypatch.setattr(route, "_finish_turn", _raises(RuntimeError("a bug")))
+    monkeypatch.setitem(route._TURNS_OF, ANOTHER, 2)
+    with pytest.raises(RuntimeError, match="a bug"):
+        await _post(path, uuid.uuid4(), {"question": "q"})
+    assert route._TURNS_OF == {ANOTHER: 2}
+
+
+@BOTH_ROUTES
+@pytest.mark.parametrize(
+    "owner,name,exc,status,detail",
+    [
+        (route.usage_repo, "enforce_quota", HTTPException(429, {"limit": 1}), 429, {"limit": 1}),
+        (conversation_repo, "get_or_404", conversation_repo.ConversationBusyError(), 429, BUSY),
+        (conversation_repo, "append_user_text", RuntimeError("a bug"), None, None),
+        (conversation_repo, "load_messages", asyncio.CancelledError(), None, None),
+    ],
+    ids=["over-quota", "busy", "a-bug", "cancelled"],
+)
+@pytest.mark.usefixtures("clock")
+async def test_a_turn_that_cannot_begin_gives_its_place_back(
+    path,
+    owner,
+    name,
+    exc,
+    status,
+    detail,
+    monkeypatch,
+):
     user = uuid.uuid4()
     _use(_Script())
     first = await _post(BUFFERED, user, {"question": "q"})
     body = {"question": "q", "conversation_id": first.json()["conversation_id"]}
-    busy = _raises(conversation_repo.ConversationBusyError())
-    monkeypatch.setattr(conversation_repo, "get_or_404", busy)
-    refused = await _post(path, user, body)
-    assert (refused.status_code, refused.json()) == (429, {"detail": BUSY})
+    monkeypatch.setattr(owner, name, _raises(exc))
+    monkeypatch.setitem(route._TURNS_OF, ANOTHER, 2)
+    if status is None:
+        # The app's middleware turns the cancellation into a RuntimeError of its own.
+        with pytest.raises(RuntimeError):
+            await _post(path, user, body)
+    else:
+        refused = await _post(path, user, body)
+        assert (refused.status_code, refused.json()) == (status, {"detail": detail})
+    assert route._TURNS_OF == {ANOTHER: 2}
+
+
+@BOTH_ROUTES
+@pytest.mark.usefixtures("clock")
+async def test_a_question_over_the_bound_is_refused_before_anything_is_read(
+    path,
+    monkeypatch,
+):
+    """The bound counts the turns of one person, on both routes together, and the refusal
+    comes before the quota's read, the first use of the database."""
+    user = uuid.uuid4()
+    monkeypatch.setitem(route._TURNS_OF, user, 3)
+    read = _raises(AssertionError("the database was read"))
+    monkeypatch.setattr(route.usage_repo, "enforce_quota", read)
+    refused = await _post(path, user, {"question": "q"})
+    assert (refused.status_code, refused.json()) == (429, {"detail": TOO_MANY})
+    assert route._TURNS_OF == {user: 3}
 
 
 async def test_a_loop_that_returned_is_finished_though_the_server_stops_before_its_end(

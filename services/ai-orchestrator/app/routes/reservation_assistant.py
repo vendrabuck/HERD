@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import uuid
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -95,13 +96,29 @@ RESERVATION_CONTEXT_UNAVAILABLE_DETAIL = (
     "Could not read the reservation or its devices; retry the request."
 )
 
-# Pinned 429 detail: `error` tells it from the daily quota's 429, which has none; the page
-# shows `message`. A question sent while another of its conversation is answered (AI-CONV-14).
+# Pinned 429 details. `error` tells the two apart, and both from the daily quota's 429,
+# which has none; the page shows `message`.
+# A question sent while another of its conversation is answered (AI-CONV-14).
 CONVERSATION_BUSY_DETAIL = {
     "error": "conversation_busy",
     "message": (
         "The assistant is still answering an earlier question in this conversation. "
         "Wait until it has finished, then ask again."
+    ),
+}
+
+# How many turns of one person run at once in this process. A turn goes on without its
+# reader (AI-STREAM-8) and holds a pooled connection until it ends, so without a bound a
+# person who asks and closes the page again and again takes the whole pool.
+TURNS_PER_PERSON = 3
+_TURNS_OF: Counter[uuid.UUID] = Counter()
+
+# A question over that bound (AI-STREAM-9).
+TOO_MANY_TURNS_DETAIL = {
+    "error": "too_many_turns",
+    "message": (
+        "The assistant is still answering your earlier questions. "
+        "Wait until one of them has finished, then ask again."
     ),
 }
 
@@ -328,6 +345,20 @@ class _Turn:
         }
 
 
+def _take_a_place(user_id: uuid.UUID) -> None:
+    """Refuse a person's question over TURNS_PER_PERSON, before it takes a connection.
+    The place is given back when the turn has ended, or could not begin."""
+    if _TURNS_OF[user_id] >= TURNS_PER_PERSON:
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, TOO_MANY_TURNS_DETAIL)
+    _TURNS_OF[user_id] += 1
+
+
+def _give_the_place_back(user_id: uuid.UUID) -> None:
+    _TURNS_OF[user_id] -= 1
+    if not _TURNS_OF[user_id]:
+        del _TURNS_OF[user_id]
+
+
 async def _begin_turn(
     *,
     reservation_id: uuid.UUID,
@@ -347,13 +378,18 @@ async def _begin_turn(
         )
 
     user_id = uuid.UUID(user["sub"])
-    conversation, messages = await _prepare_turn(
-        reservation_id=reservation_id,
-        body=body,
-        user_id=user_id,
-        db=db,
-        seed_gatherer=seed_gatherer,
-    )
+    _take_a_place(user_id)
+    try:
+        conversation, messages = await _prepare_turn(
+            reservation_id=reservation_id,
+            body=body,
+            user_id=user_id,
+            db=db,
+            seed_gatherer=seed_gatherer,
+        )
+    except BaseException:
+        _give_the_place_back(user_id)
+        raise
     return _Turn(
         reservation_id=reservation_id,
         user_id=user_id,
@@ -570,6 +606,7 @@ def _start_turn(
     task = asyncio.create_task(_run_turn(turn, loop))
     _RUNNING.add(task)
     task.add_done_callback(_RUNNING.discard)
+    task.add_done_callback(lambda _: _give_the_place_back(turn.user_id))
     return task
 
 

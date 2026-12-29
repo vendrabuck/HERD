@@ -24,8 +24,11 @@ from app.config import settings
 from app.database import Base, get_db
 from app.main import app
 from app.models.conversation import AssistantConversation, AssistantMessage
+from app.routes import reservation_assistant as route
 from app.routes.reservation_assistant import (
     CONVERSATION_BUSY_DETAIL,
+    TOO_MANY_TURNS_DETAIL,
+    TURNS_PER_PERSON,
     get_reservation_seed_dep,
 )
 from app.services.llm_provider import ProviderResponse, StreamDone, TextBlock, Usage
@@ -254,6 +257,59 @@ async def test_pairs_of_turns_at_the_same_moment_leave_whole_conversations(live)
         assert {words for _, role, words in last if role == "USER"} == answered
         for (_, _, question), (_, _, answer) in zip(last[::2], last[1::2]):
             assert answer == f"re: {question}"
+
+
+@pytest.mark.parametrize("path", [BUFFERED, STREAMED])
+async def test_a_person_has_a_bounded_number_of_turns_running(live, path):
+    """AI-STREAM-9: over the bound a question is refused before it takes a connection; a
+    turn that ended, whatever ended it, and one that could not begin give the place back."""
+    running = [f"held {n}" for n in range(TURNS_PER_PERSON)]
+    for question in running:
+        live.model.held[question] = asyncio.Event()
+    turns = [asyncio.create_task(live.ask(q, path=path)) for q in running]
+    for _ in running:
+        await asyncio.wait_for(live.model.asked.get(), 10)
+
+    for _ in range(3):
+        refused = await asyncio.wait_for(live.ask("over", path=path), 5)
+        assert refused == (429, {"detail": TOO_MANY_TURNS_DETAIL})
+    assert live.engine.pool.checkedout() == TURNS_PER_PERSON
+    assert (await asyncio.wait_for(live.ask("another", path=path, by=STRANGER), 5))[0] == 200
+
+    live.model.failing.add(running[0])
+    live.model.held[running[0]].set()
+    assert (await turns[0])[0] == 502
+    # A question that cannot begin keeps no place.
+    for _ in range(TURNS_PER_PERSON):
+        assert (await live.ask("lost", str(uuid.uuid4()), path=path))[0] == 404
+    assert (await asyncio.wait_for(live.ask("next", path=path), 5))[0] == 200
+    for question in running:
+        live.model.held[question].set()
+    assert [code for code, _ in await asyncio.gather(*turns)] == [502, 200, 200]
+    assert not route._TURNS_OF
+
+
+async def test_of_questions_at_the_same_moment_only_the_free_places_begin(live):
+    """With one place left, of two questions at once one begins; of five at once with no
+    turn running, three do."""
+    for n in range(ROUNDS):
+        for before, asked in ((TURNS_PER_PERSON - 1, 2), (0, TURNS_PER_PERSON + 2)):
+            names = [f"{n}.{before}.{i}" for i in range(before + asked)]
+            live.model.held.update((name, asyncio.Event()) for name in names)
+            paths = [(BUFFERED, STREAMED)[(n + i) % 2] for i in range(len(names))]
+            asks = [live.ask(q, path=p) for q, p in zip(names, paths)]
+            turns = [asyncio.create_task(ask) for ask in asks[:before]]
+            for _ in range(before):
+                await asyncio.wait_for(live.model.asked.get(), 10)
+            turns += [asyncio.create_task(ask) for ask in asks[before:]]
+            for _ in range(TURNS_PER_PERSON - before):
+                await asyncio.wait_for(live.model.asked.get(), 10)
+            for name in names:
+                live.model.held[name].set()
+            codes = sorted(code for code, _ in await asyncio.gather(*turns))
+            over = before + asked - TURNS_PER_PERSON
+            assert codes == [200] * TURNS_PER_PERSON + [429] * over
+            assert live.model.asked.empty() and not route._TURNS_OF
 
 
 async def test_tokens_that_postgresql_refuses_to_book_leave_the_turn_and_its_answer(

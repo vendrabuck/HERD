@@ -72,8 +72,8 @@ to `reservations.md`.
 | GET | `/status` | anyone, no token | 200 | AI-PROV-5, AI-PROV-6, AI-PROV-7, AI-PROV-8 |
 | POST | `/generate` | any signed-in user | 200 | AI-PROV-2, AI-PROV-22, AI-GEN-1 to AI-GEN-22, AI-UPLOAD-1 to AI-UPLOAD-28, AI-RESOLVE-1 to AI-RESOLVE-16, AI-QUOTA-2 |
 | POST | `/commit` | any signed-in user; upstream services apply their own rules to the caller's JWT | 200 | AI-COMMIT-1 to AI-COMMIT-22 |
-| POST | `/reservations/{id}/assistant` | the reservation's owner (first turn); the conversation's creator on the same reservation (later turns) | 200 | AI-PROV-2, AI-CONV-1 to AI-CONV-14, AI-LOOP-1 to AI-LOOP-9, AI-TURN-1 to AI-TURN-12, AI-STREAM-8, AI-TOOL-1 to AI-TOOL-18, AI-WRITE-1 to AI-WRITE-7 |
-| POST | `/reservations/{id}/assistant/stream` | as above | 200 (`text/event-stream`) | AI-PROV-2, AI-CONV-1 to AI-CONV-14, AI-LOOP-1 to AI-LOOP-9, AI-TURN-2 to AI-TURN-4, AI-TURN-6 to AI-TURN-8, AI-TURN-10 to AI-TURN-12, AI-STREAM-1 to AI-STREAM-8, AI-TOOL-1 to AI-TOOL-18, AI-WRITE-1 to AI-WRITE-7 |
+| POST | `/reservations/{id}/assistant` | the reservation's owner (first turn); the conversation's creator on the same reservation (later turns) | 200 | AI-PROV-2, AI-CONV-1 to AI-CONV-14, AI-LOOP-1 to AI-LOOP-9, AI-TURN-1 to AI-TURN-12, AI-STREAM-8, AI-STREAM-9, AI-TOOL-1 to AI-TOOL-18, AI-WRITE-1 to AI-WRITE-7 |
+| POST | `/reservations/{id}/assistant/stream` | as above | 200 (`text/event-stream`) | AI-PROV-2, AI-CONV-1 to AI-CONV-14, AI-LOOP-1 to AI-LOOP-9, AI-TURN-2 to AI-TURN-4, AI-TURN-6 to AI-TURN-8, AI-TURN-10 to AI-TURN-12, AI-STREAM-1 to AI-STREAM-9, AI-TOOL-1 to AI-TOOL-18, AI-WRITE-1 to AI-WRITE-7 |
 | POST | `/templates/suggest-identity` | admin or superadmin | 200 | AI-PROV-2, AI-IDENT-1 to AI-IDENT-5, AI-QUOTA-2 |
 | GET | `/quota` | any signed-in user (own usage) | 200 | AI-QUOTA-7 |
 | GET | `/usage` | admin or superadmin | 200 | AI-QUOTA-8 |
@@ -1630,7 +1630,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   and the 404 after it. No read of a conversation (AI-PURPOSE-6) takes the lock or is
   refused by it. \
   Enforced in: `services/ai-orchestrator/app/services/conversation_repo.py` (`get_or_404`, `ConversationBusyError`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_prepare_turn`, `CONVERSATION_BUSY_DETAIL`) \
-  Pinned by: `services/ai-orchestrator/tests/test_assistant_turns_of_one_conversation_live_pg.py` (`test_a_question_sent_while_another_is_answered_is_refused_and_later_sees_the_whole_turn`, `test_a_question_after_a_turn_that_failed_sees_nothing_of_it`, `test_a_conversation_that_is_not_the_askers_is_refused_without_waiting`, `test_turns_of_other_conversations_do_not_wait`, `test_pairs_of_turns_at_the_same_moment_leave_whole_conversations`); `services/ai-orchestrator/tests/test_conversation_repo.py` (`test_only_a_locked_row_is_told_as_a_busy_conversation`); `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_question_in_a_busy_conversation_is_told_so`)
+  Pinned by: `services/ai-orchestrator/tests/test_assistant_turns_of_one_conversation_live_pg.py` (`test_a_question_sent_while_another_is_answered_is_refused_and_later_sees_the_whole_turn`, `test_a_question_after_a_turn_that_failed_sees_nothing_of_it`, `test_a_conversation_that_is_not_the_askers_is_refused_without_waiting`, `test_turns_of_other_conversations_do_not_wait`, `test_pairs_of_turns_at_the_same_moment_leave_whole_conversations`); `services/ai-orchestrator/tests/test_conversation_repo.py` (`test_only_a_locked_row_is_told_as_a_busy_conversation`); `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_turn_that_cannot_begin_gives_its_place_back`)
 - **AI-LOOP-1.** Each loop call sends the system prompt, the history, the active tools,
   automatic tool choice, and the per-call timeout `ASSISTANT_PER_CALL_TIMEOUT_S`. \
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`_turn_events`) \
@@ -1838,8 +1838,8 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   killed records nothing. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_run_turn`, `_end_of`, `_TurnStream`, `drain_turns`, `TURNS_DRAIN_SECONDS`); `services/ai-orchestrator/app/services/uncancellable.py` (`uncancellable`); `services/ai-orchestrator/app/main.py` (`lifespan`); `services/ai-orchestrator/Dockerfile` (`CMD`); `docker-compose.yml` (`stop_grace_period`) \
   Pinned by: `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_turn_the_server_stops_is_ended_like_any_other`, `test_one_cancellation_of_the_request_reaches_its_turn_and_is_not_lost`, `test_the_shutdown_waits_for_the_turns_the_server_cancelled`, `test_the_lifespan_waits_for_the_turns_before_it_returns`); `services/ai-orchestrator/tests/test_uncancellable.py` (`test_the_work_ends_through_every_cancellation_which_is_raised_after_it`); `tests/unit/test_ai_orchestrator_stop_grace.py` (`test_the_stop_grace_covers_every_bound_of_the_shutdown`)
-- **AI-STREAM-1.** The streaming route does the token, provider, quota, conversation, and
-  seed checks before the stream opens, so their failures are ordinary HTTP statuses. \
+- **AI-STREAM-1.** The streaming route does the token, provider, running-turns
+  (AI-STREAM-9), quota, conversation, and seed checks before the stream opens, so their failures are ordinary HTTP statuses. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant_stream`, `_begin_turn`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_stream_requires_auth`, `test_stream_503_when_api_key_blank`, `test_stream_over_quota_returns_429_without_calling_ai`, `test_stream_unknown_conversation_id_returns_404`)
 - **AI-STREAM-2.** Frames are `event: status` with `{message, tools, interim}` (`analyzing`
@@ -1897,6 +1897,19 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   connection and spends the caller's quota like one whose reader stayed. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_start_turn`, `_TurnStream`, `_end_of`) \
   Pinned by: `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_turn_whose_reader_left_is_recorded_as_any_other`, `test_a_reader_who_left_before_the_answer_began_leaves_a_whole_turn`); `tests/integration/test_ai_assistant_tools.py` (`test_turns_whose_reader_leaves_on_the_mock_are_stored_whole`)
+- **AI-STREAM-9.** One person has at most `TURNS_PER_PERSON` (3) turns running in a
+  process of the service, on both routes and in all conversations together, whether or not
+  their readers are still there. One more question is refused before it takes a database
+  connection: 429 with `error` `too_many_turns` and `message` `The assistant is still
+  answering your earlier questions. Wait until one of them has finished, then ask again.`
+  A place is given back when its turn has ended, whatever ended it, or could not begin.
+  The number is a constant, not a setting. Each process counts its own turns, so with two
+  processes a person has at most 6; the image runs one. The bound is per person: fifteen
+  turns at once, of five persons or more, still hold every connection of a process with
+  the default pool (5 + 10), and its other requests that need one then fail after waiting
+  30 seconds. \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_take_a_place`, `_give_the_place_back`, `_begin_turn`, `_start_turn`, `TURNS_PER_PERSON`, `TOO_MANY_TURNS_DETAIL`) \
+  Pinned by: `services/ai-orchestrator/tests/test_assistant_turns_of_one_conversation_live_pg.py` (`test_a_person_has_a_bounded_number_of_turns_running`, `test_of_questions_at_the_same_moment_only_the_free_places_begin`); `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_turn_whose_reader_left_is_recorded_as_any_other`, `test_a_turn_the_server_stops_is_ended_like_any_other`, `test_a_turn_whose_end_itself_fails_gives_its_place_back`, `test_a_turn_that_cannot_begin_gives_its_place_back`, `test_a_question_over_the_bound_is_refused_before_anything_is_read`)
 - **AI-TOOL-1.** Seven read tools are always offered: `get_device`, `get_device_ports`,
   `get_device_current_config`, `list_device_config_history`, `find_path`,
   `get_device_config_schema`, and `list_executions_for_reservation`. \
@@ -3236,6 +3249,7 @@ stream opens are `error` frames, listed at the end.
 | 422 | `{"error": "topology_unwireable", "invalid_edges": [...], "message": "..."}`, with `topology_left` when the topology could not be deleted | cabling's validate answered `valid: false` at commit, or reservations refused the create with `unreachable_edges` in shape | AI-COMMIT-10, AI-COMMIT-11, AI-COMMIT-13 |
 | 429 | `{"limit", "used", "remaining": 0, "reset_at"}` | daily quota reached | AI-QUOTA-2, AI-CONV-12, AI-RECIPE-4, AI-PURPOSE-3 |
 | 429 | `{"error": "conversation_busy", "message": "..."}` | a question in a conversation whose last question is still being answered | AI-CONV-14 |
+| 429 | `{"error": "too_many_turns", "message": "..."}` | a question of a person who has three being answered | AI-STREAM-9 |
 | 502 | `AI returned no usable response`, `AI call failed`, `AI returned a response that did not match the expected schema` | generation model failure | AI-GEN-7, AI-GEN-8, AI-GEN-9, AI-GEN-17 |
 | 502 | `AI referenced unknown templates: ...`, `AI proposed more devices than are available: ...`, `AI returned duplicate role names: ...`, `Edge references unknown role: ...`, `AI proposed a self-loop edge ...`, `AI proposed an element_to_element edge ...`, `AI proposed a duplicate edge ...` | a proposal mistake left after the last repair | AI-GEN-10, AI-GEN-11 |
 | 502 | `Unexpected upstream failure (<ExceptionClass>)` | unexpected exception during commit | AI-COMMIT-12 |
