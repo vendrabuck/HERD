@@ -1,7 +1,7 @@
 """Strict reservation cancel for integration tests.
 
-A cancel that is refused, or that fails with a 5xx, leaves the reservation live. A
-teardown that drops the answer then fails one step later, in the topology or device
+A cancel that is refused, or that fails before its commit, leaves the reservation
+live. A teardown that drops the answer then fails one step later, in the topology or device
 delete, with a 409 that names the reservation and says nothing about why it is
 still there. So a test cancels through `cancel_reservation_checked`, which raises
 `ReservationTeardownError` with the status and the body of the cancel itself.
@@ -9,7 +9,7 @@ still there. So a test cancels through `cancel_reservation_checked`, which raise
 Only 204 passes. A second cancel of a reservation that already ended answers 204
 too, so a teardown may repeat a cancel its body made. A 404 is raised, unlike in the
 delete helpers: reservations are never deleted, so it means a wrong id or a caller
-who may not cancel this one, and the reservation is still live.
+who may not cancel this one, and nothing was cancelled.
 
 The 204 is trusted and the reservation is not read back.
 """

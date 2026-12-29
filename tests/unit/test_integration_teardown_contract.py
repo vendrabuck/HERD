@@ -1,6 +1,6 @@
 """Repo guard: integration tests delete devices, ports, and topologies only through
-the checked teardown helpers (issue #1158, the TEARDOWN CONTRACT), and drop the answer
-of no reservation cancel beyond those counted in `DROPPED_CANCELS`.
+the checked teardown helpers (issue #1158, the TEARDOWN CONTRACT), and send no
+reservation cancel as a bare statement beyond those counted in `DROPPED_CANCELS`.
 
 Inventory refuses a device delete while a live reservation or a cable depends on the
 device (issues #900, #940), a port delete while a cable names the port (#1023), and
@@ -60,8 +60,11 @@ Limits. The scan reads the source; it does not run it:
   through an alias of the helper is not seen;
 - the reservation check sees the same bare statement only, with the call and URL
   spellings above but no local wrapper: a cancel through a wrapper, or whose answer
-  is assigned and never read, is not seen, nor is a dropped early release
-  (`PUT /reservations/{id}/release`).
+  is assigned and never read, handed to `asyncio.gather`, or an item of a
+  comprehension, is not seen, nor is a dropped early release
+  (`PUT /reservations/{id}/release`). A URL collected into a list with `append` is
+  not seen either: the cleanup of `test_config_apply_flow.py` cancels one so. Only a
+  file's number is judged, so a cancel converted beside a new dropped one passes.
 """
 
 import ast
@@ -1123,6 +1126,10 @@ _DROPPED = {
     ),
     "request with the method named": (
         'async def t(client, rid):\n    await client.request("DELETE", f"/reservations/{rid}")\n',
+        [2],
+    ),
+    "a slash and a query after the id": (
+        'async def t(client, rid):\n    await client.delete(f"/reservations/{rid}/?a=1")\n',
         [2],
     ),
     "never awaited": (
