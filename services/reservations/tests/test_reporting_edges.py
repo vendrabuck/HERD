@@ -639,15 +639,54 @@ async def test_today_a_users_row_takes_the_name_of_the_first_reservation_loaded(
     }
 
 
-async def test_today_users_with_equal_hours_come_in_the_order_their_rows_loaded(db_session):
-    """What the report does today, not a rule: equal hours have no second sort key, so
-    the order is the one the database returned (the query names none)."""
-    users = [uuid.UUID(int=n) for n in (3, 1, 2)]
-    await _seed_in_order(db_session, *[(u, "same", [], 2, None) for u in users])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_equal_hours_sort_by_id_then_purpose(db_session, reverse):
+    """The same totals must give the same rows in either load order, even for namesakes."""
+    users = [uuid.UUID(int=n) for n in (1, 3)]
+    devices = [uuid.UUID(int=n) for n in (15, 16)]
+    rows = [
+        (user, "same", [str(device)], 2, purpose)
+        for user, device in zip(users, devices, strict=True)
+        for purpose in ("dev", "qa")
+    ]
+    await _seed_in_order(db_session, *(reversed(rows) if reverse else rows))
 
     report = await _report(db_session)
 
     assert [b.user_id for b in report.by_user] == users
+    assert [b.device_id for b in report.by_device] == devices
+    assert [b.purpose_category for b in report.by_purpose] == ["dev", "qa"]
+    assert [(b.user_id, b.purpose_category) for b in report.by_user_purpose] == [
+        (users[0], "dev"),
+        (users[0], "qa"),
+        (users[1], "dev"),
+        (users[1], "qa"),
+    ]
+    assert [(b.device_id, b.purpose_category) for b in report.by_device_purpose] == [
+        (devices[0], "dev"),
+        (devices[0], "qa"),
+        (devices[1], "dev"),
+        (devices[1], "qa"),
+    ]
+
+
+async def test_equal_hours_sort_topology_types_and_suggestions_by_category(db_session):
+    device = str(uuid.uuid4())
+    await _seed_in_order(db_session, *[(USER_A, "alice", [device], 2, None)] * 2)
+    first = await db_session.get(Reservation, uuid.UUID(int=1))
+    second = await db_session.get(Reservation, uuid.UUID(int=2))
+    first.purpose_suggestion = {"top_category": "training"}
+    second.purpose_suggestion = {"top_category": "dev"}
+    second.topology_type = TopologyType.CLOUD
+    await db_session.commit()
+
+    report = await _report(db_session)
+
+    assert [b.topology_type for b in report.by_topology_type] == [
+        TopologyType.CLOUD,
+        TopologyType.PHYSICAL,
+    ]
+    assert [b.purpose_category for b in report.by_purpose_suggested] == ["dev", "training"]
 
 
 # --- fetch_user_groups_map edge cases ---
@@ -706,6 +745,16 @@ def test_rollup_by_group_ungrouped_aggregates_hours_across_users():
     assert result[0].group_id is None
     assert result[0].hours == pytest.approx(5.0)
     assert result[0].reservation_count == 2
+
+
+def test_equal_group_hours_sort_by_id_with_ungrouped_first():
+    users = [
+        UserBucket(user_id=u, owner_name="same", reservation_count=1, hours=2.0)
+        for u in (USER_A, USER_B)
+    ]
+    low, high = uuid.UUID(int=0), uuid.UUID(int=1)
+    rows = rollup_by_group(users, {USER_A: [(high, "same"), (low, "same")]})
+    assert [b.group_id for b in rows] == [None, low, high]
 
 
 def test_rollup_by_group_empty_input_returns_empty():
