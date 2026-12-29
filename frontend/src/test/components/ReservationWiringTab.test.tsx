@@ -240,6 +240,12 @@ describe("ReservationWiringTab", () => {
       expect(screen.queryByText(/re-save/i)).not.toBeInTheDocument();
     });
 
+    it("a port a switch is still being asked for reads as connecting, with no hint", () => {
+      show(l2Conn({ status: "FAILED", intended: "ACTIVE", retryable: true, in_progress: true }));
+      expect(screen.getByText("CONNECTING")).toBeInTheDocument();
+      expect(screen.queryByText(SETTLE)).not.toBeInTheDocument();
+    });
+
     it("a row settled by hand says so, with its text shown as text", () => {
       const reason = "settled by an admin, HERD drove no removal; reason: <b>checked</b>";
       show(l2Conn({ status: "RELEASED", intended: "RELEASED", settled_by_hand: true, last_error: reason }));
