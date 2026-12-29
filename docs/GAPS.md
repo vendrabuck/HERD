@@ -23,8 +23,8 @@ MEDIUM, LOW) and a concrete target file path.
   folders, so a type declared elsewhere (`OidcExchangeResult` in `frontend/src/lib/sso.ts`),
   an inline anonymous type on a call (the token refresh in `frontend/src/api/client.ts`),
   and a nested inline object (`PurposePreviewRequest.dynamic_requests`) are not compared;
-  request bodies the UI builds inline are not compared at all (32 of the 72 schemas in the
-  map's two request-body groups are bodies the UI sends, such as `auth.SetRoleRequest` and
+  request bodies the UI builds inline are not compared at all (the map lists them in the
+  first request-body group of its `unmappedSchemas`, such as `auth.SetRoleRequest` and
   `cabling.PathfindBatchRequest`); it checks each type against the schema the map names, not
   which type a call uses for which route (the snapshots record no route-to-schema link and
   store `items` only as `array`), so a list call typed `PaginatedResponse<TopologyDetail>`
@@ -257,7 +257,7 @@ otherwise, and no GitHub workflow supplies it, so a green PR check and a green
 nightly say nothing about them.
 
 - **[MEDIUM] Live-LDAP auth suite.** `services/auth/tests/test_ldap_service_live.py`
-  (48 test functions, 64 collected items) skips through its module `pytestmark`
+  skips through its module `pytestmark`
   unless `HERD_TEST_LDAP_REQUIRED` is set or a directory answers at
   `HERD_TEST_LDAP_HOST`/`HERD_TEST_LDAP_PORT`. It runs only through `make
   test-auth-ldap`, which `make master` and `make everything` call through
