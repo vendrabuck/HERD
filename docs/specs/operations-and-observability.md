@@ -3388,7 +3388,6 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   for a template of that name (issue #2229). \
   Enforced in: `frontend/src/pages/ReportingPage.tsx` (`ReportingPage`, `isDeviceList`); `frontend/src/lib/nameLabels.ts` (`deviceTemplateLabel`); `frontend/src/api/inventory.ts` (`fetchDevicesByIds`); `frontend/src/lib/loadState.ts` (`loadState`); `frontend/src/components/ui/LoadError.tsx` (`LoadError`, `LoadErrorNotice`) \
   Pinned by: `frontend/src/test/pages/ReportingPage.test.tsx` (`rolls up by-device hours into a by-template table`, `attributes device 501's hours to its real template, not Unknown (issue #703)`, `shows no row and hands out no CSV while the devices read is out`, `shows the load error in place of the table, and hands out no CSV, when the devices read failed`, `reads again on Retry and shows the templates once the read succeeds`, `shows the load error when one request of a large report's read fails`, `shows the load error when the answer has %s`, `keeps the table and its CSV under a refresh notice when a later read fails`, `tells a deleted device, one with no template, and a blank template name apart, on the page and in the CSV`, `puts every hour under Deleted devices when the read is answered with no device`, `says No data, not an error, when no device has hours, even if the activity rows' read fails`); `frontend/src/test/lib/nameLabels.test.ts` (`the template of a device in an answer that holds every device`); `frontend/src/test/pages/failedReadsUnderTheAppClient.test.tsx` (`waits through one failed request, and shows the answer of the next`, `says the read failed once the second request failed too, and recovers on Retry`); `tests/e2e/test_report_template_read_error_playwright.py` (`test_a_failed_devices_read_shows_an_error_and_retry_shows_the_templates`)
-
 - **OPS-REPORT-27.** The user, device, group and topology type rows list the largest
   reported hours first. The four purpose sections do the same by device-hours. Ties
   follow the bucket keys in ascending order (issue #2476). Users, devices and groups
@@ -3396,7 +3395,7 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   categories use their text in code point order. A user or device split by purpose
   uses the ID first and the category second. CSV sections keep the report order. \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`_UserHours`, `_DeviceHours`, `rollup_by_group`, `_TopologyTypeHours`, `_PurposeHours`, `_UserPurposeHours`, `_DevicePurposeHours`, `report_to_csv`) \
-  Pinned by: `services/reservations/tests/test_reporting_edges.py` (`test_every_section_lists_its_largest_hours_first`, `test_equal_hours_sort_by_id_then_purpose`, `test_equal_hours_sort_topology_types_and_suggestions_by_category`, `test_equal_group_hours_sort_by_id_with_ungrouped_first`)
+  Pinned by: `services/reservations/tests/test_reporting_edges.py` (`test_every_section_lists_its_largest_hours_first`, `test_group_hours_sort_before_group_id`, `test_equal_hours_sort_by_id_then_purpose`, `test_equal_hours_sort_topology_types_and_suggestions_by_category`, `test_equal_group_hours_sort_by_id_with_ungrouped_first`, `test_csv_sections_keep_report_order`)
 
 **Out of scope.** Setting or classifying a purpose (`reservations.md`, `ai-features.md`).
 
