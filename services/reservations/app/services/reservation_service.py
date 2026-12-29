@@ -1549,10 +1549,10 @@ async def _create_reservation_fork_best_effort(
     if topology_id is None:
         return True
 
-    pinned = {"parent_version_id": parent_version_id} if parent_version_id else {}
-
     async def _one_try() -> int | None:
-        create = _create_reservation_fork(reservation_id, topology_id, created_by, **pinned)
+        create = _create_reservation_fork(
+            reservation_id, topology_id, created_by, parent_version_id=parent_version_id
+        )
         if deadline_seconds is None:
             return await create
         try:
