@@ -135,10 +135,11 @@ as confirmed under its lock (RES-PATCH-15).
   answer lost after inventory committed, a 5xx), the release of the whole batch is stored
   as owed in that transaction and carried out (RES-HOLD-11, RES-HOLD-12), so no device is
   left `RESERVED`; when every attempt was a known refusal (a 4xx, or no connection made)
-  nothing was written and nothing is owed. No fork archive is requested (the row
+  nothing was written, no release is tried, and the sweep settles what the row owes by the
+  device's status (RES-HOLD-13). No fork archive is requested (the row
   never had a fork). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`create_reservation`, `_fail_create_after_its_flip`, `_release_exclusive_devices_best_effort`) \
-  Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_create_reservation_fails_when_inventory_exhausts_retries`, `test_create_reservation_flip_failure_releases_the_whole_batch`); `services/reservations/tests/test_device_status_batch_client.py` (`test_a_failed_flip_leaves_zero_devices_reserved`, `test_a_device_gone_before_the_flip_fails_the_whole_batch`, `test_a_path_that_holds_nothing_releases_only_what_its_write_may_have_applied`); `tests/integration/test_provisioning_failed.py` (`test_provisioning_failure_lands_failed_and_flips_no_device`); `services/reservations/tests/test_purpose_classify_marker.py` (`test_create_flip_failure_stamps_marker`, `test_create_flip_failure_revert_skips_a_device_another_live_row_holds`); `services/reservations/tests/test_owed_release.py` (`test_the_device_is_released_once_inventory_answers_again`, `test_a_create_that_reserved_nothing_owes_nothing`)
+  Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_create_reservation_fails_when_inventory_exhausts_retries`, `test_create_reservation_flip_failure_releases_the_whole_batch`); `services/reservations/tests/test_device_status_batch_client.py` (`test_a_failed_flip_leaves_zero_devices_reserved`, `test_a_device_gone_before_the_flip_fails_the_whole_batch`, `test_a_path_that_holds_nothing_releases_only_what_its_write_may_have_applied`); `tests/integration/test_provisioning_failed.py` (`test_provisioning_failure_lands_failed_and_flips_no_device`); `services/reservations/tests/test_purpose_classify_marker.py` (`test_create_flip_failure_stamps_marker`, `test_create_flip_failure_revert_skips_a_device_another_live_row_holds`); `services/reservations/tests/test_owed_release.py` (`test_the_device_is_released_once_inventory_answers_again`, `test_a_create_that_reserved_nothing_leaves_its_release_to_the_sweep`)
 - **RES-CREATE-16.** A create whose status compare-and-swap loses to a concurrent
   cancel during the flip stages no event, creates no fork, sends the whole batch it
   tried to reserve `AVAILABLE` (holder-aware) unless every attempt of its flip was a
@@ -1079,8 +1080,11 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
   failure; a PATCH whose row left `ACTIVE` during the hold, RES-PATCH-10) owes the
   release of the WHOLE set it tried to reserve (RES-HOLD-12), and a PATCH whose row stays
   `ACTIVE` that of each added device a later edit has taken off meanwhile, when its
-  `RESERVED` write applied or may have applied, and owes nothing when it is known not
-  to have applied. Known not applied: every attempt ended in a 4xx answer (the batch is
+  `RESERVED` write applied or may have applied, and tries no release when it is known not
+  to have applied. The create's row still owes the release of its devices then, as every
+  hold that ends does: another reservation's may have been settled because this row had
+  the device (RES-HOLD-3), and the sweep reads the status before it writes. Known not
+  applied: every attempt ended in a 4xx answer (the batch is
   all or nothing, INV-STATUS-10) or failed to connect (`ConnectError`,
   `ConnectTimeout`: the request was never sent). May have applied: any attempt
   succeeded, timed out, failed with a read or protocol error after the request was sent,
@@ -1101,8 +1105,7 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
   (issue #2384). `owed_releases` has one row for each reservation and device it is owed for.
   - Written in the transaction that ends the hold. The status compare-and-swap out of
     `PENDING_PROVISION` or `ACTIVE` into any other status writes it for every device of the
-    row, shared ones included, since inventory may be the one that is away; a create whose
-    `RESERVED` write failed names what it may have reserved instead (RES-HOLD-11). An edit
+    row, shared ones included, since inventory may be the one that is away. An edit
     writes it for the devices it takes off a row that holds them. So a stop between the
     commit and the release loses nothing, and a change that is rolled back owes nothing.
     A path that reserved for a row that no longer holds anything ends no hold of its own:
@@ -1115,7 +1118,7 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
   - A device owed again by the same reservation is a new debt in the same row, which a
     release that read the earlier one does not settle. \
   Enforced in: `services/reservations/app/services/owed_release.py` (`owe`, `read`, `confirm`, `settle`); `services/reservations/app/services/reservation_service.py` (`_claim_status_transition`, `_commit_reservation_edit`, `release_owed_devices`, `_release_exclusive_devices_best_effort`, `_revert_flipped_devices_best_effort`); `services/reservations/app/models/owed_release.py` (`OwedRelease`); `services/reservations/migrations/versions/0028_owed_releases.py` (`upgrade`) \
-  Pinned by: `services/reservations/tests/test_owed_release.py` (`test_the_device_is_released_once_inventory_answers_again`, `test_a_device_inventory_no_longer_has_is_settled_with_no_write`, `test_after_the_sweep_the_device_can_be_booked_from_now`, `test_a_stop_between_the_commit_and_the_release_loses_nothing`, `test_a_claim_owes_the_devices_exactly_when_it_ends_their_hold`, `test_a_lost_or_rolled_back_claim_owes_nothing`, `test_an_edit_cabling_refuses_owes_nothing`, `test_an_edit_of_a_pending_reservation_owes_nothing`, `test_with_inventory_well_one_write_settles_every_device_at_once`, `test_a_shared_device_is_settled_with_no_write_once_it_can_be_read`, `test_a_device_taken_off_while_the_edit_that_added_it_reserves_it`, `test_a_try_settles_only_the_debt_it_read`, `test_a_release_reads_the_debts_of_its_own_reservation`); `services/reservations/tests/test_owed_release_live_pg.py` (`test_the_sweep_passes_by_a_debt_a_request_is_carrying_out`, `test_a_device_owed_anew_during_its_release_is_still_owed_after`); `services/reservations/tests/test_owed_releases_migration.py` (`test_upgrade_adds_an_empty_table_and_downgrade_drops_it`, `test_offline_sql_on_postgres_is_one_create_and_one_drop`); `tests/integration/test_owed_release_live.py` (`test_a_release_during_an_inventory_outage_is_made_once_it_is_over`)
+  Pinned by: `services/reservations/tests/test_owed_release.py` (`test_the_device_is_released_once_inventory_answers_again`, `test_a_device_inventory_no_longer_has_is_settled_with_no_write`, `test_after_the_sweep_the_device_can_be_booked_from_now`, `test_a_stop_between_the_commit_and_the_release_loses_nothing`, `test_a_claim_owes_the_devices_exactly_when_it_ends_their_hold`, `test_a_lost_or_rolled_back_claim_owes_nothing`, `test_an_edit_cabling_refuses_owes_nothing`, `test_an_edit_of_a_pending_reservation_owes_nothing`, `test_with_inventory_well_one_write_settles_every_device_at_once`, `test_a_shared_device_is_settled_with_no_write_once_it_can_be_read`, `test_a_device_taken_off_while_the_edit_that_added_it_reserves_it`, `test_a_create_that_reserved_nothing_leaves_its_release_to_the_sweep`, `test_a_debt_settled_for_a_create_that_reserved_nothing_is_not_lost`, `test_a_try_settles_only_the_debt_it_read`, `test_a_release_reads_the_debts_of_its_own_reservation`); `services/reservations/tests/test_owed_release_live_pg.py` (`test_the_sweep_passes_by_a_debt_a_request_is_carrying_out`, `test_a_device_owed_anew_during_its_release_is_still_owed_after`); `services/reservations/tests/test_owed_releases_migration.py` (`test_upgrade_adds_an_empty_table_and_downgrade_drops_it`, `test_offline_sql_on_postgres_is_one_create_and_one_drop`); `tests/integration/test_owed_release_live.py` (`test_a_release_during_an_inventory_outage_is_made_once_it_is_over`)
 - **RES-HOLD-13.** The first step of every tick repeats the releases still owed, one device
   a try, each at most once a tick: never-tried ones first, by when they came to be owed,
   then the one tried longest ago. The row is stamped (`tried_at`) and committed before its

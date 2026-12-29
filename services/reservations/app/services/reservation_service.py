@@ -3679,8 +3679,10 @@ async def _fail_create_after_its_flip(
     `tried` is what the create may have reserved (RES-HOLD-11): the whole batch when an
     attempt's outcome is unknown (a timeout after inventory committed may have reserved
     every device), nothing when every attempt was refused with a 4xx or never reached
-    inventory. Releasing devices no attempt wrote could free a device another booking took
-    since, or overwrite a status an admin set, so a known refusal releases nothing.
+    inventory. A first try writes whatever the status is, so after a known refusal there is
+    none: it could overwrite a status an admin set. The release is owed all the same, as
+    after every hold: another reservation's release may have been settled because this row
+    had the device, which then still reads RESERVED. The sweep reads the status first.
     """
     # Compare-and-swap out of PENDING_PROVISION (issue #899): the flip window is seconds
     # long, and a cancel committed inside it owns the row.
@@ -3689,7 +3691,6 @@ async def _fail_create_after_its_flip(
         reservation.id,
         ReservationStatus.FAILED,
         ended_at=datetime.now(timezone.utc),
-        owed=tried,
     ):
         return False
     await db.refresh(reservation)
@@ -4024,7 +4025,6 @@ async def _claim_status_transition(
     new_status: ReservationStatus,
     *,
     ended_at: datetime | None = None,
-    owed: list[uuid.UUID] | None = None,
 ) -> bool:
     """Compare-and-swap a reservation's status (issues #276, #897, #898, #899).
 
@@ -4059,8 +4059,8 @@ async def _claim_status_transition(
 
     What it leaves owed (issue #2384, RES-HOLD-12): a claim out of a status that holds
     devices into one that holds none stores, in the same transaction, that the release of
-    the row's devices is owed. `owed` names them for the one caller that knows better: a
-    create that may have reserved none of them.
+    the row's devices is owed. Always, whatever the caller knows of its own writes: a
+    release settled because this row had a device relies on it.
     """
     expected = tuple(expected)
     values: dict[str, object] = {"status": new_status}
@@ -4083,7 +4083,7 @@ async def _claim_status_transition(
         return False
     held = not set(expected).isdisjoint(_DEVICE_HOLDING_STATUSES)
     if held and new_status not in _DEVICE_HOLDING_STATUSES:
-        await owed_release.owe(db, reservation_id, owed)
+        await owed_release.owe(db, reservation_id)
     return True
 
 
@@ -4093,7 +4093,6 @@ async def _claim_provision_transition(
     new_status: ReservationStatus,
     *,
     ended_at: datetime | None = None,
-    owed: list[uuid.UUID] | None = None,
 ) -> bool:
     """Atomically move a reservation out of PENDING_PROVISION (issue #276).
 
@@ -4101,16 +4100,11 @@ async def _claim_provision_transition(
     {PENDING_PROVISION}: of the writers that can leave this state (the
     provision-result callback, the expiration task's timeout backstops, and the
     create and scheduled activation paths), exactly one finds the row still
-    PENDING_PROVISION and performs the transition. `ended_at` and `owed` are passed
-    through unchanged: the first is required for FAILED, refused for any other target.
+    PENDING_PROVISION and performs the transition. `ended_at` is passed through
+    unchanged: required for FAILED, refused for any other target.
     """
     return await _claim_status_transition(
-        db,
-        reservation_id,
-        (ReservationStatus.PENDING_PROVISION,),
-        new_status,
-        ended_at=ended_at,
-        owed=owed,
+        db, reservation_id, (ReservationStatus.PENDING_PROVISION,), new_status, ended_at=ended_at
     )
 
 

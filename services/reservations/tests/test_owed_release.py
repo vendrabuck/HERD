@@ -549,13 +549,46 @@ async def test_an_edit_that_cannot_read_what_its_row_holds_releases_what_nobody_
     assert await _owed() == set()
 
 
+@pytest.mark.parametrize("booked_since", [False, True])
 @pytest.mark.parametrize("mode", ["reject", "unreachable"])
-async def test_a_create_that_reserved_nothing_owes_nothing(inv, client, mode):
+async def test_a_create_that_reserved_nothing_leaves_its_release_to_the_sweep(
+    inv, client, mode, booked_since
+):
+    """The request itself writes no AVAILABLE, and the sweep settles it with a read, whether
+    the device is free or another reservation has it by then."""
     device = _add_device(inv, status="AVAILABLE")
     inv.modes = [mode] * 3
     assert (await client.post("/", json=_booking(device))).status_code == 503
+    assert {d for _, d in await _owed()} == {device}
+    if booked_since:
+        assert (await client.post("/", json=_booking(device))).json()["status"] == "ACTIVE"
+    before, status = list(inv.calls), inv.status(device)
+    await sweep()
     assert await _owed() == set()
+    assert (inv.calls, inv.status(device)) == (before, status)
     assert inv.released() == []
+
+
+@pytest.mark.parametrize("mode", ["reject", "unreachable"])
+async def test_a_debt_settled_for_a_create_that_reserved_nothing_is_not_lost(inv, client, mode):
+    """An earlier reservation's release is settled because a create has the device; every
+    write of that create is then refused. The device still reads RESERVED."""
+    device = _add_device(inv, status="AVAILABLE")
+    earlier = uuid.uuid4()
+
+    async def an_earlier_release_meets_the_create():
+        inv.on_call = None
+        inv.devices[device]["status"] = "RESERVED"
+        await _owe(earlier, device)
+        await sweep()
+        assert await _owed() == set()
+
+    inv.on_call = an_earlier_release_meets_the_create
+    inv.modes = [mode] * 3
+    assert (await client.post("/", json=_booking(device))).status_code == 503
+    await sweep()
+    assert inv.status(device) == "AVAILABLE"
+    assert await _owed() == set()
 
 
 async def test_with_inventory_well_one_write_settles_every_device_at_once(inv, client):
