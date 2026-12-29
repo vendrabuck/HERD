@@ -3268,7 +3268,8 @@ async def _undo_unrecorded_definition(
     place with one line logged with the action `vlan_define_undo_skipped_not_created`,
     and nothing else is asked. Otherwise it is judged by the
     rule the release's own deletes use (WIRE-VLAN-11): when another ACTIVE allocation now
-    holds the number in the switch's current component, no delete runs. When that cannot
+    holds the number in the switch's current component, or a membership row keeps it in use
+    on the switch, no delete runs. When that cannot
     be judged (TransientUpstreamError from the fabric lookup) no delete runs and one line
     is logged with the action `vlan_define_undo_unjudged`. A failed delete is logged and
     the definition lingers, as with a release's failed delete. Anything else raised
@@ -3310,8 +3311,8 @@ async def _undo_unrecorded_definition(
         return
     if winner is not None:
         logger.warning(
-            "Not undoing create_vlan for VLAN %d on switch %s: allocation %s now holds "
-            "the number in the switch's component",
+            "Not undoing create_vlan for VLAN %d on switch %s: allocation %s has the "
+            "number in use there",
             row.vlan_id,
             switch_id,
             winner,
@@ -3669,7 +3670,9 @@ async def _release_orphaned_allocations(
         strip the newer reservation's definition (the #424 supersession rule, applied to
         definitions). The winner's own define pass is idempotent. Reachability is judged
         on the current cabling graph through vlan_service.find_superseding_allocation,
-        the rule allocation uses (issue #1065), never by comparing stored fabric ids.
+        the rule allocation uses (issue #1065), never by comparing stored fabric ids. It
+        answers too for another allocation of the number when a membership row on a delete
+        target owes its port's removal from it, or is ACTIVE on it while it is RELEASED.
       - Unjudgeable: when cabling cannot answer a fabric lookup (TransientUpstreamError)
         supersession cannot be ruled out, so no delete runs for that allocation, its
         switches stay in defined_switch_ids, and the pass continues with the next
@@ -3767,8 +3770,8 @@ async def _release_orphaned_allocations(
         if winner is not None:
             logger.warning(
                 "Skipping delete_vlan for VLAN %d: the number was re-allocated in the "
-                "current component of switches %s (allocation %s superseded by %s) by "
-                "the time the delete would run",
+                "current component of switches %s, or a port on one of them is in it or "
+                "is still to be removed (allocation %s superseded by %s)",
                 row.vlan_id,
                 targets,
                 row.id,

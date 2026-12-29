@@ -24,7 +24,8 @@ that joins two components already holding the same number is not re-checked.
 The release-side supersession guard (find_superseding_allocation, issue #1065) uses
 the same reachability rule: a freed number's delete_vlan is skipped when another live
 allocation holding it reaches the current component of a switch the number is
-defined on.
+defined on. It is skipped too when a membership row of such a switch on another allocation
+of the number owes its port's removal, or is ACTIVE on a RELEASED allocation.
 
 An allocation is written twice in its life, both here: the INSERT of an ACTIVE row in
 find_or_assign_allocation, and the ACTIVE to RELEASED compare-and-swap in
@@ -61,7 +62,7 @@ from herd_common.upstream_body import (
     is_uuid_text,
     read_json_body,
 )
-from sqlalchemy import not_, select, update
+from sqlalchemy import not_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -202,16 +203,37 @@ async def find_superseding_allocation(
     switch_ids: list[str],
     resolver: FabricResolver,
 ) -> uuid.UUID | None:
-    """The id of another ACTIVE allocation holding row's VLAN number in the CURRENT
-    connected component of any of switch_ids, or None (issue #1065).
+    """The id of another allocation that has row's VLAN number in use on switch_ids, or None
+    (issue #1065): one that a membership row on one of them owes its port's removal from, or a
+    RELEASED one that such a row is ACTIVE on; else an ACTIVE one in the CURRENT connected
+    component of any of them.
 
     The release-side supersession guard (WIRE-VLAN-11) judges by the same reachability
     rule as allocation: an allocation sits in a switch's component when allocation_reaches
     says so for that switch's current fabric id. row's own stored fabric id is never
     compared, because a cable change since row was allocated re-keys its component.
-    With no other ACTIVE allocation holding the number nothing is looked up. A fabric
-    lookup that cannot be answered raises TransientUpstreamError (fail closed).
+    With such a row, or no other ACTIVE allocation holding the number, nothing is looked up. A
+    fabric lookup that cannot be answered raises TransientUpstreamError (fail closed).
     """
+    from app.services.l2_membership_service import _owes_removal
+
+    in_use = await db.scalar(
+        select(VlanAssignment.id)
+        .join(L2PortAssignment, L2PortAssignment.vlan_assignment_id == VlanAssignment.id)
+        .where(
+            VlanAssignment.vlan_id == row.vlan_id,
+            VlanAssignment.id != row.id,
+            L2PortAssignment.switch_device_id.in_([uuid.UUID(sid) for sid in switch_ids]),
+            or_(
+                _owes_removal(),
+                (L2PortAssignment.status == "ACTIVE") & (VlanAssignment.status == "RELEASED"),
+            ),
+        )
+        .order_by(VlanAssignment.created_at, VlanAssignment.id)
+        .limit(1)
+    )
+    if in_use is not None:
+        return in_use
     rivals = (
         (
             await db.execute(

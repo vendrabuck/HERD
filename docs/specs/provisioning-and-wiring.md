@@ -2007,7 +2007,8 @@ WIRE-VLAN-4.
   cabling is not asked, and one INFO line is logged with the action
   `vlan_define_undo_skipped_not_created` and `vlan_assignment_id`. An undo is judged as
   a release's own delete is (WIRE-VLAN-11): none runs when another ACTIVE allocation
-  holds the number in the switch's current component, and none when that cannot be
+  holds the number in the switch's current component, or a membership row keeps it in use on
+  the switch, and none when that cannot be
   judged, with the log action `vlan_define_undo_unjudged` and `error_class`; a failed
   undo is logged and the definition lingers; the allocation's pending switches not yet
   defined are not
@@ -2022,7 +2023,7 @@ WIRE-VLAN-4.
   the join's guard, and each add is then undone, or its removal stays owed, like any
   lost join (WIRE-VLAN-4). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_define_pending_for_allocations`, `_run_vlan_definition_op`, `_undo_unrecorded_definition`, `_apply_l2_memberships`); `services/execution/app/services/vlan_service.py` (`record_allocation_defined`); `services/execution/app/services/execution_service.py` (`vlan_create_reported_created`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_define_runs_before_first_add_per_switch`, `test_a_define_that_lost_to_a_release_is_undone_and_stops_the_allocation`, `test_a_define_undo_is_skipped_when_the_number_was_reallocated_in_reach`, `test_a_define_undo_that_cannot_be_judged_is_skipped_and_logged`, `test_a_failed_define_undo_is_logged_and_the_failures_stand`, `test_joins_of_a_switch_whose_define_lost_are_parked_not_driven`, `test_record_allocation_defined_appends_once_in_order_while_active`, `test_record_allocation_defined_refuses_an_allocation_that_is_not_active`, `test_record_allocation_defined_appends_to_the_row_as_it_stands_not_a_stale_copy`, `test_record_allocation_defined_only_adds_to_the_created_switches`, `test_vlan_create_reported_created_reads_only_a_literal_true`, `test_a_redelivered_define_does_not_turn_already_present_into_created`, `test_a_define_that_lost_to_a_release_leaves_a_vlan_it_did_not_create`); `services/execution/tests/test_vlan_join_release_race_live_pg.py` (`test_a_define_whose_create_ran_across_a_release_is_undone`, `test_a_define_holding_its_append_makes_the_release_wait_and_delete_it`, `test_two_defines_of_one_allocation_keep_both_switches`, `test_two_defines_of_one_switch_keep_it_created_whichever_records_first`); `tests/integration/test_vlan_assignment.py` (`test_vlan_assigned_on_reservation_create_with_l2_switch`)
+  Pinned by: `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_define_runs_before_first_add_per_switch`, `test_a_define_that_lost_to_a_release_is_undone_and_stops_the_allocation`, `test_a_define_undo_is_skipped_when_the_number_was_reallocated_in_reach`, `test_a_define_undo_is_skipped_where_another_allocation_s_row_has_a_port_in_the_number`, `test_a_define_undo_that_cannot_be_judged_is_skipped_and_logged`, `test_a_failed_define_undo_is_logged_and_the_failures_stand`, `test_joins_of_a_switch_whose_define_lost_are_parked_not_driven`, `test_record_allocation_defined_appends_once_in_order_while_active`, `test_record_allocation_defined_refuses_an_allocation_that_is_not_active`, `test_record_allocation_defined_appends_to_the_row_as_it_stands_not_a_stale_copy`, `test_record_allocation_defined_only_adds_to_the_created_switches`, `test_vlan_create_reported_created_reads_only_a_literal_true`, `test_a_redelivered_define_does_not_turn_already_present_into_created`, `test_a_define_that_lost_to_a_release_leaves_a_vlan_it_did_not_create`); `services/execution/tests/test_vlan_join_release_race_live_pg.py` (`test_a_define_whose_create_ran_across_a_release_is_undone`, `test_a_define_holding_its_append_makes_the_release_wait_and_delete_it`, `test_two_defines_of_one_allocation_keep_both_switches`, `test_two_defines_of_one_switch_keep_it_created_whichever_records_first`); `tests/integration/test_vlan_assignment.py` (`test_vlan_assigned_on_reservation_create_with_l2_switch`)
 - **WIRE-VLAN-9.** A failed `create_vlan` parks that switch's additions FAILED intended
   `ACTIVE` with reason `create_vlan failed: ...`, keeps the allocation, and is attempted
   again on the next apply or retry. \
@@ -2065,17 +2066,19 @@ WIRE-VLAN-4.
   whose read-then-create is not atomic reports `created: true` for a VLAN another actor
   created between its read and its change, and HERD then deletes that VLAN at release
   (section 13). The delete targets
-  are deleted unless another ACTIVE allocation now holds the same number in the current
-  connected component of any of them, in which case none runs. Only the delete targets
+  are deleted unless a membership row on one of them owes its port's removal from another
+  allocation of the same number, whatever that allocation's status, or is `ACTIVE` on one that
+  is `RELEASED`, or another ACTIVE allocation now holds the number in the current connected
+  component of any of them, in which case none runs. Only the delete targets
   are asked about: another allocation that reaches only the components of switches
   that keep the VLAN holds the number in no delete target's component, so it does not
   stop the deletes.
   Supersession is judged on the current cabling graph by the rule allocation uses
   (WIRE-VLAN-2): the other allocation reaches a switch's current fabric id through its
   stored id or the current fabric of any switch it is anchored at; the released row's own
-  stored fabric id is never compared. With no other ACTIVE allocation holding the number,
-  cabling is not asked. When a fabric lookup cannot be answered, no delete runs for that
-  allocation, its switches stay in `defined_switch_ids`, the log action is
+  stored fabric id is never compared. With no other ACTIVE allocation holding the number, or
+  with such a row, cabling is not asked. When a fabric lookup cannot be answered, no delete
+  runs for that allocation, its switches stay in `defined_switch_ids`, the log action is
   `vlan_delete_unjudged`, and the pass continues with the next allocation. A failed
   delete is logged, the allocation stays released, and only the switches whose delete
   succeeded leave `defined_switch_ids` and `created_switch_ids`. They are removed from
@@ -2084,7 +2087,7 @@ WIRE-VLAN-4.
   listed after the winner's re-read stays listed; it takes no status condition, since only the release winner
   trims, on a row that stays `RELEASED`. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_release_orphaned_allocations`); `services/execution/app/services/vlan_service.py` (`find_superseding_allocation`, `allocation_reaches`, `trim_allocation_definitions`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_delete_on_last_free_per_switch`, `test_delete_skipped_when_vlan_reallocated_on_fabric`, `test_delete_failure_logs_and_continues`, `test_delete_skipped_when_a_cable_joined_the_switch_to_the_winners_component`, `test_delete_runs_when_the_components_split_after_the_winner_was_allocated`, `test_supersession_lookup_failure_skips_the_delete_and_continues`, `test_no_same_number_allocation_asks_cabling_nothing`, `test_trim_removes_only_the_deleted_switches_from_the_row_as_it_stands`, `test_trim_of_an_absent_allocation_is_a_no_op`, `test_release_trim_keeps_a_switch_listed_after_the_winners_re_read`, `test_release_deletes_the_vlan_only_where_create_reported_created`, `test_a_driver_that_reports_neither_is_never_asked_to_delete`, `test_a_release_with_no_switch_herd_created_asks_cabling_nothing`, `test_supersession_is_judged_on_the_delete_targets_only`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_terminal_teardown_deletes_the_vlan_only_where_herd_created_it`); `services/execution/tests/test_vlan_join_release_race_live_pg.py` (`test_a_define_and_a_trim_during_the_winners_deletes`, `test_the_trim_reads_and_writes_in_one_critical_section`, `test_a_release_waiting_on_a_define_that_found_the_vlan_present_leaves_it`); `tests/integration/test_vlan_assignment.py` (`test_vlan_released_on_reservation_cancel`, `test_a_cancel_deletes_the_vlan_only_on_the_switch_herd_created_it_on`); `tests/nos_lab/test_srl_l2_via_stack_live.py` (`test_a_network_instance_configured_out_of_band_survives_the_reservation`)
+  Pinned by: `services/execution/tests/test_allocation_held_while_removal_owed.py` (`test_a_release_leaves_the_vlan_where_another_allocation_s_row_has_a_port_in_it`); `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_delete_on_last_free_per_switch`, `test_delete_skipped_when_vlan_reallocated_on_fabric`, `test_delete_failure_logs_and_continues`, `test_delete_skipped_when_a_cable_joined_the_switch_to_the_winners_component`, `test_delete_runs_when_the_components_split_after_the_winner_was_allocated`, `test_supersession_lookup_failure_skips_the_delete_and_continues`, `test_no_same_number_allocation_asks_cabling_nothing`, `test_trim_removes_only_the_deleted_switches_from_the_row_as_it_stands`, `test_trim_of_an_absent_allocation_is_a_no_op`, `test_release_trim_keeps_a_switch_listed_after_the_winners_re_read`, `test_release_deletes_the_vlan_only_where_create_reported_created`, `test_a_driver_that_reports_neither_is_never_asked_to_delete`, `test_a_release_with_no_switch_herd_created_asks_cabling_nothing`, `test_supersession_is_judged_on_the_delete_targets_only`); `services/execution/tests/test_nats_consumer_ledger_teardown.py` (`test_terminal_teardown_deletes_the_vlan_only_where_herd_created_it`); `services/execution/tests/test_vlan_join_release_race_live_pg.py` (`test_a_define_and_a_trim_during_the_winners_deletes`, `test_the_trim_reads_and_writes_in_one_critical_section`, `test_a_release_waiting_on_a_define_that_found_the_vlan_present_leaves_it`); `tests/integration/test_vlan_assignment.py` (`test_vlan_released_on_reservation_cancel`, `test_a_cancel_deletes_the_vlan_only_on_the_switch_herd_created_it_on`); `tests/nos_lab/test_srl_l2_via_stack_live.py` (`test_a_network_instance_configured_out_of_band_survives_the_reservation`)
 - **WIRE-VLAN-12.** When the switch or template read of one of an allocation's deletes
   fails because inventory answered anything but the record or a 404 (a 5xx, a 401 or
   403 during an `INTERNAL_API_TOKEN` rotation, a malformed body) or could not be reached
@@ -4487,6 +4490,11 @@ real retry. No integration or browser test applies: a stack starts at the head.
   allocation holds the number) leaves the VLAN defined on its switches (WIRE-VLAN-11);
   nothing re-drives that delete. Recorded in issue #1065 and the docstring of
   `_release_orphaned_allocations`.
+- A release leaves the VLAN defined on its switches while a membership row on one of them
+  keeps the number in use through another allocation (WIRE-VLAN-11). Nothing re-drives that
+  delete, also once the row is settled. A later allocation given the number finds the VLAN
+  present, joins its ports to it, and leaves it defined at its own release. Recorded in the
+  docstring of `find_superseding_allocation`.
 - A release whose switch or template read fails (inventory answered anything but the
   record or a 404, such as a 5xx, a 401 or 403 during an `INTERNAL_API_TOKEN` rotation,
   or a malformed body, or could not be reached) leaves the VLAN defined on the switches

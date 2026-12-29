@@ -401,6 +401,31 @@ async def test_the_per_pass_check_goes_on_after_an_allocation_it_keeps(caplog):
     await _foreign_unchanged(*foreign)
 
 
+@pytest.mark.parametrize(
+    "row", ["member", "owed_at_cap", "owed_elsewhere", "pending_join", "settled"]
+)
+async def test_a_release_leaves_the_vlan_where_another_allocation_s_row_has_a_port_in_it(row):
+    """N1 is released. Another reservation's row on a RELEASED allocation of the same number
+    has its port in it on the same switch, or owes the port's removal: the VLAN stays there.
+    A row on another switch, a pending join, and a settled row keep nothing."""
+    from app.services.nats_consumer import _release_orphaned_allocations
+
+    n1 = await _alloc(OWN_VLAN)
+    theirs = await _alloc(OWN_VLAN, status="RELEASED", reservation_id=OTHER_RES)
+    values = {
+        **FAILED_ROWS,
+        "member": {"status": "ACTIVE", "intended": "ACTIVE"},
+        "owed_elsewhere": {"sw": FAR_SW},
+        "settled": {"status": "RELEASED"},
+    }
+    await _row(theirs, **values[row], res=OTHER_RES, port=PORT_2)
+    execute_fn, calls = _recorder()
+    with _patches(execute_fn) as up:
+        await _release_orphaned_allocations([n1], _db_session_factory(), up.reader)
+    assert await _alloc_status(n1) == "RELEASED"
+    assert _deletes(calls) == ([] if row in ("member", "owed_at_cap") else [OWN_VLAN])
+
+
 @pytest.mark.parametrize("intended", ["RELEASED", "ACTIVE"])
 async def test_the_guarded_release_itself_refuses_while_a_failed_row_names_it(intended):
     """The compare-and-swap's own WHERE asks the question, for both directions, so no caller

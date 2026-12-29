@@ -1480,6 +1480,38 @@ async def test_a_define_undo_is_skipped_when_the_number_was_reallocated_in_reach
     assert (rows[rival].status, rows[rival].defined_switch_ids) == ("ACTIVE", [SW_MID])
 
 
+@pytest.mark.parametrize(
+    "row", [{"status": "ACTIVE"}, {"status": "FAILED", "intended": "RELEASED"}], ids=["in", "owed"]
+)
+async def test_a_define_undo_is_skipped_where_another_allocation_s_row_has_a_port_in_the_number(
+    row,
+):
+    """The same rule for a row on another allocation of the number, a RELEASED one here:
+    cabling is not asked, and the VLAN stays."""
+    alloc = await _seed_allocation(RES_ID, FABRIC, 100, [SW_MID], [])
+    other = await _seed_allocation(OTHER_RES, uuid.uuid4(), 100, [SW_MID], [SW_MID])
+    async with TestSessionLocal() as s:
+        await s.execute(
+            update(VlanAssignment).where(VlanAssignment.id == other).values(status="RELEASED")
+        )
+        s.add(
+            L2PortAssignment(
+                reservation_id=uuid.UUID(OTHER_RES),
+                vlan_assignment_id=other,
+                switch_device_id=uuid.UUID(SW_MID),
+                port="0/0/9",
+                **row,
+            )
+        )
+        await s.commit()
+
+    fetch = AsyncMock(side_effect=AssertionError("cabling is not asked"))
+    failures, calls = await _define([alloc], _release_before_recording(SW_MID), fetch=fetch)
+
+    assert [c[0] for c in calls if c[0] in ("create_vlan", "delete_vlan")] == ["create_vlan"]
+    assert set(failures) == {SW_MID}
+
+
 async def test_a_define_undo_that_cannot_be_judged_is_skipped_and_logged(caplog):
     alloc = await _seed_allocation(RES_ID, FABRIC, 100, [SW_MID], [])
     await _seed_allocation(OTHER_RES, uuid.uuid4(), 100, [SW_L2_C], [SW_L2_C])
