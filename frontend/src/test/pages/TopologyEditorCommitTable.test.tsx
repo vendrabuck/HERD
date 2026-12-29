@@ -244,7 +244,7 @@ function startLab({ booked, draft, saved, someoneElses = false }: LabStart = {})
   server.use(
     http.get("/api/ai/status", () => HttpResponse.json({ enabled: true })),
     http.get("/api/inventory/templates", () => HttpResponse.json({ items: [], total: 0, skip: 0, limit: 500 })),
-    http.post("/api/cabling/pathfind/batch", () => HttpResponse.json({ detail: "not asked here" }, { status: 503 })),
+    http.post("/api/cabling/pathfind/batch", () => HttpResponse.json({ results: [] })),
     http.post("/api/inventory/devices/batch", async ({ request }) => {
       const ids = ((await request.json()) as { device_ids: string[] }).device_ids;
       lab.namesRead.push(...ids);

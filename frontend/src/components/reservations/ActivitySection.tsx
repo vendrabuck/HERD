@@ -5,7 +5,9 @@ import {
   activitySentence,
   measuredSinceText,
 } from "@/lib/activity";
-import type { Reservation } from "@/types/reservation.types";
+import { ReadFailure } from "@/components/ui/ReadFailure";
+import { loadState } from "@/lib/loadState";
+import type { Reservation, ReservationActivity } from "@/types/reservation.types";
 
 interface Props {
   reservation: Reservation;
@@ -24,10 +26,13 @@ interface Props {
  * to the holder and admins only; nothing is asked for anyone else.
  */
 export function ActivitySection({ reservation, canView, deviceLabel }: Props) {
-  const { data, isLoading, isError } = useReservationActivity(canView ? reservation.id : null);
+  const activityQuery = useReservationActivity(canView ? reservation.id : null);
+  const { data } = activityQuery;
   if (!canView) return null;
-  // An answer for another reservation (the modal switched) is never shown.
-  const activity = data && data.reservation_id === reservation.id ? data : null;
+  // An answer that does not name this reservation is never shown as its own.
+  const isOfReservation = (answer: ReservationActivity) => answer?.reservation_id === reservation.id;
+  const state = loadState(activityQuery, undefined, isOfReservation);
+  const activity = state === "loaded" && data ? data : null;
   // The declaration as the modal's reservation holds it, which a save or a clear
   // updates at once (RES-LONGRUN-7), rather than as the activity answer last read it.
   const declared = reservation.long_running_declared_at ?? null;
@@ -47,12 +52,17 @@ export function ActivitySection({ reservation, canView, deviceLabel }: Props) {
               ? activitySentence(activity.active_device_hours, activity.reserved_device_hours)
               : "Not measured"}
           </span>
-        ) : isError ? (
-          <span className="text-gray-400">Activity could not be loaded</span>
-        ) : isLoading ? (
+        ) : state === "loading" ? (
           <span className="text-gray-400">Loading...</span>
         ) : null}
       </div>
+      <ReadFailure
+        what="activity"
+        query={activityQuery}
+        isValid={isOfReservation}
+        of={reservation.id}
+        compact
+      />
       {activity && declared && (
         <div className="flex justify-end items-center gap-2 flex-wrap">
           <span className="text-xs px-1.5 py-0.5 rounded border border-gray-300 text-gray-700 font-medium">

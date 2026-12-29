@@ -37,7 +37,16 @@ import {
   suggestionTopCategory,
   suggestionTopShare,
 } from "@/lib/purposeClassify";
-import { purposeCategoryLabel } from "@/lib/purposeCategories";
+import {
+  isCategoryAnswer,
+  purposeCategoryChoices,
+  purposeCategoryLabel,
+} from "@/lib/purposeCategories";
+import { loadState } from "@/lib/loadState";
+import { useHeldFailure } from "@/hooks/useHeldFailure";
+import { AIStatusFailure } from "@/components/ui/AIStatusFailure";
+import { LoadErrorNotice } from "@/components/ui/LoadError";
+import { ReadFailure, UnreadChoicesOption } from "@/components/ui/ReadFailure";
 import { EDIT_TOPOLOGY_REFUSED_TEXT, shownWiringRefusal } from "@/lib/wiringRefusal";
 import { NameOrWords } from "@/components/ui/NameOrWords";
 import { templateLabel } from "@/lib/nameLabels";
@@ -107,10 +116,13 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   // the snapshot, which does not refresh (`reservationReadAs`).
   const user = useAuthStore((s) => s.user);
   const readMode = snapshot ? reservationReadAs(user, snapshot) : null;
-  const { data: live } = useReservation(readMode ? snapshot?.id : null, {
+  const liveQuery = useReservation(readMode ? snapshot?.id : null, {
     pollWhileInFlight: true,
     readMode: readMode ?? undefined,
   });
+  const live = liveQuery.data;
+  const isThisReservation = (answer: Reservation) => answer?.id === snapshot?.id;
+  const liveRead = useHeldFailure(liveQuery, isThisReservation, snapshot?.id);
   const statusLive = !!snapshot && live?.id === snapshot.id;
   const reservation = snapshot && statusLive ? live : snapshot;
   const [activeTab, setActiveTab] = useState<Tab>("details");
@@ -137,7 +149,8 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   // while it is locked (from here or from the list) the modal's Cancel and
   // Release are held.
   const locks = useReservationLocks();
-  const { data: aiStatus } = useAIStatus();
+  const aiStatusQuery = useAIStatus();
+  const aiStatus = aiStatusQuery.data;
   const navigate = useNavigate();
   // Resolve dynamic-request template ids to names; fetch only when the
   // reservation actually carries dynamic requests (issue #473).
@@ -161,7 +174,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   const localPurposeCategory = purposeCategoryState.value;
   const setLocalPurposeCategory = (value: string | null) =>
     setPurposeCategoryState((s) => ({ ...s, value }));
-  const { data: purposeCategoriesData } = usePurposeCategories();
+  const categoriesQuery = usePurposeCategories();
   const setPurposeCategory = useSetPurposeCategory();
   // On-demand purpose classification (issue #822). A reservation that was just
   // classified (or refused as already suggested or not eligible) is remembered
@@ -355,6 +368,19 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
           )}
         </div>
 
+        {/* The dialog keeps showing the row it was opened from, or the last answer. */}
+        <LoadErrorNotice
+          what="this reservation"
+          query={{
+            ...liveQuery,
+            data: reservation,
+            isError: liveRead.isError || loadState(liveRead, undefined, isThisReservation) === "error",
+            error: liveRead.error,
+          }}
+          className="mb-3"
+        />
+        {isOwner && <AIStatusFailure query={aiStatusQuery} className="mb-3" />}
+
         {/* A wiring refusal, on every tab: the Wiring tab says it in full, so
             the others carry one line and a button that opens it. */}
         {wiringRefusal && shownTab !== "wiring" && (
@@ -402,16 +428,25 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
                   className="border border-gray-300 rounded-md px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
                 >
                   <option value="">Unclassified</option>
-                  {(purposeCategoriesData?.categories ?? []).map((c) => (
+                  {purposeCategoryChoices(categoriesQuery, localPurposeCategory).map((c) => (
                     <option key={c} value={c}>
                       {purposeCategoryLabel(c)}
                     </option>
                   ))}
+                  <UnreadChoicesOption query={categoriesQuery} isValid={isCategoryAnswer} />
                 </select>
               ) : (
                 <PurposeCategoryTag category={localPurposeCategory} />
               )}
             </div>
+            {canEditPurposeCategory && (
+              <ReadFailure
+                what="the purpose categories"
+                query={categoriesQuery}
+                isValid={isCategoryAnswer}
+                compact
+              />
+            )}
             {reservation.purpose_suggestion && (
               <div className="flex justify-end -mt-2">
                 <span

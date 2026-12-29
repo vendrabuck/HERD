@@ -1,8 +1,8 @@
 import { useMemo, useState } from "react";
 
 import { useAllTopologyVersions } from "@/api/topologies";
-import { LoadErrorNotice } from "@/components/ui/LoadError";
-import { noEntries } from "@/lib/loadState";
+import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
+import { loadState, noEntries } from "@/lib/loadState";
 import type { TopologyVersion } from "@/types/topology.types";
 
 interface HistoryPanelProps {
@@ -36,7 +36,8 @@ export function HistoryPanel({
   // refresh (a refetch on focus, after a save or a restore) keeps the rows
   // that already arrived and says so through LoadErrorNotice instead.
   const versionsQuery = useAllTopologyVersions(topologyId);
-  const { data: versions, isLoading, isError } = versionsQuery;
+  const { data: versions } = versionsQuery;
+  const state = loadState(versionsQuery, noEntries);
 
   const versionsById = useMemo(() => {
     const map = new Map<string, TopologyVersion>();
@@ -89,13 +90,19 @@ export function HistoryPanel({
 
       <LoadErrorNotice what="versions" query={versionsQuery} isEmpty={noEntries} className="mx-4 my-2" />
       <div className="flex-1 overflow-y-auto divide-y divide-gray-100">
-        {isLoading && (
+        {state === "loading" && (
           <p className="px-4 py-3 text-sm text-gray-500">Loading versions...</p>
         )}
-        {isError && !versions && (
-          <p className="px-4 py-3 text-sm text-red-600">Failed to load versions.</p>
+        {state === "error" && (
+          <LoadError
+            what="versions"
+            error={versionsQuery.error}
+            onRetry={() => void versionsQuery.refetch()}
+            retrying={versionsQuery.isFetching}
+            className="mx-4 my-2"
+          />
         )}
-        {versions && versions.length === 0 && (
+        {state === "empty" && (
           <p className="px-4 py-3 text-sm text-gray-500">
             No versions yet. Save the topology to create the first snapshot.
           </p>

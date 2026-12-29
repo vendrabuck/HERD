@@ -39,6 +39,8 @@ async function commitProposal(req: AICommitRequest): Promise<AICommitResponse> {
 
 async function fetchAIStatus(): Promise<AIStatusResponse> {
   const resp = await apiClient.get<AIStatusResponse>("/ai/status");
+  // An answer that does not say whether AI is on is no answer: read as "off", it would hide AI.
+  if (typeof resp.data?.enabled !== "boolean") throw new Error("The AI status answer could not be read");
   return resp.data;
 }
 

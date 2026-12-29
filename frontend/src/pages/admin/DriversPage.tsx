@@ -7,6 +7,7 @@ import {
   useDownloadDriver,
 } from "@/api/drivers";
 import { useAIStatus } from "@/api/ai";
+import { AIStatusFailure } from "@/components/ui/AIStatusFailure";
 import { RecipeDraftPanel } from "@/components/admin/RecipeDraftPanel";
 import { Modal } from "@/components/ui/Modal";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
@@ -154,6 +155,7 @@ export function DriversPage() {
             </button>
           </div>
         </div>
+        <AIStatusFailure query={aiStatus} className="mb-4" />
 
         <div className="bg-white rounded-lg border border-gray-200 overflow-hidden">
           <LoadErrorNotice what="drivers" query={driversQuery} isEmpty={noItems} className="m-4" />

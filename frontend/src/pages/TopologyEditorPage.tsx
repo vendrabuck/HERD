@@ -20,7 +20,9 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { isAxiosError } from "axios";
+import { AIStatusFailure } from "@/components/ui/AIStatusFailure";
 import { LoadError } from "@/components/ui/LoadError";
+import { ReadFailure } from "@/components/ui/ReadFailure";
 import { NOT_STARTED_TEXT, NO_AS_BUILT_RECORD_TEXT, forkLoadFailure } from "@/lib/forkLoad";
 import toast from "react-hot-toast";
 
@@ -617,7 +619,8 @@ function TopologyEditorInner() {
   // and it come back on exit (issue #2228).
   const isVersionOnScreen = isHistoryViewActive || previewVersion !== null;
 
-  const { data: aiStatus } = useAIStatus();
+  const aiStatusQuery = useAIStatus();
+  const aiStatus = aiStatusQuery.data;
   const viewerRole = useAuthStore((s) => s.user?.role);
 
   // Resolve a stable map: React Flow node id to inventory device id. Edges store
@@ -649,7 +652,8 @@ function TopologyEditorInner() {
     return pairs;
   }, [edges, nodeIdToDeviceId]);
 
-  const { data: pathfindResults } = usePathfindPairs(pathfindPairs);
+  const pathfindQuery = usePathfindPairs(pathfindPairs);
+  const pathfindResults = pathfindQuery.data;
 
   // Render-only view of the canvas edges (issue #517): two or more edges
   // sharing a device pair collapse into one bundledEdge with a count badge.
@@ -2710,6 +2714,14 @@ function TopologyEditorInner() {
             </button>
           </div>
         </div>
+
+        <AIStatusFailure query={aiStatusQuery} className="rounded-none border-x-0 border-t-0 py-2" />
+        <ReadFailure
+          what="the path check of the connections"
+          query={pathfindQuery}
+          note="A line keeps the look it had before the check, so it may not show whether a path exists."
+          className="rounded-none border-x-0 border-t-0 py-2"
+        />
 
         {/* React Flow canvas */}
         <div ref={canvasAreaRef} className="flex-1 relative">

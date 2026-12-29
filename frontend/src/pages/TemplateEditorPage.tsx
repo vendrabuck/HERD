@@ -11,6 +11,7 @@ import {
 import { useDrivers } from "@/api/drivers";
 import { useHypervisors } from "@/api/hypervisors";
 import { useAIStatus, useSuggestTemplateIdentity } from "@/api/ai";
+import { AIStatusFailure } from "@/components/ui/AIStatusFailure";
 import { useAuthStore } from "@/stores/authStore";
 import { isAdminRole } from "@/lib/roles";
 import { FieldRow } from "@/components/templates/FieldRow";
@@ -64,7 +65,8 @@ export function TemplateEditorPage() {
   const { data: drivers } = driversQuery;
   const hypervisorsQuery = useHypervisors();
   const { data: hypervisors } = hypervisorsQuery;
-  const { data: aiStatus } = useAIStatus();
+  const aiStatusQuery = useAIStatus();
+  const aiStatus = aiStatusQuery.data;
   const suggestIdentity = useSuggestTemplateIdentity();
   const user = useAuthStore((s) => s.user);
   const isAdmin = isAdminRole(user?.role);
@@ -663,6 +665,7 @@ export function TemplateEditorPage() {
                     </button>
                   )}
                 </div>
+                <AIStatusFailure query={aiStatusQuery} />
                 <p className="text-xs text-gray-500">
                   Vendor and Model are used by the AI assistant to ground
                   vendor-specific guidance. Both are required for device

@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import { Routes, Route } from "react-router-dom";
@@ -10,8 +10,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // the generate dialog as before. Answered and not enabled, it is shown disabled
 // (aria-disabled, still focusable, no click handler) with a reason on hover
 // (title) and as its accessible description, the reason depending on the
-// viewer's role and on `degraded`. Before the status answers, or when it fails,
-// there is no button.
+// viewer's role and on `degraded`. Before the status answers there is no button;
+// when it fails there is none either, and a strip says why.
 
 vi.mock("react-hot-toast", () => ({
   default: Object.assign(vi.fn(), {
@@ -100,16 +100,11 @@ function signedInAs(role: string | null) {
   useAuthStore.setState({ user });
 }
 
-let statusAnswers = 0;
 
 function renderEditor(status: unknown, statusCode = 200) {
-  statusAnswers = 0;
   server.use(
     http.get(`/api/cabling/topologies/${TOPO_ID}`, () => HttpResponse.json(TOPOLOGY)),
-    http.get("/api/ai/status", () => {
-      statusAnswers += 1;
-      return HttpResponse.json(status as object, { status: statusCode });
-    }),
+    http.get("/api/ai/status", () => HttpResponse.json(status as object, { status: statusCode })),
   );
   const client = createQueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -181,13 +176,17 @@ describe("TopologyEditorPage Use AI button (AI-UI-1)", () => {
     expect(button).toHaveAccessibleDescription(USER_OFF);
   });
 
-  it("when the status request fails, shows no Use AI button at all", async () => {
+  it("when the status request fails, shows no Use AI button and says that the status could not be read; Retry brings it", async () => {
     signedInAs("admin");
     renderEditor({ detail: "boom" }, 500);
     await waitForCanvasReady();
-    await waitFor(() => expect(statusAnswers).toBeGreaterThan(0));
-    // The failed answer has settled: the toolbar renders, and still no Use AI.
-    await screen.findByRole("button", { name: "History" });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not load the AI status. boomAI features stay hidden until it loads.",
+    );
     expect(screen.queryByRole("button", { name: "Use AI" })).not.toBeInTheDocument();
+    server.use(http.get("/api/ai/status", () => HttpResponse.json({ enabled: true })));
+    fireEvent.click(screen.getByRole("button", { name: "Retry loading the AI status" }));
+    expect(await screen.findByRole("button", { name: "Use AI" })).toBeEnabled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });
