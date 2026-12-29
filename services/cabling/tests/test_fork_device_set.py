@@ -11,7 +11,7 @@ import uuid
 import pytest
 from app.models.fork import ForkConnection, ForkDeviceSet, ReservationFork
 from app.schemas import fork as fork_schemas
-from app.services import fork_save_service
+from app.services import fork_save_service, fork_service
 from app.services.fork_device_set import take_device_set
 from fastapi import HTTPException
 from herd_common.fork_device_set import FORK_DEVICE_SET_CHANGED_ERROR, MAX_DEVICE_SET_NUMBER
@@ -217,6 +217,24 @@ async def test_the_first_fork_is_judged_by_a_number_told_before_there_was_one(fo
     made = await fork.create(4, rid)
     again = await fork.create(4, rid)
     assert (made.status_code, again.json()) == (201, made.json())
+
+
+async def test_a_create_that_chooses_its_paths_again_takes_the_number_again(fork, monkeypatch):
+    """The first round's rollback gives the number up, and an edit tells a higher one."""
+    rid, rounds, real = uuid.uuid4(), [], fork_service.check_claims_after_choice
+
+    async def once(db, *args, **kwargs):
+        rounds.append(1)
+        if len(rounds) > 1:
+            return await real(db, *args, **kwargs)
+        await db.rollback()
+        await _take(rid, 4)
+        raise fork_save_service.RestartPathChoice(HTTPException(status_code=409))
+
+    monkeypatch.setattr(fork_service, "check_claims_after_choice", once)
+    refused = await fork.create(3, rid)
+    assert (refused.status_code, refused.json()) == (409, {"detail": _refusal(4)})
+    assert (await fork.create(4, rid)).status_code == 201
 
 
 async def test_a_create_asked_for_again_answers_the_fork_there_is(fork):

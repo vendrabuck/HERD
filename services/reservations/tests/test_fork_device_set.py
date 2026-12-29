@@ -166,7 +166,7 @@ def _assigns_the_set(node: ast.AST) -> bool:
 
 
 def test_only_the_two_writers_of_the_set_write_a_membership():
-    """A third writer would change the set and leave its number."""
+    """Each of the two raises its number with the change."""
     writers, assignments = set(), []
     for path in sorted((Path(__file__).resolve().parents[1] / "app").rglob("*.py")):
         tree = ast.parse(path.read_text())
@@ -368,14 +368,19 @@ async def test_every_try_of_a_save_falls_under_its_one_time_limit(client, monkey
 # --- the create ---
 
 
-async def test_a_create_refused_for_its_number_is_never_final(monkeypatch):
-    """Another try reads the set again; the refusal is not one of the canvas (RES-FORK-2)."""
+@pytest.mark.parametrize("attempts", [1, 2])
+async def test_a_create_refused_for_its_number_is_never_final(attempts):
+    """It is a failed try, so the next one is made; the refusal is not one of the canvas
+    (RES-FORK-2)."""
     rid = await _book(A, B)
     numbers = iter(range(100, 1000, 100))
     post = AsyncMock(side_effect=lambda *_a, **_k: _refusal(next(numbers)))
-    with patch(f"{SVC}.httpx.AsyncClient.post", new=post):
-        made = await svc._create_reservation_fork_best_effort(rid, uuid.uuid4(), attempts=1)
-    assert (made, post.await_count) == (False, 3)
+    with (
+        patch(f"{SVC}.httpx.AsyncClient.post", new=post),
+        patch("herd_common.retry.asyncio.sleep", new=AsyncMock()),
+    ):
+        made = await svc._create_reservation_fork_best_effort(rid, uuid.uuid4(), attempts=attempts)
+    assert (made, post.await_count) == (False, 3 * attempts)
     assert not svc.is_fork_membership_refused(rid)
     assert (await _row(rid)).wiring_refusal_record is None
 
