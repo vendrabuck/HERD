@@ -11,8 +11,10 @@ Complements test_reporting_service.py with cases the v0 acceptance tests skip:
 - report_to_csv shape regressions (header line per section, empty buckets).
 """
 
+import csv
 import uuid
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -509,29 +511,41 @@ async def _report(db_session):
 
 
 async def test_every_section_lists_its_largest_hours_first(db_session):
-    short, long_ = str(uuid.uuid4()), str(uuid.uuid4())
+    """The larger total comes last by ID, name and category."""
+    alice, bob = uuid.UUID(int=1), uuid.UUID(int=2)
+    short, long_ = str(uuid.UUID(int=11)), str(uuid.UUID(int=12))
     await _seed_in_order(
         db_session,
-        (USER_A, "alice", [short], 1, "qa"),
-        (USER_B, "bob", [long_], 6, "dev"),
-        (USER_A, "alice", [short], 1, "qa"),
+        (alice, "alice", [short], 1, "dev"),
+        (bob, "bob", [long_], 6, "qa"),
+        (alice, "alice", [short], 1, "dev"),
     )
+    await db_session.execute(
+        update(Reservation)
+        .where(Reservation.user_id == alice)
+        .values(topology_type=TopologyType.CLOUD)
+    )
+    await db_session.commit()
 
     report = await _report(db_session)
 
     assert [(b.owner_name, b.hours) for b in report.by_user] == [("bob", 6.0), ("alice", 2.0)]
     assert [(str(b.device_id), b.hours) for b in report.by_device] == [(long_, 6.0), (short, 2.0)]
+    assert [(b.topology_type, b.hours) for b in report.by_topology_type] == [
+        (TopologyType.PHYSICAL, 6.0),
+        (TopologyType.CLOUD, 2.0),
+    ]
     assert [(b.purpose_category, b.device_hours) for b in report.by_purpose] == [
-        ("dev", 6.0),
-        ("qa", 2.0),
+        ("qa", 6.0),
+        ("dev", 2.0),
     ]
     assert [(b.owner_name, b.purpose_category) for b in report.by_user_purpose] == [
-        ("bob", "dev"),
-        ("alice", "qa"),
+        ("bob", "qa"),
+        ("alice", "dev"),
     ]
     assert [(str(b.device_id), b.purpose_category) for b in report.by_device_purpose] == [
-        (long_, "dev"),
-        (short, "qa"),
+        (long_, "qa"),
+        (short, "dev"),
     ]
 
 
@@ -639,15 +653,54 @@ async def test_today_a_users_row_takes_the_name_of_the_first_reservation_loaded(
     }
 
 
-async def test_today_users_with_equal_hours_come_in_the_order_their_rows_loaded(db_session):
-    """What the report does today, not a rule: equal hours have no second sort key, so
-    the order is the one the database returned (the query names none)."""
-    users = [uuid.UUID(int=n) for n in (3, 1, 2)]
-    await _seed_in_order(db_session, *[(u, "same", [], 2, None) for u in users])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_equal_hours_sort_by_id_then_purpose(db_session, reverse):
+    """The same totals must give the same rows in either load order, even for namesakes."""
+    users = [uuid.UUID(int=n) for n in (1, 3)]
+    devices = [uuid.UUID(int=n) for n in (15, 16)]
+    rows = [
+        (user, "same", [str(device)], 2, purpose)
+        for user, device in zip(users, devices, strict=True)
+        for purpose in ("dev", "qa")
+    ]
+    await _seed_in_order(db_session, *(reversed(rows) if reverse else rows))
 
     report = await _report(db_session)
 
     assert [b.user_id for b in report.by_user] == users
+    assert [b.device_id for b in report.by_device] == devices
+    assert [b.purpose_category for b in report.by_purpose] == ["dev", "qa"]
+    assert [(b.user_id, b.purpose_category) for b in report.by_user_purpose] == [
+        (users[0], "dev"),
+        (users[0], "qa"),
+        (users[1], "dev"),
+        (users[1], "qa"),
+    ]
+    assert [(b.device_id, b.purpose_category) for b in report.by_device_purpose] == [
+        (devices[0], "dev"),
+        (devices[0], "qa"),
+        (devices[1], "dev"),
+        (devices[1], "qa"),
+    ]
+
+
+async def test_equal_hours_sort_topology_types_and_suggestions_by_category(db_session):
+    device = str(uuid.uuid4())
+    await _seed_in_order(db_session, *[(USER_A, "alice", [device], 2, None)] * 2)
+    first = await db_session.get(Reservation, uuid.UUID(int=1))
+    second = await db_session.get(Reservation, uuid.UUID(int=2))
+    first.purpose_suggestion = {"top_category": "training"}
+    second.purpose_suggestion = {"top_category": "dev"}
+    second.topology_type = TopologyType.CLOUD
+    await db_session.commit()
+
+    report = await _report(db_session)
+
+    assert [b.topology_type for b in report.by_topology_type] == [
+        TopologyType.CLOUD,
+        TopologyType.PHYSICAL,
+    ]
+    assert [b.purpose_category for b in report.by_purpose_suggested] == ["dev", "training"]
 
 
 # --- fetch_user_groups_map edge cases ---
@@ -708,6 +761,27 @@ def test_rollup_by_group_ungrouped_aggregates_hours_across_users():
     assert result[0].reservation_count == 2
 
 
+def test_group_hours_sort_before_group_id():
+    alice, bob = uuid.UUID(int=1), uuid.UUID(int=2)
+    low, high = uuid.UUID(int=11), uuid.UUID(int=12)
+    users = [
+        UserBucket(user_id=alice, owner_name="alice", reservation_count=1, hours=2.0),
+        UserBucket(user_id=bob, owner_name="bob", reservation_count=1, hours=6.0),
+    ]
+    rows = rollup_by_group(users, {alice: [(low, "first")], bob: [(high, "second")]})
+    assert [(b.group_id, b.hours) for b in rows] == [(high, 6.0), (low, 2.0)]
+
+
+def test_equal_group_hours_sort_by_id_with_ungrouped_first():
+    users = [
+        UserBucket(user_id=u, owner_name="same", reservation_count=1, hours=2.0)
+        for u in (USER_A, USER_B)
+    ]
+    low, high = uuid.UUID(int=0), uuid.UUID(int=1)
+    rows = rollup_by_group(users, {USER_A: [(high, "same"), (low, "same")]})
+    assert [b.group_id for b in rows] == [None, low, high]
+
+
 def test_rollup_by_group_empty_input_returns_empty():
     assert rollup_by_group([], {}) == []
 
@@ -724,6 +798,42 @@ def _empty_report():
         by_user=[],
         by_device=[],
     )
+
+
+async def test_csv_sections_keep_report_order(db_session):
+    alice, bob = uuid.UUID(int=1), uuid.UUID(int=2)
+    short, long_ = str(uuid.UUID(int=11)), str(uuid.UUID(int=12))
+    await _seed_in_order(
+        db_session,
+        (alice, "alice", [short], 2, "dev"),
+        (bob, "bob", [long_], 6, "qa"),
+        (alice, "alice", [short], 1, None),
+        (bob, "bob", [long_], 3, None),
+    )
+    for index, category in ((3, "dev"), (4, "training")):
+        reservation = await db_session.get(Reservation, uuid.UUID(int=index))
+        reservation.purpose_suggestion = {"top_category": category}
+    await db_session.commit()
+
+    report = await _report(db_session)
+
+    assert [(b.purpose_category, b.device_hours) for b in report.by_purpose_suggested] == [
+        ("training", 3.0),
+        ("dev", 1.0),
+    ]
+    first_columns = {
+        "user": [str(b.user_id) for b in report.by_user],
+        "device": [str(b.device_id) for b in report.by_device],
+        "purpose": [b.purpose_category for b in report.by_purpose],
+        "user_purpose": [str(b.user_id) for b in report.by_user_purpose],
+        "device_purpose": [str(b.device_id) for b in report.by_device_purpose],
+        "purpose_suggested": [b.purpose_category for b in report.by_purpose_suggested],
+    }
+    for section, expected in first_columns.items():
+        assert len(set(expected)) == 2, section
+        rows = csv.reader(StringIO(report_to_csv(report, section)))
+        next(rows)  # header
+        assert [row[0] for row in rows] == expected, section
 
 
 def test_report_to_csv_user_section_header_only_when_empty():
