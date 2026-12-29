@@ -10,9 +10,10 @@ from app.config import settings
 from app.database import Base, get_db
 from app.dependencies import get_current_user_payload
 from app.main import app
-from app.models.topology import TopologyVersion
+from app.models.topology import Topology, TopologyVersion
 from app.schemas.topology import StoredTopologyValidationResponse, TopologyValidationResponse
 from app.services import topology_validation
+from app.services.version_service import commit_topology_save
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -125,6 +126,72 @@ async def test_the_newest_version_is_the_topologys_own(client):
     for topology_id, saves in zip(ids, (1, 3)):
         judged = await _judge(client, topology_id)
         assert judged["version_id"] == (await _versions(topology_id))[saves]
+
+
+@pytest.mark.parametrize("other_writer", [False, True], ids=["the same person", "another"])
+async def test_a_save_under_a_restore_leaves_the_newest_version_the_stored_canvas(
+    client, other_writer
+):
+    """A restore of the canvas it read as stored, while a save stores another one: what is
+    stored after it and the version the judgment names hold one canvas."""
+    a, b = str(uuid.uuid4()), str(uuid.uuid4())
+    path = f"/topologies/{(await client.post('/topologies', json={'name': 'Lab'})).json()['id']}"
+    topology_id = path.rsplit("/", 1)[1]
+    first = {"canvas_data": _canvas(a), "expected_revision": 0}
+    assert (await client.put(path, json=first)).status_code == 200
+    version = (await _versions(topology_id))[1]
+
+    async def a_save_lands(_topology_id):
+        async with Session() as db:
+            await commit_topology_save(
+                db,
+                uuid.UUID(topology_id),
+                {
+                    "canvas_data": _canvas(a, b),
+                    "modified_by": uuid.uuid4() if other_writer else uuid.UUID(OWNER),
+                },
+                expected_revision=1,
+                snapshot=TopologyVersion(
+                    topology_id=uuid.UUID(topology_id),
+                    canvas_data=_canvas(a, b),
+                    name="Lab",
+                    created_by=uuid.UUID(OWNER),
+                    author_name="owner",
+                ),
+            )
+        return []
+
+    with patch("app.routes.versions.find_blocking_reservations", a_save_lands):
+        restored = await client.post(
+            f"{path}/versions/{version}/restore", json={}, headers={"Authorization": "Bearer t"}
+        )
+    assert restored.status_code == 200, restored.text
+    judged = await _judge(client, topology_id)
+    assert (judged["revision"], judged["device_ids"]) == (3, [a])
+    assert judged["version_id"] == (await _versions(topology_id))[3]
+    async with Session() as db:
+        newest = await db.get(TopologyVersion, uuid.UUID(judged["version_id"]))
+        assert newest.canvas_data == _canvas(a)
+
+
+async def test_a_topology_deleted_under_a_restore_is_a_404(client):
+    path = f"/topologies/{(await client.post('/topologies', json={'name': 'Lab'})).json()['id']}"
+    topology_id = path.rsplit("/", 1)[1]
+    first = {"canvas_data": _canvas(str(uuid.uuid4())), "expected_revision": 0}
+    assert (await client.put(path, json=first)).status_code == 200
+    version = (await _versions(topology_id))[1]
+
+    async def it_is_deleted(_topology_id):
+        async with Session() as db:
+            await db.delete(await db.get(Topology, uuid.UUID(topology_id)))
+            await db.commit()
+        return []
+
+    with patch("app.routes.versions.find_blocking_reservations", it_is_deleted):
+        restored = await client.post(
+            f"{path}/versions/{version}/restore", json={}, headers={"Authorization": "Bearer t"}
+        )
+    assert (restored.status_code, restored.json()) == (404, {"detail": "Topology not found"})
 
 
 async def test_canvas_and_revision_come_from_one_statement(client):

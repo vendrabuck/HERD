@@ -982,11 +982,13 @@ PUT and restore (TOPO-FORK-11, TOPO-FORK-12), and over a fork's wired lines on
   number, null when the topology has none. The three and the canvas are read by one
   statement, and every writer stores the canvas, the revision, and the version, if it makes one
   (TOPO-TVER-1), in one transaction, so they are of one moment, whatever is saved before or during the judgment.
+  A restore reads the row again under its lock before it writes, so a save that lands while
+  it asks for the edit lock cannot leave the newest version with another canvas than the row.
   The physical cables and the device types the judgment reads are of their own moments. The
   person's validate answers none of the three. Reservations holds a booking to the revision
   and makes its fork from the version (RES-TOPO-7, RES-TOPO-9 in `reservations.md`). \
-  Enforced in: `services/cabling/app/services/version_service.py` (`read_stored_topology`); `services/cabling/app/routes/topologies.py` (`validate_topology_internal`); `services/cabling/app/schemas/topology.py` (`StoredTopologyValidationResponse`) \
-  Pinned by: `services/cabling/tests/test_validate_says_what_it_judged.py` (`test_it_names_the_state_each_kind_of_write_leaves`, `test_the_newest_version_is_the_topologys_own`, `test_canvas_and_revision_come_from_one_statement`, `test_a_save_during_the_judgment_changes_nothing_it_answers`, `test_a_topology_that_is_not_stored_is_a_404_reservations_knows_by_its_detail`, `test_the_answer_only_adds_to_what_an_older_reservations_reads`)
+  Enforced in: `services/cabling/app/services/version_service.py` (`read_stored_topology`); `services/cabling/app/routes/topologies.py` (`validate_topology_internal`); `services/cabling/app/routes/versions.py` (`restore_version`); `services/cabling/app/schemas/topology.py` (`StoredTopologyValidationResponse`) \
+  Pinned by: `services/cabling/tests/test_validate_says_what_it_judged.py` (`test_it_names_the_state_each_kind_of_write_leaves`, `test_the_newest_version_is_the_topologys_own`, `test_canvas_and_revision_come_from_one_statement`, `test_a_save_during_the_judgment_changes_nothing_it_answers`, `test_a_save_under_a_restore_leaves_the_newest_version_the_stored_canvas`, `test_a_topology_deleted_under_a_restore_is_a_404`, `test_a_topology_that_is_not_stored_is_a_404_reservations_knows_by_its_detail`, `test_the_answer_only_adds_to_what_an_older_reservations_reads`); `services/cabling/tests/test_topology_save_precondition_live_pg.py` (`test_a_save_beside_a_restore_waits_and_the_newest_version_stays_the_stored_canvas`)
 
 **Out of scope.** What reservations does with the answer is `reservations.md`
 (RES-TOPO-1 to RES-TOPO-6, RES-PATCH-8). The AI commit flow's use of the user-facing
