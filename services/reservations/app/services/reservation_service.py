@@ -3742,10 +3742,10 @@ async def _fail_create_after_its_flip(
     `tried` is what the create may have reserved (RES-HOLD-11): the whole batch when an
     attempt's outcome is unknown (a timeout after inventory committed may have reserved
     every device), nothing when every attempt was refused with a 4xx or never reached
-    inventory. A first try writes whatever the status is, so after a known refusal there is
-    none: it could overwrite a status an admin set. The release is owed all the same, as
-    after every hold: another reservation's release may have been settled because this row
-    had the device, which then still reads RESERVED. The sweep reads the status first.
+    inventory. After a known refusal the request has nothing of its own to take back and
+    tries no release. One is owed all the same, as after every hold: another reservation's
+    release may have been settled because this row had the device, which then still reads
+    RESERVED. The sweep makes it.
     """
     # Compare-and-swap out of PENDING_PROVISION (issue #899): the flip window is seconds
     # long, and a cancel committed inside it owns the row.

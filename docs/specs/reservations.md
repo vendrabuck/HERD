@@ -1096,16 +1096,15 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
   `RESERVED` write applied or may have applied, and tries no release when it is known not
   to have applied. The create's row still owes the release of its devices then, as every
   hold that ends does: another reservation's may have been settled because this row had
-  the device (RES-HOLD-3), and the sweep reads the status before it writes. Known not
+  the device (RES-HOLD-3), and the sweep makes it. Known not
   applied: every attempt ended in a 4xx answer (the batch is
   all or nothing, INV-STATUS-10) or failed to connect (`ConnectError`,
   `ConnectTimeout`: the request was never sent). May have applied: any attempt
   succeeded, timed out, failed with a read or protocol error after the request was sent,
   or answered 5xx (the test-only fault seam's 503 included, INV-STATUS-6, since the
   caller cannot tell it from any other 503); one such attempt among refusals is enough,
-  since its write may have landed before a later refusal. Releasing after a known
-  refusal could free a device another booking reserved since, or overwrite a status an
-  admin set, while nothing of this call's needed undoing. The scheduled activation's
+  since its write may have landed before a later refusal. After a known refusal nothing
+  of this call's needs undoing. The scheduled activation's
   flip failure is the exception: it releases the whole set whatever its attempts
   answered, as before issue #1351, because a same-tick predecessor's release skipped
   those devices while this row held them (issue #898). A failure of that release is
