@@ -446,12 +446,16 @@ def _judge_one_limit(definitions: Definitions) -> None:
     for repeats, name in IN_ONE_LIMIT.items():
         _path, function = _one(definitions, name)
         named = [n for n in ast.walk(function) if getattr(n, "id", None) == repeats]
+        awaited = {n for n in ast.walk(function) if isinstance(n, ast.Await)}
+        awaited = {n for n in awaited if getattr(n.value, "func", None) in named}
         limits = [
-            _value(item.context_expr.args[0], name, definitions)
+            _value(given, name, definitions)
             for entered in ast.walk(function)
-            if isinstance(entered, ast.AsyncWith) and set(named) & set(ast.walk(entered))
+            if isinstance(entered, ast.AsyncWith)
+            and awaited & {getattr(step, "value", None) for step in entered.body}
             for item in entered.items
             if ast.unparse(item.context_expr).startswith("asyncio.timeout(")
+            for given in (*item.context_expr.args, *(k.value for k in item.context_expr.keywords))
         ]
         expected = _constants(COMMITTER)[BOOKING_REQUESTS[name]]
         assert (len(named), limits) == (1, [expected]), _told(
@@ -495,6 +499,51 @@ def test_nothing_on_the_way_repeats_or_sleeps_but_the_steps_named_for_it():
 
 def test_the_copy_of_the_topology_is_sent_again_within_the_time_of_one_request():
     _judge_one_limit(_definitions())
+
+
+def _with_the_copy_sent_by(limit: str, inside: str, after: str = "") -> Definitions:
+    """The definitions with the copy of the topology sent by `inside`, under `limit`, and
+    then `after`."""
+    definitions = {n: list(found) for n, found in _definitions().items()}
+    path, function = _one(definitions, "_create_reservation_fork")
+    changed = copy.deepcopy(function)
+    [entered] = [
+        n
+        for n in ast.walk(changed)
+        if isinstance(n, ast.AsyncWith) and "for_device_set" in _used(n)
+    ]
+    code = f"async def _():\n    async with {limit}:\n        {inside}"
+    [written] = ast.parse(code).body[0].body
+    entered.items, entered.body = written.items, written.body
+    changed.body += ast.parse(after).body
+    definitions["_create_reservation_fork"] = [(path, changed)]
+    return definitions
+
+
+COPY = "for_device_set(reservation_id, send)"
+LIMIT = "_FORK_CREATE_TIMEOUT_SECONDS"
+
+
+@pytest.mark.parametrize(
+    ("limit", "inside", "after"),
+    [
+        (f"asyncio.timeout({LIMIT})", f"asked = {COPY}", "await asked"),
+        (f"asyncio.timeout({LIMIT})", f"async def ask(): await {COPY}", "await ask()"),
+        ("asyncio.timeout(60)", f"await {COPY}", ""),
+        ("asyncio.timeout(delay=60)", f"await {COPY}", ""),
+        ("asyncio.timeout(None)", f"await {COPY}", ""),
+        ("turn", f"await {COPY}", ""),
+    ],
+)
+def test_a_copy_of_the_topology_awaited_outside_its_limit_is_found(limit, inside, after):
+    with pytest.raises(AssertionError, match="not once under") as found:
+        _judge_one_limit(_with_the_copy_sent_by(limit, inside, after))
+    assert WHAT_TO_DO in str(found.value)
+
+
+@pytest.mark.parametrize("given", [LIMIT, f"delay={LIMIT}", "10.0"])
+def test_a_copy_of_the_topology_awaited_in_its_limit_passes(given):
+    _judge_one_limit(_with_the_copy_sent_by(f"asyncio.timeout({given})", f"await {COPY}"))
 
 
 def test_the_requests_counted_as_made_at_once_are():
