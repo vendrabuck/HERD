@@ -2,16 +2,6 @@
 # They may shrink, never grow. After a shrink, run `make function-budget`.
 # How it counts, and how to raise an entry: tests/unit/function_budget.py.
 
-services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant 164 10 79f36f57
-
-services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant_stream 189 22 4d974048
-
-services/ai-orchestrator/app/routes/reservation_assistant.py::reservation_assistant_stream.<locals>._turn_frames 140 15 42dbd17e
-
-services/ai-orchestrator/app/services/ai_client.py::AIClient.answer_reservation_question_streaming 147 32 ac01321b
-
-services/ai-orchestrator/app/services/ai_client.py::AIClient.answer_reservation_question_with_tools 114 17 f53e4db0
-
 services/ai-orchestrator/app/services/committer.py::_apply_configs 102 9 824525a8
 
 services/ai-orchestrator/app/services/generator.py::_validate_against_inventory 56 22 2dde994a
