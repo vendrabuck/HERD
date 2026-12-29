@@ -1,24 +1,35 @@
 """The housekeeping queries of the operations runbook are the ones a suite runs.
 
-`services/reservations/tests/test_fork_device_set_live_pg.py` runs
-`housekeeping_queries.sql`, beside it, on PostgreSQL. A change that touches documents only
-runs the tests of this directory and not that suite, so this holds the runbook's three
-queries to that file, letter for letter: a query is changed in both. The step ends at the next
-heading and prints no other code block.
+Two steps of the runbook print queries that a suite runs on PostgreSQL from a file beside it:
+`services/reservations/tests/test_fork_device_set_live_pg.py` runs `housekeeping_queries.sql`,
+and `services/execution/tests/test_allocation_held_while_removal_owed_live_pg.py` runs
+`left_definitions.sql`. A change that touches documents only runs the tests of this directory
+and not those suites, so this holds each step's queries to its file, letter for letter: a query
+is changed in both. A step ends at the next heading and prints no other code block.
 """
 
 import re
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
-QUERIES = REPO_ROOT / "services/reservations/tests/housekeeping_queries.sql"
-HEADING = "### Wires of devices a reservation no longer holds\n"
+STEPS = {
+    "Wires of devices a reservation no longer holds": (
+        "services/reservations/tests/housekeeping_queries.sql",
+        3,
+    ),
+    "VLANs that stay defined on a switch": ("services/execution/tests/left_definitions.sql", 1),
+}
 
 
-def test_the_runbook_prints_the_queries_the_live_suite_runs():
-    _before, section = (REPO_ROOT / "docs/OPERATIONS.md").read_text().split(HEADING)
+@pytest.mark.parametrize("heading", STEPS)
+def test_the_runbook_prints_the_queries_the_live_suite_runs(heading):
+    name, count = STEPS[heading]
+    queries = REPO_ROOT / name
+    _before, section = (REPO_ROOT / "docs/OPERATIONS.md").read_text().split(f"### {heading}\n")
     step = re.split(r"^#{2,3} ", section, flags=re.M)[0]
     blocks = re.findall(r"^ *(?:```|~~~)(.*?)\n(.*?)^ *(?:```|~~~) *$", step, re.M | re.S)
-    assert [language for language, _query in blocks] == ["sql"] * 3, "the step prints three queries"
+    assert [language for language, _query in blocks] == ["sql"] * count, f"{count} queries"
     printed = "\n".join(query for _language, query in blocks)
-    assert printed == QUERIES.read_text(), f"change a query in the runbook and in {QUERIES.name}"
+    assert printed == queries.read_text(), f"change a query in the runbook and in {queries.name}"

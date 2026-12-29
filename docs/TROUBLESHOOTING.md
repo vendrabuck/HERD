@@ -828,7 +828,8 @@ nothing was run. Retry the request.` means the reservations service could not an
 When a reservation's last membership in a VLAN is released, execution deletes the VLAN
 definition from each switch where HERD's `create_vlan` created it (see
 `vlan_delete_skipped_not_created` below), unless another live allocation holding
-the same number reaches the current cabling component of one of those switches. This line
+the same number reaches the current cabling component of one of those switches, or a
+membership row on one of them keeps the number in use through another allocation. This line
 means cabling could not answer that question (its fabric lookup failed), so no
 `delete_vlan` ran for that allocation: the empty definition stays on the listed
 switches, the allocation is already released, and nothing retries the delete. Once
@@ -849,8 +850,8 @@ be one HERD made; the line cannot tell. It is logged when:
   or the allocation was made before the upgrade that added this record (it has no record
   either way);
 - an earlier allocation of the same number created the VLAN and its delete never ran
-  (failed, unjudged, stopped by an upstream read, or skipped because the number was
-  re-allocated), so this allocation's `create_vlan` found it present;
+  (failed, unjudged, stopped by an upstream read, or skipped because another allocation
+  had the number in use), so this allocation's `create_vlan` found it present;
 - this allocation's own `create_vlan` created the VLAN, but HERD asked again before it
   recorded the answer, and the second answer found the VLAN present: an in-line retry
   after an attempt that failed or timed out but landed, a later apply's retry after every

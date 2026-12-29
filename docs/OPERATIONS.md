@@ -370,6 +370,51 @@ row with another pinned reason stays listed until the step the table above gives
 Do not set an allocation back to `ACTIVE` by hand: allocation status moves only from
 `ACTIVE` to `RELEASED`.
 
+### VLANs that stay defined on a switch
+
+HERD asks a switch to delete a VLAN when the VLAN's allocation is released, and only on a
+switch where HERD recorded that it created it. No delete runs on any switch of the allocation
+when another live allocation of the number is in the cabling component of one of them, when a
+membership row on one of them keeps the number in use through another allocation, or when
+cabling cannot answer; one switch's delete can also fail or be stopped by an inventory read.
+The VLAN then stays defined there, and nothing asks again
+(`docs/specs/provisioning-and-wiring.md`, WIRE-VLAN-11, WIRE-VLAN-12, and section 13). It holds
+nothing: the number can be assigned, and a later reservation given it joins its ports to the
+VLAN as it is and leaves it defined at its own end. It stays until someone removes it.
+
+To list the VLANs HERD recorded that it created and has no delete of, where nothing uses the
+number on the switch now:
+
+```sql
+SELECT a.vlan_id, s.switch_id, max(a.released_at) AS released_at
+FROM execution.vlan_assignments AS a
+CROSS JOIN LATERAL json_array_elements_text(a.created_switch_ids) AS s(switch_id)
+WHERE a.status = 'RELEASED'
+  AND NOT EXISTS (
+    SELECT 1 FROM execution.vlan_assignments AS b
+    WHERE b.vlan_id = a.vlan_id AND b.status = 'ACTIVE'
+      AND (b.switch_device_ids::jsonb ? s.switch_id OR b.defined_switch_ids::jsonb ? s.switch_id))
+  AND NOT EXISTS (
+    SELECT 1 FROM execution.l2_port_assignments AS p
+    JOIN execution.vlan_assignments AS c ON c.id = p.vlan_assignment_id
+    WHERE c.vlan_id = a.vlan_id AND p.switch_device_id::text = s.switch_id
+      AND p.status <> 'RELEASED')
+  AND NOT EXISTS (
+    SELECT 1 FROM execution.execution_runs AS d
+    WHERE d.device_id::text = s.switch_id AND d.action = 'delete_vlan' AND d.status = 'SUCCESS'
+      AND d.input_params->>'dry_run' IS DISTINCT FROM 'true'
+      AND d.input_params->'method_kwargs'->>'vlan_id' = a.vlan_id::text
+      AND d.created_at > a.released_at)
+GROUP BY a.vlan_id, s.switch_id
+ORDER BY s.switch_id, a.vlan_id;
+```
+
+The list can name a VLAN that somebody has removed on the switch since, and it does not name one
+whose creation HERD did not record (WIRE-VLAN-8). Look at the switch first; when the VLAN is
+there and has no port in it, remove it with the switch's own CLI.
+Execution's `Skipping delete_vlan for VLAN <n>` line and the `vlan_delete_*` lines
+(`docs/TROUBLESHOOTING.md`) say why a delete did not run.
+
 ### Settling a wiring row by hand
 
 An ended reservation can keep a `FAILED` wiring row that HERD drives no more: its switch was
