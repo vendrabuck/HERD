@@ -9,14 +9,14 @@ import itertools
 import uuid
 
 import pytest
-from app.models.fork import ForkDeviceSet, ReservationFork
+from app.models.fork import ForkConnection, ForkDeviceSet, ReservationFork
 from app.schemas import fork as fork_schemas
 from app.services import fork_save_service
 from app.services.fork_device_set import take_device_set
 from fastapi import HTTPException
 from herd_common.fork_device_set import FORK_DEVICE_SET_CHANGED_ERROR, MAX_DEVICE_SET_NUMBER
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from tests.test_fork_versions import (  # noqa: F401
     TestSessionLocal,
@@ -24,6 +24,7 @@ from tests.test_fork_versions import (  # noqa: F401
     _hdr,
     _internal_token,
     _make_physical,
+    _make_topology_with_version,
     client,
     setup_db,
 )
@@ -145,11 +146,12 @@ class Fork:
         assert made.status_code == 201, made.text
         return self
 
-    async def create(self, number, rid=None):
+    async def create(self, number, rid=None, members=None, **extra):
         body = {
             "reservation_id": str(rid or self.rid),
-            "member_device_ids": [str(d) for d in self.devices],
+            "member_device_ids": [str(d) for d in members or self.devices],
             "device_set_number": number,
+            **extra,
         }
         return await self.client.post("/internal/forks", json=body, headers=_hdr())
 
@@ -248,3 +250,38 @@ async def test_a_number_no_column_holds_is_refused(fork, number):
     before = await fork.state()
     assert (await fork.save(number)).status_code == 422
     assert await fork.state() == before
+
+
+@pytest.mark.parametrize("held", [True, False])
+@pytest.mark.parametrize("number", [3, 4, 5])
+@pytest.mark.parametrize("call", ["save", "create"])
+async def test_a_number_is_judged_before_the_devices_and_both_before_the_write(
+    fork, call, number, held
+):
+    """Under an older number the answer is that the set changed, whatever the canvas draws:
+    the devices are judged for the newest set alone. A refusal for them keeps no number."""
+    rid = fork.rid if call == "save" else uuid.uuid4()
+    await _take(rid, 4)
+    members = fork.devices if held else fork.devices[:2]
+    if call == "save":
+        answer = await fork.save(number, members=members)
+    else:
+        topology, _version = await _make_topology_with_version(fork.canvas)
+        answer = await fork.create(number, rid, members=members, parent_topology_id=str(topology))
+    missing = {"error": "fork_device_not_member", "device_ids": [str(fork.devices[2])]}
+    if number == 3:
+        assert (answer.status_code, answer.json()) == (409, {"detail": _refusal(4)})
+    elif held:
+        assert answer.status_code == (200 if call == "save" else 201), answer.text
+    else:
+        assert (answer.status_code, answer.json()) == (409, {"detail": missing})
+    stored = number > 3 and held
+    assert await _told(rid) == (number if stored else 4)
+    async with TestSessionLocal() as db:
+        wires = await db.scalar(
+            select(func.count())
+            .select_from(ForkConnection)
+            .join(ReservationFork)
+            .where(ReservationFork.reservation_id == rid)
+        )
+    assert wires == (2 if stored else 0)

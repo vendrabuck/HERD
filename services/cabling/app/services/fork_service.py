@@ -60,7 +60,7 @@ from app.services.fork_save_service import (
     PATH_CHOICE_ATTEMPTS,
     RestartPathChoice,
     WireSpec,
-    assert_endpoints_are_members,
+    assert_endpoints_are_members_of_the_newest_set,
     check_claims_after_choice,
     l3_row_from_spec,
     link_paths_to_json,
@@ -165,9 +165,9 @@ async def create_fork(
     writes fork_versions v1, all in one transaction.
 
     ``member_device_ids`` is the reservation's device set (D2, the 2026-09-04 fork
-    endpoint-membership fix): ``assert_endpoints_are_members`` runs against the
-    forked canvas BEFORE the fork row is even added to the session, so a parent
-    canvas naming a foreign device raises 409 and writes no reservation_fork,
+    endpoint-membership fix): ``assert_endpoints_are_members_of_the_newest_set`` runs
+    against the forked canvas BEFORE the fork row is even added to the session, so a
+    parent canvas naming a foreign device raises 409 and writes no reservation_fork,
     fork_connections, or fork_versions row. The idempotent early-return above skips
     the check entirely: an existing fork was already validated (or predates this
     check) and is not re-validated on a retried create.
@@ -220,7 +220,9 @@ async def create_fork(
     forked_canvas = (
         None if parent_canvas is None else strip_device_nodes(copy.deepcopy(parent_canvas))
     )
-    assert_endpoints_are_members(forked_canvas, member_device_ids)
+    await assert_endpoints_are_members_of_the_newest_set(
+        db, forked_canvas, member_device_ids, reservation_id, device_set_number
+    )
 
     # ADR 0014 phase 1 (issue #34), R4: tolerant parse, no gate, no inventory call.
     intended_routes = parse_l3_intent_tolerant(forked_canvas)

@@ -216,6 +216,28 @@ def assert_endpoints_are_members(canvas: dict | None, member_device_ids: set[uui
         )
 
 
+async def assert_endpoints_are_members_of_the_newest_set(
+    db: AsyncSession,
+    canvas: dict | None,
+    member_device_ids: set[uuid.UUID],
+    reservation_id: uuid.UUID,
+    device_set_number: int | None,
+) -> None:
+    """``assert_endpoints_are_members``, for a write judged before it takes its number
+    (TOPO-ORDER-3).
+
+    A canvas that names another device is refused under an older number by
+    ``take_device_set``, so the caller sends the present set, and by its devices under any
+    other. Either refusal ends the request and rolls back, so it keeps no number. A canvas
+    that passes takes none here: the write itself does, in its own transaction.
+    """
+    try:
+        assert_endpoints_are_members(canvas, member_device_ids)
+    except HTTPException:
+        await take_device_set(db, reservation_id, device_set_number)
+        raise
+
+
 @dataclass(frozen=True)
 class UnwireableEdge:
     """A canvas edge between two devices that has a cable path, but whose every path
@@ -1646,9 +1668,10 @@ async def save_fork(
     already refused an ARCHIVED fork.
 
     ``member_device_ids`` is the reservation's device set (D2, the 2026-09-04 fork
-    endpoint-membership fix): ``assert_endpoints_are_members`` runs first inside
-    ``reconcile()``, before the port-claim check, so a canvas naming a foreign device
-    is refused with 409 and leaves fork_connections and fork_versions untouched.
+    endpoint-membership fix): ``assert_endpoints_are_members`` runs inside
+    ``reconcile()`` once the set's number is taken, before the port-claim check, so a
+    canvas naming a foreign device is refused with 409 and leaves fork_connections and
+    fork_versions untouched.
 
     ADR 0014 phase 1 (issue #34), restructured by the R3 review fix on 2ade362c:
     ``wiring_resolution`` and ``intended_routes`` are computed and (S5 review fix,
@@ -1690,8 +1713,8 @@ async def save_fork(
     result: dict = {}
 
     async def reconcile() -> None:
-        assert_endpoints_are_members(canvas_data, member_device_ids)
         await take_device_set(db, reservation_id, device_set_number)
+        assert_endpoints_are_members(canvas_data, member_device_ids)
         await take_turn(db, fork_id, write_order, apply_by)
         fork.canvas_data = canvas_data
         old_rows = await _fork_connection_rows(db, fork_id)
@@ -2098,6 +2121,7 @@ __all__ = [
     "ForkSaveResult",
     "WireSpec",
     "assert_endpoints_are_members",
+    "assert_endpoints_are_members_of_the_newest_set",
     "assert_no_port_claims",
     "classify_element_edge",
     "connection_identity",

@@ -8,6 +8,7 @@ reservations sends it. A wait is seen in `pg_stat_activity`, never assumed from 
 """
 
 import asyncio
+import json
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -30,7 +31,7 @@ from app.services import reservation_service as svc
 from app.tasks.expiration import _run_pending_prune_reconcile
 from herd_common.fork_device_set import FORK_DEVICE_SET_CHANGED_ERROR
 from herd_common.pg_live_suite import pg_live_target
-from sqlalchemy import select, text
+from sqlalchemy import delete, select, text
 
 from tests._cabling_process import cabling_process
 from tests._harness import override_bearer
@@ -415,3 +416,81 @@ async def test_a_create_under_way_during_an_edit_is_sent_again_for_the_devices_a
         (sorted(ids.values()), 409),
         (sorted([ids["A"], ids["B"]]), 201),
     ]
+
+
+async def test_a_save_that_draws_a_device_an_edit_added_meanwhile_is_judged_by_the_devices_after_it(
+    bench,
+):
+    """It is sent for the set before the edit first, and then for the one after it."""
+    assert (await bench.edit("AB")).status_code == 200
+    real, edited = svc._cabling_fork_call, []
+
+    async def after_an_edit(method, path, json_body=None, **kwargs):
+        if path.endswith("/save") and not edited:
+            edited.append(await asyncio.wait_for(bench.edit("ABC"), LIMIT))
+        return await real(method, path, json_body, **kwargs)
+
+    with patch("app.routers.reservations._cabling_fork_call", new=after_an_edit):
+        answer = await bench.save("AB", "AC")
+    assert edited[0].status_code == 200, edited[0].text
+    assert answer.status_code == 200, answer.text
+    assert (await bench.held(), await bench.wired()) == ("ABC", ["AB", "AC"])
+
+
+async def test_a_create_whose_topology_draws_a_device_an_edit_added_meanwhile_makes_the_fork(
+    bench,
+):
+    """No refusal is recorded, and the sweep has nothing left to ask."""
+    ids = {n: str(d) for n, d in bench.devices.items()}
+    drawn = {
+        "nodes": [
+            {"id": n, "type": "device", "data": {"device": {"id": ids[n]}}} for n in ("B", "C")
+        ],
+        "edges": [{"id": "BC", "source": "B", "target": "C"}],
+    }
+    topology = uuid.uuid4()
+    async with bench.cabling.engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO topologies (id, name, created_by, canvas_data)"
+                " VALUES (:id, 't', :by, CAST(:canvas AS json))"
+            ),
+            {"id": topology, "by": OWNER, "canvas": json.dumps(drawn)},
+        )
+    other = Bench(bench.ledger, bench.cabling, bench.client)
+    other.devices, other._names = bench.devices, bench._names
+    now = datetime.now(timezone.utc)
+    async with bench.ledger.sessions() as db:
+        # Nothing else holds the three devices.
+        await db.execute(
+            delete(ReservationDevice).where(ReservationDevice.reservation_id == bench.rid)
+        )
+        row = Reservation(
+            id=other.rid,
+            user_id=OWNER,
+            topology_type=TopologyType.PHYSICAL,
+            topology_id=topology,
+            start_time=now - timedelta(hours=1),
+            end_time=now + timedelta(hours=2),
+            status=ReservationStatus.ACTIVE,
+        )
+        row.add_devices([bench.devices["B"]], {})
+        db.add(row)
+        await db.commit()
+    real, edited = httpx.AsyncClient.post, []
+
+    async def after_an_edit(self, url, **kwargs):
+        if url.endswith("/internal/forks") and not edited:
+            edited.append(await asyncio.wait_for(other.edit("BC"), LIMIT))
+        return await real(self, url, **kwargs)
+
+    with patch("httpx.AsyncClient.post", new=after_an_edit):
+        assert await svc._create_reservation_fork_best_effort(other.rid, topology, str(OWNER))
+    assert edited[0].status_code == 200, edited[0].text
+    assert not svc.is_fork_membership_refused(other.rid)
+    async with bench.ledger.sessions() as db:
+        kept = await db.get(Reservation, other.rid)
+        assert (kept.wiring_refusal_record, await other.held()) == (None, "BC")
+    async with bench.cabling.engine.connect() as conn:
+        made = "SELECT count(*) FROM reservation_fork WHERE reservation_id = :r"
+        assert await conn.scalar(text(made), {"r": other.rid}) == 1

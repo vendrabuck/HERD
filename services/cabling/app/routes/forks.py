@@ -78,7 +78,7 @@ from app.services.fork_save_service import (
     RestartPathChoice,
     UnwireableEdge,
     WireSpec,
-    assert_endpoints_are_members,
+    assert_endpoints_are_members_of_the_newest_set,
     gate_l3_intent,
     l3_intent_changed,
     load_fork_lines,
@@ -875,7 +875,8 @@ async def save_fork_internal(
     naming a device outside the reservation is refused with 409
     ``fork_device_not_member`` and no inventory lookup at all, rather than
     paying for (and potentially leaking a reason through) an L3 validation call
-    against a device this reservation has no business naming. ``save_fork``'s
+    against a device this reservation has no business naming. Such a canvas made for an
+    older device set is refused with 409 ``fork_device_set_changed`` instead. ``save_fork``'s
     own ``reconcile()`` still runs the same check again on every version-race
     retry, since the retry reapplies against freshly-read state.
 
@@ -914,7 +915,9 @@ async def save_fork_internal(
     stripped_canvas = strip_device_nodes(body.canvas_data)
 
     member_device_ids = set(body.member_device_ids)
-    assert_endpoints_are_members(stripped_canvas, member_device_ids)
+    await assert_endpoints_are_members_of_the_newest_set(
+        db, stripped_canvas, member_device_ids, reservation_id, body.device_set_number
+    )
 
     candidates, malformed = walk_l3_nodes(stripped_canvas)
     if malformed:
