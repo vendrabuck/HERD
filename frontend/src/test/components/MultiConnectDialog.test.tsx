@@ -253,6 +253,18 @@ describe("MultiConnectDialog", () => {
     ]);
   });
 
+  it("a port of a shared connection takes a cable: cabling decides on the chain, not the dialog", () => {
+    const shared = [{ ...connectionFixture("c1", SOURCE_DEVICE, "eth1", "device-other", "x"), sharing: "shared" as const }];
+    mockUseDeviceConnections.mockImplementation((id: string | undefined) => ({
+      data: id === SOURCE_DEVICE ? shared : EMPTY_CONNECTIONS,
+      isLoading: false,
+    }));
+    render(<MultiConnectDialog {...baseProps()} />);
+    pickBothDevices();
+    connectViaClick("eth1", "0/0/1");
+    expect(screen.getByRole("button", { name: "Create 1 connection" })).toBeEnabled();
+  });
+
   it("a pair duplicating an existing connection is flagged, and is still confirmable", async () => {
     mockUseDeviceConnections.mockImplementation((deviceId: string | undefined) => {
       if (deviceId === SOURCE_DEVICE) {
@@ -667,6 +679,12 @@ describe("MultiConnectDialog", () => {
       await screen.findByRole("button", { name: "Create 1 connection" });
     }
     expect(seen.size).toBe(words.length);
+    // Another device takes the last word back: it was about the lines that went.
+    onSubmit.mockResolvedValueOnce(refused(0));
+    fireEvent.click(screen.getByRole("button", { name: "Create 1 connection" }));
+    await screen.findByTestId("submit-summary");
+    fireEvent.click(screen.getAllByRole("button", { name: "Change" })[0]);
+    expect(screen.queryByTestId("submit-summary")).not.toBeInTheDocument();
   });
 
   it("each refusal of its own is an alert, gone when it is answered", () => {

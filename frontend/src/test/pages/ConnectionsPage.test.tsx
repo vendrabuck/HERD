@@ -304,9 +304,12 @@ describe("ConnectionsPage", () => {
         http.get("/api/inventory/devices/dev-a/ports", () => HttpResponse.json({ status: "ok" })),
       );
       await openSingleForm();
-      fireEvent.click(await searchAndPickDevice(0, "sp", "spine-1"));
-      expect(await screen.findByText("Could not load this device's ports.", { exact: false })).toBeInTheDocument();
+      for (let i = 0; i < 2; i++) fireEvent.click(await searchAndPickDevice(0, "sp", "spine-1"));
+      await waitFor(() =>
+        expect(screen.getAllByText("Could not load this device's ports.", { exact: false })).toHaveLength(2),
+      );
       expect(portASelect().querySelectorAll("option")).toHaveLength(1);
+      expect(portBSelect().querySelectorAll("option")).toHaveLength(1);
       expect(screen.queryByText("No ports configured on this device")).not.toBeInTheDocument();
     });
 

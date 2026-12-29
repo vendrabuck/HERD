@@ -449,6 +449,20 @@ describe.each([
     });
   });
 
+  it("two devices may join ports of one name, and that row is shown as a place for the line", () => {
+    const twins = TARGET_PORTS.map((p, i) => ({ ...p, name: SOURCE_PORTS[i].name }));
+    mockUsePorts.mockImplementation((id: string) => ({
+      data: { [SOURCE_DEVICE]: SOURCE_PORTS, [TARGET_DEVICE]: twins }[id] ?? EMPTY_PORTS,
+      isLoading: false,
+    }));
+    open();
+    click(row("sp1"));
+    expect(row("tp1")).toHaveClass("bg-[#f0f6ff]");
+    click(row("tp1"));
+    expect(lineCount()).toBe(1);
+    expect(row("sp2")).toHaveAttribute("data-status", "free");
+  });
+
   // Both devices are one (a loopback): each port is shown twice and is one port.
   describe("with one device on both sides", () => {
     const rows = (portId: string) => screen.getAllByTestId(`port-row-${portId}`);
@@ -822,6 +836,8 @@ describe("where the dialogs differ", () => {
     expect(screen.getByRole("button", { name: "Remove eth1 to 0/0/1" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Delete line eth1 to 0/0/1" })).toBeDisabled();
     for (const change of screen.getAllByRole("button", { name: "Change" })) expect(change).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Connect 1:1 in order" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Creating..." })).toBeDisabled();
   });
 
   it("a drag begun before the batch went out adds no line when it ends", () => {

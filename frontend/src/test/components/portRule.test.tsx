@@ -51,7 +51,7 @@ describe("portKey", () => {
   });
 
   it("does not run a device's id and a port together", () => {
-    expect(portKey("a::b", "c")).not.toBe(portKey("a", "b::c"));
+    expect(portKey("ab", "c")).not.toBe(portKey("a", "bc"));
   });
 });
 
@@ -138,6 +138,7 @@ describe("which pairs may be joined", () => {
     [TWO, ["a", "b", "c"], ["x", "y"], ["a x", "b y"]],
     [TWO, ["a"], ["a"], ["a a"]],
     [TWO, ["a", "a", "b"], ["x", "y", "y"], ["a x", "b y"]],
+    [TWO, ["a", "b", "c"], ["x", "x", "y"], ["a x", "b y"]],
     [ONE, ["a"], ["a"], TOO_FEW],
     [ONE, ["a", "a"], ["a", "a"], TOO_FEW],
     [ONE, ["a", "b"], ["c", "d"], TOO_FEW],

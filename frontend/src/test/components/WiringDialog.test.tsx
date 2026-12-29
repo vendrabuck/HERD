@@ -241,6 +241,16 @@ describe("WiringDialog", () => {
     expect(screen.getByRole("button", { name: "Add connections" })).toBeDisabled();
   });
 
+  it("each side's ports wired on the canvas are its own", () => {
+    const wired = { existingWiredSourcePortIds: new Set(["sp1"]), existingWiredTargetPortIds: new Set(["tp2"]) };
+    render(<WiringDialog {...baseProps(wired)} />);
+    const statuses = screen.getAllByTestId(/^port-row-/).map((r) => [r.dataset.portId, r.dataset.status]);
+    expect(statuses.filter(([, status]) => status !== "free")).toEqual([
+      ["sp1", "canvas-wired"],
+      ["tp2", "canvas-wired"],
+    ]);
+  });
+
   it("while connections are loading, ports are inert, 1:1 is disabled, and confirm stays disabled", () => {
     mockUseDeviceConnections.mockImplementation((deviceId: string) => {
       if (deviceId === SOURCE_DEVICE) return { data: undefined, isLoading: true };

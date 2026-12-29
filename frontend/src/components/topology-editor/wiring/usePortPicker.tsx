@@ -24,7 +24,7 @@ export interface PortPickerOptions<Line extends PickedLine> {
   link: LinkKind;
   /** The ids of each side's ports that a line on the canvas uses. */
   canvasWired?: Record<Side, ReadonlySet<string>>;
-  /** While true, what was picked is out for an answer: nothing is picked, dropped, or removed. */
+  /** While true, the lines are out for an answer: none is added, and none may be removed. */
   busy?: boolean;
   /** The line between two ports the rule lets be joined. */
   newLine: (source: Port, target: Port) => Line;
@@ -53,17 +53,13 @@ function hintOf(
 }
 
 /** The lines drawn so far, the one whose control is open, and whether they are listed. */
-function usePickedLines<Line extends PickedLine>(busy: boolean) {
+function usePickedLines<Line extends PickedLine>() {
   const [lines, setLines] = useState<Line[]>([]);
   const [selectedLineId, selectLine] = useState<string | null>(null);
   const [reviewOpen, setReviewOpen] = useState(false);
   const removeLine = useCallback(
-    (lineId: string) => {
-      if (busy) return;
-      setLines((prev) => prev.filter((l) => l.id !== lineId));
-      selectLine((current) => (current === lineId ? null : current));
-    },
-    [busy],
+    (lineId: string) => setLines((prev) => prev.filter((l) => l.id !== lineId)),
+    [],
   );
   return { lines, setLines, selectedLineId, selectLine, reviewOpen, setReviewOpen, removeLine };
 }
@@ -120,7 +116,7 @@ export function usePortPicker<Line extends PickedLine>({
   busy = false,
   newLine,
 }: PortPickerOptions<Line>) {
-  const picked = usePickedLines<Line>(busy);
+  const picked = usePickedLines<Line>();
   const { lines, setLines } = picked;
   const disabled = busy || availability.portsUnknown;
   const { source, target } = availability;
@@ -164,7 +160,6 @@ export function usePortPicker<Line extends PickedLine>({
 
   const { freeShown } = lists;
   const connectInOrder = useCallback(() => {
-    if (disabled) return;
     const answer = pairsInOrder(deviceIds, freeShown);
     if ("refusal" in answer) {
       // The armed port stays: a refusal does not drop what the person picked.
@@ -175,7 +170,7 @@ export function usePortPicker<Line extends PickedLine>({
     setLines((prev) => [...prev, ...added]);
     // Whatever was armed may now be part of these lines.
     disarm(null);
-  }, [disabled, deviceIds, freeShown, newLine, setLines, say, disarm]);
+  }, [deviceIds, freeShown, newLine, setLines, say, disarm]);
 
   // The one way a port is picked, by a click and by the keyboard.
   const activate = useCallback(

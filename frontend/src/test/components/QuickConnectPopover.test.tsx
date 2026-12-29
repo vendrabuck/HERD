@@ -93,6 +93,17 @@ describe("QuickConnectPopover - cabling semantics", () => {
     expect(screen.getByText("This port has no physical cable connected")).toBeInTheDocument();
   });
 
+  it("shows no warning for a selected port that is cabled", () => {
+    const cabled = [connectionFixture("c1", SOURCE_DEVICE, "eth1", OTHER_DEVICE, "eth9")];
+    mockUseDeviceConnections.mockImplementation((id: string) => ({
+      data: id === SOURCE_DEVICE ? cabled : EMPTY_CONNECTIONS,
+      isLoading: false,
+    }));
+    render(<QuickConnectPopover {...baseProps()} />);
+    fireEvent.change(screen.getAllByRole("combobox")[0], { target: { value: "sp1" } });
+    expect(screen.queryByText("This port has no physical cable connected")).not.toBeInTheDocument();
+  });
+
   it("sets portsCabled=false on the edge data when either port is uncabled", () => {
     mockUseDeviceConnections.mockImplementation((deviceId: string) => {
       if (deviceId === SOURCE_DEVICE) {

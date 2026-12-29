@@ -229,6 +229,18 @@ describe.each(DIALOGS)("$dialog", ({ devices, confirm, open }) => {
     await waitFor(() => expect(pickable()).toBeGreaterThan(0));
   });
 
+  it("both reads of a device failed: the ports' failure is the one shown", async () => {
+    server.use(
+      answering("ports", SOURCE_DEVICE, detail(500, "no ports")),
+      answering("connections", SOURCE_DEVICE, detail(500, "no cables")),
+    );
+    await open(() => {});
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load this device's ports. no ports");
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByRole("alert")).toHaveTextContent("no ports");
+  });
+
   it("with no network the reads wait: the ports are loading, never none", async () => {
     await open(() => onlineManager.setOnline(false));
     expect(screen.getAllByText("Loading ports...")).toHaveLength(devices.length);
@@ -253,6 +265,20 @@ describe.each(DIALOGS)("$dialog", ({ devices, confirm, open }) => {
 });
 
 describe("the multi-connection dialog", () => {
+  it("a side with no device is not being read: it says what is missing, and the other side can be picked", async () => {
+    withClient(<MultiConnectDialog open onSubmit={vi.fn()} onSuccess={vi.fn()} onCancel={vi.fn()} />);
+    const oneToOne = screen.getByRole("button", { name: "Connect 1:1 in order" });
+    expect(screen.queryByText("Loading ports...")).not.toBeInTheDocument();
+    fireEvent.click(oneToOne);
+    expect(screen.getByRole("alert")).toHaveTextContent("Pick a device on each side first");
+    await pickDevice("Device A", SOURCE_DEVICE);
+    await waitFor(() => expect(pickable()).toBe(3));
+    expect(screen.getByText("Pick a device on each side to list its ports")).toBeInTheDocument();
+    expect(screen.getByText("Free ports: 3 on A, 0 on B")).toBeInTheDocument();
+    fireEvent.click(oneToOne);
+    expect(screen.getByRole("alert")).toHaveTextContent("Pick a device on each side first");
+  });
+
   it.each(["ports", "connections"] as const)(
     "an answer to the %s that comes after another device was picked changes nothing",
     async (read) => {

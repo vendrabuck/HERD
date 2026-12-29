@@ -130,8 +130,7 @@ function usePortSide(deviceId: string): { side: PortSideData; unknown: boolean }
   const unread = (r: (typeof reads)[number]) => r.state === "loading" || r.state === "error";
   const { list: ports } = portsRead;
   const { list: connections } = connectionsRead;
-  // No device chosen is nothing to wait for, though its queries never load.
-  const isLoading = deviceId !== "" && reads.some((r) => r.state === "loading");
+  const isLoading = reads.some((r) => r.state === "loading");
   const side = useMemo(
     () => ({
       deviceId,
@@ -145,6 +144,7 @@ function usePortSide(deviceId: string): { side: PortSideData; unknown: boolean }
     }),
     [deviceId, ports, isLoading, connections, loadError, refreshError],
   );
+  // No device chosen is nothing to wait for, though its queries never load.
   return { side, unknown: deviceId !== "" && reads.some(unread) };
 }
 
