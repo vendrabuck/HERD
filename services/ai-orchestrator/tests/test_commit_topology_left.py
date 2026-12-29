@@ -154,11 +154,6 @@ REFUSALS = {
         (422, {"detail": "not found", "missing_device_ids": [DEVICE_B]}),
         (422, "Failed to create reservation: fw-b not found in inventory"),
     ),
-    "booking redirected": (
-        "book",
-        (302, None),
-        (502, "Failed to create reservation: the reason cannot be shown here (HTTP 302)"),
-    ),
     "booking never sent": (
         "book",
         httpx.ConnectError("t"),
@@ -231,16 +226,20 @@ async def test_a_refusal_whose_topology_was_not_deleted_names_it_after_the_reaso
     [
         ("create", (201, b"<html>")),
         ("create", httpx.ReadTimeout("t")),
+        ("create", (500, None)),
         ("book", httpx.ReadTimeout("t")),
         ("book", (504, None)),
+        ("book", (302, None)),
         ("book", (500, None)),
         ("book", (201, b"<html>")),
     ],
     ids=[
         "an unreadable create",
         "a create with no answer",
+        "a create that ended in a 500",
         "a booking with no answer",
         "a 5xx reservations does not send",
+        "a redirect of the booking",
         "a booking that ended in a 500",
         "an unreadable booking",
     ],

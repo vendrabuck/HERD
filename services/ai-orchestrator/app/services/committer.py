@@ -30,6 +30,7 @@ caller's JWT so existing RBAC and device-visibility rules apply.
 """
 
 import asyncio
+import enum
 import json
 import logging
 import re
@@ -127,19 +128,61 @@ PUSH_ANSWER_UNREADABLE_TEXT = (
     "not confirmed: execution's answer could not be read, and the configure may have been "
     "applied; check the device"
 )
+# Issue #2395: the text of a push answered with a status that does not say what was done.
+PUSH_ANSWER_ERROR_TEXT = (
+    "not confirmed: execution answered HTTP {status}, and the configure may have been "
+    "applied; check the device"
+)
 
 # The httpx errors that mean the push request never reached execution, so no
 # configure can have started: the connection was refused or not made in time, no
 # pooled connection came free, or the URL could not be used. Any other failure of a
 # push (a read timeout, a dropped connection) may come after execution received the
 # request, so its outcome is `unknown`, never `failed`. The topology create and the
-# booking are judged by the same list (issues #2259 and #2260).
+# booking are judged by the same list (issues #2259 and #2260), through `outcome_of`.
 PUSH_NOT_SENT_ERRORS: tuple[type[Exception], ...] = (
     httpx.ConnectError,
     httpx.ConnectTimeout,
     httpx.PoolTimeout,
     httpx.UnsupportedProtocol,
 )
+
+
+class Outcome(enum.Enum):
+    """What the end of a request says of the work it asked for (AI-COMMIT-23)."""
+
+    DONE = "done"
+    REFUSED = "refused"
+    NOT_SENT = "not_sent"
+    NOT_KNOWN = "not_known"
+
+
+# The 5xx a service promises to answer only when it did nothing. Reservations answers 503
+# for a booking it could not make (AI-COMMIT-11), and execution for a push it could not
+# start, before a run is written or a driver called (CFG-EXEC-5). Cabling promises none for
+# the topology create.
+BOOKING_REFUSES_WITH = frozenset({503})
+PUSH_REFUSES_WITH = frozenset({503})
+
+
+def outcome_of(
+    end: httpx.Response | Exception, *, refuses_with: frozenset[int] = frozenset()
+) -> Outcome:
+    """The one judgment of how a request to another service ended, from its answer or from
+    the error that came in place of one (AI-COMMIT-23).
+
+    Only a 4xx, or a status of `refuses_with`, says that nothing was done. Any other status
+    that is not a success, and any error after the request may have left, is NOT_KNOWN:
+    neither a failure nor a success, so a caller says what may have been done. DONE is the
+    status alone: a caller that needs the body and cannot read it does not know either.
+    """
+    if isinstance(end, Exception):
+        return Outcome.NOT_SENT if isinstance(end, PUSH_NOT_SENT_ERRORS) else Outcome.NOT_KNOWN
+    if end.is_success:
+        return Outcome.DONE
+    if end.is_client_error or end.status_code in refuses_with:
+        return Outcome.REFUSED
+    return Outcome.NOT_KNOWN
 
 
 def configure_push_timeout() -> httpx.Timeout:
@@ -305,7 +348,8 @@ def _refused(
     roles: Mapping[str, str] | None = None,
 ) -> CommitError:
     """The refusal of one step, relayed with its status as `<what>: <reason>`. A status that
-    is neither a success nor an error (a redirect, which no service answers) is a 502."""
+    is neither a success nor an error (a redirect, which no service answers) is a 502.
+    Whether the step was refused is `outcome_of`'s to say; this only words it."""
     status_code = resp.status_code if resp.is_error else 502
     return CommitError(status_code, f"{what}: {_shown_reason(body, resp.status_code, roles)}")
 
@@ -460,21 +504,18 @@ async def _fetch_device_ports(
         raise CommitError(503, f"Failed to fetch ports for {device_role}") from e
     if resp.status_code == 404:
         return []
-    if resp.status_code >= 500:
+    outcome = outcome_of(resp)
+    if outcome is not Outcome.DONE:
         logger.warning(
             "ai_commit_device_ports_fetch_failed",
             extra={"device_id": device_id, "status_code": resp.status_code},
         )
+        if outcome is Outcome.REFUSED:
+            return []
         raise CommitError(
             503,
             f"Failed to fetch ports for {device_role}: inventory answered HTTP {resp.status_code}",
         )
-    if resp.status_code >= 400:
-        logger.warning(
-            "ai_commit_device_ports_fetch_failed",
-            extra={"device_id": device_id, "status_code": resp.status_code},
-        )
-        return []
     try:
         ports = _ports_answered(resp)
     except UpstreamBodyUnusable as exc:
@@ -675,6 +716,11 @@ TOPOLOGY_NO_ANSWER_TEXT = (
     "Failed to create topology: no answer came from cabling. Nothing was booked; an empty "
     'topology named "{name}" may be left in your topologies.'
 )
+# Issue #2430: a create answered with a status that does not say what was done.
+TOPOLOGY_ANSWER_ERROR_TEXT = (
+    "Failed to create topology: cabling answered HTTP {status}. Nothing was booked; an empty "
+    'topology named "{name}" may be left in your topologies.'
+)
 
 # A booking reservations ended with an answer that does not say how (AI-COMMIT-11), by what
 # became of the topology's delete, which cabling refuses while a reservation holds the
@@ -736,13 +782,19 @@ async def _create_topology(client: httpx.AsyncClient, headers: dict[str, str], n
     except Exception as exc:
         # The class only, never the exception's text, which holds the internal URL.
         logger.warning("ai_commit_topology_no_answer", extra={"error_class": type(exc).__name__})
-        not_sent = isinstance(exc, PUSH_NOT_SENT_ERRORS)
+        not_sent = outcome_of(exc) is Outcome.NOT_SENT
         raise CommitError(
             502,
             TOPOLOGY_NOT_SENT_TEXT if not_sent else TOPOLOGY_NO_ANSWER_TEXT.format(name=name),
         ) from exc
-    if not resp.is_success:
+    outcome = outcome_of(resp)
+    if outcome is Outcome.REFUSED:
         raise _refused("Failed to create topology", resp, _refusal_body(resp))
+    if outcome is Outcome.NOT_KNOWN:
+        logger.warning("ai_commit_topology_no_answer", extra={"status_code": resp.status_code})
+        raise CommitError(
+            502, TOPOLOGY_ANSWER_ERROR_TEXT.format(status=resp.status_code, name=name)
+        )
     try:
         return _answered_id(resp)
     except UpstreamBodyUnusable as exc:
@@ -765,7 +817,8 @@ async def _update_topology_canvas(
     # while no canvas is stored there, and refuses with 428 (raised as a CommitError
     # like any other refusal) once one is.
     resp = await client.put(url, json={"canvas_data": canvas_data}, headers=headers)
-    if not resp.is_success:
+    # A save that is not known to be stored is undone like a refused one: with its topology.
+    if outcome_of(resp) is not Outcome.DONE:
         raise _refused("Failed to save canvas", resp, _refusal_body(resp))
 
 
@@ -852,9 +905,9 @@ async def _validate_topology_wireable(
     of a race between the two calls, and `_create_reservation` answers it with
     the same detail (issue #2197).
 
-    A transport failure, a 5xx, or a 200 that cannot be read (its body is not JSON
-    or nested too deep, has no boolean `valid`, or has `valid: false` with lines
-    not in cabling's shape; issue #2220) all mean cabling could not actually
+    A transport failure, a 5xx or a redirect, or a 200 that cannot be read (its body is
+    not JSON or nested too deep, has no boolean `valid`, or has `valid: false` with
+    lines not in cabling's shape; issue #2220) all mean cabling could not actually
     answer the question, which is not the same as a clean pass: every one of
     those fails closed with a 503 (the same rule `_fetch_device_ports`
     follows for issue #717, and the same rule `_fetch_fork_intended_wires`
@@ -871,7 +924,8 @@ async def _validate_topology_wireable(
         raise CommitError(
             503, "Failed to validate topology wireability: cabling unreachable"
         ) from e
-    if resp.status_code >= 500:
+    outcome = outcome_of(resp)
+    if outcome is Outcome.NOT_KNOWN:
         logger.warning(
             "ai_commit_validate_failed",
             extra={"topology_id": topology_id, "status_code": resp.status_code},
@@ -880,7 +934,7 @@ async def _validate_topology_wireable(
             503,
             f"Failed to validate topology wireability: cabling answered HTTP {resp.status_code}",
         )
-    if resp.status_code >= 400:
+    if outcome is Outcome.REFUSED:
         # Not expected against a topology this same request just created with
         # the same JWT (creator-or-admin is always satisfied), but fail
         # closed on an unexpected 4xx rather than silently proceeding.
@@ -919,7 +973,7 @@ async def _delete_topology(
     except Exception:
         logger.exception("rollback_topology_delete_failed", extra={"topology_id": topology_id})
         return None
-    if resp.status_code >= 300:
+    if outcome_of(resp) is not Outcome.DONE:
         # Issue #977: cabling refuses (409 topology_in_use) while a live
         # reservation references the topology, which here means the reservation
         # create landed even though this call saw a failure. Keeping the
@@ -1002,9 +1056,9 @@ async def _require_devices(
         logger.warning(
             "ai_commit_devices_fetch_failed", extra={**log, "status_code": resp.status_code}
         )
-        if resp.status_code >= 500:
-            raise CommitError(503, f"{what}: inventory answered HTTP {resp.status_code}") from None
-        raise _refused(what, resp, _refusal_body(resp), _roles_by_device_id(req)) from None
+        if outcome_of(resp) is Outcome.REFUSED:
+            raise _refused(what, resp, _refusal_body(resp), _roles_by_device_id(req)) from None
+        raise CommitError(503, f"{what}: inventory answered HTTP {resp.status_code}") from None
     except UpstreamBodyUnusable as exc:
         logger.warning("ai_commit_devices_fetch_failed", extra={**log, "reason": exc.reason})
         raise CommitError(503, f"{what}: inventory's answer could not be read") from None
@@ -1124,11 +1178,10 @@ async def _create_reservation(
     a success or a 500, which the caller reads outside the rollback (`_booked_id`).
 
     Waits for the answer as long as `booking_timeout` says (issue #2358). Raises CommitError
-    when the request was never sent, and when reservations refused it (any other status but
-    a 5xx, and 503, which it answers for a booking it could not make): no live reservation
-    was or will be made. Raises BookingMayBeRunning when the
-    request may have been sent and no answer came, or a 5xx reservations itself does not
-    send: the create may still commit.
+    when the request was never sent, and when reservations refused it: no live reservation
+    was or will be made. Raises BookingMayBeRunning when the request may have been sent and
+    no answer came, or a status reservations itself does not send: the create may still
+    commit.
     """
     url = f"{settings.reservations_service_url.rstrip('/')}/"
     body = {
@@ -1140,27 +1193,24 @@ async def _create_reservation(
     }
     try:
         resp = await client.post(url, json=body, headers=headers, timeout=booking_timeout())
-    except PUSH_NOT_SENT_ERRORS as exc:
-        logger.warning(
-            "ai_commit_booking_not_sent",
-            extra={"topology_id": topology_id, "error_class": type(exc).__name__},
-        )
-        raise CommitError(502, BOOKING_NOT_SENT_TEXT) from exc
     except Exception as exc:
-        logger.warning(
-            "ai_commit_booking_no_answer",
-            extra={"topology_id": topology_id, "error_class": type(exc).__name__},
-        )
+        log = {"topology_id": topology_id, "error_class": type(exc).__name__}
+        if outcome_of(exc) is Outcome.NOT_SENT:
+            logger.warning("ai_commit_booking_not_sent", extra=log)
+            raise CommitError(502, BOOKING_NOT_SENT_TEXT) from exc
+        logger.warning("ai_commit_booking_no_answer", extra=log)
         raise _booking_may_be_running(req) from exc
-    if resp.is_success or resp.status_code == 500:
+    outcome = outcome_of(resp, refuses_with=BOOKING_REFUSES_WITH)
+    # A 500 is reservations' own: the create has ended, which `_booked_id` builds on.
+    if outcome is Outcome.DONE or resp.status_code == 500:
         return resp
-    if resp.is_server_error and resp.status_code != 503:
-        logger.warning(
-            "ai_commit_booking_no_answer",
-            extra={"topology_id": topology_id, "status_code": resp.status_code},
-        )
-        raise _booking_may_be_running(req)
-    raise _booking_refusal(resp, req, topology_id)
+    if outcome is Outcome.REFUSED:
+        raise _booking_refusal(resp, req, topology_id)
+    logger.warning(
+        "ai_commit_booking_no_answer",
+        extra={"topology_id": topology_id, "status_code": resp.status_code},
+    )
+    raise _booking_may_be_running(req)
 
 
 def _booking_may_be_running(req: CommitRequest) -> BookingMayBeRunning:
@@ -1188,7 +1238,7 @@ async def _booked_id(
     not known. A reservation that has already ended (cancelled in those moments) holds no
     topology, so it reads as not booked.
     """
-    if resp.is_success:
+    if outcome_of(resp) is Outcome.DONE:
         try:
             return _answered_id(resp)
         except UpstreamBodyUnusable as exc:
@@ -1272,7 +1322,8 @@ async def _push_config(
     The push waits for execution's answer up to `configure_push_timeout()`, and no longer
     than `deadline_at`. One whose request may have reached execution and got no answer, cut
     off by its own timeout, a dropped connection, or the deadline, is `unknown`, never
-    `failed`: execution may still be configuring the device (issue #2042).
+    `failed`: execution may still be configuring the device (issue #2042). So is one whose
+    answer does not say what was done (`outcome_of`, issue #2395).
     """
 
     def result(status: str, error: str) -> DeviceConfigResult:
@@ -1293,15 +1344,21 @@ async def _push_config(
             extra={**log, "deadline_s": settings.ai_commit_config_deadline_s},
         )
         return result("unknown", PUSH_DEADLINE_IN_FLIGHT_TEXT.format(deadline=deadline_text))
-    except PUSH_NOT_SENT_ERRORS as exc:
-        # Issue #1036: the class only, never the URL-bearing text.
-        return result("failed", f"request failed ({type(exc).__name__})")
     except Exception as exc:
+        # Issue #1036: the class only, never the URL-bearing text.
         error_class = type(exc).__name__
+        if outcome_of(exc) is Outcome.NOT_SENT:
+            return result("failed", f"request failed ({error_class})")
         logger.warning("ai_commit_config_push_no_answer", extra={**log, "error_class": error_class})
         return result("unknown", PUSH_NO_ANSWER_TEXT.format(error_class=error_class))
-    if resp.status_code >= 400:
+    outcome = outcome_of(resp, refuses_with=PUSH_REFUSES_WITH)
+    if outcome is Outcome.REFUSED:
         return result("failed", _shown_reason(_refusal_body(resp), resp.status_code, roles))
+    if outcome is Outcome.NOT_KNOWN:
+        logger.warning(
+            "ai_commit_config_push_no_answer", extra={**log, "status_code": resp.status_code}
+        )
+        return result("unknown", PUSH_ANSWER_ERROR_TEXT.format(status=resp.status_code))
     return _push_result(device, resp, roles)
 
 

@@ -71,7 +71,7 @@ to `reservations.md`.
 |---|---|---|---|---|
 | GET | `/status` | anyone, no token | 200 | AI-PROV-5, AI-PROV-6, AI-PROV-7, AI-PROV-8 |
 | POST | `/generate` | any signed-in user | 200 | AI-PROV-2, AI-PROV-22, AI-GEN-1 to AI-GEN-22, AI-UPLOAD-1 to AI-UPLOAD-28, AI-RESOLVE-1 to AI-RESOLVE-16, AI-QUOTA-2 |
-| POST | `/commit` | any signed-in user; upstream services apply their own rules to the caller's JWT | 200 | AI-COMMIT-1 to AI-COMMIT-22 |
+| POST | `/commit` | any signed-in user; upstream services apply their own rules to the caller's JWT | 200 | AI-COMMIT-1 to AI-COMMIT-23 |
 | POST | `/reservations/{id}/assistant` | the reservation's owner (first turn); the conversation's creator on the same reservation (later turns) | 200 | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-TURN-1 to AI-TURN-10, AI-TOOL-1 to AI-TOOL-18, AI-WRITE-1 to AI-WRITE-7 |
 | POST | `/reservations/{id}/assistant/stream` | as above | 200 (`text/event-stream`) | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-TURN-2 to AI-TURN-4, AI-TURN-6 to AI-TURN-8, AI-TURN-10, AI-STREAM-1 to AI-STREAM-7, AI-TOOL-1 to AI-TOOL-18, AI-WRITE-1 to AI-WRITE-7 |
 | POST | `/templates/suggest-identity` | admin or superadmin | 200 | AI-PROV-2, AI-IDENT-1 to AI-IDENT-5, AI-QUOTA-2 |
@@ -1179,7 +1179,7 @@ route `POST /commit` (body `CommitRequest`); the flow in
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_build_canvas_data`, `_select_element_port`, `_natural_port_key`) \
   Pinned by: `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_build_canvas_element_node_shape`, `test_build_canvas_attachment_edge_has_device_as_source_with_chosen_port`, `test_build_canvas_two_attachments_from_one_device_get_distinct_ports`); `services/ai-orchestrator/tests/test_commit.py` (`test_commit_with_element_produces_canvas_with_element_and_attachment`)
 - **AI-COMMIT-6.** The port lookup answers "no ports" on a 404 or another 4xx, and the
-  attachment is then dropped with a warning; a 5xx answers 503
+  attachment is then dropped with a warning; a 5xx or a redirect answers 503
   `Failed to fetch ports for <role>: inventory answered HTTP <status>` and a transport
   error 503 `Failed to fetch ports for <role>`, before any topology is created, naming the
   device by its proposal role, never its id (issue #2152), with no upstream text. A 200
@@ -1202,9 +1202,13 @@ route `POST /commit` (body `CommitRequest`); the flow in
 - **AI-COMMIT-8.** After the checks of AI-COMMIT-22, which write nothing, the order is:
   create the topology (`POST /topologies {name}`), save the
   canvas, validate it, create the reservation (`POST /` with `device_ids`, `topology_id`,
-  `purpose`, `start_time`, `end_time`). A refused topology create is relayed with its
-  status as `Failed to create topology: <detail>`, and there is nothing to roll back. A
-  create that succeeded with a body from which no topology id (a UUID) can be read answers
+  `purpose`, `start_time`, `end_time`). A refused topology create, answered with a 4xx, is
+  relayed with its status as `Failed to create topology: <detail>`, and there is nothing to
+  roll back. One answered with any other status that is not a success, a 503 included, may
+  have stored its topology (cabling commits before it answers, and promises no 5xx that says
+  otherwise; AI-COMMIT-23), so it is a 502 (issue #2430): `Failed to create topology:
+  cabling answered HTTP <status>. Nothing was booked; an empty topology named "<name>" may
+  be left in your topologies.` A create that succeeded with a body from which no topology id (a UUID) can be read answers
   502 `Failed to create topology: cabling's answer could not be read. Nothing was booked;
   an empty topology named "<name>" may be left in your topologies.`: without the id it
   cannot be deleted (issue #2220). `<name>` here and in AI-COMMIT-11 to AI-COMMIT-13 is the
@@ -1215,20 +1219,21 @@ route `POST /commit` (body `CommitRequest`); the flow in
   again.` After any other error of the request: `Failed to create topology: no answer came
   from cabling. Nothing was booked; an empty topology named "<name>" may be left in your
   topologies.` Either way no later step is called, no delete is sent, and one warning
-  `ai_commit_topology_no_answer` logs the exception class. The save is judged by its status;
+  `ai_commit_topology_no_answer` logs the exception class, or the status of an answer that
+  is neither a success nor a refusal. The save is judged by its status;
   its body is not read. \
-  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_create_topology`, `_create_reservation`, `_answered_id`, `TOPOLOGY_ANSWER_UNREADABLE_TEXT`, `TOPOLOGY_NOT_SENT_TEXT`, `TOPOLOGY_NO_ANSWER_TEXT`, `PUSH_NOT_SENT_ERRORS`) \
-  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_happy_path_creates_topology_and_reservation`, `test_commit_surfaces_topology_create_failure_without_rollback`); `services/ai-orchestrator/tests/test_commit_peer_answers.py` (`test_a_topology_answer_it_cannot_read_is_a_502_that_says_what_may_be_left`, `test_a_save_is_judged_by_its_status_alone`); `services/ai-orchestrator/tests/test_commit_unknown_outcome.py` (`test_a_topology_create_with_no_answer_is_a_worded_502`)
+  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_create_topology`, `_create_reservation`, `_answered_id`, `TOPOLOGY_ANSWER_UNREADABLE_TEXT`, `TOPOLOGY_NOT_SENT_TEXT`, `TOPOLOGY_NO_ANSWER_TEXT`, `TOPOLOGY_ANSWER_ERROR_TEXT`, `PUSH_NOT_SENT_ERRORS`) \
+  Pinned by: `services/ai-orchestrator/tests/test_commit_lost_answers.py` (`test_a_topology_create_answered_with_no_refusal_says_what_may_be_left`, `test_a_topology_that_may_exist_is_always_named`); `services/ai-orchestrator/tests/test_commit.py` (`test_commit_happy_path_creates_topology_and_reservation`, `test_commit_surfaces_topology_create_failure_without_rollback`); `services/ai-orchestrator/tests/test_commit_peer_answers.py` (`test_a_topology_answer_it_cannot_read_is_a_502_that_says_what_may_be_left`, `test_a_save_is_judged_by_its_status_alone`); `services/ai-orchestrator/tests/test_commit_unknown_outcome.py` (`test_a_topology_create_with_no_answer_is_a_worded_502`)
 - **AI-COMMIT-9.** The wireability check calls cabling's user-facing
-  `POST /topologies/{id}/validate` and fails closed: a transport error, a 5xx, or an
-  answer below 400 whose body is not JSON or is nested too deep to read, has no boolean
+  `POST /topologies/{id}/validate` and fails closed: a transport error, a 5xx, a redirect,
+  or a success whose body is not JSON or is nested too deep to read, has no boolean
   `valid`, or has a `valid: false` whose `invalid_edges` is not a list of objects each with a text `edge_id`, a text
   `reason` with no UUID in it, and device ids that are text or absent, answers 503
   (`Failed to validate topology wireability: ...` naming which, with the status for a 5xx
-  and `cabling unreachable` for a transport error, never upstream text); another 4xx is
+  or a redirect and `cabling unreachable` for a transport error, never upstream text); another 4xx is
   relayed; only `valid: true` proceeds. What validate checks is `topology.md`. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_validate_topology_wireable`, `_invalid_lines`, `VALIDATE_UNREADABLE_TEXTS`) \
-  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_validate_5xx_fails_closed_with_503`, `test_commit_validate_transport_failure_fails_closed_with_503`); `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_commit_validate_non_json_200_body_fails_closed_with_503`, `test_commit_validate_body_missing_valid_key_fails_closed_with_503`); `services/ai-orchestrator/tests/test_commit_peer_answers.py` (`test_a_wiring_check_it_cannot_read_is_a_503_and_books_nothing`, `test_a_redirect_of_the_wiring_check_is_an_answer_it_cannot_read`)
+  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_validate_5xx_fails_closed_with_503`, `test_commit_validate_transport_failure_fails_closed_with_503`); `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_commit_validate_non_json_200_body_fails_closed_with_503`, `test_commit_validate_body_missing_valid_key_fails_closed_with_503`); `services/ai-orchestrator/tests/test_commit_peer_answers.py` (`test_a_wiring_check_it_cannot_read_is_a_503_and_books_nothing`, `test_a_redirect_of_the_wiring_check_is_no_answer_to_it`)
 - **AI-COMMIT-10.** `valid: false` answers 422
   `{"error": "topology_unwireable", "invalid_edges": [{edge_id, source_role, target_role, reason}], "message"}`,
   naming devices by proposal role (an id outside the proposal and a missing one are
@@ -1239,10 +1244,10 @@ route `POST /commit` (body `CommitRequest`); the flow in
   Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_rejects_unwireable_topology_with_structured_detail`, `test_commit_names_an_unwireable_line_of_a_device_sent_in_upper_case`)
 - **AI-COMMIT-11.** When the canvas save or the check fails, or the reservation create is
   refused, the new topology's delete is sent and the failure re-raised, with the statement
-  of AI-COMMIT-13 when that delete did not succeed. A create is refused by any
-  status that is not a success, except a 5xx other than 503: reservations answers 503 for a
-  booking it could not make, a 500 is judged below, and any other 5xx is AI-COMMIT-12's
-  booking with no answer. A refused reservation is relayed with
+  of AI-COMMIT-13 when that delete did not succeed. A create is refused by a 4xx or a 503,
+  which reservations answers for a booking it could not make (AI-COMMIT-23); a 500 is judged
+  below, and any other status that is not a success is AI-COMMIT-12's booking with no
+  answer. A refused reservation is relayed with
   reservations' status as `Failed to create reservation: <detail>`. A window-conflict 409
   (RES-CONFLICT-6) whose `conflicts` is a non-empty list of entries that each have a
   string `device_id` that is a UUID naming one of the commit's own devices (the two are
@@ -1267,8 +1272,8 @@ route `POST /commit` (body `CommitRequest`); the flow in
   `unreachable_edges` value but null, with no device missing as above, is answered
   `Failed to create reservation: one or more proposed connections cannot be wired with
   the current cabling`, and logged as AI-COMMIT-21 logs a refusal it cannot read. Every
-  `<detail>` here is shown as AI-COMMIT-21 says. A redirect to the save or a create, which
-  no service answers, made nothing and is a refusal with status 502. \
+  `<detail>` here is shown as AI-COMMIT-21 says. A save answered with a redirect, which no
+  service sends, is answered with status 502. \
   Once a reservation id (a UUID) is read from the answer of a create that succeeded,
   nothing is rolled back. When a create answered with a 2xx and no reservation id can be
   read from its body, or with a 500, which the create may have failed with after it booked
@@ -1300,8 +1305,8 @@ route `POST /commit` (body `CommitRequest`); the flow in
   made with it (issue #2260). A booking whose devices could not be reserved in inventory
   stays in the list as `FAILED`, holds nothing, and does not keep the topology (TOPO-DEL-2). A reservation create whose request may have been sent and got no answer
   (a timeout, a dropped connection, any exception of the request that is not in
-  `PUSH_NOT_SENT_ERRORS`), or that got a 5xx reservations does not send (any but 500 and
-  503), may still be running, and cabling's delete guard cannot see a reservation that is
+  `PUSH_NOT_SENT_ERRORS`), or that got a status reservations does not send (a 5xx other
+  than 500 and 503, or a redirect), may still be running, and cabling's delete guard cannot see a reservation that is
   not committed yet. The commit sends no delete and answers 502 `The reservation may have
   been booked: no clear answer came from reservations, and the booking may still be running.
   The topology "<name>" was kept. Wait a minute, then look on the Reservations page before you commit
@@ -1393,11 +1398,16 @@ route `POST /commit` (body `CommitRequest`); the flow in
   connection included, records `unknown` with `no answer from execution
   (<ExceptionClass>); the configure may still be running or may have finished` and no
   run id, since execution may have received the request and its run record holds the
-  outcome. A 4xx or 5xx records `failed` with its reason as AI-COMMIT-21 shows it, which for
+  outcome. A 4xx, or the 503 execution answers before anything is run (CFG-EXEC-5 in
+  `device-configuration.md`), records `failed` with its reason as AI-COMMIT-21 shows it, which for
   a 409 `driver_cannot_configure`, `device_has_no_driver`, or `device_configure_in_progress`
-  (another configuration is running on the device, CFG-EXEC-22) is its structured `message`. \
-  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_apply_configs`, `configure_push_timeout`, `CONFIGURE_PUSH_MARGIN_SECONDS`, `PUSH_NOT_SENT_ERRORS`, `PUSH_NO_ANSWER_TEXT`, `_refusal_body`, `_shown_reason`); `services/ai-orchestrator/app/config.py` (`Settings`); `docker-compose.yml` (`EXECUTION_TIMEOUT_SECONDS`) \
-  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_apply_configs_records_failure_without_rollback`); `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_apply_configs_records_request_exception_as_failed`, `test_apply_configs_non_success_status_marks_failed`, `test_apply_configs_driver_cannot_configure_reports_plain_message`, `test_apply_configs_device_has_no_driver_reports_plain_message`, `test_apply_configs_other_409_falls_back_to_generic_detail`); `services/ai-orchestrator/tests/test_commit_config_push_bounds.py` (`test_the_margin_is_thirty_seconds_and_the_deadline_three_hundred`, `test_the_push_waits_executions_configure_bound_plus_the_margin`, `test_each_push_is_sent_with_the_configure_timeout`, `test_a_configure_answered_after_fifteen_seconds_scaled_is_its_real_outcome`, `test_a_configure_past_the_push_timeout_is_unknown_never_failed`, `test_a_push_that_may_have_reached_execution_is_unknown`, `test_a_push_that_never_reached_execution_is_failed`); `tests/unit/test_execution_timeout_parity.py` (`test_every_service_defaults_the_configure_bound_alike`, `test_every_service_reads_the_same_variable_with_the_same_compose_default`); `tests/integration/test_execution_configure_gate.py` (`test_ai_commit_apply_configs_refuses_l3_device_via_execution_gate`); `services/ai-orchestrator/tests/test_commit_peer_answers.py` (`test_a_refused_push_it_cannot_read_is_a_failed_result`)
+  (another configuration is running on the device, CFG-EXEC-22) is its structured `message`.
+  Any other status that is not a success does not say that nothing was done (AI-COMMIT-23):
+  it records `unknown` with `not confirmed: execution answered HTTP <status>, and the
+  configure may have been applied; check the device` and no run id, and one warning
+  `ai_commit_config_push_no_answer` logs the device id and the status (issue #2395). \
+  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_apply_configs`, `_push_config`, `configure_push_timeout`, `CONFIGURE_PUSH_MARGIN_SECONDS`, `PUSH_NOT_SENT_ERRORS`, `PUSH_REFUSES_WITH`, `PUSH_NO_ANSWER_TEXT`, `PUSH_ANSWER_ERROR_TEXT`, `_refusal_body`, `_shown_reason`); `services/ai-orchestrator/app/config.py` (`Settings`); `docker-compose.yml` (`EXECUTION_TIMEOUT_SECONDS`) \
+  Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_apply_configs_records_failure_without_rollback`); `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_apply_configs_records_request_exception_as_failed`, `test_apply_configs_non_success_status_marks_failed`, `test_apply_configs_driver_cannot_configure_reports_plain_message`, `test_apply_configs_device_has_no_driver_reports_plain_message`, `test_apply_configs_other_409_falls_back_to_generic_detail`); `services/ai-orchestrator/tests/test_commit_config_push_bounds.py` (`test_the_margin_is_thirty_seconds_and_the_deadline_three_hundred`, `test_the_push_waits_executions_configure_bound_plus_the_margin`, `test_each_push_is_sent_with_the_configure_timeout`, `test_a_configure_answered_after_fifteen_seconds_scaled_is_its_real_outcome`, `test_a_configure_past_the_push_timeout_is_unknown_never_failed`, `test_a_push_that_may_have_reached_execution_is_unknown`, `test_a_push_that_never_reached_execution_is_failed`); `tests/unit/test_execution_timeout_parity.py` (`test_every_service_defaults_the_configure_bound_alike`, `test_every_service_reads_the_same_variable_with_the_same_compose_default`); `tests/integration/test_execution_configure_gate.py` (`test_ai_commit_apply_configs_refuses_l3_device_via_execution_gate`); `services/ai-orchestrator/tests/test_commit_peer_answers.py` (`test_a_refused_push_it_cannot_read_is_a_failed_result`); `services/ai-orchestrator/tests/test_commit_lost_answers.py` (`test_a_push_answered_with_no_refusal_is_not_called_failed`, `test_a_push_execution_could_not_start_is_failed_with_its_sentence`, `test_the_commits_own_line_counts_such_a_push_as_unknown`)
 - **AI-COMMIT-17.** A 2xx push counts as `success` only when its body's `status` is
   `SUCCESS`; another status counts as `failed`, with the run's `error` shown as
   AI-COMMIT-21 shows a sentence. A body that is not a JSON object, or one whose `status` is
@@ -1431,9 +1441,9 @@ route `POST /commit` (body `CommitRequest`); the flow in
   start one warning is logged when `AI_COMMIT_CONFIG_DEADLINE_S` is below
   `EXECUTION_TIMEOUT_SECONDS` plus 30 (one configure that uses its whole bound is then
   cut off at the deadline); the value is used as set. \
-  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_apply_configs`, `PUSH_DEADLINE_IN_FLIGHT_TEXT`, `PUSH_DEADLINE_NOT_REACHED_TEXT`); `services/ai-orchestrator/app/config.py` (`Settings`, `warn_if_deadlines_below_their_request_bounds`) \
+  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_apply_configs`, `_push_config`, `PUSH_DEADLINE_IN_FLIGHT_TEXT`, `PUSH_DEADLINE_NOT_REACHED_TEXT`); `services/ai-orchestrator/app/config.py` (`Settings`, `warn_if_deadlines_below_their_request_bounds`) \
   Pinned by: `services/ai-orchestrator/tests/test_commit_config_push_bounds.py` (`test_the_pushes_end_together_at_the_deadline`, `test_the_deadline_texts_name_the_default_in_whole_seconds`, `test_pushes_inside_the_deadline_are_unchanged`, `test_commit_answers_each_devices_known_outcome_within_the_deadline`, `test_the_devices_the_deadline_left_unattempted_are_logged_by_id_and_count`, `test_nothing_is_logged_as_unattempted_when_every_push_was_tried`); `services/ai-orchestrator/tests/test_config.py` (`test_a_commit_deadline_below_one_push_is_warned_of_once`, `test_the_commit_floor_follows_the_execution_timeout`)
-- **AI-COMMIT-21.** The text the commit relays from another service's 4xx or 5xx (the
+- **AI-COMMIT-21.** The text the commit relays from another service's refusal (the
   topology create, save, and validate, the reservation create, a configuration push, the
   device read of AI-COMMIT-22) is a
   sentence (issue #2224): a `detail` that is text, as it came; a validation list, as
@@ -1456,7 +1466,7 @@ route `POST /commit` (body `CommitRequest`); the flow in
   any other, the last three then `...`. Ids stay in the answer as
   data: `device_id` in a window conflict and in `config_results`, and the `edge_id` of
   AI-COMMIT-10. \
-  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_shown_reason`, `_refusal_body`, `_unreadable_refusal`, `_shown_text`, `_roles_by_device_id`, `REASON_NOT_SHOWN_TEXT`, `_refused`, `_create_topology`, `_update_topology_canvas`, `_validate_topology_wireable`, `_booking_refusal`, `_require_devices`, `_apply_configs`, `_push_result`); `services/ai-orchestrator/app/services/refusal_text.py` (`refusal_sentence`, `bounded`, `LIST_MAX_ITEMS`, `LIST_MAX_LENGTH`, `SENTENCE_MAX_LENGTH`) \
+  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_shown_reason`, `_refusal_body`, `_unreadable_refusal`, `_shown_text`, `_roles_by_device_id`, `REASON_NOT_SHOWN_TEXT`, `_refused`, `_create_topology`, `_update_topology_canvas`, `_validate_topology_wireable`, `_booking_refusal`, `_require_devices`, `_push_config`, `_push_result`); `services/ai-orchestrator/app/services/refusal_text.py` (`refusal_sentence`, `bounded`, `LIST_MAX_ITEMS`, `LIST_MAX_LENGTH`, `SENTENCE_MAX_LENGTH`) \
   Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_a_refused_booking_never_shows_an_id`, `test_a_refused_topology_step_never_shows_an_id`, `test_a_refused_config_push_never_shows_an_id`, `test_commit_relays_a_window_conflict_as_its_structured_list`, `test_commit_keeps_the_text_relay_for_a_409_it_cannot_read`); `services/ai-orchestrator/tests/test_commit_refusal_text.py` (`test_a_refusal_is_relayed_as_a_sentence`, `test_a_detail_of_no_known_form_is_fixed_words`, `test_a_proxys_page_reaches_neither_the_person_nor_the_log`, `test_a_relayed_text_has_a_length_limit`, `test_an_id_is_named_or_withheld_before_the_text_is_cut`, `test_the_id_rule_holds_for_a_validation_list_and_a_message`); `services/ai-orchestrator/tests/test_commit_peer_answers.py` (`test_a_refusal_it_cannot_read_keeps_its_status`)
 - **AI-COMMIT-22.** A commit's configurations are judged last before its first write, after
   every other check the commit makes before that write. In order: the window
@@ -1469,10 +1479,10 @@ route `POST /commit` (body `CommitRequest`); the flow in
   refused with the status and text the booking gives for it, 422 `Failed to create
   reservation: <roles> not found in inventory`. A transport error, or any other exception
   of the request, answers 503 `Failed to
-  fetch devices`, a 5xx 503 `Failed to fetch devices: inventory answered HTTP <status>`, a
+  fetch devices`, a 5xx or a redirect 503 `Failed to fetch devices: inventory answered HTTP <status>`, a
   200 whose body is not an object holding a list `items`, or an item of it without a UUID
-  `id`, 503 `Failed to fetch devices: inventory's answer could not be read`, and any other
-  refusal is relayed as `Failed to fetch devices: <reason>` (AI-COMMIT-21); each is one
+  `id`, 503 `Failed to fetch devices: inventory's answer could not be read`, and a
+  4xx is relayed as `Failed to fetch devices: <reason>` (AI-COMMIT-21); each is one
   warning `ai_commit_devices_fetch_failed` with the device count and the status, the
   error's class, or a fixed reason code. A commit that carries no configuration (none, or
   an empty one) makes no such read, and the booking alone judges its devices. The `manage`
@@ -1480,6 +1490,24 @@ route `POST /commit` (body `CommitRequest`); the flow in
   push leaves the commit standing (AI-COMMIT-16). \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_require_devices`, `_not_found_in_inventory`); `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_devices_batch`) \
   Pinned by: `services/ai-orchestrator/tests/test_commit_judgment.py` (`test_a_window_the_booking_refuses_is_refused_with_nothing_judged`, `test_a_connection_type_with_no_schema_is_refused_before_any_config_is_judged`, `test_a_device_inventory_does_not_answer_is_refused_with_nothing_judged`, `test_the_commits_own_refusal_of_a_missing_device_is_the_bookings`, `test_a_device_read_that_gives_no_answer_ends_the_commit`, `test_a_port_read_that_fails_ends_the_commit_with_nothing_judged`, `test_a_canvas_too_large_to_save_is_refused_with_nothing_judged`, `test_each_config_is_judged_before_the_first_write_and_the_first_refusal_answers`, `test_a_commit_with_no_configuration_reads_no_device_and_judges_nothing`, `test_the_devices_are_read_once_with_the_callers_token_whatever_the_spelling`); `services/ai-orchestrator/tests/test_commit_unknown_outcome.py` (`test_a_device_read_with_no_answer_is_a_worded_503`, `test_a_commit_cancelled_before_it_books_sends_nothing_more`, `test_no_step_with_no_answer_leaves_the_route_as_a_500`)
+
+- **AI-COMMIT-23.** One function, `outcome_of`, says what the end of each request of the
+  commit means, from its answer's status or from the error that came in place of an answer
+  (issues #2395 and #2430). There are four outcomes. A 2xx is done, though a caller that
+  needs the body and cannot read it does not know what was done. A 4xx is a refusal: nothing
+  was done. An error of `PUSH_NOT_SENT_ERRORS` is a request that was never sent. Any other
+  error, a 5xx, and a redirect are an outcome that is not known, which is neither a failure
+  nor a success. One service's 5xx is a refusal where that service promises it: a 503 of
+  the reservation create (`BOOKING_REFUSES_WITH`, AI-COMMIT-11) and of a configuration push
+  (`PUSH_REFUSES_WITH`, CFG-EXEC-5 in `device-configuration.md`). Cabling promises none for
+  the topology create. A push that passed its deadline is judged where the deadline is
+  (AI-COMMIT-20). No other function of `committer.py` judges a status class, compares a
+  status by order, or names the errors that mean not sent; a scan of the module fails on one
+  that does. It does not see a judgment made by equality with one status, such as the
+  booking's 500 (AI-COMMIT-11) and the delete's 204 (AI-COMMIT-13), one made through another
+  name, or one in another module (`tools.py` has its own for a write tool, AI-WRITE-5). \
+  Enforced in: `services/ai-orchestrator/app/services/committer.py` (`outcome_of`, `Outcome`, `BOOKING_REFUSES_WITH`, `PUSH_REFUSES_WITH`, `PUSH_NOT_SENT_ERRORS`) \
+  Pinned by: `services/ai-orchestrator/tests/test_commit_lost_answers.py` (`test_only_a_4xx_is_a_refusal_of_its_own`, `test_a_server_error_is_a_refusal_only_where_that_service_promises_it`, `test_an_error_after_the_request_may_have_left_is_not_known`, `test_an_error_before_the_request_left_is_not_sent`, `test_a_refusal_is_told_as_one_with_its_status_and_sentence`, `test_a_booking_answered_with_no_refusal_is_never_told_as_one`, `test_a_read_answered_with_no_refusal_is_a_503_that_names_the_status`, `test_a_save_answered_with_no_success_is_undone`, `test_a_request_with_no_answer_is_failed_only_when_it_never_left`, `test_a_success_in_the_wrong_shape_is_neither_a_success_nor_a_failure`, `test_a_rollback_with_any_end_but_its_success_names_the_topology`, `test_no_other_function_of_the_committer_judges_a_status`, `test_the_scan_finds_a_second_judgment`, `test_the_scan_leaves_an_honest_place_alone`)
 
 **Out of scope.** The reservation's own create rules, including the second topology
 validation reservations runs (`reservations.md`, RES-TOPO-3). The configure gate's rule
@@ -2718,8 +2746,8 @@ log extras is `operations-and-observability.md`.
   inventory summary and seed-read 503s are fixed text (AI-GEN-2, AI-CONV-3), the commit's
   port-lookup and validate 503s and its 502s name a status or an exception class or say an
   answer could not be read or did not come (AI-COMMIT-8, AI-COMMIT-11, AI-COMMIT-12), a config
-  push records `request failed (<ExceptionClass>)` or `no answer from execution
-  (<ExceptionClass>); ...`, an upload's PDF or archive parse error
+  push records `request failed (<ExceptionClass>)`, `no answer from execution
+  (<ExceptionClass>); ...`, or `not confirmed: execution answered HTTP <status>, ...`, an upload's PDF or archive parse error
   names the class, and a failed tool call's result (which reaches the model and
   `tool_calls[].error`) is `upstream service answered HTTP <status>`,
   `upstream service unreachable (<ExceptionClass>)`, the fixed sentence of AI-TOOL-18, or
@@ -3024,7 +3052,7 @@ plain sentences.
   | a 502 with a sentence in its `detail`: the service's own | the sentence as it is, since it says itself what failed, was booked, or may be | yes |
   | a 5xx other than 503 with no sentence: a gateway's own 502 or 504, or a 500 the service did not write | the outcome is not known | yes |
   | a 4xx or a 503 | `Commit failed: <detail>`, or `Commit failed` with no sentence | when the detail holds AI-COMMIT-13's statement |
-  | another 5xx with a sentence: a refusal relayed with its status (AI-COMMIT-8, AI-COMMIT-11) | `Commit failed: <detail>` | when the detail holds AI-COMMIT-13's statement |
+  | another 5xx with a sentence: a save relayed with its status (AI-COMMIT-11) | `Commit failed: <detail>` | when the detail holds AI-COMMIT-13's statement |
   | any other status (1xx, 3xx) | the outcome is not known | yes |
 
   The outcome is not known reads `No usable answer came back, so the topology and the
@@ -3155,8 +3183,9 @@ stream opens are `error` frames, listed at the end.
 | 502 | `Failed to create topology: cabling's answer could not be read. ...` | the commit's topology create succeeded with a body that holds no readable id | AI-COMMIT-8 |
 | 502 | `Failed to create topology: cabling could not be reached. ...` | the commit's topology create was never sent | AI-COMMIT-8 |
 | 502 | `Failed to create topology: no answer came from cabling. ...` | it may have been sent and got no answer | AI-COMMIT-8 |
+| 502 | `Failed to create topology: cabling answered HTTP <status>. ...` | a 5xx or a redirect, which does not say whether the topology was stored | AI-COMMIT-8 |
 | 502 | `Failed to create reservation: reservations could not be reached. ...` | the commit's reservation create was never sent; the topology was deleted, or the answer says that it may be left | AI-COMMIT-12, AI-COMMIT-13 |
-| 502 | `The reservation may have been booked: no clear answer came from reservations, ...` | it may have been sent and got no answer, or a 5xx other than 500 and 503; the topology was kept | AI-COMMIT-12 |
+| 502 | `The reservation may have been booked: no clear answer came from reservations, ...` | it may have been sent and got no answer, a 5xx other than 500 and 503, or a redirect; the topology was kept | AI-COMMIT-12 |
 | 502 | `The reservation was booked, but reservations' answer could not be read. ...` | the commit's reservation create answered 2xx with a body that holds no readable id, and cabling refused the topology's delete because a reservation holds it; both stand | AI-COMMIT-11 |
 | 502 | `Failed to create reservation: reservations' answer could not be read. ...` | the same, and the topology was deleted: nothing was booked | AI-COMMIT-11 |
 | 502 | `The reservation may have been booked: reservations' answer could not be read, ...` | the same, and the delete gave no answer or another one: not known | AI-COMMIT-11 |
@@ -3183,7 +3212,7 @@ stream opens are `error` frames, listed at the end.
 Successes that report a failure inside: an assistant turn whose later step failed after a
 write landed, or may have landed, answers 200 with `incomplete` set (AI-TURN-6); a commit whose config push
 failed answers 200 with `failed` entries in `config_results`, and one whose push got no
-answer, or one that could not be read, or was not reached by the deadline with `unknown` or
+answer, or one that could not be read or does not say what was done, or was not reached by the deadline with `unknown` or
 `skipped` entries carrying an `error` (AI-COMMIT-16, AI-COMMIT-17, AI-COMMIT-20); a write tool
 whose 2xx could not be read is a successful call with `answer_unreadable` (AI-WRITE-5); a tool refusal
 is an `is_error` tool result, not an HTTP error (AI-TOOL-2).
