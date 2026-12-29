@@ -1823,8 +1823,10 @@ def _p95_budgets_quitting(environment, **kwargs):
 # classes above never run against an OIDC-mode stack.
 #
 # What a run asserts: every request answers exactly what the chain expects
-# (any other status, a 5xx included, is a locust failure, and any failure or
-# task exception makes locust exit 1), and the flow table stays bounded. Rows
+# (any other status, a 5xx included, is a locust failure, as is no answer within
+# OIDC_ANSWER_SECONDS, and any failure or task exception makes locust exit 1; a
+# request the time limit stops before that is not judged), and the flow table stays
+# bounded. Rows
 # are pruned only once they expired more than an hour ago (PRUNE_AFTER in
 # services/auth/app/services/oidc_flow_service.py), so a short run cannot wait
 # for its own rows to qualify; instead, after one sequential warm-up sign-in
@@ -1849,6 +1851,9 @@ OIDC_TEST_PORT = int(os.getenv(OIDC_TEST_PORT_ENV, "5556"))
 OIDC_ISSUER = "http://oidc-test:5556/dex"
 OIDC_PASSWORD = "oidc-test-password"
 OIDC_LOAD_USERS = ("alice@oidc.example.com", "carol@oidc.example.com")
+# A request the time limit stops is reported by nobody, so without a bound of its own
+# a begin that hangs would end the run as one merely out. Gate runs answer in under 1 s.
+OIDC_ANSWER_SECONDS = 10
 EXPIRED_FLOW_ROWS = 1000
 EXPIRED_STATE_PREFIX = "oidc-load-expired-"
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1901,6 +1906,7 @@ def _expect(client, method, url, name, statuses, check=None, **kwargs):
         catch_response=True,
         allow_redirects=False,
         verify=False,
+        timeout=OIDC_ANSWER_SECONDS,
         **kwargs,
     ) as resp:
         if resp.status_code not in statuses:

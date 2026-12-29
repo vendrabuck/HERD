@@ -52,8 +52,10 @@ _CHILD = textwrap.dedent(
         def __init__(self, begin):
             self.begin = begin
         def request(self, method, url, **kwargs):
+            timeouts.append(kwargs.get("timeout"))
             return self.begin() if url.endswith("/oidc/login") else gevent.sleep(60)
 
+    timeouts = []
     ISSUER = locustfile.OIDC_ISSUER + "/auth?redirect_uri=https%3A%2F%2Fherd%2Fcallback"
 
     def stopped(begin):
@@ -87,6 +89,7 @@ _CHILD = textwrap.dedent(
         "before_the_answer": stopped(lambda: gevent.sleep(60)),
         "after_the_answer": stopped(lambda: Answer(302, ISSUER)),
         "refused": stopped(lambda: Answer(302, "/login?sso_error=unavailable")),
+        "timeouts": timeouts,
     }))
     """
 )
@@ -170,3 +173,9 @@ def test_a_begin_is_counted_sent_before_its_request_and_answered_after_it(answer
 
 def test_a_begin_answered_without_the_issuer_is_sent_and_not_answered(answers):
     assert answers["refused"] == [1, 0]
+
+
+def test_a_request_with_no_answer_is_given_up_well_before_the_run_ends(answers):
+    # Without a bound, a begin that hangs after its commit ends the run unreported,
+    # and its row passes as that of a begin merely out.
+    assert answers["timeouts"] == [10] * 4
