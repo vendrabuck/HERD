@@ -431,26 +431,6 @@ async def test_nil_allocation_build_retry_reresolves_and_joins_real_vlan():
     assert out["vlan"] == va.vlan_id
 
 
-async def test_nil_allocation_build_retry_resolution_failure_makes_no_driver_call():
-    """When re-resolution fails again, the row is NOT driven: it re-parks FAILED with the
-    no-allocation reason and reports still_failed, with zero driver calls for it."""
-    rid = await _seed_l2_failed("0/0/1", "ACTIVE", uuid.UUID(int=0), attempts=2)
-    execute_fn, calls = _vlan_recorder()
-    with _patches(execute_fn) as up:
-        # Force re-resolution to yield no allocation for the switch.
-        with patch(
-            "app.services.l2_join_numbers.resolve_add_allocations",
-            new=AsyncMock(return_value={}),
-        ):
-            result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)
-
-    assert calls == [], "no driver call when the allocation cannot be resolved"
-    row = await _l2_row(rid)
-    assert row.status == "FAILED"
-    assert row.attempts > 2, "attempts accumulate on the re-park"
-    assert result["results"][0]["outcome"] == "still_failed"
-
-
 async def test_nil_allocation_build_retry_fabric_outage_fails_closed():
     """Issue #1003, decision d, on the retry channel: when cabling cannot answer the
     fabric lookup during re-resolution, nothing is allocated and nothing is driven.

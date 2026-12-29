@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import logging
 import uuid
+from dataclasses import dataclass
 
 from sqlalchemy import select
 
 from app.models.l2_port_assignment import L2PortAssignment
 from app.services import l2_membership_service, vlan_service
-from app.services.vlan_service import ALLOCATION_REFUSALS, FabricResolver
+from app.services.vlan_service import FabricResolver
 from app.services.wiring_claim import WiringRowClaims, write_guard
 
 logger = logging.getLogger(__name__)
@@ -19,15 +20,26 @@ logger = logging.getLogger(__name__)
 ALLOCATION_REFUSED_ACTION = "wiring_retry_allocation_refused"
 
 
+@dataclass(frozen=True)
+class JoinNumbers:
+    """What a reservation's joins of one pass were assigned. Every switch asked for is in
+    exactly one of the two."""
+
+    # The allocation each switch's joins are driven on: (vlan_assignment_id, vlan_id).
+    allocations: dict[str, tuple[uuid.UUID, int]]
+    # The fixed reason recorded on the joins of a switch whose component assigns none.
+    refused: dict[str, str]
+
+
 async def resolve_add_allocations(
     reservation_id: str,
     add_switch_ports: set[tuple[str, str]],
     get_db_session,
-    resolver=None,
+    resolver: FabricResolver | None = None,
     *,
-    refused: dict[str, str] | None = None,
-) -> dict[str, tuple[uuid.UUID, int]]:
-    """Resolve (vlan_assignment_id, vlan_id) per switch for the components gaining a member.
+    recorded: tuple[type[Exception], ...],
+) -> JoinNumbers:
+    """Resolve the allocation of each switch gaining a member, one per component.
 
     Groups the switches that have at least one ADD by their CURRENT fabric id (the
     connected-component key cabling computes on the current graph) and resolves one
@@ -46,35 +58,27 @@ async def resolve_add_allocations(
     TransientUpstreamError, which NAKs the reconcile, leaves the retry tick's rows
     FAILED, and answers 503 on the manual retry. Nothing is allocated.
 
-    A component that is assigned no number (vlan_service.ALLOCATION_REFUSALS) raises too
-    when `refused` is None, the reconcile: its event is dead-lettered (WIRE-VLAN-3) or
-    redelivered. The retry passes a dict (issue #2190): each switch of such a component
-    is added to it with the refusal's fixed row reason and is absent from the answer, and
-    the reservation's other components are still resolved.
+    `recorded` names the refusals (of vlan_service.ALLOCATION_REFUSALS) this pass records
+    on the joins that needed the number: each switch of such a component is then in
+    `refused`, and the other components are still resolved. Any other refusal is raised.
     """
     resolver = resolver if resolver is not None else FabricResolver()
-    switch_ids = sorted({sid for sid, _port in add_switch_ports})
-    switch_fabric: dict[str, uuid.UUID] = {}
-    for sid in switch_ids:
-        switch_fabric[sid] = await resolver.fabric_of(sid)
+    components: dict[uuid.UUID, list[str]] = {}
+    for sid in sorted({sid for sid, _port in add_switch_ports}):
+        components.setdefault(await resolver.fabric_of(sid), []).append(sid)
 
-    fabric_switches: dict[uuid.UUID, list[str]] = {}
-    for sid, fid in switch_fabric.items():
-        fabric_switches.setdefault(fid, []).append(sid)
-
-    fabric_alloc: dict[uuid.UUID, tuple[uuid.UUID, int]] = {}
+    numbers = JoinNumbers({}, {})
     async with get_db_session() as db:
-        for fid, sids in fabric_switches.items():
+        for fid, sids in components.items():
             try:
-                fabric_alloc[fid] = await vlan_service.find_or_assign_allocation(
+                allocation = await vlan_service.find_or_assign_allocation(
                     db, reservation_id, fid, sids, resolver
                 )
-            except ALLOCATION_REFUSALS as exc:
-                if refused is None:
-                    raise
-                refused.update(dict.fromkeys(sids, exc.row_reason))
-
-    return {sid: fabric_alloc[fid] for sid, fid in switch_fabric.items() if fid in fabric_alloc}
+            except recorded as exc:
+                numbers.refused.update(dict.fromkeys(sids, exc.row_reason))
+            else:
+                numbers.allocations.update(dict.fromkeys(sids, allocation))
+    return numbers
 
 
 async def record_refused_join(

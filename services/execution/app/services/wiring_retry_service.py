@@ -160,15 +160,13 @@ from app.services.l2_membership_service import (
     park_stale_l2_build,
     supersede_l2_release_if_reclaimed,
 )
-from app.services.nats_consumer import (
-    NON_RETRYABLE_REASON_PREFIXES,
-    WIRING_UNRESOLVABLE_REASON,
-)
+from app.services.nats_consumer import NON_RETRYABLE_REASON_PREFIXES
 from app.services.route_service import (
     due_failed_route_rows,
     failed_route_assignments_for_reservation,
     park_stale_route_build,
 )
+from app.services.vlan_service import ALLOCATION_REFUSALS
 from app.services.wiring.upstream import (
     StoredConfigRefused,
     TransientUpstreamError,
@@ -349,7 +347,7 @@ def is_redrivable_pinned_release(row, layer: str) -> bool:
     a refused read, which the text cannot tell apart, and stays excluded too), a hop
     that does not resolve or a hop set that is not a simple chain (L1 rows keyed on raw
     hop endpoints, not on a switch's port pair, so a disconnect would drive a guessed
-    pairing), and an L2 row with no VLAN allocation for its fabric. A
+    pairing), and an L2 row an earlier release left with no VLAN allocation for its fabric. A
     build row (intended ACTIVE) is never re-driven, pinned or not: the re-drive only
     removes. `layer` is "l1", "l2", or "l3"; the L3 switch is the row's `device_id`.
     """
@@ -866,8 +864,8 @@ async def _reattempt_l2_rows(
     `upstream_skips` set (the tick), a TransientUpstreamError from one reservation's
     allocation re-resolution (the fail-closed fabric lookup) or from its apply (a switch
     or template read) stops only that reservation. A re-resolution failure skips the
-    reservation's apply altogether, so none of its rows is re-parked with the
-    no-allocation reason or driven this tick; the other reservations are applied. With
+    reservation's apply altogether, so none of its rows is written or driven this tick;
+    the other reservations are applied. With
     `upstream_skips` None (the manual channel) the error propagates (503).
 
     The reservation-wide allocation check (issue #1497, WIRE-VLAN-4,
@@ -909,7 +907,6 @@ async def _reattempt_l2_rows(
     from app.models.vlan_assignment import VlanAssignment
     from app.services.l2_membership_service import (
         pending_joins_beside_an_active_row,
-        record_l2_failed,
         release_l2_membership,
         settle_pending_join_beside_an_active_row,
     )
@@ -1066,26 +1063,23 @@ async def _reattempt_l2_rows(
             resolve_targets.setdefault(str(row.reservation_id), set()).add(
                 (str(row.switch_device_id), row.port)
             )
-    resolved: dict[str, dict[str, tuple[uuid.UUID, int]]] = {}
-    # Issue #2190: reservation to {switch: the fixed reason it is assigned no number}.
-    refused: dict[str, dict[str, str]] = {}
+    resolved: dict[str, l2_join_numbers.JoinNumbers] = {}
     for res_str, targets in resolve_targets.items():
         try:
-            alloc = await l2_join_numbers.resolve_add_allocations(
-                res_str, targets, get_db_session, refused=refused.setdefault(res_str, {})
+            numbers = await l2_join_numbers.resolve_add_allocations(
+                res_str, targets, get_db_session, recorded=ALLOCATION_REFUSALS
             )
         except TransientUpstreamError as exc:
             if upstream_skips is None:
                 raise
             # Issue #1204: this reservation is not applied this tick (below), so no
-            # row of it is re-parked with the no-allocation reason or driven.
+            # row of it is driven.
             upstream_failed[res_str] = type(exc).__name__
             continue
-        resolved[res_str] = alloc
+        resolved[res_str] = numbers
         # Fold the freshly-resolved VLAN numbers into the read-back map so a healed
         # row's outcome reports its real VLAN, not None.
-        for va_id, vlan_id in alloc.values():
-            vlan_by_va[va_id] = vlan_id
+        vlan_by_va.update(numbers.allocations.values())
 
     # reservation to {"removes": [...], "adds": [...]} of membership op dicts. Each op
     # carries (issue #814) the id of the row THIS channel loaded and built it from, as
@@ -1095,7 +1089,6 @@ async def _reattempt_l2_rows(
     # (an owed removal beside a join, issue #2132), and an add whose allocation is
     # re-resolved names an allocation its row does not hold yet.
     by_res: dict[str, dict[str, list[dict]]] = {}
-    unresolved_ids: set[uuid.UUID] = set()
     for row in rows:
         if row.id in superseded_ids or row.id in blocked_build_ids or row.id in claims.lost:
             continue
@@ -1114,31 +1107,11 @@ async def _reattempt_l2_rows(
             continue
 
         if _add_needs_resolution(row):
-            switch_id = str(row.switch_device_id)
-            alloc = resolved.get(res_str, {}).get(switch_id)
-            if alloc is None and (reason := refused.get(res_str, {}).get(switch_id)) is not None:
+            numbers, switch_id = resolved[res_str], str(row.switch_device_id)
+            if (reason := numbers.refused.get(switch_id)) is not None:
                 await record_refused_join(row, reason, snapshot[row.id], claims, get_db_session)
                 continue
-            if alloc is None:
-                # Re-resolution failed again: do NOT drive the driver against a bad
-                # VLAN. Re-park FAILED with the (non-retryable) no-allocation reason
-                # so recovery is a re-save, and report still_failed on read-back.
-                unresolved_ids.add(row.id)
-                async with get_db_session() as db:
-                    await record_l2_failed(
-                        db,
-                        row.reservation_id,
-                        None,
-                        row.switch_device_id,
-                        row.port,
-                        1,
-                        f"{WIRING_UNRESOLVABLE_REASON}: no VLAN allocation for fabric",
-                        intended="ACTIVE",
-                        row_id=row.id,
-                        claims=claims,
-                    )
-                continue
-            va_id, vlan_id = alloc
+            va_id, vlan_id = numbers.allocations[switch_id]
         else:
             va_id = row.vlan_assignment_id
             vlan_id = vlan_by_va[row.vlan_assignment_id]

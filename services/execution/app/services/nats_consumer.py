@@ -4739,8 +4739,8 @@ async def _reconcile_l2_memberships(
     # One memoized fabric resolver for the whole pass (issue #1003): each switch's
     # current fabric is looked up at most once across allocation and scope refresh.
     resolver = FabricResolver()
-    alloc_by_switch = await l2_join_numbers.resolve_add_allocations(
-        reservation_id, add_keys, get_db_session, resolver
+    numbers = await l2_join_numbers.resolve_add_allocations(
+        reservation_id, add_keys, get_db_session, resolver, recorded=()
     )
     # Refresh AFTER resolving so allocations created for first-membership fabrics get
     # the transit-inclusive scope stamped before the define pre-pass reads it (#442).
@@ -4750,25 +4750,7 @@ async def _reconcile_l2_memberships(
 
     adds: list[dict] = []
     for switch_id, port in add_keys:
-        alloc = alloc_by_switch.get(switch_id)
-        if alloc is None:
-            # Defensive: no allocation resolved for this switch (a lookup failure raises
-            # before this point, issue #1003); park the join FAILED for the retry channel.
-            async with get_db_session() as db:
-                from app.services.l2_membership_service import record_l2_failed
-
-                await record_l2_failed(
-                    db,
-                    uuid.UUID(reservation_id),
-                    None,
-                    uuid.UUID(switch_id),
-                    port,
-                    0,
-                    f"{WIRING_UNRESOLVABLE_REASON}: no VLAN allocation for fabric",
-                    intended="ACTIVE",
-                )
-            continue
-        va_id, vlan_id = alloc
+        va_id, vlan_id = numbers.allocations[switch_id]
         adds.append(
             {
                 "switch_device_id": switch_id,

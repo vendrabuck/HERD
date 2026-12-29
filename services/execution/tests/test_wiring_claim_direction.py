@@ -66,7 +66,9 @@ from app.models.l2_port_assignment import L2PortAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.route_assignment import RouteAssignment
 from app.models.vlan_assignment import VlanAssignment
+from app.services.l2_join_numbers import JoinNumbers
 from app.services.nats_consumer import WIRING_STALE_BUILD_REASON, WIRING_UNRESOLVABLE_REASON
+from app.services.vlan_service import NoFreeVlanNumber
 from app.services.wiring_claim import WiringRowClaims
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -779,7 +781,7 @@ SITE_REASON = {
     "load_failure": "driver load failed: RuntimeError",
     "login_failure": "driver login failed: auth refused",
     "create_vlan_failure": "create_vlan failed: boom",
-    "reallocation_failure": f"{WIRING_UNRESOLVABLE_REASON}: no VLAN allocation",
+    "reallocation_failure": NoFreeVlanNumber.row_reason,
     "gate_refusal": "gate refused",
 }
 
@@ -856,7 +858,7 @@ def _stage_pre_claim_failure(layer: str, site: str, before_write, stack: ExitSta
 
     async def _resolve(*args, **kwargs):
         await _seam()
-        return {}
+        return JoinNumbers({}, {str(SWITCH_ID): NoFreeVlanNumber.row_reason})
 
     async def _gate(*args, **kwargs):
         await _seam()
@@ -934,7 +936,9 @@ async def test_a_failure_recorded_before_the_claim_does_not_undo_a_park(layer, s
         WIRING_STALE_BUILD_REASON,
         None,
     ), f"P1's {site} failure undid the park"
-    assert (p1_claims.wrong_direction, p1_claims.lost) == ({row_id}, set())
+    # A refused number is recorded only on the row as P1 read it, asked before the direction.
+    told = set() if site == "reallocation_failure" else {row_id}
+    assert (p1_claims.wrong_direction, p1_claims.lost) == (told, set())
 
     if site == "reallocation_failure":
         # The stale-build park stands in here for the writer that really moves a nil
@@ -1224,9 +1228,9 @@ async def test_a_frozen_join_on_the_nil_row_survives_the_reallocation_failure():
     reservation freezes and a join for the same (switch, port) succeeds:
     `record_l2_membership_active`'s record-time freeze branch reuses the reservation's
     FAILED row for the port (this nil row), gives it the join's allocation, and parks it
-    FAILED intended RELEASED (FROZEN_JOIN_PENDING_REMOVAL). P1's re-allocation then
-    fails and its build failure write by row id is refused for direction, so the park
-    stands, and the next tick removes the membership from the join's real VLAN."""
+    FAILED intended RELEASED (FROZEN_JOIN_PENDING_REMOVAL). P1 is then
+    refused a number, and records nothing on a row that is no longer as it read it, so the
+    park stands, and the next tick removes the membership from the join's real VLAN."""
     from app.services.l2_membership_service import (
         FROZEN_JOIN_PENDING_REMOVAL,
         record_l2_membership_active,
@@ -1261,7 +1265,7 @@ async def test_a_frozen_join_on_the_nil_row_survives_the_reallocation_failure():
         row = await s.get(L2PortAssignment, row_id)
         parked = (row.status, row.intended, row.last_error, row.vlan_assignment_id)
     assert parked == ("FAILED", "RELEASED", FROZEN_JOIN_PENDING_REMOVAL, join_va)
-    assert (p1_claims.wrong_direction, p1_claims.lost) == ({row_id}, set())
+    assert (p1_claims.wrong_direction, p1_claims.lost) == (set(), set())
 
     removed: list = []
 

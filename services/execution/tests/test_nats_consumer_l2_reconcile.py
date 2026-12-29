@@ -889,43 +889,6 @@ async def test_reconcile_login_failure_parks_add_and_remove_failed_no_port_ops()
     assert "driver login failed" in by_port["0/0/9"].last_error
 
 
-async def test_reconcile_no_allocation_for_fabric_parks_add_failed_no_driver_call():
-    """When resolve_add_allocations cannot resolve a VLAN allocation for a switch's
-    fabric (an upstream fabric lookup or allocation failure), the join is parked
-    FAILED intended ACTIVE with the pinned unresolvable reason, and the driver is
-    never called for it: the retry channel is the recovery path, not this pass."""
-    from contextlib import ExitStack
-
-    execute_fn, calls = _l2_recorder()
-    patches = [
-        patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
-        patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-        patch(
-            "app.services.l2_join_numbers.resolve_add_allocations",
-            new=AsyncMock(return_value={}),
-        ),
-    ]
-    with ExitStack() as stack:
-        for p in patches:
-            stack.enter_context(p)
-        await handle_wiring_changed(
-            {"reservation_id": RES_ID, "fork_version": 1},
-            _db_session_factory(),
-            reader=_reader([_wire(DUT1, "eth0", SW_L2, "0/0/1")], template=TEMPLATE_DATA),
-        )
-
-    assert calls == [], "an unresolved allocation must never be driven"
-    async with TestSessionLocal() as s:
-        rows = (await s.execute(select(L2PortAssignment))).scalars().all()
-    assert len(rows) == 1
-    assert rows[0].status == "FAILED"
-    assert rows[0].intended == "ACTIVE"
-    assert str(rows[0].vlan_assignment_id) == "00000000-0000-0000-0000-000000000000", (
-        "no allocation resolved: the row carries the nil-UUID placeholder, not a real id"
-    )
-    assert "no VLAN allocation for fabric" in rows[0].last_error
-
-
 # --- _apply_l2_memberships idempotency gates: already-settled adds/removes skip ---
 #
 # Both live callers only ever pass an add/remove genuinely outside the current DB
