@@ -35,11 +35,11 @@ reservation_orphaned_allocations and releases them through that same compare-and
 
 A number stays assigned while a membership row that is not RELEASED names its allocation:
 the release's WHERE asks named_by_an_unreleased_membership, and nothing else is asked
-anywhere. The picker
-counts as in use the number of every allocation, RELEASED ones included, that a row of
-another reservation still owes a removal on (_owed_removal_allocations), so a number an
-earlier release freed under such a row is not assigned to another reservation in reach of
-the allocation or of the row's switch.
+anywhere. The picker counts as in use the number of every allocation, RELEASED ones
+included, that a row of another reservation still owes a removal on, and of every RELEASED
+one such a row is ACTIVE on (_owed_removal_allocations), so a number an earlier release
+freed under such a row is not assigned to another reservation in reach of the allocation or
+of the row's switch.
 
 The other side of that release (issue #1413) is here too: hold_active_allocation is
 the share lock a join's start and its record take before they write the row, and
@@ -197,6 +197,20 @@ async def allocation_reaches(
     return False
 
 
+def _keeps_its_number_in_use():
+    """SQL over a membership row joined to its allocation: the row keeps the allocation's
+    number in use on the row's switch, whatever the allocation's status. It owes its port's
+    removal (`l2_membership_service._owes_removal`), or it is ACTIVE on a RELEASED allocation.
+    A row that is ACTIVE on an ACTIVE one needs no such question: the allocation holds the
+    number itself (`allocation_reaches`)."""
+    from app.services.l2_membership_service import _owes_removal
+
+    return or_(
+        _owes_removal(),
+        (L2PortAssignment.status == "ACTIVE") & (VlanAssignment.status == "RELEASED"),
+    )
+
+
 async def find_superseding_allocation(
     db: AsyncSession,
     row: VlanAssignment,
@@ -215,8 +229,6 @@ async def find_superseding_allocation(
     With such a row, or no other ACTIVE allocation holding the number, nothing is looked up. A
     fabric lookup that cannot be answered raises TransientUpstreamError (fail closed).
     """
-    from app.services.l2_membership_service import _owes_removal
-
     in_use = await db.scalar(
         select(VlanAssignment.id)
         .join(L2PortAssignment, L2PortAssignment.vlan_assignment_id == VlanAssignment.id)
@@ -224,10 +236,7 @@ async def find_superseding_allocation(
             VlanAssignment.vlan_id == row.vlan_id,
             VlanAssignment.id != row.id,
             L2PortAssignment.switch_device_id.in_([uuid.UUID(sid) for sid in switch_ids]),
-            or_(
-                _owes_removal(),
-                (L2PortAssignment.status == "ACTIVE") & (VlanAssignment.status == "RELEASED"),
-            ),
+            _keeps_its_number_in_use(),
         )
         .order_by(VlanAssignment.created_at, VlanAssignment.id)
         .limit(1)
@@ -490,11 +499,12 @@ async def _reachable_active(
 
     The numbers in use are those of every other reservation's ACTIVE allocation that
     reaches the component (allocation_reaches), and those of every allocation, whatever
-    its status, that a row of another reservation still owes a removal on
-    (_owed_removal_allocations) when the allocation reaches the component or the row's
-    own switch is in it now, both judged on cabling's CURRENT fabric ids. Each number
-    counts once. The ACTIVE read comes first: an allocation moves only from ACTIVE to
-    RELEASED, so one released between the two reads was already counted by the first.
+    its status, that a row of another reservation still owes a removal on, or is ACTIVE on
+    while it is RELEASED (_owed_removal_allocations), when the allocation reaches the
+    component or the row's own switch is in it now, both judged on cabling's CURRENT fabric
+    ids. Each number counts once. The ACTIVE read comes first: an allocation moves only from
+    ACTIVE to RELEASED, so one released between the two reads was already counted by the
+    first.
     """
     rows = (
         (
@@ -535,9 +545,11 @@ async def _reachable_active(
 async def _owed_removal_allocations(
     db: AsyncSession, reservation_uuid: uuid.UUID
 ) -> list[tuple[VlanAssignment, uuid.UUID]]:
-    """Each membership row of another reservation that still owes a removal
+    """Each membership row of another reservation that keeps a number in use beside the ACTIVE
+    allocations (`_keeps_its_number_in_use`): one that still owes a removal
     (`l2_membership_service._owes_removal`: FAILED, intended RELEASED, whatever its
-    reason), as (its allocation, its switch), oldest allocation first.
+    reason), or one that is ACTIVE on a RELEASED allocation. As (its allocation, its switch),
+    oldest allocation first.
 
     The picker counts their numbers as in use within reach (WIRE-VLAN-2), so a number
     is not assigned to this reservation while a previous holder's row still owes the
@@ -545,7 +557,7 @@ async def _owed_removal_allocations(
     read already. A RELEASED one has such a row when it was released before the row was
     first written on it (a lost join's owed undo, a frozen join's park, a first join that
     failed and was parked later) or by a release from before the per-pass check kept it
-    (WIRE-VLAN-4). This reservation's own owed rows are left out: its own re-allocation
+    (WIRE-VLAN-4). This reservation's own rows are left out: its own re-allocation
     may take the number again.
 
     A pending join (FAILED intended ACTIVE) on a RELEASED allocation is not counted,
@@ -560,20 +572,19 @@ async def _owed_removal_allocations(
     wiring, which the leaving port is no longer part of, and a release that deleted the
     VLAN trims defined_switch_ids. The number is still owed on that switch.
 
-    One read, one result row per owed row: the owed rows come from a partial index of the
-    unsettled rows of l2_port_assignments, and the planner picks the join to their
-    allocations, which can be a scan of vlan_assignments. The populate_existing refresh
+    One read, one result row per such row. It looks at every ACTIVE and owed row, which come
+    from a partial index of the rows of l2_port_assignments that are not RELEASED while they
+    are the smaller part of the table, and the planner picks the join to their allocations,
+    which can be a scan of vlan_assignments. The populate_existing refresh
     matches the ACTIVE read beside it, so the locked re-read sees a concurrent change too.
     """
-    from app.services.l2_membership_service import _owes_removal
-
     result = await db.execute(
         select(VlanAssignment, L2PortAssignment.switch_device_id)
         .join(L2PortAssignment, L2PortAssignment.vlan_assignment_id == VlanAssignment.id)
         .where(
             L2PortAssignment.reservation_id != reservation_uuid,
             VlanAssignment.reservation_id != reservation_uuid,
-            _owes_removal(),
+            _keeps_its_number_in_use(),
         )
         .order_by(VlanAssignment.created_at, VlanAssignment.id, L2PortAssignment.id)
         .execution_options(populate_existing=True)
@@ -598,10 +609,11 @@ async def find_or_assign_allocation(
        inside one component after a cable change).
     2. Otherwise collect the numbers of every other ACTIVE allocation that reaches
        the component, and of every allocation in reach, RELEASED ones included, that a
-       row of another reservation still owes a removal on (_owed_removal_allocations),
-       take the preferred number derived from the reservation id if free, else the
-       lowest free one, and insert a new ACTIVE allocation. When all VLAN_MIN to
-       VLAN_MAX are in use, NoFreeVlanNumber, a PermanentEventError (WIRE-VLAN-3).
+       row of another reservation still owes a removal on, or is ACTIVE on while it is
+       RELEASED (_owed_removal_allocations), take the preferred number derived from the
+       reservation id if free, else the lowest free one, and insert a new ACTIVE
+       allocation. When all VLAN_MIN to VLAN_MAX are in use, NoFreeVlanNumber, a
+       PermanentEventError (WIRE-VLAN-3).
 
     Concurrency: the read-choose-insert runs under one transaction-scoped advisory
     lock (_ALLOCATION_LOCK_KEY), which releases on commit or rollback. The fabric

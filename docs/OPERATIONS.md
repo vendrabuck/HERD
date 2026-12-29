@@ -342,22 +342,25 @@ joins it.
 
 After upgrading past this change, numbers released by an earlier release while a row
 still owed a removal from them are held from the first start: the allocation step counts
-them as in use. Nothing is changed in the stored rows and the upgrade itself drives no
-removal; the retry tick goes on driving the rows below the attempts cap, as before. To
-list those rows, run against the stack's database (for example
+them as in use, and those a row still reads `ACTIVE` on too. Nothing is changed in the
+stored rows and the upgrade itself drives no removal; the retry tick goes on driving the
+`FAILED` rows below the attempts cap, as before. To list those rows, run against the stack's database (for example
 `docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"`):
 
 ```sql
-SELECT p.reservation_id, p.switch_device_id, p.port, v.vlan_id, p.attempts, p.last_error
+SELECT p.reservation_id, p.switch_device_id, p.port, v.vlan_id, p.status, p.attempts, p.last_error
 FROM execution.l2_port_assignments AS p
 JOIN execution.vlan_assignments AS v ON v.id = p.vlan_assignment_id
-WHERE p.status = 'FAILED'
-  AND p.intended = 'RELEASED'
-  AND v.status = 'RELEASED'
+WHERE v.status = 'RELEASED'
+  AND (p.status = 'ACTIVE' OR (p.status = 'FAILED' AND p.intended = 'RELEASED'))
 ORDER BY p.reservation_id, p.switch_device_id, p.port;
 ```
 
-For each reservation it lists, run the manual retry once the switch answers, as above.
+A row that reads `ACTIVE` on a live reservation asks nothing of you: its port is a member, and
+the number is held until a fork save drops the port or the reservation ends. On a reservation
+that has ended already, follow step 3 of `wiring_frozen_unsettled` in `docs/TROUBLESHOOTING.md`.
+For each reservation the query lists with a `FAILED` row, run the manual retry once the switch
+answers, as above.
 The retry removes the port from the number and settles the row, and the row then no
 longer holds the number. Run the query again to confirm: a settled row is not listed. A
 row whose `last_error` says its switch was not found stays listed until an admin settles it

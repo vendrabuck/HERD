@@ -55,7 +55,7 @@ from app.services.vlan_service import (
     find_or_assign_allocation,
 )
 from app.services.wiring.upstream import PermanentEventError
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -939,6 +939,24 @@ async def test_a_number_another_reservation_owes_a_removal_on_is_not_the_preferr
     b = _reservation_preferring(x)
     _va, vlan = await _pick(b)
     assert vlan != x
+
+
+async def test_a_number_an_active_row_names_is_held_while_its_allocation_is_released():
+    """A's row is ACTIVE on a RELEASED allocation of number X. B, whose preferred number is
+    X, gets another number until that row is settled."""
+    x = 1234
+    va = await _released_owing(x, status="ACTIVE", intended="ACTIVE")
+    _va, vlan = await _pick(_reservation_preferring(x))
+    assert vlan != x
+    async with TestSessionLocal() as s:
+        await s.execute(
+            update(L2PortAssignment)
+            .where(L2PortAssignment.vlan_assignment_id == va)
+            .values(status="RELEASED", intended="RELEASED")
+        )
+        await s.commit()
+    _va, vlan = await _pick(_reservation_preferring(x))
+    assert vlan == x
 
 
 async def test_a_number_is_held_while_a_retry_has_claimed_the_row_owing_the_removal():
