@@ -104,6 +104,7 @@ from app.services.reservation_service import (
     RefusalNamingIds,
     ReservationListFilters,
     TopologyDeviceNotMember,
+    TopologyNotAsSeen,
     TopologyRoutingIntentInvalid,
     WindowConflict,
     _cabling_fork_call,
@@ -211,6 +212,8 @@ async def create_new_reservation(
         reservation = await create_reservation(
             db, body, user_id, credentials.credentials, username=username
         )
+    except TopologyNotAsSeen as exc:
+        raise HTTPException(status_code=409, detail=exc.detail)
     except TopologyDeviceNotMember as exc:
         raise HTTPException(
             status_code=422,

@@ -144,6 +144,12 @@ INVENTORY_ANSWER_UNUSABLE = "Inventory service returned an answer that could not
 # Issue #1577: the fixed 503 detail for a cabling validate answer that cannot be used.
 CABLING_VALIDATION_ANSWER_UNUSABLE = "Cabling validation returned an answer that could not be read"
 
+# The fixed 503 detail for a booking that names the revision of the topology its caller saw
+# while cabling's answer names none it judged, as one from before the field does (RES-TOPO-8).
+CABLING_JUDGED_NO_REVISION = (
+    "Cabling validation did not say which revision of the topology it judged"
+)
+
 # The fixed 503 detail for a create whose inventory flip exhausted its attempts
 # (RES-CREATE-15); the failed devices and the cause go to the log, not the answer.
 INVENTORY_RESERVE_FAILED = "Failed to reserve devices in inventory after retries"
@@ -617,6 +623,21 @@ def _refuse_unavailable_devices(devices: list[dict], exclusive_ids: set[str]) ->
         raise ValueError(f"The following devices are not available: {', '.join(unavailable)}")
 
 
+class TopologyNotAsSeen(Exception):
+    """The topology is not at the revision the booking names, or is gone (RES-TOPO-7).
+
+    `detail` is the 409's whole detail: a stable `error`, a `message` a person can read,
+    and the stored revision, null when nothing is stored any more."""
+
+    def __init__(self, error: str, message: str, current_revision: int | None):
+        super().__init__(message)
+        self.detail = {
+            "error": error,
+            "message": message,
+            "current_revision": current_revision,
+        }
+
+
 class TopologyDeviceNotMember(ValueError):
     """Raised when topology_id's canvas names a device outside the reservation's
     device_ids (issue #701 phase 2, the early-refusal companion to the fork-save
@@ -637,8 +658,12 @@ class TopologyDeviceNotMember(ValueError):
 
 
 async def _validate_topology_connectivity(
-    topology_id: uuid.UUID, device_ids: list[uuid.UUID], *, check_routes: bool = True
-) -> None:
+    topology_id: uuid.UUID,
+    device_ids: list[uuid.UUID],
+    *,
+    check_routes: bool = True,
+    seen_revision: int | None = None,
+) -> str | None:
     """Reject the reservation when the referenced topology has unreachable edges,
     or when its canvas names a device outside ``device_ids``.
 
@@ -661,6 +686,12 @@ async def _validate_topology_connectivity(
     judges only physical connectivity for the revised membership, and the topology's
     routing intent was already judged valid at create time. The create path leaves
     this True.
+
+    ``seen_revision`` is the revision of the topology the caller saw (RES-TOPO-7). When it
+    is named, a topology at another revision, or gone, raises TopologyNotAsSeen, before the
+    canvas is judged, and the id of the version that holds the canvas judged is returned,
+    for the fork to be made from. Without it nothing of the stored state is compared, and
+    None is returned.
 
     Authenticated as a service-to-service call via X-Internal-Token rather than
     forwarding the booking user's JWT: the booking user does not necessarily
@@ -685,26 +716,66 @@ async def _validate_topology_connectivity(
         except httpx.HTTPError as exc:
             raise unreachable("cabling", exc) from exc
 
-    if resp.status_code == 404:
+    if resp.status_code == 404 and seen_revision is None:
         # Topology was deleted between selection and submit; let downstream
         # checks decide. Treat as no validation rather than a hard failure.
-        return
+        return None
+    if _says_not_found(resp, CABLING_NO_TOPOLOGY_DETAIL):
+        raise TopologyNotAsSeen(
+            "topology_gone",
+            "The topology was deleted after it was read, so nothing was booked",
+            None,
+        )
     if resp.status_code >= 400:
         raise answered("Cabling validation", resp.status_code)
-    _judge_validation_answer(_read_validation_answer(resp), device_ids)
+    body = _read_validation_answer(resp)
+    judged_version = None
+    if seen_revision is not None:
+        judged_version = _version_at_the_revision_seen(body, seen_revision)
+    _judge_validation_answer(body, device_ids)
+    return judged_version
 
 
-async def _judge_booked_topology(data: ReservationCreate) -> None:
+async def _judge_booked_topology(data: ReservationCreate) -> str | None:
     """Judge the topology a booking references: every line maps to a real path in the
-    cabling graph, and every canvas device is in the booking (issue #701 phase 2). A
-    booking without a topology asks nothing."""
-    if data.topology_id is not None:
-        await _validate_topology_connectivity(data.topology_id, data.device_ids)
+    cabling graph, every canvas device is in the booking (issue #701 phase 2), and it is
+    at the revision the booking names, if it names one. Returns the version to make the
+    fork from (``_validate_topology_connectivity``). A booking without a topology asks
+    nothing."""
+    if data.topology_id is None:
+        return None
+    return await _validate_topology_connectivity(
+        data.topology_id, data.device_ids, seen_revision=data.topology_revision
+    )
 
 
-# Cabling's 404 detail on a fork route of a reservation with no fork
-# (`services/cabling/app/routes/forks.py`, `_load_fork`).
+def _version_at_the_revision_seen(body: dict, seen_revision: int) -> str | None:
+    """The version that holds the canvas a validation answer judged (None for a topology
+    with no version), when the answer says it judged ``seen_revision``.
+
+    TopologyNotAsSeen for another revision. UpstreamAnswerUnusable (503) for an answer
+    that does not say, which nothing can be compared with (RES-TOPO-8)."""
+    revision, version_id = body.get("revision"), body.get("version_id")
+    if type(revision) is not int or not (version_id is None or _is_uuid_text(version_id)):
+        _log_unusable_answer(
+            "cabling_validation_names_no_revision", UpstreamBodyUnusable(WRONG_FIELD)
+        )
+        raise UpstreamAnswerUnusable(CABLING_JUDGED_NO_REVISION)
+    if revision != seen_revision:
+        raise TopologyNotAsSeen(
+            "topology_changed",
+            f"The topology '{_shown_name(body)}' was changed after it was read, so nothing "
+            "was booked; read it again and book what it holds now",
+            revision,
+        )
+    return version_id
+
+
+# Cabling's 404 details: on a fork route of a reservation with no fork
+# (`services/cabling/app/routes/forks.py`, `_load_fork`), and on the internal validate of a
+# topology that is not stored (`routes/topologies.py`, `validate_topology_internal`).
 CABLING_NO_FORK_DETAIL = "Fork not found"
+CABLING_NO_TOPOLOGY_DETAIL = "Topology not found"
 
 
 async def _validate_fork_connectivity(
@@ -1259,14 +1330,16 @@ async def _create_reservation_fork(
     reservation_id: uuid.UUID,
     topology_id: uuid.UUID | None,
     created_by: str | None = None,
+    parent_version_id: str | None = None,
 ) -> int | None:
     """Create the editable per-reservation fork in cabling at activation (issue #25).
 
     Cabling owns the fork (deep-copies the parent canvas, snapshots its relevant
-    physical wiring, writes fork_versions v1). We pass parent_version_id=None and
-    let cabling pin the parent's current max TopologyVersion itself (Decision 3
-    Case B): provisioning already runs at activation against current inventory, so
-    the wiring is pinned to the same instant.
+    physical wiring, writes fork_versions v1). ``parent_version_id`` is the version a
+    booking was judged by when it named the revision its caller saw (RES-TOPO-9), and the
+    fork is made from it. Without one, cabling pins the parent's current max
+    TopologyVersion itself (Decision 3 Case B): provisioning already runs at activation
+    against current inventory, so the wiring is pinned to the same instant.
 
     Authenticated as a service-to-service call via X-Internal-Token: the booking
     user does not necessarily own the parent topology.
@@ -1314,7 +1387,7 @@ async def _create_reservation_fork(
                 json={
                     "reservation_id": str(reservation_id),
                     "parent_topology_id": str(topology_id),
-                    "parent_version_id": None,
+                    "parent_version_id": parent_version_id,
                     "created_by": created_by,
                     **devices.as_fields(),
                 },
@@ -1396,6 +1469,7 @@ async def _create_reservation_fork_best_effort(
     *,
     attempts: int = 3,
     deadline_seconds: float | None = None,
+    parent_version_id: str | None = None,
 ) -> bool:
     """Create the fork with bounded retry, then stage the initial wiring reconcile.
 
@@ -1475,8 +1549,10 @@ async def _create_reservation_fork_best_effort(
     if topology_id is None:
         return True
 
+    pinned = {"parent_version_id": parent_version_id} if parent_version_id else {}
+
     async def _one_try() -> int | None:
-        create = _create_reservation_fork(reservation_id, topology_id, created_by)
+        create = _create_reservation_fork(reservation_id, topology_id, created_by, **pinned)
         if deadline_seconds is None:
             return await create
         try:
@@ -3826,12 +3902,15 @@ async def _fail_create_after_its_flip(
     return True
 
 
-async def _make_fork_of_started_booking(db: AsyncSession, reservation: Reservation) -> None:
+async def _make_fork_of_started_booking(
+    db: AsyncSession, reservation: Reservation, judged_version: str | None
+) -> None:
     """Create the editable per-reservation fork in cabling when the booking is ACTIVE
-    (issue #25). Best-effort: a fork-create failure must not strand the provisioned
-    reservation, so this never raises. Skipped when there is no parent topology (Case A
-    lazy-create). A dynamic-carrying reservation is still PENDING_PROVISION here; its fork is
-    created by the provision-result callback when it activates."""
+    (issue #25), from the version it was judged by when it named a revision (RES-TOPO-9).
+    Best-effort: a fork-create failure must not strand the provisioned reservation, so this
+    never raises. Skipped when there is no parent topology (Case A lazy-create). A
+    dynamic-carrying reservation is still PENDING_PROVISION here; its fork is created by the
+    provision-result callback when it activates."""
     if reservation.status != ReservationStatus.ACTIVE:
         return
     # The fork create stores its outcome in sessions of its own (issue #2013).
@@ -3840,6 +3919,7 @@ async def _make_fork_of_started_booking(db: AsyncSession, reservation: Reservati
         reservation.id,
         reservation.topology_id,
         created_by=str(reservation.user_id),
+        parent_version_id=judged_version,
     )
 
 
@@ -3869,7 +3949,7 @@ async def create_reservation(
     topology_type = TopologyType(_shared_topology_type(devices) or TopologyType.CLOUD)
 
     # 2b. Judge the referenced topology, if any, against this booking.
-    await _judge_booked_topology(data)
+    judged_version = await _judge_booked_topology(data)
 
     # 2c. Validate dynamic requests against inventory (ADR 0004): every
     # template must exist and be a dynamic template. Reservations without
@@ -4081,7 +4161,7 @@ async def create_reservation(
         await db.refresh(reservation)
 
     # 8. A started booking gets its fork in cabling.
-    await _make_fork_of_started_booking(db, reservation)
+    await _make_fork_of_started_booking(db, reservation, judged_version)
 
     # 9. The last step, after every step this create owes: the devices read as shared
     #    before the lock are read again and a hold over another reservation's on one
