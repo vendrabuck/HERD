@@ -755,17 +755,30 @@ describe.each([
       expect(resized).toHaveLength(0);
     });
 
-    it("today an end whose row a cleared filter brings back stays at the edge until something is measured again", () => {
+    it.each([
+      ["source", "eth3", curve(260, 82)],
+      ["target", "0/0/3", curve(54, 260)],
+    ] as const)("an end of the %s column ends at its port again as soon as a cleared filter brings the row back", (side, other, hidden) => {
       open();
       drag(row("sp1"), row("tp2"));
-      const filter = screen.getByLabelText("Filter target ports");
-      fireEvent.change(filter, { target: { value: "0/0/3" } });
+      const filter = screen.getByLabelText(`Filter ${side} ports`);
+      fireEvent.change(filter, { target: { value: other } });
+      expect(drawn()).toHaveAttribute("d", hidden);
       fireEvent.change(filter, { target: { value: "" } });
-      expect(row("tp2")).toBeInTheDocument();
-      expect(drawn()).toHaveAttribute("d", curve(54, 260));
-      scroll("target", 0);
       expect(drawn()).toHaveAttribute("d", curve(54, 82));
       expect(drawn()).toHaveAttribute("opacity", "1");
+    });
+
+    it("rows that come and go in one step are measured in a bounded number of rounds", () => {
+      openLong();
+      drag(row("sp1"), row("tp2"));
+      const measure = vi.mocked(HTMLElement.prototype.getBoundingClientRect);
+      measure.mockClear();
+      fireEvent.change(screen.getByLabelText("Filter target ports"), { target: { value: "tp-39" } });
+      fireEvent.change(screen.getByLabelText("Filter target ports"), { target: { value: "" } });
+      const rounds = measure.mock.contexts.filter((el) => !(el as HTMLElement).dataset.portId).length;
+      expect(rounds).toBeGreaterThan(0);
+      expect(rounds).toBeLessThanOrEqual(8);
     });
 
     it("is measured again when the area changes size", () => {

@@ -196,7 +196,6 @@ export function PortPicker<Line extends PickedLine>({
     lines,
     availability.source.ports,
     availability.target.ports,
-    picker.filter,
   );
   // The other side is where the next port goes; an armed port decides before the
   // drag. Each side marks its own picked port, so a drag that starts across from
