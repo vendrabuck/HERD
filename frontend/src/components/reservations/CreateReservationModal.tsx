@@ -214,6 +214,58 @@ export function CreateReservationModal({
     setDynamicEntries((entries) => entries.filter((_, i) => i !== index));
   };
 
+  // A refused booking: named where the person can act on it, else the server's sentence.
+  const sayWhyRefused = (err: unknown) => {
+    // ADR 0014 phase 2 addendum (issue #34): match on the structured
+    // `error` field, never the message text. A routed topology's create
+    // refusal feeds the same invalid_routes into the caller's page state
+    // (E4's red badge, E5's per-row reasons) instead of the generic detail
+    // toast every other create failure gets.
+    const routingIntentInvalid = topologyRoutingIntentInvalidDetail(err);
+    if (routingIntentInvalid) {
+      onRoutingIntentInvalid?.(routingIntentInvalid.invalid_routes);
+      // Review fix F1/round-2 G1 (issue #34): invalid_routes carries both
+      // blocking and informational (l3_duplicate_route) entries (cabling's
+      // run_full_topology_validation puts the raw, unfiltered list in the
+      // response body); the count must match the other two toast-count
+      // sites (TopologyEditorPage.tsx's plain-save and fork-save toasts)
+      // and use only blocking entries, or a refusal caused by one real
+      // problem plus one duplicate note overstates the count.
+      const count = routingIntentInvalid.invalid_routes.filter(isBlockingRouteProblem).length;
+      toast.error(`Reservation refused: routing intent has ${count} problem${count === 1 ? "" : "s"}`);
+      return;
+    }
+    // Issue #1939: the window conflict lists each refused device with when
+    // it is free again, in the dialog; an older server's plain 409 has no
+    // list and keeps the sentence toast below.
+    const conflict = windowConflictDetail(err);
+    if (conflict) {
+      setRefused({ key: requestKey, conflict });
+      toast.error(`Reservation refused: ${bookedInWindowText(conflict.conflicts.length)}`);
+      return;
+    }
+    // Issue #2152: a device or template inventory did not find, or a line
+    // that cannot be wired, is named here; the server's sentence holds ids.
+    const byName =
+      refusedByNameText(err, "Reservation refused", names.nameOf, (id) =>
+        usableName(dynamicTemplates?.find((t) => t.id === id)?.name),
+      ) ??
+      topologyKeepsDeviceOnCreateText(
+        err,
+        (id) => names.nameOf(id) ?? usableName(topologyDeviceName?.(id)),
+      );
+    if (byName !== null) {
+      toast.error(byName, { className: BREAK_ANYWHERE_CLASS });
+      return;
+    }
+    // Review fix F8 (issue #34): the old hand-extraction here passed an
+    // object-shaped detail
+    // straight to toast.error, which throws inside the Toaster (outside
+    // the ErrorBoundary in App.tsx, so it blanked the whole app).
+    // errorDetail is the single-sourced guard: only ever a string.
+    toast.error(errorDetail(err, "Failed to create reservation"));
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (checkRef.current !== null) return;
@@ -268,54 +320,7 @@ export function CreateReservationModal({
       else toast.success("Reservation created");
       onClose();
     } catch (err: unknown) {
-      // ADR 0014 phase 2 addendum (issue #34): match on the structured
-      // `error` field, never the message text. A routed topology's create
-      // refusal feeds the same invalid_routes into the caller's page state
-      // (E4's red badge, E5's per-row reasons) instead of the generic detail
-      // toast every other create failure gets.
-      const routingIntentInvalid = topologyRoutingIntentInvalidDetail(err);
-      if (routingIntentInvalid) {
-        onRoutingIntentInvalid?.(routingIntentInvalid.invalid_routes);
-        // Review fix F1/round-2 G1 (issue #34): invalid_routes carries both
-        // blocking and informational (l3_duplicate_route) entries (cabling's
-        // run_full_topology_validation puts the raw, unfiltered list in the
-        // response body); the count must match the other two toast-count
-        // sites (TopologyEditorPage.tsx's plain-save and fork-save toasts)
-        // and use only blocking entries, or a refusal caused by one real
-        // problem plus one duplicate note overstates the count.
-        const count = routingIntentInvalid.invalid_routes.filter(isBlockingRouteProblem).length;
-        toast.error(`Reservation refused: routing intent has ${count} problem${count === 1 ? "" : "s"}`);
-        return;
-      }
-      // Issue #1939: the window conflict lists each refused device with when
-      // it is free again, in the dialog; an older server's plain 409 has no
-      // list and keeps the sentence toast below.
-      const conflict = windowConflictDetail(err);
-      if (conflict) {
-        setRefused({ key: requestKey, conflict });
-        toast.error(`Reservation refused: ${bookedInWindowText(conflict.conflicts.length)}`);
-        return;
-      }
-      // Issue #2152: a device or template inventory did not find, or a line
-      // that cannot be wired, is named here; the server's sentence holds ids.
-      const byName =
-        refusedByNameText(err, "Reservation refused", names.nameOf, (id) =>
-          usableName(dynamicTemplates?.find((t) => t.id === id)?.name),
-        ) ??
-        topologyKeepsDeviceOnCreateText(
-          err,
-          (id) => names.nameOf(id) ?? usableName(topologyDeviceName?.(id)),
-        );
-      if (byName !== null) {
-        toast.error(byName, { className: BREAK_ANYWHERE_CLASS });
-        return;
-      }
-      // Review fix F8 (issue #34): the old hand-extraction here passed an
-      // object-shaped detail
-      // straight to toast.error, which throws inside the Toaster (outside
-      // the ErrorBoundary in App.tsx, so it blanked the whole app).
-      // errorDetail is the single-sourced guard: only ever a string.
-      toast.error(errorDetail(err, "Failed to create reservation"));
+      sayWhyRefused(err);
     }
   };
 

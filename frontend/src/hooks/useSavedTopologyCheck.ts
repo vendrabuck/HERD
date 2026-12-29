@@ -1,0 +1,39 @@
+import { useQueryClient } from "@tanstack/react-query";
+import toast from "react-hot-toast";
+import { fetchTopology } from "@/api/topologies";
+import { bookingDiffers } from "@/lib/bookedCanvas";
+import { SAVED_TOPOLOGY_UNREAD_TEXT } from "@/lib/reserveQuestion";
+import { forTheAccountSignedIn } from "@/lib/signedInAccount";
+import type { CanvasData, TopologyDetail } from "@/types/topology.types";
+
+/**
+ * Asked by the reservation form right before it books (TOPO-UI-9): the topology may have
+ * been saved elsewhere since the page read it, so it is read again, past the cache and any
+ * read already out. One that differs from `canvas` goes to the cache and to `onDiffers`,
+ * and an unread one books nothing. A save that lands between this read and the booking is
+ * not seen. The answer for a form closed meanwhile (`isAwaited`) says and changes nothing:
+ * the topology may have been saved from here since, and an older read must not replace that
+ * one in the cache.
+ */
+export function useSavedTopologyCheck(
+  id: string | undefined,
+  canvas: CanvasData,
+  onDiffers: () => void,
+): (isAwaited: () => boolean) => Promise<boolean> {
+  const queryClient = useQueryClient();
+  return async (isAwaited) => {
+    if (!id) return true;
+    let saved: TopologyDetail;
+    try {
+      saved = await forTheAccountSignedIn(() => fetchTopology(id));
+    } catch {
+      if (isAwaited()) toast.error(SAVED_TOPOLOGY_UNREAD_TEXT);
+      return false;
+    }
+    if (!isAwaited()) return false;
+    if (!bookingDiffers(saved.canvas_data, canvas)) return true;
+    queryClient.setQueryData(["topologies", id], saved);
+    onDiffers();
+    return false;
+  };
+}
