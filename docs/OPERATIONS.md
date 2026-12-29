@@ -123,9 +123,7 @@ If more than one execution replica runs, stop them all before the first one of t
 
 Recreate user-profile before, or together with, notifications when upgrading past issue #2385. A save of the notification settings reaches user-profile in a field, `notification_switches` (OPS-PREF-17), that an older user-profile ignores: until it is upgraded, a save is answered 200 with the settings as they were, the Settings page says `Preferences saved` and shows the old choices, and nothing is stored. No stored choice is lost; save again once user-profile runs the new release. `make up`, `make prod`, and `docker compose up -d --build notifications` replace user-profile first and wait until it is healthy, so this matters only when notifications is recreated alone (`--no-deps`) or user-profile alone is rolled back. An older notifications over the new user-profile works as before the upgrade.
 
-Recreate cabling and reservations together when upgrading past issue #2379. Reservations takes a permit from cabling before each prune of a reservation's fork, and cabling refuses a prune that names none (TOPO-PRUNE-5): while only one of the two is upgraded, a removed device's wiring stays in place, and its release is retried until both are. `make up` and `make prod` recreate both.
-
-Cabling and reservations may be upgraded in either order past issue #2425 (cabling migration 0018 adds one empty table, `fork_canvas_marks`); until both are, live-edit canvas writes are stored in the order they arrive, as before. Where the two run on different hosts, keep their clocks within 3 seconds of each other, less the time a commit takes: cabling refuses a live-edit write once the time reservations set for it has passed on cabling's clock (RES-FORK-26).
+Issue #2425 sets no order between cabling and reservations (cabling migration 0018 adds one empty table, `fork_canvas_marks`), but reservations revision 0027 does: cabling first (below). Until both have #2425, live-edit canvas writes are stored in the order they arrive, as before. Where the two run on different hosts, keep their clocks within 3 seconds of each other, less the time a commit takes: cabling refuses a live-edit write once the time reservations set for it has passed on cabling's clock (RES-FORK-26).
 
 Decide what to do with older refused configure runs when upgrading past issue #1457. A `configure` run whose configuration failed schema validation stored a refusal that could quote the refused configuration, credentials included (a vtysh line with `neighbor ... password ...`), and that text is still in the run's `error`. The upgrade rewrites no row; instead execution withholds the old text whenever it answers a run (CFG-RUN-8): the run list, the run detail, and so the assistant's `list_executions_for_reservation` tool get `device '<name>': config failed schema validation (details withheld; recorded before values were removed from these messages)`. That covers the API and the assistant only, not a direct database read, a backup, or the log lines below. The old text reads `config failed schema validation:` followed by the library's message, the new text `config failed schema validation at <path>:` followed by the rule, so this finds the old rows (run it in `docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"`; under `make prod` add `-f docker-compose.yml` after `docker compose`):
 
@@ -195,6 +193,13 @@ reservations whose fork prune keeps failing no longer hold every batch (RES-FORK
 are taken first. With `DB_MIGRATE_ON_START=false`, like any column add, the reservations
 service's reads of the table fail on the missing column from the recreate onto the new
 image until the migration runs, so run it right after (the upgrade order above).
+`make migrate-reservations` revision 0027 adds `reservations.device_set_number` with the
+constant default 0, and `make migrate-cabling` revision 0019 adds the empty table
+`fork_device_sets`; neither rewrites a row (RES-FORK-28, TOPO-ORDER-3). Upgrade cabling
+before reservations, and stop the old reservations process before the new one starts: only
+the new one raises the number. Until cabling is upgraded, an edit of an active reservation's
+devices answers 503 and changes nothing; saves, creates, and releases go on. Once both are
+upgraded, run the housekeeping step below ("Wires of devices a reservation no longer holds").
 `make migrate-secrets` revision 0003 (issue #1650) adds `secrets.managed_by` and sets it
 to `integration` on every existing secret whose name starts with `webhook-signing-key-`
 (exactly and case sensitively). The secrets service runs it when it starts on the new
@@ -419,6 +424,97 @@ FROM execution.vlan_assignments WHERE vlan_id = <number> AND status = 'ACTIVE';
 
 A settled row no longer counts as holding its ports, so a connection on them can be made
 shared again.
+
+### Wires of devices a reservation no longer holds
+
+A housekeeping step after the upgrade to the release that carries reservations revision 0027,
+once both reservations and cabling run it. Run the queries against the stack's database (for
+example `docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"`), as a role
+that reads both schemas. Do not run the second one on v0.9.2 or earlier.
+
+The first only reads. It lists, for each active reservation, every device that its last saved
+live-edit canvas draws and that the reservation does not hold: the version and the time of
+that save, and how many wires (`wires`) and Layer 3 routes (`routes`) the device has there. It
+leaves out a device whose release is already owed, transit switches, which are no part of the
+canvas, and a canvas that holds no list of nodes. A row with no wires and no routes has
+nothing to release: the device was only drawn. When there is no other row, there is nothing
+to do.
+
+```sql
+WITH latest AS (
+  SELECT DISTINCT ON (v.fork_id) v.fork_id, v.version_number, v.created_at, v.canvas_data::jsonb AS canvas
+  FROM cabling.fork_versions v ORDER BY v.fork_id, v.version_number DESC
+), drawn AS (
+  SELECT f.reservation_id, l.fork_id, l.version_number, l.created_at,
+         lower(n->'data'->'device'->>'id') AS device_id
+  FROM latest l
+  JOIN cabling.reservation_fork f ON f.id = l.fork_id AND f.status = 'ACTIVE'
+  CROSS JOIN LATERAL jsonb_array_elements(
+    CASE WHEN jsonb_typeof(l.canvas->'nodes') = 'array' THEN l.canvas->'nodes' ELSE '[]'::jsonb END) n
+  WHERE n->'data'->'device'->>'id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+)
+SELECT DISTINCT d.reservation_id, d.device_id, d.version_number AS saved_in_version, d.created_at AS saved_at,
+       (SELECT count(*) FROM cabling.fork_connections c WHERE c.fork_id = d.fork_id
+          AND d.device_id::uuid IN (c.device_a_id, c.device_b_id)) AS wires,
+       (SELECT count(*) FROM cabling.fork_l3_routes l3 WHERE l3.fork_id = d.fork_id
+          AND l3.device_id = d.device_id::uuid) AS routes
+FROM drawn d
+JOIN reservations.reservations r ON r.id = d.reservation_id AND r.status = 'ACTIVE'
+WHERE NOT EXISTS (SELECT 1 FROM reservations.reservation_devices m
+                  WHERE m.reservation_id = d.reservation_id AND m.device_id = d.device_id::uuid)
+  AND NOT coalesce(r.pending_fork_prune_device_ids::jsonb ? d.device_id, false)
+ORDER BY 1, 2;
+```
+
+The second writes the same devices into the owed releases of their reservations and answers
+each reservation it wrote with everything it owes now. It waits for an edit of such a
+reservation that is under way, and adds to what that edit left owed. It releases nothing
+itself: the expiration sweep releases the wires within the next ticks (RES-FORK-17), saves a
+version of the canvas without the devices, and tells execution, which takes the wires off the
+switches.
+
+```sql
+WITH latest AS (
+  SELECT DISTINCT ON (v.fork_id) v.fork_id, v.canvas_data::jsonb AS canvas
+  FROM cabling.fork_versions v ORDER BY v.fork_id, v.version_number DESC
+), gone AS (
+  SELECT DISTINCT f.reservation_id, lower(n->'data'->'device'->>'id') AS device_id
+  FROM latest l
+  JOIN cabling.reservation_fork f ON f.id = l.fork_id AND f.status = 'ACTIVE'
+  CROSS JOIN LATERAL jsonb_array_elements(
+    CASE WHEN jsonb_typeof(l.canvas->'nodes') = 'array' THEN l.canvas->'nodes' ELSE '[]'::jsonb END) n
+  WHERE n->'data'->'device'->>'id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+    AND NOT EXISTS (SELECT 1 FROM reservations.reservation_devices m WHERE m.reservation_id = f.reservation_id
+                    AND m.device_id = (n->'data'->'device'->>'id')::uuid)
+), owed AS (
+  SELECT r.id, (SELECT json_agg(DISTINCT x ORDER BY x) FROM (
+      SELECT device_id AS x FROM gone s WHERE s.reservation_id = r.id
+      UNION SELECT jsonb_array_elements_text(CASE WHEN jsonb_typeof(r.pending_fork_prune_device_ids::jsonb) = 'array'
+                   THEN r.pending_fork_prune_device_ids::jsonb ELSE '[]'::jsonb END)) u) AS ids
+  FROM reservations.reservations r
+  WHERE r.status = 'ACTIVE' AND EXISTS (SELECT 1 FROM gone s WHERE s.reservation_id = r.id)
+  FOR UPDATE OF r
+)
+UPDATE reservations.reservations r SET pending_fork_prune_device_ids = owed.ids
+FROM owed WHERE owed.id = r.id AND r.status = 'ACTIVE'
+RETURNING r.id, r.pending_fork_prune_device_ids;
+```
+
+The third shows what is still owed. The sweep takes a batch of reservations on each tick, so
+the more of them the second query answered, the more ticks it takes until this one answers
+nothing.
+
+```sql
+SELECT r.id, r.pending_fork_prune_device_ids FROM reservations.reservations r
+WHERE r.status = 'ACTIVE' AND r.pending_fork_prune_device_ids IS NOT NULL ORDER BY r.id;
+```
+
+From then on the first query lists only devices with no wires and no routes, and the released
+wires show in each reservation's Wiring tab. A release that stays owed is one that fails, which
+the reservations log names as `reservation_fork_prune_failed`, or one of a reservation that has
+a topology and no fork yet. That one is no failure and is not logged: it goes on the next ticks
+after the fork is made, for which opening the reservation's live edit once is enough unless
+cabling refuses the fork, or when the reservation ends.
 
 ## Remote access to NATS and Postgres
 

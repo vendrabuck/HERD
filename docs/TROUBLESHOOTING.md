@@ -509,6 +509,10 @@ Exclusive device is already held by another reservation during the window you re
 
 A PATCH to a reservation lost a race: while it was checking devices, the reservation was cancelled, released, completed by the sweep, or started its activation. The edit was discarded whole (no device change, no event, no inventory write). Reload the reservation and edit again if it is still `ACTIVE` or `PENDING` (issue #994). `409 Reservation was changed by another edit during the update; nothing was changed` is the same for two edits at once.
 
+### `503 Failed to contact cabling service: ...` or `503 Cabling device set returned ...` on an edit of the devices
+
+An edit that adds or removes devices of an `ACTIVE` reservation tells cabling before it is made, and cabling did not answer within 5 seconds or answered an error. Nothing was changed; the page says `The reservation was not changed. Try again in a minute.` first (RES-FORK-27). Check the cabling service (`docker compose ps cabling`, `docker compose logs cabling`) and save again. `Cabling device set returned 404` means that cabling is an older build than reservations, and so does `Cabling validation returned 404`, which a cabling of v0.9.2 answers for a reservation with a topology: upgrade cabling (`docs/OPERATIONS.md`, "Upgrade path").
+
 ### `503 Could not verify device visibility; reservations were not returned`
 
 The reservations calendar, for a non-admin, could not get the caller's visible devices from inventory (inventory down, a non-200, or a malformed answer). The calendar refuses rather than show reservations the caller may not be allowed to see (issue #1000). Check the inventory service and retry; admins are unaffected.

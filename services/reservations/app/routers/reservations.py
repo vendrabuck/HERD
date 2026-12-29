@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import logging
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -10,6 +11,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, s
 from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from herd_common.column_text import ColumnText
+from herd_common.fork_device_set import FORK_DEVICE_SET_CHANGED_ERROR
 from herd_common.fork_write_order import FORK_WRITE_EXPIRED_ERROR, WriteOrder
 from herd_common.internal_auth import internal_token_matches
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH
@@ -73,6 +75,7 @@ from app.services.activity_service import (
     record_fork_save_activity,
     reservation_activity,
 )
+from app.services.fork_device_set import DeviceSet, DeviceSetKeptChanging, for_device_set
 from app.services.purpose_service import validate_purpose_category
 from app.services.reporting_service import (
     TransitGearUnavailable,
@@ -1595,18 +1598,11 @@ async def get_reservation_fork(
             if reservation.status != ReservationStatus.ACTIVE:
                 raise HTTPException(status_code=404, detail="Fork not found")
             # Case A lazy-create: build the bench on first read of a live reservation,
-            # even with no parent topology, then re-read. member_device_ids is the
-            # reservation's own device set (D5, the 2026-09-04 fork endpoint-
-            # membership fix): fail closed if it cannot be read off the already-
-            # loaded reservation (it always can; the property is a plain in-memory
-            # association proxy over an eager-loaded relationship, never an HTTP call).
-            # The create stores its outcome in a session of its own (issue #2013).
+            # even with no parent topology, then re-read. The create reads the device set
+            # and stores its outcome in sessions of its own (issue #2013).
             await _end_read_transaction(db)
             await _lazy_create_reservation_fork(
-                reservation_id,
-                reservation.topology_id,
-                str(reservation.user_id),
-                list(reservation.device_ids),
+                reservation_id, reservation.topology_id, str(reservation.user_id)
             )
             resp = await _cabling_fork_call(
                 "GET", f"/internal/forks/{reservation_id}", on_behalf_of=on_behalf_of
@@ -1785,6 +1781,42 @@ async def _name_port_claim_holders(
     return {**detail, "conflicts": named}
 
 
+async def _forward_fork_save(
+    db: AsyncSession, reservation_id: uuid.UUID, user_id: uuid.UUID, body: ForkSaveBody
+) -> httpx.Response:
+    """Send a save to cabling for the device set the reservation holds as it is sent
+    (`for_device_set`, RES-FORK-28). Every try falls under the one time limit the first
+    began with, and none is sent for a reservation that is no longer ACTIVE."""
+    began: float | None = None
+
+    async def send(devices: DeviceSet) -> httpx.Response:
+        nonlocal began
+        if devices.status != ReservationStatus.ACTIVE:
+            raise HTTPException(status_code=409, detail=FORK_SAVE_REQUIRES_ACTIVE)
+        now = time.monotonic()
+        began = now if began is None else began
+        return await _cabling_canvas_write(
+            "POST",
+            f"/internal/forks/{reservation_id}/save",
+            {
+                "canvas_data": body.canvas_data,
+                "created_by": str(user_id),
+                **devices.as_fields(),
+            },
+            write_order=body.write_order,
+            apply_within=max(FORK_SAVE_APPLY_SECONDS - (now - began), 0.0),
+        )
+
+    try:
+        resp, _devices = await for_device_set(reservation_id, send, db=db)
+    except DeviceSetKeptChanging as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": FORK_DEVICE_SET_CHANGED_ERROR, "message": str(exc)},
+        ) from None
+    return resp
+
+
 @router.post("/{reservation_id}/fork/save")
 # A canvas: a large JSON body (issue #1484).
 @extends_body_limit(lambda: LARGE_JSON_BODY_BYTES)
@@ -1801,10 +1833,9 @@ async def save_reservation_fork(
     save-reconcile, stamping created_by with the authenticated user, and
     member_device_ids from the reservation's own device set (D5, the 2026-09-04
     fork endpoint-membership fix; admins get the same check, PATCH-add is the way
-    to bring a device into the reservation). Fail closed: the device list comes off
-    the already-loaded `reservation` object (a plain in-memory association proxy,
-    never a second HTTP call), so there is no unreachable-dependency case to guard
-    beyond what loading `reservation` itself already required. Cabling's structured
+    to bring a device into the reservation) with its number (`_forward_fork_save`): when
+    an edit of the set came first, the save is judged by the set after it, and a save
+    outrun three times answers 503 `fork_device_set_changed`. Cabling's structured
     409 (cross-reservation port conflict, an ARCHIVED fork, or fork_device_not_member
     naming the offending device ids) relays to the user, the port conflict with
     each holder's purpose, owner name, and window added where the caller may see that booking
@@ -1820,17 +1851,7 @@ async def save_reservation_fork(
         raise HTTPException(status_code=409, detail=FORK_SAVE_REQUIRES_ACTIVE)
 
     try:
-        resp = await _cabling_canvas_write(
-            "POST",
-            f"/internal/forks/{reservation_id}/save",
-            {
-                "canvas_data": body.canvas_data,
-                "created_by": str(user_id),
-                "member_device_ids": [str(d) for d in reservation.device_ids],
-            },
-            write_order=body.write_order,
-            apply_within=FORK_SAVE_APPLY_SECONDS,
-        )
+        resp = await _forward_fork_save(db, reservation_id, user_id, body)
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=unavailable_detail(exc))
     # One clock read when cabling's answer arrives: the save's time in the activity

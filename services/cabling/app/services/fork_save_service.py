@@ -69,14 +69,13 @@ import heapq
 import logging
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import Callable, TypeVar
 
 from fastapi import HTTPException
 from herd_common import advisory_lock
 from herd_common.fork_write_order import WriteOrder
-from herd_common.timeutil import to_utc_instant
-from sqlalchemy import func, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.connection import SHARING_SHARED, Connection
@@ -101,6 +100,7 @@ from app.services.device_types import (
     DeviceTypesUnavailable,
     fetch_device_types,
 )
+from app.services.fork_device_set import take_device_set
 from app.services.fork_write_order import take_turn
 from app.services.l3_intent import L3NodeCandidate, RouteSpec
 from app.services.l3_validation import route_causes_invalid, validate_canvas_l3
@@ -214,6 +214,28 @@ def assert_endpoints_are_members(canvas: dict | None, member_device_ids: set[uui
                 "device_ids": sorted(str(device_id) for device_id in offending),
             },
         )
+
+
+async def assert_endpoints_are_members_of_the_newest_set(
+    db: AsyncSession,
+    canvas: dict | None,
+    member_device_ids: set[uuid.UUID],
+    reservation_id: uuid.UUID,
+    device_set_number: int | None,
+) -> None:
+    """``assert_endpoints_are_members``, for a write judged before it takes its number
+    (TOPO-ORDER-3).
+
+    A canvas that names another device is refused under an older number by
+    ``take_device_set``, so the caller sends the present set, and by its devices under any
+    other. Either refusal ends the request and rolls back, so it keeps no number. A canvas
+    that passes takes none here: the write itself does, in its own transaction.
+    """
+    try:
+        assert_endpoints_are_members(canvas, member_device_ids)
+    except HTTPException:
+        await take_device_set(db, reservation_id, device_set_number)
+        raise
 
 
 @dataclass(frozen=True)
@@ -1581,6 +1603,46 @@ async def check_claims_after_choice(
         raise
 
 
+async def _reconcile_l3_rows(
+    db: AsyncSession,
+    fork_id: uuid.UUID,
+    intended_routes: dict[uuid.UUID, list[RouteSpec]],
+    validated_config_version_ids: dict[uuid.UUID, uuid.UUID | None],
+    created_by: str,
+) -> tuple[int, int]:
+    """Make the fork's Layer 3 route rows the ``intended_routes`` (ADR 0014 phase 1,
+    issue #34), and return how many were built and how many released.
+
+    A step of ``save_fork``'s ``reconcile()``, after the wiring release/build staging. The
+    gate already ran, and ``intended_routes`` was already parsed, once, outside that closure
+    (see ``save_fork``'s docstring); this only re-reads the fork's CURRENT ``ForkL3Route``
+    rows fresh and reconciles them, so a version-race retry recomputes the delta against
+    the winner's committed rows without repeating any inventory call.
+    """
+    old_l3_rows = (
+        (await db.execute(select(ForkL3Route).where(ForkL3Route.fork_id == fork_id)))
+        .scalars()
+        .all()
+    )
+    l3_to_release, l3_to_build, _l3_unchanged_count = reconcile_l3_route_sets(
+        old_l3_rows, intended_routes
+    )
+    for row in l3_to_release:
+        await db.delete(row)
+    await db.flush()
+    for device_id, route in l3_to_build:
+        db.add(
+            l3_row_from_spec(
+                fork_id,
+                device_id,
+                route,
+                created_by,
+                validated_config_version_ids.get(device_id),
+            )
+        )
+    return len(l3_to_build), len(l3_to_release)
+
+
 async def save_fork(
     db: AsyncSession,
     fork: ReservationFork,
@@ -1593,6 +1655,7 @@ async def save_fork(
     context: ForkPathContext | None = None,
     write_order: WriteOrder | None = None,
     apply_by: datetime | None = None,
+    device_set_number: int | None = None,
 ) -> ForkSaveResult:
     """Reconcile a fork's wiring against a submitted canvas and append a version.
 
@@ -1605,9 +1668,10 @@ async def save_fork(
     already refused an ARCHIVED fork.
 
     ``member_device_ids`` is the reservation's device set (D2, the 2026-09-04 fork
-    endpoint-membership fix): ``assert_endpoints_are_members`` runs first inside
-    ``reconcile()``, before the port-claim check, so a canvas naming a foreign device
-    is refused with 409 and leaves fork_connections and fork_versions untouched.
+    endpoint-membership fix): ``assert_endpoints_are_members`` runs inside
+    ``reconcile()`` once the set's number is taken, before the port-claim check, so a
+    canvas naming a foreign device is refused with 409 and leaves fork_connections and
+    fork_versions untouched.
 
     ADR 0014 phase 1 (issue #34), restructured by the R3 review fix on 2ade362c:
     ``wiring_resolution`` and ``intended_routes`` are computed and (S5 review fix,
@@ -1635,27 +1699,25 @@ async def save_fork(
     ``write_order`` and ``apply_by`` are the save's place among its session's canvases and
     the moment its commit must start by (``fork_write_order``). The mark is raised inside
     ``reconcile()``: a version-race retry rolled it back and gave up the row lock, and a
-    newer canvas may have been stored since.
+    newer canvas may have been stored since. ``device_set_number``, the number of the set
+    ``member_device_ids`` is, is taken there for the same reason (``fork_device_set``).
     """
     # Capture the id up front: a version-race rollback expires ``fork``, and a later
     # lazy ``fork.id`` read inside the reconcile closure would attempt synchronous IO
     # off the async loop. Setting ``fork.canvas_data`` is a plain attribute write and
     # needs no load.
-    fork_id = fork.id
+    fork_id, reservation_id = fork.id, fork.reservation_id
     new_specs = wiring_resolution.specs
     validated_config_version_ids = validated_config_version_ids or {}
 
     result: dict = {}
 
     async def reconcile() -> None:
+        await take_device_set(db, reservation_id, device_set_number)
         assert_endpoints_are_members(canvas_data, member_device_ids)
         await take_turn(db, fork_id, write_order, apply_by)
         fork.canvas_data = canvas_data
-        old_rows = (
-            (await db.execute(select(ForkConnection).where(ForkConnection.fork_id == fork_id)))
-            .scalars()
-            .all()
-        )
+        old_rows = await _fork_connection_rows(db, fork_id)
         if context is not None and (
             frozenset(_row_identity(row) for row in old_rows) != context.old_identities
         ):
@@ -1708,36 +1770,9 @@ async def save_fork(
         result["built"] = list(to_build)
         result["unchanged_count"] = unchanged_count
 
-        # ADR 0014 phase 1 (issue #34): Layer 3 routing-intent set reconcile, after
-        # the wiring release/build staging above. The gate already ran, and
-        # ``intended_routes`` was already parsed, once, outside this closure (see
-        # save_fork's docstring); this only re-reads the fork's CURRENT
-        # ForkL3Route rows fresh and reconciles them, so a version-race retry
-        # recomputes the delta against the winner's committed rows without
-        # repeating any inventory call.
-        old_l3_rows = (
-            (await db.execute(select(ForkL3Route).where(ForkL3Route.fork_id == fork_id)))
-            .scalars()
-            .all()
+        result["l3_routes_built"], result["l3_routes_released"] = await _reconcile_l3_rows(
+            db, fork_id, intended_routes, validated_config_version_ids, created_by
         )
-        l3_to_release, l3_to_build, _l3_unchanged_count = reconcile_l3_route_sets(
-            old_l3_rows, intended_routes
-        )
-        for row in l3_to_release:
-            await db.delete(row)
-        await db.flush()
-        for device_id, route in l3_to_build:
-            db.add(
-                l3_row_from_spec(
-                    fork_id,
-                    device_id,
-                    route,
-                    created_by,
-                    validated_config_version_ids.get(device_id),
-                )
-            )
-        result["l3_routes_built"] = len(l3_to_build)
-        result["l3_routes_released"] = len(l3_to_release)
 
     await reconcile()
     # Consume the restore-to-draft marker (issue #622): if the draft being saved was
@@ -1862,44 +1897,111 @@ def _link_paths_after_prune(
     )
 
 
-async def fork_prune_permit(db: AsyncSession, fork: ReservationFork) -> str:
-    """The permit that lets a prune act on the fork as it stands (TOPO-PRUNE-5): the
-    fork row's `updated_at` and its latest version number. A write that changes the
-    draft moves the first, a save or a prune that appends a version moves the second."""
-    latest = (
-        await db.execute(
-            select(func.max(ForkVersion.version_number)).where(ForkVersion.fork_id == fork.id)
+async def _latest_fork_version(db: AsyncSession, fork_id: uuid.UUID) -> ForkVersion | None:
+    """The fork's version with the highest number, its stored link paths included."""
+    return (
+        (
+            await db.execute(
+                select(ForkVersion)
+                .where(ForkVersion.fork_id == fork_id)
+                .order_by(ForkVersion.version_number.desc())
+                .limit(1)
+            )
         )
-    ).scalar_one()
-    return f"{to_utc_instant(fork.updated_at).isoformat()}/{latest or 0}"
-
-
-async def issue_fork_prune_permit(db: AsyncSession, fork: ReservationFork) -> str:
-    """Make every permit given for this fork before void, commit, and return a new one
-    (TOPO-PRUNE-5, issue #2379).
-
-    A prune can reach the fork long after its caller stopped waiting for it, for
-    example when it waited here for the row lock. By then the reservation may hold the
-    device again. So reservations takes a permit before it reads which devices are
-    booked, and an edit that books a device whose prune is still owed takes one too,
-    which voids the permit of any prune still on its way.
-
-    The caller holds the fork's row lock. `updated_at` only ever moves forward here,
-    also when this host's clock is behind the stored value, and in every other write of the
-    row (`ReservationFork`), so no two permits are equal and a void one stays void.
-    """
-    fork.updated_at = max(
-        datetime.now(timezone.utc), to_utc_instant(fork.updated_at) + timedelta(microseconds=1)
+        .scalars()
+        .first()
     )
-    permit = await fork_prune_permit(db, fork)
-    await db.commit()
-    return permit
+
+
+async def _fork_connection_rows(db: AsyncSession, fork_id: uuid.UUID) -> list[ForkConnection]:
+    return (
+        (await db.execute(select(ForkConnection).where(ForkConnection.fork_id == fork_id)))
+        .scalars()
+        .all()
+    )
+
+
+async def _l3_rows_of_devices(
+    db: AsyncSession, fork_id: uuid.UUID, device_ids: list[uuid.UUID]
+) -> list[ForkL3Route]:
+    """The routes a prune of ``device_ids`` releases (ADR 0014 phase 1, issue #34): a removed
+    device's L3 routing intent releases outright, no edge-incidence reasoning needed (a route
+    belongs to the switch itself, not to any particular edge, unlike a wiring hop that can be
+    a surviving through-hop of a different edge)."""
+    return (
+        (
+            await db.execute(
+                select(ForkL3Route).where(
+                    ForkL3Route.fork_id == fork_id, ForkL3Route.device_id.in_(device_ids)
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
+async def _plan_prune(
+    version: ForkVersion | None, rows: list[ForkConnection], removed: set[str]
+) -> tuple[dict | None, list[ForkConnection], dict[uuid.UUID, str | None], bool]:
+    """The saved canvas without the removed devices, the rows that release, the key
+    of each row that stays, and whether the rows are grouped otherwise. A saved canvas
+    that fails the shape check is read as none, and the version appended holds null."""
+    stored = version.canvas_data if version is not None else None
+    saved = (
+        await readable_canvas_or_none(stored, kind="fork_version", row_id=version.id)
+        if version is not None
+        else None
+    )
+    lines = await load_fork_lines(
+        saved,
+        version.link_paths if version is not None else None,
+        rows,
+    )
+    released = _rows_released_by_prune(rows, removed, lines)
+    gone = {row.id for row in released}
+    staying = [row for row in rows if row.id not in gone]
+    # The lines that end on a removed device leave the canvas with it, so what they
+    # shared with another line is that line's now.
+    left = ForkLines(
+        lines=tuple(
+            (idx, info)
+            for idx, info in lines.lines
+            if str(info[0]) not in removed and str(info[1]) not in removed
+        ),
+        paths=None
+        if lines.paths is None
+        else {
+            line: hops
+            for line, hops in lines.paths.items()
+            if not any(device in removed for device, _port in line)
+        },
+    )
+    keys = left.key_by_cable()
+    return (
+        prune_canvas_for_devices(saved, removed)[0],
+        released,
+        {row.id: left.key_of(row, keys) for row in staying},
+        _grouped_otherwise(staying, keys, left),
+    )
+
+
+async def _pruned_draft(
+    draft: dict | None, removed: set[str], fork_id: uuid.UUID
+) -> tuple[dict | None, bool]:
+    # A draft that fails the shape check is left as it is (a later save
+    # replaces it, and its membership check refuses a removed device).
+    readable = await readable_canvas_or_none(draft, kind="fork", row_id=fork_id)
+    if readable is None:
+        return draft, False
+    return prune_canvas_for_devices(readable, removed)
 
 
 async def prune_fork_devices(
     db: AsyncSession,
     fork: ReservationFork,
     device_ids: list[uuid.UUID],
+    device_set_number: int | None = None,
 ) -> ForkPruneResult:
     """Release removed devices' wiring from the fork's INTENDED set (issue #459).
 
@@ -1933,110 +2035,27 @@ async def prune_fork_devices(
     #2283 left behind. Execution paired those hops wrongly then, and only a new version
     makes it apply the fork again (WIRE-ORDER-3). The rows take their keys in it, so the
     replay finds them right.
+
+    ``device_set_number`` is that of the device set the removed devices were judged against.
+    It is taken before anything is read (``fork_device_set``), and again on a version-race
+    retry, whose rollback gave it up.
     """
     removed = {str(d) for d in device_ids}
-    fork_id = fork.id
+    fork_id, reservation_id = fork.id, fork.reservation_id
+    await take_device_set(db, reservation_id, device_set_number)
 
-    async def _latest_version() -> ForkVersion | None:
-        return (
-            (
-                await db.execute(
-                    select(ForkVersion)
-                    .where(ForkVersion.fork_id == fork_id)
-                    .order_by(ForkVersion.version_number.desc())
-                    .limit(1)
-                )
-            )
-            .scalars()
-            .first()
-        )
-
-    async def _current_rows() -> list[ForkConnection]:
-        return (
-            (await db.execute(select(ForkConnection).where(ForkConnection.fork_id == fork_id)))
-            .scalars()
-            .all()
-        )
-
-    async def _current_l3_rows() -> list[ForkL3Route]:
-        # ADR 0014 phase 1 (issue #34): a removed device's L3 routing intent
-        # releases outright, no edge-incidence reasoning needed (a route belongs
-        # to the switch itself, not to any particular edge, unlike a wiring hop
-        # that can be a surviving through-hop of a different edge).
-        return (
-            (
-                await db.execute(
-                    select(ForkL3Route).where(
-                        ForkL3Route.fork_id == fork_id, ForkL3Route.device_id.in_(device_ids)
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-
-    async def _plan(
-        version: ForkVersion | None, rows: list[ForkConnection]
-    ) -> tuple[dict | None, list[ForkConnection], dict[uuid.UUID, str | None], bool]:
-        """The saved canvas without the removed devices, the rows that release, the key
-        of each row that stays, and whether the rows are grouped otherwise. A saved canvas
-        that fails the shape check is read as none, and the version appended holds null."""
-        stored = version.canvas_data if version is not None else None
-        saved = (
-            await readable_canvas_or_none(stored, kind="fork_version", row_id=version.id)
-            if version is not None
-            else None
-        )
-        lines = await load_fork_lines(
-            saved,
-            version.link_paths if version is not None else None,
-            rows,
-        )
-        released = _rows_released_by_prune(rows, removed, lines)
-        gone = {row.id for row in released}
-        staying = [row for row in rows if row.id not in gone]
-        # The lines that end on a removed device leave the canvas with it, so what they
-        # shared with another line is that line's now.
-        left = ForkLines(
-            lines=tuple(
-                (idx, info)
-                for idx, info in lines.lines
-                if str(info[0]) not in removed and str(info[1]) not in removed
-            ),
-            paths=None
-            if lines.paths is None
-            else {
-                line: hops
-                for line, hops in lines.paths.items()
-                if not any(device in removed for device, _port in line)
-            },
-        )
-        keys = left.key_by_cable()
-        return (
-            prune_canvas_for_devices(saved, removed)[0],
-            released,
-            {row.id: left.key_of(row, keys) for row in staying},
-            _grouped_otherwise(staying, keys, left),
-        )
-
-    async def _pruned_draft(draft: dict | None) -> tuple[dict | None, bool]:
-        # A draft that fails the shape check is left as it is (a later save
-        # replaces it, and its membership check refuses a removed device).
-        readable = await readable_canvas_or_none(draft, kind="fork", row_id=fork_id)
-        if readable is None:
-            return draft, False
-        return prune_canvas_for_devices(readable, removed)
-
-    latest = await _latest_version()
+    latest = await _latest_fork_version(db, fork_id)
     current_version = latest.version_number if latest is not None else 0
-    _saved, to_release, _keys, grouped_otherwise = await _plan(latest, await _current_rows())
-    l3_to_release_precheck = await _current_l3_rows()
-    pruned_draft, draft_changed = await _pruned_draft(fork.canvas_data)
+    _saved, to_release, _keys, grouped_otherwise = await _plan_prune(
+        latest, await _fork_connection_rows(db, fork_id), removed
+    )
+    l3_to_release_precheck = await _l3_rows_of_devices(db, fork_id, device_ids)
+    pruned_draft, draft_changed = await _pruned_draft(fork.canvas_data, removed, fork_id)
 
     if not to_release and not l3_to_release_precheck and not grouped_otherwise:
         if draft_changed:
             fork.canvas_data = pruned_draft
-            await db.commit()
+        await db.commit()
         return ForkPruneResult(
             fork_id=fork_id, version_number=current_version, changed=False, released=[]
         )
@@ -2045,6 +2064,7 @@ async def prune_fork_devices(
     snapshot = ForkVersion(fork_id=fork_id, canvas_data=None)
 
     async def reconcile() -> None:
+        await take_device_set(db, reservation_id, device_set_number)
         # Re-read committed state fresh: identical to the setup reads on the first
         # pass, and recomputed against the winner's rows on a version-race retry
         # (which may have replaced the draft, appended a version, or already released
@@ -2055,11 +2075,13 @@ async def prune_fork_devices(
                 select(ReservationFork.canvas_data).where(ReservationFork.id == fork_id)
             )
         ).scalar_one()
-        fork.canvas_data = (await _pruned_draft(committed_draft))[0]
+        fork.canvas_data = (await _pruned_draft(committed_draft, removed, fork_id))[0]
 
-        latest_now = await _latest_version()
-        rows_now = await _current_rows()
-        snapshot.canvas_data, release_rows, keys_now, _ = await _plan(latest_now, rows_now)
+        latest_now = await _latest_fork_version(db, fork_id)
+        rows_now = await _fork_connection_rows(db, fork_id)
+        snapshot.canvas_data, release_rows, keys_now, _ = await _plan_prune(
+            latest_now, rows_now, removed
+        )
         snapshot.link_paths = _link_paths_after_prune(
             latest_now.link_paths if latest_now is not None else None, removed, release_rows
         )
@@ -2074,7 +2096,7 @@ async def prune_fork_devices(
         # release just above) so a version-race retry recomputes against the
         # winner's committed rows rather than double-deleting or missing rows a
         # concurrent writer added.
-        l3_release_rows = await _current_l3_rows()
+        l3_release_rows = await _l3_rows_of_devices(db, fork_id, device_ids)
         for row in l3_release_rows:
             await db.delete(row)
 
@@ -2099,12 +2121,11 @@ __all__ = [
     "ForkSaveResult",
     "WireSpec",
     "assert_endpoints_are_members",
+    "assert_endpoints_are_members_of_the_newest_set",
     "assert_no_port_claims",
     "classify_element_edge",
     "connection_identity",
-    "fork_prune_permit",
     "gate_l3_intent",
-    "issue_fork_prune_permit",
     "l3_intent_changed",
     "l3_row_from_spec",
     "line_keys",

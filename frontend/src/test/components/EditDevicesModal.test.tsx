@@ -379,6 +379,32 @@ describe("EditDevicesModal", () => {
     expect(onUpdated).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it("says that nothing was changed when a service HERD needs did not answer", async () => {
+    server.use(
+      http.patch("/api/reservations/:id", () =>
+        HttpResponse.json(
+          { detail: "Failed to contact cabling service: ConnectError" },
+          { status: 503 },
+        ),
+      ),
+    );
+    const { onClose, onUpdated } = renderModal();
+    await waitFor(() => expect(screen.getByText("router-alpha")).toBeInTheDocument());
+
+    fireEvent.click(await screen.findByText("switch-gamma"));
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        "The reservation was not changed. Try again in a minute. Reason: Failed to contact cabling service: ConnectError",
+      ),
+    );
+    // The choice stays on the screen, to be saved again.
+    expect(screen.getByText("Selected Devices (3)")).toBeInTheDocument();
+    expect(onUpdated).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
 });
 
 describe("EditDevicesModal keyboard and names (issue #1405)", () => {

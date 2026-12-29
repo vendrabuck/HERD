@@ -20,6 +20,7 @@ from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.routers.reservations import bearer_scheme
+from app.services import reservation_service
 from httpx import ASGITransport, AsyncClient
 
 from tests._harness import engine, override_bearer, override_get_db
@@ -100,3 +101,26 @@ def make_client():
 
     yield _make
     app.dependency_overrides.clear()
+
+
+_TELL_DEVICE_SET = reservation_service._tell_device_set
+
+
+@pytest.fixture(autouse=True)
+def _cabling_takes_the_number_of_every_edit():
+    """Stub the call an edit of an ACTIVE reservation's devices makes to cabling before it
+    commits (RES-FORK-27), for every test in this directory.
+
+    This sandbox has no cabling, so without it every test that edits the devices of an
+    ACTIVE reservation, whatever it is about, would be answered 503. A test of that call,
+    or one whose stand-in answers it, asks for `edits_tell_cabling` below.
+    """
+    with patch("app.services.reservation_service._tell_device_set", new=AsyncMock()):
+        yield
+
+
+@pytest.fixture
+def edits_tell_cabling(_cabling_takes_the_number_of_every_edit):
+    """The real call, which goes out through `_cabling_fork_call`."""
+    with patch("app.services.reservation_service._tell_device_set", new=_TELL_DEVICE_SET):
+        yield

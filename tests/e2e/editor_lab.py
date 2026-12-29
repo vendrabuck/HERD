@@ -273,7 +273,7 @@ class Cleanup:
             self.api.call("PUT", f"/cabling/topologies/{topology_id}", json={"canvas_data": canvas})
         return topology_id
 
-    def reservation(self, device_ids: list[str], topology_id: str, purpose: str) -> str:
+    def reservation(self, device_ids: list[str], topology_id: str | None, purpose: str) -> str:
         now = datetime.now(timezone.utc)
         reservation_id = self.api.call(
             "POST",

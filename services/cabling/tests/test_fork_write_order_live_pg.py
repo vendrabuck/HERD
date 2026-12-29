@@ -11,7 +11,7 @@ own, and a write is held at a named place while the other one runs:
 - the retry of a save that lost its version number, beside a newer draft;
 - an archive queued behind a write;
 - twenty drafts of one session let go at once;
-- a refused write beside a prune's permit, which names the time of the fork's row.
+- a refused write, which leaves the fork's row as it was, its time included.
 
 Env contract: `HERD_TEST_PG_DSN` and `HERD_TEST_PG_REQUIRED` (herd_common.pg_live_suite).
 Each test works in a scratch schema of its own, dropped after it, so no sweep of a running
@@ -377,10 +377,9 @@ async def test_of_twenty_drafts_at_once_the_newest_stays(fork):
 
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("why", ["older", "late at the row lock", "late at the commit"])
-async def test_a_refused_write_leaves_a_prunes_permit_good(fork, monkeypatch, why, kind):
-    """TOPO-PRUNE-5: the permit names the time of the fork's row, which every write that is
-    stored moves. One refused for its order or its time moves nothing, also when its canvas
-    was already sent to the database, so the prune that was permitted is carried out."""
+async def test_a_refused_write_leaves_the_forks_row_as_it_was(fork, monkeypatch, why, kind):
+    """A write refused for its order or its time moves nothing, `updated_at` included, also
+    when its canvas was already sent to the database."""
     now = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
     clock, real = {"now": now}, fork_write_order.commit_in_time
 
@@ -390,7 +389,6 @@ async def test_a_refused_write_leaves_a_prunes_permit_good(fork, monkeypatch, wh
         await real(db, apply_by)
 
     assert (await fork.write("save", 6)).status_code == 200
-    permit = await fork.client.post(f"/internal/forks/{fork.rid}/prune-permit")
     before = await fork.read(), await fork.marks()
     monkeypatch.setattr(fork_write_order, "_utc_now", lambda: clock["now"])
     if why == "late at the commit":
@@ -403,10 +401,4 @@ async def test_a_refused_write_leaves_a_prunes_permit_good(fork, monkeypatch, wh
         limit = now + timedelta(seconds=1 if why == "late at the commit" else -1)
         refused = await fork.write(kind, 7, apply_by=limit)
         assert _refused(refused, FORK_WRITE_EXPIRED_DETAIL), refused.text
-    # `updated_at` included.
     assert (await fork.read(), await fork.marks()) == before
-    pruned = await fork.client.post(
-        f"/internal/forks/{fork.rid}/prune-devices",
-        json={"device_ids": fork.members[1:], "permit": permit.json()["permit"]},
-    )
-    assert (pruned.status_code, pruned.json().get("changed")) == (200, True), pruned.text

@@ -1,6 +1,7 @@
 import toast from "react-hot-toast";
 import {
   errorDetail,
+  responseStatus,
   windowConflictDetail,
   windowConflictErrorText,
   type DeviceNameLookup,
@@ -26,11 +27,17 @@ export function namedRefusalText(err: unknown, nameOf: DeviceNameLookup): string
   return refusedByNameText(err, "Update refused", nameOf) ?? topologyKeepsDeviceText(err, nameOf);
 }
 
+/** The first line for an edit no service could carry out: what became of it, and what next. */
+export const NOTHING_CHANGED_TEXT = "The reservation was not changed. Try again in a minute.";
+
 /**
  * The error toast for a failed reservation create or PATCH (issue #1939): the text of
  * `namedRefusalText`; for every other failure, an older server's plain 409 included, the
  * server's sentence through `errorDetail`, or `fallback`. `liveLineHint` is a last line,
  * the next step, for a refusal that names lines of the reservation's own wiring.
+ *
+ * A 503 is the server's word that a service it needs did not answer and that the
+ * reservation is as it was (`knownUnchanged`, RES-FORK-27), so the toast says so first.
  */
 export function toastReservationSaveFailure(
   err: unknown,
@@ -40,7 +47,8 @@ export function toastReservationSaveFailure(
 ): void {
   const named = namedRefusalText(err, nameOf);
   if (named === null) {
-    toast.error(errorDetail(err, fallback));
+    const text = errorDetail(err, fallback);
+    toast.error(responseStatus(err) === 503 ? `${NOTHING_CHANGED_TEXT} Reason: ${text}` : text);
     return;
   }
   const hint = liveLineHint !== undefined && refusesLinesOfTheReservation(err) ? `\n${liveLineHint}` : "";

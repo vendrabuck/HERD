@@ -38,13 +38,13 @@ from app.models.reservation import (
 )
 from app.routers import purpose_review
 from app.routers.reservations import bearer_scheme
-from app.services import purpose_service
+from app.services import fork_device_set, purpose_service
 from app.services import reservation_service as svc
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tests._fork_prune_permits import GivingPermits
+from tests._fork_stand_in import TakingNumbers
 from tests._harness import override_bearer
 
 SVC = "app.services.reservation_service"
@@ -121,6 +121,7 @@ class Sessions:
 def sessions(monkeypatch):
     seen = Sessions()
     monkeypatch.setattr(svc, "AsyncSessionLocal", seen._recorded(AsyncSessionLocal))
+    monkeypatch.setattr(fork_device_set, "AsyncSessionLocal", seen._recorded(AsyncSessionLocal))
     monkeypatch.setattr(purpose_service, "AsyncSessionLocal", seen._recorded(AsyncSessionLocal))
     monkeypatch.setattr(purpose_review, "AsyncSessionLocal", seen._recorded(AsyncSessionLocal))
     monkeypatch.setattr(svc, "AsyncSession", seen._recorded(AsyncSession))
@@ -261,11 +262,11 @@ async def _patch(client):
     mine = await _insert([E, keep], NOW, NOW + 3 * H, status=ReservationStatus.ACTIVE)
     await _insert([D], NOW + 2 * H, NOW + 3 * H)
     pruned = httpx.Response(200, json={"changed": True, "version_number": 2, "released": []})
-    with patch(f"{SVC}._cabling_fork_call", new=GivingPermits(AsyncMock(return_value=pruned))):
+    with patch(f"{SVC}._cabling_fork_call", new=TakingNumbers(AsyncMock(return_value=pruned))):
         resp = await client.patch(f"/{mine}", json={"device_ids": [str(keep), str(D)]})
     prune = [
-        "_begin_prune_attempt",
-        "_devices_due_a_prune",
+        "device_set_to_send",
+        "_devices_marked_for_a_prune",
         "_prune_removed_devices_from_fork",
         "_clear_pending_fork_prune",
     ]
@@ -408,7 +409,7 @@ async def test_a_fork_read_that_creates_the_fork_is_in_no_transaction_when_it_st
     ):
         resp = await client.get(f"/{mine}/fork")
     assert resp.status_code == (200 if status_code == 201 else 503), resp.text
-    assert sessions.opened == [("_record_wiring_refusal", False)]
+    assert sessions.opened == [("device_set_to_send", False), ("_record_wiring_refusal", False)]
 
 
 @pytest.mark.parametrize("outcome", ["ok", "failed"])

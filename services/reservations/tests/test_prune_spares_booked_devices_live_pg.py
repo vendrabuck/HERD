@@ -3,15 +3,17 @@
 
 The real `update_reservation` and the real sweep step run on their own connections with
 their transactions held open against each other, over one stand-in fork that keeps
-cabling's permit rule (`_fork_prune_permits.StandInFork`; cabling's half is
-`services/cabling/tests/test_fork_prune_permit_live_pg.py`). SQLite, which the unit suite
-uses, takes no row lock, so only this suite shows who waits for whom:
+cabling's rule for the number of the device set (`_fork_stand_in.StandInFork`; cabling's
+half is `services/cabling/tests/test_fork_device_set_live_pg.py`, and both services
+together are `test_fork_device_set_live_pg.py`). SQLite, which the unit suite uses, takes
+no row lock, so only this suite shows who waits for whom:
 
-- the add holds its reservation's row and has not committed: the sweep, which had read the
-  marker and has its permit, waits for that row and then finds the device held;
-- the sweep holds the row and has judged the device due a prune: the add waits, then voids
-  the permit before it commits, and the prune, still on its way, changes nothing;
-- two sweeps of one marker, and an add that commits at each step of a sweep.
+- the add holds its reservation's row, has told its number, and has not committed: the
+  sweep waits for that row and then finds the device held;
+- the sweep holds the row and reads the devices held: the add waits, then tells a higher
+  number before it commits, and the sweep's prune, still on its way, changes nothing;
+- two sweeps of one marker, an add that commits at each step of a sweep, and two calls that
+  go past one number cabling was told.
 
 A wait is seen in `pg_stat_activity` under the connection's own application name, never
 assumed from a sleep. Every row is committed in a scratch schema of the test's own that
@@ -33,13 +35,14 @@ from app.models.reservation import (
     TopologyType,
 )
 from app.schemas.reservation import ReservationUpdate
+from app.services import fork_device_set
 from app.services import reservation_service as svc
 from app.tasks.expiration import _run_pending_prune_reconcile
 from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from tests._fork_prune_permits import StandInFork
+from tests._fork_stand_in import StandInFork
 from tests._scratch_ledger import scratch_ledger
 
 _PG = pg_live_target()
@@ -54,7 +57,13 @@ def _fail_when_pg_live_cannot_run():
         pytest.fail(_PG.failure)
 
 
+@pytest.fixture(autouse=True)
+def _edits_tell_cabling(edits_tell_cabling):
+    """Every edit here makes its call to cabling (conftest.py stubs it elsewhere)."""
+
+
 SVC = "app.services.reservation_service"
+READS_THE_SET = "app.services.fork_device_set.device_set_to_send"
 OWNER = uuid.uuid4()
 LIMIT = 15.0
 
@@ -197,6 +206,7 @@ async def actors(monkeypatch):
                 patch(f"{SVC}._update_device_statuses", new=AsyncMock()),
                 # Once for the test: two sweeps at once would each restore the other's patch.
                 patch(f"{SVC}.AsyncSessionLocal", new=made.sweeps_sessions),
+                patch("app.services.fork_device_set.AsyncSessionLocal", new=made.sweeps_sessions),
                 patch("app.tasks.expiration.AsyncSessionLocal", new=made.sweeps_sessions),
             ):
                 yield made
@@ -208,29 +218,29 @@ async def test_a_sweep_that_read_the_marker_waits_for_an_open_add_and_spares_the
     a, b = uuid.uuid4(), uuid.uuid4()
     rid = await actors.book(a, marker=[b])
     fork = StandInFork([a, b])
-    judging, adding = _Gate(), _Gate()
-    real_judge, real_void = svc._devices_due_a_prune, svc._void_fork_prune_permits
+    reading, adding = _Gate(), _Gate()
+    real_read, real_tell = fork_device_set.device_set_to_send, svc._tell_device_set
 
-    async def judge(*args):
-        await judging.stop()
-        return await real_judge(*args)
+    async def read(*args):
+        await reading.stop()
+        return await real_read(*args)
 
-    async def void(*args):
-        await real_void(*args)
+    async def tell(*args):
+        await real_tell(*args)
         await adding.stop()
 
     with (
         patch(f"{SVC}._cabling_fork_call", new=fork),
-        patch(f"{SVC}._devices_due_a_prune", new=judge),
-        patch(f"{SVC}._void_fork_prune_permits", new=void),
+        patch(READS_THE_SET, new=read),
+        patch(f"{SVC}._tell_device_set", new=tell),
     ):
         sweep = actors.start(actors.sweep())
-        await asyncio.wait_for(judging.reached.wait(), LIMIT)
+        await asyncio.wait_for(reading.reached.wait(), LIMIT)
         add = actors.start(actors.add(rid, a, b))
         await asyncio.wait_for(adding.reached.wait(), LIMIT)
         # The add holds the row and has committed nothing.
         assert await actors.held(rid) == {str(a)}
-        judging.go.set()
+        reading.go.set()
         await actors.wait_until_it_waits_for_a_lock("the_sweep", sweep)
         adding.go.set()
         await asyncio.wait_for(asyncio.gather(add, sweep), LIMIT)
@@ -240,76 +250,92 @@ async def test_a_sweep_that_read_the_marker_waits_for_an_open_add_and_spares_the
     assert (await actors.held(rid), await actors.owed(rid)) == ({str(a), str(b)}, "SQL NULL")
 
 
-async def test_an_add_waits_for_the_sweeps_judgment_and_voids_the_prune_that_follows(actors):
+async def test_an_add_waits_for_the_sweeps_read_and_outruns_the_prune_that_follows(actors):
     a, b = uuid.uuid4(), uuid.uuid4()
     rid = await actors.book(a, marker=[b])
     fork = StandInFork([a, b])
-    row_locked = _Gate()
-    real_judge = svc._devices_due_a_prune
+    row_locked, marker_read = _Gate(), _Gate()
+    real_read, real_marked = fork_device_set.device_set_to_send, svc._devices_marked_for_a_prune
 
-    async def judge(*args):
-        _StopsHoldingTheRow.gate = row_locked
-        return await real_judge(*args)
+    async def read(*args):
+        if not row_locked.reached.is_set():
+            _StopsHoldingTheRow.gate = row_locked
+        return await real_read(*args)
+
+    async def marked(*args):
+        found = await real_marked(*args)
+        if not marker_read.reached.is_set():
+            await marker_read.stop()
+        return found
 
     with (
         patch(f"{SVC}._cabling_fork_call", new=fork),
-        patch(f"{SVC}._devices_due_a_prune", new=judge),
+        patch(READS_THE_SET, new=read),
+        patch(f"{SVC}._devices_marked_for_a_prune", new=marked),
     ):
         sweep = actors.start(actors.sweep())
         await asyncio.wait_for(row_locked.reached.wait(), LIMIT)
-        add = actors.start(actors.add(rid, a, b))
-        await actors.wait_until_it_waits_for_a_lock("the_add", add)
+        tells = _Gate()
+        real_tell = svc._tell_device_set
 
-        async def the_add_commits_first():
-            await asyncio.wait_for(asyncio.shield(add), LIMIT)
+        async def tell(*args):
+            await tells.stop()
+            await real_tell(*args)
 
-        fork.before_a_prune = the_add_commits_first
-        row_locked.go.set()
-        await asyncio.wait_for(asyncio.gather(add, sweep), LIMIT)
+        with patch(f"{SVC}._tell_device_set", new=tell):
+            add = actors.start(actors.add(rid, a, b))
+            await actors.wait_until_it_waits_for_a_lock("the_add", add)
+            row_locked.go.set()
+            # The add has the row now and has told nothing; the sweep judged B due.
+            await asyncio.wait_for(tells.reached.wait(), LIMIT)
+            await asyncio.wait_for(marker_read.reached.wait(), LIMIT)
 
-    assert (fork.asked, fork.refused_as_void) == ([[str(b)]], 1)
+            async def the_add_commits_first():
+                tells.go.set()
+                await asyncio.wait_for(asyncio.shield(add), LIMIT)
+
+            fork.before_a_prune = the_add_commits_first
+            marker_read.go.set()
+            await asyncio.wait_for(asyncio.gather(add, sweep), LIMIT)
+
+    assert (fork.asked, fork.refused_as_older) == ([[str(b)]], 1)
     assert fork.drawn == {str(a), str(b)}, "a prune sent before the add took the device"
     assert (await actors.held(rid), await actors.owed(rid)) == ({str(a), str(b)}, "SQL NULL")
 
 
 async def test_a_sweep_that_read_a_marker_another_settled_prunes_nothing(actors):
     """The first sweep has read the marker and asked nothing yet; the second prunes the
-    device and clears the marker; a tab that still draws it stores its draft. An edit that
-    adds the device while the first sweep's prune would be on its way voids nothing."""
+    device and clears the marker; a tab that still draws it stores its draft."""
     a, b = uuid.uuid4(), uuid.uuid4()
     rid = await actors.book(a, marker=[b])
     fork = StandInFork([a, b])
-    asking = _Gate()
-    real_ask = svc._ask_fork_prune_permit
+    reading = _Gate()
+    real_read = fork_device_set.device_set_to_send
 
-    async def ask(*args):
-        if not asking.reached.is_set():
-            await asking.stop()
-        return await real_ask(*args)
-
-    async def the_add_commits():
-        await asyncio.wait_for(actors.add(rid, a, b), LIMIT)
+    async def read(*args):
+        if not reading.reached.is_set():
+            await reading.stop()
+        return await real_read(*args)
 
     with (
         patch(f"{SVC}._cabling_fork_call", new=fork),
-        patch(f"{SVC}._ask_fork_prune_permit", new=ask),
+        patch(READS_THE_SET, new=read),
     ):
         first = actors.start(actors.sweep())
-        await asyncio.wait_for(asking.reached.wait(), LIMIT)
+        await asyncio.wait_for(reading.reached.wait(), LIMIT)
         await asyncio.wait_for(actors.sweep(), LIMIT)
         assert (fork.asked, await actors.owed(rid)) == ([[str(b)]], "SQL NULL")
         fork.draw(b)
-        fork.before_a_prune = the_add_commits
-        asking.go.set()
+        reading.go.set()
         await asyncio.wait_for(first, LIMIT)
-        if fork.before_a_prune is not None:
-            await the_add_commits()
-    assert fork.drawn == {str(a), str(b)}, "a prune took a device the add had booked"
+        assert fork.asked == [[str(b)]]
+        await asyncio.wait_for(actors.add(rid, a, b), LIMIT)
+    assert fork.drawn == {str(a), str(b)}
     assert (await actors.held(rid), await actors.owed(rid)) == ({str(a), str(b)}, "SQL NULL")
 
 
 @pytest.mark.parametrize("first_prune", ["ok", "no_fork"])
-async def test_a_late_end_of_a_prune_leaves_the_newer_debt_and_its_void(actors, first_prune):
+async def test_a_late_end_of_a_prune_leaves_the_newer_debt(actors, first_prune):
     """The first removal's prune is carried out, or finds no fork yet, and its end is held
     open. The device is added, wired, and removed again; while the second prune is on its
     way the first ends and the device is added once more."""
@@ -350,68 +376,51 @@ async def test_a_late_end_of_a_prune_leaves_the_newer_debt_and_its_void(actors, 
     assert (await actors.held(rid), await actors.owed(rid)) == ({str(a), str(b)}, "SQL NULL")
 
 
-async def test_a_sweep_waits_for_the_judgment_of_another_and_voids_its_prune(actors):
-    """The first holds the row as it judges; the second waits to begin, then takes a newer
-    permit and settles the marker while the first one's prune is on its way."""
+async def test_a_sweep_waits_for_the_read_of_another_and_both_settle(actors):
+    """The first holds the row as it reads; the second waits, then settles the marker while
+    the first one's prune is on its way. Both judged the same devices, so that prune is
+    carried out, and finds nothing left."""
     a, b = uuid.uuid4(), uuid.uuid4()
     rid = await actors.book(a, marker=[b])
     fork = StandInFork([a, b])
     row_locked = _Gate()
-    real_judge = svc._devices_due_a_prune
+    real_read = fork_device_set.device_set_to_send
 
-    async def judge(*args):
+    async def read(*args):
         if not row_locked.reached.is_set():
             _StopsHoldingTheRow.gate = row_locked
-        return await real_judge(*args)
+        return await real_read(*args)
 
     with (
         patch(f"{SVC}._cabling_fork_call", new=fork),
-        patch(f"{SVC}._devices_due_a_prune", new=judge),
+        patch(READS_THE_SET, new=read),
     ):
         first = actors.start(actors.sweep())
         await asyncio.wait_for(row_locked.reached.wait(), LIMIT)
         second = actors.start(actors.sweep())
         await actors.wait_until_it_waits_for_a_lock("the_sweep", second)
-
-        async def the_second_settles_it():
-            await asyncio.wait_for(asyncio.shield(second), LIMIT)
-            assert await actors.owed(rid) == "SQL NULL"
-
-        fork.before_a_prune = the_second_settles_it
         row_locked.go.set()
-        await asyncio.wait_for(first, LIMIT)
+        await asyncio.wait_for(asyncio.gather(first, second), LIMIT)
 
-    assert (fork.asked, fork.refused_as_void) == ([[str(b)], [str(b)]], 1)
+    assert fork.refused_as_older == 0
+    assert {tuple(named) for named in fork.asked} == {(str(b),)}
     assert (fork.drawn, await actors.owed(rid)) == ({str(a)}, "SQL NULL")
 
 
-async def test_two_attempts_at_one_instant_hold_two_stamps_and_only_the_later_clears(actors):
-    """The clock stands still. The second waits for the row the first one holds as it
-    begins, and reads the stamp the first one stored."""
-    a, b = uuid.uuid4(), uuid.uuid4()
-    rid = await actors.book(a, marker=[b])
-    now = datetime.now(timezone.utc)
-
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return now
-
-    begins = _Gate()
-    with patch(f"{SVC}.datetime", new=Clock):
-        _StopsHoldingTheRow.gate = begins
-        first = actors.start(svc._begin_prune_attempt(rid))
-        await asyncio.wait_for(begins.reached.wait(), LIMIT)
-        second = actors.start(svc._begin_prune_attempt(rid))
-        await actors.wait_until_it_waits_for_a_lock("the_sweep", second)
-        begins.go.set()
-        (one, owed), (two, owed_too) = await asyncio.wait_for(asyncio.gather(first, second), LIMIT)
-    assert (owed, owed_too) == ([b], [b])
-    assert (one, two) == (now, now + timedelta(microseconds=1))
-    await svc._clear_pending_fork_prune(rid, [b], one)
-    assert await actors.owed(rid) == [str(b)]
-    await svc._clear_pending_fork_prune(rid, [b], two)
-    assert await actors.owed(rid) == "SQL NULL"
+async def test_two_calls_go_past_one_number_together(actors):
+    """Cabling was told 9 by an edit that never committed, and refused both calls. The one
+    that waits for the other's row finds the number raised, and raises it no further."""
+    a = uuid.uuid4()
+    rid = await actors.book(a, marker=[])
+    row_locked = _Gate()
+    _StopsHoldingTheRow.gate = row_locked
+    first = actors.start(fork_device_set.device_set_to_send(rid, 9))
+    await asyncio.wait_for(row_locked.reached.wait(), LIMIT)
+    second = actors.start(fork_device_set.device_set_to_send(rid, 9))
+    await actors.wait_until_it_waits_for_a_lock("the_sweep", second)
+    row_locked.go.set()
+    found = await asyncio.wait_for(asyncio.gather(first, second), LIMIT)
+    assert [(f.number, f.device_ids) for f in found] == [(10, (a,)), (10, (a,))]
 
 
 async def test_two_sweeps_of_one_marker_prune_what_is_due_and_nothing_held(actors):
@@ -429,13 +438,12 @@ async def test_two_sweeps_of_one_marker_prune_what_is_due_and_nothing_held(actor
 
 
 # Where an add commits, from first to last: before the sweep stamps the row, before its
-# attempt begins, before it asks for a permit, before it judges, as the prune arrives at
+# attempt reads the devices held, before it reads the marker, as the prune arrives at
 # cabling, and before its end is stored.
 STEPS = [
     "_stamp_pending_prune_attempt",
-    "_begin_prune_attempt",
-    "_ask_fork_prune_permit",
-    "_devices_due_a_prune",
+    "device_set_to_send",
+    "_devices_marked_for_a_prune",
     "the_prune_arrives",
     "_clear_pending_fork_prune",
 ]
@@ -454,14 +462,15 @@ async def test_an_add_that_commits_at_any_step_of_a_sweep_keeps_what_the_fork_ho
         fork.before_a_prune = at_the_step.stop
         stopping = contextlib.nullcontext()
     else:
-        real = getattr(svc, step)
+        module = fork_device_set if step == "device_set_to_send" else svc
+        real = getattr(module, step)
 
         async def stop_first(*args, **kwargs):
             if not at_the_step.reached.is_set():
                 await at_the_step.stop()
             return await real(*args, **kwargs)
 
-        owner = "app.tasks.expiration" if step == STEPS[0] else SVC
+        owner = "app.tasks.expiration" if step == STEPS[0] else module.__name__
         stopping = patch(f"{owner}.{step}", new=stop_first)
 
     with patch(f"{SVC}._cabling_fork_call", new=fork), stopping:

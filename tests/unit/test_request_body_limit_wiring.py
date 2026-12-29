@@ -653,7 +653,7 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     ): ("bounded", (200, "the write's order and its time limit")),
     (
         "services/reservations/app/routers/reservations.py",
-        "save_reservation_fork",
+        "_forward_fork_save.send",
         '_cabling_canvas_write POST f"/internal/forks/{reservation_id}/save"',
     ): (
         "envelope",
@@ -699,9 +699,9 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     ): ("transport", "the cabling fork forwarder; its callers are classified"),
     (
         "services/reservations/app/services/reservation_service.py",
-        "_create_reservation_fork",
+        "_create_reservation_fork.send",
         'post POST f"{settings.cabling_service_url}/internal/forks"',
-    ): ("bounded", (11000, "three ids and at most 250 member device ids")),
+    ): ("bounded", (11000, "three ids, a number, and at most 250 member device ids")),
     (
         "services/reservations/app/services/reservation_service.py",
         "_execution_wiring_call",
@@ -714,14 +714,19 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     ): ("bounded", (10000, "a reservation's device ids, at most 250")),
     (
         "services/reservations/app/services/reservation_service.py",
-        "_lazy_create_reservation_fork",
+        "_lazy_create_reservation_fork.send",
         "_cabling_fork_call POST /internal/forks",
-    ): ("bounded", (11000, "three ids and at most 250 member device ids")),
+    ): ("bounded", (11000, "three ids, a number, and at most 250 member device ids")),
     (
         "services/reservations/app/services/reservation_service.py",
-        "_prune_removed_devices_from_fork",
+        "_prune_removed_devices_from_fork.send",
         '_cabling_fork_call POST f"/internal/forks/{reservation_id}/prune-devices"',
-    ): ("bounded", (10000, "at most 250 device ids")),
+    ): ("bounded", (10000, "a number and at most 250 device ids")),
+    (
+        "services/reservations/app/services/reservation_service.py",
+        "_tell_device_set",
+        '_cabling_fork_call PUT f"/internal/forks/{reservation.id}/device-set"',
+    ): ("bounded", (50, "one number")),
     (
         "services/reservations/app/services/reservation_service.py",
         "_validate_fork_connectivity",

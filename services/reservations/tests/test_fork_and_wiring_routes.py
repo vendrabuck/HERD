@@ -401,6 +401,7 @@ async def test_the_owner_or_any_admin_reaches_the_upstream_for_the_reservation_n
             "canvas_data": CANVAS,
             "created_by": sub,
             "member_device_ids": [str(d) for d in target.device_ids],
+            "device_set_number": 0,
         },
     }[body_kind]
     sent_body = json.loads(sent.content) if sent.content else None

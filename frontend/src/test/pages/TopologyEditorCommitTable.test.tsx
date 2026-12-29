@@ -881,7 +881,11 @@ describe("the devices drawn are not added: no save goes out, and the canvas is s
     ["a 502", htmlPage(502), "Failed to update the reservation's device set"],
     ["a 504", says(504, "Timed out"), "Timed out"],
     ["no answer", noAnswer, "Failed to update the reservation's device set"],
-    ["a 503, which changed nothing", says(503, "Cabling unreachable"), "Cabling unreachable"],
+    [
+      "a 503, which changed nothing",
+      says(503, "Cabling unreachable"),
+      "The reservation was not changed. Try again in a minute. Reason: Cabling unreachable",
+    ],
   ];
   for (const [answer, instead, text] of UNKNOWN) {
     pinCommit({
@@ -978,6 +982,11 @@ describe("the save is refused with the devices added: no device is taken off, an
       name: "a save the server gave up and did not store",
       answer: says(503, { error: "fork_save_too_late", message: "Nothing was stored" }),
       told: ["ERROR Nothing was stored"],
+    },
+    {
+      name: "a 503 of a save that edits of the devices outran stored nothing",
+      answer: says(503, { error: "fork_device_set_changed", message: "Nothing was stored. Try again." }),
+      told: ["ERROR Nothing was stored. Try again."],
     },
     { name: "a 403 in words", answer: says(403, "Not allowed"), told: ["ERROR Not allowed"] },
     { name: "a 404 with no detail", answer: says(404), told: [PLAIN] },
