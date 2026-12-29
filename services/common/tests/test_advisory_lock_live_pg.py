@@ -47,6 +47,7 @@ from herd_common.advisory_lock import (
     session_try_lock,
     session_unlock,
     xact_lock,
+    xact_locks,
 )
 from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import text
@@ -209,6 +210,49 @@ async def test_xact_lock_acquires_inside_a_transaction_and_releases_on_commit(pg
         )
         assert result.scalar_one() is True
         await other.rollback()
+
+
+async def test_xact_locks_waits_for_each_key_before_it_takes_the_next(pg_engine):
+    """The order two callers whose sets cross rely on: with the third of five keys held
+    elsewhere, the waiter has the first two and neither of the last two. The keys are given
+    out of numeric order, so the order is the caller's."""
+    base = int(uuid.uuid4().int % (2**61))
+    keys = [base + offset for offset in (4, 0, 3, 1, 2)]
+    sessions = async_sessionmaker(pg_engine, expire_on_commit=False)
+
+    async def free() -> list[bool]:
+        async with pg_engine.connect() as other:
+            got = [
+                (
+                    await other.execute(
+                        text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": key}
+                    )
+                ).scalar_one()
+                for key in keys
+            ]
+            await other.rollback()
+        return got
+
+    async with sessions() as holder, sessions() as waiter:
+        await xact_lock(holder, keys[2])
+        pid = (await waiter.execute(text("SELECT pg_backend_pid()"))).scalar_one()
+        waits = asyncio.create_task(xact_locks(waiter, keys))
+        async with asyncio.timeout(20):
+            while True:
+                async with pg_engine.connect() as other:
+                    event = await other.execute(
+                        text("SELECT wait_event FROM pg_stat_activity WHERE pid = :pid"),
+                        {"pid": pid},
+                    )
+                    if event.scalar_one() == "advisory":
+                        break
+                await asyncio.sleep(0.02)
+        assert await free() == [False, False, False, True, True]
+        await holder.commit()
+        await waits
+        assert await free() == [False] * 5
+        await waiter.commit()
+    assert await free() == [True] * 5
 
 
 # ---------------------------------------------------------------------------

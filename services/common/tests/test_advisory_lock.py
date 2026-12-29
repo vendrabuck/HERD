@@ -22,6 +22,7 @@ from herd_common.advisory_lock import (
     session_try_lock,
     session_unlock,
     xact_lock,
+    xact_locks,
 )
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
@@ -123,14 +124,24 @@ async def test_xact_lock_issues_pg_advisory_xact_lock_on_postgres():
 
 
 @pytest.mark.asyncio
-async def test_xact_lock_one_call_per_key_matches_reservations_loop_shape():
-    # Mirrors _acquire_device_locks's loop: N devices, N calls, each gated
-    # the same way (the dialect check happens on every call rather than
-    # once outside the loop, since xact_lock is self-contained).
+async def test_xact_locks_takes_every_key_in_one_statement_in_the_order_given():
     session = _mock_session("postgresql")
-    for device_str in ("device-a", "device-b", "device-c"):
-        await xact_lock(session, advisory_key_from_string(device_str))
-    assert session.execute.await_count == 3
+    await xact_locks(session, [30, 10, 20])
+    session.execute.assert_awaited_once()
+    (stmt, params), _kwargs = session.execute.await_args
+    assert "pg_advisory_xact_lock" in str(stmt)
+    assert params == {"keys": [30, 10, 20]}
+
+
+@pytest.mark.asyncio
+async def test_xact_locks_sends_nothing_off_postgres_or_for_no_key():
+    unbound = MagicMock(bind=None, execute=AsyncMock())
+    for session, keys in ((_mock_session("sqlite"), [1]), (unbound, [1])):
+        await xact_locks(session, keys)
+        session.execute.assert_not_awaited()
+    session = _mock_session("postgresql")
+    await xact_locks(session, [])
+    session.execute.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

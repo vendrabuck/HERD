@@ -136,8 +136,8 @@ services/reservations/app/services/reservation_service.py::_record_wiring_refusa
 
 services/reservations/app/services/reservation_service.py::apply_provision_result 122 17 fde37058
 
-services/reservations/app/services/reservation_service.py::create_reservation 200 43 07cb6955
+services/reservations/app/services/reservation_service.py::create_reservation 172 43 dac78336
 
 services/reservations/app/services/reservation_service.py::update_reservation 168 43 fabb4ba5
 
-services/reservations/app/tasks/expiration.py::_run_expiration_cycle 124 16 e8168b4e
+services/reservations/app/tasks/expiration.py::_run_expiration_cycle 113 12 fdd994e8

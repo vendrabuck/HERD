@@ -200,6 +200,12 @@ before reservations, and stop the old reservations process before the new one st
 the new one raises the number. Until cabling is upgraded, an edit of an active reservation's
 devices answers 503 and changes nothing; saves, creates, and releases go on. Once both are
 upgraded, run the housekeeping step below ("Wires of devices a reservation no longer holds").
+`make migrate-reservations` revision 0028 adds the empty table `owed_releases` (issue #2384):
+the devices whose release inventory has not taken yet, which the expiration sweep repeats.
+It rewrites nothing. A reservations process that predates it stores none, so a release that
+fails there is lost as before. Devices an earlier release left `RESERVED` are found with the
+housekeeping step below ("Devices left RESERVED with no reservation"). To see what is owed at
+the moment: `SELECT * FROM reservations.owed_releases ORDER BY owed_at`.
 `make migrate-secrets` revision 0003 (issue #1650) adds `secrets.managed_by` and sets it
 to `integration` on every existing secret whose name starts with `webhook-signing-key-`
 (exactly and case sensitively). The secrets service runs it when it starts on the new
@@ -483,6 +489,41 @@ FROM execution.vlan_assignments WHERE vlan_id = <number> AND status = 'ACTIVE';
 
 A settled row no longer counts as holding its ports, so a connection on them can be made
 shared again.
+
+### Devices left RESERVED with no reservation
+
+A housekeeping step after the upgrade to the release that carries reservations revision 0028.
+From that release on, a release inventory does not take is stored and repeated
+(RES-HOLD-12), so an outage as a rule leaves no such device behind; section 13 of
+`docs/specs/reservations.md` has the ways it still can. One that an earlier release left
+`RESERVED`, because inventory did not answer when its reservation ended, is not known to the
+new one and stays as it is until it is set by hand. This query only reads. Run it against the
+stack's database, as a role that reads both schemas (for example
+`docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"`). It lists each
+exclusive device that shows `RESERVED`, that no reservation in `PENDING_PROVISION` or
+`ACTIVE` has, and whose release is not owed, with the end of the last reservation that had
+it (empty when there was none, or when an edit took the device off).
+
+```sql
+SELECT d.id, d.name, (SELECT max(coalesce(r.ended_at, r.end_time)) FROM reservations.reservation_devices m
+                      JOIN reservations.reservations r ON r.id = m.reservation_id
+                      WHERE m.device_id = d.id AND r.status IN ('COMPLETED', 'CANCELLED', 'FAILED')) AS last_ended_at
+FROM inventory.devices d JOIN inventory.device_templates t ON t.id = d.template_id
+WHERE d.status = 'RESERVED' AND t.exclusive
+  AND NOT EXISTS (SELECT 1 FROM reservations.reservation_devices m
+                  JOIN reservations.reservations r ON r.id = m.reservation_id
+                  WHERE m.device_id = d.id AND r.status IN ('PENDING_PROVISION', 'ACTIVE'))
+  AND NOT EXISTS (SELECT 1 FROM reservations.owed_releases o WHERE o.device_id = d.id)
+ORDER BY d.name;
+```
+
+The query cannot tell such a device from one an admin set `RESERVED` by hand to keep it out
+of use, nor from an instance device that execution is about to delete, so look at each before
+you change it. To free one, set its status to `AVAILABLE` on its page in the web app. Do it
+when no booking of the device is about to start: a status set by hand is not held back by a
+reservation. The same query finds a device whose release was given up
+(`owed_release_given_up` in the reservations log) when it still shows `RESERVED` and no
+reservation has it.
 
 ### Wires of devices a reservation no longer holds
 
