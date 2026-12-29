@@ -1979,7 +1979,7 @@ function TopologyEditorInner() {
     navigate(`/topology/${clone.id}`);
   };
 
-  const savedTopologyIsBookable = useSavedTopologyCheck(id, persistableCanvas, () =>
+  const savedTopologyIsBookable = useSavedTopologyCheck(id!, persistableCanvas, () =>
     setReserveStep("question"),
   );
 
@@ -2917,7 +2917,7 @@ function TopologyEditorInner() {
                 { id: RESERVATION_CREATED_TOAST_ID },
               )
             }
-            beforeCreate={savedTopologyIsBookable}
+            beforeCreate={id ? savedTopologyIsBookable : undefined}
             onClose={() => setReserveStep("closed")}
           />
         )}

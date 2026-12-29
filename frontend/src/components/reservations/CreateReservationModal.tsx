@@ -17,6 +17,7 @@ import { Modal } from "@/components/ui/Modal";
 import {
   bookedInWindowText,
   errorDetail,
+  topologyChangedDetail,
   windowConflictDetail,
   type DeviceNameLookup,
   type WindowConflictDetail,
@@ -86,11 +87,13 @@ interface CreateReservationModalProps {
   // created" toast, so the caller can offer a way to it (the topology editor's
   // toast with Open reservation).
   onCreated?: (reservation: Reservation) => void;
-  // Asked right before the booking is sent; false sends nothing, and the caller has said
-  // why (the topology editor's check that the saved topology is the canvas on screen,
-  // TOPO-UI-9). Cancel while it is out sends nothing either; `isAwaited` then answers
-  // false, so the caller says and does nothing for a form that is gone.
-  beforeCreate?: (isAwaited: () => boolean) => Promise<boolean>;
+  // Asked right before the booking is sent: the revision of the topology to book, or null
+  // to send nothing, and the caller has said why (the topology editor's check that the
+  // saved topology is the canvas on screen, TOPO-UI-9). Asked once more when the server
+  // answers that the topology was changed since. Cancel while it is out sends nothing
+  // either; `isAwaited` then answers false, so the caller says and does nothing for a form
+  // that is gone.
+  beforeCreate?: (isAwaited: () => boolean) => Promise<number | null>;
   onClose: () => void;
 }
 
@@ -107,13 +110,14 @@ export function CreateReservationModal({
   onClose,
 }: CreateReservationModalProps) {
   const create = useCreateReservation();
-  // The check asked by `beforeCreate` that is out, if any. The ref refuses a second
-  // submit before the button has re-rendered, and is dropped when the dialog closes.
-  const checkRef = useRef<object | null>(null);
+  // The submit under way, if any: its checks and its bookings. The ref refuses a second
+  // submit before the button has re-rendered, and is dropped when the dialog closes, after
+  // which nothing more is sent.
+  const submitRef = useRef<object | null>(null);
   const [checking, setChecking] = useState(false);
   useEffect(
     () => () => {
-      checkRef.current = null;
+      submitRef.current = null;
     },
     [],
   );
@@ -266,9 +270,49 @@ export function CreateReservationModal({
     toast.error(errorDetail(err, "Failed to create reservation"));
   };
 
+  // The reservation, or null when nothing was sent. The server refuses a booking of a
+  // topology that was written after `beforeCreate` read it, a rename included, so it is
+  // asked once more then: it stops the booking when the change is one that counts, and
+  // otherwise the same booking is sent again with the revision it read (TOPO-UI-43).
+  const book = async (
+    dynamicRequests: DynamicRequestSpec[],
+    isAwaited: () => boolean,
+  ): Promise<Reservation | null> => {
+    const send = (seenRevision?: number) =>
+      create.mutateAsync({
+        device_ids: deviceIds,
+        topology_id: topologyId,
+        ...(seenRevision === undefined ? {} : { topology_revision: seenRevision }),
+        start_time: new Date(startTime).toISOString(),
+        end_time: new Date(endTime).toISOString(),
+        purpose: purpose || undefined,
+        // Sent explicitly (never omitted) so "Unclassified" always clears any
+        // stale value rather than falling back to a server-side default.
+        purpose_category: purposeCategory === "" ? null : purposeCategory,
+        // Absent and [] behave the same server-side, but omit when empty so
+        // device-only requests keep their pre-dynamic wire shape.
+        ...(dynamicRequests.length > 0 ? { dynamic_requests: dynamicRequests } : {}),
+      });
+    if (!beforeCreate) return send();
+
+    const readAndSend = async () => {
+      setChecking(true);
+      const seenRevision = await beforeCreate(isAwaited);
+      if (!isAwaited()) return null;
+      setChecking(false);
+      return seenRevision === null ? null : send(seenRevision);
+    };
+    try {
+      return await readAndSend();
+    } catch (err: unknown) {
+      if (!topologyChangedDetail(err)) throw err;
+      return isAwaited() ? readAndSend() : null;
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (checkRef.current !== null) return;
+    if (submitRef.current !== null) return;
 
     if (new Date(endTime) <= new Date(startTime)) {
       toast.error("End time must be after start time");
@@ -291,36 +335,19 @@ export function CreateReservationModal({
       Array.from({ length: entry.count }, () => ({ template_id: entry.templateId })),
     );
 
-    if (beforeCreate) {
-      const check = {};
-      checkRef.current = check;
-      setChecking(true);
-      const go = await beforeCreate(() => checkRef.current === check);
-      if (checkRef.current !== check) return;
-      checkRef.current = null;
-      setChecking(false);
-      if (!go) return;
-    }
-
+    const submit = {};
+    submitRef.current = submit;
+    const isAwaited = () => submitRef.current === submit;
     try {
-      const created = await create.mutateAsync({
-        device_ids: deviceIds,
-        topology_id: topologyId,
-        start_time: new Date(startTime).toISOString(),
-        end_time: new Date(endTime).toISOString(),
-        purpose: purpose || undefined,
-        // Sent explicitly (never omitted) so "Unclassified" always clears any
-        // stale value rather than falling back to a server-side default.
-        purpose_category: purposeCategory === "" ? null : purposeCategory,
-        // Absent and [] behave the same server-side, but omit when empty so
-        // device-only requests keep their pre-dynamic wire shape.
-        ...(dynamicRequests.length > 0 ? { dynamic_requests: dynamicRequests } : {}),
-      });
+      const created = await book(dynamicRequests, isAwaited);
+      if (!created) return;
       if (onCreated) onCreated(created);
       else toast.success("Reservation created");
       onClose();
     } catch (err: unknown) {
       sayWhyRefused(err);
+    } finally {
+      if (isAwaited()) submitRef.current = null;
     }
   };
 
