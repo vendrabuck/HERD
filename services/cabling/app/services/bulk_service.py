@@ -23,8 +23,10 @@ admin may update it, so a row naming another user's topology is rejected (issue
 row is rejected instead (admins bypass, matching the PUT).
 
 Per-row error handling means one bad topology is rejected with a reason without
-aborting the batch. A dry_run import is a full rehearsal (issue #1064): every
-row runs through the same checks and writes as a committing import, on a
+aborting the batch. CSV records of one name commit together, since a rejected
+line may belong to another record of its name (issue #2497). A dry_run import
+is a full rehearsal (issue #1064). Every row runs through the same checks and
+writes as a committing import, on a
 `herd_common.rehearsal.rehearsal_session` whose outer transaction is always
 rolled back, so a later row sees an earlier row's write and nothing is kept.
 
@@ -59,17 +61,19 @@ import json
 import logging
 import uuid
 from collections import Counter
+from collections.abc import Awaitable, Callable, Iterable
+from contextlib import AsyncExitStack
 from typing import Any
 
 from fastapi import HTTPException
 from herd_common.bulk_work import run_bulk_work
 from herd_common.csv_import import read_csv_rows
 from herd_common.csv_safety import csv_safe_cell, csv_unsafe_cell
-from herd_common.rehearsal import rehearsal_session
+from herd_common.rehearsal import rehearsal_session, savepoint_connection
 from herd_common.upstream_body import UpstreamBodyUnusable
 from herd_common.validation_errors import holds_lone_surrogate
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.models.topology import Topology, TopologyVersion
 from app.schemas._types import NAME_MAX_LENGTH
@@ -146,6 +150,10 @@ LINES_WITHOUT_ID_REASON = (
 NAME_AMBIGUOUS_REASON = (
     "more than one topology is named {name!r}, and this row has no id to say which one it is; "
     "add its id, which an export writes"
+)
+REJECTED_LINES_REASON = (
+    "other lines named {name!r} were rejected and may belong to this topology; "
+    "correct them, or remove them if they belong to another topology, and import again"
 )
 NAME_IS_ANOTHERS_REASON = (
     "the id is that of the topology named {stored!r}, not {name!r}; correct the name to update "
@@ -858,10 +866,17 @@ async def import_topologies(
         # Issue #1064: the dry run is a rehearsal of the commit, not a
         # separate code path, so its report equals the committing report row
         # for row on the same starting data.
-        async with rehearsal_session(db) as rehearsal:
-            report = await _import_topology_rows(rehearsal, *rows_args)
+        async with AsyncExitStack() as stack:
+
+            async def restart_rehearsal() -> AsyncSession:
+                await stack.aclose()
+                return await stack.enter_async_context(rehearsal_session(db))
+
+            report = await _import_topology_groups(
+                await restart_rehearsal(), *rows_args, restart_rehearsal=restart_rehearsal
+            )
     else:
-        report = await _import_topology_rows(db, *rows_args)
+        report = await _import_topology_groups(db, *rows_args)
     report.dry_run = dry_run
     return report
 
@@ -939,7 +954,7 @@ async def _row_target(
     return None, None
 
 
-async def _import_topology_rows(
+async def _import_topology_groups(
     db: AsyncSession,
     records: list[dict[str, Any]],
     reasons: list[str | None],
@@ -949,25 +964,155 @@ async def _import_topology_rows(
     actor_name: str,
     is_admin: bool,
     fmt: str,
+    *,
+    restart_rehearsal: Callable[[], Awaitable[AsyncSession]] | None = None,
 ) -> BulkImportReport:
     """Run every topology row through the real create and update path on `db`
     (the request session, or a rehearsal session for a dry run). `reasons` holds
     what each record is rejected for, computed with the parse (`_read_import`)."""
+    report = _empty_report(False)
+    created: set[str] = set()
+
+    row_args = (
+        records,
+        reasons,
+        name_to_id,
+        visible_ids,
+        actor_id,
+        actor_name,
+        is_admin,
+        fmt,
+        created,
+    )
+    if fmt != "csv":
+        report.rows, _ = await _import_topology_rows(db, range(len(records)), *row_args)
+        return _tally(report)
+
+    # An otherwise valid id on one line can split a CSV topology into two records.
+    # Judge records of the exact same name together, keeping their ids distinct.
+    groups: dict[str, list[int]] = {}
+    for index, record in enumerate(records):
+        groups.setdefault(record["name"], []).append(index)
+    for name, indices in groups.items():
+        # A rehearsal is bound to one connection. After a disconnect its outer
+        # transaction is gone, so run the remaining groups in a fresh rehearsal.
+        if restart_rehearsal and isinstance(db.bind, AsyncConnection) and db.bind.invalidated:
+            db = await restart_rehearsal()
+        if len(indices) == 1:
+            rows, _ = await _import_topology_rows(db, indices, *row_args)
+            report.rows.extend(rows)
+            continue
+
+        # Keep each row's commit and rollback local to a savepoint, including
+        # version retries. The enclosing savepoint also works inside a dry run.
+        rows = []
+        try:
+            connection = await savepoint_connection(db)
+            async with connection.begin_nested() as group:
+                async with AsyncSession(
+                    bind=connection,
+                    join_transaction_mode="create_savepoint",
+                    expire_on_commit=False,
+                ) as session:
+                    rows, written = await _import_topology_rows(session, indices, *row_args)
+                rejected = any(row.action == "reject" for row in rows)
+                if rejected:
+                    await group.rollback()
+                    created.discard(name)
+            await db.commit()
+        except HTTPException:
+            # The row loop propagates a 503 to stop the entire request.
+            raise
+        except Exception as exc:
+            # A lost connection can invalidate the outer transaction even when
+            # the row loop handled the original failure.
+            await db.rollback()
+            created.discard(name)
+            report.rows.extend(_failed_csv_group(name, indices, rows, reasons, type(exc).__name__))
+            continue
+
+        # Only replace actual writes after a successful group rollback. Keep
+        # the original refusals and any updates that wrote nothing.
+        if rejected:
+            for row in rows:
+                if row.row in written:
+                    row.action = "reject"
+                    row.reason = REJECTED_LINES_REASON.format(name=name)
+        report.rows.extend(rows)
+    report.rows.sort(key=lambda row: row.row)
+    return _tally(report)
+
+
+def _failed_csv_group(
+    name: str, indices: list[int], rows: list[RowResult], reasons: list[str | None], error: str
+) -> list[RowResult]:
+    """Keep a row's own refusal, even if the group failed before the row loop ran."""
+    refusals = {row.row: row.reason for row in rows if row.action == "reject"}
+    failed = []
+    for index in indices:
+        reason = refusals.get(index) or reasons[index]
+        if reason is None:
+            logger.warning("import_row_failed row=%s error=%s", index, error)
+            reason = ROW_FAILED_REASON_PREFIX + error
+        failed.append(
+            RowResult(row=index, action="reject", identity=_identity(name), reason=reason)
+        )
+    return failed
+
+
+async def _create_imported_topology(
+    db: AsyncSession, name: str, canvas: dict[str, Any], actor_id: uuid.UUID, actor_name: str
+) -> None:
+    """Write the new topology and its first version in the same transaction."""
+    topology = Topology(
+        name=name,
+        created_by=actor_id,
+        owner_name=actor_name,
+        canvas_data=canvas,
+    )
+    db.add(topology)
+    await db.flush()
+    snapshot = TopologyVersion(
+        topology_id=topology.id,
+        version_number=1,
+        canvas_data=canvas,
+        name=name,
+        description="Imported via bulk import",
+        created_by=actor_id,
+        author_name=actor_name,
+    )
+    db.add(snapshot)
+    await db.commit()
+
+
+async def _import_topology_rows(
+    db: AsyncSession,
+    indices: Iterable[int],
+    records: list[dict[str, Any]],
+    reasons: list[str | None],
+    name_to_id: dict[str, str],
+    visible_ids: set[uuid.UUID] | None,
+    actor_id: uuid.UUID,
+    actor_name: str,
+    is_admin: bool,
+    fmt: str,
+    created: set[str],
+) -> tuple[list[RowResult], set[int]]:
+    """Return the row outcomes and which of them actually wrote a topology."""
     # Local import of the validator to avoid a circular import at module load
     # (routes/topologies imports nothing from here, but keep the dependency one-way).
     from app.services.topology_validation import run_full_topology_validation
 
-    report = _empty_report(False)
-    # The names earlier rows created a topology under (`_row_target`).
-    created: set[str] = set()
-
-    for index, (rec, file_reason) in enumerate(zip(records, reasons, strict=True)):
+    rows: list[RowResult] = []
+    written: set[int] = set()
+    for index in indices:
+        rec, file_reason = records[index], reasons[index]
         name = (rec.get("name") if isinstance(rec, dict) else None) or ""
         identity = _identity(name)
         if file_reason is None and not name:
             file_reason = MISSING_NAME_REASON
         if file_reason is not None:
-            report.rows.append(
+            rows.append(
                 RowResult(row=index, action="reject", identity=identity, reason=file_reason)
             )
             continue
@@ -987,7 +1132,7 @@ async def _import_topology_rows(
             # validated or written.
             rewritten = strip_device_nodes(rewritten)
             if unresolved:
-                report.rows.append(
+                rows.append(
                     RowResult(
                         row=index,
                         action="reject",
@@ -1015,7 +1160,7 @@ async def _import_topology_rows(
                 # Named from the canvas as the file holds it: the rewritten one has
                 # lost the names of the nodes the visibility check redacted.
                 refused = _validation_reasons(canvas, validation)
-                report.rows.append(
+                rows.append(
                     RowResult(
                         row=index,
                         action="reject",
@@ -1034,33 +1179,16 @@ async def _import_topology_rows(
             if existing is not None and rec.get("canvas") is None:
                 refusal = NO_CANVAS_REASON
             if refusal is not None:
-                report.rows.append(
+                rows.append(
                     RowResult(row=index, action="reject", identity=identity, reason=refusal)
                 )
                 continue
 
             if existing is None:
-                topology = Topology(
-                    name=name,
-                    created_by=actor_id,
-                    owner_name=actor_name,
-                    canvas_data=rewritten,
-                )
-                db.add(topology)
-                await db.flush()
-                snapshot = TopologyVersion(
-                    topology_id=topology.id,
-                    version_number=1,
-                    canvas_data=rewritten,
-                    name=name,
-                    description="Imported via bulk import",
-                    created_by=actor_id,
-                    author_name=actor_name,
-                )
-                db.add(snapshot)
-                await db.commit()
+                await _create_imported_topology(db, name, rewritten, actor_id, actor_name)
                 created.add(name)
-                report.rows.append(RowResult(row=index, action="create", identity=identity))
+                written.add(index)
+                rows.append(RowResult(row=index, action="create", identity=identity))
                 continue
 
             # Update path. Only a row that differs from the topology's own export
@@ -1079,7 +1207,7 @@ async def _import_topology_rows(
                 blocking = await find_blocking_reservations(existing.id)
                 others = [b for b in blocking if str(b.get("user_id") or "") != str(actor_id)]
                 if others:
-                    report.rows.append(
+                    rows.append(
                         RowResult(
                             row=index,
                             action="reject",
@@ -1104,7 +1232,8 @@ async def _import_topology_rows(
                 # constraint; commit_with_new_version serializes concurrent
                 # writers rather than risking a raw IntegrityError 500.
                 await commit_with_new_version(db, existing, snapshot)
-            report.rows.append(RowResult(row=index, action="update", identity=identity))
+                written.add(index)
+            rows.append(RowResult(row=index, action="update", identity=identity))
         except HTTPException as exc:
             await db.rollback()
             # S9 review fix, round 2: a 503 (l3_config_unavailable: inventory
@@ -1114,22 +1243,17 @@ async def _import_topology_rows(
             # than being swallowed as a per-row reject: unlike a genuine
             # validation failure, this row was never actually judged, so
             # "reject this one row" would be misleading and the rest of the
-            # batch is equally unjudged. This does NOT roll back rows already
-            # processed: each prior row committed its own write individually
-            # (see the per-row `await db.commit()` above), so any row before
-            # this one that created or updated a topology keeps that write;
-            # only this row's own uncommitted change is rolled back and no
-            # further row is attempted. On a dry run those commits were
-            # savepoint releases, and the rehearsal discards them on exit.
+            # batch is equally unjudged. Earlier commits stand. A CSV group
+            # still being judged and a dry run both discard their savepoints.
             if exc.status_code == 503:
                 raise
-            report.rows.append(
+            rows.append(
                 RowResult(row=index, action="reject", identity=identity, reason=str(exc.detail))
             )
         except Exception as exc:
             await db.rollback()
             logger.warning("import_row_failed row=%s error=%s", index, type(exc).__name__)
-            report.rows.append(
+            rows.append(
                 RowResult(
                     row=index,
                     action="reject",
@@ -1138,4 +1262,4 @@ async def _import_topology_rows(
                 )
             )
 
-    return _tally(report)
+    return rows, written

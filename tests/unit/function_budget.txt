@@ -16,7 +16,7 @@ services/auth/app/services/ldap_sync_service.py::_run_deactivation_sweep 64 23 1
 
 services/cabling/app/routes/topologies.py::update_topology 83 27 6a1985be
 
-services/cabling/app/services/bulk_service.py::_import_topology_rows 136 26 58c81c98
+services/cabling/app/services/bulk_service.py::_import_topology_rows 123 26 2d065db0
 
 services/cabling/app/services/canvas_shape.py::_drain 50 31 aa401a8f
 

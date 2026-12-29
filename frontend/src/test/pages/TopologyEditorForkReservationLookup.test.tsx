@@ -52,7 +52,7 @@ vi.mock("@/components/topology-editor/edges/LayerEdge", () => ({ LayerEdge: () =
 
 // The real bar, plus a test-only control that calls onCommit even when the
 // bar's Commit button is disabled: the stand-in for a keyboard or programmatic
-// trigger, so the page's own guard in handleCommitToReservation is tested
+// trigger, so the page's own guard in useLiveEditCommit is tested
 // apart from the disabled button.
 vi.mock("@/components/topology-editor/LiveEditBar", async () => {
   const actual = await vi.importActual<typeof import("@/components/topology-editor/LiveEditBar")>(
