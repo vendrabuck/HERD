@@ -19,9 +19,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.owed_release import OwedRelease
 from app.models.reservation import ReservationDevice
 
-# A debt ends after this many tries that inventory answered with an error: a day of them
-# at the sweep's default interval, one try a tick. A try inventory did not answer counts
-# nothing, however long it is away.
+# A debt ends after this many tries that inventory answered with an error, a 5xx included:
+# a day of them at the sweep's default interval, one try a tick in each reservations
+# process. A try inventory did not answer counts nothing, however long it is away.
 MAX_REFUSALS = 1440
 
 

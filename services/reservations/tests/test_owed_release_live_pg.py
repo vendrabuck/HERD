@@ -294,16 +294,20 @@ async def test_a_release_waits_for_a_create_that_has_not_committed(bench, monkey
     assert await bench.owed() == set()
 
 
-async def test_a_scheduled_activation_waits_for_a_release_that_is_being_written(bench):
+@pytest.mark.parametrize("place", [0, 1])
+async def test_a_scheduled_activation_waits_for_a_release_that_is_being_written(bench, place):
     """Its claim takes no device lock, so the release can have found no holder; the
-    activation then waits before it reserves, and its RESERVED comes last."""
-    device = bench.device()
+    activation then waits before it reserves, whichever of its devices the release is of,
+    and its RESERVED comes last."""
+    device, another = bench.device(), bench.device(status="AVAILABLE")
+    booked = [another]
+    booked.insert(place, device)
     ended = await bench.insert(ACTIVE, device)
     write = bench.hold_back("AVAILABLE")
     release = bench.start("first", lambda: bench.cancel(ended))
     await asyncio.wait_for(write.reached.wait(), LIMIT)
 
-    due = await bench.insert(PENDING, device)
+    due = await bench.insert(PENDING, *booked)
     tick = bench.start("second", expiration._run_expiration_cycle)
     await bench.waits_on("second", tick, "advisory")
     assert await bench.status(due) == PROVISION

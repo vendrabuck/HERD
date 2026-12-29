@@ -1052,8 +1052,17 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
   cancel, a release, an edit, a failed provision result, a create whose devices were not
   reserved, and each of the sweep's own transitions. When that try fails, it is logged at
   ERROR with the path's action, the change stands, and the release stays owed for the sweep
-  (RES-HOLD-13). So a request waits for at most one read of its devices and one write, 10
-  seconds each, and for no wait between tries; until issue #2384 it made three writes. \
+  (RES-HOLD-13). So a release costs a request at most one read of its devices and one write
+  of their status, 10 seconds each, and no wait between tries (the write is sent again
+  without the devices inventory answers it does not have, RES-HOLD-6); until issue #2384 it
+  was tried three times. It can wait for two things more:
+  - a pooled connection, once before the read and once after it, up to the pool's 30 seconds
+    each time;
+  - the devices' locks (RES-HOLD-3). Another release of one of them holds these while
+    inventory takes its write, and one the sweep repeats while it reads the device too.
+
+  So with inventory hanging and many requests at once, some answer later than after 20
+  seconds. A release that gets no connection fails like any other try, and stays owed. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_release_exclusive_devices_best_effort`); `services/reservations/app/tasks/expiration.py` (`_run_expiration_cycle`) \
   Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_cancel_reservation_tries_once_and_logs_when_release_fails`, `test_release_reservation_tries_once_and_logs_when_inventory_fails`); `services/reservations/tests/test_owed_release.py` (`test_a_request_tries_the_release_once`)
 - **RES-HOLD-8.** Without `INTERNAL_API_TOKEN` configured, no inventory status write is
@@ -1156,14 +1165,17 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
     service on one host carries out some 50 tries a second, so that holds for about 1,400
     devices at once; every 1,400 more add a tick.
   - A debt ends unsettled after 1,440 of these tries that inventory answered with an error:
-    no less than a day at the default interval. It is deleted and logged at ERROR as
+    a day at the default interval with one reservations process, half a day with two, since
+    each sweeps. It is deleted and logged at ERROR as
     `owed_release_given_up` with `reservation_id` and `device_id`; the device is then found
     with the query of `docs/OPERATIONS.md`, "Devices left RESERVED with no reservation". A
-    try with no answer counts nothing, so an outage of any length ends none.
+    try with no answer counts nothing, so an outage in which inventory does not answer ends
+    none, however long. One in which it answers every call with an error (a 5xx, or a 401
+    after the internal token was changed in one service alone) does count.
   - Two sweeps at once take no debt twice: each passes by a row the other, or a request, has
     locked. \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_owed_release_reconcile`, `OWED_RELEASES_SECONDS`, `OWED_RELEASES_REFUSED`, `expiration_loop`); `services/reservations/app/services/owed_release.py` (`take_next`, `count_refusal`, `MAX_REFUSALS`); `services/reservations/app/services/reservation_service.py` (`release_owed_devices`, `_judge_owed_devices`, `_writes_owed`, `DeviceStatusWriteFailed`) \
-  Pinned by: `services/reservations/tests/test_owed_release.py` (`test_a_status_somebody_set_meanwhile_stands`, `test_a_release_applied_after_the_new_holders_write_is_put_right`, `test_an_admins_status_on_a_device_with_a_holder_stands`, `test_a_held_device_that_cannot_be_read_stays_owed`, `test_a_held_device_whose_read_is_an_error_answer_counts_as_a_refused_try`, `test_a_first_try_leaves_a_held_device_that_reads_available_to_the_sweep`, `test_the_first_try_releases_whatever_the_status_says`, `test_a_refused_device_holds_back_no_other`, `test_refused_devices_delay_another_by_at_most_ceil_s_over_the_tick_bound`, `test_a_device_with_no_answer_ends_the_tick_and_goes_to_the_back`, `test_no_try_starts_after_the_ticks_time_is_up`, `test_a_try_that_raises_has_gone_to_the_back_of_the_order`, `test_a_debt_ends_after_its_last_refusal_and_says_so`, `test_a_debt_is_tried_for_a_day_at_the_default_interval`, `test_a_debt_owed_anew_starts_its_count_again_and_keeps_its_place`, `test_the_loop_repeats_what_is_owed_on_its_next_tick`); `services/reservations/tests/test_owed_release_live_pg.py` (`test_two_sweeps_at_once_write_each_device_once`, `test_two_sweeps_at_once_count_a_refused_try_once`, `test_a_holder_that_ends_while_its_device_is_set_reserved_again_releases_it_after`, `test_two_sweeps_that_set_one_device_reserved_again_look_for_its_holder_each`, `test_a_repeated_release_reads_its_device_after_a_write_that_is_under_way`, `test_the_order_is_never_tried_first_then_longest_ago`)
+  Pinned by: `services/reservations/tests/test_owed_release.py` (`test_a_status_somebody_set_meanwhile_stands`, `test_a_release_applied_after_the_new_holders_write_is_put_right`, `test_an_admins_status_on_a_device_with_a_holder_stands`, `test_a_held_device_that_cannot_be_read_stays_owed`, `test_a_held_device_whose_read_is_an_error_answer_counts_as_a_refused_try`, `test_a_first_try_leaves_a_held_device_that_reads_available_to_the_sweep`, `test_the_first_try_releases_whatever_the_status_says`, `test_a_refused_device_holds_back_no_other`, `test_refused_devices_delay_another_by_at_most_ceil_s_over_the_tick_bound`, `test_a_device_with_no_answer_ends_the_tick_and_goes_to_the_back`, `test_the_order_is_of_the_tries_and_not_of_the_ticks`, `test_no_try_starts_after_the_ticks_time_is_up`, `test_a_try_that_raises_has_gone_to_the_back_of_the_order`, `test_a_debt_ends_after_its_last_refusal_and_says_so`, `test_a_debt_is_tried_for_a_day_at_the_default_interval`, `test_a_debt_owed_anew_starts_its_count_again_and_keeps_its_place`, `test_the_loop_repeats_what_is_owed_on_its_next_tick`); `services/reservations/tests/test_owed_release_live_pg.py` (`test_two_sweeps_at_once_write_each_device_once`, `test_two_sweeps_at_once_count_a_refused_try_once`, `test_a_holder_that_ends_while_its_device_is_set_reserved_again_releases_it_after`, `test_two_sweeps_that_set_one_device_reserved_again_look_for_its_holder_each`, `test_a_repeated_release_reads_its_device_after_a_write_that_is_under_way`, `test_the_order_is_never_tried_first_then_longest_ago`)
 
 **Out of scope.** Wiring teardown on the hardware is execution's
 (`provisioning-and-wiring.md`).

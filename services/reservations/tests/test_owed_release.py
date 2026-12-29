@@ -775,6 +775,18 @@ async def test_a_device_with_no_answer_ends_the_tick_and_goes_to_the_back(inv, c
     assert inv.status(other) == "AVAILABLE"
 
 
+async def test_the_order_is_of_the_tries_and_not_of_the_ticks(inv):
+    """A refused device and one inventory never answers for, tried in one tick: the refused
+    one, tried earlier, comes first in the next as well, though it was owed later."""
+    silent, refused = _add_device(inv), _add_device(inv)
+    inv.silent, inv.refused = {silent}, {refused}
+    await _owe(uuid.uuid4(), silent)
+    await _owe(uuid.uuid4(), refused)
+    for _ in range(4):
+        await sweep()
+    assert inv.released() == [str(silent), *[str(refused), str(silent)] * 3]
+
+
 async def test_no_try_starts_after_the_ticks_time_is_up(inv, monkeypatch):
     devices = [_add_device(inv) for _ in range(5)]
     for device in devices:
