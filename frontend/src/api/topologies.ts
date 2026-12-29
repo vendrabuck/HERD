@@ -78,7 +78,7 @@ function usableTopology(resp: AxiosResponse<TopologyDetail>): TopologyDetail {
 }
 
 /** A topology the editor can hold: a revision, and a canvas or null. */
-function isTopologyAnswer(data: unknown): data is TopologyDetail {
+export function isTopologyAnswer(data: unknown): data is TopologyDetail {
   if (typeof data !== "object" || data === null) return false;
   const record = data as Record<string, unknown>;
   const canvas = record.canvas_data;

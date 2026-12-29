@@ -1466,6 +1466,7 @@ describe("CreateReservationModal beforeCreate: the caller's check before a booki
     const { sent, onClose, create } = openWithCheck(check, CHANGED, CHANGED, BOOKED);
     fireEvent.click(create);
     await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    expect(toastError).toHaveBeenCalledWith(CHANGED.body.detail.message);
     await waitFor(() => expect(create).toBeEnabled());
     expect(sent).toHaveLength(2);
     expect(check).toHaveBeenCalledTimes(2);
@@ -1477,17 +1478,23 @@ describe("CreateReservationModal beforeCreate: the caller's check before a booki
   });
 
   it.each([
-    ["a time conflict", { status: 409, body: { detail: "Time conflict" } }],
+    ["a time conflict", "Time conflict", { status: 409, body: { detail: "Time conflict" } }],
     [
       "a topology that is gone",
+      "It was deleted",
       { status: 409, body: { detail: { error: "topology_gone", message: "It was deleted", current_revision: null } } },
     ],
-    ["cabling not answering", { status: 503, body: { detail: "Cabling validation returned 500" } }],
-  ])("a booking refused for %s is said and not sent again", async (_why, answer) => {
+    [
+      "cabling not answering",
+      "Cabling validation returned 500",
+      { status: 503, body: { detail: "Cabling validation returned 500" } },
+    ],
+  ])("a booking refused for %s is said and not sent again", async (_why, said, answer) => {
     const check = vi.fn().mockResolvedValue(5);
     const { sent, onClose, create } = openWithCheck(check, answer);
     fireEvent.click(create);
     await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    expect(toastError).toHaveBeenCalledWith(said);
     await waitFor(() => expect(create).toBeEnabled());
     expect([sent.length, check.mock.calls.length]).toEqual([1, 1]);
     expect(onClose).not.toHaveBeenCalled();

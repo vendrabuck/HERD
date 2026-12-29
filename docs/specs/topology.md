@@ -2361,7 +2361,7 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   it. \
   Create reads the topology again before it books: when it no longer gives the booking on
   screen the form closes and the question is asked, and when it cannot be read, is
-  gone, or is answered with no whole number for its revision, nothing is booked, the form stays, and a toast reads `Nothing was reserved,
+  gone, or is answered with no topology (`isTopologyAnswer`), nothing is booked, the form stays, and a toast reads `Nothing was reserved,
   because the saved topology could not be read. Try again.` Cancel while that read is out
   books nothing, and its answer then says and changes nothing. The booking names the
   revision that was read, so a write after the read refuses it (TOPO-UI-43). The drawing
@@ -2918,7 +2918,8 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   then, with no word to the person. When something has, the form closes and the question of
   TOPO-UI-9 is asked, with no toast; when the topology cannot be read, the toast of
   TOPO-UI-9 says so and the form stays. One press of Create sends at most two bookings: a
-  second refusal of any kind is said in a toast and the form stays, and the next press
+  second refusal of any kind is said in a toast, by the server's `message`, and the form
+  stays, and the next press
   begins with a read. Every other refusal of the first booking is said and not tried again,
   `topology_gone` included. Cancel while the first booking is out sends no second one, and a
   refusal of it as changed says nothing. By decision (issue #2427): the server refuses any

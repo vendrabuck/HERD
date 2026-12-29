@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import toast from "react-hot-toast";
-import { fetchTopology } from "@/api/topologies";
+import { fetchTopology, isTopologyAnswer } from "@/api/topologies";
 import { bookingDiffers } from "@/lib/bookedCanvas";
 import { SAVED_TOPOLOGY_UNREAD_TEXT } from "@/lib/reserveQuestion";
 import { forTheAccountSignedIn } from "@/lib/signedInAccount";
@@ -26,7 +26,7 @@ export function useSavedTopologyCheck(
     let saved: TopologyDetail;
     try {
       saved = await forTheAccountSignedIn(() => fetchTopology(id));
-      if (!Number.isInteger(saved?.revision)) throw new TypeError("the answer is no topology");
+      if (!isTopologyAnswer(saved)) throw new TypeError("the answer is no topology");
     } catch {
       if (isAwaited()) toast.error(SAVED_TOPOLOGY_UNREAD_TEXT);
       return null;
