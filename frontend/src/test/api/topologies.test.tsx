@@ -13,6 +13,7 @@ vi.mock("react-hot-toast", () => ({
   default: { success: toastSuccess, error: toastError },
 }));
 
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { server } from "../mocks/server";
 import {
   useTopology,
@@ -192,17 +193,24 @@ describe("topology mutation error toasts (#135)", () => {
     expect(toastSuccess).not.toHaveBeenCalled();
   });
 
-  it("useUpdateTopology toasts the edit lock's sentence, which stands beside its reservations (issue #2343)", async () => {
-    server.use(
-      http.put("/api/cabling/topologies/t1", () =>
-        HttpResponse.json({ detail: { message: "in use by another user", reservations: [] } }, { status: 409 }),
-      ),
-    );
+  it.each<[string, number, object, unknown[]]>([
+    ["the edit lock's sentence", 409, { message: "in use by another user", reservations: [] }, ["in use by another user", { className: BREAK_ANYWHERE_CLASS }]],
+    [
+      "the edit lock's sentence and the reservations it names",
+      409,
+      { message: "in use", reservations: [{ status: "ACTIVE", purpose: "Core soak", owner_name: "alice", id: "0123456789" }, { status: "PENDING" }] },
+      ["in use: \u2068Core soak\u2069 (\u2068alice\u2069), ACTIVE; another user's reservation, PENDING", { className: BREAK_ANYWHERE_CLASS }],
+    ],
+    ["the reservations of a lock with no sentence", 409, { reservations: [{ status: "ACTIVE" }] }, ["Failed to save topology: another user's reservation, ACTIVE", { className: BREAK_ANYWHERE_CLASS }]],
+    ["the sentence of a 428 revision_required", 428, { error: "revision_required", message: "send expected_revision" }, ["send expected_revision"]],
+    ["the sentence of a topology_changed with no revision to overwrite", 409, { error: "topology_changed", message: "changed" }, ["changed"]],
+  ])("useUpdateTopology toasts %s (issues #1865, #2344)", async (_name, status, detail, shown) => {
+    server.use(http.put("/api/cabling/topologies/t1", () => HttpResponse.json({ detail }, { status })));
     const { result } = renderHook(() => useUpdateTopology(), { wrapper });
     await act(async () => {
       await result.current.mutateAsync({ id: "t1", description: "x" }).catch(() => {});
     });
-    expect(toastError.mock.calls).toEqual([["in use by another user"]]);
+    expect(toastError.mock.calls).toEqual([shown]);
   });
 
   it("useUpdateTopology falls back to a generic save error message", async () => {

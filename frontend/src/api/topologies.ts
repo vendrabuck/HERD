@@ -17,15 +17,18 @@ import apiClient from "./client";
 import { readAgainWithoutWaiting } from "./readAgain";
 import { fetchAllPages, uniqueById } from "./paging";
 import {
-  detailText,
   errorDetail,
+  formatRestoreBlocked,
   formatTopologyInUse,
   restoreBlockedDetail,
   topologyChangedDetail,
   topologyInUseDetail,
+  type NameBlocker,
 } from "@/lib/errors";
 import { AxiosError } from "axios";
 import { UNREADABLE_ANSWER_CODE, UNREADABLE_ANSWER_MESSAGE } from "./answerGuard";
+import { refusedByReservationLabel } from "@/lib/connectionSharing";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { forTheAccountSignedIn } from "@/lib/signedInAccount";
 import { sameJson } from "@/lib/topologySaveConflict";
@@ -240,6 +243,8 @@ export function useCreateTopology() {
   });
 }
 
+const SAVE_FAILED_FALLBACK = "Failed to save topology";
+
 export function useUpdateTopology() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -256,10 +261,16 @@ export function useUpdateTopology() {
     // show: it opens the dialog that offers Reload or Overwrite, so no toast.
     onError: (err) => {
       if (topologyChangedDetail(err)) return;
-      // The edit lock's 409 (TOPO-EDIT-4) carries its sentence beside the reservations.
-      toast.error(
-        detailText(restoreBlockedDetail(err)?.message, errorDetail(err, "Failed to save topology")),
-      );
+      // The edit lock's 409 (TOPO-EDIT-4) names the blocking reservations the person may
+      // see, as a refused restore does. It never refuses an admin, so no name takes the
+      // short id an admin reads.
+      const blocked = restoreBlockedDetail(err);
+      if (blocked) {
+        const nameOf: NameBlocker = (r) => refusedByReservationLabel(r, false);
+        toast.error(formatRestoreBlocked(blocked, nameOf, SAVE_FAILED_FALLBACK), {
+          className: BREAK_ANYWHERE_CLASS,
+        });
+      } else toast.error(errorDetail(err, SAVE_FAILED_FALLBACK));
     },
   });
 }

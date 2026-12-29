@@ -497,7 +497,7 @@ describe("Reserve Topology asks before it books a canvas that is not the saved o
   });
 
   it.each([
-    ["the edit lock", () => HttpResponse.json({ detail: { message: LOCK_TEXT, reservations: [{ status: "ACTIVE" }] } }, { status: 409 }), LOCK_TEXT],
+    ["the edit lock", () => HttpResponse.json({ detail: { message: LOCK_TEXT, reservations: [{ status: "ACTIVE" }] } }, { status: 409 }), `${LOCK_TEXT}: another user's reservation, ACTIVE`],
     ["a refusal", () => HttpResponse.json({ detail: "Not authorized to update this topology" }, { status: 403 }), "Not authorized to update this topology"],
     ["no answer", () => HttpResponse.error(), "Failed to save topology"],
   ])("a save that fails (%s) says why, opens no form, and books nothing", async (_label, respond, text) => {

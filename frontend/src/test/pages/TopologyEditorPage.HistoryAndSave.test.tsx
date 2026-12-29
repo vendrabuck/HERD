@@ -76,6 +76,7 @@ import { useTopologyStore } from "@/stores/topologyStore";
 import { useAuthStore } from "@/stores/authStore";
 import { HYDRATION_TIMEOUT_MS } from "@/api/inventory";
 import type { CanvasNodeData } from "@/types/topology.types";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { toastText } from "../toastText";
 import {
   KEEP_EDITING_LABEL,
@@ -1733,7 +1734,7 @@ describe("TopologyEditorPage a Save refused because the topology changed (issue 
     expect(nodeIds()).toEqual(["n-dev"]);
   });
 
-  it("the edit lock's 409 is still a toast, never the dialog", async () => {
+  it("the edit lock's 409 is a toast with its sentence and the reservations it names, never the dialog", async () => {
     const { puts } = saveHandlers([
       () => ({
         status: 409,
@@ -1741,7 +1742,10 @@ describe("TopologyEditorPage a Save refused because the topology changed (issue 
           detail: {
             message:
               "Topology is in use by an active reservation owned by another user; editing its wiring is blocked",
-            reservations: [{ id: "r1", status: "ACTIVE", end_time: null }],
+            reservations: [
+              { id: "r1", status: "ACTIVE", end_time: null, purpose: "Core soak", owner_name: "alice" },
+              { status: "PENDING" },
+            ],
           },
         },
       }),
@@ -1749,7 +1753,14 @@ describe("TopologyEditorPage a Save refused because the topology changed (issue 
     await renderPageWithCanvas([deviceNode("n-dev", "d-1")]);
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(puts.length).toBe(1));
-    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(toastError.mock.calls).toEqual([
+        [
+          "Topology is in use by an active reservation owned by another user; editing its wiring is blocked: \u2068Core soak\u2069 (\u2068alice\u2069), ACTIVE; another user's reservation, PENDING",
+          { className: BREAK_ANYWHERE_CLASS },
+        ],
+      ]),
+    );
     expect(conflictDialog()).not.toBeInTheDocument();
   });
 
@@ -1876,7 +1887,7 @@ describe("TopologyEditorPage a Save answered after a canvas landed (issue #1887)
             { detail: { message: LOCK_TEXT, reservations: [{ id: "r1", status: "ACTIVE", end_time: null }] } },
             { status: 409 },
           ),
-        errors: [LOCK_TEXT],
+        errors: [`${LOCK_TEXT}: another user's reservation, ACTIVE`],
         successes: [],
       },
     ],
