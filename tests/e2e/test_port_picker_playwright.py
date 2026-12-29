@@ -173,6 +173,13 @@ def _row(dialog, side: str, name: str):
     )
 
 
+def _on_screen(dialog, side: str) -> list[str]:
+    """The names of the first rows of a column, in the order it shows them. Ports made in
+    one request come back in no fixed order, and only rows on screen are in the page."""
+    rows = _column(dialog, side).locator("[data-port-id] .font-mono")
+    return [name.strip() for name in rows.all_inner_texts()][:6]
+
+
 def _filter(dialog, side: str, text: str) -> None:
     dialog.get_by_label(f"Filter {side} ports").fill(text)
 
@@ -185,12 +192,14 @@ def _connect(dialog, source: str, target: str) -> None:
 @pytest.mark.parametrize("open_dialog", [_open_wiring, _open_multi], ids=["wiring", "multi"])
 def test_a_cleared_filter_puts_the_line_back_on_its_port(pw_page, lab, open_dialog):
     dialog = open_dialog(pw_page, lab)
-    _connect(dialog, "a-1", "b-2")
+    names = _on_screen(dialog, "target")
+    wired = names[1]
+    _connect(dialog, _on_screen(dialog, "source")[0], wired)
     line = dialog.locator("svg path[data-testid*='-line-']")
     expect(line).to_have_attribute("opacity", "1")
     drawn = line.get_attribute("d")
 
-    _filter(dialog, "target", "b-39")
+    _filter(dialog, "target", next(name for name in names if name not in wired))
     expect(line).to_have_attribute("opacity", "0.35")
     assert line.get_attribute("d") != drawn
     # Nothing scrolls, resizes, or draws between the clearing and the check.
@@ -203,12 +212,13 @@ def test_a_cleared_filter_puts_the_line_back_on_its_port(pw_page, lab, open_dial
 def test_a_long_port_name_leaves_the_remove_button_in_view(pw_page, lab, open_dialog):
     dialog = open_dialog(pw_page, lab)
     _filter(dialog, "source", LONG_NAME)
-    _connect(dialog, LONG_NAME, "b-1")
+    short = _on_screen(dialog, "target")[0]
+    _connect(dialog, LONG_NAME, short)
     dialog.get_by_role("button", name="Review (1)").click()
     strip = dialog.get_by_test_id("review-strip")
-    remove = strip.get_by_role("button", name=f"Remove {LONG_NAME} to b-1", exact=True)
+    remove = strip.get_by_role("button", name=f"Remove {LONG_NAME} to {short}", exact=True)
     box, button = strip.bounding_box(), remove.bounding_box()
-    other = strip.get_by_text("b-1", exact=True).bounding_box()
+    other = strip.get_by_text(short, exact=True).bounding_box()
     assert box and button and other
     for inner in (button, other):
         assert inner["width"] > 0
@@ -244,16 +254,17 @@ def test_one_device_on_both_sides_never_joins_a_port_to_itself(pw_page, lab):
     dialog = _open_wiring(pw_page, lab, target=("n-a", "top"))
     expect(dialog).to_have_accessible_name(f"Wire {lab['a']['name']} to {lab['a']['name']}")
 
-    _connect(dialog, "a-1", "a-1")
+    one, two = _on_screen(dialog, "source")[:2]
+    _connect(dialog, one, one)
     expect(dialog.get_by_role("alert")).to_have_text(SELF_REFUSAL)
     expect(dialog.get_by_role("button", name="Add connections")).to_be_disabled()
-    pointer_drag(pw_page, _row(dialog, "target", "a-2"), _row(dialog, "source", "a-2"))
+    pointer_drag(pw_page, _row(dialog, "target", two), _row(dialog, "source", two))
     expect(dialog.get_by_role("alert")).to_have_text(SELF_REFUSAL)
     expect(dialog.get_by_role("button", name="Review (0)")).to_be_visible()
 
-    _connect(dialog, "a-1", "a-2")
+    _connect(dialog, one, two)
     for side in ("source", "target"):
-        for name in ("a-1", "a-2"):
+        for name in (one, two):
             expect(_row(dialog, side, name)).to_have_attribute("aria-disabled", "true")
 
     # The rest pair as neighbours: 41 ports less the 2 in use leaves 39, so 19 lines.
