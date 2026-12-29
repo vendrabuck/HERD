@@ -36,7 +36,7 @@ const ALLOWED: Record<string, string> = {
     "the note shows only when both lists answered empty, so a failure shows nothing and claims nothing; the page's own list says when it failed",
   "/src/components/devices/EmptyLabNote.tsx: templates": "the same note",
   "/src/components/reservations/CreateReservationModal.tsx: useAIStatus()":
-    "only whether a category is suggested, which never disturbs a create (RES-PURPOSE, usePurposeSuggestion)",
+    "only whether a category is suggested, which never disturbs a create (AI-UI-15)",
   "/src/components/topology-editor/AIDialog.tsx: useAIStatus()":
     "the dialog opens only from the Use AI button, which an answered status draws; without the bounds the service judges the window itself",
   "/src/components/reservations/ReservationWiringTab.tsx: useAllDeviceNames()":
@@ -124,6 +124,13 @@ const REPORTED: [string, string, string[]][] = [
   ["one query of a list", "function C() { const qs = useLists(); return show(qs[0]?.data); }", ["qs"]],
   ["a wrapper that keeps the data alone", "function useNames() { const q = useList(); return { names: q.data ?? [] }; } show(useNames);", ["q"]],
   ["a wrapper that hands the query on, at its caller", "const useWrapped = () => { const q = useList(); return { ...q, extra: 1 }; }; function C() { const { data } = useWrapped(); return show(data); }", ["useWrapped()"]],
+  ["a query whose type is a parameter", "function f<Q extends UseQueryResult<string[]>>(query: Q) { return query.data; } show(f);", ["query"]],
+  ["queries combined to their data", "function C() { return show(useQueries({ queries: [{ queryKey: [1], queryFn: async () => 1 }], combine: (results) => results.map((r) => r.data) })); }", ["results"]],
+  ["a query kept in an object and read there", "function C() { const all = { q: useList() }; return show(all.q.data); }", ["all.q"]],
+  ["a query under a second name", "function C() { const q = useList(); const again = q; return show(again.data); }", ["again"]],
+  ["one of two queries, chosen", "function C({ first }: { first: boolean }) { const a = useList(); const b = useList(); const { data } = first ? a : b; return show(data); }", ["first ? a : b"]],
+  ["a failed refresh alone", "function C() { const { data, isRefetchError } = useList(); return show([data, isRefetchError]); }", ["useList()"]],
+  ["a query taken apart where a prop is", "function C({ q: { data } }: { q: UseQueryResult<string[]> }) { return show(data); }", ["{ data }"]],
   ["one of two queries", "function C() { const a = useList(); const b = useList(); return show([a.data, a.isError, b.data]); }", ["b"]],
   ["the failure of a query of the same name elsewhere", "function A() { const q = useList(); return show(q.isError); } function C() { const q = useList(); return show([A, q.data]); }", ["q"]],
 ];
@@ -132,6 +139,8 @@ const PASSED: [string, string][] = [
   ["isError beside the data", "function C() { const { data, isError } = useList(); return show([data, isError]); }"],
   ["the reason", "function C() { const q = useList(); return show([q.data, q.error]); }"],
   ["the status", 'function C() { const q = useList(); return show([q.data, q.status === "error"]); }'],
+  ["a first read that failed", "function C() { const { data, isLoadingError } = useList(); return show([data, isLoadingError]); }"],
+  ["a query whose type is a parameter, handed on", "function f<Q extends UseQueryResult<string[]>>(query: Q) { return [query.data, loadState(query)]; } show(f);"],
   ["loadState", "function C() { const q = useList(); return show([q.data, loadState(q)]); }"],
   ["the whole query to a part that sees a failure", "function C() { const q = useList(); return <><Rows query={q} />{q.data}</>; }"],
   ["the query destructured in one place and judged in another", "function C() { const q = useList(); const { data } = q; return show([data, loadState(q)]); }"],

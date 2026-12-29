@@ -189,6 +189,9 @@ const ANSWERS: Record<string, unknown> = {
 };
 
 type Answer = () => Response | Promise<Response>;
+/** What happened to the read, its answer, and what the screen then says. */
+type Case = [string, Answer, string];
+type OptionsCase = [string, Answer, string[]];
 /** The row's own route while a test holds it; every other route answers from ANSWERS. */
 let instead: { route: string; answer: Answer } | null;
 let asked: string[];
@@ -474,7 +477,7 @@ beforeEach(() => {
   );
 });
 
-const FAILURES: [string, Answer, string][] = [
+const FAILURES: Case[] = [
   ["lost", () => HttpResponse.error(), "The server did not answer."],
   ["refused with a 403", refused(403, "not for you"), "not for you"],
   ["refused with a 404", refused(404, "no such thing"), "no such thing"],
@@ -577,7 +580,7 @@ describe("the reservation behind the dialog", () => {
 
   it.each([
     ...FAILURES,
-    ["answered with another reservation", () => HttpResponse.json({ ...RESERVATION, id: "res-9" }), "The server's answer could not be read."] as [string, Answer, string],
+    ["answered with another reservation", () => HttpResponse.json({ ...RESERVATION, id: "res-9" }), "The server's answer could not be read."] as Case,
   ])("%s: the clicked row stays and is said not to be new; Retry clears that", async (_how, answer, reason) => {
     instead = { route: LIVE, answer };
     mount(row);
@@ -600,13 +603,14 @@ describe("the reservation behind the dialog", () => {
 
 describe("a stored category (issue #2399)", () => {
   const CATEGORIES = "GET /reservations/purpose-categories";
-  it.each([
+  const cases: OptionsCase[] = [
     ["the list is out", () => new Promise<Response>(() => {}), ["Retired Category", "Loading choices..."]],
     ["the list could not be read", refused(503, "restarting"), ["Retired Category", "Choices could not be loaded"]],
     ["the list no longer holds it", () => HttpResponse.json({ categories: ["training"] }), ["Training", "Retired Category"]],
     ["the list holds it", () => HttpResponse.json({ categories: ["retired_category"] }), ["Retired Category"]],
     ["the list is empty", () => HttpResponse.json({ categories: [] }), ["Retired Category"]],
-  ] as [string, Answer, string[]][])("reads as what it is when %s", async (_when, answer, options) => {
+  ];
+  it.each(cases)("reads as what it is when %s", async (_when, answer, options) => {
     instead = { route: CATEGORIES, answer };
     mount({ screen: () => <ReservationDetailModal reservation={RESERVATION} deviceNames={new Map()} onClose={nothing} /> } as Row);
     const select = await screen.findByRole("combobox", { name: "Purpose category" });
@@ -629,11 +633,12 @@ describe("a stored category (issue #2399)", () => {
 });
 
 describe("a dynamic template the canvas brought into a new reservation (issue #2399)", () => {
-  it.each([
+  const cases: Case[] = [
     ["the list is out", () => new Promise<Response>(() => {}), "Loading name"],
     ["the list could not be read", refused(503, "restarting"), "Unknown template"],
     ["the list lacks it", () => HttpResponse.json(page([template("Ubuntu VM")])), "Unknown template"],
-  ] as [string, Answer, string][])("is never shown as another one when %s", async (_when, answer, text) => {
+  ];
+  it.each(cases)("is never shown as another one when %s", async (_when, answer, text) => {
     instead = { route: "GET /inventory/templates dynamic", answer };
     mount({
       screen: () => (
@@ -650,10 +655,11 @@ describe("a dynamic template the canvas brought into a new reservation (issue #2
 });
 
 describe("the purpose review's rows", () => {
-  it.each([
+  const cases: Case[] = [
     ["is out", () => new Promise<Response>(() => {}), "Loading choices..."],
     ["could not be read", refused(503, "restarting"), "Choices could not be loaded"],
-  ] as [string, Answer, string][])("say so in Accept as... when the category list %s", async (_how, answer, text) => {
+  ];
+  it.each(cases)("say so in Accept as... when the category list %s", async (_how, answer, text) => {
     instead = { route: "GET /reservations/purpose-categories", answer };
     mount({ screen: () => <PurposeReviewPage /> } as Row);
     const select = await screen.findByRole("combobox", { name: "Accept a different category" });
@@ -665,11 +671,12 @@ describe("the purpose review's rows", () => {
 });
 
 describe("the routing panel's Import (issue #2399)", () => {
-  it.each([
+  const cases: Case[] = [
     ["is out", () => new Promise<Response>(() => {}), "Checking whether this switch has a config version"],
     ["could not be read", refused(503, "restarting"), "HERD could not read this switch's config versions"],
     ["is empty", () => HttpResponse.json(page([])), "This switch has no config version to import routes from"],
-  ] as [string, Answer, string][])("is disabled with the true reason when the list %s", async (_how, answer, reason) => {
+  ];
+  it.each(cases)("is disabled with the true reason when the list %s", async (_how, answer, reason) => {
     instead = { route: `GET /inventory/devices/${DEVICE_A}/config-versions`, answer };
     mount({ screen: () => <RoutingPanel node={NODE} problems={[]} /> } as Row);
     const button = screen.getByRole("button", { name: "Import from device config" });

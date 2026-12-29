@@ -22,8 +22,12 @@
  */
 import * as ts from "typescript";
 
-/** Members that say a read failed. `isSuccess` and `isPending` do not: each is one value for two states. */
-const FAILURE: ReadonlySet<string> = new Set(["isError", "error", "status"]);
+/**
+ * Members that say a read failed. `isSuccess` and `isPending` do not: each is one
+ * value for two states; nor does `isRefetchError`, which leaves out a first read.
+ * A failure worked out from others (`!isPending && !data`) is refused: name it.
+ */
+const FAILURE: ReadonlySet<string> = new Set(["isError", "error", "status", "isLoadingError"]);
 /** Members that say nothing of the outcome: asking again, and whether a request is out. */
 const NEUTRAL: ReadonlySet<string> = new Set(["refetch", "isFetching", "isRefetching", "fetchStatus", "isPaused", "length"]);
 
@@ -50,7 +54,8 @@ export function droppedFailures(program: ts.Program, root: string, files: readon
 
   const isRead = (type: ts.Type | undefined): boolean => {
     if (!type || type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return false;
-    const present = checker.getNonNullableType(type);
+    // The apparent type: a type parameter reads as what it extends.
+    const present = checker.getApparentType(checker.getNonNullableType(type));
     const parts = present.isUnion() ? present.types : [present];
     return (
       parts.length > 0 &&
