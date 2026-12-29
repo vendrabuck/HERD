@@ -876,7 +876,7 @@ def _stage_pre_claim_failure(layer: str, site: str, before_write, stack: ExitSta
         ),
         ("app.services.nats_consumer._wired_ports_by_device", lambda wires: {}),
         ("app.services.nats_consumer._run_vlan_definition_op", AsyncMock(side_effect=_define)),
-        ("app.services.nats_consumer._resolve_add_allocations", AsyncMock(side_effect=_resolve)),
+        ("app.services.l2_join_numbers.resolve_add_allocations", AsyncMock(side_effect=_resolve)),
         ("app.services.nats_consumer._gate_l3_drive_routes", AsyncMock(side_effect=_gate)),
         ("app.services.driver_loader.load_driver", AsyncMock(side_effect=_load)),
         ("app.services.driver_loader.get_driver_metadata", AsyncMock(return_value={})),

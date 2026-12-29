@@ -439,7 +439,7 @@ async def test_nil_allocation_build_retry_resolution_failure_makes_no_driver_cal
     with _patches(execute_fn) as up:
         # Force re-resolution to yield no allocation for the switch.
         with patch(
-            "app.services.nats_consumer._resolve_add_allocations",
+            "app.services.l2_join_numbers.resolve_add_allocations",
             new=AsyncMock(return_value={}),
         ):
             result = await reattempt_reservation(RES_ID, _db_session_factory(), reader=up.reader)

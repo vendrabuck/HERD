@@ -890,7 +890,7 @@ async def test_reconcile_login_failure_parks_add_and_remove_failed_no_port_ops()
 
 
 async def test_reconcile_no_allocation_for_fabric_parks_add_failed_no_driver_call():
-    """When _resolve_add_allocations cannot resolve a VLAN allocation for a switch's
+    """When resolve_add_allocations cannot resolve a VLAN allocation for a switch's
     fabric (an upstream fabric lookup or allocation failure), the join is parked
     FAILED intended ACTIVE with the pinned unresolvable reason, and the driver is
     never called for it: the retry channel is the recovery path, not this pass."""
@@ -901,7 +901,7 @@ async def test_reconcile_no_allocation_for_fabric_parks_add_failed_no_driver_cal
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
         patch(
-            "app.services.nats_consumer._resolve_add_allocations",
+            "app.services.l2_join_numbers.resolve_add_allocations",
             new=AsyncMock(return_value={}),
         ),
     ]

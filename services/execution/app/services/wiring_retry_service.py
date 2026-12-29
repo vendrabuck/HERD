@@ -125,8 +125,9 @@ drops the layer.
 A pending join that is assigned no VLAN number (issue #2190). The refusal
 (vlan_service.ALLOCATION_REFUSALS: every number of the component is in use or held, or
 the allocation lost to concurrent writers on every attempt) is that row's alone, in both
-channels: _reattempt_l2_rows records it on the row (_record_refused_join) and drives every
-other row of the batch, the same reservation's included, as if the row were absent.
+channels: _reattempt_l2_rows records it on the row (l2_join_numbers.record_refused_join)
+and drives every other row of the batch, the same reservation's included, as if the row
+were absent.
 """
 
 from __future__ import annotations
@@ -142,7 +143,7 @@ from app.config import settings
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.route_assignment import RouteAssignment
-from app.services import frozen_wiring
+from app.services import frozen_wiring, l2_join_numbers
 from app.services.frozen_wiring import FrozenUnsettledReporter, find_frozen_unsettled
 from app.services.l1_assignment_service import (
     canonical_port_pair,
@@ -152,6 +153,7 @@ from app.services.l1_assignment_service import (
     park_stale_l1_build,
     supersede_release_if_reclaimed,
 )
+from app.services.l2_join_numbers import record_refused_join
 from app.services.l2_membership_service import (
     due_failed_l2_rows,
     failed_memberships_for_reservation,
@@ -191,8 +193,6 @@ SUPERSEDED_RELEASE_UPSTREAM_FAILED_ACTION = "wiring_retry_superseded_release_ups
 SUPERSEDED_RELEASE_FAILED_ACTION = "wiring_retry_superseded_release_failed"
 # The fixed log action for a reservation whose L2 apply raised anything else (issue #2232).
 RESERVATION_APPLY_FAILED_ACTION = "wiring_retry_reservation_apply_failed"
-# The fixed log action for a pending L2 join the retry could assign no VLAN number (#2190).
-ALLOCATION_REFUSED_ACTION = "wiring_retry_allocation_refused"
 
 
 def _row_snapshot(rows) -> dict[uuid.UUID, tuple[str, int, str | None]]:
@@ -695,69 +695,6 @@ async def _reattempt_rows(
     return outcomes
 
 
-async def _record_refused_join(
-    row: L2PortAssignment,
-    reason: str,
-    as_read: tuple[str, int, str | None],
-    claims: WiringRowClaims,
-    get_db_session,
-) -> None:
-    """Record on one pending join that this pass could assign it no VLAN number (#2190).
-
-    One failure with the fixed `reason` and one attempt, by row id, its allocation kept.
-    The row was never claimed (nothing is driven for it), so the write runs under
-    write_guard: a row another pass holds is not written and joins claims.lost. Under
-    that lock the row must also still be the one this pass read (`as_read`, its
-    _row_snapshot entry, and its allocation). A row another writer recorded on
-    meanwhile is left as it stands: a second replica's tick that was refused for the same
-    read counts no second attempt, and a save's newer outcome is not replaced.
-    """
-    from app.services.l2_membership_service import record_l2_failed
-
-    logger.warning(
-        "wiring retry: no VLAN number for the pending join of reservation %s on switch %s "
-        "port %s (%s); the join is not driven this pass, the other rows are",
-        row.reservation_id,
-        row.switch_device_id,
-        row.port,
-        reason,
-        extra={
-            "action": ALLOCATION_REFUSED_ACTION,
-            "reservation_id": str(row.reservation_id),
-            "switch_id": str(row.switch_device_id),
-        },
-    )
-    async with (
-        get_db_session() as db,
-        write_guard(db, L2PortAssignment, row.id, claims) as writable,
-    ):
-        if not writable:
-            return
-        now = (
-            await db.execute(
-                select(
-                    L2PortAssignment.attempts,
-                    L2PortAssignment.last_error,
-                    L2PortAssignment.vlan_assignment_id,
-                ).where(L2PortAssignment.id == row.id)
-            )
-        ).first()
-        if now is None or tuple(now) != (*as_read[1:], row.vlan_assignment_id):
-            return
-        await record_l2_failed(
-            db,
-            row.reservation_id,
-            None,
-            row.switch_device_id,
-            row.port,
-            1,
-            reason,
-            intended="ACTIVE",
-            row_id=row.id,
-            claims=claims,
-        )
-
-
 async def _apply_l2_reservation(
     res_str: str,
     sets: dict[str, list[dict]],
@@ -890,7 +827,7 @@ async def _reattempt_l2_rows(
     vlan_assignment that no longer exists, or (issue #1413) points at one that is not
     ACTIVE when this pass reads the rows (a join that lost to a release, or any failed
     join whose allocation was released since) is re-resolved through
-    _resolve_add_allocations before the op is built, so the retry drives add_to_vlan
+    resolve_add_allocations before the op is built, so the retry drives add_to_vlan
     with the REAL fabric VLAN of an allocation resolved as ACTIVE (not 0, and never the
     number of an allocation this pass read as not ACTIVE) and
     record_l2_membership_active heals the row's allocation on success. The read is made
@@ -901,8 +838,8 @@ async def _reattempt_l2_rows(
 
     A row whose component is assigned no number (issue #2190) is NOT driven: the refusal
     is recorded on it with a fixed, retryable reason and one attempt
-    (_record_refused_join), and it is reported "still_failed". Every other row of the
-    batch is driven as if it were absent: the same reservation's removals and its joins
+    (l2_join_numbers.record_refused_join), and it is reported "still_failed". Every other
+    row of the batch is driven as if it were absent: the same reservation's removals and its joins
     in other components, the other reservations' rows, and the allocation releases at
     the end. Allocations are resolved before any removal is driven, so a number this
     pass frees is assigned by a later one.
@@ -979,7 +916,6 @@ async def _reattempt_l2_rows(
     from app.services.nats_consumer import (
         WIRING_STALE_BUILD_REASON,
         _derive_l2_memberships,
-        _resolve_add_allocations,
     )
 
     if not rows:
@@ -1135,7 +1071,7 @@ async def _reattempt_l2_rows(
     refused: dict[str, dict[str, str]] = {}
     for res_str, targets in resolve_targets.items():
         try:
-            alloc = await _resolve_add_allocations(
+            alloc = await l2_join_numbers.resolve_add_allocations(
                 res_str, targets, get_db_session, refused=refused.setdefault(res_str, {})
             )
         except TransientUpstreamError as exc:
@@ -1181,7 +1117,7 @@ async def _reattempt_l2_rows(
             switch_id = str(row.switch_device_id)
             alloc = resolved.get(res_str, {}).get(switch_id)
             if alloc is None and (reason := refused.get(res_str, {}).get(switch_id)) is not None:
-                await _record_refused_join(row, reason, snapshot[row.id], claims, get_db_session)
+                await record_refused_join(row, reason, snapshot[row.id], claims, get_db_session)
                 continue
             if alloc is None:
                 # Re-resolution failed again: do NOT drive the driver against a bad

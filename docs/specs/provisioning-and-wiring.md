@@ -1800,7 +1800,7 @@ goes, the port leaves it.
 - **WIRE-L2-6.** An addition whose fabric got no allocation is parked FAILED with the nil
   allocation and reason `recorded hop unresolvable: no VLAN allocation for fabric`, with
   no driver call. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_reconcile_l2_memberships`, `_resolve_add_allocations`) \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_reconcile_l2_memberships`); `services/execution/app/services/l2_join_numbers.py` (`resolve_add_allocations`) \
   Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_reconcile_no_allocation_for_fabric_parks_add_failed_no_driver_call`)
 - **WIRE-L2-7.** Since #2029 one (reservation, switch, port) holds more than one
   non-RELEASED membership row only on two allocations (WIRE-LEDGER-3: one live row per
@@ -1942,7 +1942,7 @@ where HERD created it. HERD removes from a switch only what HERD put there: a VL
 was on a switch before HERD defined the same number is used and then left in place.
 
 **Surfaces.** `services/execution/app/services/vlan_service.py`;
-`_resolve_add_allocations`, `_refresh_allocation_scopes`,
+`services/execution/app/services/l2_join_numbers.py`; `_refresh_allocation_scopes`,
 `_define_pending_for_allocations`, `_run_vlan_definition_op`,
 `_release_orphaned_allocations`, and `_release_reservation_orphaned_allocations` in
 `services/execution/app/services/nats_consumer.py`;
@@ -1953,7 +1953,7 @@ WIRE-VLAN-4.
 
 - **WIRE-VLAN-5.** Only switches with an addition are allocated for, grouped by the
   fabric cabling reports for them now, one allocation per fabric. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_resolve_add_allocations`) \
+  Enforced in: `services/execution/app/services/l2_join_numbers.py` (`resolve_add_allocations`) \
   Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_allocation_groups_switches_by_fabric`, `test_allocation_shares_one_vlan_within_a_fabric`); `tests/integration/test_vlan_assignment.py` (`test_vlan_ids_are_unique_within_same_fabric`)
 - **WIRE-VLAN-6.** The fabric lookup fails closed (#1003): any non-200 answer, a
   transport error, or a body that is not a JSON object with a UUID `fabric_id` raises `TransientUpstreamError` with the text
@@ -1961,7 +1961,7 @@ WIRE-VLAN-4.
   <ExceptionClass>`, or `...: unparseable answer (<reason>)`. Nothing is allocated and no stand-in
   fabric is used: the reconcile nacks the event (WIRE-ORDER-11), the retry tick leaves
   the rows FAILED, and the manual retry answers 503. A failed lookup is not memoized. \
-  Enforced in: `services/execution/app/services/vlan_service.py` (`fetch_fabric_id`, `FabricResolver`); `services/execution/app/services/nats_consumer.py` (`_resolve_add_allocations`, `_refresh_allocation_scopes`) \
+  Enforced in: `services/execution/app/services/vlan_service.py` (`fetch_fabric_id`, `FabricResolver`); `services/execution/app/services/l2_join_numbers.py` (`resolve_add_allocations`); `services/execution/app/services/nats_consumer.py` (`_refresh_allocation_scopes`) \
   Pinned by: `services/execution/tests/test_vlan_service_edges.py` (`test_fetch_fabric_id_non_200_raises_transient`, `test_fetch_fabric_id_transport_error_raises_transient`, `test_fetch_fabric_id_unparseable_answer_raises_transient`); `services/execution/tests/test_vlan_service.py` (`test_outage_during_allocation_raises_and_allocates_nothing`); `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_allocation_fails_closed_when_fabric_lookup_fails`); `services/execution/tests/test_wiring_retry_l2.py` (`test_nil_allocation_build_retry_fabric_outage_fails_closed`); `services/execution/tests/test_peer_body_reads.py` (`test_an_unusable_body_is_transient_and_named_by_its_reason`)
 - **WIRE-VLAN-7.** The definition scope is every `Layer 2 Switch` on any intended hop,
   trunks included; on every reconcile it replaces `switch_device_ids` on each of the

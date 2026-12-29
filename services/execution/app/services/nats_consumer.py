@@ -56,6 +56,7 @@ from app.models.execution_run import RunInitiator
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.route_assignment import RouteAssignment
+from app.services import l2_join_numbers
 from app.services.execution_service import device_field_data_withheld, driver_result_failed
 from app.services.health_scheduler import apply_reservation_event_tiers
 from app.services.protected_ports import (
@@ -3504,70 +3505,6 @@ async def _refresh_allocation_scopes(
         return [row.id for row in rows]
 
 
-async def _resolve_add_allocations(
-    reservation_id: str,
-    add_switch_ports: set[tuple[str, str]],
-    get_db_session,
-    resolver=None,
-    *,
-    refused: dict[str, str] | None = None,
-) -> dict[str, tuple[uuid.UUID, int]]:
-    """Resolve (vlan_assignment_id, vlan_id) per switch for the components gaining a member.
-
-    Groups the switches that have at least one ADD by their CURRENT fabric id (the
-    connected-component key cabling computes on the current graph) and resolves one
-    allocation per group through find_or_assign_allocation, which reuses this
-    reservation's allocation that reaches the component and otherwise allocates a
-    number no other live allocation in reach holds (issue #1003). Allocation happens
-    on a component's FIRST built membership (ADR 0009 Decision 4): only switches with
-    an add are grouped, so a component with no add allocates nothing here. A NEW
-    allocation is seeded with the add switches as its switch_device_ids; the reconcile
-    then stamps the transit-inclusive definition scope over it via
-    _refresh_allocation_scopes before the define pre-pass reads it (issue #442). The
-    retry channel resolves through here with no wires in hand, so its allocations keep
-    the add-switch seed until the next fork-driven reconcile widens them.
-
-    Fail closed (issue #1003): a fabric lookup that cannot be answered raises
-    TransientUpstreamError, which NAKs the reconcile, leaves the retry tick's rows
-    FAILED, and answers 503 on the manual retry. Nothing is allocated.
-
-    A component that is assigned no number (vlan_service.ALLOCATION_REFUSALS) raises too
-    when `refused` is None, the reconcile: its event is dead-lettered (WIRE-VLAN-3) or
-    redelivered. The retry passes a dict (issue #2190): each switch of such a component
-    is added to it with the refusal's fixed row reason and is absent from the answer, and
-    the reservation's other components are still resolved.
-    """
-    from app.services.vlan_service import (
-        ALLOCATION_REFUSALS,
-        FabricResolver,
-        find_or_assign_allocation,
-    )
-
-    resolver = resolver if resolver is not None else FabricResolver()
-    switch_ids = sorted({sid for sid, _port in add_switch_ports})
-    switch_fabric: dict[str, uuid.UUID] = {}
-    for sid in switch_ids:
-        switch_fabric[sid] = await resolver.fabric_of(sid)
-
-    fabric_switches: dict[uuid.UUID, list[str]] = {}
-    for sid, fid in switch_fabric.items():
-        fabric_switches.setdefault(fid, []).append(sid)
-
-    fabric_alloc: dict[uuid.UUID, tuple[uuid.UUID, int]] = {}
-    async with get_db_session() as db:
-        for fid, sids in fabric_switches.items():
-            try:
-                fabric_alloc[fid] = await find_or_assign_allocation(
-                    db, reservation_id, fid, sids, resolver
-                )
-            except ALLOCATION_REFUSALS as exc:
-                if refused is None:
-                    raise
-                refused.update(dict.fromkeys(sids, exc.row_reason))
-
-    return {sid: fabric_alloc[fid] for sid, fid in switch_fabric.items() if fid in fabric_alloc}
-
-
 async def _vlan_ids_for(
     vlan_assignment_ids: set[uuid.UUID],
     get_db_session,
@@ -4802,7 +4739,7 @@ async def _reconcile_l2_memberships(
     # One memoized fabric resolver for the whole pass (issue #1003): each switch's
     # current fabric is looked up at most once across allocation and scope refresh.
     resolver = FabricResolver()
-    alloc_by_switch = await _resolve_add_allocations(
+    alloc_by_switch = await l2_join_numbers.resolve_add_allocations(
         reservation_id, add_keys, get_db_session, resolver
     )
     # Refresh AFTER resolving so allocations created for first-membership fabrics get

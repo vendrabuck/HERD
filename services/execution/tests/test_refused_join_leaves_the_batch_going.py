@@ -22,6 +22,7 @@ from app.config import settings
 from app.database import Base
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
+from app.services.l2_join_numbers import ALLOCATION_REFUSED_ACTION
 from app.services.nats_consumer import NON_RETRYABLE_REASON_PREFIXES
 from app.services.vlan_service import (
     ALLOCATION_REFUSALS,
@@ -29,7 +30,7 @@ from app.services.vlan_service import (
     VlanAllocationContended,
 )
 from app.services.wiring.upstream import PermanentEventError
-from app.services.wiring_retry_service import ALLOCATION_REFUSED_ACTION, is_retryable_failure
+from app.services.wiring_retry_service import is_retryable_failure
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
