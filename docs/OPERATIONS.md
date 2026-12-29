@@ -226,8 +226,8 @@ recoverable.
 A VLAN join is recorded in a membership row before the switch is asked for it (WIRE-L2-9 of
 `docs/specs/provisioning-and-wiring.md`). The upgrade that brings this rule, execution
 migration 0036, also reads the `execution_runs` history: each port that wiring joined to a
-VLAN, that no later successful `remove_from_vlan` run took out of it, and that no membership
-row names in that VLAN gets a row.
+VLAN, that no later successful `remove_from_vlan` run took out of it, and that no row of the
+reservation and no live membership of another one names in that VLAN gets a row.
 
 Before the upgrade, stop every execution container, the health poller replicas included
 (`docker compose stop execution`, and the same for any replica you added), then build and
@@ -255,7 +255,7 @@ error says why, and the next section says what ends it.
 The history does not hold a run that was deleted, nor does the migration count a join made by
 hand through `POST /api/execution/execute`. When `without_allocation` is above 0, or runs were
 deleted, compare the VLANs each switch shows a port in with the numbers the Wiring tab lists
-for it, and remove the port from a VLAN no row names with the switch's own CLI.
+for it, and bring the switch in line with the tab through its own CLI.
 
 A failed removal keeps its own row on its VLAN allocation until the retry removes the port. A
 later join of the port on another allocation records a row of its own beside it, and the Wiring

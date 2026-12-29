@@ -1870,7 +1870,7 @@ Content-Type: application/json
 }
 ```
 
-For a reservation that has ended, marks one FAILED row (`layer` is `l1`, `l2`, or `l3`) RELEASED with the reason and the admin's user id, which the reservation's owner can read (issues #2177 and #2191). HERD drives no removal for the row: check the switch first. On L2 the VLAN allocation is then released when no other row names it. Answers 200 with `outcome` `settled`, or `already_settled` for a row this call settled before, on which it only runs the allocation check again; 404 for a row that is not the reservation's on that layer; 409 when the reservation has not ended, or the row is ACTIVE, was RELEASED by anything else, is being driven, or changed since it was read; 401 without a token and 403 for a user. The steps are in [OPERATIONS.md](OPERATIONS.md), "Settling a wiring row by hand".
+For a reservation that has ended, marks one FAILED row (`layer` is `l1`, `l2`, or `l3`) RELEASED with the reason and the admin's user id, which the reservation's owner can read (issues #2177 and #2191). HERD drives no removal for the row: check the switch first. On L2 every VLAN allocation of the reservation that no row names is then released, the row's own included. Answers 200 with `outcome` `settled`, or `already_settled` for a row this call settled before, on which it only runs the allocation check again; 404 for a row that is not the reservation's on that layer; 409 when the reservation has not ended, or the row is ACTIVE, was RELEASED by anything else, is being driven, or changed since it was read; 401 without a token and 403 for a user. The steps are in [OPERATIONS.md](OPERATIONS.md), "Settling a wiring row by hand".
 
 ### Trigger device status check (internal)
 
