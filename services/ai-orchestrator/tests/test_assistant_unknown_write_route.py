@@ -524,35 +524,36 @@ async def test_a_stream_with_no_result_keeps_a_turn_whose_write_may_have_landed(
     await _assert_kept(turn, path, body, text, "ai_error")
 
 
+@BOTH_ROUTES
 @pytest.mark.parametrize(
-    "path,no_result",
-    [("assistant/stream", True), ("assistant/stream", False), ("assistant", False)],
-    ids=["stream-no-result", "stream-provider-fails", "buffered-provider-fails"],
+    "steps,end,answer,messages",
+    [
+        ([], None, ANSWER, 2),
+        ([[CREATE]], RuntimeError("later"), _unknown_text(CREATE), 4),
+    ],
+    ids=["finished", "kept-as-incomplete"],
 )
-async def test_a_kept_turn_is_stored_once_when_metering_it_fails(
-    turn, clock, monkeypatch, path, no_result
+async def test_a_stored_turn_whose_tokens_cannot_be_booked_is_answered_as_stored(
+    turn, clock, monkeypatch, caplog, path, steps, end, answer, messages
 ):
-    """AI-TURN-8, AI-STREAM-6: the turn is committed before its tokens are recorded, so a
-    failure there never stores the turn a second time. A stream then ends in `error`; the
-    buffered route lets the exception out."""
-    recorded = []
+    """AI-TURN-8, AI-QUOTA-9: once a turn is committed, its answer says what was
+    committed, whatever becomes of the accounting, and the conversation goes on."""
+    monkeypatch.setattr(settings, "ai_daily_token_quota", 1_000_000)
 
-    async def record_usage(*_args, **_kwargs):
-        recorded.append(True)
+    async def broken(*_args, **_kwargs):
         raise RuntimeError(MARKER)
 
-    monkeypatch.setattr(route.usage_repo, "record_usage", record_usage)
+    monkeypatch.setattr(route.usage_repo, "add_tokens", broken)
     peers = _Inventory(clock, create=[httpx.ReadTimeout])
-    script = _NoResult(CREATE) if no_result else _Script([CREATE], end=RuntimeError("later"))
-    if path == "assistant":
-        with pytest.raises(RuntimeError, match=MARKER):
-            await turn(path, script, peers)
-    else:
-        code, body = await turn(path, script, peers)
-        assert (code, body) == (502, {"detail": ASSISTANT_CALL_FAILED_DETAIL})
-    assert recorded == [True]
-    # The question and the closing message, and the tool's iteration where the loop kept it.
-    assert await _rows(AssistantMessage) == (2 if no_result else 4)
+    code, body = await turn(path, _Script(*steps, end=end), peers)
+    assert (code, body["answer"]) == (200, answer)
+    assert await _rows(AssistantMessage) == messages
+    (line,) = [r for r in caplog.records if r.getMessage() == "ai_usage_not_recorded"]
+    assert (line.input_tokens, line.output_tokens) == (5, 5)
+
+    code, after = await turn(path, _Script(), conversation_id=body["conversation_id"])
+    assert (code, after["answer"]) == (200, ANSWER)
+    assert await _rows(AssistantMessage) == messages + 2
 
 
 @BOTH_ROUTES
