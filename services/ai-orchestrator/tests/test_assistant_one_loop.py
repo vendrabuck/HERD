@@ -2,7 +2,7 @@
 AI-LOOP-8, AI-PROV-9, AI-TURN-4 to AI-TURN-9, AI-STREAM-2 to AI-STREAM-6, AI-QUOTA-5).
 
 What the buffered and the streamed turn share is asserted on both, and where they differ
-today (their log lines, their frames, the words of a provider's failure) each side is
+(the names of their log lines, their frames, the words of a provider's failure) each side is
 written out, so a change to the loop cannot move one toward the other unseen.
 
 Three ways: `buffered` (the buffered route's method), `streamed` (a provider with
@@ -21,7 +21,6 @@ from app.database import Base, engine
 from app.main import app
 from app.models.ai_usage import AIUsage
 from app.models.conversation import AssistantMessage, MessageRole
-from app.routes import reservation_assistant as route
 from app.services import conversation_repo
 from app.services.ai_client import (
     CLOSING_CALL_NUDGE,
@@ -50,7 +49,6 @@ from app.services.llm_provider import (
 )
 from app.services.tools import ToolCallRecord, ToolDispatcher, get_active_tool_definitions
 from herd_common.logging import RESERVED_LOG_RECORD_ATTRS
-from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -351,7 +349,7 @@ async def test_a_stream_that_ends_without_a_reply_is_an_ai_error():
         await _Run("streamed", None).go()
 
 
-# --- The loop's log lines, which the two loops write differently -----------------------
+# --- The loop's log lines --------------------------------------------------------------
 
 
 @EVERY_WAY
@@ -359,11 +357,6 @@ async def test_the_log_lines_of_a_turn_that_reaches_its_cap(way, caplog):
     caplog.set_level(logging.INFO, logger=CLIENT_LOG)
     replies = _reply(_tool(1), _tool(2), stop="tool_use"), _reply("Closing.", stop="stop_sequence")
     await _Run(way, *replies, max_iterations=1).go()
-    if way == "streamed":
-        # No token counts, and no line at the cap.
-        streamed = {"iteration": 1, "stop_reason": "tool_use", "tool_call_count": 2}
-        assert _lines(caplog, CLIENT_LOG) == [("ai_assistant_stream_iteration", streamed)]
-        return
     round_ = {
         "iteration": 1,
         "stop_reason": "tool_use",
@@ -378,7 +371,10 @@ async def test_the_log_lines_of_a_turn_that_reaches_its_cap(way, caplog):
         "final_stop_reason": "stop_sequence",
     }
     assert _lines(caplog, CLIENT_LOG) == [
-        ("ai_assistant_iteration", round_),
+        (
+            "ai_assistant_stream_iteration" if way == "streamed" else "ai_assistant_iteration",
+            round_,
+        ),
         ("ai_assistant_iteration_cap", cap),
     ]
 
@@ -455,7 +451,7 @@ _FAILURES = {
         (502, "Assistant call failed"),
         {
             "assistant": "ai_assistant_unexpected_error",
-            "assistant/stream": "ai_assistant_stream_failed",
+            "assistant/stream": "ai_assistant_stream_unexpected_error",
         },
         "ai_error",
     ),
@@ -492,7 +488,7 @@ def _failing(failure: str, tool: str, clock):  # noqa: F811
 def _failure_line(failure: str, path: str) -> list[tuple[str, dict]]:
     line = _FAILURES[failure][2][path]
     own = {}
-    if failure == "bug" and path == "assistant":
+    if failure == "bug":
         own = {"reservation_id": str(RESERVATION_ID), "error_class": "KeyError"}
     return [] if line is None else [(line, own)]
 
@@ -550,20 +546,31 @@ async def test_a_failed_turn_that_wrote_answers_and_books_what_its_loop_spent(
     assert body["tool_iterations"] == (0 if failure == "bug" else 1)
     assert await _booked() == [(5, 5)]
     own = _failure_line(failure, path) if failure == "bug" else []
-    kept = ("ai_assistant_incomplete_after_tools", {"reason": reason})
-    assert _lines(caplog, ROUTE_LOG) == [*own, kept]
+    kept = {
+        "reservation_id": str(RESERVATION_ID),
+        "conversation_id": body["conversation_id"],
+        "model": settings.ai_model,
+        "input_tokens": 5,
+        "output_tokens": 5,
+        "stop_reason": "incomplete",
+        "question_length": len("rename it"),
+        "tool_iterations": body["tool_iterations"],
+        "tool_call_count": 1,
+        "turn_count": 1,
+        "reason": reason,
+    }
+    assert _lines(caplog, ROUTE_LOG) == [*own, ("ai_assistant_incomplete_after_tools", kept)]
 
 
 @BOTH_ROUTES
-async def test_a_finished_turn_answers_the_loops_result_and_only_the_buffered_route_logs_it(
+async def test_a_finished_turn_answers_the_loops_result_and_logs_what_it_spent(
     turn,  # noqa: F811
     clock,  # noqa: F811
     monkeypatch,
     caplog,
     path,
 ):
-    """The missing line of a finished streamed turn is a known limit: the page uses only
-    that route, so its turns leave no line with their tokens and tool calls."""
+    """The same facts whichever way the turn was sent (AI-TURN-11, issue #2515)."""
     caplog.set_level(logging.INFO, logger=ROUTE_LOG)
     monkeypatch.setattr(settings, "assistant_per_call_timeout_s", 3.5)
     monkeypatch.setattr(settings, "assistant_tool_result_char_cap", 20)
@@ -604,8 +611,7 @@ async def test_a_finished_turn_answers_the_loops_result_and_only_the_buffered_ro
         "tool_call_count": 1,
         "turn_count": 1,
     }
-    expected = [("ai_reservation_assistant", line)] if path == "assistant" else []
-    assert _lines(caplog, ROUTE_LOG) == expected
+    assert _lines(caplog, ROUTE_LOG) == [("ai_reservation_assistant", line)]
 
 
 @BOTH_ROUTES
@@ -644,154 +650,153 @@ async def test_a_stored_turn_is_held_to_the_history_budget_and_its_unreported_to
     assert await _booked() == [(0, len("rename it" + body["answer"]) // 4)]
 
 
-async def test_a_turn_that_cannot_be_saved_is_rolled_back_logged_and_ends_in_an_error_frame(
+@BOTH_ROUTES
+@pytest.mark.parametrize("breaks", ["evict_to_budget", "touch", "commit"])
+@pytest.mark.parametrize("end", [None, AIError(_TEXT)], ids=["finished", "incomplete"])
+async def test_a_turn_that_cannot_be_saved_is_rolled_back_logged_and_told_as_failed(
     turn,  # noqa: F811
     clock,  # noqa: F811
     monkeypatch,
     caplog,
+    path,
+    breaks,
+    end,
 ):
-    """The streamed route's outer guard (AI-STREAM-6)."""
+    """AI-TURN-11, issue #2514: the same answer on both routes, no row, the tokens booked,
+    and one line that names the writes no stored turn tells of."""
+    monkeypatch.setattr(settings, "ai_daily_token_quota", 1000)
     caplog.set_level(logging.INFO, logger=ROUTE_LOG)
-    done: list[str] = []
-    real_rollback = AsyncSession.rollback
+    real_commit, broken = AsyncSession.commit, []
 
-    async def broken_touch(*_args, **_kwargs):
-        done.append("touch")
+    async def fail(*_args, **_kwargs):
+        broken.append(breaks)
+        if len(broken) > 1:  # the booking of the tokens, after the rollback
+            return await real_commit(*_args)
         raise RuntimeError("database gone")
 
-    async def rollback(self):
-        done.append("rollback")
-        await real_rollback(self)
-
-    monkeypatch.setattr(conversation_repo, "touch", broken_touch)
-    monkeypatch.setattr(AsyncSession, "rollback", rollback)
-    _, body = await turn("assistant/stream", _Script(), _Inventory(clock))
-    assert body == {"detail": "Assistant call failed"}
-    assert done == ["touch", "rollback"]
-    assert _lines(caplog, ROUTE_LOG) == [("ai_assistant_stream_unexpected_error", {})]
+    if breaks == "commit":
+        monkeypatch.setattr(AsyncSession, "commit", fail)
+    else:
+        monkeypatch.setattr(conversation_repo, breaks, fail)
+    script = _Script(["schedule_config_apply", "get_device"], end=end)
+    code, body = await turn(path, script, _Inventory(clock))
+    assert (code, body) == (502, {"detail": "Assistant call failed"})
     assert await _messages_stored() == 0
+    assert await _booked() == [(5, 5) if end else (10, 10)]
 
-
-async def test_a_buffered_turn_that_cannot_be_saved_raises_out_of_the_route_today(
-    turn,  # noqa: F811
-    clock,  # noqa: F811
-    monkeypatch,
-    caplog,
-):
-    """Known limit: the streamed route has an outer guard for this (the test above), the
-    buffered one has none, so the caller gets the framework's plain 500 and the route
-    logs nothing. Nothing is stored either way."""
-    caplog.set_level(logging.INFO, logger=ROUTE_LOG)
-
-    async def broken_touch(*_args, **_kwargs):
-        raise RuntimeError("database gone")
-
-    monkeypatch.setattr(conversation_repo, "touch", broken_touch)
-    with pytest.raises(RuntimeError, match="^database gone$"):
-        await turn("assistant", _Script(), _Inventory(clock))
-    assert _lines(caplog, ROUTE_LOG) == []
-    assert await _messages_stored() == 0
-
-
-async def test_a_stored_buffered_turn_is_logged_before_its_response_is_built(
-    turn,  # noqa: F811
-    clock,  # noqa: F811
-    caplog,
-):
-    """The turn is committed by then, so its line is written also when the response model
-    refuses a value of the result, and holds the counts as the endpoint reported them."""
-    caplog.set_level(logging.INFO, logger=ROUTE_LOG)
-    provider = _Provider(_reply("Done", spent=(5.5, 6)))
-    script = _Script()
-    script.call = provider.call
-    with pytest.raises(ValidationError, match="input_tokens"):
-        await turn("assistant", script, _Inventory(clock))
-    ((message, fields),) = _lines(caplog, ROUTE_LOG)
-    assert message == "ai_reservation_assistant"
-    assert (fields["input_tokens"], fields["output_tokens"]) == (5.5, 6)
-    assert await _messages_stored() == 2
-
-
-# --- The dispatcher's close, after the loop returned -----------------------------------
+    prefix = "ai_assistant" if path == "assistant" else "ai_assistant_stream"
+    lost = {
+        "reservation_id": str(RESERVATION_ID),
+        "landed_writes": ["schedule_config_apply"],
+        "unknown_writes": [],
+    }
+    loops_own = [(f"{prefix}_failed", {})] if end else []
+    assert _lines(caplog, ROUTE_LOG) == [(f"{prefix}_not_saved", lost), *loops_own]
 
 
 @BOTH_ROUTES
-async def test_the_deadline_covers_the_dispatchers_close_only_on_the_buffered_route(
+async def test_a_turn_whose_answer_cannot_be_built_is_not_stored(
+    turn,  # noqa: F811
+    clock,  # noqa: F811
+    caplog,
+    path,
+):
+    """The answer is built before the commit, so a value the response model refuses never
+    leaves a stored turn that was told as failed."""
+    provider = _Streaming(_reply("Done", spent=(5.5, 6)))
+    script = _Script()
+    script.call, script.call_stream = provider.call, provider.call_stream
+    code, body = await turn(path, script, _Inventory(clock))
+    assert (code, body) == (502, {"detail": "Assistant call failed"})
+    assert await _messages_stored() == 0
+
+
+@BOTH_ROUTES
+async def test_a_turn_that_cannot_be_rolled_back_is_still_told_as_failed(
     turn,  # noqa: F811
     clock,  # noqa: F811
     monkeypatch,
+    caplog,
     path,
 ):
-    """The buffered route's one scope holds the dispatcher; the streamed route bounds only
-    the wait for each event, so its finished turn is saved however long the close takes."""
+    """And books nothing: the booking's commit would store the question with it."""
+    monkeypatch.setattr(settings, "ai_daily_token_quota", 1000)
+
+    async def broken(_self):
+        raise RuntimeError("connection gone")
+
+    monkeypatch.setattr(AsyncSession, "rollback", broken)
+    code, body = await turn(path, _Script(end=AIError(_TEXT)), _Inventory(clock))
+    assert (code, body) == (502, {"detail": "Assistant call failed"})
+    assert await _messages_stored() == 0
+    assert await _booked() == []
+    assert any(r.getMessage().endswith("_rollback_failed") for r in caplog.records)
+
+
+# --- The dispatcher's close, after the loop is over ------------------------------------
+
+
+@BOTH_ROUTES
+@pytest.mark.parametrize("close", ["raises", "hangs"])
+@pytest.mark.parametrize("tool", ["schedule_config_apply", "get_device"])
+@pytest.mark.parametrize("failure", [None, "unreachable"])
+async def test_a_client_that_does_not_close_changes_nothing_of_the_turn(
+    turn,  # noqa: F811
+    clock,  # noqa: F811
+    monkeypatch,
+    caplog,
+    path,
+    close,
+    tool,
+    failure,
+):
+    """AI-TURN-4, issue #2513: a loop that returned has finished, so its answer is stored
+    once and returned; one that failed keeps its own reason."""
+    monkeypatch.setattr("app.services.tools.CLIENT_CLOSE_TIMEOUT_SECONDS", 0.02)
     real_aclose = ToolDispatcher.aclose
 
-    async def slow_aclose(self):
-        # The streamed route's last scope is closed by now, and takes no new time.
+    async def bad_aclose(self):
+        await real_aclose(self)
+        if close == "raises":
+            raise RuntimeError("close failed")
+        # The deadline's scope is closed by now, and takes no new time.
         with contextlib.suppress(RuntimeError):
             clock.run_out()
-        try:
-            await asyncio.sleep(0)
-        finally:
-            await real_aclose(self)
+        await asyncio.Event().wait()
 
-    monkeypatch.setattr(ToolDispatcher, "aclose", slow_aclose)
-    status, body = await turn(path, _Script(), _Inventory(clock))
-    if path == "assistant":
-        assert (status, body) == (504, {"detail": "Assistant did not respond within 90s"})
+    monkeypatch.setattr(ToolDispatcher, "aclose", bad_aclose)
+    script = _Script([tool], end=failure and _FAILURES[failure][0])
+    status, body = await turn(path, script, _Inventory(clock))
+    (line,) = [r for r in caplog.records if r.getMessage() == "ai_tool_client_close_failed"]
+    assert line.error_class == ("RuntimeError" if close == "raises" else "TimeoutError")
+
+    wrote = tool == "schedule_config_apply"
+    if failure and not wrote:
+        assert body == {"detail": "AI provider is unreachable"}
         assert await _messages_stored() == 0
-    else:
-        assert (status, body["answer"], body["incomplete"]) == (200, ANSWER, None)
-        assert await _messages_stored() == 2
+        return
+    answer = INCOMPLETE_AFTER_TOOLS_ANSWER if failure else ANSWER
+    reason = "provider_unavailable" if failure else None
+    assert (status, body["incomplete"], body["answer"]) == (200, reason, answer)
+    stored = await _stored(body["conversation_id"])
+    roles = [MessageRole.USER, MessageRole.ASSISTANT, MessageRole.TOOL, MessageRole.ASSISTANT]
+    assert [role for role, _ in stored] == roles
+    assert stored[-1][1] == [{"type": "text", "text": answer}]
 
 
 @BOTH_ROUTES
-async def test_a_turn_that_wrote_and_whose_dispatcher_fails_to_close_stores_two_endings_today(
-    turn,  # noqa: F811
-    clock,  # noqa: F811
-    monkeypatch,
-    path,
-):
-    """Known limit: the loop had finished, so its answer is among the segments, and the
-    turn is kept as incomplete all the same. The person reads that it could not finish,
-    and two assistant messages in a row are stored, the answer and the closing text."""
-    real_aclose = ToolDispatcher.aclose
+async def test_the_whole_loop_has_one_deadline(turn, clock, monkeypatch, path):  # noqa: F811
+    """AI-TURN-4, AI-STREAM-5: no event of the loop buys the next one time."""
+    scopes: list[float] = []
+    real_timeout = clock.timeout
 
-    async def broken_aclose(self):
-        await real_aclose(self)
-        raise RuntimeError("close failed")
+    def timeout(delay: float):
+        scopes.append(delay)
+        return real_timeout(delay)
 
-    monkeypatch.setattr(ToolDispatcher, "aclose", broken_aclose)
-    status, body = await turn(path, _Script(["schedule_config_apply"]), _Inventory(clock))
-    assert (status, body["incomplete"]) == (200, "ai_error")
-    assert body["answer"] == INCOMPLETE_AFTER_TOOLS_ANSWER
-    stored = await _stored(body["conversation_id"])
-    assert [role for role, _ in stored] == [
-        MessageRole.USER,
-        MessageRole.ASSISTANT,
-        MessageRole.TOOL,
-        MessageRole.ASSISTANT,
-        MessageRole.ASSISTANT,
-    ]
-    texts = [blocks[0]["text"] for _, blocks in stored[-2:]]
-    assert texts == [ANSWER, INCOMPLETE_AFTER_TOOLS_ANSWER]
-
-
-async def test_every_wait_of_a_streamed_turn_ends_at_the_same_instant(turn, clock, monkeypatch):  # noqa: F811
-    """The deadline is the turn's (AI-STREAM-5): an event never buys the next one time."""
-    ends: list[float] = []
-
-    class Clock:
-        def __getattr__(self, name: str):
-            return getattr(asyncio, name)
-
-        def timeout_at(self, when: float):
-            ends.append(when)
-            return asyncio.timeout_at(when)
-
-    monkeypatch.setattr(route, "asyncio", Clock())
-    await turn("assistant/stream", _Script(["get_device"]), _Inventory(clock))
-    assert len(ends) > 3 and len(set(ends)) == 1
+    monkeypatch.setattr(clock, "timeout", timeout)
+    await turn(path, _Script(["get_device"], ["get_device"]), _Inventory(clock))
+    assert scopes == [settings.assistant_overall_deadline_s]
 
 
 async def test_the_stream_is_sent_unbuffered_and_uncached(turn, clock):  # noqa: F811

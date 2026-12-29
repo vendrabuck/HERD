@@ -765,12 +765,10 @@ class AIClient:
         iteration: int,
         max_iterations: int,
         last_stop_reason: str,
-        live: bool,
     ) -> ProviderResponse:
         """The reply a turn that reached its iteration cap ends with, which holds text:
         AIError when the closing call brought none. A reply without a stop reason takes
-        the loop's last one. Only a buffered turn writes the log line (`live` as in
-        `_turn_events`).
+        the loop's last one.
 
         The call is buffered in a streamed turn too, so no token is yielded before it has
         settled on the reply it keeps: nothing from an attempt it refused or discarded.
@@ -779,16 +777,15 @@ class AIClient:
             messages=messages, tools=tools, usage=usage, per_call_timeout_s=per_call_timeout_s
         )
         final = replace(final, stop_reason=final.stop_reason or last_stop_reason)
-        if not live:
-            logger.info(
-                "ai_assistant_iteration_cap",
-                extra={
-                    "iteration": iteration,
-                    "max_iterations": max_iterations,
-                    "closing_requests": closing_requests,
-                    "final_stop_reason": final.stop_reason,
-                },
-            )
+        logger.info(
+            "ai_assistant_iteration_cap",
+            extra={
+                "iteration": iteration,
+                "max_iterations": max_iterations,
+                "closing_requests": closing_requests,
+                "final_stop_reason": final.stop_reason,
+            },
+        )
         if not _extract_text(final.content):
             raise AIError(f"AI exhausted {max_iterations} tool iterations and returned no text")
         return final
@@ -1249,9 +1246,8 @@ class AIClient:
 
         `live` says where a reply comes from: the provider's `call_stream`, whose text
         is yielded as it arrives, or its buffered `call`. The only other thing it
-        decides is the log: a reply's line differs (`_log_loop_reply`), and only a
-        buffered turn writes one at the iteration cap. The buffered caller reads
-        nothing but the last event.
+        decides is the name of a reply's log line (`_log_loop_reply`). The buffered
+        caller reads nothing but the last event.
 
         No `yield` here may sit inside a cancel scope (issue #946).
         """
@@ -1335,7 +1331,6 @@ class AIClient:
             iteration=iteration,
             max_iterations=max_iterations,
             last_stop_reason=final_stop_reason,
-            live=live,
         )
         for text in _texts(final.content):
             yield AssistantToken(text=text)
@@ -1348,20 +1343,10 @@ class AIClient:
 
 
 def _log_loop_reply(resp: ProviderResponse, *, live: bool, iteration: int, tool_calls: int) -> None:
-    """The log line of one reply of the assistant's loop. A streamed reply's line has a
-    name of its own and no token counts."""
-    if live:
-        logger.info(
-            "ai_assistant_stream_iteration",
-            extra={
-                "iteration": iteration,
-                "stop_reason": resp.stop_reason,
-                "tool_call_count": tool_calls,
-            },
-        )
-        return
+    """The log line of one reply of the assistant's loop, the same facts for a streamed
+    reply under a name of its own (issue #2515)."""
     logger.info(
-        "ai_assistant_iteration",
+        "ai_assistant_stream_iteration" if live else "ai_assistant_iteration",
         extra={
             "iteration": iteration,
             "stop_reason": resp.stop_reason,

@@ -1,7 +1,7 @@
 """Direct-call coverage for the reservation-assistant route and its helpers.
 
 The buffered and streaming route handlers and their shared helpers
-(bearer_token, _prepare_turn, _persist_turn, _sse) are async functions that
+(bearer_token, _prepare_turn, _pending_apply, _sse) are functions that
 FastAPI dispatches in a task the default coverage tracer does not follow into.
 The existing test_reservation_assistant.py drives them through the ASGI
 transport and asserts the observable behaviour; this module complements it by
@@ -25,7 +25,7 @@ from app.database import AsyncSessionLocal, Base, engine
 from app.routes import reservation_assistant as ra
 from app.routes.bearer import bearer_token
 from app.routes.reservation_assistant import (
-    _persist_turn,
+    _pending_apply,
     _prepare_turn,
     _sse,
     get_reservation_seed_dep,
@@ -33,7 +33,7 @@ from app.routes.reservation_assistant import (
     reservation_assistant_stream,
 )
 from app.schemas.assistant import AssistantRequest
-from app.services import conversation_repo, usage_repo
+from app.services import usage_repo
 from app.services.ai_client import (
     AIError,
     AssistantDone,
@@ -301,70 +301,30 @@ async def test_prepare_turn_unknown_conversation_raises_404():
     assert exc.value.detail == "Conversation not found"
 
 
-# --- _persist_turn: scheduled_apply side-effect surfaces pending_apply (187-195) ---
+# --- _pending_apply: a landed dry run surfaces, a stored version never does ---
 
 
-async def test_persist_turn_surfaces_pending_apply_from_side_effect():
-    user_id = uuid.uuid4()
-    job_id = uuid.uuid4()
-    version_id = uuid.uuid4()
-    device_id = uuid.uuid4()
-    scheduled_for = "2026-05-19T10:00:00+00:00"
-    async with AsyncSessionLocal() as db:
-        conv = await conversation_repo.create(
-            db, user_id=user_id, reservation_id=RESERVATION_ID, seed_block="seed", commit=False
-        )
-        await conversation_repo.set_seed_with_question(db, conversation=conv, question="q")
-        await db.flush()
-        dispatcher = SimpleNamespace(
-            call_log=[
-                ToolCallRecord("propose_config_change", "", 1, side_effect={"version_id": None}),
-                ToolCallRecord(
-                    "schedule_config_apply",
-                    "",
-                    1,
-                    side_effect={
-                        "job_id": str(job_id),
-                        "version_id": str(version_id),
-                        "device_id": str(device_id),
-                        "dry_run": True,
-                        "scheduled_for": scheduled_for,
-                    },
-                ),
-            ],
-        )
-        pending = await _persist_turn(
-            db=db,
-            conversation=conv,
-            turn=_turn(answer="applied"),
-            user_id=user_id,
-            question="q",
-            dispatcher=dispatcher,
-        )
-    assert pending is not None
-    assert pending.job_id == job_id
-    assert pending.version_id == version_id
-    assert pending.device_id == device_id
-    assert pending.dry_run is True
+def _version_call() -> ToolCallRecord:
+    return ToolCallRecord("propose_config_change", "", 1, side_effect={"version_id": None})
 
 
-async def test_persist_turn_no_side_effect_returns_none():
-    user_id = uuid.uuid4()
-    async with AsyncSessionLocal() as db:
-        conv = await conversation_repo.create(
-            db, user_id=user_id, reservation_id=RESERVATION_ID, seed_block="seed", commit=False
-        )
-        await conversation_repo.set_seed_with_question(db, conversation=conv, question="q")
-        await db.flush()
-        pending = await _persist_turn(
-            db=db,
-            conversation=conv,
-            turn=_turn(),
-            user_id=user_id,
-            question="q",
-            dispatcher=SimpleNamespace(call_log=[]),
-        )
-    assert pending is None
+def test_pending_apply_is_the_dry_run_the_turn_scheduled():
+    job = {
+        "job_id": str(uuid.uuid4()),
+        "version_id": str(uuid.uuid4()),
+        "device_id": str(uuid.uuid4()),
+        "dry_run": True,
+        "scheduled_for": "2026-05-19T10:00:00Z",
+    }
+    scheduled = ToolCallRecord("schedule_config_apply", "", 1, side_effect=job)
+    for calls in ([scheduled], [_version_call(), scheduled], [scheduled, _version_call()]):
+        assert _pending_apply(calls).model_dump(mode="json") == job
+
+
+def test_pending_apply_is_none_when_no_dry_run_landed():
+    refused = ToolCallRecord("schedule_config_apply", "", 1, error="refused")
+    for calls in ([], [_version_call()], [refused]):
+        assert _pending_apply(calls) is None
 
 
 # --- _sse framing (line 307) ---

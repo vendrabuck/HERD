@@ -1818,18 +1818,18 @@ async def test_stream_timeout_after_propose_emits_done_without_pending_apply(asy
 
 
 def _slow_persist(monkeypatch, delay_s: float = 0.3):
-    """Wrap the real _persist_turn so it outlasts the overall deadline (#904)."""
+    """Wrap the real _store_turn so it outlasts the overall deadline (#904)."""
     from app.routes import reservation_assistant as route_module
 
-    real = route_module._persist_turn
+    real = route_module._store_turn
     calls = {"n": 0}
 
-    async def slow(**kwargs):
+    async def slow(*args):
         calls["n"] += 1
         await asyncio.sleep(delay_s)
-        return await real(**kwargs)
+        return await real(*args)
 
-    monkeypatch.setattr(route_module, "_persist_turn", slow)
+    monkeypatch.setattr(route_module, "_store_turn", slow)
     return calls
 
 

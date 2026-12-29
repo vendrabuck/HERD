@@ -157,10 +157,10 @@ async def test_persist_failure_after_a_finished_answer_ends_in_one_error_frame(
     """The issue's trigger: the model answered, then saving the turn failed
     (a database blip). The stream must still end in exactly one `error`."""
 
-    async def failing_persist(**_kwargs):
+    async def failing_persist(*_args):
         raise ConnectionResetError(_SECRET_TEXT)
 
-    monkeypatch.setattr(route_module, "_persist_turn", failing_persist)
+    monkeypatch.setattr(route_module, "_store_turn", failing_persist)
     _override_seed()
     _override_streaming_ai(
         [
@@ -187,16 +187,24 @@ async def test_persist_failure_after_a_finished_answer_ends_in_one_error_frame(
     assert _SECRET_TEXT not in resp.text
 
 
-async def test_failure_inside_a_handler_still_ends_in_one_error_frame(async_client, monkeypatch):
-    """An exception raised BY one of the named handlers (saving an incomplete
-    turn after a timeout) is caught by the outer guard: one `error` frame."""
+async def test_failure_to_save_an_incomplete_turn_still_ends_in_one_error_frame(
+    async_client, monkeypatch
+):
+    """A write landed, the loop then failed, and the turn that tells of it cannot be
+    saved: one `error` frame."""
 
-    async def failing_finalize(**_kwargs):
+    async def failing_store(*_args):
         raise OSError(_SECRET_TEXT)
 
-    monkeypatch.setattr(route_module, "_finalize_incomplete_turn", failing_finalize)
+    monkeypatch.setattr(route_module, "_store_turn", failing_store)
     _override_seed()
-    _override_streaming_ai([], raises=TimeoutError("deadline"))
+    tool_calls, done_segments = _pre_raise_write_tool_state(*(uuid.uuid4() for _ in range(3)))
+    _override_streaming_ai(
+        [],
+        raises=TimeoutError("deadline"),
+        pre_raise_tool_calls=tool_calls,
+        pre_raise_segments=done_segments,
+    )
     headers = {"Authorization": f"Bearer {_user_token()}"}
     async with async_client as client:
         resp = await client.post(_stream_url(), json={"question": "q"}, headers=headers)

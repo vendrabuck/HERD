@@ -72,6 +72,8 @@ logger = logging.getLogger(__name__)
 
 DEVICE_FETCH_CONCURRENCY = 8
 HTTP_TIMEOUT_SECONDS = 15.0
+# How long a turn that is over waits for the tools' client to close.
+CLIENT_CLOSE_TIMEOUT_SECONDS = 5.0
 # find_path's name read has its own, shorter timeout (issue #2149): the names only
 # decorate an answer cabling already gave, and the read fails open, so a slow
 # inventory costs the names, not up to HTTP_TIMEOUT_SECONDS more per call.
@@ -1063,7 +1065,13 @@ class ToolDispatcher:
         for record in self.call_log:
             if record.started is not None:
                 record.duration_ms = _ms_since(record.started)
-        await self.aclose()
+        # The turn's loop has ended, and how is known: a client that fails to close, or
+        # does not come back from closing, changes nothing of it (issue #2513).
+        try:
+            async with asyncio.timeout(CLIENT_CLOSE_TIMEOUT_SECONDS):
+                await self.aclose()
+        except Exception as exc:
+            logger.warning("ai_tool_client_close_failed", extra={"error_class": type(exc).__name__})
 
     @property
     def unknown_writes(self) -> list[str]:

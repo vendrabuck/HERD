@@ -41,6 +41,7 @@ from app.routes.generate import router as generate_router
 from app.routes.purpose_classification import router as purpose_classification_router
 from app.routes.quota import router as quota_router
 from app.routes.recipes import router as recipes_router
+from app.routes.reservation_assistant import drain_turns
 from app.routes.reservation_assistant import router as reservation_assistant_router
 from app.routes.template_identity import router as template_identity_router
 from app.routes.usage import router as usage_router
@@ -93,6 +94,8 @@ async def lifespan(app: FastAPI):
             await sweeper_task
         except asyncio.CancelledError:
             pass
+        # The turns the server cancelled are recorded before the loop closes (issue #2471).
+        await drain_turns()
         # Every capped-child start and reap ends, or the bound passes, before the loop
         # closes: a start pending at the close hangs it on CPython 3.12 (issue #1741).
         await capped_child.drain(capped_child.SHUTDOWN_DRAIN_SECONDS)
