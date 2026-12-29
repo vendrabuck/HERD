@@ -502,7 +502,6 @@
     },
     "WiringRowSettleRequest": {
       "properties": {
-        "checked_vlan_ids": "array",
         "reason": "string",
         "settle_token": "string"
       },

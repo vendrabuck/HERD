@@ -3834,13 +3834,8 @@ async def _release_reservation_orphaned_allocations(
     reservation_id: str,
     ctx: UpstreamReader,
     get_db_session,
-    *,
-    only: set[uuid.UUID] | None = None,
 ) -> None:
     """The reservation-wide allocation check (issue #1497, ADR 0018 D11).
-
-    `only`, passed by an admin's settle of one row by hand (wiring_settle,
-    WIRE-RETRY-29), limits the check to those allocations; None means every one.
 
     _apply_l2_memberships checks only the allocations its own removes touched, and only
     when it reaches its last statement. A pass that raises after removing a membership
@@ -3854,7 +3849,7 @@ async def _release_reservation_orphaned_allocations(
     no L2 row), and, on a frozen reservation, after each retry pass's apply of the
     reservation's L2 rows (wiring_retry_service._apply_l2_reservation, also when that
     apply raised an Exception), since no reconcile or teardown follows a retry of an ended
-    reservation.
+    reservation; and after an admin's settle of an L2 row by hand (wiring_settle).
 
     The check differs from the per-pass one only in which allocations it asks about. The
     candidates are one read (vlan_service.reservation_orphaned_allocations); the release is
@@ -3868,8 +3863,6 @@ async def _release_reservation_orphaned_allocations(
 
     async with get_db_session() as db:
         candidates = await reservation_orphaned_allocations(db, reservation_id)
-    if only is not None:
-        candidates = [va_id for va_id in candidates if va_id in only]
     if candidates:
         await _release_orphaned_allocations(candidates, get_db_session, ctx)
 

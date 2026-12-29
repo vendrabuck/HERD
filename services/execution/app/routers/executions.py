@@ -1242,10 +1242,9 @@ async def settle_wiring_row_by_hand(
     answers `already_settled`, and runs the allocation check again.
 
     Refused with 404 for a row that is not this reservation's on this layer, and with 409
-    when the reservation has not ended, when the row is ACTIVE, was RELEASED by anything
-    else, is being driven, or changed since `settle_token` was read, and when
-    `checked_vlan_ids` lacks a VLAN number this call asks for (the detail names them).
-    A refused call writes nothing.
+    when the reservation has not ended, or when the row is ACTIVE, was RELEASED by anything
+    else, is being driven, or changed since `settle_token` was read. A refused call writes
+    nothing.
     """
     try:
         return await settle_wiring_row(

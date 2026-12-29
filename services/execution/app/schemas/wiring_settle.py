@@ -9,8 +9,6 @@ from pydantic import BaseModel, Field, field_validator
 
 # The longest reason an admin gives, in characters.
 SETTLE_REASON_MAX_LENGTH = 500
-# The most VLAN numbers one call confirms.
-CHECKED_VLAN_IDS_MAX = 100
 # What a reason may not hold: every control character (Cc) and the line and paragraph
 # separators (Zl, Zp), so it stays one line wherever it is shown.
 REFUSED_REASON_CATEGORIES = frozenset({"Cc", "Zl", "Zp"})
@@ -20,15 +18,10 @@ REASON_CONTROL_CHARACTER_REFUSAL = "reason must not contain a control character"
 
 class WiringRowSettleRequest(BaseModel):
     """`reason` is stored on the row and shown to the reservation's owner. `settle_token`
-    is the row's own from the wiring status the admin read. `checked_vlan_ids` are the VLAN
-    numbers the admin checked on the switches and confirms, JSON integers only; they are read
-    for an L2 row alone."""
+    is the row's own from the wiring status the admin read."""
 
     reason: column_text(SETTLE_REASON_MAX_LENGTH)
     settle_token: Annotated[column_text(64), Field(min_length=64)]
-    checked_vlan_ids: list[Annotated[int, Field(strict=True, ge=1, le=4094)]] = Field(
-        default_factory=list, max_length=CHECKED_VLAN_IDS_MAX
-    )
 
     @field_validator("reason")
     @classmethod
