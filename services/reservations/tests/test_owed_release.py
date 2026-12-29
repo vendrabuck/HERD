@@ -906,6 +906,43 @@ async def test_a_release_inventory_does_not_take_stays_owed_whatever_the_device_
     assert (inv.status(device), await _owed()) == (_after(status), set())
 
 
+@pytest.mark.parametrize("repeated", [False, True])
+@pytest.mark.parametrize("mode", ["refuse", "reject", "unreachable"])
+async def test_a_reserved_again_that_inventory_does_not_take_stays_owed(inv, mode, repeated):
+    """Settled there, nothing would set the holder's device RESERVED before that holder ends."""
+    device, rid = _add_device(inv, status="AVAILABLE"), uuid.uuid4()
+    await _owe(rid, device)
+    await _insert(ACTIVE, [device])
+    inv.modes = [mode]
+    async with Session() as s:
+        with pytest.raises(svc.DeviceStatusWriteFailed):
+            await svc.release_owed_devices(s, rid, [device], context_label="t", repeated=repeated)
+    assert (inv.status(device), await _owed()) == ("AVAILABLE", {(rid, device)})
+    await sweep()
+    assert (inv.status(device), await _owed()) == ("RESERVED", set())
+
+
+@pytest.mark.parametrize(
+    ("repeated", "order"), [(False, ["read", "locks"]), (True, ["locks", "read", "locks"])]
+)
+async def test_only_a_repeated_try_takes_the_locks_before_it_reads(
+    inv, monkeypatch, repeated, order
+):
+    """A request, whose try is a first one, does not hold the locks while it reads (RES-HOLD-13)."""
+    device, rid, steps = _add_device(inv), uuid.uuid4(), []
+    await _owe(rid, device)
+
+    async def takes_them(db, device_ids):
+        steps.append("locks")
+
+    monkeypatch.setattr(svc, "_acquire_device_locks", takes_them)
+    inv.before_read = lambda: steps.append("read")
+    async with Session() as s:
+        await svc.release_owed_devices(s, rid, [device], context_label="t", repeated=repeated)
+    assert steps == order
+    assert (inv.status(device), await _owed()) == ("AVAILABLE", set())
+
+
 async def test_a_device_set_maintenance_while_reserved_cannot_be_booked_after(inv, client):
     """RES-CREATE-11 judges a booking that starts now by the status the release left."""
     device = _add_device(inv, status="AVAILABLE")
