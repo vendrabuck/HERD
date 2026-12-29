@@ -153,7 +153,7 @@ from app.services.l1_assignment_service import (
     park_stale_l1_build,
     supersede_release_if_reclaimed,
 )
-from app.services.l2_join_numbers import record_refused_join
+from app.services.l2_join_numbers import RETRY_ALLOCATION_REFUSED_ACTION, record_refused_join
 from app.services.l2_membership_service import (
     due_failed_l2_rows,
     failed_memberships_for_reservation,
@@ -693,6 +693,22 @@ async def _reattempt_rows(
     return outcomes
 
 
+async def _record_refusal(
+    row: L2PortAssignment, reason: str, claims: WiringRowClaims, get_db_session
+) -> None:
+    """Record on a pending join this pass loaded that it could be assigned no VLAN number."""
+    await record_refused_join(
+        get_db_session,
+        row.reservation_id,
+        row.switch_device_id,
+        row.port,
+        reason,
+        read=row,
+        claims=claims,
+        action=RETRY_ALLOCATION_REFUSED_ACTION,
+    )
+
+
 async def _apply_l2_reservation(
     res_str: str,
     sets: dict[str, list[dict]],
@@ -1109,7 +1125,7 @@ async def _reattempt_l2_rows(
         if _add_needs_resolution(row):
             numbers, switch_id = resolved[res_str], str(row.switch_device_id)
             if (reason := numbers.refused.get(switch_id)) is not None:
-                await record_refused_join(row, reason, snapshot[row.id], claims, get_db_session)
+                await _record_refusal(row, reason, claims, get_db_session)
                 continue
             va_id, vlan_id = numbers.allocations[switch_id]
         else:

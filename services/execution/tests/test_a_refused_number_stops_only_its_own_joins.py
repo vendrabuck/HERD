@@ -1,0 +1,383 @@
+"""A fork save that is assigned no VLAN number in one cabling component stops only the
+joins of that component (issue #2231, WIRE-VLAN-3).
+
+After one pass each removal is driven, each join whose component has a number is driven,
+each join whose component has none holds a row FAILED intended ACTIVE with the fixed reason
+and no switch was asked for it, the Layer 3 pass ran, the version is stamped, and nothing is
+dead-lettered. The retry then treats the row as its own refused joins (WIRE-RETRY-8). Before,
+the refusal ended the event ahead of every one of those steps.
+
+The stage lives in _refused_save_stage.py, which the live-PostgreSQL suite uses too.
+"""
+
+import itertools
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from app.config import settings
+from app.database import Base
+from app.models.vlan_assignment import VlanAssignment
+from app.services import vlan_service
+from app.services.l2_join_numbers import SAVE_ALLOCATION_REFUSED_ACTION
+from app.services.l2_membership_service import (
+    JOIN_LOST_ALLOCATION_RELEASED,
+    JOIN_MOVED_PENDING_REMOVAL,
+    JOIN_STARTED,
+    JOIN_UNDO_PENDING_REMOVAL,
+)
+from app.services.nats_consumer import WIRING_UNRESOLVABLE_REASON
+from app.services.vlan_service import VlanAllocationContended
+from app.services.wiring.upstream import TransientUpstreamError
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
+from tests._held_allocation_stage import P1, P2, P3
+from tests._refused_join_stage import NIL, P4, after_each_pick
+from tests._refused_save_stage import REASON, RefusedSaveStage
+
+test_engine = create_async_engine(
+    "sqlite+aiosqlite:///:memory:",
+    echo=False,
+    connect_args={"check_same_thread": False},
+    poolclass=StaticPool,
+)
+TestSessionLocal = async_sessionmaker(test_engine, expire_on_commit=False)
+
+REFUSED = ("FAILED", "ACTIVE", REASON, 1, None, NIL)
+OLD_NUMBER = 5
+
+
+@pytest.fixture
+async def stage(monkeypatch):
+    # Ten numbers fill a component as 4,093 do; the live suite uses the real range.
+    monkeypatch.setattr(vlan_service, "VLAN_MAX", vlan_service.VLAN_MIN + 9)
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield RefusedSaveStage(TestSessionLocal)
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+
+
+async def numbers_kept(stage) -> set[uuid.UUID]:
+    """A's ACTIVE allocations."""
+    async with stage.sessions() as s:
+        return set(
+            await s.scalars(
+                select(VlanAssignment.id).where(
+                    VlanAssignment.reservation_id == uuid.UUID(stage.a),
+                    VlanAssignment.status == "ACTIVE",
+                )
+            )
+        )
+
+
+# --- the invariant, over what one save can hold ---
+
+WORK = ("join", "removal", "both")
+KINDS = tuple(itertools.product((True, False), WORK))
+CASES = [
+    case for count in (1, 2, 3) for case in itertools.combinations_with_replacement(KINDS, count)
+]
+
+
+def case_id(case) -> str:
+    return "+".join(f"{'full' if full else 'open'}_{work}" for full, work in case)
+
+
+@pytest.mark.parametrize("case", CASES, ids=case_id)
+async def test_every_part_of_a_save_but_the_refused_joins_is_applied(stage, case):
+    """One to three components, each full or not, with joins, a removal, or both in each;
+    the first has two switches and a join on each."""
+    joins, removals, refused = set(), {}, set()
+    for (full, work), switches in zip(case, stage.components, strict=False):
+        if work != "join":
+            va = await stage.allocation(stage.a, OLD_NUMBER, switches[0])
+            await stage.member(switches[0], P1, va)
+            removals[(switches[0], P1)] = va
+        if work != "removal":
+            joins |= {(switch, P2) for switch in switches}
+        if full:
+            await stage.fill(switches[0])
+            # A member of the component is a number the reservation has there already.
+            if work == "join":
+                refused |= {(switch, P2) for switch in switches}
+
+    assert await stage.event(*joins, routed=True) == "ack"
+
+    assert stage.dead_letters == [] and await stage.stamped() == stage.version
+    assert await stage.routed() == {stage.l3} and stage.l3_calls
+    removed = [(s, p, n) for action, s, p, n in stage.membership_calls if "remove" in action]
+    added = [(s, p) for action, s, p, _n in stage.membership_calls if "add" in action]
+    assert sorted(removed) == sorted((s, p, OLD_NUMBER) for s, p in removals)
+    assert sorted(added) == sorted(joins - refused)
+    for switch, _port in removals:
+        order = [action for action, s, *_ in stage.membership_calls if s == switch]
+        assert order == sorted(order, reverse=True), "a port joined before the removals"
+    rows = await stage.live_rows()
+    assert set(rows) == joins
+    for key in refused:
+        assert rows[key] == [REFUSED]
+    for key in joins - refused:
+        assert [r[:2] for r in rows[key]] == [("ACTIVE", "ACTIVE")]
+    # No number is kept that no port uses.
+    assert await numbers_kept(stage) == {rows[key][0][-1] for key in joins - refused}
+
+    # The retry: refused again while no number is free, and joined once one is.
+    stage.membership_calls.clear()
+    await stage.tick(*joins)
+    assert stage.membership_calls == []
+    rows = await stage.live_rows()
+    assert all(rows[key] == [(*REFUSED[:3], 2, *REFUSED[4:])] for key in refused)
+    async with stage.sessions() as s:
+        await s.execute(
+            update(VlanAssignment)
+            .where(VlanAssignment.reservation_id == stage.filler)
+            .values(status="RELEASED")
+        )
+        await s.commit()
+    await stage.tick(*joins)
+    assert sorted((s, p) for _a, s, p, _n in stage.membership_calls) == sorted(refused)
+    rows = await stage.live_rows()
+    assert {(k, r[0]) for k, held in rows.items() for r in held} == {(k, "ACTIVE") for k in joins}
+
+
+# --- the row the port had ---
+
+
+async def released_allocation(stage, switch) -> uuid.UUID:
+    va = await stage.allocation(stage.a, OLD_NUMBER, switch)
+    async with stage.sessions() as s:
+        await s.execute(
+            update(VlanAssignment).where(VlanAssignment.id == va).values(status="RELEASED")
+        )
+        await s.commit()
+    return va
+
+
+async def test_a_join_refused_again_is_recorded_on_the_same_row(stage):
+    await stage.fill(stage.s1)
+    for attempts in (1, 2, 3):
+        assert await stage.event((stage.s1, P1)) == "ack"
+        assert await stage.live_rows() == {(stage.s1, P1): [(*REFUSED[:3], attempts, *REFUSED[4:])]}
+    assert await stage.stamped() == 3 and stage.membership_calls == []
+
+
+async def test_a_pending_join_keeps_the_released_allocation_it_names(stage):
+    """As in the retry: only the reason and the attempts change."""
+    va = await released_allocation(stage, stage.s1)
+    await stage.fill(stage.s1)
+    row = await stage.failed_row(
+        stage.a, stage.s1, P1, "ACTIVE", va, last_error=JOIN_LOST_ALLOCATION_RELEASED
+    )
+    assert await stage.event((stage.s1, P1)) == "ack"
+    assert await stage.written(row) == ("FAILED", "ACTIVE", 3, REASON, None, va)
+    assert len(await stage.rows_of_port(stage.a, stage.s1, P1)) == 1
+
+
+async def test_a_pending_join_on_a_number_out_of_reach_is_parked_there(stage):
+    """A pinned pending join names an ACTIVE allocation that no longer reaches the switch.
+    Left on it with a retryable reason, the tick would join the port on that number, which
+    another reservation may hold in the switch's component."""
+    va = await stage.allocation(stage.a, OLD_NUMBER, stage.s2)
+    await stage.member(stage.s2, P2, va)
+    await stage.fill(stage.s1)
+    pinned = f"{WIRING_UNRESOLVABLE_REASON}: L2 switch not found"
+    row = await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE", va, last_error=pinned)
+    ports = ((stage.s1, P1), (stage.s2, P2))
+    assert await stage.event(*ports) == "ack"
+    assert await stage.written(row) == (
+        "FAILED",
+        "RELEASED",
+        0,
+        JOIN_MOVED_PENDING_REMOVAL,
+        None,
+        va,
+    )
+    assert (await stage.live_rows())[(stage.s1, P1)][1] == REFUSED
+    await stage.tick(*ports)
+    assert stage.membership_calls == [("remove_from_vlan", stage.s1, P1, OLD_NUMBER)]
+    assert await stage.va_status(va) == "ACTIVE"
+
+
+async def test_an_owed_removal_keeps_its_row_beside_the_refused_join(stage):
+    va = await released_allocation(stage, stage.s1)
+    await stage.fill(stage.s1)
+    row = await stage.failed_row(stage.a, stage.s1, P1, "RELEASED", va)
+    before = await stage.written(row)
+    assert await stage.event((stage.s1, P1)) == "ack"
+    assert await stage.written(row) == before
+    assert (await stage.live_rows())[(stage.s1, P1)][1] == REFUSED
+
+
+async def test_a_port_that_owes_a_lost_join_s_removal_gets_no_second_row(stage):
+    """That row becomes the pending join once the removal succeeded, and is joined then."""
+    va = await released_allocation(stage, stage.s1)
+    await stage.fill(stage.s1)
+    row = await stage.failed_row(
+        stage.a, stage.s1, P1, "RELEASED", va, last_error=JOIN_UNDO_PENDING_REMOVAL
+    )
+    before = await stage.written(row)
+    port = (stage.s1, P1)
+    assert await stage.event(port) == "ack"
+    assert await stage.written(row) == before
+    assert await stage.rows_of_port(stage.a, *port) == [row]
+    await stage.tick(port)
+    await stage.tick(port)
+    assert (await stage.written(row))[:2] == ("FAILED", "ACTIVE")
+    assert (await stage.written(row))[3] == REASON
+    await stage.free_number(OLD_NUMBER + 1)
+    await stage.tick(port)
+    assert (await stage.written(row))[:2] == ("ACTIVE", "ACTIVE")
+
+
+async def test_a_join_another_pass_drives_is_left_to_it(stage):
+    claimed = datetime.now(timezone.utc) + timedelta(minutes=5)
+    await stage.fill(stage.s1)
+    row = await stage.failed_row(
+        stage.a, stage.s1, P1, "ACTIVE", last_error=JOIN_STARTED, claimed_until=claimed
+    )
+    before = await stage.written(row)
+    assert await stage.event((stage.s1, P1)) == "ack"
+    assert await stage.written(row) == before
+    assert await stage.rows_of_port(stage.a, stage.s1, P1) == [row]
+
+
+async def test_a_save_without_the_port_settles_the_refused_join_undriven(stage):
+    await stage.fill(stage.s1)
+    await stage.event((stage.s1, P1))
+    assert await stage.event() == "ack"
+    assert await stage.live_rows() == {} and stage.membership_calls == []
+
+
+async def test_at_the_attempts_cap_no_tick_drives_it_and_a_save_does(stage, monkeypatch):
+    monkeypatch.setattr(settings, "wiring_retry_max_attempts", 2)
+    port = (stage.s1, P1)
+    await stage.fill(stage.s1)
+    await stage.event(port)
+    await stage.tick(port)
+    await stage.free_number(OLD_NUMBER)
+    await stage.tick(port)
+    assert stage.membership_calls == []
+    await stage.event(port)
+    assert stage.membership_calls == [("add_to_vlan", *port, OLD_NUMBER)]
+
+
+# --- beside the end of the reservation, and beside a tick ---
+
+
+async def test_the_end_after_the_refusal_settles_the_row_undriven(stage):
+    """No switch was asked for the port, so no removal is owed."""
+    await stage.fill(stage.s1)
+    await stage.event((stage.s1, P1))
+    await stage.freeze()
+    await stage.teardown()
+    assert await stage.live_rows() == {} and stage.membership_calls == []
+
+
+@pytest.mark.parametrize("pending", [False, True])
+async def test_a_save_whose_reservation_ended_meanwhile_records_no_refusal(stage, pending):
+    """The end is complete between the refusal and its record. A row written now would be
+    read by no teardown and driven by no retry."""
+    await stage.fill(stage.s1)
+    if pending:
+        await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE")
+    ended = []
+
+    async def _end(_reservation_id, refusal):
+        if refusal is not None and not ended:
+            ended.append(True)
+            await stage.freeze()
+            if pending:
+                return
+            await stage.teardown()
+
+    with after_each_pick(_end):
+        await stage.event((stage.s1, P1))
+    assert ended
+    if pending:  # as it was, for the teardown that follows the freeze
+        [row] = (await stage.live_rows())[(stage.s1, P1)]
+        assert row[:4] == ("FAILED", "ACTIVE", "add_to_vlan failed: boom", 2)
+        await stage.teardown()
+    assert await stage.live_rows() == {} and stage.membership_calls == []
+
+
+@pytest.mark.parametrize("tick", ["is_refused", "joins", "fails"])
+async def test_a_tick_that_wrote_the_row_after_the_refusal_is_not_overwritten(stage, tick):
+    port = (stage.s1, P1)
+    await stage.fill(stage.s1)
+    row = await stage.failed_row(stage.a, *port, "ACTIVE")
+    left = []
+
+    async def _overtake(_reservation_id, refusal):
+        if refusal is None or left:
+            return
+        left.append(None)
+        if tick != "is_refused":
+            await stage.free_number(OLD_NUMBER)
+        if tick == "fails":
+            stage.refuse = {(stage.s1, "add_to_vlan")}
+        await stage.tick(port)
+        left[0] = await stage.written(row)
+
+    with after_each_pick(_overtake):
+        assert await stage.event(port) == "ack"
+    assert await stage.written(row) == left[0]
+    assert await stage.rows_of_port(stage.a, *port) == [row]
+    assert left[0][0] == ("ACTIVE" if tick == "joins" else "FAILED")
+
+
+# --- what still ends the pass ---
+
+
+async def test_a_number_lost_to_concurrent_writers_is_redelivered(stage):
+    """WIRE-VLAN-2: nothing is driven, recorded, or stamped, and the redelivery applies it
+    all. A free number exists, so waiting for the retry would only be later."""
+    va = await stage.allocation(stage.a, OLD_NUMBER, stage.s2)
+    await stage.member(stage.s2, P1, va)
+    before = await stage.live_rows()
+    lost = []
+
+    async def _lose(_reservation_id, _refusal):
+        if not lost:
+            lost.append(True)
+            raise VlanAllocationContended("lost")
+
+    with after_each_pick(_lose):
+        assert await stage.event((stage.s1, P1), routed=True) == "nak"
+        assert await stage.stamped() is None
+        assert await stage.live_rows() == before and stage.membership_calls == []
+        assert await stage.event((stage.s1, P1), routed=True, delivery=2) == "ack"
+    assert stage.dead_letters == [] and await stage.stamped() == 1
+    assert list(await stage.live_rows()) == [(stage.s1, P1)]
+
+
+async def test_an_unanswered_fabric_lookup_is_redelivered(stage, monkeypatch):
+    """The open component's lookup fails after the full one's was answered."""
+    await stage.fill(stage.s1)
+    real = stage.fabric_id
+
+    async def _fabric(switch_id):
+        if str(switch_id) == stage.s2:
+            raise TransientUpstreamError("cabling is out")
+        return await real(switch_id)
+
+    monkeypatch.setattr(stage, "fabric_id", _fabric)
+    assert await stage.event((stage.s1, P1), (stage.s2, P2)) == "nak"
+    assert await stage.live_rows() == {} and await stage.stamped() is None
+
+
+# --- what an operator sees ---
+
+
+async def test_each_refused_join_of_a_save_is_logged_once(stage, caplog):
+    await stage.fill(stage.s1)
+    ports = {(stage.s1, P1), (stage.s1, P3), (stage.s1b, P4)}
+    await stage.event(*ports, (stage.s2, P2))
+    lines = [
+        (r.reservation_id, r.switch_id)
+        for r in caplog.records
+        if getattr(r, "action", None) == SAVE_ALLOCATION_REFUSED_ACTION
+    ]
+    assert sorted(lines) == sorted((stage.a, switch) for switch, _port in ports)

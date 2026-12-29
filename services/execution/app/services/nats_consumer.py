@@ -56,7 +56,7 @@ from app.models.execution_run import RunInitiator
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.route_assignment import RouteAssignment
-from app.services import l2_join_numbers
+from app.services import l2_join_numbers, l2_join_start
 from app.services.execution_service import device_field_data_withheld, driver_result_failed
 from app.services.health_scheduler import apply_reservation_event_tiers
 from app.services.protected_ports import (
@@ -4505,7 +4505,6 @@ async def _apply_one_vlan_action(
     for this action, switch, and port; `_run_driver_with_retry` starts no driver child
     without one that admits the call.
     """
-    from app.services import l2_join_start
     from app.services.l2_membership_service import (
         record_l2_failed,
         record_l2_membership_active,
@@ -4663,7 +4662,7 @@ async def _reconcile_l2_memberships(
         park_stale_l2_build_unless_number_held,
         release_l2_membership,
     )
-    from app.services.vlan_service import FabricResolver
+    from app.services.vlan_service import FabricResolver, NoFreeVlanNumber
     from app.services.wiring_claim import RemovalParks, park_holds_cleared_at_end
 
     if holds is None:
@@ -4740,7 +4739,7 @@ async def _reconcile_l2_memberships(
     # current fabric is looked up at most once across allocation and scope refresh.
     resolver = FabricResolver()
     numbers = await l2_join_numbers.resolve_add_allocations(
-        reservation_id, add_keys, get_db_session, resolver, recorded=()
+        reservation_id, add_keys, get_db_session, resolver, recorded=(NoFreeVlanNumber,)
     )
     # Refresh AFTER resolving so allocations created for first-membership fabrics get
     # the transit-inclusive scope stamped before the define pre-pass reads it (#442).
@@ -4748,17 +4747,9 @@ async def _reconcile_l2_memberships(
         await _refresh_allocation_scopes(reservation_id, definition_scope, get_db_session, resolver)
     )
 
-    adds: list[dict] = []
-    for switch_id, port in add_keys:
-        va_id, vlan_id = numbers.allocations[switch_id]
-        adds.append(
-            {
-                "switch_device_id": switch_id,
-                "port": port,
-                "vlan_assignment_id": va_id,
-                "vlan_id": vlan_id,
-            }
-        )
+    adds = await l2_join_numbers.drivable_joins(
+        reservation_id, add_keys, numbers, failed_rows, get_db_session
+    )
 
     remove_alloc_ids = {row.vlan_assignment_id for row in leaving}
     remove_alloc_ids.update(

@@ -78,7 +78,7 @@ services/execution/app/services/nats_consumer.py::_apply_l3_adjacency 339 72 f38
 
 services/execution/app/services/nats_consumer.py::_apply_one_port_action 103 9 739303c6
 
-services/execution/app/services/nats_consumer.py::_apply_one_vlan_action 111 11 b43bebed
+services/execution/app/services/nats_consumer.py::_apply_one_vlan_action 110 11 6b87d935
 
 services/execution/app/services/nats_consumer.py::_apply_wiring_changed 112 20 4924f3eb
 
@@ -86,7 +86,7 @@ services/execution/app/services/nats_consumer.py::_apply_wiring_pairs 312 48 477
 
 services/execution/app/services/nats_consumer.py::_provision_one_instance 242 32 e3ed01d8
 
-services/execution/app/services/nats_consumer.py::_reconcile_l2_memberships 138 29 58173473
+services/execution/app/services/nats_consumer.py::_reconcile_l2_memberships 130 28 59b45317
 
 services/execution/app/services/nats_consumer.py::_reconcile_l3_adjacency 157 36 e19de2b9
 

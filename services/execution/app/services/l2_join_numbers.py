@@ -11,13 +11,19 @@ from sqlalchemy import select
 
 from app.models.l2_port_assignment import L2PortAssignment
 from app.services import l2_membership_service, vlan_service
+from app.services.l1_assignment_service import hold_wiring_state
+from app.services.l2_membership_service import _pending_join_elsewhere, membership_owes_undo
 from app.services.vlan_service import FabricResolver
 from app.services.wiring_claim import WiringRowClaims, write_guard
 
 logger = logging.getLogger(__name__)
 
-# The fixed log action for a pending L2 join the retry could assign no VLAN number (#2190).
-ALLOCATION_REFUSED_ACTION = "wiring_retry_allocation_refused"
+# The fixed log actions for a join a pass could assign no VLAN number: a retry's (tick or
+# manual) and a save's.
+RETRY_ALLOCATION_REFUSED_ACTION = "wiring_retry_allocation_refused"
+SAVE_ALLOCATION_REFUSED_ACTION = "wiring_save_allocation_refused"
+# What a row that names no allocation holds in its allocation column.
+NO_ALLOCATION = uuid.UUID(int=0)
 
 
 @dataclass(frozen=True)
@@ -82,61 +88,134 @@ async def resolve_add_allocations(
 
 
 async def record_refused_join(
-    row: L2PortAssignment,
-    reason: str,
-    as_read: tuple[str, int, str | None],
-    claims: WiringRowClaims,
     get_db_session,
+    reservation_id: uuid.UUID | str,
+    switch_id: uuid.UUID | str,
+    port: str,
+    reason: str,
+    *,
+    read: L2PortAssignment | None,
+    claims: WiringRowClaims,
+    action: str,
 ) -> None:
-    """Record on one pending join that this pass could assign it no VLAN number (#2190).
+    """Record that this pass could assign the port's join no VLAN number: the port has a row
+    FAILED intended ACTIVE with the fixed `reason`, unclaimed, one attempt more.
 
-    One failure with the fixed `reason` and one attempt, by row id, its allocation kept.
-    The row was never claimed (nothing is driven for it), so the write runs under
-    write_guard: a row another pass holds is not written and joins claims.lost. Under
-    that lock the row must also still be the one this pass read (`as_read`, its
-    _row_snapshot entry, and its allocation). A row another writer recorded on
-    meanwhile is left as it stands: a second replica's tick that was refused for the same
-    read counts no second attempt, and a save's newer outcome is not replaced.
+    The one record of a refusal, of a save and of a retry (WIRE-VLAN-3, WIRE-RETRY-8).
+    `read` is the port's pending join as the pass read it, None when it has none; `action`
+    is the pass's log action.
+
+    Nothing is driven for the join, so nothing is recorded that would say otherwise: a new
+    row names no allocation, and an ended reservation gets no row and no write, since its
+    teardown settles the rows it finds and would not see this one. A pending join is written
+    by row id, its allocation kept, and only while it is as read and no other pass holds it:
+    a newer outcome stays, and of two passes refused at once one counts an attempt. One that
+    names an ACTIVE allocation is parked there as an owed removal, beside a new row, as the
+    start of a join parks it: that number is out of the component's reach, and the retry
+    would join the port on it. A port that still owes the removal of a lost join gets no
+    row: that one becomes the pending join once the removal succeeded.
     """
     logger.warning(
-        "wiring retry: no VLAN number for the pending join of reservation %s on switch %s "
-        "port %s (%s); the join is not driven this pass, the other rows are",
-        row.reservation_id,
-        row.switch_device_id,
-        row.port,
+        "No VLAN number for the join of reservation %s on switch %s port %s (%s); it is not "
+        "driven this pass, the rest is",
+        reservation_id,
+        switch_id,
+        port,
         reason,
         extra={
-            "action": ALLOCATION_REFUSED_ACTION,
-            "reservation_id": str(row.reservation_id),
-            "switch_id": str(row.switch_device_id),
+            "action": action,
+            "reservation_id": str(reservation_id),
+            "switch_id": str(switch_id),
         },
     )
-    async with (
-        get_db_session() as db,
-        write_guard(db, L2PortAssignment, row.id, claims) as writable,
-    ):
-        if not writable:
-            return
-        now = (
-            await db.execute(
-                select(
-                    L2PortAssignment.attempts,
-                    L2PortAssignment.last_error,
-                    L2PortAssignment.vlan_assignment_id,
-                ).where(L2PortAssignment.id == row.id)
-            )
-        ).first()
-        if now is None or tuple(now) != (*as_read[1:], row.vlan_assignment_id):
-            return
+
+    async def _record(db, *, row_id=None, on=None) -> None:
         await l2_membership_service.record_l2_failed(
             db,
-            row.reservation_id,
-            None,
-            row.switch_device_id,
-            row.port,
+            reservation_id,
+            on,
+            switch_id,
+            port,
             1,
             reason,
             intended="ACTIVE",
-            row_id=row.id,
+            row_id=row_id,
             claims=claims,
         )
+
+    async with get_db_session() as db:
+        if await hold_wiring_state(db, reservation_id):
+            await db.rollback()
+            return
+        if read is None:
+            if await membership_owes_undo(db, reservation_id, switch_id, port):
+                await db.rollback()
+            else:
+                await _record(db)
+            return
+        async with write_guard(db, L2PortAssignment, read.id, claims) as writable:
+            if not writable or not await _is_as_read(db, read):
+                return
+            if await _pending_join_elsewhere(db, read.id, NO_ALLOCATION) is None:
+                await _record(db, row_id=read.id)
+            else:
+                await _record(db, on=NO_ALLOCATION)
+
+
+async def _is_as_read(db, read: L2PortAssignment) -> bool:
+    """Whether no writer recorded anything on the pending join since the pass read it."""
+    now = await db.execute(
+        select(
+            L2PortAssignment.intended,
+            L2PortAssignment.attempts,
+            L2PortAssignment.last_error,
+            L2PortAssignment.vlan_assignment_id,
+        ).where(L2PortAssignment.id == read.id)
+    )
+    return now.first() == (
+        read.intended,
+        read.attempts,
+        read.last_error,
+        read.vlan_assignment_id,
+    )
+
+
+async def drivable_joins(
+    reservation_id: str,
+    add_keys: set[tuple[str, str]],
+    numbers: JoinNumbers,
+    failed_rows: list[L2PortAssignment],
+    get_db_session,
+) -> list[dict]:
+    """The joins a save drives, one op per (switch, port) that has a number. The refusal of
+    each other one is recorded, on the port's oldest pending join in `failed_rows`, the
+    FAILED rows the save read, oldest first."""
+    pending: dict[tuple[str, str], L2PortAssignment] = {}
+    for row in failed_rows:
+        if row.intended == "ACTIVE":
+            pending.setdefault((str(row.switch_device_id), row.port), row)
+
+    adds: list[dict] = []
+    for switch_id, port in add_keys:
+        if (reason := numbers.refused.get(switch_id)) is not None:
+            await record_refused_join(
+                get_db_session,
+                reservation_id,
+                switch_id,
+                port,
+                reason,
+                read=pending.get((switch_id, port)),
+                claims=WiringRowClaims(),
+                action=SAVE_ALLOCATION_REFUSED_ACTION,
+            )
+            continue
+        va_id, vlan_id = numbers.allocations[switch_id]
+        adds.append(
+            {
+                "switch_device_id": switch_id,
+                "port": port,
+                "vlan_assignment_id": va_id,
+                "vlan_id": vlan_id,
+            }
+        )
+    return adds
