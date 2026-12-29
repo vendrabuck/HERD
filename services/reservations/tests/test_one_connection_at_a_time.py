@@ -44,7 +44,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tests._fork_prune_permits import GivingPermits
+from tests._fork_stand_in import TakingNumbers
 from tests._harness import override_bearer
 
 SVC = "app.services.reservation_service"
@@ -262,11 +262,11 @@ async def _patch(client):
     mine = await _insert([E, keep], NOW, NOW + 3 * H, status=ReservationStatus.ACTIVE)
     await _insert([D], NOW + 2 * H, NOW + 3 * H)
     pruned = httpx.Response(200, json={"changed": True, "version_number": 2, "released": []})
-    with patch(f"{SVC}._cabling_fork_call", new=GivingPermits(AsyncMock(return_value=pruned))):
+    with patch(f"{SVC}._cabling_fork_call", new=TakingNumbers(AsyncMock(return_value=pruned))):
         resp = await client.patch(f"/{mine}", json={"device_ids": [str(keep), str(D)]})
     prune = [
-        "_begin_prune_attempt",
-        "_devices_due_a_prune",
+        "device_set_to_send",
+        "_devices_marked_for_a_prune",
         "_prune_removed_devices_from_fork",
         "_clear_pending_fork_prune",
     ]

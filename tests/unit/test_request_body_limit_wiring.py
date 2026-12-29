@@ -719,9 +719,9 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     ): ("bounded", (11000, "three ids, a number, and at most 250 member device ids")),
     (
         "services/reservations/app/services/reservation_service.py",
-        "_prune_removed_devices_from_fork",
+        "_prune_removed_devices_from_fork.send",
         '_cabling_fork_call POST f"/internal/forks/{reservation_id}/prune-devices"',
-    ): ("bounded", (10000, "at most 250 device ids")),
+    ): ("bounded", (10000, "a number and at most 250 device ids")),
     (
         "services/reservations/app/services/reservation_service.py",
         "_tell_device_set",

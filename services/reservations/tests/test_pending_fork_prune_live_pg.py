@@ -92,7 +92,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from tests._fork_prune_permits import GivingPermits
+from tests._fork_stand_in import TakingNumbers
 from tests._prune_marker_snapshot import SQL_NULL, foreign_marker_violations
 from tests._scratch_ledger import scratch_ledger
 
@@ -252,7 +252,10 @@ async def test_every_orm_emptying_write_stores_sql_null_on_postgres(pg_engine):
                 await s.commit()
             own = [omitted.id, explicit_none.id, one_clear.id, two_clears.id]
 
-            with patch("app.services.reservation_service.AsyncSessionLocal", new=factory):
+            with (
+                patch("app.services.reservation_service.AsyncSessionLocal", new=factory),
+                patch("app.services.fork_device_set.AsyncSessionLocal", new=factory),
+            ):
                 await _clear_pending_fork_prune(one_clear.id, [a])
                 await _clear_pending_fork_prune(two_clears.id, [b])
                 partial = await _markers(conn, user_id, own=True)
@@ -410,6 +413,7 @@ async def test_the_heal_holds_the_row_lock_from_its_re_read_to_its_update(ledger
 
     with (
         patch("app.services.reservation_service.AsyncSessionLocal", new=ledger.sessions),
+        patch("app.services.fork_device_set.AsyncSessionLocal", new=ledger.sessions),
         patch(
             "app.services.reservation_service._prune_marker_actionable",
             new=_actionable_then_concurrent_write,
@@ -575,7 +579,7 @@ def _cabling_by_reservation(ticks: list[list[uuid.UUID]], succeeds: set[uuid.UUI
 
     return patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=GivingPermits(AsyncMock(side_effect=fork_call)),
+        new=TakingNumbers(AsyncMock(side_effect=fork_call)),
     )
 
 
@@ -688,6 +692,7 @@ async def test_the_rotation_order_and_the_starvation_case_on_postgres(pg_engine,
             ticks: list[list[uuid.UUID]] = []
             with (
                 patch("app.services.reservation_service.AsyncSessionLocal", new=factory),
+                patch("app.services.fork_device_set.AsyncSessionLocal", new=factory),
                 patch("app.tasks.expiration.AsyncSessionLocal", new=factory),
                 patch(
                     "app.tasks.expiration._pending_prune_stmt",

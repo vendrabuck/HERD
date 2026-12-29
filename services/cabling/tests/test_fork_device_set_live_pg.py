@@ -41,7 +41,7 @@ pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_rea
 
 APPLICATION = "fork-device-set-live"
 HEADERS = {"X-Internal-Token": "fork-device-set-live-token"}
-KINDS = ("save", "create")
+KINDS = ("save", "prune", "create")
 LIMIT = 20
 
 
@@ -79,6 +79,12 @@ class Fork:
                 db.add(fork)
                 await db.flush()
                 db.add(ForkVersion(fork_id=fork.id, version_number=1, canvas_data=self.canvas))
+                if kind == "prune":
+                    db.add(
+                        ForkConnection(
+                            fork_id=fork.id, layer="L1", edge_key="e0", created_by="t", **wire
+                        )
+                    )
             await take_device_set(db, self.rid, 4)
             await db.commit()
         return self
@@ -86,6 +92,9 @@ class Fork:
     async def write(self, kind: str, number: int):
         body: dict = {"device_set_number": number}
         base = "/internal/forks"
+        if kind == "prune":
+            body["device_ids"] = [str(self.b)]
+            return await self.client.post(f"{base}/{self.rid}/prune-devices", json=body)
         body["member_device_ids"] = [str(self.a), str(self.b)]
         if kind == "create":
             return await self.client.post(base, json={"reservation_id": str(self.rid), **body})
@@ -255,10 +264,13 @@ async def test_a_higher_number_waits_for_a_write_under_way(make_fork, monkeypatc
     assert (answers[1].status_code, await fork.told()) == (204, 5)
 
 
-async def test_a_write_that_lost_its_version_number_takes_the_number_again(make_fork, monkeypatch):
+@pytest.mark.parametrize("kind", ["save", "prune"])
+async def test_a_write_that_lost_its_version_number_takes_the_number_again(
+    make_fork, monkeypatch, kind
+):
     """The rollback gives up the number with the fork's row, and a higher one may be told
     before the second try."""
-    fork = await make_fork("save")
+    fork = await make_fork(kind)
     before = await fork.stored()
     real, tries = version_service.commit_in_time, []
 
@@ -271,7 +283,7 @@ async def test_a_write_that_lost_its_version_number_takes_the_number_again(make_
         await real(db, apply_by)
 
     monkeypatch.setattr(version_service, "commit_in_time", lose_the_first)
-    answer = await asyncio.wait_for(fork.write("save", 4), LIMIT)
+    answer = await asyncio.wait_for(fork.write(kind, 4), LIMIT)
     assert _is_refusal(answer, 5), answer.text
     assert (len(tries), await fork.stored()) == (1, before)
 

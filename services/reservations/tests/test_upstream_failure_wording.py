@@ -661,7 +661,6 @@ async def test_a_failed_fork_archive_logs_only_the_status(network, caplog):
 async def test_a_failed_fork_prune_logs_only_the_status(network, caplog):
     removed = uuid.uuid4()
     rid = await _insert(ReservationStatus.ACTIVE, topology_id=TOPOLOGY, owed=[str(removed)])
-    network.post(f"{CAB}/internal/forks/{rid}/prune-permit").respond(json={"permit": "p"})
     prune = network.post(f"{CAB}/internal/forks/{rid}/prune-devices").mock(
         return_value=_error_status(503)
     )

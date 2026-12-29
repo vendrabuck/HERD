@@ -73,12 +73,12 @@
       "/internal/forks/{reservation_id}/canvas"
     ],
     [
-      "POST",
-      "/internal/forks/{reservation_id}/prune-devices"
+      "PUT",
+      "/internal/forks/{reservation_id}/device-set"
     ],
     [
       "POST",
-      "/internal/forks/{reservation_id}/prune-permit"
+      "/internal/forks/{reservation_id}/prune-devices"
     ],
     [
       "POST",
@@ -359,6 +359,15 @@
       "required": [],
       "type": "object"
     },
+    "DeviceSetTold": {
+      "properties": {
+        "device_set_number": "integer"
+      },
+      "required": [
+        "device_set_number"
+      ],
+      "type": "object"
+    },
     "FabricResponse": {
       "properties": {
         "component_size": "integer",
@@ -449,6 +458,7 @@
     "ForkCreate": {
       "properties": {
         "created_by": "anyOf",
+        "device_set_number": "anyOf",
         "member_device_ids": "array",
         "parent_topology_id": "anyOf",
         "parent_version_id": "anyOf",
@@ -531,25 +541,13 @@
       ],
       "type": "object"
     },
-    "ForkPrunePermitResponse": {
-      "properties": {
-        "fork_id": "string",
-        "permit": "string"
-      },
-      "required": [
-        "fork_id",
-        "permit"
-      ],
-      "type": "object"
-    },
     "ForkPruneRequest": {
       "properties": {
         "device_ids": "array",
-        "permit": "string"
+        "device_set_number": "anyOf"
       },
       "required": [
-        "device_ids",
-        "permit"
+        "device_ids"
       ],
       "type": "object"
     },
@@ -595,6 +593,7 @@
         "apply_by": "anyOf",
         "canvas_data": "object",
         "created_by": "anyOf",
+        "device_set_number": "anyOf",
         "member_device_ids": "array",
         "write_order": "anyOf"
       },

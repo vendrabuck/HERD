@@ -298,25 +298,13 @@ class ForkValidateRequest(BaseModel):
     member_device_ids: UUIDStrList
 
 
-class ForkPruneRequest(BaseModel):
+class ForkPruneRequest(NamesDeviceSet):
     """Body for POST /internal/forks/{reservation_id}/prune-devices (issue #459).
 
-    The device ids removed from the reservation whose fork wiring must release, and the
-    permit the caller got before it read which devices the reservation holds
-    (TOPO-PRUNE-5, issue #2379).
+    The device ids removed from the reservation whose fork wiring must release.
     """
 
     device_ids: list[uuid.UUID]
-    permit: str = Field(max_length=100)
-
-
-class ForkPrunePermitResponse(BaseModel):
-    """POST .../prune-permit result: the permit one prune of the fork must name
-    (TOPO-PRUNE-5). Its text names the state the fork was left in; callers only hand it
-    back."""
-
-    fork_id: UUIDStr
-    permit: str
 
 
 class ForkPruneResponse(BaseModel):

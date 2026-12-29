@@ -2,7 +2,7 @@
 fork write that carries a lower one (TOPO-ORDER-3).
 
 Through the real routes on SQLite. What waits for whom between two connections is
-`test_fork_device_set_live_pg.py`.
+`test_fork_device_set_live_pg.py`; the prune's own cases are in `test_fork_prune.py`.
 """
 
 import itertools
@@ -227,19 +227,19 @@ async def test_a_create_asked_for_again_answers_the_fork_there_is(fork):
 
 
 def test_every_body_that_is_judged_by_the_device_set_carries_its_number():
-    """A body with the member devices is a call made for one device set. Validation only
-    reads, and judges a set that is not committed yet."""
+    """A body with the member devices, or with the devices that left, is a call made for one
+    device set. Validation only reads, and judges a set that is not committed yet."""
     bodies = {
         name: model
         for name, model in vars(fork_schemas).items()
         if isinstance(model, type)
         and issubclass(model, BaseModel)
-        and "member_device_ids" in model.model_fields
+        and {"member_device_ids", "device_ids"} & set(model.model_fields)
         and name.endswith(("Request", "Create"))
     }
-    only_read = {"ForkValidateRequest"}
+    only_read = {"ForkValidateRequest", "ForkDevicesBatchRequest"}
     judged = {n for n, m in bodies.items() if "device_set_number" in m.model_fields}
-    assert judged == {"ForkCreate", "ForkSaveRequest"}
+    assert judged == {"ForkCreate", "ForkSaveRequest", "ForkPruneRequest"}
     assert set(bodies) - judged == only_read & set(bodies)
 
 

@@ -49,7 +49,7 @@ from sqlalchemy import Text, event, literal, select, update
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from tests._fork_prune_permits import GivingPermits
+from tests._fork_stand_in import TakingNumbers
 
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
@@ -173,7 +173,7 @@ def _cabling(ticks: list[list[uuid.UUID]], succeeds: set[uuid.UUID]):
 
     return patch(
         "app.services.reservation_service._cabling_fork_call",
-        new=GivingPermits(AsyncMock(side_effect=fork_call)),
+        new=TakingNumbers(AsyncMock(side_effect=fork_call)),
     )
 
 
@@ -307,7 +307,7 @@ def _sweep_cabling(status_code: int | None):
         # A 404 is cabling's own "no fork", the only one that can converge.
         detail = "Fork not found" if status_code == 404 else "x"
         mock = AsyncMock(return_value=_resp(status_code, {"detail": detail}))
-    return patch("app.services.reservation_service._cabling_fork_call", new=GivingPermits(mock))
+    return patch("app.services.reservation_service._cabling_fork_call", new=TakingNumbers(mock))
 
 
 # (status, stored marker, topology, cabling's answer or None for unreachable, the
@@ -443,8 +443,7 @@ async def test_the_stamp_writes_its_column_alone_and_leaves_updated_at(status):
 @pytest.mark.asyncio
 async def test_the_stamp_is_one_update_of_its_column_keyed_by_id():
     """The statement the stamp sends: one UPDATE that sets the stamp and assigns
-    updated_at to itself (no new value), keyed by id, reading nothing first. Only a stamp
-    that is not later already is written over (RES-FORK-27)."""
+    updated_at to itself (no new value), keyed by id, reading nothing first."""
     rid = await _insert(pending=[str(uuid.uuid4())])
     sent: list[str] = []
 
@@ -459,20 +458,8 @@ async def test_the_stamp_is_one_update_of_its_column_keyed_by_id():
 
     assert sent == [
         "UPDATE reservations SET updated_at=reservations.updated_at,"
-        " pending_fork_prune_attempted_at=? WHERE reservations.id = ? AND"
-        " (reservations.pending_fork_prune_attempted_at IS NULL OR"
-        " reservations.pending_fork_prune_attempted_at < ?)"
+        " pending_fork_prune_attempted_at=? WHERE reservations.id = ?"
     ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("ahead", [timedelta(0), timedelta(microseconds=1), timedelta(days=1)])
-async def test_the_stamp_never_moves_back(ahead):
-    """An attempt that began after the tick did, or before the clock was set back, holds
-    a stamp no other attempt may ever be given (RES-FORK-27)."""
-    rid = await _insert(pending=[str(uuid.uuid4())], attempted_at=NOW + ahead)
-    assert await _stamp_pending_prune_attempt(rid, NOW) is False
-    assert _naive((await _row(rid)).pending_fork_prune_attempted_at) == _naive(NOW + ahead)
 
 
 @pytest.mark.asyncio

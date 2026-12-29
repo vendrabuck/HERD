@@ -1,10 +1,10 @@
-"""An edit of a reservation's devices and a fork save or create, in the orders in which they
+"""An edit of a reservation's devices, a fork save, and a prune, in the orders in which they
 can reach cabling, over both services' real routes (RES-FORK-27, RES-FORK-28, TOPO-ORDER-3).
 
 Reservations runs here, on a scratch ledger; cabling is a process of its own on a scratch
 schema (`_cabling_process.py`). A save is held in cabling by a lock on its cable table,
-which it reads before it takes the fork's row. A wait
-is seen in `pg_stat_activity`, never assumed from a sleep.
+which it reads before it takes the fork's row; a prune or an answer is held back where
+reservations sends it. A wait is seen in `pg_stat_activity`, never assumed from a sleep.
 """
 
 import asyncio
@@ -27,6 +27,8 @@ from app.models.reservation import (
 )
 from app.routers.reservations import bearer_scheme
 from app.services import reservation_service as svc
+from app.tasks.expiration import _run_pending_prune_reconcile
+from herd_common.fork_device_set import FORK_DEVICE_SET_CHANGED_ERROR
 from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import select, text
 
@@ -138,6 +140,9 @@ class Bench:
         body = {"device_ids": [str(self.devices[n]) for n in names]}
         return await self.client.patch(f"/{self.rid}", json=body)
 
+    async def tick(self):
+        await _run_pending_prune_reconcile()
+
     async def held(self) -> str:
         async with self.ledger.sessions() as db:
             found = await db.execute(
@@ -154,10 +159,23 @@ class Bench:
             )
             return "".join(sorted(self._names[uuid.UUID(d)] for d in stored or []))
 
+    async def number(self) -> int:
+        async with self.ledger.sessions() as db:
+            return await db.scalar(
+                select(Reservation.device_set_number).where(Reservation.id == self.rid)
+            )
+
     async def wired(self) -> list[str]:
         async with self.cabling.engine.connect() as conn:
             rows = await conn.execute(text("SELECT device_a_id, device_b_id FROM fork_connections"))
             return sorted("".join(sorted((self._names[a], self._names[b]))) for a, b in rows)
+
+    async def told(self) -> int:
+        async with self.cabling.engine.connect() as conn:
+            return await conn.scalar(
+                text("SELECT number FROM fork_device_sets WHERE reservation_id = :r"),
+                {"r": self.rid},
+            )
 
     @asynccontextmanager
     async def saves_held_in_cabling(self):
@@ -227,6 +245,36 @@ async def bench(monkeypatch, tmp_path):
                     await made.end()
 
 
+class HeldBack:
+    """Takes the calls whose path ends so out of reservations' hands: the caller is told
+    that cabling did not answer, and `land()` sends the first of them on later. With
+    `answer_lost` the call goes through and only its answer is lost."""
+
+    def __init__(self, path_end: str, *, answer_lost: bool = False):
+        self.calls: list[tuple] = []
+        self._real = svc._cabling_fork_call
+
+        async def call(method, path, json_body=None, **kwargs):
+            if not path.endswith(path_end):
+                return await self._real(method, path, json_body, **kwargs)
+            self.calls.append((method, path, json_body))
+            if answer_lost:
+                await self._real(method, path, json_body, **kwargs)
+            raise svc.unreachable("cabling", httpx.ReadTimeout("no answer in time"))
+
+        self._patch = patch(f"{SVC}._cabling_fork_call", new=call)
+
+    def __enter__(self):
+        self._patch.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self._patch.stop()
+
+    async def land(self) -> httpx.Response:
+        return await self._real(*self.calls[0])
+
+
 async def test_a_save_under_way_during_an_edit_is_judged_by_the_devices_after_it(bench):
     async with bench.saves_held_in_cabling():
         save = bench.start(bench.save("AB", "AC", "BC"))
@@ -258,6 +306,61 @@ async def test_a_save_under_way_during_an_edit_is_stored_when_the_devices_after_
     answer = await asyncio.wait_for(save, LIMIT)
     assert answer.status_code == 200, answer.text
     assert (await bench.held(), await bench.wired()) == ("AB", ["AB"])
+
+
+async def test_a_prune_that_arrives_after_its_device_was_added_back_changes_nothing(bench):
+    with HeldBack("/prune-devices") as prune:
+        assert (await bench.edit("AB")).status_code == 200
+        assert (await bench.held(), await bench.owed()) == ("AB", "C")
+    assert (await bench.edit("ABC")).status_code == 200
+    late = await prune.land()
+    assert (late.status_code, late.json()["detail"]["error"]) == (
+        409,
+        FORK_DEVICE_SET_CHANGED_ERROR,
+    )
+    await bench.tick()
+    assert (await bench.held(), await bench.owed()) == ("ABC", "")
+    assert await bench.wired() == ["AB", "AC"]
+
+
+@pytest.mark.parametrize("edit", ["AB", "ABC", "AC"])
+async def test_an_edit_cabling_was_told_of_and_that_changed_nothing_holds_nothing_back(bench, edit):
+    """Its number is one the reservation never had. What comes next goes past it: a save, a
+    prune that is owed, and an edit, whatever it changes."""
+    with HeldBack("/prune-devices"):
+        assert (await bench.edit("AB")).status_code == 200
+    before = await bench.number()
+    with HeldBack("/device-set", answer_lost=True):
+        # One device joins and one leaves, which raises the number twice.
+        refused = await bench.edit("AC")
+    assert (refused.status_code, refused.json()) == (
+        503,
+        {"detail": "Failed to contact cabling service: ReadTimeout"},
+    )
+    assert (await bench.held(), await bench.owed(), await bench.number()) == ("AB", "C", before)
+    assert await bench.told() > before
+
+    if edit != "AB":
+        assert (await bench.edit(edit)).status_code == 200
+        await bench.tick()
+        gone = {"ABC": "", "AC": "B"}[edit]
+        assert (await bench.held(), await bench.owed()) == (edit, "")
+        assert not [line for line in await bench.wired() if set(line) & set(gone)]
+        return
+    saved = await bench.save("AB")
+    assert saved.status_code == 200, saved.text
+    await bench.tick()
+    assert (await bench.owed(), await bench.wired()) == ("", ["AB"])
+    assert await bench.number() == await bench.told()
+
+
+async def test_two_attempts_at_one_prune_settle_it(bench):
+    with HeldBack("/prune-devices") as prune:
+        assert (await bench.edit("AB")).status_code == 200
+    await asyncio.wait_for(asyncio.gather(bench.tick(), bench.tick()), LIMIT)
+    assert (await bench.owed(), await bench.wired()) == ("", ["AB"])
+    late = await prune.land()
+    assert (late.status_code, late.json()["changed"]) == (200, False)
 
 
 async def test_an_edit_waits_for_cabling_to_answer_and_is_made_once_it_does(bench):

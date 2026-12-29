@@ -69,14 +69,13 @@ import heapq
 import logging
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import Callable, TypeVar
 
 from fastapi import HTTPException
 from herd_common import advisory_lock
 from herd_common.fork_write_order import WriteOrder
-from herd_common.timeutil import to_utc_instant
-from sqlalchemy import func, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.connection import SHARING_SHARED, Connection
@@ -1875,40 +1874,6 @@ def _link_paths_after_prune(
     )
 
 
-async def fork_prune_permit(db: AsyncSession, fork: ReservationFork) -> str:
-    """The permit that lets a prune act on the fork as it stands (TOPO-PRUNE-5): the
-    fork row's `updated_at` and its latest version number. A write that changes the
-    draft moves the first, a save or a prune that appends a version moves the second."""
-    latest = (
-        await db.execute(
-            select(func.max(ForkVersion.version_number)).where(ForkVersion.fork_id == fork.id)
-        )
-    ).scalar_one()
-    return f"{to_utc_instant(fork.updated_at).isoformat()}/{latest or 0}"
-
-
-async def issue_fork_prune_permit(db: AsyncSession, fork: ReservationFork) -> str:
-    """Make every permit given for this fork before void, commit, and return a new one
-    (TOPO-PRUNE-5, issue #2379).
-
-    A prune can reach the fork long after its caller stopped waiting for it, for
-    example when it waited here for the row lock. By then the reservation may hold the
-    device again. So reservations takes a permit before it reads which devices are
-    booked, and an edit that books a device whose prune is still owed takes one too,
-    which voids the permit of any prune still on its way.
-
-    The caller holds the fork's row lock. `updated_at` only ever moves forward here,
-    also when this host's clock is behind the stored value, and in every other write of the
-    row (`ReservationFork`), so no two permits are equal and a void one stays void.
-    """
-    fork.updated_at = max(
-        datetime.now(timezone.utc), to_utc_instant(fork.updated_at) + timedelta(microseconds=1)
-    )
-    permit = await fork_prune_permit(db, fork)
-    await db.commit()
-    return permit
-
-
 async def _latest_fork_version(db: AsyncSession, fork_id: uuid.UUID) -> ForkVersion | None:
     """The fork's version with the highest number, its stored link paths included."""
     return (
@@ -2013,6 +1978,7 @@ async def prune_fork_devices(
     db: AsyncSession,
     fork: ReservationFork,
     device_ids: list[uuid.UUID],
+    device_set_number: int | None = None,
 ) -> ForkPruneResult:
     """Release removed devices' wiring from the fork's INTENDED set (issue #459).
 
@@ -2046,9 +2012,14 @@ async def prune_fork_devices(
     #2283 left behind. Execution paired those hops wrongly then, and only a new version
     makes it apply the fork again (WIRE-ORDER-3). The rows take their keys in it, so the
     replay finds them right.
+
+    ``device_set_number`` is that of the device set the removed devices were judged against.
+    It is taken before anything is read (``fork_device_set``), and again on a version-race
+    retry, whose rollback gave it up.
     """
     removed = {str(d) for d in device_ids}
-    fork_id = fork.id
+    fork_id, reservation_id = fork.id, fork.reservation_id
+    await take_device_set(db, reservation_id, device_set_number)
 
     latest = await _latest_fork_version(db, fork_id)
     current_version = latest.version_number if latest is not None else 0
@@ -2061,7 +2032,7 @@ async def prune_fork_devices(
     if not to_release and not l3_to_release_precheck and not grouped_otherwise:
         if draft_changed:
             fork.canvas_data = pruned_draft
-            await db.commit()
+        await db.commit()
         return ForkPruneResult(
             fork_id=fork_id, version_number=current_version, changed=False, released=[]
         )
@@ -2070,6 +2041,7 @@ async def prune_fork_devices(
     snapshot = ForkVersion(fork_id=fork_id, canvas_data=None)
 
     async def reconcile() -> None:
+        await take_device_set(db, reservation_id, device_set_number)
         # Re-read committed state fresh: identical to the setup reads on the first
         # pass, and recomputed against the winner's rows on a version-race retry
         # (which may have replaced the draft, appended a version, or already released
@@ -2129,9 +2101,7 @@ __all__ = [
     "assert_no_port_claims",
     "classify_element_edge",
     "connection_identity",
-    "fork_prune_permit",
     "gate_l3_intent",
-    "issue_fork_prune_permit",
     "l3_intent_changed",
     "l3_row_from_spec",
     "line_keys",
