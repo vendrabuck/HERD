@@ -96,6 +96,11 @@ from app.services.upstream_failure import (
 
 logger = logging.getLogger(__name__)
 
+# httpx's own default, built once. A client that is given none loads the certificate store
+# again, some 4 milliseconds, and a release makes one client to read its devices and one to
+# write them.
+_TLS = httpx.create_ssl_context()
+
 # S13 review fix, round 2: `_validate_topology_connectivity`'s call to cabling's
 # validate/internal needs headroom over cabling's own L3 pass budget
 # (`l3_validation._L3_PASS_DEADLINE_SECONDS`, 12s), or this timeout could fire
@@ -398,7 +403,7 @@ async def _fetch_devices_best_effort(
             for _ in device_ids
         ]
 
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(verify=_TLS) as client:
 
         async def fetch_one(device_id: uuid.UUID) -> dict:
             resp = await client.get(
@@ -2922,7 +2927,7 @@ async def _update_device_statuses(
         return
     remaining = list(dict.fromkeys(device_ids))
     try:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(verify=_TLS) as client:
             # At most one call per distinct id: each 404 that drops ids drops at
             # least one, so running out of calls means a 404 dropped none, and that
             # fails closed instead of sending forever.
@@ -3014,14 +3019,15 @@ async def _acquire_device_locks(db: AsyncSession, device_ids: list[uuid.UUID]) -
     One lock per distinct device, taken in ascending order of the id's string form, so
     two callers whose device sets cross cannot deadlock. Locks auto-release when the
     transaction ends. No-op on SQLite (integration tests run in-memory without advisory
-    lock support): xact_lock's own dialect gate covers it, so this loop needs no gate of
+    lock support): xact_locks' own dialect gate covers it, so this needs no gate of
     its own (issue #513 item 5, ported onto the herd_common.advisory_lock helper shared
     with auth's session-scoped lock; key derivation is byte-identical to the formula this
     replaces).
     """
-    for device_id_str in sorted({str(d) for d in device_ids}):
-        lock_key = advisory_lock.advisory_key_from_string(device_id_str)
-        await advisory_lock.xact_lock(db, lock_key)
+    await advisory_lock.xact_locks(
+        db,
+        [advisory_lock.advisory_key_from_string(d) for d in sorted({str(d) for d in device_ids})],
+    )
 
 
 @dataclass(frozen=True)
