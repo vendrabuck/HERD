@@ -62,6 +62,7 @@ import { useTopologyStore } from "@/stores/topologyStore";
 
 const TOPO_ID = "topo-2343";
 const CLONE_ID = "topo-2343-clone";
+const OTHER_ID = "topo-2343-other";
 const OWNER = "u-owner";
 const ROUTE = { destination: "10.0.0.0/24", interface: "eth1", next_hop: null, virtual_router: null };
 const LOCK_TEXT =
@@ -130,7 +131,10 @@ function serve(stored: CanvasData | null = STORED) {
     revision,
     canvas_data: canvas,
   });
-  const topologies: Record<string, ReturnType<typeof row>> = { [TOPO_ID]: row(TOPO_ID, "Shared lab", stored, 1, OWNER) };
+  const topologies: Record<string, ReturnType<typeof row>> = {
+    [TOPO_ID]: row(TOPO_ID, "Shared lab", stored, 1, OWNER),
+    [OTHER_ID]: row(OTHER_ID, "Other lab", STORED, 30, OWNER),
+  };
   const sent = { puts: [] as Put[], bookings: [] as Record<string, unknown>[], clones: [] as { name: string }[], reads: 0, validations: 0 };
   // Settled before each answer; a Response is the answer. Replaced by the tests.
   const answer = {
@@ -215,9 +219,17 @@ async function open() {
       <MemoryDataRouter initialEntries={[`/topology/${TOPO_ID}`]}>
         <Path />
         <Link to="/elsewhere">Elsewhere</Link>
+        <Link to={`/topology/${OTHER_ID}`}>Other lab</Link>
         <Routes>
           <Route path="/topology/:id" element={<TopologyEditorPage />} />
-          <Route path="*" element={<div>another page</div>} />
+          <Route
+            path="*"
+            element={
+              <div>
+                another page <Link to={`/topology/${TOPO_ID}`}>Shared lab</Link>
+              </div>
+            }
+          />
         </Routes>
       </MemoryDataRouter>
     </QueryClientProvider>,
@@ -528,6 +540,58 @@ describe("Reserve Topology asks before it books a canvas that is not the saved o
     await waitFor(() => expect(form()).toBeInTheDocument());
     expect(errors()).toEqual([]);
     expect(lab.sent.puts).toHaveLength(1);
+  });
+
+  // A Save whose answer is lost once the person has left by the link named `to`.
+  async function leaveBeforeASaveIsJudged(lab: ReturnType<typeof serve>, to: string, outcome: { stored: boolean; unread: boolean }) {
+    await open();
+    addDevice();
+    const put = held();
+    lab.answer.put = async () => {
+      await put.until;
+      if (outcome.stored) lab.store(TOPO_ID, lab.sent.puts[0].canvas_data);
+      if (outcome.unread) lab.answer.read = async () => HttpResponse.error();
+      return HttpResponse.error();
+    };
+    fireEvent.click(button("Save"));
+    await waitFor(() => expect(lab.sent.puts).toHaveLength(1));
+    fireEvent.click(screen.getByRole("link", { name: to }));
+    fireEvent.click(await screen.findByRole("button", { name: "Leave" }));
+    return put;
+  }
+  const LEFT_TEXT =
+    "No usable answer came back to your save of \u2068Shared lab\u2069, so it is not known to be stored. Open the topology to see whether it holds your changes.";
+
+  it.each([
+    ["was not stored", { stored: false, unread: false }, ["n-a", "n-b", "n-v"]],
+    ["could not be read again", { stored: true, unread: true }, ["n-a", "n-b", "n-v", "n-c"]],
+  ])("a person who left the editor before their save %s is told of the topology, which opens as it is stored", async (_label, outcome, stored) => {
+    const lab = serve();
+    const put = await leaveBeforeASaveIsJudged(lab, "Elsewhere", outcome);
+    expect(await screen.findByText("another page")).toBeInTheDocument();
+    put.release();
+    await waitFor(() => expect(errors()).toEqual([LEFT_TEXT]));
+    lab.answer.read = async () => {};
+    fireEvent.click(screen.getByRole("link", { name: "Shared lab" }));
+    await screen.findByRole("button", { name: "Save" });
+    await waitForCanvasReady();
+    expect(store().nodes.map((n) => n.id)).toEqual(stored);
+  });
+
+  it("a save judged once another topology is open leaves that one's canvas, edits, and revision", async () => {
+    const lab = serve();
+    const put = await leaveBeforeASaveIsJudged(lab, "Other lab", { stored: false, unread: false });
+    await waitFor(() => expect(screen.getByTestId("path")).toHaveTextContent(OTHER_ID));
+    await screen.findByRole("button", { name: "Save" });
+    await waitForCanvasReady();
+    addDevice();
+    put.release();
+    await waitFor(() => expect(errors()).toEqual([LEFT_TEXT]));
+    lab.answer.put = async () => {};
+    fireEvent.click(button("Save"));
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Topology saved"));
+    expect(lab.sent.puts[1]).toMatchObject({ id: OTHER_ID, expected_revision: 30 });
+    expect(lab.stored(OTHER_ID).canvas_data?.nodes.map((n) => n.id)).toEqual(["n-a", "n-b", "n-v", "n-c"]);
   });
 
   it("a save refused because the topology changed opens that dialog, not the form", async () => {

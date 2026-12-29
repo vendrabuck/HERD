@@ -5,6 +5,8 @@
  * answer.
  */
 
+import { isolated } from "@/lib/operatorText";
+
 export const TOPOLOGY_CHANGED_TITLE = "Topology changed";
 
 export const TOPOLOGY_CHANGED_TEXT =
@@ -54,6 +56,14 @@ export const SAVE_UNCONFIRMED_TEXT = {
   unread:
     "No usable answer came back, so the topology may have been saved, and it could not be read again. The save changed nothing on this screen. You can save again: if the topology changed in the meantime, Save says so instead of replacing it.",
 } as const;
+
+/**
+ * The same for a person who left the editor before the answer: there is no screen it
+ * speaks of and nothing to save again, so it names the topology and where to look.
+ */
+export function saveUnconfirmedAfterLeavingText(name: string): string {
+  return `No usable answer came back to your save of ${isolated(name)}, so it is not known to be stored. Open the topology to see whether it holds your changes.`;
+}
 
 /** The toast of `SAVE_UNCONFIRMED_TEXT`, which the next Save of that topology takes down. */
 export const saveUnconfirmedToastId = (topologyId: string) => `topology-save-unconfirmed-${topologyId}`;

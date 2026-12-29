@@ -321,8 +321,15 @@ export function useUpdateTopology() {
     // Two failures are the editor's to show, so no toast: the precondition's 409
     // (topology_changed, TOPO-EDIT-7), which opens the dialog that offers Reload or
     // Overwrite, and a Save not found stored after its answer was lost.
-    onError: (err) => {
-      if (topologyChangedDetail(err) || err instanceof TopologySaveUnconfirmed) return;
+    onError: (err, { id }) => {
+      if (err instanceof TopologySaveUnconfirmed) {
+        // The cached topology is from before the Save. An editor still open on it keeps it
+        // (what its canvas is compared with); with none open it goes, so that the next
+        // editor, which shows the first canvas it is given, reads the topology again.
+        queryClient.removeQueries({ queryKey: ["topologies", id], exact: true, type: "inactive" });
+        return;
+      }
+      if (topologyChangedDetail(err)) return;
       // The edit lock's 409 (TOPO-EDIT-4) names the blocking reservations the person may
       // see, as a refused restore does. It never refuses an admin, so no name takes the
       // short id an admin reads.

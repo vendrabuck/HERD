@@ -12,7 +12,10 @@ request before cabling sees it. The editor reads the topology again and says wha
 - not stored: the message says so and stays, the stored topology is as it was, and the next
   Save stores the canvas and takes the message down;
 - the topology cannot be read again either: the message says it may have been saved, and
-  the next Save, naming the revision on screen, meets the `Topology changed` dialog.
+  the next Save, naming the revision on screen, meets the `Topology changed` dialog;
+- judged after the person went Back to the list, unread: the message names the topology and
+  no screen, and the topology opened from the list is the stored one, not the one the
+  editor had loaded.
 
 The edit lock: a person who is not an admin changes their own topology while an admin's
 reservation holds it. The Save's message is the server's sentence and the reservation it
@@ -86,6 +89,10 @@ def _open_with_an_edit(page, topology_id: str) -> None:
     """The editor on the topology, with a network element added and not saved."""
     page.goto(f"{HOST_BASE_URL}/topology/{topology_id}")
     wait_canvas_ready(page)
+    _add_an_element(page)
+
+
+def _add_an_element(page) -> None:
     nodes = page.locator(".react-flow__node")
     before = nodes.count()
     page.get_by_role("button", name=f"Add to canvas: {ELEMENT_LABEL}", exact=True).click()
@@ -225,6 +232,48 @@ def test_a_save_that_cannot_be_read_again_may_have_been_saved_and_the_next_save_
     expect(page.get_by_role("dialog", name="Topology changed", exact=True)).to_be_visible(
         timeout=WAIT_MS
     )
+
+
+def test_a_save_judged_after_the_person_left_names_the_topology_which_opens_as_it_is_stored(
+    pw_page, lab, cleanup
+):
+    page = pw_page
+    name = lab.name("topo")
+    topology_id = cleanup.topology(name, {"nodes": [device_node("n-a", lab.a, 0, 0)], "edges": []})
+    page.goto(f"{HOST_BASE_URL}/topology")
+    page.get_by_role("link", name=name).first.click()
+    wait_canvas_ready(page)
+    _add_an_element(page)
+    out = []
+
+    def hold(route):
+        if route.request.method == "PUT":
+            out.append(route)
+        else:
+            route.abort()
+
+    page.route(_route_of(topology_id), hold)
+    _press_save(page, topology_id)
+    page.go_back()
+    page.get_by_role("button", name="Leave", exact=True).click()
+    expect(page.get_by_role("button", name="New Topology", exact=True)).to_be_visible(
+        timeout=WAIT_MS
+    )
+    (put,) = out
+    assert put.fetch().status == 200
+    put.abort()
+
+    message = page.get_by_text(
+        f"No usable answer came back to your save of \u2068{name}\u2069, so it is not known to be "
+        "stored. Open the topology to see whether it holds your changes.",
+        exact=True,
+    )
+    expect(message).to_be_visible(timeout=WAIT_MS)
+    _answer_again(page, topology_id)
+    page.get_by_role("link", name=name).first.click()
+    wait_canvas_ready(page)
+    expect(page.locator(".react-flow__node")).to_have_count(2, timeout=WAIT_MS)
+    assert len(_stored(lab.api, topology_id)["canvas_data"]["nodes"]) == 2
 
 
 def _register_user() -> tuple[str, str]:

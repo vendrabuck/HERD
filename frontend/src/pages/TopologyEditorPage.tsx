@@ -57,6 +57,7 @@ import {
   restoreNotTakenText,
   SAVE_REFUSED_AFTER_LANDING_TEXT,
   SAVE_UNCONFIRMED_TEXT,
+  saveUnconfirmedAfterLeavingText,
   saveUnconfirmedToastId,
 } from "@/lib/topologySaveConflict";
 import { versionOnScreenText } from "@/lib/versionOnScreen";
@@ -1849,7 +1850,14 @@ function TopologyEditorInner() {
         return false;
       }
       if (err instanceof TopologySaveUnconfirmed) {
-        toastErrorUntilDismissed(SAVE_UNCONFIRMED_TEXT[err.found], { id: saveUnconfirmedToastId(id) });
+        const toastId = saveUnconfirmedToastId(id);
+        if (ownsCanvas()) toastErrorUntilDismissed(SAVE_UNCONFIRMED_TEXT[err.found], { id: toastId });
+        else {
+          toastErrorUntilDismissed(saveUnconfirmedAfterLeavingText(topology?.name ?? ""), {
+            id: toastId,
+            className: BREAK_ANYWHERE_CLASS,
+          });
+        }
       }
       // Any other failure: the mutation's onError already surfaced it as a
       // toast. Swallow here so the success path below does not run and the
