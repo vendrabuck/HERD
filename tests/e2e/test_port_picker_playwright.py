@@ -214,6 +214,8 @@ def test_a_long_port_name_leaves_the_remove_button_in_view(pw_page, lab, open_di
         assert inner["width"] > 0
         assert inner["x"] >= box["x"]
         assert inner["x"] + inner["width"] <= box["x"] + box["width"]
+    # The short name keeps its shape: one line of text, wider than it is high.
+    assert other["width"] > other["height"]
     # No sideways scroll either.
     assert strip.evaluate("el => el.scrollWidth <= el.clientWidth")
     remove.click()

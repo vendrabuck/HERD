@@ -153,9 +153,11 @@ function ReviewStrip<Line extends PickedLine>({
           key={line.id}
           className="flex items-center gap-2 px-3 py-1 text-xs border-b border-gray-100 last:border-b-0"
         >
-          <PortName name={line.sourcePortName} className="font-mono min-w-0" />
-          <span className="text-gray-400 shrink-0">to</span>
-          <PortName name={line.targetPortName} className="font-mono min-w-0" />
+          <span className="min-w-0">
+            <PortName name={line.sourcePortName} className="font-mono" />{" "}
+            <span className="text-gray-400">to</span>{" "}
+            <PortName name={line.targetPortName} className="font-mono" />
+          </span>
           {reviewMarks(line)}
           <button
             type="button"
