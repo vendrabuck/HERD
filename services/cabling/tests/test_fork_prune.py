@@ -464,6 +464,18 @@ async def test_a_prune_for_the_newest_device_set_is_carried_out_each_time_it_com
 
 
 @pytest.mark.asyncio
+async def test_a_prune_that_finds_nothing_leaves_its_number(client):
+    rid = await _mk_fork(_canvas({"nD": str(uuid.uuid4())}, []), [])
+    path = f"/internal/forks/{rid}/device-set"
+
+    resp = await prune_fork(client, rid, [str(uuid.uuid4())], _hdr(), number=6)
+
+    assert (resp.status_code, resp.json()["changed"]) == (200, False)
+    lower = await client.put(path, json={"device_set_number": 5}, headers=_hdr())
+    assert (lower.status_code, lower.json()["detail"]["number"]) == (409, 6)
+
+
+@pytest.mark.asyncio
 async def test_a_prune_that_carries_no_number_is_carried_out(client):
     """A reservations service from before the number sends none."""
     dut = str(uuid.uuid4())

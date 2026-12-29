@@ -34,7 +34,7 @@ from app.services.fork_device_set import (
 )
 from app.services.upstream_failure import UpstreamUnavailable
 from herd_common.fork_device_set import FORK_DEVICE_SET_CHANGED_ERROR
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from tests._harness import override_bearer
@@ -194,11 +194,14 @@ async def test_the_set_is_read_with_its_number_and_status():
 @pytest.mark.parametrize(("told", "number"), [(None, 6), (5, 6), (6, 6), (7, 8), (9, 10)])
 async def test_a_number_goes_past_one_cabling_was_told_and_it_lacks(told, number):
     rid, other = await _book(A, B, number=6), await _book(C, number=2)
-    before = (await _row(rid)).updated_at
+    before = datetime(2026, 1, 2)
+    async with Session() as db:
+        await db.execute(update(Reservation).values(updated_at=before))
+        await db.commit()
     found = await device_set_to_send(rid, told)
     assert (found.number, set(found.device_ids)) == (number, {A, B})
     row = await _row(rid)
-    assert (row.device_set_number, row.updated_at) == (number, before)
+    assert (row.device_set_number, row.updated_at.replace(tzinfo=None)) == (number, before)
     assert await _number(other) == 2
 
 
@@ -528,9 +531,13 @@ async def test_an_edit_tells_cabling_after_its_last_check_and_keeps_nothing_when
         step("_claim_status_transition"),
         step("enqueue_event"),
         patch(f"{SVC}._tell_device_set", new=tell),
-        pytest.raises(OSError),
     ):
-        await _edit(rid, device_ids=[A], purpose="new")
+        async with Session() as db:
+            data = ReservationUpdate(device_ids=[A], purpose="new")
+            with pytest.raises(OSError):
+                await svc.update_reservation(db, rid, OWNER, data, token="t")
+            # Its locks are given up before the answer is made.
+            assert not db.in_transaction()
     assert steps == ["_assert_row_as_read", "_claim_status_transition", "enqueue_event", "tell"]
     row = await _row(rid)
     assert (set(row.device_ids), row.device_set_number, row.purpose) == ({A, B}, 4, None)
