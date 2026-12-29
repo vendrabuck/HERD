@@ -14,6 +14,11 @@ reconcile, and picker, with every number of the component assigned:
     driven once;
   - a save that writes the row between a tick's refusal and its record of it (the join
     succeeds, fails, or the port is dropped): the row stays as the save left it;
+  - a fork save that is refused a number on two switches of the full component, with
+    removals and joins in two others and a Layer 3 change (issue #2231, WIRE-VLAN-3): all of
+    it is applied but the refused joins, one row each;
+  - the end of the reservation beside that record: a freeze waits for a record under way,
+    and the teardown reads its row; a record that waits for a freeze writes no row;
   - another writer's failure of the row, uncommitted when the tick comes to record the
     refusal and committed while the tick is seen waiting on the row lock: the tick reads
     the row again under the lock and leaves that failure.
@@ -37,22 +42,25 @@ import uuid
 import pytest
 from app.database import Base
 from app.models.l2_port_assignment import L2PortAssignment
+from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.vlan_assignment import VlanAssignment
+from app.services.l1_assignment_service import freeze_reservation_wiring
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from tests._held_allocation_stage import P1
+from tests._held_allocation_stage import P1, P2, P3
 from tests._refused_join_stage import (
     B_VLAN,
     C_VLAN,
     NIL,
     SAVES,
     SEEDED_ATTEMPTS,
-    RefusedJoinStage,
     after_each_pick,
+    before_each_failure_write,
     tick_overtaken_by,
 )
+from tests._refused_save_stage import REASON, RefusedSaveStage
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -85,7 +93,7 @@ def _engine(schema: str):
     return create_async_engine(PG_DSN, connect_args={"server_settings": settings})
 
 
-class _LiveStage(RefusedJoinStage):
+class _LiveStage(RefusedSaveStage):
     async def seed_foreign(self) -> None:
         """Reservation E, whose rows no pass here may change."""
         self.e = str(uuid.uuid4())
@@ -204,6 +212,101 @@ async def test_two_passes_at_once_record_the_refusal_once_and_drive_nothing_twic
 async def test_a_save_that_wrote_the_row_after_the_refusal_is_not_overwritten(stage, save):
     await stage.seed_refused_join()
     await tick_overtaken_by(stage, SAVES[save])
+
+
+# --- a fork save (issue #2231) ---
+
+SAVE_REFUSED = ("FAILED", "ACTIVE", REASON, 1, None, NIL)
+
+
+async def test_a_save_applies_everything_but_the_refused_joins(stage):
+    moved = await stage.allocation(stage.a, 200, stage.s2)
+    left = await stage.allocation(stage.a, 201, stage.s3)
+    await stage.member(stage.s2, P1, moved)
+    await stage.member(stage.s3, P1, left)
+    await stage.fill(stage.s1)
+    refused = [(stage.s1, P1), (stage.s1b, P2)]
+
+    assert await stage.event(*refused, (stage.s2, P3), routed=True) == "ack"
+
+    assert await stage.stamped() == 1 and stage.dead_letters == []
+    assert await stage.routed() == {stage.l3}
+    assert sorted(stage.membership_calls) == sorted(
+        [
+            ("remove_from_vlan", stage.s2, P1, 200),
+            ("add_to_vlan", stage.s2, P3, 200),
+            ("remove_from_vlan", stage.s3, P1, 201),
+        ]
+    )
+    rows = await stage.live_rows()
+    assert [rows.pop(key) for key in refused] == [[SAVE_REFUSED], [SAVE_REFUSED]]
+    assert [(key, r[0]) for key, held in rows.items() for r in held] == [((stage.s2, P3), "ACTIVE")]
+    assert (await stage.va_status(moved), await stage.va_status(left)) == ("ACTIVE", "RELEASED")
+
+    await stage.free_number(3000)
+    await stage.tick(*refused, (stage.s2, P3))
+    rows = await stage.live_rows()
+    assert {rows[key][0][0] for key in refused} == {"ACTIVE"}
+    assert len({rows[key][0][-1] for key in refused}) == 1
+
+
+async def _once_waited_on(stage, then) -> None:
+    async with asyncio.timeout(4):
+        while not await stage.waited_on():
+            await asyncio.sleep(0.02)
+    await then()
+
+
+async def test_a_freeze_waits_for_the_record_of_a_refusal_and_the_teardown_reads_its_row(stage):
+    await stage.fill(stage.s1)
+    freezes = []
+
+    async def _freeze() -> None:
+        async with stage.sessions() as s:
+            await freeze_reservation_wiring(s, stage.a)
+
+    async def _nothing() -> None:
+        pass
+
+    async def _freeze_beside(_row_id):
+        freezes.append(asyncio.create_task(_freeze()))
+        await _once_waited_on(stage, _nothing)
+
+    with before_each_failure_write(_freeze_beside):
+        await stage.event((stage.s1, P1))
+    (freeze,) = freezes
+    await freeze
+    assert await stage.live_rows() == {(stage.s1, P1): [SAVE_REFUSED]}
+    await stage.teardown()
+    assert await stage.live_rows() == {} and stage.membership_calls == []
+
+
+async def test_the_record_of_a_refusal_waits_for_a_freeze_and_writes_no_row(stage):
+    await stage.fill(stage.s1)
+    async with stage.sessions() as s:
+        s.add(ReservationWiringState(reservation_id=uuid.UUID(stage.a), frozen=False))
+        await s.commit()
+    commits = []
+
+    async def _uncommitted_freeze(_reservation_id, _refusal):
+        writer = stage.sessions()
+        await writer.execute(
+            update(ReservationWiringState)
+            .where(ReservationWiringState.reservation_id == uuid.UUID(stage.a))
+            .values(frozen=True)
+        )
+
+        async def _commit() -> None:
+            await writer.commit()
+            await writer.close()
+
+        commits.append(asyncio.create_task(_once_waited_on(stage, _commit)))
+
+    with after_each_pick(_uncommitted_freeze):
+        await stage.event((stage.s1, P1))
+    (commit,) = commits
+    await commit  # raises TimeoutError when the record was never seen waiting
+    assert await stage.live_rows() == {} and stage.membership_calls == []
 
 
 async def test_a_failure_committed_while_the_record_waits_on_the_row_lock_stays(stage):
