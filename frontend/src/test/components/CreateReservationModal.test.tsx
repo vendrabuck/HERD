@@ -1408,6 +1408,18 @@ describe("CreateReservationModal beforeCreate: the caller's check before a booki
     expect(onClose).not.toHaveBeenCalled();
   });
 
+  it("says that it failed, books nothing, and may be pressed again", async () => {
+    const check = vi.fn().mockRejectedValueOnce(new Error("no answer")).mockResolvedValue(5);
+    const { sent, onClose, create } = openWithCheck(check);
+    fireEvent.click(create);
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Failed to create reservation"));
+    await waitFor(() => expect(create).toBeEnabled());
+    expect(sent).toEqual([]);
+    fireEvent.click(create);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(sent).toHaveLength(1);
+  });
+
   it("books nothing when the dialog is gone before it answers", async () => {
     let answer!: (revision: number | null) => void;
     const { sent, view, create } = openWithCheck(() => new Promise<number | null>((resolve) => (answer = resolve)));

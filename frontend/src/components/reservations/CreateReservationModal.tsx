@@ -347,7 +347,10 @@ export function CreateReservationModal({
     } catch (err: unknown) {
       sayWhyRefused(err);
     } finally {
-      if (isAwaited()) submitRef.current = null;
+      if (isAwaited()) {
+        submitRef.current = null;
+        setChecking(false);
+      }
     }
   };
 
