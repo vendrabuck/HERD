@@ -5,7 +5,6 @@ import {
   forkL3IntentInvalidDetail,
   forkL3IntentMalformedDetail,
   forkWriteMayBeStored,
-  structuredMessage,
 } from "@/api/reservations";
 import { errorDetail } from "@/lib/errors";
 import type {
@@ -66,6 +65,6 @@ export function forkSaveRefusal(err: unknown): ForkSaveRefusal {
   }
   return {
     kind: "refused",
-    detail: structuredMessage(err) ?? errorDetail(err, "Failed to save the reservation fork"),
+    detail: errorDetail(err, "Failed to save the reservation fork"),
   };
 }

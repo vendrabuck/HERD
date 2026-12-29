@@ -238,6 +238,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
     ConnectionUpdate: ["cabling.ConnectionUpdate"],
     TopologyCreate: ["cabling.TopologyCreate"],
     TopologyUpdate: ["cabling.TopologyUpdate"],
+    TopologySave: ["cabling.TopologyUpdate"],
     RestoreRequest: ["cabling.TopologyRestoreRequest"],
     DeviceCreate: ["inventory.DeviceCreate"],
     DeviceUpdate: ["inventory.DeviceUpdate"],
@@ -272,6 +273,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
     UtilizationQuery: "query-string parameters, not a body",
     CalendarQueryParams: "query-string parameters, not a body",
     ReservationSort: "client sort state turned into query-string parameters",
+    TopologySaveRequest: "a TopologySave with the hook's own id and adoptsAnswer, neither of which is sent",
     TopologyListQuery: "client list controls turned into query-string parameters",
     // Error bodies: an HTTPException detail is not part of the OpenAPI schema.
     AICommitInvalidEdge: "one entry of an HTTPException detail; error bodies are not in OpenAPI",

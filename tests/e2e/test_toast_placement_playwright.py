@@ -14,11 +14,12 @@ selector). jsdom cannot see overlap, so this measures real boxes.
 
 Every toast comes from the page's own code path. The single toast on the editor
 is a real save of a throwaway topology. The stacks of three, and every toast on
-the inventory list, come from a request the test answers with a 500 through
-`page.route`, so the page raises its own error toast and nothing on the shared
-stack changes; the inventory test also deletes any duplicate that slipped
-through, and preference writes are refused at the network layer so no saved
-filter or page size is touched.
+the inventory list, come from a request the test refuses through `page.route` (a 403
+for a topology save, a 500 elsewhere), so the page raises its own error toast and
+nothing on the shared stack changes; a save answered 500 raises the long toast of a save
+that was not stored, which stays (issue #1865), and it is measured as well. The
+inventory test also deletes any duplicate that slipped through, and preference writes
+are refused at the network layer so no saved filter or page size is touched.
 
 Issue #988 adds two pages whose last controls sit at the bottom centre:
 `/templates/new` ("+ Add Section") and `/config` (Save, Save and Restart, Back
@@ -182,10 +183,12 @@ def test_editor_toasts_cover_no_control_and_save_stays_clickable(pw_page, empty_
         expect(pw_page.locator(TOAST_BARS)).to_have_count(0, timeout=WAIT_MS)
 
         # A stack of three error toasts: the page's own save-failure toast,
-        # with the PUT answered 500 so the topology is not written.
+        # with the PUT refused so the topology is not written.
+        put_status = 403
+
         def fail_put(route):
             if route.request.method == "PUT":
-                route.fulfill(status=500, json={"detail": "injected by the #942 e2e test"})
+                route.fulfill(status=put_status, json={"detail": "injected by the #942 e2e test"})
             else:
                 route.continue_()
 
@@ -196,6 +199,17 @@ def test_editor_toasts_cover_no_control_and_save_stays_clickable(pw_page, empty_
                 expect(save).to_be_enabled(timeout=WAIT_MS)
             _park_on_toast(pw_page)
             _assert_no_control_covered(pw_page, toasts=3, where=f"{where}, stack of three")
+            _drain_toasts(pw_page)
+
+            # The toast of a save that was not stored stays, so it is on screen
+            # while the person works on.
+            put_status = 500
+            save.click(timeout=5_000)
+            expect(
+                pw_page.locator(TOAST_BARS).filter(has_text="did not hold this save")
+            ).to_be_visible(timeout=WAIT_MS)
+            _assert_no_control_covered(pw_page, toasts=1, where=f"{where}, a save not stored")
+            pw_page.get_by_role("button", name="Dismiss", exact=True).click(timeout=5_000)
         finally:
             pw_page.unroute(f"**{put_path}", fail_put)
         _drain_toasts(pw_page)
