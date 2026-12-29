@@ -816,26 +816,35 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   keeps, CFG-RUN-5), whatever its status; it ended at its `completed_at`, or, with none, at
   most 10 minutes after its `created_at`. The port, (switch, port, VLAN number), of a
   reservation's latest one is taken up when no successful `remove_from_vlan` of that port
-  from that number, by any reservation or by hand, started after it ended, and when no
-  membership row that is not `RELEASED`, of any reservation, names that number for the port.
-  One row is written for it, on the reservation's newest allocation of the number, `FAILED`,
-  attempts 0, under no claim: intended `ACTIVE` under `JOIN_REASON` when the reservation's
-  wiring is not frozen (or has no state row) and the allocation is `ACTIVE`, so the next retry
-  asks the fork and joins the port or parks the row and removes it (WIRE-RETRY-6); intended
-  `RELEASED` under `LANDED_JOIN_PENDING_REMOVAL`'s text otherwise, so the retry removes the
-  port and the number is not assigned to another reservation in reach meanwhile, also when the
-  allocation is `RELEASED` (WIRE-VLAN-2). A port whose reservation has no allocation of the
-  number gets no row. One INFO line with the action `l2_rows_written_from_runs` carries the
-  counts `to_join`, `to_remove`, and `without_allocation`. No other row is written and no
-  driver is called. The step runs under `LOCK TABLE reservation_wiring_state,
-  vlan_assignments, l2_port_assignments IN EXCLUSIVE MODE` on PostgreSQL, in the order the
-  writers take them, so every write of the three waits for it and plain reads go on. A second
+  from that number, by any reservation or by hand, a dry run apart, started after it ended,
+  and when no membership row holds the number for the port: one that is not `RELEASED`, of any
+  reservation, on an allocation of the number, but for a pending join on an allocation that is
+  not `ACTIVE`, which the retry moves (WIRE-RETRY-8). One row is written for it, `FAILED`,
+  attempts 0, under no claim, on one of the reservation's allocations of the number: one that
+  reaches the switch (`switch_device_ids` or `defined_switch_ids` names it) before one that
+  does not, then an `ACTIVE` one, then the newest. It is intended `ACTIVE` under `JOIN_REASON`
+  when the reservation's wiring is not frozen (or has no state row) and the allocation is
+  `ACTIVE` and reaches the switch, so the next retry asks the fork and joins the port or parks
+  the row and removes it (WIRE-RETRY-6). It is intended `RELEASED` under
+  `LANDED_JOIN_PENDING_REMOVAL`'s text otherwise, so the retry removes the port and the number
+  is not assigned to another reservation in reach meanwhile, also when the allocation is
+  `RELEASED` (WIRE-VLAN-2). When a pending join of the port is on that allocation already, that
+  row owes the removal instead, and a live reservation whose port has no other pending join
+  gets one on no allocation, under `JOIN_REASON`. Before that, each pending join of an ended
+  reservation on a stored allocation, one with a pinned reason apart, is turned into an owed
+  removal, attempts 0, no claim, as the terminal teardown leaves a started join (WIRE-L2-9). A
+  port whose reservation has no allocation of the number gets no row. One INFO line with the
+  action `l2_rows_written_from_runs` carries the counts `to_join`, `to_remove` (the rows turned
+  included), and `without_allocation`. No other row is written and no driver is called. The
+  step runs under `LOCK TABLE reservation_wiring_state, vlan_assignments, l2_port_assignments
+  IN EXCLUSIVE MODE` on PostgreSQL, in the order the writers take them, so every write of the
+  three waits for it and plain reads go on. A second
   run finds the rows and writes none, and the downgrade undoes nothing. Only stored runs are
   read, and a join an admin made through `POST /execute` counts for nothing. A row written for
   a port that is out of the VLAN already costs one removal, which succeeds and changes nothing
   (WIRE-L2-3). \
   Enforced in: `services/execution/migrations/versions/0036_joins_of_the_run_history_have_rows.py` (`upgrade`, `write_rows`, `ports_to_take_up`, `JOIN_REASON`, `REMOVAL_REASON`) \
-  Pinned by: `services/execution/tests/test_joins_of_the_run_history.py` (`test_which_ports_get_a_row`, `test_a_port_a_row_names_is_left_as_it_is`, `test_the_row_joins_or_removes`, `test_the_retry_finishes_the_rows`, `test_both_reasons_are_ones_the_retry_drives`, `test_the_counts_are_logged`); `services/execution/tests/test_joins_of_the_run_history_live_pg.py` (`test_which_ports_get_a_row`, `test_the_retry_finishes_the_rows`, `test_no_membership_is_written_while_the_migration_runs`)
+  Pinned by: `services/execution/tests/test_joins_of_the_run_history.py` (`test_which_ports_get_a_row`, `test_a_port_a_row_names_is_left_as_it_is`, `test_the_row_joins_or_removes`, `test_the_retry_finishes_the_rows`, `test_the_allocation_named_is_one_that_reaches_the_switch`, `test_a_pending_join_on_a_released_allocation_does_not_hide_the_port`, `test_a_port_owing_two_removals_keeps_one_pending_join`, `test_a_pending_join_of_an_ended_reservation_owes_its_removal`, `test_both_reasons_are_ones_the_retry_drives`, `test_the_counts_are_logged`); `services/execution/tests/test_joins_of_the_run_history_live_pg.py` (`test_which_ports_get_a_row`, `test_the_retry_finishes_the_rows`, `test_no_membership_is_written_while_the_migration_runs`)
 - **WIRE-VLAN-1.** `find_or_assign_allocation` returns the existing ACTIVE allocation of
   the reservation that reaches the component being allocated for (WIRE-VLAN-2's
   reachability test), the oldest when several do, so a cable change never gives one

@@ -7,6 +7,7 @@ import logging
 import pytest
 from app.database import Base
 from app.services.l2_membership_service import LANDED_JOIN_PENDING_REMOVAL
+from app.services.nats_consumer import NON_RETRYABLE_REASON_PREFIXES
 from app.services.wiring_retry_service import is_retryable_failure
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -50,9 +51,30 @@ async def test_the_retry_finishes_the_rows(stage, ended):
     await history.the_retry_finishes_the_rows(stage, ended=ended)
 
 
+@pytest.mark.parametrize("case", history.NAMED)
+async def test_the_allocation_named_is_one_that_reaches_the_switch(stage, case):
+    await history.the_allocation_named(stage, case)
+
+
+@pytest.mark.parametrize("same", [False, True], ids=["another", "the_newest"])
+async def test_a_pending_join_on_a_released_allocation_does_not_hide_the_port(stage, same):
+    await history.a_pending_join_that_holds_nothing(stage, same=same)
+
+
+@pytest.mark.parametrize("nil", [False, True], ids=["none_before", "one_before"])
+async def test_a_port_owing_two_removals_keeps_one_pending_join(stage, nil):
+    await history.one_pending_join_is_left(stage, nil=nil)
+
+
+@pytest.mark.parametrize("pinned", [False, True], ids=["retryable", "pinned"])
+async def test_a_pending_join_of_an_ended_reservation_owes_its_removal(stage, pinned):
+    await history.a_pending_join_of_an_ended_reservation(stage, pinned=pinned)
+
+
 def test_both_reasons_are_ones_the_retry_drives():
     assert history.REMOVAL == LANDED_JOIN_PENDING_REMOVAL
     assert is_retryable_failure(history.JOIN) and is_retryable_failure(history.REMOVAL)
+    assert history.migration.PINNED_PREFIXES == NON_RETRYABLE_REASON_PREFIXES
 
 
 async def test_the_counts_are_logged(stage, caplog):

@@ -11,23 +11,34 @@ never ended may have reached the switch. It ended at its `completed_at`, or, wit
 most 10 minutes after it was created. The port (switch, port, VLAN number) of the latest one
 of a reservation is taken up when
 
-- no successful `remove_from_vlan` of that port from that number, by any reservation, was
-  started after it ended; and
-- no membership row that is not `RELEASED`, of any reservation, names that number for the port.
+- no successful `remove_from_vlan` of that port from that number, by any reservation, a dry
+  run apart, was started after it ended; and
+- no membership row holds that number for the port: one that is not `RELEASED`, of any
+  reservation, whose allocation has the number, but for a pending join on an allocation that
+  is not `ACTIVE`, which the retry moves to another allocation (WIRE-RETRY-8).
 
 Upgrade, in one transaction:
 
 1. On PostgreSQL, `LOCK TABLE reservation_wiring_state, vlan_assignments, l2_port_assignments
    IN EXCLUSIVE MODE`, held to the commit, in the order the writers of the service take them:
    every write of the three waits, plain reads go on.
-2. For each port taken up, one row on the reservation's newest allocation of that number,
-   `FAILED`, attempts 0:
+2. Each pending join of an ended reservation on a stored allocation, one with a pinned reason
+   apart, owes its removal: intended `RELEASED` under `REMOVAL_REASON`, attempts 0, no claim,
+   as the terminal teardown leaves a started join (WIRE-L2-9).
+3. For each port taken up, one row, `FAILED`, attempts 0, on one of the reservation's
+   allocations of that number: one that reaches the switch (its `switch_device_ids` or
+   `defined_switch_ids` names it) before one that does not, then an `ACTIVE` one, then the
+   newest.
    - intended `ACTIVE` under `JOIN_REASON` when the reservation is live (its wiring state is
-     not frozen, or it has none) and the allocation is `ACTIVE`: the next retry asks the fork,
-     and joins the port or parks the row and removes it (WIRE-RETRY-6);
+     not frozen, or it has none) and the allocation is `ACTIVE` and reaches the switch: the
+     next retry asks the fork, and joins the port or parks the row and removes it
+     (WIRE-RETRY-6);
    - intended `RELEASED` under `REMOVAL_REASON` otherwise: the retry removes the port, and the
      number is not assigned to another reservation in reach until then (WIRE-VLAN-2).
-   A port whose reservation has no allocation of the number gets no row and is counted.
+   When a pending join of the port is on that allocation already, it becomes the row that owes
+   the removal, and a live reservation whose port has no other pending join gets one on no
+   allocation, which the retry resolves. A port whose reservation has no allocation of the
+   number gets no row and is counted.
 
 One line logs the counts, with the action `l2_rows_written_from_runs`.
 
@@ -76,6 +87,10 @@ REMOVAL_REASON = (
     "pending removal from its number"
 )
 
+# nats_consumer.NON_RETRYABLE_REASON_PREFIXES at this revision: no retry drives such a row.
+PINNED_PREFIXES = ("recorded hop unresolvable", "hop set is not a simple chain")
+NO_ALLOCATION = uuid.UUID(int=0)
+
 _rows = sa.table(
     "l2_port_assignments",
     sa.column("id", sa.Uuid()),
@@ -88,6 +103,7 @@ _rows = sa.table(
     sa.column("attempts", sa.Integer()),
     sa.column("last_error", sa.Text()),
     sa.column("created_at", sa.DateTime(timezone=True)),
+    sa.column("claimed_until", sa.DateTime(timezone=True)),
     schema=_schema,
 )
 _allocations = sa.table(
@@ -95,6 +111,8 @@ _allocations = sa.table(
     sa.column("id", sa.Uuid()),
     sa.column("reservation_id", sa.Uuid()),
     sa.column("vlan_id", sa.Integer()),
+    sa.column("switch_device_ids", sa.JSON()),
+    sa.column("defined_switch_ids", sa.JSON()),
     sa.column("status", sa.String(20)),
     sa.column("created_at", sa.DateTime(timezone=True)),
     schema=_schema,
@@ -157,12 +175,14 @@ def _joins(bind) -> dict[tuple, datetime]:
 
 
 def _removals(bind) -> dict[tuple, datetime]:
-    """(switch, port, number) to the start of its latest successful removal, by anyone."""
+    """(switch, port, number) to the start of its latest successful removal, by anyone. A dry
+    run removed nothing."""
     found = bind.execute(
         sa.select(_runs.c.device_id, _runs.c.port_a, _NUMBER, sa.func.max(_runs.c.created_at))
         .where(
             _runs.c.action == "remove_from_vlan",
             _runs.c.status == "SUCCESS",
+            _runs.c.input_params["dry_run"].as_boolean().is_not(True),
             _runs.c.port_a.is_not(None),
             _NUMBER.is_not(None),
         )
@@ -175,7 +195,7 @@ def ports_to_take_up(
     joins: dict[tuple, datetime], removals: dict[tuple, datetime], named: set[tuple]
 ) -> list[tuple]:
     """The (reservation, switch, port, number) of the module docstring's two conditions.
-    `named` is the (switch, port, number) of every membership row that is not RELEASED."""
+    `named` is the (switch, port, number) of every membership row that holds its number."""
     return sorted(
         (
             key
@@ -186,41 +206,110 @@ def ports_to_take_up(
     )
 
 
+def _owe(bind, *where) -> int:
+    """Turn the pending joins matching `where` into owed removals; how many there were."""
+    return bind.execute(
+        _rows.update()
+        .where(_rows.c.status == "FAILED", _rows.c.intended == "ACTIVE", *where)
+        .values(intended="RELEASED", attempts=0, last_error=REMOVAL_REASON, claimed_until=None)
+    ).rowcount
+
+
+def owe_joins_of_ended_reservations(bind) -> int:
+    """Step 2 of the module docstring."""
+    reason = sa.func.coalesce(_rows.c.last_error, "")
+    return _owe(
+        bind,
+        _rows.c.reservation_id.in_(
+            sa.select(_state.c.reservation_id).where(_state.c.frozen.is_(True))
+        ),
+        _rows.c.vlan_assignment_id.in_(sa.select(_allocations.c.id)),
+        *(sa.func.substr(reason, 1, len(prefix)) != prefix for prefix in PINNED_PREFIXES),
+    )
+
+
+def _named(bind) -> set[tuple]:
+    """The (switch, port, number) of every membership row that holds its number."""
+    moves = sa.and_(_rows.c.intended == "ACTIVE", _rows.c.status == "FAILED")
+    found = bind.execute(
+        sa.select(_rows.c.switch_device_id, _rows.c.port, _allocations.c.vlan_id)
+        .join(_allocations, _allocations.c.id == _rows.c.vlan_assignment_id)
+        .where(
+            _rows.c.status != "RELEASED",
+            sa.or_(_allocations.c.status == "ACTIVE", sa.not_(moves)),
+        )
+    )
+    return {(switch, port, str(number)) for switch, port, number in found}
+
+
+def _allocations_by_number(bind) -> dict[tuple, list]:
+    """(reservation, number) to its allocations as (id, status, switches), newest first."""
+    held: dict[tuple, list] = {}
+    for allocation, reservation, number, status, scope, defined in bind.execute(
+        sa.select(
+            _allocations.c.id,
+            _allocations.c.reservation_id,
+            _allocations.c.vlan_id,
+            _allocations.c.status,
+            _allocations.c.switch_device_ids,
+            _allocations.c.defined_switch_ids,
+        ).order_by(_allocations.c.created_at.desc(), _allocations.c.id.desc())
+    ):
+        switches = {str(switch) for switch in [*(scope or []), *(defined or [])]}
+        held.setdefault((reservation, str(number)), []).append((allocation, status, switches))
+    return held
+
+
+def _named_allocation(of_the_number: list, switch) -> tuple[uuid.UUID, bool]:
+    """The allocation a port's row names (step 3 of the module docstring), and whether a join
+    may be pending on it: it is `ACTIVE` and reaches the switch."""
+    allocation, status, switches = max(
+        of_the_number, key=lambda a: (str(switch) in a[2], a[1] == "ACTIVE")
+    )
+    return allocation, status == "ACTIVE" and str(switch) in switches
+
+
+def _pending_joins(bind) -> dict[tuple, dict]:
+    """(reservation, switch, port) to its pending joins, their row ids by allocation."""
+    pending: dict[tuple, dict] = {}
+    for row_id, allocation, *port in bind.execute(
+        sa.select(
+            _rows.c.id,
+            _rows.c.vlan_assignment_id,
+            _rows.c.reservation_id,
+            _rows.c.switch_device_id,
+            _rows.c.port,
+        ).where(_rows.c.status == "FAILED", _rows.c.intended == "ACTIVE")
+    ):
+        pending.setdefault(tuple(port), {})[allocation] = row_id
+    return pending
+
+
 def write_rows(bind) -> tuple[int, int, int]:
     """(rows to join, rows to remove, ports with no allocation of the number)."""
-    named = {
-        (switch, port, str(number))
-        for switch, port, number in bind.execute(
-            sa.select(_rows.c.switch_device_id, _rows.c.port, _allocations.c.vlan_id)
-            .join(_allocations, _allocations.c.id == _rows.c.vlan_assignment_id)
-            .where(_rows.c.status != "RELEASED")
-        )
-    }
-    ports = ports_to_take_up(_joins(bind), _removals(bind), named)
+    owed = owe_joins_of_ended_reservations(bind)
+    ports = ports_to_take_up(_joins(bind), _removals(bind), _named(bind))
     if not ports:
-        return 0, 0, 0
-    # Oldest first, so the newest allocation of a number is the one kept.
-    newest = {
-        (reservation, str(number)): (allocation, status)
-        for allocation, reservation, number, status in bind.execute(
-            sa.select(
-                _allocations.c.id,
-                _allocations.c.reservation_id,
-                _allocations.c.vlan_id,
-                _allocations.c.status,
-            ).order_by(_allocations.c.created_at, _allocations.c.id)
-        )
-    }
+        return 0, owed, 0
+    allocations, pending = _allocations_by_number(bind), _pending_joins(bind)
     ended = set(
         bind.execute(sa.select(_state.c.reservation_id).where(_state.c.frozen.is_(True))).scalars()
     )
     now, written, orphans = datetime.now(timezone.utc), [], 0
     for reservation, switch, port, number in ports:
-        if (reservation, number) not in newest:
+        of_the_number = allocations.get((reservation, number))
+        if not of_the_number:
             orphans += 1
             continue
-        allocation, status = newest[(reservation, number)]
-        joins = reservation not in ended and status == "ACTIVE"
+        allocation, joinable = _named_allocation(of_the_number, switch)
+        joins = joinable and reservation not in ended
+        waiting = pending.setdefault((reservation, switch, port), {})
+        if allocation in waiting:
+            owed += _owe(bind, _rows.c.id == waiting.pop(allocation))
+            if reservation in ended or waiting:
+                continue
+            allocation, joins = NO_ALLOCATION, True
+            waiting[allocation] = None
         written.append(
             {
                 "id": uuid.uuid4(),
@@ -238,7 +327,7 @@ def write_rows(bind) -> tuple[int, int, int]:
     if written:
         bind.execute(_rows.insert(), written)
     joining = sum(row["intended"] == "ACTIVE" for row in written)
-    return joining, len(written) - joining, orphans
+    return joining, owed + len(written) - joining, orphans
 
 
 def upgrade() -> None:

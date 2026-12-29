@@ -13,16 +13,17 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from app.models.execution_run import ExecutionRun
 from app.models.l2_port_assignment import L2PortAssignment
+from app.models.vlan_assignment import VlanAssignment
 from app.services import l2_join_start
 from sqlalchemy import select
 
 from tests._held_allocation_stage import P1
 from tests._migration_module import load_migration
-from tests._started_join_stage import JoinStage
+from tests._started_join_stage import PINNED, JoinStage
 
 migration = load_migration("0036_joins_of_the_run_history_have_rows")
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
-WIRING = uuid.UUID(int=0)
+WIRING = NO_ALLOCATION = uuid.UUID(int=0)
 
 
 async def _no_row_first(*_args, claims, row_id=None, **_kwargs):
@@ -92,6 +93,23 @@ TAKEN_UP = {
         [("add_to_vlan", {}), ("remove_from_vlan", {"at": 5, "user_id": uuid.uuid4()})],
         False,
     ),
+    "removed_in_a_dry_run_since": (
+        [
+            ("add_to_vlan", {}),
+            (
+                "remove_from_vlan",
+                {
+                    "at": 5,
+                    "user_id": uuid.uuid4(),
+                    "input_params": {
+                        "dry_run": True,
+                        "method_kwargs": {"port": P1, "vlan_id": 300},
+                    },
+                },
+            ),
+        ],
+        True,
+    ),
     "removed_through_another_reservation": (
         [("add_to_vlan", {}), ("remove_from_vlan", {"at": 5, "res": str(uuid.uuid4())})],
         False,
@@ -146,10 +164,20 @@ async def a_port_a_row_names_is_left(stage: RunHistoryStage) -> None:
     assert await stage.written() == before
 
 
+async def _change(stage: RunHistoryStage, allocation: uuid.UUID, **values) -> None:
+    async with stage.sessions() as s:
+        row = await s.get(VlanAssignment, allocation)
+        for name, value in values.items():
+            setattr(row, name, value)
+        await s.commit()
+
+
 async def the_direction(stage: RunHistoryStage, *, ended: bool, released: bool) -> None:
     """The newest allocation of the number is the one named; one port has none."""
     await stage.seed_n1()
     newest = await stage.allocation(stage.vlan, "RELEASED" if released else "ACTIVE", apart=True)
+    if released:
+        await _change(stage, stage.n1, status="RELEASED")
     await stage.run_row("add_to_vlan")
     await stage.run_row("add_to_vlan", port="0/1/9", vlan=77)
     if ended:
@@ -189,3 +217,105 @@ async def the_retry_finishes_the_rows(stage: RunHistoryStage, *, ended: bool) ->
     assert [r[:3] for r in await stage.written()] == [(P1, "ACTIVE", stage.n1)]
     await stage.step("a save without the port", stage.save())
     assert stage.members == set()
+
+
+ELSEWHERE = {"switch_device_ids": [str(uuid.uuid4())], "defined_switch_ids": []}
+# case: (N1, the older allocation of the number; the younger one; which of the two is named)
+NAMED = {
+    "the_older_reaches": ({}, ELSEWHERE, "older"),
+    "the_older_was_defined_there": (
+        {"switch_device_ids": ELSEWHERE["switch_device_ids"]},
+        ELSEWHERE,
+        "older",
+    ),
+    "both_reach": ({}, {}, "younger"),
+    "both_reach_and_the_younger_is_released": ({}, {"status": "RELEASED"}, "older"),
+    "the_younger_is_active_and_the_older_reaches": ({"status": "RELEASED"}, ELSEWHERE, "older"),
+    "none_reaches": (ELSEWHERE, ELSEWHERE, "younger"),
+}
+
+
+async def the_allocation_named(stage: RunHistoryStage, case: str) -> None:
+    """A join is pending only on an ACTIVE allocation that reaches P1's switch; otherwise the
+    port's removal is owed."""
+    older, younger, expected = NAMED[case]
+    await stage.seed_n1()
+    ids = {"older": stage.n1, "younger": await stage.allocation(stage.vlan, apart=True)}
+    await _change(stage, ids["older"], **older)
+    await _change(stage, ids["younger"], **younger)
+    await stage.run_row("add_to_vlan")
+    await stage.migrate()
+    joins = case not in ("the_younger_is_active_and_the_older_reaches", "none_reaches")
+    assert await stage.written() == [
+        (P1, "ACTIVE" if joins else "RELEASED", ids[expected], JOIN if joins else REMOVAL)
+    ]
+
+
+async def a_pending_join_that_holds_nothing(stage: RunHistoryStage, *, same: bool) -> None:
+    """P1's pending join is on a RELEASED allocation of the number, where a retry left it when
+    it joined the port on another one, N1. `same`: N1 is RELEASED too, and older."""
+    await stage.seed_n1()
+    gone = await stage.allocation(stage.vlan, "RELEASED")
+    if same:
+        await _change(stage, stage.n1, status="RELEASED")
+    await stage.seed_row(P1, status="FAILED", vlan_assignment_id=gone, last_error="boom")
+    await stage.run_row("add_to_vlan")
+    await stage.migrate()
+    pending = (P1, "ACTIVE", NO_ALLOCATION if same else stage.n1, JOIN)
+    old = (P1, "RELEASED", gone, REMOVAL) if same else (P1, "ACTIVE", gone, "boom")
+    assert sorted(await stage.written(), key=str) == sorted([pending, old], key=str)
+    before = await stage.written()
+    await stage.migrate()
+    assert len(await stage.written()) == len(before), "a second upgrade adds nothing"
+    stage.members.add((stage.s1, P1, stage.vlan))
+    for _ in range(3):
+        await stage.tick()
+    assert stage.members == set()
+    await stage.save()
+    assert await stage.active_numbers() == []
+
+
+async def one_pending_join_is_left(stage: RunHistoryStage, *, nil: bool) -> None:
+    """P1 was joined in two numbers, and a pending join is on a RELEASED allocation of each:
+    both owe their removal, and one join on no allocation is left. `nil`: there was one."""
+    await stage.seed_n1()
+    await _change(stage, stage.n1, status="RELEASED")
+    other = await stage.allocation(77, "RELEASED")
+    for allocation, vlan in ((stage.n1, stage.vlan), (other, 77)):
+        await stage.seed_row(P1, status="FAILED", vlan_assignment_id=allocation)
+        await stage.run_row("add_to_vlan", vlan=vlan)
+    if nil:
+        await stage.seed_row(
+            P1, status="FAILED", vlan_assignment_id=NO_ALLOCATION, last_error="boom"
+        )
+    await stage.migrate()
+    assert sorted(await stage.written(), key=str) == sorted(
+        [
+            (P1, "RELEASED", stage.n1, REMOVAL),
+            (P1, "RELEASED", other, REMOVAL),
+            (P1, "ACTIVE", NO_ALLOCATION, "boom" if nil else JOIN),
+        ],
+        key=str,
+    )
+
+
+async def a_pending_join_of_an_ended_reservation(stage: RunHistoryStage, *, pinned: bool) -> None:
+    """It owes its removal after the upgrade, and the retry frees the number; one with a pinned
+    reason is left as it is."""
+    await stage.seed_n1()
+    reason = PINNED if pinned else "boom"
+    await stage.seed_row(
+        P1,
+        status="FAILED",
+        attempts=12,
+        last_error=reason,
+        claimed_until=datetime.now(timezone.utc),
+    )
+    stage.members.add((stage.s1, P1, stage.vlan))
+    await stage.freeze()
+    await stage.migrate()
+    left = ("ACTIVE", reason) if pinned else ("RELEASED", REMOVAL)
+    assert await stage.written() == [(P1, left[0], stage.n1, left[1])]
+    await stage.tick()
+    assert (stage.members == set()) is not pinned
+    assert (await stage.active_numbers() == []) is not pinned

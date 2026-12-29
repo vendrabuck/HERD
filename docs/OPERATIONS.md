@@ -234,8 +234,9 @@ After it, read one line of the execution log, action `l2_rows_written_from_runs`
 
 - `to_join`: rows of live reservations. The first retry ticks ask the topology of the
   reservation and join the port, or remove it when the topology no longer has it.
-- `to_remove`: rows that owe one removal. The retry ticks drive it. A port that was out of the
-  VLAN already costs one call, which changes nothing.
+- `to_remove`: rows that owe one removal, among them the joins of ended reservations that were
+  still pending. The retry ticks drive it. A port that was out of the VLAN already costs one
+  call, which changes nothing.
 - `without_allocation`: ports the migration writes no row for, because the reservation has no
   allocation of that number.
 
