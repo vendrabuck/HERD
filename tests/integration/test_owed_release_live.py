@@ -8,19 +8,20 @@ left RESERVED, which no debt names. Self-seeded; inventory is started again what
 """
 
 import asyncio
-import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
-from .conftest import REPO_ROOT, _psql
+from .conftest import _psql
 from .test_outbox_durability import _compose
 
 pytestmark = pytest.mark.asyncio
 
-RUNBOOK_HEADING = "### Devices left RESERVED with no reservation\n"
+# The runbook's query; tests/unit/test_housekeeping_queries.py holds the two alike.
+QUERY = Path(__file__).with_name("devices_left_reserved.sql")
 
 
 def _sql(statement: str) -> str:
@@ -101,12 +102,8 @@ async def test_a_release_during_an_inventory_outage_is_made_once_it_is_over(
 async def test_the_runbooks_query_lists_a_reserved_device_nothing_holds(
     admin_client, fresh_devices
 ):
-    _before, section = (REPO_ROOT / "docs/OPERATIONS.md").read_text().split(RUNBOOK_HEADING)
-    step = re.split(r"^#{2,3} ", section, flags=re.M)[0]
-    [query] = re.findall(r"^```sql\n(.*?)^```$", step, re.M | re.S)
-
     def listed() -> set[str]:
-        return {line.split("|")[0] for line in _sql(query).splitlines()}
+        return {line.split("|")[0] for line in _sql(QUERY.read_text()).splitlines()}
 
     left, held = [d["id"] for d in await fresh_devices(2)]
     booked = await _book(admin_client, held)

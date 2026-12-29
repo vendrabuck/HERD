@@ -1127,11 +1127,11 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
     try after 30 seconds. What it did not reach comes first on the next tick.
   - The bound, once inventory answers again and takes the device, for a debt with S refused
     ones and U unanswered ones ahead of it: it is tried no later than tick
-    U + ceil((S + 1) / 20), as long as the tries of a tick take under 30 seconds. With
-    nothing else failing that is the first tick, so within one
-    `EXPIRATION_INTERVAL_SECONDS` (60 by default) and the time the tick before takes. A try
-    takes about 15 milliseconds, so that holds for some 2,000 devices at once; every 2,000
-    more add a tick.
+    U + ceil((S + 1) / 20), as long as no new debt goes before it and the tries of a tick
+    take under 30 seconds. With nothing else failing that is the first tick, so within one
+    `EXPIRATION_INTERVAL_SECONDS` (60 by default) and the time the tick before takes. Every
+    service on one host carries out some 50 tries a second, so that holds for about 1,400
+    devices at once; every 1,400 more add a tick.
   - A debt ends unsettled after 1,440 of these tries that inventory answered with an error:
     no less than a day at the default interval. It is deleted and logged at ERROR as
     `owed_release_given_up` with `reservation_id` and `device_id`; the device is then found
