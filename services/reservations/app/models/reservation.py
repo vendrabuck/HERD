@@ -11,6 +11,7 @@ from sqlalchemy import (
     Enum,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     Uuid,
@@ -214,6 +215,12 @@ class Reservation(Base):
     pending_fork_prune_attempted_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # Goes up with every change of the device set, in its transaction, so that a number
+    # names one set (RES-FORK-28, migration 0027). Raised by add_devices and replace_devices,
+    # the only writers of the set.
+    device_set_number: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     # The holder's declaration that the reservation is running a long unattended test
     # (issue #1943, migration 0022). Both NULL means not declared. Written only by
     # _write_long_running (the holder's PUT and DELETE /{id}/long-running), one
@@ -277,14 +284,20 @@ class Reservation(Base):
 
     def add_devices(self, device_ids: Iterable[uuid.UUID], names: Mapping[uuid.UUID, str]) -> None:
         """Add each device the reservation does not hold yet, with its name from
-        `names`; a device `names` lacks joins with no name (RES-CREATE-24)."""
+        `names`; a device `names` lacks joins with no name (RES-CREATE-24). Raises the
+        set's number when a device joins (RES-FORK-28)."""
         held = {member.device_id for member in self.devices}
-        for device_id in device_ids:
-            if device_id not in held:
-                held.add(device_id)
-                self.devices.append(
-                    ReservationDevice(device_id=device_id, device_name=names.get(device_id))
-                )
+        joining = [d for d in dict.fromkeys(device_ids) if d not in held]
+        if joining:
+            self._raise_device_set_number()
+        for device_id in joining:
+            self.devices.append(
+                ReservationDevice(device_id=device_id, device_name=names.get(device_id))
+            )
+
+    def _raise_device_set_number(self) -> None:
+        # None on a row that is not stored yet: the column's default comes with the insert.
+        self.device_set_number = (self.device_set_number or 0) + 1
 
     def replace_devices(
         self,
@@ -296,9 +309,13 @@ class Reservation(Base):
         """Make `device_ids` the reservation's device set. A device that stays keeps
         its membership row, so the name it joined with; only one that has none takes
         the name in `names`, and only when `name_kept` (RES-CREATE-24). A device that
-        leaves takes its row, and its name, with it."""
+        leaves takes its row, and its name, with it. Raises the set's number when a device
+        leaves, and once more when one joins (RES-FORK-28)."""
         wanted = list(device_ids)
-        for member in [m for m in self.devices if m.device_id not in wanted]:
+        leaving = [m for m in self.devices if m.device_id not in wanted]
+        if leaving:
+            self._raise_device_set_number()
+        for member in leaving:
             self.devices.remove(member)
         if name_kept:
             for member in self.devices:
