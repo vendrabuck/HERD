@@ -283,6 +283,43 @@ async def test_a_save_without_the_port_settles_the_refused_join_undriven(stage):
     assert await stage.live_rows() == {} and stage.membership_calls == []
 
 
+@pytest.mark.parametrize("tick", ["joined", "is_joining", "failed"])
+async def test_a_save_without_the_port_is_applied_again_when_a_tick_joins_it_meanwhile(stage, tick):
+    """The tick read the fork before that save, and starts the join after the save read the
+    row. The stamped save leaves the port in no number."""
+    port = (stage.s1, P1)
+    row = await stage.failed_row(stage.a, *port, "ACTIVE", last_error=REASON)
+    real, ran = nats_consumer._vlan_ids_for, []
+
+    async def _joined_after_the_saves_read(*args):
+        if not ran:
+            ran.append(True)
+            stage.refuse = {(stage.s1, "add_to_vlan")} if tick == "failed" else set()
+            await stage.tick(port)
+            stage.refuse = set()
+            if tick == "is_joining":
+                claimed = datetime.now(timezone.utc) + timedelta(minutes=5)
+                started = {"last_error": JOIN_STARTED, "claimed_until": claimed}
+                async with stage.sessions() as s:
+                    held = update(L2PortAssignment).where(L2PortAssignment.id == row)
+                    await s.execute(held.values(status="FAILED", **started))
+                    await s.commit()
+        return await real(*args)
+
+    with patch.object(nats_consumer, "_vlan_ids_for", _joined_after_the_saves_read):
+        assert await stage.event() == "nak"
+    assert await stage.stamped() is None and (await stage.written(row))[1] == "ACTIVE"
+    if tick == "is_joining":
+        assert await stage.event(delivery=2) == "nak"  # still the holder's
+        async with stage.sessions() as s:
+            held = update(L2PortAssignment).where(L2PortAssignment.id == row)
+            await s.execute(held.values(claimed_until=None))
+            await s.commit()
+    assert await stage.event(delivery=3) == "ack"
+    assert await stage.live_rows() == {} and await numbers_kept(stage) == set()
+    assert stage.membership_calls[-1][:3] == ("remove_from_vlan", *port)
+
+
 async def test_at_the_attempts_cap_no_tick_drives_it_and_a_save_does(stage, monkeypatch):
     monkeypatch.setattr(settings, "wiring_retry_max_attempts", 2)
     port = (stage.s1, P1)

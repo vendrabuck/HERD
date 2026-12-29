@@ -4631,16 +4631,20 @@ async def _settle_pending_joins_beside_active_rows(reservation_id: str, get_db_s
                     await settle_pending_join_beside_an_active_row(db, row_id)
 
 
-async def _release_stale_join_without_number(row: L2PortAssignment, get_db_session) -> None:
+async def _release_stale_join_without_number(
+    row: L2PortAssignment, get_db_session, holds: "ParkHolds"
+) -> None:
     """Settle a pending join the save does not want, on its nil or dangling allocation: it is
     released with no driver call, since there is no number to remove and no switch was asked
-    for the port."""
+    for the port. A retry that read an older fork may have started or finished the join since
+    this pass read the row; then the port has a number, nothing is released, and the save is
+    applied again (`ParkHolds.opposed`), as for a stale join on an allocation."""
     from app.services.l2_membership_service import release_l2_membership
 
     async with get_db_session() as db:
         # Issue #1413: only the row this pass read, on its nil or dangling
         # allocation, never one moved since.
-        await release_l2_membership(
+        released = await release_l2_membership(
             db,
             row.reservation_id,
             row.switch_device_id,
@@ -4648,6 +4652,13 @@ async def _release_stale_join_without_number(row: L2PortAssignment, get_db_sessi
             expected_vlan_assignment_id=row.vlan_assignment_id,
             removal_driven=False,
         )
+        if released is None:
+            now = await db.get(L2PortAssignment, row.id, populate_existing=True)
+            if now is not None and now.status != "RELEASED" and now.intended == "ACTIVE":
+                holds.opposed.add(
+                    (str(now.switch_device_id), now.port, str(now.vlan_assignment_id))
+                )
+            return
     logger.warning(
         "Stale L2 build for reservation %s switch %s port %s has no resolvable "
         "VLAN allocation (%s); released directly with no driver call (issue #491)",
@@ -4825,7 +4836,7 @@ async def _reconcile_l2_memberships(
     for row in stale_rows:
         va_id = row.vlan_assignment_id
         if va_id is None or va_id == _nil or va_id not in vlan_by_alloc:
-            await _release_stale_join_without_number(row, get_db_session)
+            await _release_stale_join_without_number(row, get_db_session, holds)
             continue
         stale_by_id[row.id] = (row, vlan_by_alloc[va_id])
         l2_parks.plan((str(row.switch_device_id), row.port, str(va_id)), row.id)
