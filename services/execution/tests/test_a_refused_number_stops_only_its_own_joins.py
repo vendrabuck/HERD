@@ -594,8 +594,9 @@ async def test_the_port_s_other_pending_join_out_of_reach_is_parked_when_the_fir
 
 
 @pytest.mark.parametrize("released", [False, True])
-async def test_a_tick_leaves_an_unwanted_join_another_pass_holds(stage, released):
-    """The hold came after the tick read the row, and changed nothing else on it."""
+async def test_a_tick_leaves_an_unwanted_join_another_pass_holds(stage, released, caplog):
+    """The hold came after the tick read the row, and changed nothing else on it. The tick
+    does not log it as released."""
     va = await released_allocation(stage, stage.s1) if released else NIL
     row = await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE", va)
     real = nats_consumer._derive_l2_memberships
@@ -612,6 +613,7 @@ async def test_a_tick_leaves_an_unwanted_join_another_pass_holds(stage, released
         await stage.tick()
     assert (await stage.written(row))[:2] == ("FAILED", "ACTIVE")
     assert (await stage.get(row)).claimed_until is not None
+    assert "released directly with no driver call" not in caplog.text
 
 
 async def test_a_released_row_is_not_as_read_with_no_reason_to_tell_it_by(stage):
