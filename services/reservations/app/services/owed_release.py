@@ -34,6 +34,14 @@ class Debt:
     owed_at: datetime
 
 
+@dataclass(frozen=True)
+class GivenUp:
+    """A debt that ended unsettled. `device_name` is the newest name any reservation has
+    stored for the device (RES-CREATE-24), None when none has one."""
+
+    device_name: str | None
+
+
 async def owe(
     db: AsyncSession, reservation_id: uuid.UUID, device_ids: Iterable[uuid.UUID] | None = None
 ) -> None:
@@ -144,20 +152,35 @@ async def take_next(db: AsyncSession, tick: datetime) -> Debt | None:
     return None if row is None else Debt(row.reservation_id, row.device_id, row.owed_at)
 
 
-async def count_refusal(db: AsyncSession, debt: Debt) -> bool:
-    """Count one try of `debt` that inventory answered with an error, and commit. True when
-    that was the last one (`MAX_REFUSALS`) and the debt is deleted."""
-    refusals = (
+async def count_refusal(db: AsyncSession, debt: Debt) -> GivenUp | None:
+    """Count one try of `debt` that inventory answered with an error, and commit. When that
+    was the last one (`MAX_REFUSALS`) the debt is deleted and the answer says so; None while
+    it stays, or when it is no longer owed.
+
+    The name comes with the count, in one statement: a call of its own could fail after the
+    debt is gone, and the line about it would be lost.
+    """
+    newest_name = (
+        select(ReservationDevice.device_name)
+        .where(
+            ReservationDevice.device_id == debt.device_id,
+            ReservationDevice.device_name.is_not(None),
+        )
+        .order_by(ReservationDevice.added_at.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    row = (
         await db.execute(
             update(OwedRelease)
             .where(_is_one_of([debt]))
             .values(refusals=OwedRelease.refusals + 1)
-            .returning(OwedRelease.refusals)
+            .returning(OwedRelease.refusals, newest_name)
             .execution_options(synchronize_session=False)
         )
-    ).scalar_one_or_none()
-    given_up = refusals is not None and refusals >= MAX_REFUSALS
-    if given_up:
+    ).one_or_none()
+    given_up = None if row is None or row[0] < MAX_REFUSALS else GivenUp(device_name=row[1])
+    if given_up is not None:
         await settle(db, [debt])
     await db.commit()
     return given_up

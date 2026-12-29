@@ -25,6 +25,11 @@ class Inventory:
     runs (awaited) before each status batch is judged. A batch that lists a device in
     `refused` answers 503 and writes nothing, and one that lists a device in `silent` gets
     no answer, whatever the mode. `down` takes the whole service away, its reads included.
+    `unread` lists devices whose internal read gives no answer ("no answer") or one that
+    cannot be used ("error"). `before_read` runs before each internal read is judged, and
+    `on_read` (awaited) after it, before the caller has its answer. `calls` has every status
+    batch as (ids, status) and `conditions` the `only_from` of each, which is applied as
+    inventory does.
     """
 
     def __init__(self, router, devices: dict[uuid.UUID, dict]):
@@ -35,7 +40,11 @@ class Inventory:
         self.silent: set[uuid.UUID] = set()
         self.down = False
         self.on_call = None
+        self.before_read = None
+        self.on_read = None
+        self.unread: dict[uuid.UUID, str] = {}
         self.calls: list[tuple[list[str], str]] = []
+        self.conditions: list[str | None] = []
         router.post(f"{INV}/devices/batch").mock(side_effect=self._read_batch)
         router.get(url__regex=rf"^{INV}/devices/[^/]+/internal$").mock(side_effect=self._read)
         self.route = router.post(STATUS_URL).mock(side_effect=self._status_batch)
@@ -65,18 +74,29 @@ class Inventory:
         items = [self.devices[uuid.UUID(i)] for i in ids if uuid.UUID(i) in self.devices]
         return httpx.Response(200, json={"items": items})
 
-    def _read(self, request):
+    async def _read(self, request):
         self._reached(request)
         device_id = uuid.UUID(request.url.path.split("/")[-2])
+        if self.unread.get(device_id) == "no answer":
+            raise httpx.ReadTimeout("no answer", request=request)
+        if self.unread.get(device_id) == "error":
+            return httpx.Response(500, json={"detail": "Internal Server Error"})
+        if self.before_read is not None:
+            self.before_read()
         if device_id not in self.devices:
             return httpx.Response(404, json={"detail": "Device not found"})
-        return httpx.Response(200, json=self.devices[device_id])
+        answer = httpx.Response(200, json=self.devices[device_id])
+        if self.on_read is not None:
+            await self.on_read()
+        return answer
 
     async def _status_batch(self, request):
         self._reached(request)
         body = json.loads(request.content)
         ids = [uuid.UUID(i) for i in body["device_ids"]]
         self.calls.append(([str(i) for i in ids], body["status"]))
+        only_from = body.get("only_from")
+        self.conditions.append(only_from)
         if self.on_call is not None:
             await self.on_call()
         mode = self.modes.pop(0) if self.modes else self.mode
@@ -96,12 +116,12 @@ class Inventory:
                 404, json={"detail": {"error": "devices_not_found", "device_ids": missing}}
             )
         for i in ids:
-            self.devices[i]["status"] = body["status"]
+            if only_from in (None, self.status(i)):
+                self.devices[i]["status"] = body["status"]
         if mode == "lost":
             raise httpx.ReadTimeout("answer lost", request=request)
-        return httpx.Response(
-            200, json={"status": body["status"], "device_ids": sorted(map(str, set(ids)))}
-        )
+        now = sorted({str(i) for i in ids if self.status(i) == body["status"]})
+        return httpx.Response(200, json={"status": body["status"], "device_ids": now})
 
 
 def device_record(device_id: uuid.UUID, *, status="AVAILABLE", exclusive=True, topology="PHYSICAL"):

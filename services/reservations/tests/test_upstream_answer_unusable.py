@@ -42,6 +42,7 @@ from app.config import settings
 from app.database import Base, engine, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
+from app.models.owed_release import OwedRelease
 from app.models.reservation import (
     Reservation,
     ReservationDynamicRequest,
@@ -467,7 +468,7 @@ BAD_DEVICE_RECORDS = {
 
 
 def _release_network(network, body: bytes):
-    """Inventory answers `body` for the device read and accepts the status write;
+    """Inventory answers `body` for the device read and would take a status write;
     cabling accepts the archive. Returns (status route, archive route)."""
     network.get(f"{INV}/devices/{DEVICE}/internal").mock(return_value=answer(200, body))
     status = network.post(f"{INV}/devices/status/batch").mock(
@@ -479,24 +480,29 @@ def _release_network(network, body: bytes):
     return status, archive
 
 
-def _assert_released_and_archived(status, archive, reservation_id) -> None:
-    assert status.call_count == 1
-    assert json.loads(status.calls.last.request.content) == {
-        "device_ids": [str(DEVICE)],
-        "status": "AVAILABLE",
-    }
+async def _owed() -> set[tuple[uuid.UUID, uuid.UUID]]:
+    async with Session() as s:
+        rows = await s.execute(select(OwedRelease.reservation_id, OwedRelease.device_id))
+        return {tuple(row) for row in rows}
+
+
+async def _assert_owed_and_archived(status, archive, reservation_id) -> None:
+    """No status is written for a device that cannot be read, and its release stays owed
+    (RES-HOLD-13)."""
+    assert status.call_count == 0
+    assert await _owed() == {(reservation_id, DEVICE)}
     assert archive.call_count == 1
     assert str(archive.calls.last.request.url) == (f"{CAB}/internal/forks/{reservation_id}/archive")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("body", BAD_DEVICE_RECORDS.values(), ids=BAD_DEVICE_RECORDS.keys())
-async def test_cancel_releases_the_device_and_archives_the_fork_for_a_record_it_cannot_use(
+async def test_cancel_owes_the_release_and_archives_the_fork_for_a_record_it_cannot_use(
     network, caplog, body
 ):
     """The worst case of #1577: a cancel whose device read answered a list, a string,
     or null answered 500 after CANCELLED committed, with nothing released and the fork
-    not archived. The device is now treated as exclusive (RES-HOLD-5)."""
+    not archived. The release now stays owed (RES-HOLD-5)."""
     rid = await _insert(ReservationStatus.ACTIVE, topology_id=TOPOLOGY)
     status, archive = _release_network(network, body)
     caplog.set_level(logging.DEBUG)
@@ -504,13 +510,13 @@ async def test_cancel_releases_the_device_and_archives_the_fork_for_a_record_it_
         resp = await ac.delete(f"/{rid}")
     assert resp.status_code == 204
     assert await _status_of(rid) == ReservationStatus.CANCELLED
-    _assert_released_and_archived(status, archive, rid)
+    await _assert_owed_and_archived(status, archive, rid)
     assert_nothing_leaked(resp.text, caplog.text)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("body", BAD_DEVICE_RECORDS.values(), ids=BAD_DEVICE_RECORDS.keys())
-async def test_release_releases_the_device_and_archives_the_fork_for_a_record_it_cannot_use(
+async def test_release_owes_the_release_and_archives_the_fork_for_a_record_it_cannot_use(
     network, caplog, body
 ):
     rid = await _insert(ReservationStatus.ACTIVE, topology_id=TOPOLOGY)
@@ -520,13 +526,13 @@ async def test_release_releases_the_device_and_archives_the_fork_for_a_record_it
         resp = await ac.put(f"/{rid}/release")
     assert resp.status_code == 200
     assert resp.json()["status"] == "COMPLETED"
-    _assert_released_and_archived(status, archive, rid)
+    await _assert_owed_and_archived(status, archive, rid)
     assert_nothing_leaked(resp.text, caplog.text)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("body", BAD_DEVICE_RECORDS.values(), ids=BAD_DEVICE_RECORDS.keys())
-async def test_a_failed_provision_result_releases_the_device_for_a_record_it_cannot_use(
+async def test_a_failed_provision_result_owes_the_release_for_a_record_it_cannot_use(
     network, caplog, body
 ):
     rid = await _insert(ReservationStatus.PENDING_PROVISION, topology_id=TOPOLOGY)
@@ -543,7 +549,7 @@ async def test_a_failed_provision_result_releases_the_device_for_a_record_it_can
         )
     assert resp.status_code == 200, resp.text
     assert resp.json()["status"] == "FAILED"
-    _assert_released_and_archived(status, archive, rid)
+    await _assert_owed_and_archived(status, archive, rid)
     assert_nothing_leaked(resp.text, caplog.text)
 
 
@@ -552,14 +558,14 @@ async def test_a_failed_provision_result_releases_the_device_for_a_record_it_can
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("body", BAD_DEVICE_RECORDS.values(), ids=BAD_DEVICE_RECORDS.keys())
-async def test_the_expiration_cycle_completes_releases_and_activates_through_a_record_it_cannot_use(
+async def test_the_expiration_cycle_completes_and_activates_through_a_record_it_cannot_use(
     network, caplog, body
 ):
     """Two ACTIVE rows past their end and one PENDING row due now, each on its own
     device, every device read answering `body`. Before #1577 a list or null raised
     AttributeError out of the cycle after the completions committed: no release, no
-    archive, and the due row never activated. Now each completed row's device is
-    released and its fork archived (RES-HOLD-9), and the due row activates with its
+    archive, and the due row never activated. Now each completed row's release stays
+    owed and its fork is archived (RES-HOLD-9), and the due row activates with its
     device reserved (treated as exclusive)."""
     devices = [uuid.uuid4() for _ in range(3)]
     ended = []
@@ -607,11 +613,8 @@ async def test_the_expiration_cycle_completes_releases_and_activates_through_a_r
         sent = json.loads(call.request.content)
         (device,) = sent["device_ids"]
         writes[device] = sent["status"]
-    assert writes == {
-        str(devices[0]): "AVAILABLE",
-        str(devices[1]): "AVAILABLE",
-        str(devices[2]): "RESERVED",
-    }
+    assert writes == {str(devices[2]): "RESERVED"}
+    assert await _owed() == set(zip(ended, devices))
     archived = {str(call.request.url) for call in archive.calls}
     assert archived == {f"{CAB}/internal/forks/{rid}/archive" for rid in ended}
     assert_nothing_leaked(caplog.text)
