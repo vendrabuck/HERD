@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
@@ -333,8 +333,8 @@ describe("AIApplyConfirmModal cancel (CFG-UI-6, issue #1812)", () => {
 
   it.each([
     ["is out", "Loading..."],
-    ["failed", "Waiting for dry-run to complete..."],
-  ])("while no read of the job has answered with it (the first %s), Cancel dry-run is enabled: an unread job counts as pending", async (label, shown) => {
+    ["failed", "Its status is not known."],
+  ])("while no read of the job has answered with it (the first %s), Cancel dry-run is enabled and Confirm is not", async (label, shown) => {
     holdReads();
     if (label === "failed") readAnswer = "server";
     renderModal();
@@ -342,6 +342,90 @@ describe("AIApplyConfirmModal cancel (CFG-UI-6, issue #1812)", () => {
     if (label === "failed") releaseReads();
     expect(await screen.findByText(shown)).toBeInTheDocument();
     expect(cancelButton()).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Confirm and apply" })).toBeDisabled();
+    expect(screen.queryByText(/Waiting for dry-run|No run yet/)).not.toBeInTheDocument();
+  });
+
+  it("a job that cannot be read says so through every poll, without a blink, until a poll reads it", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      readAnswer = "server";
+      renderModal();
+      const strip = await screen.findByRole("alert");
+      expect(strip).toHaveTextContent("Could not load the dry-run job. inventory is restarting");
+      const said: (string | null)[] = [];
+      const watch = new MutationObserver(() => said.push(document.querySelector("[role=alert]")?.textContent ?? null));
+      watch.observe(document.body, { childList: true, subtree: true, characterData: true });
+      const before = gets;
+      await act(async () => void (await vi.advanceTimersByTimeAsync(7_000)));
+      expect(gets).toBeGreaterThanOrEqual(before + 3);
+      watch.disconnect();
+      expect(said).toEqual([]);
+      expect(screen.getByRole("alert")).toBe(strip);
+
+      readAnswer = "job";
+      await act(async () => void (await vi.advanceTimersByTimeAsync(2_100)));
+      expect(await screen.findByText("Waiting for dry-run to complete...")).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a poll that fails after a good one keeps the status read and says it is not new", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      renderModal();
+      await screen.findByText("Waiting for dry-run to complete...");
+      readAnswer = "server";
+      await act(async () => void (await vi.advanceTimersByTimeAsync(2_100)));
+      expect(await screen.findByRole("status")).toHaveTextContent(
+        "Could not refresh the dry-run job. inventory is restarting",
+      );
+      expect(screen.getByText("Waiting for dry-run to complete...")).toBeInTheDocument();
+      expect(cancelButton()).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("another job's review starts as loading, never with the failure of the job before it", async () => {
+    let answerSecond: () => void = () => {};
+    server.use(
+      http.get("/api/inventory/apply-jobs/job-2", () => new Promise<Response>((resolve) => {
+        answerSecond = () => resolve(HttpResponse.json(job("pending")) as Response);
+      })),
+    );
+    readAnswer = "server";
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+    const review = (id: string) => (
+      <QueryClientProvider client={client}>
+        <AIApplyConfirmModal pendingApply={{ ...PENDING, job_id: id }} planText="plan" onClose={() => {}} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(review("job-1"));
+    await screen.findByRole("alert");
+    rerender(review("job-2"));
+    expect(await screen.findByText("Loading...")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await act(async () => answerSecond());
+    expect(await screen.findByText("Waiting for dry-run to complete...")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["not read", () => HttpResponse.json({ detail: "execution is restarting" }, { status: 503 }), "Could not load the captured commands."],
+    ["read and empty", () => HttpResponse.json([]), "No commands recorded."],
+  ])("with the commands %s, Confirm stays enabled and the review says which it is", async (_label, commands, said) => {
+    stored = "success";
+    server.use(
+      http.get(JOB_URL, () => HttpResponse.json({ ...job("success"), run_id: "run-1" })),
+      http.get("/api/execution/runs/run-1/commands", commands),
+    );
+    renderModal();
+    await waitFor(() => expect(document.body).toHaveTextContent(said));
+    const other = said.startsWith("No") ? "Could not load the captured" : "No commands recorded";
+    expect(document.body).not.toHaveTextContent(other);
+    expect(screen.getByRole("button", { name: "Confirm and apply" })).toBeEnabled();
   });
 
   it("a double click, its second click before the review has drawn the first as out, sends one cancel", async () => {
