@@ -1572,9 +1572,11 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_fetch_device_returns_payload`, `test_fetch_device_404_raises_404`, `test_fetch_device_other_error_raises_503`, `test_fetch_template_404_raises_404`, `test_fetch_template_other_error_raises_503`, `test_fetch_failure_detail_never_carries_foreign_text`); `services/execution/tests/test_peer_body_reads.py` (`test_the_on_demand_reads_answer_503_malformed`)
 - **CFG-EXEC-5.** Once the gate (CFG-GATE-4) passes, a call answers 201 with the run
   whatever its outcome; only a refused `configure` input (CFG-EXEC-10) changes the HTTP
-  status. \
+  status. A 503 of `POST /execute` is always answered before a run is written or a driver
+  called (CFG-EXEC-3, CFG-EXEC-4, CFG-EXEC-21), so it says that nothing was run, which the
+  AI commit builds on (AI-COMMIT-16 in `ai-features.md`); a 500 does not say so. \
   Enforced in: `services/execution/app/routers/executions.py` (`manual_execute`, `internal_execute`) \
-  Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_execute_success`, `test_execute_driver_failure`, `test_execute_driver_load_failure`, `test_execute_timeout`)
+  Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_execute_success`, `test_execute_driver_failure`, `test_execute_driver_load_failure`, `test_execute_timeout`); `services/execution/tests/test_execute_503_is_before_the_run.py` (`test_the_503s_of_the_modules_a_push_goes_through_are_the_ones_named_here`, `test_each_503_of_a_push_comes_before_the_run_is_written`)
 - **CFG-EXEC-6.** `POST /execute/internal` needs the internal token (500
   `Internal API token not configured` when execution has none, 403
   `Invalid internal token` when the header is missing or wrong), runs only `configure`
