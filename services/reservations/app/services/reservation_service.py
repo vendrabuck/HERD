@@ -600,6 +600,23 @@ def _shared_topology_type(devices: list[dict]) -> str | None:
     return next(iter(topology_types), None)
 
 
+def _refuse_unavailable_devices(devices: list[dict], exclusive_ids: set[str]) -> None:
+    """Refuse a "start now" booking of a device that is not free as it reads now: an
+    exclusive one must be AVAILABLE, any other AVAILABLE or RESERVED. The exclusive ones
+    are named first."""
+    bad_exclusive = [
+        d["name"] for d in devices if str(d["id"]) in exclusive_ids and d["status"] != "AVAILABLE"
+    ]
+    bad_non_exclusive = [
+        d["name"]
+        for d in devices
+        if str(d["id"]) not in exclusive_ids and d["status"] not in ("AVAILABLE", "RESERVED")
+    ]
+    unavailable = bad_exclusive + bad_non_exclusive
+    if unavailable:
+        raise ValueError(f"The following devices are not available: {', '.join(unavailable)}")
+
+
 class TopologyDeviceNotMember(ValueError):
     """Raised when topology_id's canvas names a device outside the reservation's
     device_ids (issue #701 phase 2, the early-refusal companion to the fork-save
@@ -3834,9 +3851,7 @@ async def create_reservation(
     if has_dynamic:
         await _validate_dynamic_requests(data.dynamic_requests, token)
 
-    # Partition devices into exclusive vs non-exclusive
     exclusive_ids = {str(d["id"]) for d in devices if d.get("exclusive", True)}
-    non_exclusive_ids = {str(d["id"]) for d in devices if not d.get("exclusive", True)}
 
     # A booking whose start_time is more than the start-grace ahead is scheduled,
     # not started: it is created PENDING and provisioned by the expiration task at
@@ -3853,19 +3868,7 @@ async def create_reservation(
     #    not by what the devices happen to be doing right now, so it can reserve a
     #    device that is busy now but free in the requested window.
     if not is_future:
-        bad_exclusive = [
-            d["name"]
-            for d in devices
-            if str(d["id"]) in exclusive_ids and d["status"] != "AVAILABLE"
-        ]
-        bad_non_exclusive = [
-            d["name"]
-            for d in devices
-            if str(d["id"]) in non_exclusive_ids and d["status"] not in ("AVAILABLE", "RESERVED")
-        ]
-        unavailable = bad_exclusive + bad_non_exclusive
-        if unavailable:
-            raise ValueError(f"The following devices are not available: {', '.join(unavailable)}")
+        _refuse_unavailable_devices(devices, exclusive_ids)
 
     # 4 and 5. Lock every requested device, then check time-window conflicts (only
     # for exclusive devices), through the one gate every booking writer passes. An
