@@ -95,9 +95,13 @@ async def test_which_ports_get_a_row(stage, case):
     await history.taken_up(stage, case)
 
 
-@pytest.mark.parametrize("since", [True, False], ids=["after_the_join", "before_it"])
-async def test_a_port_whose_row_an_admin_settled_is_out_of_the_number(stage, since):
-    await history.a_row_settled_by_hand(stage, since=since)
+@pytest.mark.parametrize(
+    ("since", "removed"),
+    [(True, False), (False, False), (False, True)],
+    ids=["after_the_join", "before_it", "before_it_and_removed_since"],
+)
+async def test_a_port_whose_row_an_admin_settled_is_out_of_the_number(stage, since, removed):
+    await history.a_row_settled_by_hand(stage, since=since, removed=removed)
 
 
 async def test_a_port_a_row_names_is_left_as_it_is(stage):
@@ -128,6 +132,10 @@ async def test_a_pending_join_on_a_released_allocation_does_not_hide_the_port(st
 @pytest.mark.parametrize("nil", [False, True], ids=["none_before", "one_before"])
 async def test_a_port_owing_two_removals_keeps_one_pending_join(stage, nil):
     await history.one_pending_join_is_left(stage, nil=nil)
+
+
+async def test_an_ended_reservation_gets_no_pending_join(stage):
+    await history.an_ended_reservation_gets_no_join(stage)
 
 
 @pytest.mark.parametrize("pinned", [False, True], ids=["retryable", "pinned"])

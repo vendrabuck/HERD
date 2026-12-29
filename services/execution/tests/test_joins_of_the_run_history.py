@@ -37,9 +37,13 @@ async def test_which_ports_get_a_row(stage, case):
     await history.taken_up(stage, case)
 
 
-@pytest.mark.parametrize("since", [True, False], ids=["after_the_join", "before_it"])
-async def test_a_port_whose_row_an_admin_settled_is_out_of_the_number(stage, since):
-    await history.a_row_settled_by_hand(stage, since=since)
+@pytest.mark.parametrize(
+    ("since", "removed"),
+    [(True, False), (False, False), (False, True)],
+    ids=["after_the_join", "before_it", "before_it_and_removed_since"],
+)
+async def test_a_port_whose_row_an_admin_settled_is_out_of_the_number(stage, since, removed):
+    await history.a_row_settled_by_hand(stage, since=since, removed=removed)
 
 
 async def test_a_port_a_row_names_is_left_as_it_is(stage):
@@ -72,6 +76,10 @@ async def test_a_port_owing_two_removals_keeps_one_pending_join(stage, nil):
     await history.one_pending_join_is_left(stage, nil=nil)
 
 
+async def test_an_ended_reservation_gets_no_pending_join(stage):
+    await history.an_ended_reservation_gets_no_join(stage)
+
+
 @pytest.mark.parametrize("pinned", [False, True], ids=["retryable", "pinned"])
 async def test_a_pending_join_of_an_ended_reservation_owes_its_removal(stage, pinned):
     await history.a_pending_join_of_an_ended_reservation(stage, pinned=pinned)
@@ -82,6 +90,17 @@ def test_both_reasons_are_ones_the_retry_drives():
     assert is_retryable_failure(history.JOIN) and is_retryable_failure(history.REMOVAL)
     assert history.migration.PINNED_PREFIXES == NON_RETRYABLE_REASON_PREFIXES
     assert history.migration.SETTLED_PREFIX == SETTLED_BY_HAND_PREFIX
+
+
+async def test_a_join_turned_into_a_removal_is_counted(stage, caplog):
+    """With no run in the history: the count is of the rows, not of the runs."""
+    await stage.seed_n1()
+    await stage.seed_row(history.P1, status="FAILED", last_error="boom")
+    await stage.freeze()
+    with caplog.at_level(logging.INFO):
+        await stage.migrate()
+    (line,) = [r for r in caplog.records if getattr(r, "action", "") == "l2_rows_written_from_runs"]
+    assert (line.to_join, line.to_remove, line.without_allocation) == (0, 1, 0)
 
 
 async def test_the_counts_are_logged(stage, caplog):

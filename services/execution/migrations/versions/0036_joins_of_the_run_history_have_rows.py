@@ -327,13 +327,12 @@ def write_rows(bind) -> tuple[int, int, int]:
             continue
         allocation, joinable = _named_allocation(of_the_number, switch)
         joins = joinable and reservation not in ended
-        waiting = pending.setdefault((reservation, switch, port), {})
+        waiting = pending.get((reservation, switch, port), {})
         if allocation in waiting:
             owed += _owe(bind, _rows.c.id == waiting.pop(allocation))
             if reservation in ended or waiting:
                 continue
             allocation, joins = NO_ALLOCATION, True
-            waiting[allocation] = None
         written.append(
             {
                 "id": uuid.uuid4(),
