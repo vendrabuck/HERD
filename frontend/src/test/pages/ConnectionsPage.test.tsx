@@ -341,6 +341,32 @@ describe("ConnectionsPage", () => {
       expect(screen.queryByRole("dialog", { name: "Create Connection", hidden: true })).toBe(null);
     });
 
+    it("a port to itself is refused in the picker's words and never sent; another port of the device is sent", async () => {
+      const sent: unknown[] = [];
+      const port = (id: string, name: string) => ({ id, name, device_id: "dev-a", template_id: "t", template_name: null, template_icon: null, field_data: {}, created_at: "", updated_at: "" });
+      server.use(
+        connectionsHandler([]),
+        http.get("/api/inventory/devices/dev-a/ports", () =>
+          HttpResponse.json([port("pa1", "eth1/1"), port("pa2", "eth1/2")]),
+        ),
+        http.post("/api/cabling/connections", async ({ request }) => {
+          sent.push(await request.json());
+          return HttpResponse.json(CONNECTION, { status: 201 });
+        }),
+      );
+      await openSingleForm();
+      for (let i = 0; i < 2; i++) fireEvent.click(await searchAndPickDevice(0, "sp", "spine-1"));
+      await waitFor(() => expect(portBSelect().querySelectorAll("option")).toHaveLength(3));
+      fireEvent.change(portASelect(), { target: { value: "eth1/1" } });
+      fireEvent.change(portBSelect(), { target: { value: "eth1/1" } });
+      fireEvent.click(screen.getByRole("button", { name: "Create" }));
+      expect(toastError).toHaveBeenCalledWith("Cannot connect a port to itself");
+      fireEvent.change(portBSelect(), { target: { value: "eth1/2" } });
+      fireEvent.click(screen.getByRole("button", { name: "Create" }));
+      await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Connection created"));
+      expect(sent).toEqual([expect.objectContaining({ port_a: "eth1/1", port_b: "eth1/2" })]);
+    });
+
     it("surfaces the server detail message when create fails", async () => {
       server.use(
         connectionsHandler([]),

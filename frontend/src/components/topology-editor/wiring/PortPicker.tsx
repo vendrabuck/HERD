@@ -2,7 +2,8 @@ import type { MouseEvent, ReactNode, RefObject } from "react";
 import { Button } from "@/components/ui/Button";
 import type { TopologyType } from "@/types/device.types";
 import { PortColumn, type Side } from "./PortColumn";
-import type { PickedLine, PortPickerState } from "./usePortPicker";
+import type { PickedLine } from "./portRule";
+import type { PortPickerState } from "./usePortPicker";
 import { useLineGeometry, type LineEnds, type LineGeom } from "./useLineGeometry";
 
 export interface PickerDevice {
@@ -44,7 +45,6 @@ export interface PortPickerProps<Line extends PickedLine>
   details?: ReactNode;
   /** What the dialog says under the count of free ports. */
   notes?: ReactNode;
-  onConnectInOrder: () => void;
   /** The dialog's own buttons, after the picker's. */
   actions: ReactNode;
 }
@@ -131,9 +131,11 @@ function ReviewStrip<Line extends PickedLine>({
   lines,
   emptyText,
   reviewMarks,
+  busy,
   onRemove,
 }: Pick<PortPickerProps<Line>, "emptyText" | "reviewMarks"> & {
   lines: Line[];
+  busy: boolean;
   onRemove: (lineId: string) => void;
 }) {
   return (
@@ -154,8 +156,9 @@ function ReviewStrip<Line extends PickedLine>({
           <button
             type="button"
             onClick={() => onRemove(line.id)}
+            disabled={busy}
             aria-label={`Remove ${line.sourcePortName} to ${line.targetPortName}`}
-            className="ml-auto text-gray-400 hover:text-gray-600"
+            className="ml-auto text-gray-400 hover:text-gray-600 disabled:opacity-50"
           >
             &times;
           </button>
@@ -181,7 +184,6 @@ export function PortPicker<Line extends PickedLine>({
   reviewMarks,
   details,
   notes,
-  onConnectInOrder,
   actions,
   ...area
 }: PortPickerProps<Line>) {
@@ -198,6 +200,11 @@ export function PortPicker<Line extends PickedLine>({
   // the armed port marks both.
   const pickedSide = (armed ?? dragFrom)?.side;
   const pickedPortId = (side: Side) => [armed, dragFrom].find((p) => p?.side === side)?.port.id ?? null;
+
+  // The port picked, where the other column shows the same device's ports: no line
+  // joins a port to itself, so that row is not where the next port goes.
+  const { source, target } = availability;
+  const pickedName = source.deviceId === target.deviceId ? (armed ?? dragFrom)?.port.name : undefined;
 
   function renderColumn(side: Side) {
     const device = devices[side];
@@ -218,6 +225,7 @@ export function PortPicker<Line extends PickedLine>({
         onFilterChange={picker.onFilterChange[side]}
         armedPortId={pickedPortId(side)}
         highlightFree={pickedSide !== undefined && pickedSide !== side}
+        highlightSkips={pickedName}
         interactionDisabled={picker.disabled}
         onPortMouseDown={picker.onPortMouseDown[side]}
         onPortActivate={picker.onPortActivate[side]}
@@ -253,6 +261,7 @@ export function PortPicker<Line extends PickedLine>({
           lines={lines}
           emptyText={area.emptyText}
           reviewMarks={reviewMarks}
+          busy={picker.busy}
           onRemove={picker.removeLine}
         />
       )}
@@ -269,7 +278,7 @@ export function PortPicker<Line extends PickedLine>({
         <Button variant="ghost" size="sm" onClick={() => setReviewOpen(!reviewOpen)}>
           Review ({lines.length})
         </Button>
-        <Button variant="outline" size="sm" onClick={onConnectInOrder} disabled={picker.disabled}>
+        <Button variant="outline" size="sm" onClick={picker.connectInOrder} disabled={picker.disabled}>
           Connect 1:1 in order
         </Button>
         {actions}

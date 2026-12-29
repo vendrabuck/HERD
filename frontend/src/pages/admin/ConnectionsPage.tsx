@@ -7,6 +7,7 @@ import {
   useDeleteConnection,
 } from "@/api/connections";
 import { useAllDeviceNames, useDeviceSearch } from "@/api/inventory";
+import { pairRefusal } from "@/components/topology-editor/wiring/portRule";
 import { usePorts } from "@/api/ports";
 import { Modal } from "@/components/ui/Modal";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
@@ -112,6 +113,11 @@ export function ConnectionsPage() {
     }
     if (!portB) {
       toast.error("Port B is required");
+      return;
+    }
+    const refusal = pairRefusal({ source: deviceAId, target: deviceBId }, portA, portB);
+    if (refusal) {
+      toast.error(refusal);
       return;
     }
     const body: ConnectionCreate = {

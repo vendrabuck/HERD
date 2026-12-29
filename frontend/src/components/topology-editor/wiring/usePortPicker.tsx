@@ -1,46 +1,52 @@
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 import type { Port } from "@/types/port.types";
-import type { EdgeLayerType } from "@/types/topology.types";
 import type { Side } from "./PortColumn";
-import { PortName } from "./PortName";
-import { portRefusal, type VisualsById } from "./portRule";
+import { EMPTY_ID_SET } from "./portAvailability";
+import {
+  pairRefusal,
+  pairsInOrder,
+  portRefusal,
+  portVisuals,
+  takenPorts,
+  type LinkKind,
+  type PickedLine,
+  type VisualsById,
+} from "./portRule";
 import type { PortAvailabilityResult } from "./usePortAvailability";
 import { filterPorts } from "./filterPorts";
 import { useBySide } from "./bySide";
-import type { LineEnds } from "./useLineGeometry";
 import { usePortPress, type DropRow, type PortSelection } from "./usePortPress";
-
-/** A line between two ports, not yet confirmed. What else it holds is the dialog's. */
-export interface PickedLine extends LineEnds {
-  sourcePortName: string;
-  targetPortName: string;
-  layer?: EdgeLayerType;
-}
 
 export interface PortPickerOptions<Line extends PickedLine> {
   availability: PortAvailabilityResult;
-  /** What each port row shows. A port whose status is not `free` takes no line. */
-  visualsOf: (lines: Line[]) => Record<Side, VisualsById>;
-  /** While true no port can be picked and no drop counts. */
-  disabled: boolean;
+  link: LinkKind;
+  /** The ids of each side's ports that a line on the canvas uses. */
+  canvasWired?: Record<Side, ReadonlySet<string>>;
+  /** While true, what was picked is out for an answer: nothing is picked, dropped, or removed. */
+  busy?: boolean;
+  /** The line between two ports the rule lets be joined. */
   newLine: (source: Port, target: Port) => Line;
-  /** Why no line may join the two ports, or null. */
-  pairRefusal: (source: Port, target: Port) => string | null;
 }
+
+const NOTHING_WIRED: Record<Side, ReadonlySet<string>> = { source: EMPTY_ID_SET, target: EMPTY_ID_SET };
 
 function isFree(visuals: VisualsById, port: Port): boolean {
   return visuals.get(port.id)?.status === "free";
 }
 
 /** The lines drawn so far, the one whose control is open, and whether they are listed. */
-function usePickedLines<Line extends PickedLine>() {
+function usePickedLines<Line extends PickedLine>(busy: boolean) {
   const [lines, setLines] = useState<Line[]>([]);
   const [selectedLineId, selectLine] = useState<string | null>(null);
   const [reviewOpen, setReviewOpen] = useState(false);
-  const removeLine = useCallback((lineId: string) => {
-    setLines((prev) => prev.filter((l) => l.id !== lineId));
-    selectLine((current) => (current === lineId ? null : current));
-  }, []);
+  const removeLine = useCallback(
+    (lineId: string) => {
+      if (busy) return;
+      setLines((prev) => prev.filter((l) => l.id !== lineId));
+      selectLine((current) => (current === lineId ? null : current));
+    },
+    [busy],
+  );
   return { lines, setLines, selectedLineId, selectLine, reviewOpen, setReviewOpen, removeLine };
 }
 
@@ -91,14 +97,26 @@ function usePortLists(
  */
 export function usePortPicker<Line extends PickedLine>({
   availability,
-  visualsOf,
-  disabled,
+  link,
+  canvasWired = NOTHING_WIRED,
+  busy = false,
   newLine,
-  pairRefusal,
 }: PortPickerOptions<Line>) {
-  const picked = usePickedLines<Line>();
+  const picked = usePickedLines<Line>(busy);
   const { lines, setLines } = picked;
-  const visuals = useMemo(() => visualsOf(lines), [visualsOf, lines]);
+  const disabled = busy || availability.connectionsUnknown;
+  const { source, target } = availability;
+  const deviceIds = useMemo(
+    () => ({ source: source.deviceId, target: target.deviceId }),
+    [source.deviceId, target.deviceId],
+  );
+  const visuals = useMemo(() => {
+    const taken = takenPorts(lines, deviceIds);
+    return {
+      source: portVisuals(source, link, taken, canvasWired.source),
+      target: portVisuals(target, link, taken, canvasWired.target),
+    };
+  }, [source, target, link, canvasWired, lines, deviceIds]);
   const lists = usePortLists(availability.source.ports, availability.target.ports, visuals);
   const [armed, setArmed] = useState<PortSelection | null>(null);
   // A message naming a port holds the name in its own <bdi> (issue #1854).
@@ -115,16 +133,31 @@ export function usePortPicker<Line extends PickedLine>({
 
   const complete = useCallback(
     (a: PortSelection, b: PortSelection) => {
-      const [source, target] = a.side === "source" ? [a.port, b.port] : [b.port, a.port];
-      const refusal = pairRefusal(source, target);
+      const [from, to] = a.side === "source" ? [a.port, b.port] : [b.port, a.port];
+      const refusal = pairRefusal(deviceIds, from.name, to.name);
       if (!refusal) {
-        const line = newLine(source, target);
+        const line = newLine(from, to);
         setLines((prev) => [...prev, line]);
       }
       disarm(refusal);
     },
-    [pairRefusal, newLine, setLines, disarm],
+    [deviceIds, newLine, setLines, disarm],
   );
+
+  const { freeShown } = lists;
+  const connectInOrder = useCallback(() => {
+    if (disabled) return;
+    const answer = pairsInOrder(deviceIds, freeShown);
+    if ("refusal" in answer) {
+      // The armed port stays: a refusal does not drop what the person picked.
+      setErrorMessage(answer.refusal);
+      return;
+    }
+    const added = answer.pairs.map(([from, to]) => newLine(from, to));
+    setLines((prev) => [...prev, ...added]);
+    // Whatever was armed may now be part of these lines.
+    disarm(null);
+  }, [disabled, deviceIds, freeShown, newLine, setLines, disarm]);
 
   // The one way a port is picked, by a click and by the keyboard.
   const activate = useCallback(
@@ -145,11 +178,7 @@ export function usePortPicker<Line extends PickedLine>({
       }
       // The armed port can have been used or removed since it was armed.
       if (!isFree(visuals[armed.side], armed.port)) {
-        disarm(
-          <>
-            <PortName name={armed.port.name} /> is no longer available; pick a source port again
-          </>,
-        );
+        disarm(portRefusal(armed.port.name, undefined));
         return;
       }
       complete(armed, { side, port });
@@ -161,10 +190,10 @@ export function usePortPicker<Line extends PickedLine>({
     (from: PortSelection, onto: DropRow | null) => {
       if (disabled || !isFree(visuals[from.side], from.port)) return;
       const port =
-        onto && onto.side !== from.side && onto.status === "free"
+        onto && onto.side !== from.side
           ? availability[onto.side].ports.find((p) => p.id === onto.portId)
           : undefined;
-      if (onto && port) complete(from, { side: onto.side, port });
+      if (onto && port && isFree(visuals[onto.side], port)) complete(from, { side: onto.side, port });
       // A drop anywhere else also drops the port armed before the drag.
       else setArmed(null);
     },
@@ -178,12 +207,15 @@ export function usePortPicker<Line extends PickedLine>({
     ...picked,
     availability,
     visuals,
+    busy,
     disabled,
+    canConfirm: lines.length > 0 && !disabled,
     armed,
     dragFrom,
     errorMessage,
     setErrorMessage,
     disarm,
+    connectInOrder,
     onPortMouseDown,
     onPortActivate: useBySide(activate),
   };

@@ -403,7 +403,7 @@ describe("WiringDialog", () => {
 
     clickPort("0/0/1");
     expect(
-      screen.getByText(wholeText("P", "eth1 is no longer available; pick a source port again")),
+      screen.getByText(wholeText("P", "eth1 is no longer available; pick a port again")),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add connections" })).toBeDisabled();
   });
@@ -583,7 +583,7 @@ describe("WiringDialog", () => {
       clickSp1();
       rerender(<WiringDialog {...props({ existingWiredSourcePortIds: new Set(["sp1"]) })} />);
       clickPort("0/0/1");
-      const gone = `${shown("eth")} is no longer available; pick a source port again`;
+      const gone = `${shown("eth")} is no longer available; pick a port again`;
       contained(screen.getByText(wholeText("P", gone)), [shown("eth")], gone);
     });
   });

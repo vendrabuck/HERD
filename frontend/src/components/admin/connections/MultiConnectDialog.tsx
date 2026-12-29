@@ -5,9 +5,7 @@ import { Button } from "@/components/ui/Button";
 import { BULK_CONNECTION_LIMIT, useDeviceConnections } from "@/api/connections";
 import { usePortAvailability } from "@/components/topology-editor/wiring/usePortAvailability";
 import type { Side } from "@/components/topology-editor/wiring/PortColumn";
-import { EMPTY_ID_SET } from "@/components/topology-editor/wiring/portAvailability";
 import { PortName } from "@/components/topology-editor/wiring/PortName";
-import { portKey, portVisuals } from "@/components/topology-editor/wiring/portRule";
 import { PortPicker } from "@/components/topology-editor/wiring/PortPicker";
 import { usePortPicker } from "@/components/topology-editor/wiring/usePortPicker";
 import { DeviceSearchPicker, type PickedDevice } from "./DeviceSearchPicker";
@@ -48,13 +46,6 @@ const LINE_STROKE = "#2563eb";
 const LINE_STROKE_DUPLICATE = "#d97706";
 const LINE_STROKE_REJECTED = "#dc2626";
 
-// Only reachable when the same device is picked on both sides; the backend
-// rejects it with this exact wording, so refuse it up front rather than
-// spending a batch row on a guaranteed rejection.
-function pairRefusal(source: Port, target: Port): string | null {
-  return source.id === target.id ? "Cannot connect a port to itself" : null;
-}
-
 function strokeFor(line: StagedLine): string {
   if (line.error) return LINE_STROKE_REJECTED;
   if (line.duplicate) return LINE_STROKE_DUPLICATE;
@@ -80,7 +71,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
   const [deviceB, setDeviceB] = useState<PickedDevice | null>(null);
 
   const availability = usePortAvailability(deviceA?.id ?? "", deviceB?.id ?? "");
-  const { source, target, connectionsUnknown } = availability;
+  const { source, target } = availability;
 
   // Same query key as usePortAvailability's own A-side call, so this is a
   // cache read, not a second request. usePortAvailability reduces connections
@@ -97,25 +88,6 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
     return existingPairKeys(deviceAConnections ?? NO_CONNECTIONS, deviceA.id, deviceB.id);
   }, [deviceAConnections, deviceA, deviceB]);
 
-  // Keyed by device AND port so picking the same device on both sides shares
-  // one claimed-port set instead of two independent per-side ones. The ONE hard
-  // block is a port another staged line uses: cabling state never blocks (warn,
-  // never block).
-  const visualsOf = useCallback(
-    (staged: StagedLine[]) => {
-      const taken = new Map<string, undefined>();
-      for (const line of staged) {
-        taken.set(portKey(source.deviceId, line.sourcePortId), undefined);
-        taken.set(portKey(target.deviceId, line.targetPortId), undefined);
-      }
-      const blocks = { taken, canvasWired: EMPTY_ID_SET, refusesBackbone: false };
-      return { source: portVisuals(source, blocks), target: portVisuals(target, blocks) };
-    },
-    [source, target],
-  );
-
-  const interactionDisabled = connectionsUnknown || submitting;
-
   const buildLine = useCallback(
     (src: Port, tgt: Port): StagedLine => ({
       id: genId(),
@@ -131,55 +103,13 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
     [existingKeys, source.cabled, target.cabled],
   );
 
-  const picker = usePortPicker({
-    availability,
-    visualsOf,
-    disabled: interactionDisabled,
-    newLine: buildLine,
-    pairRefusal,
-  });
-  const { lines, setLines, selectLine, setReviewOpen, armed, dragFrom, freeShown } = picker;
+  const picker = usePortPicker({ availability, link: "cable", busy: submitting, newLine: buildLine });
+  const { lines, setLines, selectLine, setReviewOpen, canConfirm, armed, dragFrom } = picker;
   const { setErrorMessage, disarm, onFilterChange } = picker;
   const duplicateCount = useMemo(() => lines.filter((l) => l.duplicate).length, [lines]);
 
-  const handleConnectOneToOne = useCallback(() => {
-    if (interactionDisabled) return;
-    if (!deviceA || !deviceB) {
-      setErrorMessage("Pick a device on each side first");
-      return;
-    }
-    const added: StagedLine[] = [];
-    if (deviceA.id === deviceB.id) {
-      // Both columns list the same device's ports (loopback cabling), so
-      // index-aligned pairing would connect every port to itself. Instead,
-      // intersect the two independently-filtered free-port lists by id (in
-      // source-column order) and pair adjacent entries: (p1,p2), (p3,p4), ...
-      // An odd port left over stays unpaired, and no port appears twice.
-      const freeTargetIds = new Set(freeShown.target.map((p) => p.id));
-      const pairable = freeShown.source.filter((p) => freeTargetIds.has(p.id));
-      if (pairable.length < 2) {
-        setErrorMessage("Need at least two free ports to pair");
-        return;
-      }
-      for (let i = 0; i + 1 < pairable.length; i += 2) {
-        added.push(buildLine(pairable[i], pairable[i + 1]));
-      }
-    } else {
-      const n = Math.min(freeShown.source.length, freeShown.target.length);
-      if (n === 0) {
-        setErrorMessage("No free ports left to pair");
-        return;
-      }
-      for (let i = 0; i < n; i++) {
-        added.push(buildLine(freeShown.source[i], freeShown.target[i]));
-      }
-    }
-    setLines((prev) => [...prev, ...added]);
-    disarm(null);
-  }, [interactionDisabled, deviceA, deviceB, freeShown, buildLine, setLines, setErrorMessage, disarm]);
-
   const handleConfirm = useCallback(async () => {
-    if (!deviceA || !deviceB || lines.length === 0 || interactionDisabled) return;
+    if (!deviceA || !deviceB || !canConfirm) return;
     if (lines.length > BULK_CONNECTION_LIMIT) {
       setErrorMessage(`Batches are capped at ${BULK_CONNECTION_LIMIT} connections; remove some lines`);
       return;
@@ -212,7 +142,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
     deviceA,
     deviceB,
     lines,
-    interactionDisabled,
+    canConfirm,
     connectionType,
     notes,
     onSubmit,
@@ -279,6 +209,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
               device={deviceA}
               onSelect={selectSourceDevice}
               onClear={clearSourceDevice}
+              disabled={submitting}
             />
           </div>
           <div className="flex-1 min-w-[240px] px-3 py-2 border-x border-gray-200">
@@ -292,6 +223,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
               device={deviceB}
               onSelect={selectTargetDevice}
               onClear={clearTargetDevice}
+              disabled={submitting}
             />
           </div>
         </div>
@@ -316,6 +248,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
                 <button
                   type="button"
                   onClick={() => picker.removeLine(line.id)}
+                  disabled={picker.busy}
                   aria-label={`Delete line ${line.sourcePortName} to ${line.targetPortName}`}
                   className="p-1 rounded text-gray-500 hover:text-red-600 hover:bg-red-50"
                 >
@@ -404,7 +337,6 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
               )}
             </>
           }
-          onConnectInOrder={handleConnectOneToOne}
           actions={
             <>
               <Button variant="secondary" size="sm" onClick={onCancel}>
@@ -414,7 +346,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
                 variant="primary"
                 size="sm"
                 onClick={handleConfirm}
-                disabled={lines.length === 0 || interactionDisabled || !deviceA || !deviceB}
+                disabled={!canConfirm || !deviceA || !deviceB}
               >
                 {confirmLabel}
               </Button>

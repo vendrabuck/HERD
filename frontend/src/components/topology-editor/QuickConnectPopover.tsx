@@ -3,12 +3,11 @@ import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
 import { usePortAvailability } from "./wiring/usePortAvailability";
 import { EMPTY_ID_SET } from "./wiring/portAvailability";
-import { portVisuals } from "./wiring/portRule";
+import { portKey, portVisuals } from "./wiring/portRule";
 import { PortSelect } from "./wiring/PortSelect";
 import { LayerSegmentedControl } from "./wiring/LayerSegmentedControl";
+import type { Port } from "@/types/port.types";
 import type { EdgeLayerType, LayerEdgeData } from "@/types/topology.types";
-
-const NOTHING_TAKEN: ReadonlyMap<string, undefined> = new Map();
 
 export interface QuickConnectPopoverProps {
   open: boolean;
@@ -61,26 +60,27 @@ export function QuickConnectPopover({
 
   const { source, target, connectionsUnknown } = usePortAvailability(sourceDeviceId, targetDeviceId);
 
-  const visuals = useMemo(() => {
-    const blocks = { taken: NOTHING_TAKEN, refusesBackbone: true };
-    return {
-      source: portVisuals(source, { ...blocks, canvasWired: existingWiredSourcePortIds }),
-      target: portVisuals(target, { ...blocks, canvasWired: existingWiredTargetPortIds }),
-    };
-  }, [source, target, existingWiredSourcePortIds, existingWiredTargetPortIds]);
   const sourcePort = source.ports.find((p) => p.id === sourcePortId);
   const targetPort = target.ports.find((p) => p.id === targetPortId);
+  // The port picked on one side is in use on the other, which is told apart only
+  // where one device is on both.
+  const visuals = useMemo(() => {
+    const picked = (deviceId: string, port: Port | undefined) =>
+      new Map(port ? [[portKey(deviceId, port.name), undefined]] : []);
+    return {
+      source: portVisuals(source, "line", picked(target.deviceId, targetPort), existingWiredSourcePortIds),
+      target: portVisuals(target, "line", picked(source.deviceId, sourcePort), existingWiredTargetPortIds),
+    };
+  }, [source, target, sourcePort, targetPort, existingWiredSourcePortIds, existingWiredTargetPortIds]);
   const sourceVisual = visuals.source.get(sourcePortId);
   const targetVisual = visuals.target.get(targetPortId);
 
   // Never compute selectability/portsCabled against a still-empty connections
   // list (issue #517 review item 6): while either side's cabling fetch is in
-  // flight, the whole popover is inert.
-  // A backbone port (ADR 0019 BB-PROT-6) is never an end, even when a value
-  // reaches the select some other way than its disabled option.
-  const backbonePicked = sourceVisual?.status === "backbone" || targetVisual?.status === "backbone";
+  // flight, the whole popover is inert. A port that no longer takes a line, or
+  // left the list, since it was picked has no free visual.
   const canConnect =
-    sourcePortId !== "" && targetPortId !== "" && !connectionsUnknown && !backbonePicked;
+    !connectionsUnknown && sourceVisual?.status === "free" && targetVisual?.status === "free";
 
   const handleConfirm = () => {
     onConfirm({

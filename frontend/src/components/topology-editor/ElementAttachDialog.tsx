@@ -70,38 +70,25 @@ export function ElementAttachDialog({
 
   const filteredPorts = useMemo(() => filterPorts(source.ports, filter), [source.ports, filter]);
 
-  const visuals = useMemo(
-    () =>
-      portVisuals(source, {
-        taken: new Map(Array.from(selected.keys(), (id) => [portKey(source.deviceId, id), undefined])),
-        canvasWired: existingWiredPortIds,
-        refusesBackbone: true,
-      }),
-    [source, selected, existingWiredPortIds],
-  );
+  const visuals = useMemo(() => {
+    const taken = new Map(
+      Array.from(selected.values(), (name) => [portKey(source.deviceId, name), undefined]),
+    );
+    return portVisuals(source, "line", taken, existingWiredPortIds);
+  }, [source, selected, existingWiredPortIds]);
 
-  // Multi-select toggle (ADR 0012 "Editing surface"): unlike WiringDialog's
-  // arm-then-pair-with-the-other-column model, a click here just flips one
-  // port's membership in the selected Set. A port that is already
-  // canvas-wired (existingWiredPortIds, or session-wired i.e. already
-  // selected and re-clicked to deselect) is the only status transition this
-  // needs to gate: session-wired re-toggles off, free/canvas-wired never
-  // toggle a wired port on.
+  // Multi-select toggle (ADR 0012 "Editing surface"): a click takes a ticked port
+  // out, and ticks any other that takes a line.
   const handleToggle = useCallback(
     (port: Port) => {
-      const visual = visuals.get(port.id);
-      if (visual?.status === "canvas-wired" || visual?.status === "backbone") return;
+      if (!selected.has(port.id) && visuals.get(port.id)?.status !== "free") return;
       setSelected((prev) => {
         const next = new Map(prev);
-        if (next.has(port.id)) {
-          next.delete(port.id);
-        } else {
-          next.set(port.id, port.name);
-        }
+        if (!next.delete(port.id)) next.set(port.id, port.name);
         return next;
       });
     },
-    [visuals],
+    [selected, visuals],
   );
 
   // PortColumn's row wires plain-click activation through onMouseDown (see

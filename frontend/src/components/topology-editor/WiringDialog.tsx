@@ -1,10 +1,9 @@
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Trash2 } from "lucide-react";
 import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
 import { usePortAvailability } from "./wiring/usePortAvailability";
 import { EMPTY_ID_SET } from "./wiring/portAvailability";
-import { portKey, portVisuals } from "./wiring/portRule";
 import { PortName } from "./wiring/PortName";
 import { PortPicker } from "./wiring/PortPicker";
 import { usePortPicker } from "./wiring/usePortPicker";
@@ -63,8 +62,6 @@ const LAYER_TOOLTIP =
   "membership and L3 routes from the resolved path, so this selection does not change what is " +
   "configured.";
 
-const NO_REFUSAL = () => null;
-
 export function WiringDialog({
   open,
   sourceDeviceId,
@@ -80,28 +77,13 @@ export function WiringDialog({
   onCancel,
 }: WiringDialogProps) {
   const availability = usePortAvailability(sourceDeviceId, targetDeviceId);
-  const { source, target, connectionsUnknown } = availability;
+  const { source, target } = availability;
 
   const [newLineLayer, setNewLineLayer] = useState<EdgeLayerType>(defaultLayer);
 
-  const visualsOf = useCallback(
-    (lines: SessionConnection[]) => {
-      const taken = (portIdOf: (c: SessionConnection) => string, deviceId: string) =>
-        new Map(lines.map((c) => [portKey(deviceId, portIdOf(c)), c.layer]));
-      return {
-        source: portVisuals(source, {
-          taken: taken((c) => c.sourcePortId, source.deviceId),
-          canvasWired: existingWiredSourcePortIds,
-          refusesBackbone: true,
-        }),
-        target: portVisuals(target, {
-          taken: taken((c) => c.targetPortId, target.deviceId),
-          canvasWired: existingWiredTargetPortIds,
-          refusesBackbone: true,
-        }),
-      };
-    },
-    [source, target, existingWiredSourcePortIds, existingWiredTargetPortIds],
+  const canvasWired = useMemo(
+    () => ({ source: existingWiredSourcePortIds, target: existingWiredTargetPortIds }),
+    [existingWiredSourcePortIds, existingWiredTargetPortIds],
   );
 
   const newLine = useCallback(
@@ -117,14 +99,8 @@ export function WiringDialog({
     [newLineLayer, source.cabled, target.cabled],
   );
 
-  const picker = usePortPicker({
-    availability,
-    visualsOf,
-    disabled: connectionsUnknown,
-    newLine,
-    pairRefusal: NO_REFUSAL,
-  });
-  const { lines, setLines, armed, dragFrom, freeShown, setErrorMessage, disarm } = picker;
+  const picker = usePortPicker({ availability, link: "line", canvasWired, newLine });
+  const { lines, setLines, canConfirm, armed, dragFrom } = picker;
 
   const handleLayerChange = useCallback(
     (lineId: string, layer: EdgeLayerType) => {
@@ -134,24 +110,9 @@ export function WiringDialog({
     [setLines],
   );
 
-  const handleConnectOneToOne = useCallback(() => {
-    if (connectionsUnknown) return;
-    const n = Math.min(freeShown.source.length, freeShown.target.length);
-    if (n === 0) {
-      setErrorMessage("No free ports left to pair");
-      return;
-    }
-    const added = Array.from({ length: n }, (_, i) => newLine(freeShown.source[i], freeShown.target[i]));
-    setLines((prev) => [...prev, ...added]);
-    // Whatever was armed may now be part of the batch above. The "nothing to
-    // pair" path leaves it: an error should not drop the user's selection.
-    disarm(null);
-  }, [connectionsUnknown, freeShown, newLine, setLines, setErrorMessage, disarm]);
-
   const handleConfirm = useCallback(() => {
-    if (lines.length === 0 || connectionsUnknown) return;
-    onConfirm(lines);
-  }, [lines, connectionsUnknown, onConfirm]);
+    if (canConfirm) onConfirm(lines);
+  }, [lines, canConfirm, onConfirm]);
 
   const hint = dragFrom
     ? "Release on a highlighted port"
@@ -247,7 +208,6 @@ export function WiringDialog({
               resolved path.
             </p>
           }
-          onConnectInOrder={handleConnectOneToOne}
           actions={
             <>
               <Button variant="secondary" size="sm" onClick={onCancel}>
@@ -257,7 +217,7 @@ export function WiringDialog({
                 variant="primary"
                 size="sm"
                 onClick={handleConfirm}
-                disabled={lines.length === 0 || connectionsUnknown}
+                disabled={!canConfirm}
               >
                 {confirmLabel}
               </Button>

@@ -715,7 +715,7 @@ describe("MultiConnectDialog", () => {
 
     clickPort("0/0/1");
     expect(
-      screen.getByText(wholeText("P", "eth1 is no longer available; pick a source port again")),
+      screen.getByText(wholeText("P", "eth1 is no longer available; pick a port again")),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create connections" })).toBeDisabled();
   });
@@ -777,7 +777,7 @@ describe("MultiConnectDialog", () => {
       });
       rerender(<MultiConnectDialog {...props} />);
       clickPort("0/0/1");
-      const gone = `${SHOWN} is no longer available; pick a source port again`;
+      const gone = `${SHOWN} is no longer available; pick a port again`;
       contained(screen.getByText(wholeText("P", gone)), [SHOWN], gone);
     });
   });

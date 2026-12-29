@@ -30,6 +30,8 @@ interface RowData {
   visuals: VisualsById;
   armedPortId: string | null;
   highlightFree: boolean;
+  /** The name of the one free port `highlightFree` leaves out. */
+  highlightSkips?: string;
   interactionDisabled: boolean;
   onPortMouseDown: (port: Port, e: React.MouseEvent) => void;
   onPortActivate: (port: Port) => void;
@@ -44,6 +46,7 @@ function PortRowImpl({
   visuals,
   armedPortId,
   highlightFree,
+  highlightSkips,
   interactionDisabled,
   onPortMouseDown,
   onPortActivate,
@@ -53,7 +56,7 @@ function PortRowImpl({
   const visual = visuals.get(port.id) ?? { status: "free" as const, cabled: false };
   const isArmed = armedPortId === port.id;
   const isFree = visual.status === "free" && !interactionDisabled;
-  const isHighlighted = isFree && highlightFree;
+  const isHighlighted = isFree && highlightFree && port.name !== highlightSkips;
 
   let dotStyle: React.CSSProperties = {
     background: "white",
@@ -170,6 +173,8 @@ export interface PortColumnProps {
   onFilterChange: (value: string) => void;
   armedPortId: string | null;
   highlightFree: boolean;
+  /** The name of the one free port `highlightFree` leaves out. */
+  highlightSkips?: string;
   interactionDisabled: boolean;
   onPortMouseDown: (port: Port, e: React.MouseEvent) => void;
   onPortActivate: (port: Port) => void;
@@ -195,6 +200,7 @@ function PortColumnImpl({
   onFilterChange,
   armedPortId,
   highlightFree,
+  highlightSkips,
   interactionDisabled,
   onPortMouseDown,
   onPortActivate,
@@ -210,6 +216,7 @@ function PortColumnImpl({
       visuals,
       armedPortId,
       highlightFree,
+      highlightSkips,
       interactionDisabled,
       onPortMouseDown,
       onPortActivate,
@@ -221,6 +228,7 @@ function PortColumnImpl({
       visuals,
       armedPortId,
       highlightFree,
+      highlightSkips,
       interactionDisabled,
       onPortMouseDown,
       onPortActivate,
