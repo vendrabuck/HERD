@@ -219,7 +219,9 @@ one per area; all ten areas are written.
   reservation detail's Wiring tab groups the rows by layer with each row's status
   (ACTIVE / RELEASED / FAILED, attempts, last error) and a manual retry for the
   hardware-retryable failures on top of the background auto-retry, both
-  direction-aware (a failed release retries as a release). See ADR 0006, ADR 0007,
+  direction-aware (a failed release retries as a release). Once a reservation has
+  ended, a failed row that HERD drives no more can be settled by hand: an admin checks
+  the switch and settles the row through the API (issues #2177 and #2191). See ADR 0006, ADR 0007,
   and ADR 0009 (issues #345 and #416, delivered).
 - **Fork version preview, diff, and restore** (Shipped): the live-edit history
   panel's per-version list (newest first) offers Preview, a client-side Diff, and

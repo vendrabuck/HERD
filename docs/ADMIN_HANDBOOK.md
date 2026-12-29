@@ -386,3 +386,4 @@ Saved values outrank `.env`: once you save the config page, a later `.env` chang
 - Schema migration from the UI. None is needed: since issue #1349 each service upgrades its own schema when it starts on a new release (`make prod`); see [OPERATIONS.md](OPERATIONS.md#upgrade-path).
 - Cert rotation from the UI. Run `make certs CERT_FORCE=1` (or replace the two files under `infra/traefik/certs/`) and recreate Traefik; see [OPERATIONS.md](OPERATIONS.md#tls-certificate-rotation).
 - Inspect or replay NATS DLQ from the UI. Use the `nats` CLI (see [OPERATIONS.md](OPERATIONS.md#inspecting-the-nats-dlq)).
+- Settle a failed wiring row that an ended reservation still holds and HERD drives no more. It is an admin API call, made after checking the switch; see [OPERATIONS.md](OPERATIONS.md#settling-a-wiring-row-by-hand).
