@@ -1268,7 +1268,8 @@ async def test_l2_save_refused_a_number_applies_the_rest_and_the_retry_joins_lat
             )
             assert joined is not None, f"port {port} was not joined once a number was free"
     finally:
-        await _end_with_switches_answering(admin_client, [rid] if rid else [], [sw_a, sw_b])
+        if rid:
+            await cancel_reservation_checked(admin_client, rid)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:
