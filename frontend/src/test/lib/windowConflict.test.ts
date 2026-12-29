@@ -136,7 +136,9 @@ describe("windowConflictDetail (issue #1939)", () => {
   it.each(MALFORMED)("refuses a 409 with %s, and errorDetail's fallback shows the sentence or the fallback", (_, body) => {
     const err = conflictError(body);
     expect(windowConflictDetail(err)).toBeNull();
-    const expected = typeof (body as { detail?: unknown } | undefined)?.detail === "string" ? SENTENCE : "Fallback";
+    const detail = (body as { detail?: unknown } | undefined)?.detail;
+    const holdsSentence = typeof detail === "string" || (detail as { message?: unknown } | undefined)?.message === SENTENCE;
+    const expected = holdsSentence ? SENTENCE : "Fallback";
     expect(windowConflictErrorText(err, "Fallback", nameOf)).toBe(expected);
   });
 
