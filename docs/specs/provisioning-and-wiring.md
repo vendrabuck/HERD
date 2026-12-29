@@ -1005,9 +1005,10 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   short-circuit of a record writes no ACTIVE row and takes no allocation lock. On SQLite the
   lock clauses render nothing. \
   Limits by decision: a row the retry tick does not drive keeps its allocation until something
-  else ends the hold. A row at the attempts cap waits for a manual retry (WIRE-RETRY-13), a
-  pending join of a live reservation also for a fork save, which drives it or, without its port,
-  removes it. A pinned removal waits for the admin re-drive of the ended reservation when its
+  else ends the hold. A row at the attempts cap waits for a manual retry (WIRE-RETRY-13), but
+  for a started join whose claim has ended, which the tick drives (WIRE-L2-9); a pending join
+  of a live reservation also for a fork save, which drives it or, without its port, removes
+  it. A pinned removal waits for the admin re-drive of the ended reservation when its
   reason is a broken package, a missing template, or withheld field data (WIRE-RETRY-21), and on
   a live reservation for a fork save that puts its port back; a row whose switch no longer
   exists is tracked as #2177. A pinned pending join waits for a fork save that keeps its port
@@ -1900,9 +1901,12 @@ goes, the port leaves it.
   recording an outcome waits until that stamp has passed, and the first retry tick after it
   drives the port, at most one `WIRING_RETRY_INTERVAL_SECONDS` later (60 at the default) when
   the tick is not behind; a save or a manual retry made after the stamp drives it too. A tick
-  one second before the stamp drives nothing for it. \
+  one second before the stamp drives nothing for it. That holds at the attempts cap too, where
+  a save starts a join as it does below it: the tick selects a row whose reason is still that
+  of a started join whatever its attempts (WIRE-RETRY-13), and the outcome it records replaces
+  the reason. \
   Enforced in: `services/execution/app/services/l2_join_start.py` (`start_l2_join`, `owe_a_started_join`, `JOIN_STARTED`); `services/execution/app/services/nats_consumer.py` (`_apply_one_vlan_action`, `_join_switch_ports`, `_park_l2_for_teardown`, `WiringPairHeld`); `services/execution/app/services/l2_membership_service.py` (`is_started_join`, `park_stale_l2_build`, `record_l2_failed`, `release_l2_membership`); `services/execution/app/services/wiring_claim.py` (`join_claim_until`, `WiringRowClaims`, `ParkHolds`) \
-  Pinned by: `services/execution/tests/test_l2_join_start.py` (`test_a_first_join_gets_a_row_of_its_own_under_the_pass_s_claim`, `test_a_pending_join_is_the_row_started`, `test_a_re_add_turns_the_owed_removal_on_this_allocation_into_the_join`, `test_an_owed_removal_on_another_allocation_keeps_its_row`, `test_a_pending_join_on_another_active_allocation_is_parked_in_the_same_commit`, `test_a_port_another_pass_has_in_hand_is_not_joined`, `test_an_ended_claim_holds_nothing`, `test_an_ended_reservation_starts_no_join`, `test_a_released_allocation_starts_no_join_and_the_failure_is_recorded`, `test_a_retry_whose_row_has_changed_since_it_was_read_drives_nothing`, `test_a_start_that_cannot_be_written_drives_nothing`, `test_a_port_whose_pass_died_is_driven_by_the_first_tick_after_its_claim`, `test_the_claim_outlives_the_call_and_the_tries_for_its_result`, `test_a_first_join_costs_one_commit_more_and_a_retry_none`, `test_every_add_in_the_product_is_driven_by_the_function_that_starts_it`); `services/execution/tests/test_a_join_is_recorded_before_it_is_driven.py` (`test_a_number_is_held_until_its_last_port_is_out`, `test_random_histories_keep_every_number_a_port_is_in_and_no_other`, `test_a_started_join_is_its_holder_s_while_the_add_is_on_the_wire`, `test_a_save_that_met_a_started_join_of_a_port_it_drops_is_not_done`); `services/execution/tests/test_a_join_is_recorded_before_it_is_driven_live_pg.py` (`test_a_number_is_held_until_its_last_port_is_out`, `test_random_histories_keep_every_number_a_port_is_in_and_no_other`, `test_a_release_waits_for_a_start_and_keeps_the_allocation`, `test_a_start_waits_for_a_release_and_drives_nothing`, `test_a_freeze_waits_for_a_start_and_the_teardown_reads_its_row`, `test_a_start_waits_for_a_freeze_and_starts_nothing`, `test_two_replicas_that_start_one_port_at_once_drive_it_once`, `test_a_save_and_a_tick_on_two_engines_drive_each_port_once`); `tests/integration/test_l2_reconcile.py` (`test_l2_join_is_on_the_status_before_the_switch_answers_and_keeps_its_vlan`)
+  Pinned by: `services/execution/tests/test_l2_join_start.py` (`test_a_first_join_gets_a_row_of_its_own_under_the_pass_s_claim`, `test_a_pending_join_is_the_row_started`, `test_a_re_add_turns_the_owed_removal_on_this_allocation_into_the_join`, `test_an_owed_removal_on_another_allocation_keeps_its_row`, `test_a_pending_join_on_another_active_allocation_is_parked_in_the_same_commit`, `test_a_port_another_pass_has_in_hand_is_not_joined`, `test_an_ended_claim_holds_nothing`, `test_an_ended_reservation_starts_no_join`, `test_a_released_allocation_starts_no_join_and_the_failure_is_recorded`, `test_a_retry_whose_row_has_changed_since_it_was_read_drives_nothing`, `test_a_start_that_cannot_be_written_drives_nothing`, `test_a_port_whose_pass_died_is_driven_by_the_first_tick_after_its_claim`, `test_a_join_a_save_started_at_the_attempts_cap_is_driven_once_its_claim_has_ended`, `test_the_claim_outlives_the_call_and_the_tries_for_its_result`, `test_a_first_join_costs_one_commit_more_and_a_retry_none`, `test_every_add_in_the_product_is_driven_by_the_function_that_starts_it`); `services/execution/tests/test_a_join_is_recorded_before_it_is_driven.py` (`test_a_number_is_held_until_its_last_port_is_out`, `test_random_histories_keep_every_number_a_port_is_in_and_no_other`, `test_a_started_join_is_its_holder_s_while_the_add_is_on_the_wire`, `test_a_save_that_met_a_started_join_of_a_port_it_drops_is_not_done`); `services/execution/tests/test_a_join_is_recorded_before_it_is_driven_live_pg.py` (`test_a_number_is_held_until_its_last_port_is_out`, `test_random_histories_keep_every_number_a_port_is_in_and_no_other`, `test_a_release_waits_for_a_start_and_keeps_the_allocation`, `test_a_start_waits_for_a_release_and_drives_nothing`, `test_a_freeze_waits_for_a_start_and_the_teardown_reads_its_row`, `test_a_start_waits_for_a_freeze_and_starts_nothing`, `test_two_replicas_that_start_one_port_at_once_drive_it_once`, `test_a_save_and_a_tick_on_two_engines_drive_each_port_once`); `tests/integration/test_l2_reconcile.py` (`test_l2_join_is_on_the_status_before_the_switch_answers_and_keeps_its_vlan`)
 
 **Out of scope.** VLAN numbers and definitions are section 8.8.
 
@@ -2881,9 +2885,10 @@ interface in section 8.15.
   Enforced in: `services/execution/app/routers/executions.py` (`internal_wiring_retry`) \
   Pinned by: `services/execution/tests/test_router_wiring_endpoints.py` (`test_wiring_retry_upstream_maps_to_503`, `test_wiring_retry_relays_outcomes`); `services/execution/tests/test_wiring_retry_upstream_isolation.py` (`test_manual_retry_still_propagates_the_upstream_error`, `test_manual_retry_still_propagates_the_superseded_release_failure`)
 - **WIRE-RETRY-13.** Each tick selects, per ledger, up to `WIRING_RETRY_BATCH_SIZE` (at
-  least 1) unclaimed FAILED rows with attempts below `WIRING_RETRY_MAX_ATTEMPTS` that
-  neither skip rule of WIRE-RETRY-14 sets aside, oldest first, skipping rows locked by
-  another transaction. The select locks rows of its own ledger only, none in
+  least 1) unclaimed FAILED rows with attempts below `WIRING_RETRY_MAX_ATTEMPTS`, on L2
+  also those at it whose reason is still that of a started join (WIRE-L2-9), that neither
+  skip rule of WIRE-RETRY-14 sets aside, oldest first, skipping rows locked by another
+  transaction. The select locks rows of its own ledger only, none in
   `reservation_wiring_state`. A selected row is not always driven: any upstream read that
   fails during a layer's retry (the intent: cabling's fork read or an inventory read in
   the derivation; the switch or its template from inventory; for L2 the fabric lookup),

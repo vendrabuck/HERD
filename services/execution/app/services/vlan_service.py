@@ -259,11 +259,11 @@ def named_by_an_unreleased_membership():
     another allocation becomes a row owing a removal first (WIRE-STALE-2, WIRE-TEARDOWN-6,
     WIRE-LEDGER-3). No writer moves a FAILED row off an ACTIVE allocation.
 
-    The retry tick drives no row at the attempts cap or with a pinned reason, so such a row
-    keeps its allocation until something else ends the hold: a manual retry for one at the
-    cap; the admin re-drive for a pinned removal of an ended reservation (#1199); a fork save
-    that keeps or puts back the port. A pending join with a pinned reason on an ended
-    reservation is driven by no channel of HERD.
+    The retry tick drives no row at the attempts cap (but for a started join whose claim has
+    ended) or with a pinned reason, so such a row keeps its allocation until something else
+    ends the hold: a manual retry for one at the cap; the admin re-drive for a pinned removal
+    of an ended reservation (#1199); a fork save that keeps or puts back the port. A pending
+    join with a pinned reason on an ended reservation is driven by no channel of HERD.
 
     An EXISTS, two-valued for every row.
     """

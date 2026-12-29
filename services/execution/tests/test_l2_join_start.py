@@ -13,10 +13,11 @@ from app.database import Base
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services import l2_join_start, nats_consumer
-from app.services.l2_join_start import JOIN_STARTED, owe_a_started_join, start_l2_join
+from app.services.l2_join_start import owe_a_started_join, start_l2_join
 from app.services.l2_membership_service import (
     JOIN_LOST_ALLOCATION_RELEASED,
     JOIN_MOVED_PENDING_REMOVAL,
+    JOIN_STARTED,
     is_started_join,
     park_stale_l2_build_unless_number_held,
     record_l2_failed,
@@ -384,6 +385,22 @@ async def test_a_port_whose_pass_died_is_driven_by_the_first_tick_after_its_clai
         _Clock.at = stamp
         assert await stage.tick(P1) == [("add_to_vlan", P1, stage.vlan)]
     assert (await _rows(stage))[row.id].status == "ACTIVE"
+
+
+async def test_a_join_a_save_started_at_the_attempts_cap_is_driven_once_its_claim_has_ended(stage):
+    """A save joins a port whose row is at the cap and its pass dies; the event is delivered
+    again inside the claim and leaves the port to its holder. The tick after the claim drives
+    it, and a failure it records is at the cap again."""
+    cap = settings.wiring_retry_max_attempts
+    row = await _seed(stage, PENDING, "n1", attempts=cap)
+    stage.fault = "process_ended"
+    await stage.step("the join", stage.save(P1))
+    assert ("add_to_vlan", P1, stage.vlan) not in await stage.save(P1)
+    await stage.end_claims()
+    stage.refuse = {(stage.s1, "add_to_vlan")}
+    assert await stage.tick(P1) == [("add_to_vlan", P1, stage.vlan)]
+    assert (await _rows(stage))[row].attempts > cap
+    assert await stage.tick(P1) == []
 
 
 @pytest.mark.parametrize("timeout", [1, 4, 14, 30, 120])

@@ -27,6 +27,7 @@ from app.services._uuid_utils import as_uuid
 from app.services.l1_assignment_service import hold_wiring_state
 from app.services.l2_membership_service import (
     JOIN_LOST_ALLOCATION_RELEASED,
+    JOIN_STARTED,
     KEY_ROW_ORDER,
     TEARDOWN_PENDING_VLAN_REMOVAL,
     _log_moved_join_parked,
@@ -50,10 +51,6 @@ from app.services.wiring_claim import (
 )
 
 logger = logging.getLogger(__name__)
-
-# The reason of a started join. Outside the pinned prefixes, so once the claim has ended the
-# retry drives the row, and the terminal teardown takes it up.
-JOIN_STARTED = "join started; its result is not recorded yet"
 
 _ROUND_LOST = object()
 

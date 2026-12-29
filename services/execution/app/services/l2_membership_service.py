@@ -69,6 +69,11 @@ TEARDOWN_PENDING_VLAN_REMOVAL = "reservation ended; pending VLAN removal"
 # the remove_from_vlan. Deliberately outside the non-retryable prefixes.
 FROZEN_JOIN_PENDING_REMOVAL = "join landed after wiring freeze; pending removal"
 
+# The reason of a started join (`l2_join_start`, WIRE-L2-9). Outside the pinned prefixes, so
+# once the claim has ended the retry drives the row, at the attempts cap too
+# (`due_failed_l2_rows`), and the terminal teardown takes it up.
+JOIN_STARTED = "join started; its result is not recorded yet"
+
 # Issue #479: a FROZEN reservation's stale ACTIVE membership discovered at record time
 # is parked under this reason. Unlike L1's record-time supersession (issue #461), the
 # row is NOT flipped straight to RELEASED: a successful add_to_vlan proves nothing
@@ -2302,6 +2307,11 @@ async def due_failed_l2_rows(
 ) -> list[L2PortAssignment]:
     """FAILED membership rows still under the attempts cap, oldest first, batch-capped.
 
+    A join that was started and whose pass recorded nothing (JOIN_STARTED, WIRE-L2-9) is a
+    candidate at the cap too, once its claim has ended: a save starts a join whatever the
+    row's attempts, and leaves it to its holder afterwards. The drive records an outcome,
+    which replaces the reason, so the cap holds again from there.
+
     The background auto-retry channel's per-tick L2 candidate set, the due_failed_rows
     analogue. It carries the same drive rule, wiring_due.tick_would_drive (issue
     #1190): a row with a pinned non-retryable reason and a build-direction row of a
@@ -2320,7 +2330,8 @@ async def due_failed_l2_rows(
         select(L2PortAssignment)
         .where(
             L2PortAssignment.status == "FAILED",
-            L2PortAssignment.attempts < max_attempts,
+            (L2PortAssignment.attempts < max_attempts)
+            | (L2PortAssignment.last_error == JOIN_STARTED),
             unclaimed(L2PortAssignment, now),
             tick_would_drive(L2PortAssignment),
         )
