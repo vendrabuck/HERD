@@ -407,17 +407,20 @@ export function EquipmentBrowser({
         className="px-3 py-2 border-b border-gray-200 bg-white"
       />
 
+      {/* Outside the list, which gives up its height first when the panel is full. */}
+      <ReadFailure
+        what="devices"
+        query={devicesQuery}
+        of={`${templateFilter} ${topoFilter} ${deviceSearch}`}
+        compact
+        className="mx-2 mt-2 shrink-0"
+      />
+
       {/* Device list */}
       <div ref={listRef} className="flex-1 overflow-y-auto p-2 space-y-1.5">
         {loadState(devicesQuery) === "loading" && (
           <p role="status" aria-live="polite" className="text-xs text-gray-500 text-center py-4">Loading devices...</p>
         )}
-        <ReadFailure
-          what="devices"
-          query={devicesQuery}
-          of={`${templateFilter} ${topoFilter} ${deviceSearch}`}
-          compact
-        />
         {devices && filteredDevices.length === 0 && (
           <p data-testid="equipment-empty" className="text-xs text-gray-500 text-center py-4">
             {paletteEmptyReason === "none" ? (
@@ -445,7 +448,7 @@ export function EquipmentBrowser({
 
       {/* Dynamic templates: hypervisor-backed, no physical device. Absent when
           the list was read and holds none; a list that was not read says so. */}
-      <ReadFailure what="dynamic templates" query={dynamicTemplatesQuery} isValid={isList} compact />
+      <ReadFailure what="dynamic templates" query={dynamicTemplatesQuery} isValid={isList} compact className="m-2 shrink-0" />
       {dynamicTemplates && (
         <div className="border-t border-gray-200 bg-white">
           <button
