@@ -1257,6 +1257,54 @@ def _push_result(
     )
 
 
+async def _push_config(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    device: CommitDevice,
+    body: dict[str, Any],
+    roles: Mapping[str, str],
+    *,
+    deadline_at: float,
+    deadline_text: str,
+) -> DeviceConfigResult:
+    """Push one device's configuration and say what became of it; never raises.
+
+    The push waits for execution's answer up to `configure_push_timeout()`, and no longer
+    than `deadline_at`. One whose request may have reached execution and got no answer, cut
+    off by its own timeout, a dropped connection, or the deadline, is `unknown`, never
+    `failed`: execution may still be configuring the device (issue #2042).
+    """
+
+    def result(status: str, error: str) -> DeviceConfigResult:
+        return DeviceConfigResult(
+            role=device.role, device_id=device.device_id, status=status, error=error
+        )
+
+    url = f"{settings.execution_service_url.rstrip('/')}/execute"
+    log = {"device_id": device.device_id}
+    try:
+        async with asyncio.timeout_at(deadline_at):
+            resp = await client.post(
+                url, json=body, headers=headers, timeout=configure_push_timeout()
+            )
+    except TimeoutError:
+        logger.warning(
+            "ai_commit_config_push_deadline_passed",
+            extra={**log, "deadline_s": settings.ai_commit_config_deadline_s},
+        )
+        return result("unknown", PUSH_DEADLINE_IN_FLIGHT_TEXT.format(deadline=deadline_text))
+    except PUSH_NOT_SENT_ERRORS as exc:
+        # Issue #1036: the class only, never the URL-bearing text.
+        return result("failed", f"request failed ({type(exc).__name__})")
+    except Exception as exc:
+        error_class = type(exc).__name__
+        logger.warning("ai_commit_config_push_no_answer", extra={**log, "error_class": error_class})
+        return result("unknown", PUSH_NO_ANSWER_TEXT.format(error_class=error_class))
+    if resp.status_code >= 400:
+        return result("failed", _shown_reason(_refusal_body(resp), resp.status_code, roles))
+    return _push_result(device, resp, roles)
+
+
 async def _apply_configs(
     client: httpx.AsyncClient,
     headers: dict[str, str],
@@ -1272,18 +1320,13 @@ async def _apply_configs(
     a blocked commit. Config is optional, so devices without a config are marked
     'skipped'.
 
-    Issue #2042: each push waits for execution's answer up to
-    `configure_push_timeout()`, and all pushes together end by
-    AI_COMMIT_CONFIG_DEADLINE_S after this function starts. A push whose request may have
-    reached execution and got no answer, cut off by its own timeout, a dropped
-    connection, or the deadline, is `unknown`, never `failed`: execution may still be
-    configuring the device. A device the deadline left unattempted is `skipped` with
+    Issue #2042: all pushes together end by AI_COMMIT_CONFIG_DEADLINE_S after this
+    function starts. A device the deadline left unattempted is `skipped` with
     PUSH_DEADLINE_NOT_REACHED_TEXT.
     """
-    url = f"{settings.execution_service_url.rstrip('/')}/execute"
     deadline_s = settings.ai_commit_config_deadline_s
     deadline_at = asyncio.get_running_loop().time() + deadline_s
-    push_timeout = configure_push_timeout()
+    deadline_text = f"{deadline_s:g}"
     roles = _roles_by_device_id(req)
     results: list[DeviceConfigResult] = []
     not_attempted: list[str] = []
@@ -1300,7 +1343,7 @@ async def _apply_configs(
                     role=device.role,
                     device_id=device.device_id,
                     status="skipped",
-                    error=PUSH_DEADLINE_NOT_REACHED_TEXT.format(deadline=f"{deadline_s:g}"),
+                    error=PUSH_DEADLINE_NOT_REACHED_TEXT.format(deadline=deadline_text),
                 )
             )
             continue
@@ -1311,60 +1354,17 @@ async def _apply_configs(
             "reservation_id": reservation_id,
             "method_kwargs": device.config,
         }
-        try:
-            async with asyncio.timeout_at(deadline_at):
-                resp = await client.post(url, json=body, headers=headers, timeout=push_timeout)
-        except TimeoutError:
-            logger.warning(
-                "ai_commit_config_push_deadline_passed",
-                extra={"device_id": device.device_id, "deadline_s": deadline_s},
+        results.append(
+            await _push_config(
+                client,
+                headers,
+                device,
+                body,
+                roles,
+                deadline_at=deadline_at,
+                deadline_text=deadline_text,
             )
-            results.append(
-                DeviceConfigResult(
-                    role=device.role,
-                    device_id=device.device_id,
-                    status="unknown",
-                    error=PUSH_DEADLINE_IN_FLIGHT_TEXT.format(deadline=f"{deadline_s:g}"),
-                )
-            )
-            continue
-        except PUSH_NOT_SENT_ERRORS as exc:
-            results.append(
-                DeviceConfigResult(
-                    role=device.role,
-                    device_id=device.device_id,
-                    status="failed",
-                    # Issue #1036: the class only, never the URL-bearing text.
-                    error=f"request failed ({type(exc).__name__})",
-                )
-            )
-            continue
-        except Exception as exc:
-            logger.warning(
-                "ai_commit_config_push_no_answer",
-                extra={"device_id": device.device_id, "error_class": type(exc).__name__},
-            )
-            results.append(
-                DeviceConfigResult(
-                    role=device.role,
-                    device_id=device.device_id,
-                    status="unknown",
-                    error=PUSH_NO_ANSWER_TEXT.format(error_class=type(exc).__name__),
-                )
-            )
-            continue
-        if resp.status_code >= 400:
-            error_text = _shown_reason(_refusal_body(resp), resp.status_code, roles)
-            results.append(
-                DeviceConfigResult(
-                    role=device.role,
-                    device_id=device.device_id,
-                    status="failed",
-                    error=error_text,
-                )
-            )
-            continue
-        results.append(_push_result(device, resp, roles))
+        )
     if not_attempted:
         # Ids and a count only (AI-LOG-6): which devices the deadline left
         # unconfigured, since the toast gives counts and the results are not kept.
