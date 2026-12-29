@@ -237,6 +237,19 @@ describe("toastReservationSaveFailure (issue #1939)", () => {
     toastReservationSaveFailure(new Error("Network Error"), "Fallback", nameOf);
     expect(toastError).toHaveBeenLastCalledWith("Fallback");
   });
+
+  it("says first that nothing was changed for a 503, and for no other status", () => {
+    const failed = (status: number, body: unknown = { detail: "the reason" }) => {
+      toastReservationSaveFailure(conflictError(body, status), "Fallback", nameOf);
+      return toastError.mock.lastCall?.[0];
+    };
+    const unchanged = "The reservation was not changed. Try again in a minute. Reason: ";
+    expect(failed(503)).toBe(`${unchanged}the reason`);
+    expect(failed(503, "<html>")).toBe(`${unchanged}Fallback`);
+    // With these the edit may have been carried out.
+    for (const status of [500, 502, 504]) expect(failed(status)).toBe("the reason");
+    expect(failed(409)).toBe("the reason");
+  });
 });
 
 describe("toastReservationSaveFailure on a device-set edit (issue #2240)", () => {
