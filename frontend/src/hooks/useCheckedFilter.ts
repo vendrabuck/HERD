@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useHeldFailure } from "@/hooks/useHeldFailure";
 import { loadState, type LoadableQuery } from "@/lib/loadState";
 
 /** What a page does with one filter value that is checked against a list it loads. */
@@ -63,9 +64,8 @@ export interface PageCheckedFilter extends CheckedFilter {
 /**
  * `checkFilter` for a page, with the two things that depend on what came before.
  *
- * A failed list stays failed, with its reason, until it is read: TanStack Query
- * puts a query that never loaded back to pending on every refetch (a Retry, a
- * return to the window), and the rows on screen are still unfiltered then.
+ * A failed list stays failed, with its reason, until it is read (`useHeldFailure`):
+ * the rows on screen are still unfiltered while it is asked again.
  *
  * A saved value also starts to apply without a click, when a Retry succeeds.
  * `onAppliedChange` runs on every change of what is applied, so the page can
@@ -78,20 +78,12 @@ export function useCheckedFilter<T>(
   check: FilterCheck<T>,
   onAppliedChange: () => void,
 ): PageCheckedFilter {
-  const [failure, setFailure] = useState<{ error: unknown } | null>(null);
-  const state = loadState(list, undefined, check.isValid);
-  if (state === "error" && (failure === null || failure.error !== list.error)) {
-    setFailure({ error: list.error });
-  } else if (state === "loaded" && failure !== null) {
-    setFailure(null);
-  }
-  const stillFailed = state === "loading" && failure !== null;
-  const read: LoadableQuery<T> = stillFailed ? { data: undefined, isError: true } : list;
+  const read = useHeldFailure(list, check.isValid);
   const result = checkFilter(value, read, check);
   const [lastApplied, setLastApplied] = useState(result.applied);
   if (lastApplied !== result.applied) {
     setLastApplied(result.applied);
     onAppliedChange();
   }
-  return { ...result, listError: stillFailed ? failure.error : list.error };
+  return { ...result, listError: read.error };
 }
