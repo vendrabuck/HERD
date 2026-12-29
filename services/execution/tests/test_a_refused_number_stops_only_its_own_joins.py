@@ -178,6 +178,18 @@ async def test_a_pending_join_keeps_the_released_allocation_it_names(stage):
     assert len(await stage.rows_of_port(stage.a, stage.s1, P1)) == 1
 
 
+async def test_of_two_pending_joins_the_oldest_records_the_refusal(stage):
+    """The first of the port's rows in the one order every pick takes (WIRE-L2-7)."""
+    va = await released_allocation(stage, stage.s1)
+    await stage.fill(stage.s1)
+    newer = await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE", va, age=1)
+    oldest = await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE")
+    before = await stage.written(newer)
+    assert await stage.event((stage.s1, P1)) == "ack"
+    assert await stage.written(oldest) == ("FAILED", "ACTIVE", 3, REASON, None, NIL)
+    assert await stage.written(newer) == before
+
+
 async def test_a_pending_join_on_a_number_out_of_reach_is_parked_there(stage):
     """A pinned pending join names an ACTIVE allocation that no longer reaches the switch.
     Left on it with a retryable reason, the tick would join the port on that number, which
