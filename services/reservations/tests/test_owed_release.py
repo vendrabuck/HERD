@@ -702,6 +702,27 @@ async def test_a_try_settles_only_the_debt_it_read(inv):
         assert (await _debt(rid, device)).refusals == 0
 
 
+async def test_a_release_reads_the_debts_of_its_own_reservation():
+    """Two reservations may owe one device; each settles its own."""
+    device, mine, another = (uuid.uuid4() for _ in range(3))
+    for first, second in ((mine, another), (another, mine)):
+        await _owe(first, device)
+        await _owe(second, device)
+        async with Session() as s:
+            [debt] = await owed_release.read(s, mine, [device])
+            assert await owed_release.confirm(s, [debt]) == [debt]
+
+
+async def test_the_sweeps_stamp_is_committed_before_the_try():
+    """So it stands whatever the try does, and no lock on the row is held meanwhile."""
+    device = uuid.uuid4()
+    await _owe(uuid.uuid4(), device)
+    async with Session() as s:
+        debt = await owed_release.take_next(s, NOW + HOUR)
+        assert debt.device_id == device
+        assert not s.in_transaction()
+
+
 async def test_a_device_that_is_owed_no_longer_is_not_written(inv):
     device = _add_device(inv)
     async with Session() as s:
