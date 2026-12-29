@@ -655,8 +655,9 @@ async def _run_owed_release_reconcile() -> None:
         async with AsyncSessionLocal() as db:
             if await owed_release.count_refusal(db, debt):
                 logger.error(
-                    "Reservation %s: inventory refused the release of device %s %d times; "
-                    "giving it up. The device may still show RESERVED: set its status by hand",
+                    "Reservation %s: giving up the release of device %s after %d tries "
+                    "inventory answered with an error. If no reservation has the device and it "
+                    "still shows RESERVED, set its status by hand",
                     debt.reservation_id,
                     debt.device_id,
                     owed_release.MAX_REFUSALS,

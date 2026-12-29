@@ -520,7 +520,8 @@ of use, nor from an instance device that execution is about to delete, so look a
 you change it. To free one, set its status to `AVAILABLE` on its page in the web app. Do it
 when no booking of the device is about to start: a status set by hand is not held back by a
 reservation. The same query finds a device whose release was given up
-(`owed_release_given_up` in the reservations log).
+(`owed_release_given_up` in the reservations log) when it still shows `RESERVED` and no
+reservation has it.
 
 ### Wires of devices a reservation no longer holds
 

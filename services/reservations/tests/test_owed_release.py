@@ -449,6 +449,20 @@ async def test_a_held_device_whose_read_is_an_error_answer_counts_as_a_refused_t
     assert (await _debt(rid, device)).refusals == 1
 
 
+async def test_a_first_try_leaves_a_held_device_it_cannot_read_to_the_sweep(inv, client):
+    """An earlier try of this reservation may still be applied over the holder's RESERVED."""
+    device = _add_device(inv)
+    rid = await _insert(ACTIVE, [device])
+    await _insert(ACTIVE, [device])
+    inv.down = True
+    assert (await client.delete(f"/{rid}")).status_code == 204
+    assert await _owed() == {(rid, device)}
+    inv.down = False
+    inv.devices[device]["status"] = "AVAILABLE"
+    await sweep()
+    assert (inv.status(device), await _owed()) == ("RESERVED", set())
+
+
 async def test_a_first_try_leaves_a_held_device_that_reads_available_to_the_sweep(inv, client):
     """The request makes one write at most; its other device is released all the same."""
     device, other = _add_device(inv, status="AVAILABLE"), _add_device(inv)
@@ -860,7 +874,8 @@ async def test_a_debt_ends_after_its_last_refusal_and_says_so(inv, monkeypatch, 
     assert await _owed() == set()
     [line] = _actions(caplog, "owed_release_given_up")
     assert (line.reservation_id, line.device_id) == (str(rid), str(device))
-    assert "refused the release of device" in line.getMessage()
+    assert "giving up the release of device" in line.getMessage()
+    assert "If no reservation has the device" in line.getMessage()
     calls = len(inv.calls)
     await sweep()
     assert len(inv.calls) == calls
