@@ -2,6 +2,7 @@ import type { MouseEvent, ReactNode, RefObject } from "react";
 import { Button } from "@/components/ui/Button";
 import type { TopologyType } from "@/types/device.types";
 import { PortColumn, type Side } from "./PortColumn";
+import { Announcement } from "./Announcement";
 import { PortName } from "./PortName";
 import type { PickedLine } from "./portRule";
 import type { PortPickerState } from "./usePortPicker";
@@ -189,7 +190,7 @@ export function PortPicker<Line extends PickedLine>({
   actions,
   ...area
 }: PortPickerProps<Line>) {
-  const { availability, armed, dragFrom, lines, freeCounts, errorMessage, reviewOpen, setReviewOpen } =
+  const { availability, armed, dragFrom, lines, freeCounts, reviewOpen, setReviewOpen } =
     picker;
   const { areaRef, areaWidth, geomById, registerRow, onScroll } = useLineGeometry(
     lines,
@@ -275,7 +276,7 @@ export function PortPicker<Line extends PickedLine>({
             Free ports: {freeCounts.source} {sideNames.source}, {freeCounts.target} {sideNames.target}
           </p>
           {notes}
-          {errorMessage && <p className="text-xs text-red-600 mt-0.5">{errorMessage}</p>}
+          <Announcement said={picker.message} />
         </div>
         <Button variant="ghost" size="sm" onClick={() => setReviewOpen(!reviewOpen)}>
           Review ({lines.length})

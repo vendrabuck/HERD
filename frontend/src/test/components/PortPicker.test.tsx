@@ -389,6 +389,63 @@ describe.each([
     expect(within(screen.getByTestId("review-strip")).getByText(/^No connections/)).toBeInTheDocument();
   });
 
+  // A refusal is in a live region, so a screen reader reads it out (issue #2508).
+  describe("the message", () => {
+    const wired = "eth1 already has a line in this session";
+
+    it("is an alert while it is on screen, and none is there once it is cleared", () => {
+      open();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      drag(row("sp1"), row("tp1"));
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      click(row("sp1"));
+      expect(screen.getByRole("alert")).toHaveTextContent(wired);
+      expect(screen.getByRole("alert").querySelector("bdi")).toHaveTextContent("eth1");
+      click(row("sp2"));
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it("the same refusal again is a new alert, so it is read out again", () => {
+      open();
+      drag(row("sp1"), row("tp1"));
+      const seen = new Set<Element>();
+      for (let i = 0; i < 3; i++) {
+        click(row("sp1"));
+        expect(screen.getByRole("alert")).toHaveTextContent(wired);
+        seen.add(screen.getByRole("alert"));
+      }
+      expect(seen.size).toBe(3);
+    });
+
+    it("stays the same alert while the dialog renders again for another reason", () => {
+      open();
+      drag(row("sp1"), row("tp1"));
+      click(row("sp1"));
+      const alert = screen.getByRole("alert");
+      fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "eth" } });
+      expect(screen.getByRole("alert")).toBe(alert);
+    });
+
+    it("does not move the focus", () => {
+      open();
+      const button = screen.getByRole("button", { name: "Connect 1:1 in order" });
+      button.focus();
+      fireEvent.click(button);
+      fireEvent.click(button);
+      expect(screen.getByRole("alert")).toHaveTextContent("No free ports left to pair");
+      expect(button).toHaveFocus();
+    });
+
+    it("the hint and the count of free ports are not announced", () => {
+      open();
+      click(row("sp1"));
+      for (const text of [/ selected\. /, /^Free ports:/]) {
+        const el = screen.getByText((_c, e) => e?.tagName === "P" && text.test(e.textContent ?? ""));
+        expect(el.closest("[role=alert], [role=status], [aria-live]")).toBeNull();
+      }
+    });
+  });
+
   // Both devices are one (a loopback): each port is shown twice and is one port.
   describe("with one device on both sides", () => {
     const rows = (portId: string) => screen.getAllByTestId(`port-row-${portId}`);

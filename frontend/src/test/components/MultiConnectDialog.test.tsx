@@ -625,6 +625,62 @@ describe("MultiConnectDialog", () => {
     expect(screen.getByRole("button", { name: "Create 2 connections" })).toBeEnabled();
   });
 
+  // What Create ends in is read out once, and again after each retry (issue #2508).
+  it("each refused or partly refused batch, and each failed request, is one new alert", async () => {
+    const refused = (created: number): BulkConnectionResult => ({
+      created,
+      rejected: 1,
+      rows: [0, 1].slice(0, created + 1).map((index) => ({
+        index,
+        status: index < created ? ("created" as const) : ("rejected" as const),
+        connection_id: index < created ? "c" : null,
+        error: index < created ? null : "no",
+      })),
+    });
+    const onSubmit = vi
+      .fn()
+      .mockResolvedValueOnce(refused(1))
+      .mockResolvedValueOnce(refused(0))
+      .mockResolvedValueOnce(refused(0))
+      .mockRejectedValueOnce({ response: { status: 500, data: { detail: "cabling is down" } } })
+      .mockRejectedValueOnce({ response: { status: 500, data: { detail: "cabling is down" } } });
+    render(<MultiConnectDialog {...baseProps({ onSubmit })} />);
+    pickBothDevices();
+    connectViaClick("eth1", "0/0/1");
+    connectViaClick("eth2", "0/0/2");
+    const seen = new Set<Element>();
+    const words = [
+      "Created 1 of 2 connections, 1 rejected. Fix the flagged lines and retry.",
+      "Created 0 of 1 connection, 1 rejected. Fix the flagged lines and retry.",
+      "Created 0 of 1 connection, 1 rejected. Fix the flagged lines and retry.",
+      "cabling is down",
+      "cabling is down",
+    ];
+    for (const text of words) {
+      fireEvent.click(screen.getByRole("button", { name: /^Create \d connections?$/ }));
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(await screen.findByRole("alert")).toHaveTextContent(text);
+      seen.add(screen.getByRole("alert"));
+      await screen.findByRole("button", { name: "Create 1 connection" });
+    }
+    expect(seen.size).toBe(words.length);
+  });
+
+  it("each refusal of its own is an alert, gone when it is answered", () => {
+    render(<MultiConnectDialog {...baseProps()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Connect 1:1 in order" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Pick a device on each side first");
+    pickBothDevices();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    connectViaClick("eth1", "0/0/1");
+    fireEvent.click(screen.getAllByRole("button", { name: "Change" })[0]);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Staged connections were cleared because the device changed",
+    );
+    pickDevice("Device A", DEVICE_A_NAME);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("refuses to submit a batch past the server cap instead of letting the whole batch fail", async () => {
     const bigSource = ports(210, SOURCE_DEVICE, "sa");
     const bigTarget = ports(210, TARGET_DEVICE, "tb");
@@ -640,7 +696,7 @@ describe("MultiConnectDialog", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Create 210 connections" }));
     expect(
-      screen.getByText("Batches are capped at 200 connections; remove some lines"),
+      within(screen.getByRole("alert")).getByText("Batches are capped at 200 connections; remove some lines"),
     ).toBeInTheDocument();
     expect(onSubmit).not.toHaveBeenCalled();
   });

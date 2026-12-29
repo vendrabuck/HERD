@@ -6,6 +6,8 @@ import { BULK_CONNECTION_LIMIT, useDeviceConnections } from "@/api/connections";
 import { usePortAvailability } from "@/components/topology-editor/wiring/usePortAvailability";
 import type { Side } from "@/components/topology-editor/wiring/PortColumn";
 import { PortName } from "@/components/topology-editor/wiring/PortName";
+import { Announcement } from "@/components/topology-editor/wiring/Announcement";
+import { useAnnouncement } from "@/components/topology-editor/wiring/useAnnouncement";
 import { PortPicker } from "@/components/topology-editor/wiring/PortPicker";
 import { usePortPicker } from "@/components/topology-editor/wiring/usePortPicker";
 import { DeviceSearchPicker, type PickedDevice } from "./DeviceSearchPicker";
@@ -79,7 +81,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
   // to cabled port NAMES; duplicate detection needs the raw pairs.
   const { data: deviceAConnections } = useDeviceConnections(deviceA?.id);
 
-  const [summary, setSummary] = useState<string | null>(null);
+  const [summary, saySummary] = useAnnouncement();
   const [submitting, setSubmitting] = useState(false);
   const [connectionType, setConnectionType] = useState("ethernet");
   const [notes, setNotes] = useState("");
@@ -106,24 +108,24 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
 
   const picker = usePortPicker({ availability, link: "cable", busy: submitting, newLine: buildLine });
   const { lines, setLines, selectLine, setReviewOpen, canConfirm } = picker;
-  const { setErrorMessage, disarm, onFilterChange } = picker;
+  const { say, disarm, onFilterChange } = picker;
   const duplicateCount = useMemo(() => lines.filter((l) => l.duplicate).length, [lines]);
 
   const handleConfirm = useCallback(async () => {
     if (!deviceA || !deviceB || !canConfirm) return;
     if (lines.length > BULK_CONNECTION_LIMIT) {
-      setErrorMessage(`Batches are capped at ${BULK_CONNECTION_LIMIT} connections; remove some lines`);
+      say(`Batches are capped at ${BULK_CONNECTION_LIMIT} connections; remove some lines`);
       return;
     }
     setSubmitting(true);
-    setErrorMessage(null);
+    say(null);
+    saySummary(null);
     try {
       const items = buildBulkItems(lines, deviceA.id, deviceB.id, connectionType, notes);
       const result = await onSubmit(items);
       const outcome = applyBulkResult(lines, result);
       if (outcome.remaining.length === 0) {
         setLines([]);
-        setSummary(null);
         onSuccess(result.created);
         return;
       }
@@ -131,11 +133,11 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
       // them would duplicate real cabling, which the backend permits), the
       // rejected ones stay with their reason so a retry sends only failures.
       setLines(outcome.remaining);
-      setSummary(outcome.summary);
+      saySummary(outcome.summary);
       selectLine(null);
       setReviewOpen(true);
     } catch (err: unknown) {
-      setErrorMessage(errorDetail(err, "Failed to create connections"));
+      say(errorDetail(err, "Failed to create connections"));
     } finally {
       setSubmitting(false);
     }
@@ -151,7 +153,8 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
     setLines,
     selectLine,
     setReviewOpen,
-    setErrorMessage,
+    say,
+    saySummary,
   ]);
 
   const handleDeviceChange = useCallback(
@@ -159,12 +162,12 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
       if (side === "source") setDeviceA(device);
       else setDeviceB(device);
       selectLine(null);
-      setSummary(null);
+      saySummary(null);
       onFilterChange[side]("");
       disarm(lines.length > 0 ? "Staged connections were cleared because the device changed" : null);
       setLines([]);
     },
-    [lines.length, onFilterChange, setLines, selectLine, disarm],
+    [lines.length, onFilterChange, setLines, selectLine, saySummary, disarm],
   );
 
   const selectSourceDevice = useCallback(
@@ -324,11 +327,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
                     : `${duplicateCount} staged pairs duplicate an existing connection`}
                 </p>
               )}
-              {summary && (
-                <p data-testid="submit-summary" className="text-xs text-red-600 mt-0.5">
-                  {summary}
-                </p>
-              )}
+              <Announcement said={summary} testId="submit-summary" />
             </>
           }
           actions={

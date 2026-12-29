@@ -16,6 +16,7 @@ import {
 import type { PortAvailabilityResult } from "./usePortAvailability";
 import { filterPorts } from "./filterPorts";
 import { useBySide } from "./bySide";
+import { useAnnouncement } from "./useAnnouncement";
 import { usePortPress, type DropRow, type PortSelection } from "./usePortPress";
 
 export interface PortPickerOptions<Line extends PickedLine> {
@@ -137,16 +138,16 @@ export function usePortPicker<Line extends PickedLine>({
   const lists = usePortLists(availability.source.ports, availability.target.ports, visuals);
   const [armed, setArmed] = useState<PortSelection | null>(null);
   // A message naming a port holds the name in its own <bdi> (issue #1854).
-  const [errorMessage, setErrorMessage] = useState<ReactNode>(null);
+  const [message, say] = useAnnouncement();
 
   const arm = useCallback((selection: PortSelection | null) => {
     setArmed(selection);
-    setErrorMessage(null);
-  }, []);
-  const disarm = useCallback((message: ReactNode) => {
+    say(null);
+  }, [say]);
+  const disarm = useCallback((why: ReactNode) => {
     setArmed(null);
-    setErrorMessage(message);
-  }, []);
+    say(why);
+  }, [say]);
 
   const complete = useCallback(
     (a: PortSelection, b: PortSelection) => {
@@ -167,14 +168,14 @@ export function usePortPicker<Line extends PickedLine>({
     const answer = pairsInOrder(deviceIds, freeShown);
     if ("refusal" in answer) {
       // The armed port stays: a refusal does not drop what the person picked.
-      setErrorMessage(answer.refusal);
+      say(answer.refusal);
       return;
     }
     const added = answer.pairs.map(([from, to]) => newLine(from, to));
     setLines((prev) => [...prev, ...added]);
     // Whatever was armed may now be part of these lines.
     disarm(null);
-  }, [disabled, deviceIds, freeShown, newLine, setLines, disarm]);
+  }, [disabled, deviceIds, freeShown, newLine, setLines, say, disarm]);
 
   // The one way a port is picked, by a click and by the keyboard.
   const activate = useCallback(
@@ -182,7 +183,7 @@ export function usePortPicker<Line extends PickedLine>({
       if (disabled) return;
       const refusal = portRefusal(port.name, visuals[side].get(port.id));
       if (refusal) {
-        setErrorMessage(refusal);
+        say(refusal);
         return;
       }
       if (!armed) {
@@ -200,7 +201,7 @@ export function usePortPicker<Line extends PickedLine>({
       }
       complete(armed, { side, port });
     },
-    [disabled, visuals, armed, arm, disarm, complete],
+    [disabled, visuals, armed, arm, say, disarm, complete],
   );
 
   const drop = useCallback(
@@ -230,8 +231,8 @@ export function usePortPicker<Line extends PickedLine>({
     armed,
     dragFrom,
     hint: hintOf(deviceIds, armed, dragFrom),
-    errorMessage,
-    setErrorMessage,
+    message,
+    say,
     disarm,
     connectInOrder,
     onPortMouseDown,
