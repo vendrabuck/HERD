@@ -133,6 +133,20 @@ async def test_a_total_on_a_half_is_one_value_in_every_section_and_order(order, 
         assert "0.0036" in report_to_csv(report, section)
 
 
+async def test_a_device_reserved_by_one_and_crossed_by_another_is_rounded_once():
+    """Two tenths of a second each way: 0.0001 hours each, and 0.0001 together."""
+    short = timedelta(seconds=0.2)
+    await _store([_reservation(1, lasts=short), _reservation(2, lasts=short, device_ids=[])])
+    touched = {uuid.UUID(int=2): [DEVICE]}
+    with patch(
+        "app.services.reporting_service._fetch_transit_devices", AsyncMock(return_value=touched)
+    ):
+        report = await _report()
+    [device], [by_purpose] = report.by_device, report.by_device_purpose
+    assert (device.reservation_count, device.hours, device.transit_hours) == (2, 0.0001, 0.0001)
+    assert (by_purpose.device_hours, by_purpose.transit_device_hours) == (0.0001, 0.0001)
+
+
 def _whole(report) -> tuple:
     """All a reader is given: the JSON body and every CSV."""
     report.by_group = rollup_by_group(report.by_user, {})
