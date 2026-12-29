@@ -775,8 +775,7 @@ and TOPO-PRUNE-1.
 
 A fork save, a fork create, and a prune are each made for one device set: the first two
 send it as `member_device_ids`, the third names the devices that left it. Reservations owns
-the set and cabling owns the fork, and a call can reach cabling after the set has changed.
-A number now says which set a call was made for.
+the set and cabling owns the fork. A number says which set a call was made for.
 
 - **Decided.** Reservations keeps one number for each reservation's device set. Every change
   of the set raises it, in the transaction of the change, so a number names one set. Each of
@@ -801,10 +800,10 @@ A number now says which set a call was made for.
   (TOPO-ORDER-1, TOPO-ORDER-2). A draft and a restore carry no number: they wire nothing. The
   end of a reservation raises none: the archive freezes the fork, and a save already on its
   way is stored until then, at most 20 seconds after it was sent.
-- **Not taken.** Cabling could ask reservations for the set inside the save, but the answer
-  can be old by the time the save commits, and the two services would call each other in a
-  circle. Cabling could keep the set itself instead of its number; that changes which wires a
-  prune releases, and can still follow, since the number stays the same.
+- **Not taken.** Cabling could ask reservations for the set inside the save, but then
+  the two services would call each other in a circle. Cabling could keep the set itself
+  instead of its number; that changes which wires a prune releases, and can still follow,
+  since the number stays the same.
 
 **Rules.** `docs/specs/reservations.md` RES-FORK-17, RES-FORK-27, and the new RES-FORK-28;
 `docs/specs/topology.md` TOPO-PRUNE-5 and the new TOPO-ORDER-3.

@@ -9,7 +9,7 @@ draft, wiring, and versions. The row is keyed by the reservation, whose table is
 service's, so it has no foreign key. Cabling code from before this revision ignores the
 table.
 
-Downgrade drops the table: writes are then taken whatever device set they were made for.
+Downgrade drops the table, which only code from this revision on reads.
 
 Revision ID: 0019
 Revises: 0018

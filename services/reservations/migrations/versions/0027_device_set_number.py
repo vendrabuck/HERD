@@ -8,8 +8,8 @@ One column with a constant default, so no row is rewritten and the table's lock 
 only for the catalog change. Every existing row reads 0, which is a number like any
 other: cabling has been told none for it yet.
 
-Old code beside new code: a process that predates the column changes the set and raises
-nothing. Stop it before a new one starts.
+Old code beside new code: only a process of this revision on raises the number. Stop one
+that predates it before a new one starts.
 
 Downgrade drops the column. Cabling keeps the numbers it was told, so a later upgrade
 starts below them; the first refused call raises the reservation's number past cabling's.
