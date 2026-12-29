@@ -257,14 +257,16 @@ async def _present_dynamic_create(client):
 
 
 async def _patch(client):
-    """Adds D and removes E from an ACTIVE row, so the edit owes a prune too."""
-    keep = uuid.uuid4()
+    """Adds D and an exclusive device and removes E from an ACTIVE row, so the edit reads
+    what the row holds after it reserved the exclusive one, and owes a prune too."""
+    keep, added = uuid.uuid4(), uuid.uuid4()
     mine = await _insert([E, keep], NOW, NOW + 3 * H, status=ReservationStatus.ACTIVE)
     await _insert([D], NOW + 2 * H, NOW + 3 * H)
     pruned = httpx.Response(200, json={"changed": True, "version_number": 2, "released": []})
     with patch(f"{SVC}._cabling_fork_call", new=TakingNumbers(AsyncMock(return_value=pruned))):
-        resp = await client.patch(f"/{mine}", json={"device_ids": [str(keep), str(D)]})
-    prune = [
+        resp = await client.patch(f"/{mine}", json={"device_ids": [str(keep), str(D), str(added)]})
+    own = [
+        "_hold_added_devices_after_edit",
         "_release_exclusive_devices_best_effort",
         "device_set_to_send",
         "_devices_marked_for_a_prune",
@@ -272,7 +274,7 @@ async def _patch(client):
         "_clear_pending_fork_prune",
     ]
     events = ["herd.reservations.updated", "herd.reservations.wiring_changed"]
-    return resp, 200, "ACTIVE", [*prune, "_report_overlaps"], events
+    return resp, 200, "ACTIVE", [*own, "_report_overlaps"], events
 
 
 async def _provision_result(client):
