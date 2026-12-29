@@ -92,7 +92,9 @@ the signal is meant to meet (issue #2046), and no number of seconds stands for o
   default action in it as the other signals do, that it is ready
   (`_HeldTeardowns.wait_for_teardown`), so the signal is certain to end it. A command
   line in /proc is no such proof: a SIGINT that reached a holder still starting was
-  printed and ignored, and the teardown never ended;
+  printed and ignored, and the teardown never ended
+  (`test_a_holder_still_starting_is_never_signalled` holds that start open, so a test
+  that signals too early fails on every run);
 - a stubbed step or suite: it has logged its `hold`, after it set its own signals;
 - a process a test holds stopped: its state reads `T`;
 - a gate that was reaped: its pid is gone from /proc.
@@ -2855,6 +2857,17 @@ _HOLDER = (
     "    time.sleep(0.02)\n"
 )
 
+# Put before `_HOLDER`, holds Python's start open for a second inside a callback, where a
+# KeyboardInterrupt is printed and ignored. The holder's own start has such callbacks (the
+# import system's), but a SIGINT meets one only now and then.
+_SLOW_START = (
+    "import time, weakref\n"
+    "class Held: pass\n"
+    "held = Held()\n"
+    "callback = weakref.ref(held, lambda _: time.sleep(1))\n"
+    "del held\n"
+)
+
 # Exactly what locust's key poller does to a terminal stdin (tty.setcbreak, then the
 # old modes back); from a background process group of the terminal's own session,
 # the kernel stops the whole group with SIGTTOU.
@@ -3411,6 +3424,25 @@ def test_one_signal_cutting_short_the_teardown_the_other_started_starts_it_again
     status, text = gate.finish()
     assert _teardowns(text) == ["start", "start", "done", "start", "done"], text
     _assert_gate_make_ended(text, status, signals)
+
+
+@_needs_make
+def test_a_holder_still_starting_is_never_signalled(processes, make_dir):
+    # The first case above with every holder's start held open: a SIGINT sent before the
+    # holder has said it is ready is printed and ignored there, that teardown never ends,
+    # and no second one starts (a CI run of issue #2046). The second of the held start is
+    # a lower bound that only gives an early signal time to show; no speed of the host
+    # can fail this test.
+    processes.env["HOLDER"] = _SLOW_START + _HOLDER
+    gate = _HeldTeardowns(processes, make_dir, "SLOW=300")
+    _wait_for_the_slow_phase(processes, gate.run.wait_for)
+    gate.signal(signal.SIGTERM)
+    gate.wait_for_teardown(1)
+    gate.signal(signal.SIGINT)
+    gate.wait_for_teardown(2)
+    status, text = gate.finish()
+    assert _teardowns(text) == ["start", "start", "done", "start", "done"], text
+    _assert_gate_make_ended(text, status, (signal.SIGTERM, signal.SIGINT))
 
 
 def _stack_shell(gate_make: int, token: str, shell: str = "/bin/sh") -> int:

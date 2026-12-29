@@ -60,7 +60,6 @@ import {
 } from "@/lib/statusPolling";
 import { nextForkWriteOrder } from "@/lib/forkWriteOrder";
 import {
-  detailText,
   errorDetail,
   hasFields,
   isInstantString,
@@ -69,7 +68,6 @@ import {
   isOptionalString,
   isString,
   isStringList,
-  responseDetail,
   structuredDetail,
 } from "@/lib/errors";
 import { appendReservationListFilters } from "@/lib/reservationFilters";
@@ -1092,7 +1090,7 @@ export function useRestoreForkVersion(reservationId: string) {
       toastRemovalFailure(
         err,
         FORK_RESTORE_ANSWER_LOST_TEXT,
-        (refused) => structuredMessage(refused) ?? errorDetail(refused, "Failed to restore version"),
+        "Failed to restore version",
         forkWriteMayBeStored,
       );
       readAgainWithoutWaiting(queryClient, { queryKey: forkKey(reservationId) });
@@ -1352,14 +1350,6 @@ export function forkWriteMayBeStored(err: unknown): boolean {
     REFUSES_WITH_4XX_ONLY(err) &&
     structuredDetail(err, 503, (d) => typeof d.error === "string") === null
   );
-}
-
-/** The `message` of a structured refusal, or null when it has none to show. */
-export function structuredMessage(err: unknown): string | null {
-  const detail = responseDetail(err);
-  if (!detail || typeof detail !== "object" || Array.isArray(detail)) return null;
-  const { message } = detail as { message?: unknown };
-  return typeof message === "string" ? detailText(message, "") || null : null;
 }
 
 // Narrow an axios error's response detail to the structured fork-save L3
