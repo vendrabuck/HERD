@@ -1,5 +1,5 @@
 """POST /devices/status/batch: one all-or-nothing status write for many devices
-(issue #1351, INV-STATUS-10 to INV-STATUS-13).
+(issue #1351, INV-STATUS-10 to INV-STATUS-14).
 
 Through the real route on the in-memory SQLite engine the other device tests use. The
 invariant is that after any answer either every listed device is at the requested
@@ -126,6 +126,48 @@ async def test_the_same_batch_sent_again_answers_the_same_and_changes_nothing(cl
     assert before[bystander] == DeviceStatus.AVAILABLE
 
 
+# --- `only_from`: a device at another status keeps it (issue #2531, INV-STATUS-14) -------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [s.value for s in DeviceStatus])
+@pytest.mark.parametrize("only_from", [s.value for s in DeviceStatus])
+async def test_only_from_changes_the_devices_at_that_status_and_no_other(client, only_from, target):
+    """One device at each status. The answer names those now at the target."""
+    at = {s.value: (await _devices(s.value, status=s))[0] for s in DeviceStatus}
+    (bystander,) = await _devices("bystander", status=DeviceStatus(only_from))
+    body = _body(at.values(), target) | {"only_from": only_from}
+    resp = await client.post(URL, json=body, headers=HEADERS)
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {
+        "status": target,
+        "device_ids": sorted({str(at[only_from]), str(at[target])}),
+    }
+    after = await _statuses()
+    for was, device in at.items():
+        assert after[device] == DeviceStatus(target if was == only_from else was)
+    assert after[bystander] == DeviceStatus(only_from)
+
+
+@pytest.mark.asyncio
+async def test_only_from_still_writes_nothing_when_an_id_is_unknown(client):
+    (held,) = await _devices("held", status=DeviceStatus.RESERVED)
+    unknown = uuid.uuid4()
+    body = _body([held, unknown], "AVAILABLE") | {"only_from": "RESERVED"}
+    resp = await client.post(URL, json=body, headers=HEADERS)
+    assert resp.status_code == 404
+    assert resp.json()["detail"]["device_ids"] == [str(unknown)]
+    assert (await _statuses())[held] == DeviceStatus.RESERVED
+
+
+@pytest.mark.asyncio
+async def test_an_only_from_of_null_is_the_plain_write(client):
+    listed = await _devices("a", status=DeviceStatus.OFFLINE)
+    resp = await client.post(URL, json=_body(listed) | {"only_from": None}, headers=HEADERS)
+    assert resp.json()["device_ids"] == [str(listed[0])]
+    assert (await _statuses())[listed[0]] == DeviceStatus.RESERVED
+
+
 # --- all or nothing: an unknown id anywhere writes nothing ------------------------------
 
 
@@ -221,12 +263,17 @@ async def test_the_cap_is_the_read_batch_cap_counted_before_deduplication(client
         ({"device_ids": ["{a}"], "status": "HELD"}, ["body", "status"], "enum"),
         ({"device_ids": ["{a}"]}, ["body", "status"], "missing"),
         (
+            {"device_ids": ["{a}"], "status": "RESERVED", "only_from": "HELD"},
+            ["body", "only_from"],
+            "enum",
+        ),
+        (
             {"device_ids": ["not-a-uuid"], "status": "RESERVED"},
             ["body", "device_ids", 0],
             "uuid_parsing",
         ),
     ],
-    ids=["empty", "no-ids", "bad-status", "no-status", "bad-id"],
+    ids=["empty", "no-ids", "bad-status", "no-status", "bad-only-from", "bad-id"],
 )
 async def test_a_body_the_schema_refuses_answers_422_and_writes_nothing(client, body, loc, kind):
     (a,) = await _devices("a")

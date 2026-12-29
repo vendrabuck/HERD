@@ -117,10 +117,13 @@ class DeviceStatusBatchRequest(BaseModel):
 
     device_ids: list[uuid.UUID] = Field(min_length=1, max_length=DEVICE_BATCH_MAX_IDS)
     status: DeviceStatus
+    # Change only the devices that are at this status, and leave each other one as it is.
+    only_from: DeviceStatus | None = None
 
 
 class DeviceStatusBatchResponse(BaseModel):
-    """The distinct ids now at `status`, sorted."""
+    """The distinct ids now at `status`, sorted. With `only_from` in the request, a listed
+    device that is not among them was at neither status and was left as it is."""
 
     status: DeviceStatus
     device_ids: list[uuid.UUID]
@@ -646,6 +649,9 @@ async def update_device_statuses_batch_internal(
     is 404 with `{"error": "devices_not_found", "device_ids": [...]}` naming every
     such id, so a caller releasing devices can drop them and send the rest. The same
     status sent again changes nothing, so a retry after an unknown outcome is safe.
+
+    With `only_from`, only the listed devices at that status are changed, so a status
+    somebody else has set stands, whenever they set it. One left as it is refuses nothing.
     """
     if not internal_token_matches(x_internal_token, settings.internal_api_token):
         raise HTTPException(status_code=403, detail="Invalid internal token")
@@ -660,10 +666,10 @@ async def update_device_statuses_batch_internal(
                 status_code=503,
                 detail="fault injection: simulated inventory status-update failure",
             )
-    missing = await set_device_statuses(db, ids, body.status)
+    missing, now_at_status = await set_device_statuses(db, ids, body.status, body.only_from)
     if missing:
         raise HTTPException(
             status_code=404,
             detail={"error": "devices_not_found", "device_ids": sorted(str(d) for d in missing)},
         )
-    return DeviceStatusBatchResponse(status=body.status, device_ids=sorted(ids, key=str))
+    return DeviceStatusBatchResponse(status=body.status, device_ids=sorted(now_at_status, key=str))
