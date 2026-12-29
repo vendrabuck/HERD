@@ -122,9 +122,9 @@ async def record_refused_join(
     The one record of a refusal, of a save and of a retry (WIRE-VLAN-3, WIRE-RETRY-8).
     `read` is the port's pending join as the pass read it, None when it has none.
 
-    Nothing is driven for the join, so nothing is recorded that would say otherwise: a new
+    Nothing is driven for the join, so nothing is recorded that says it was: a new
     row names no allocation, and an ended reservation gets no row and no write, since its
-    teardown settles the rows it finds and would not see this one. A pending join is written
+    teardown settles the rows it finds, and may be over. A pending join is written
     by row id, its allocation kept, and only while it is as read and no other pass holds it:
     a newer outcome stays, and of two passes refused at once one counts an attempt. One that
     names an ACTIVE allocation is parked there as an owed removal, beside a new row, as the

@@ -458,7 +458,7 @@ async def test_the_end_after_the_refusal_settles_the_row_undriven(stage):
 
 @pytest.mark.parametrize("pending", [False, True])
 async def test_a_save_whose_reservation_ended_meanwhile_records_no_refusal(stage, pending):
-    """The end is complete between the refusal and its record. A row written now would be
+    """The end is complete between the refusal and its record. A row written now is
     read by no teardown and driven by no retry."""
     await stage.fill(stage.s1)
     if pending:
@@ -655,7 +655,7 @@ async def test_a_tick_that_read_an_older_fork_leaves_a_newer_save_s_failed_join(
 
 async def test_a_number_lost_to_concurrent_writers_is_redelivered(stage):
     """WIRE-VLAN-2: nothing is driven, recorded, or stamped, and the redelivery applies it
-    all. A free number exists, so waiting for the retry would only be later."""
+    all. A free number exists, and the redelivery is seconds away."""
     va = await stage.allocation(stage.a, OLD_NUMBER, stage.s2)
     await stage.member(stage.s2, P1, va)
     before = await stage.live_rows()

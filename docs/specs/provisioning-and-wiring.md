@@ -945,7 +945,7 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   recorded: the teardown reads a row committed before the freeze and releases one that names
   no allocation with no driver call, since no switch was asked for the port, and settles one
   that keeps an allocation as any pending join (WIRE-TEARDOWN-6);
-  a row written after it would be read by no teardown and driven by no retry. Each refused
+  a row written after it is read by no teardown and driven by no retry. Each refused
   join of a save logs one warning with the action `wiring_save_allocation_refused`,
   `reservation_id`, and `switch_id`. \
   The refusals are recorded after every number of the pass was resolved and before its first
