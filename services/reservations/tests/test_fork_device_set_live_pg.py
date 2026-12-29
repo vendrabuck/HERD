@@ -499,14 +499,12 @@ async def test_a_create_whose_topology_draws_a_device_an_edit_added_meanwhile_ma
 
 
 def _housekeeping(ledger_schema: str, cabling_schema: str) -> list[str]:
-    """The three queries of the operations runbook, on this suite's two schemas."""
-    runbook = (Path(__file__).resolve().parents[3] / "docs" / "OPERATIONS.md").read_text()
-    section = runbook.split("### Wires of devices a reservation no longer holds", 1)[1]
-    section = section.split("\n## ", 1)[0]
-    queries = re.findall(r"```sql\n(.*?);\n```", section, re.S)
+    """The three queries of the operations runbook, on this suite's two schemas.
+    `tests/unit/test_housekeeping_queries.py` holds the file to the runbook."""
+    text_of_all = Path(__file__).with_name("housekeeping_queries.sql").read_text()
     for name, schema in (("reservations", ledger_schema), ("cabling", cabling_schema)):
-        queries = [re.sub(rf"\b{name}\.(?=[a-z])", f'"{schema}".', q) for q in queries]
-    return [q.replace(":", r"\:") for q in queries]
+        text_of_all = re.sub(rf"\b{name}\.(?=[a-z])", f'"{schema}".', text_of_all)
+    return text_of_all.replace(":", r"\:").strip().rstrip(";").split(";\n\n")
 
 
 async def test_the_housekeeping_queries_keep_what_an_edit_beside_them_owes(bench):
