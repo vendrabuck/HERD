@@ -356,6 +356,35 @@ async def one_pending_join_is_left(stage: RunHistoryStage, *, nil: bool) -> None
     )
 
 
+async def a_row_on_no_allocation(stage: RunHistoryStage, **row) -> None:
+    """P1's pending join on a RELEASED allocation owes its removal, and P1's row on no
+    allocation, whatever it says, is the one pending join that is left. The rows on none of
+    another port, switch, and reservation, and a settled one of P1, stay as they are."""
+    await stage.seed_n1()
+    await _change(stage, stage.n1, status="RELEASED")
+    await stage.seed_row(P1, status="FAILED", last_error="boom")
+    none = {"vlan_assignment_id": NO_ALLOCATION, "last_error": "none", **row}
+    owed = {"status": "FAILED", "intended": "RELEASED"}
+    turned = await stage.seed_row(P1, **none, attempts=12)
+    others = [
+        await stage.seed_row(P2, **none),
+        await stage.seed_row(P1, switch=stage.s2, **none),
+        await stage.seed_row(P1, reservation_id=uuid.uuid4(), **{**none, **owed}),
+        await stage.seed_row(P1, **{**none, "status": "RELEASED"}),
+    ]
+    before = [await stage.row(r) for r in others]
+    await stage.run_row("add_to_vlan")
+    for _ in range(2):
+        await stage.migrate()
+        assert await stage.row(turned) == ("FAILED", "ACTIVE", NO_ALLOCATION)
+        assert [await stage.row(r) for r in others] == before
+        rows = [r for r in await stage.written() if r[3] != "none"]
+        assert sorted(rows, key=str) == [
+            (P1, "ACTIVE", NO_ALLOCATION, JOIN),
+            (P1, "RELEASED", stage.n1, REMOVAL),
+        ]
+
+
 async def an_ended_reservation_gets_no_join(stage: RunHistoryStage) -> None:
     """A pinned pending join on a RELEASED allocation of the number, and one on none: the
     first owes its removal, and the second is left as it is."""

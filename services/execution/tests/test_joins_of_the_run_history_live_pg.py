@@ -139,6 +139,13 @@ async def test_a_port_owing_two_removals_keeps_one_pending_join(stage, nil):
     await history.one_pending_join_is_left(stage, nil=nil)
 
 
+@pytest.mark.parametrize(
+    "row", [{"status": "ACTIVE"}, {"status": "FAILED", "intended": "RELEASED"}], ids=["in", "owed"]
+)
+async def test_a_row_on_no_allocation_becomes_the_pending_join(stage, row):
+    await history.a_row_on_no_allocation(stage, **row)
+
+
 async def test_an_ended_reservation_gets_no_pending_join(stage):
     await history.an_ended_reservation_gets_no_join(stage)
 

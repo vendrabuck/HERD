@@ -39,8 +39,8 @@ Upgrade, in one transaction:
      number is not assigned to another reservation in reach until then (WIRE-VLAN-2).
    When a pending join of the port is on that allocation already, it becomes the row that owes
    the removal, and a live reservation whose port has no other pending join gets one on no
-   allocation, which the retry resolves. A port whose reservation has no allocation of the
-   number gets no row and is counted.
+   allocation, which the retry resolves; a row of the port on none already becomes it. A port
+   whose reservation has no allocation of the number gets no row and is counted.
 
 One line logs the counts, with the action `l2_rows_written_from_runs`.
 
@@ -325,6 +325,29 @@ def _pending_joins(bind) -> dict[tuple, dict]:
     return pending
 
 
+def _joins_on_none(bind, reservation, switch, port) -> bool:
+    """Make the port's row on no allocation its pending join; False when it has none."""
+    return bool(
+        bind.execute(
+            _rows.update()
+            .where(
+                _rows.c.reservation_id == reservation,
+                _rows.c.switch_device_id == switch,
+                _rows.c.port == port,
+                _rows.c.vlan_assignment_id == NO_ALLOCATION,
+                _rows.c.status != "RELEASED",
+            )
+            .values(
+                status="FAILED",
+                intended="ACTIVE",
+                attempts=0,
+                last_error=JOIN_REASON,
+                claimed_until=None,
+            )
+        ).rowcount
+    )
+
+
 def write_rows(bind) -> tuple[int, int, int]:
     """(rows to join, rows to remove, ports with no allocation of the number)."""
     owed = owe_joins_of_ended_reservations(bind)
@@ -335,7 +358,7 @@ def write_rows(bind) -> tuple[int, int, int]:
     ended = set(
         bind.execute(sa.select(_state.c.reservation_id).where(_state.c.frozen.is_(True))).scalars()
     )
-    now, written, orphans = datetime.now(timezone.utc), [], 0
+    now, written, orphans, turned = datetime.now(timezone.utc), [], 0, 0
     for reservation, switch, port, number in ports:
         of_the_number = allocations.get((reservation, number))
         if not of_the_number:
@@ -347,6 +370,9 @@ def write_rows(bind) -> tuple[int, int, int]:
         if allocation in waiting:
             owed += _owe(bind, _rows.c.id == waiting.pop(allocation))
             if reservation in ended or waiting:
+                continue
+            if _joins_on_none(bind, reservation, switch, port):
+                turned += 1
                 continue
             allocation, joins = NO_ALLOCATION, True
         written.append(
@@ -366,7 +392,7 @@ def write_rows(bind) -> tuple[int, int, int]:
     if written:
         bind.execute(_rows.insert(), written)
     joining = sum(row["intended"] == "ACTIVE" for row in written)
-    return joining, owed + len(written) - joining, orphans
+    return joining + turned, owed + len(written) - joining, orphans
 
 
 def upgrade() -> None:

@@ -81,6 +81,20 @@ async def test_a_port_owing_two_removals_keeps_one_pending_join(stage, nil):
     await history.one_pending_join_is_left(stage, nil=nil)
 
 
+@pytest.mark.parametrize(
+    "row", [{"status": "ACTIVE"}, {"status": "FAILED", "intended": "RELEASED"}], ids=["in", "owed"]
+)
+async def test_a_row_on_no_allocation_becomes_the_pending_join(stage, row, caplog):
+    with caplog.at_level(logging.INFO):
+        await history.a_row_on_no_allocation(stage, **row)
+    counts = [
+        (r.to_join, r.to_remove, r.without_allocation)
+        for r in caplog.records
+        if getattr(r, "action", "") == "l2_rows_written_from_runs"
+    ]
+    assert counts == [(1, 1, 0), (0, 0, 0)]
+
+
 async def test_an_ended_reservation_gets_no_pending_join(stage):
     await history.an_ended_reservation_gets_no_join(stage)
 

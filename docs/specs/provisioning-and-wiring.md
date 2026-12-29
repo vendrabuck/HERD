@@ -836,7 +836,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   removes the port and the number is not assigned to another reservation in reach meanwhile,
   also when the allocation is `RELEASED` (WIRE-VLAN-2). When a pending join of the port is on
   that allocation already, that row owes the removal instead, and a live reservation whose port
-  has no other pending join gets one on no allocation, under `JOIN_REASON`. Before that, each
+  has no other pending join gets one on no allocation, under `JOIN_REASON`, a row of the port
+  on none already becoming it. Before that, each
   pending join of an ended reservation on a stored allocation, one with a pinned reason apart,
   is turned into an owed removal, attempts 0, no claim, as the terminal teardown leaves a
   started join (WIRE-L2-9). A port whose reservation has no allocation of the number gets no
@@ -850,7 +851,7 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   a port that is out of the VLAN already costs one removal, which succeeds and changes nothing
   (WIRE-L2-3). \
   Enforced in: `services/execution/migrations/versions/0036_joins_of_the_run_history_have_rows.py` (`upgrade`, `write_rows`, `ports_to_take_up`, `JOIN_REASON`, `REMOVAL_REASON`) \
-  Pinned by: `services/execution/tests/test_joins_of_the_run_history.py` (`test_which_ports_get_a_row`, `test_a_port_whose_row_an_admin_settled_is_out_of_the_number`, `test_which_rows_of_another_reservation_hold_the_port`, `test_a_port_a_row_names_is_left_as_it_is`, `test_the_row_joins_or_removes`, `test_the_retry_finishes_the_rows`, `test_the_allocation_named_is_one_that_reaches_the_switch`, `test_a_pending_join_on_a_released_allocation_does_not_hide_the_port`, `test_a_port_owing_two_removals_keeps_one_pending_join`, `test_a_pending_join_of_an_ended_reservation_owes_its_removal`, `test_an_ended_reservation_gets_no_pending_join`, `test_a_join_turned_into_a_removal_is_counted`, `test_both_reasons_are_ones_the_retry_drives`, `test_the_counts_are_logged`); `services/execution/tests/test_joins_of_the_run_history_live_pg.py` (`test_which_ports_get_a_row`, `test_the_retry_finishes_the_rows`, `test_no_membership_is_written_while_the_migration_runs`)
+  Pinned by: `services/execution/tests/test_joins_of_the_run_history.py` (`test_which_ports_get_a_row`, `test_a_port_whose_row_an_admin_settled_is_out_of_the_number`, `test_which_rows_of_another_reservation_hold_the_port`, `test_a_port_a_row_names_is_left_as_it_is`, `test_the_row_joins_or_removes`, `test_the_retry_finishes_the_rows`, `test_the_allocation_named_is_one_that_reaches_the_switch`, `test_a_pending_join_on_a_released_allocation_does_not_hide_the_port`, `test_a_port_owing_two_removals_keeps_one_pending_join`, `test_a_row_on_no_allocation_becomes_the_pending_join`, `test_a_pending_join_of_an_ended_reservation_owes_its_removal`, `test_an_ended_reservation_gets_no_pending_join`, `test_a_join_turned_into_a_removal_is_counted`, `test_both_reasons_are_ones_the_retry_drives`, `test_the_counts_are_logged`); `services/execution/tests/test_joins_of_the_run_history_live_pg.py` (`test_which_ports_get_a_row`, `test_the_retry_finishes_the_rows`, `test_a_row_on_no_allocation_becomes_the_pending_join`, `test_no_membership_is_written_while_the_migration_runs`)
 - **WIRE-VLAN-1.** `find_or_assign_allocation` returns the existing ACTIVE allocation of
   the reservation that reaches the component being allocated for (WIRE-VLAN-2's
   reachability test), the oldest when several do, so a cable change never gives one
