@@ -977,8 +977,8 @@ PUT and restore (TOPO-FORK-11, TOPO-FORK-12), and over a fork's wired lines on
 - **TOPO-VAL-16.** The internal validate also answers which stored state of the topology it
   judged: `name`, `revision` (TOPO-EDIT-7), and `version_id`, the version with the highest
   number, null when the topology has none. The three and the canvas are read by one
-  statement, and every writer stores the canvas, the revision, and the version in one
-  transaction, so they are of one moment, whatever is saved before or during the judgment.
+  statement, and every writer stores the canvas, the revision, and the version, if it makes one
+  (TOPO-TVER-1), in one transaction, so they are of one moment, whatever is saved before or during the judgment.
   The physical cables and the device types the judgment reads are of their own moments. The
   person's validate answers none of the three. Reservations holds a booking to the revision
   and makes its fork from the version (RES-TOPO-7, RES-TOPO-9 in `reservations.md`). \

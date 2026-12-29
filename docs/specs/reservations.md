@@ -971,8 +971,10 @@ on the canvas must be part of the booking, and any routing intent must be valid.
   lock stops anyone else, TOPO-EDIT-4), is in the reservation's drawing. That is the fork of
   a booking that starts later or waits for dynamic instances, one the sweep or a first read
   makes because the create's own tries failed or had not come yet (RES-FORK-2), and one of a
-  topology that has no version. What puts it right: before the start, another save of the
-  topology; after it, a live edit of the reservation's drawing. \
+  topology that has no version. A topology deleted after the judgment and before the
+  reservation is stored, which no guard refuses since nothing refers to it yet, leaves an
+  empty drawing. What puts it right: before the start, another save of the topology; after
+  it, a live edit of the reservation's drawing. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_make_fork_of_started_booking`, `_create_reservation_fork`) \
   Pinned by: `services/reservations/tests/test_booked_revision.py` (`test_a_booking_that_starts_now_makes_its_fork_from_the_version_judged`, `test_a_scheduled_booking_makes_no_fork_yet`); `services/reservations/tests/test_booked_revision_live_pg.py` (`test_a_save_between_the_judgment_and_the_fork`, `test_a_save_and_a_booking_at_the_same_moment`)
 
