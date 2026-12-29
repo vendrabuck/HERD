@@ -171,10 +171,10 @@ export interface TopologyUpdate {
   expected_revision?: number;
 }
 
-// What the frontend sends: a TopologyUpdate in which a canvas always comes with
-// the revision it was read at, so no caller can save a canvas without one.
-export type TopologySave = TopologyUpdate &
-  ({ canvas_data: CanvasData; expected_revision: number } | { canvas_data?: undefined });
+// What the frontend sends: a canvas, always with the revision it was read at, so no
+// caller can save a canvas without one, and a Save whose answer was lost can be judged by
+// the canvas it sent.
+export type TopologySave = TopologyUpdate & { canvas_data: CanvasData; expected_revision: number };
 
 export interface TopologyVersion {
   id: string;

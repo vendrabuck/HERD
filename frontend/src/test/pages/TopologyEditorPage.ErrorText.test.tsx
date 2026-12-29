@@ -233,7 +233,7 @@ describe("TopologyEditorPage restore refusal text (issue #1314)", () => {
     );
   });
 
-  it("falls back to Restore failed for a blocked 409 whose entries carry neither an id nor a status", async () => {
+  it("shows the sentence of a blocked 409 whose entries carry neither an id nor a status", async () => {
     server.use(
       ...baseHandlers(),
       http.post(`/api/cabling/topologies/${TOPO_ID}/versions/v-1/restore`, () =>
@@ -250,7 +250,9 @@ describe("TopologyEditorPage restore refusal text (issue #1314)", () => {
     );
     await renderEditor();
     const dialog = await restoreVersion1();
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Restore failed"));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("Topology has active reservations; restore blocked"),
+    );
     expect(within(dialog).queryByRole("list")).not.toBeInTheDocument();
   });
 

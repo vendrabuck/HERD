@@ -57,7 +57,22 @@ const DETAIL_SHAPES: [string, unknown, string][] = [
   ["null falls back", null, FALLBACK],
   ["a number falls back", 422, FALLBACK],
   ["a boolean falls back", true, FALLBACK],
-  ["an object falls back, even one with a message", { message: "x", error: "e" }, FALLBACK],
+  ["an object with a message is that message", { message: "x", error: "e" }, "x"],
+  ["an object with a message and other fields is the message alone", { message: "x", reservations: [{ status: "ACTIVE" }] }, "x"],
+  [
+    "an object's message is cut like a plain string",
+    { message: "m".repeat(STRING_DETAIL_MAX_LENGTH + 1) },
+    "m".repeat(STRING_DETAIL_MAX_LENGTH - 3) + "...",
+  ],
+  ["an object without a message falls back", { error: "e", detail: "d", msg: "m" }, FALLBACK],
+  ["an object with an empty message falls back", { message: "" }, FALLBACK],
+  ["an object with a blank message falls back", { message: "  " }, FALLBACK],
+  ["an object whose message is a number falls back", { message: 7 }, FALLBACK],
+  ["an object whose message is null falls back", { message: null }, FALLBACK],
+  ["an object whose message is an object with a message falls back", { message: { message: "x" } }, FALLBACK],
+  ["an object whose message is a validation list falls back", { message: [{ msg: "x" }] }, FALLBACK],
+  ["an empty object falls back", {}, FALLBACK],
+  ["a list of objects with a message falls back", [{ message: "x" }], FALLBACK],
   ["an empty list falls back", [], FALLBACK],
   ["a body field drops the body source", [entry(["body", "name"], TOO_LONG)], "name: " + TOO_LONG],
   [
@@ -656,6 +671,14 @@ describe("configRestoreErrorText (issues #1098, #2153)", () => {
     );
   });
 
+  it("shows the caller's sentence for a refusal with none of its own", () => {
+    for (const message of [undefined, "", "  ", 7]) {
+      expect(formatRestoreBlocked({ message, reservations: [{ status: "ACTIVE" }] }, asUser, "Not saved")).toBe(
+        "Not saved: another user's reservation, ACTIVE",
+      );
+    }
+  });
+
   it("passes a plain-string detail through (403, 422, the fail-closed 503)", () => {
     const unreachable = "reservations service unreachable while checking active reservations";
     expect(configRestoreErrorText(axiosLike(503, unreachable), asUser)).toBe(unreachable);
@@ -665,7 +688,7 @@ describe("configRestoreErrorText (issues #1098, #2153)", () => {
   });
 
   it("falls back for any other shape, never returning an object", () => {
-    expect(configRestoreErrorText(axiosLike(409, { message: "x" }), asUser)).toBe("Restore failed");
+    expect(configRestoreErrorText(axiosLike(409, { error: "x" }), asUser)).toBe("Restore failed");
     expect(configRestoreErrorText(axiosLike(503, { reservations: [] }), asUser)).toBe("Restore failed");
     expect(configRestoreErrorText(new Error("network"), asUser)).toBe("Restore failed");
   });
