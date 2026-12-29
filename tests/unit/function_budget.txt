@@ -100,7 +100,7 @@ services/execution/app/services/package_validator.py::_credential_literal_errors
 
 services/execution/app/services/route_service.py::_record_route_active_once 118 16 69aaf778
 
-services/execution/app/services/wiring_retry_service.py::_reattempt_l2_rows 208 61 81aef02d
+services/execution/app/services/wiring_retry_service.py::_reattempt_l2_rows 178 57 8187cd40
 
 services/execution/app/services/wiring_retry_service.py::_reattempt_l3_rows 174 35 2365b839
 

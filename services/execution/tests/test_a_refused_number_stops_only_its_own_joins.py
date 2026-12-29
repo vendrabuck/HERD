@@ -492,7 +492,7 @@ async def test_a_refusal_is_recorded_only_on_the_row_as_read(stage, change):
         await s.commit()
     before = await stage.written(row)
     args = (stage.factory(), stage.a, stage.s1, P1, REASON)
-    kwargs = {"claims": WiringRowClaims(), "action": "test"}
+    kwargs = {"claims": WiringRowClaims()}
     await record_refused_join(*args, read=read, **kwargs)
     assert await stage.written(row) == before
     await record_refused_join(*args, read=await stage.get(row), **kwargs)

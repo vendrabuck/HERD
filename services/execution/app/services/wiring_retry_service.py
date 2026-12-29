@@ -153,7 +153,11 @@ from app.services.l1_assignment_service import (
     park_stale_l1_build,
     supersede_release_if_reclaimed,
 )
-from app.services.l2_join_numbers import RETRY_ALLOCATION_REFUSED_ACTION, record_refused_join
+from app.services.l2_join_numbers import (
+    RETRY_ALLOCATION_REFUSED_ACTION,
+    log_refused_join,
+    record_refused_join,
+)
 from app.services.l2_membership_service import (
     due_failed_l2_rows,
     failed_memberships_for_reservation,
@@ -745,6 +749,13 @@ async def _record_refusal(
     row: L2PortAssignment, reason: str, claims: WiringRowClaims, get_db_session
 ) -> None:
     """Record on a pending join this pass loaded that it could be assigned no VLAN number."""
+    log_refused_join(
+        row.reservation_id,
+        row.switch_device_id,
+        row.port,
+        reason,
+        action=RETRY_ALLOCATION_REFUSED_ACTION,
+    )
     await record_refused_join(
         get_db_session,
         row.reservation_id,
@@ -753,7 +764,43 @@ async def _record_refusal(
         reason,
         read=row,
         claims=claims,
-        action=RETRY_ALLOCATION_REFUSED_ACTION,
+    )
+
+
+async def _settle_unwanted_join(
+    row: L2PortAssignment, has_number: bool, claims: WiringRowClaims, get_db_session
+) -> None:
+    """Settle a pending join whose port the fork this pass read does not wire. With a number
+    it is parked for the release channel; without one no driver was ever called for it, and it
+    is released."""
+    from app.services.l2_membership_service import release_l2_membership
+    from app.services.nats_consumer import WIRING_STALE_BUILD_REASON
+
+    async with (
+        get_db_session() as db,
+        write_guard(db, L2PortAssignment, row.id, claims) as writable,
+    ):
+        if not writable:
+            return
+        if has_number:
+            await park_stale_l2_build(db, row.id, WIRING_STALE_BUILD_REASON)
+            return
+        # Issue #1413: only the row this pass read, on its nil or dangling allocation, never
+        # one moved since.
+        await release_l2_membership(
+            db,
+            row.reservation_id,
+            row.switch_device_id,
+            row.port,
+            expected_vlan_assignment_id=row.vlan_assignment_id,
+            removal_driven=False,
+        )
+    logger.warning(
+        "wiring retry: build intent gone for reservation %s switch %s port %s with no "
+        "resolvable allocation; released directly with no driver call (issue #491)",
+        row.reservation_id,
+        row.switch_device_id,
+        row.port,
     )
 
 
@@ -982,13 +1029,9 @@ async def _reattempt_l2_rows(
     from app.models.vlan_assignment import VlanAssignment
     from app.services.l2_membership_service import (
         pending_joins_beside_an_active_row,
-        release_l2_membership,
         settle_pending_join_beside_an_active_row,
     )
-    from app.services.nats_consumer import (
-        WIRING_STALE_BUILD_REASON,
-        _derive_l2_memberships,
-    )
+    from app.services.nats_consumer import _derive_l2_memberships
 
     if not rows:
         return []
@@ -1096,40 +1139,8 @@ async def _reattempt_l2_rows(
             if (str(row.switch_device_id), row.port) in intended_l2:
                 continue
             blocked_build_ids.add(row.id)
-            if _has_no_vlan_number(row):
-                # Nil or dangling allocation: no VLAN number to remove and no
-                # driver call ever happened for this join; settle directly.
-                async with (
-                    get_db_session() as db,
-                    write_guard(db, L2PortAssignment, row.id, claims) as writable,
-                ):
-                    if writable:
-                        # Issue #1413: only the row this pass read, on its
-                        # nil or dangling allocation, never one moved since.
-                        await release_l2_membership(
-                            db,
-                            row.reservation_id,
-                            row.switch_device_id,
-                            row.port,
-                            expected_vlan_assignment_id=row.vlan_assignment_id,
-                            removal_driven=False,
-                        )
-                if writable:
-                    logger.warning(
-                        "wiring retry: build intent gone for reservation %s switch %s "
-                        "port %s with no resolvable allocation; released directly "
-                        "with no driver call (issue #491)",
-                        res_str,
-                        row.switch_device_id,
-                        row.port,
-                    )
-            else:
-                async with (
-                    get_db_session() as db,
-                    write_guard(db, L2PortAssignment, row.id, claims) as writable,
-                ):
-                    if writable:
-                        await park_stale_l2_build(db, row.id, WIRING_STALE_BUILD_REASON)
+            has_number = not _has_no_vlan_number(row)
+            await _settle_unwanted_join(row, has_number, claims, get_db_session)
 
     # Re-resolve allocations per reservation for the add rows that need it, so the
     # retry never drives add_to_vlan against the nil/vlan-0 placeholder.

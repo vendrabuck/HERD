@@ -2877,7 +2877,7 @@ interface in section 8.15.
   set is read once per reservation and the row's key derived the reconcile's way; a row
   whose key is gone is parked stale (WIRE-LEDGER-13) and not driven, and an L2 row with a
   nil or unknown allocation is instead released directly. \
-  Enforced in: `services/execution/app/services/wiring_retry_service.py` (`_reattempt_rows`, `_reattempt_l2_rows`, `_reattempt_l3_rows`) \
+  Enforced in: `services/execution/app/services/wiring_retry_service.py` (`_reattempt_rows`, `_reattempt_l2_rows`, `_settle_unwanted_join`, `_reattempt_l3_rows`) \
   Pinned by: `services/execution/tests/test_wiring_retry_service.py` (`test_retry_build_intent_gone_parks_and_makes_no_build_call`, `test_retry_mixed_intent_builds_present_pair_and_parks_absent_pair`, `test_parked_stale_build_settles_through_release_on_a_later_pass`); `services/execution/tests/test_wiring_retry_l2.py` (`test_l2_build_intent_gone_parks_and_makes_no_driver_call`, `test_l2_nil_allocation_stale_build_flips_released_and_mints_no_allocation`); `services/execution/tests/test_wiring_retry_l3.py` (`test_l3_build_intent_gone_parks_and_makes_no_driver_call`)
 - **WIRE-RETRY-7.** When that read fails, no build-direction row of that reservation is
   driven or changed in that pass and each reads back `still_failed`; release rows still

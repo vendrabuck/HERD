@@ -87,34 +87,8 @@ async def resolve_add_allocations(
     return numbers
 
 
-async def record_refused_join(
-    get_db_session,
-    reservation_id: uuid.UUID | str,
-    switch_id: uuid.UUID | str,
-    port: str,
-    reason: str,
-    *,
-    read: L2PortAssignment | None,
-    claims: WiringRowClaims,
-    action: str,
-) -> None:
-    """Record that this pass could assign the port's join no VLAN number: the port has a row
-    FAILED intended ACTIVE with the fixed `reason`, unclaimed, one attempt more.
-
-    The one record of a refusal, of a save and of a retry (WIRE-VLAN-3, WIRE-RETRY-8).
-    `read` is the port's pending join as the pass read it, None when it has none; `action`
-    is the pass's log action.
-
-    Nothing is driven for the join, so nothing is recorded that would say otherwise: a new
-    row names no allocation, and an ended reservation gets no row and no write, since its
-    teardown settles the rows it finds and would not see this one. A pending join is written
-    by row id, its allocation kept, and only while it is as read and no other pass holds it:
-    a newer outcome stays, and of two passes refused at once one counts an attempt. One that
-    names an ACTIVE allocation is parked there as an owed removal, beside a new row, as the
-    start of a join parks it: that number is out of the component's reach, and the retry
-    would join the port on it. A port that still owes the removal of a lost join gets no
-    row: that one becomes the pending join once the removal succeeded.
-    """
+def log_refused_join(reservation_id, switch_id, port: str, reason: str, *, action: str) -> None:
+    """The one warning of a pass for a join it could assign no number; `action` is the pass's."""
     logger.warning(
         "No VLAN number for the join of reservation %s on switch %s port %s (%s); it is not "
         "driven this pass, the rest is",
@@ -128,6 +102,34 @@ async def record_refused_join(
             "switch_id": str(switch_id),
         },
     )
+
+
+async def record_refused_join(
+    get_db_session,
+    reservation_id: uuid.UUID | str,
+    switch_id: uuid.UUID | str,
+    port: str,
+    reason: str,
+    *,
+    read: L2PortAssignment | None,
+    claims: WiringRowClaims,
+) -> None:
+    """Record that this pass could assign the port's join no VLAN number: the port has a row
+    FAILED intended ACTIVE with the fixed `reason`, unclaimed, one attempt more.
+
+    The one record of a refusal, of a save and of a retry (WIRE-VLAN-3, WIRE-RETRY-8).
+    `read` is the port's pending join as the pass read it, None when it has none.
+
+    Nothing is driven for the join, so nothing is recorded that would say otherwise: a new
+    row names no allocation, and an ended reservation gets no row and no write, since its
+    teardown settles the rows it finds and would not see this one. A pending join is written
+    by row id, its allocation kept, and only while it is as read and no other pass holds it:
+    a newer outcome stays, and of two passes refused at once one counts an attempt. One that
+    names an ACTIVE allocation is parked there as an owed removal, beside a new row, as the
+    start of a join parks it: that number is out of the component's reach, and the retry
+    would join the port on it. A port that still owes the removal of a lost join gets no
+    row: that one becomes the pending join once the removal succeeded.
+    """
 
     async def _record(db, *, row_id=None, on=None) -> None:
         await l2_membership_service.record_l2_failed(
@@ -193,6 +195,9 @@ async def drivable_joins(
     adds: list[dict] = []
     for switch_id, port in add_keys:
         if (reason := numbers.refused.get(switch_id)) is not None:
+            log_refused_join(
+                reservation_id, switch_id, port, reason, action=SAVE_ALLOCATION_REFUSED_ACTION
+            )
             await record_refused_join(
                 get_db_session,
                 reservation_id,
@@ -201,7 +206,6 @@ async def drivable_joins(
                 reason,
                 read=pending.get((switch_id, port)),
                 claims=WiringRowClaims(),
-                action=SAVE_ALLOCATION_REFUSED_ACTION,
             )
             continue
         va_id, vlan_id = numbers.allocations[switch_id]
