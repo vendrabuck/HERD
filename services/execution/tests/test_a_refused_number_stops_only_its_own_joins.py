@@ -19,7 +19,7 @@ from app.config import settings
 from app.database import Base
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
-from app.services import vlan_service
+from app.services import l2_join_numbers, vlan_service
 from app.services.l2_join_numbers import SAVE_ALLOCATION_REFUSED_ACTION, record_refused_join
 from app.services.l2_membership_service import (
     JOIN_LOST_ALLOCATION_RELEASED,
@@ -292,7 +292,130 @@ async def test_the_retry_defines_the_vlan_on_the_switches_between_the_ports(stag
     assert stage.defined_on == {stage.s1, stage.s1b}
 
 
+async def scope_of_a(stage, switches=None) -> list[str]:
+    """The definition scope of A's one ACTIVE allocation, set to `switches` first if given."""
+    async with stage.sessions() as s:
+        [va] = await s.scalars(
+            select(VlanAssignment).where(
+                VlanAssignment.reservation_id == uuid.UUID(stage.a),
+                VlanAssignment.status == "ACTIVE",
+            )
+        )
+        if switches is not None:
+            va.switch_device_ids = switches
+            await s.commit()
+        return va.switch_device_ids
+
+
+async def test_a_retry_adds_to_the_scope_a_newer_save_stamped_beside_it(stage):
+    """The retry read the fork before that save. The save reads the scope back for its define,
+    and finds the switch it stamped."""
+    port = (stage.s1, P1)
+    await stage.failed_row(stage.a, *port, "ACTIVE", last_error=REASON)
+
+    async def _newer_save(_reservation_id, _refusal):
+        await scope_of_a(stage, [stage.s1b])
+
+    with after_each_pick(_newer_save):
+        await stage.tick(port)
+    assert await scope_of_a(stage) == sorted([stage.s1, stage.s1b])
+    assert stage.defined_on == {stage.s1, stage.s1b}
+
+
+async def test_a_retry_whose_lookup_of_a_switch_between_fails_takes_no_number(stage, monkeypatch):
+    """The switches of the fork are looked up before the pick, so no allocation is written."""
+    port = (stage.s1, P1)
+    stage.trunks = [(stage.s1, stage.s1b)]
+    row = await stage.failed_row(stage.a, *port, "ACTIVE", last_error=REASON)
+    before = await stage.written(row)
+    real = stage.fabric_id
+
+    async def _fabric(switch_id):
+        if str(switch_id) == stage.s1b:
+            raise TransientUpstreamError("cabling is out")
+        return await real(switch_id)
+
+    monkeypatch.setattr(stage, "fabric_id", _fabric)
+    await stage.tick(port)
+    assert await numbers_kept(stage) == set()
+    assert await stage.written(row) == before and stage.membership_calls == []
+
+
+async def test_a_retry_widens_an_allocation_that_serves_two_components_for_both(stage):
+    """A cable change split the component the allocation was assigned in."""
+    va = await stage.allocation(stage.a, OLD_NUMBER, stage.s1)
+    async with stage.sessions() as s:
+        (await s.get(VlanAssignment, va)).switch_device_ids = [stage.s1, stage.s2]
+        await s.commit()
+    stage.third_fabric = await stage.fabric_id(stage.s2)
+    stage.trunks = [(stage.s1, stage.s1b), (stage.s2, stage.s3)]
+    ports = ((stage.s1, P1), (stage.s2, P2))
+    for port in ports:
+        await stage.failed_row(stage.a, *port, "ACTIVE", last_error=REASON)
+    await stage.tick(*ports)
+    assert await scope_of_a(stage) == sorted([stage.s1, stage.s1b, stage.s2, stage.s3])
+    assert stage.defined_on == {stage.s1b, stage.s2, stage.s3}  # s1 has it already
+
+
+async def test_a_released_allocation_is_not_widened(stage):
+    """Its switches still say which components a removal owed on it holds the number in."""
+    va = await released_allocation(stage, stage.s1)
+    async with stage.sessions() as s:
+        await vlan_service.widen_definition_scope(s, va, {stage.s2})
+    async with stage.sessions() as s:
+        assert (await s.get(VlanAssignment, va)).switch_device_ids == [stage.s1]
+
+
 # --- beside the end of the reservation, and beside a tick ---
+
+
+@pytest.mark.parametrize("end", ["never", "before_the_pick", "after_the_pick", "ending"])
+async def test_a_number_taken_before_a_failed_lookup_is_released_or_named(stage, monkeypatch, end):
+    """Two components. The first join is assigned a number; the pick for the second then has
+    to look up the switch of an allocation written meanwhile, and cabling does not answer."""
+    ports = ((stage.s1, P1), (stage.s2, P2))
+    for port in ports:
+        await stage.failed_row(stage.a, *port, "ACTIVE", last_error=REASON)
+    unknown, real, picks, cabling_is_out = str(uuid.uuid4()), stage.fabric_id, [], [True]
+
+    async def _fabric(switch_id):
+        if str(switch_id) == unknown and cabling_is_out:
+            raise TransientUpstreamError("cabling is out")
+        return await real(switch_id)
+
+    async def _end():
+        await stage.freeze()
+        if end != "ending":
+            await stage.teardown()
+
+    async def _after(_reservation_id, refusal):
+        picks.append(refusal)
+        if len(picks) == 1:
+            await stage.allocation(str(stage.filler), OLD_NUMBER, unknown, fabric=uuid.uuid4())
+            assert len(await numbers_kept(stage)) == 1
+            if end in ("after_the_pick", "ending"):
+                await _end()
+
+    async def _numbers(*args, **kwargs):
+        if end == "before_the_pick" and not picks:
+            await _end()
+        return await resolve(*args, **kwargs)
+
+    resolve = l2_join_numbers.resolve_add_allocations
+    monkeypatch.setattr(stage, "fabric_id", _fabric)
+    monkeypatch.setattr(l2_join_numbers, "resolve_add_allocations", _numbers)
+    with after_each_pick(_after):
+        await stage.tick(*ports)
+    assert picks[0] is None and isinstance(picks[1], TransientUpstreamError)
+    if end == "ending":
+        await stage.teardown()
+    if end != "never":
+        assert await numbers_kept(stage) == set() and await stage.live_rows() == {}
+        return
+    cabling_is_out.clear()
+    await stage.tick(*ports)
+    rows = await stage.live_rows()
+    assert await numbers_kept(stage) == {rows[port][0][-1] for port in ports}
 
 
 async def test_the_end_after_the_refusal_settles_the_row_undriven(stage):

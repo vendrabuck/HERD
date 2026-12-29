@@ -54,13 +54,15 @@ async def resolve_add_allocations(
     number no other live allocation in reach holds (issue #1003). Allocation happens
     on a component's FIRST built membership (ADR 0009 Decision 4): only switches with
     an add are grouped, so a component with no add allocates nothing here. A NEW
-    allocation is seeded with the add switches as its switch_device_ids; the caller, a
-    save or a retry, then stamps the transit-inclusive definition scope over it via
-    _refresh_allocation_scopes before the define pre-pass reads it (issue #442).
+    allocation is seeded with the add switches as its switch_device_ids; before the define
+    pre-pass reads them, a save stamps the transit-inclusive definition scope over it
+    (_refresh_allocation_scopes, issue #442) and a retry adds that scope's switches to it
+    (vlan_service.widen_definition_scope).
 
     Fail closed (issue #1003): a fabric lookup that cannot be answered raises
     TransientUpstreamError, which NAKs the reconcile, leaves the retry tick's rows
-    FAILED, and answers 503 on the manual retry. Nothing is allocated.
+    FAILED, and answers 503 on the manual retry. Nothing is allocated for that
+    component; one resolved before it keeps the allocation it was answered.
 
     `recorded` names the refusals (of vlan_service.ALLOCATION_REFUSALS) this pass records
     on the joins that needed the number: each switch of such a component is then in

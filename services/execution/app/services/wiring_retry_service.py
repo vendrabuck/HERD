@@ -166,7 +166,11 @@ from app.services.route_service import (
     failed_route_assignments_for_reservation,
     park_stale_route_build,
 )
-from app.services.vlan_service import ALLOCATION_REFUSALS, FabricResolver
+from app.services.vlan_service import (
+    ALLOCATION_REFUSALS,
+    FabricResolver,
+    widen_definition_scope,
+)
 from app.services.wiring.upstream import (
     StoredConfigRefused,
     TransientUpstreamError,
@@ -697,18 +701,43 @@ async def _number_joins(
     res_str: str, targets: set[tuple[str, str]], wires: list[dict], ctx, get_db_session
 ) -> l2_join_numbers.JoinNumbers:
     """The numbers of one reservation's pending joins, each allocation's definition scope
-    stamped from the fork's `wires` as a save stamps it (WIRE-VLAN-7), so the VLAN is also
-    defined on the switches the traffic only crosses: after the save that was refused the
-    number, no other pass may come."""
-    from app.services.nats_consumer import _derive_l2_definition_scope, _refresh_allocation_scopes
+    widened by the switches of the fork's `wires` in the joins' components (WIRE-VLAN-7), so
+    the VLAN is also defined on the switches the traffic only crosses: after the save that was
+    refused the number, no other pass may come.
+
+    This pass does not hold the reservation's pass slot, so a save may stamp a newer fork's
+    scope beside it: the scope is widened, never replaced. The components of `wires` are
+    looked up before a number is taken. A lookup can still fail after that (for a second
+    component, the switches of other allocations are looked up too), and then no row names
+    the number taken: on an ended reservation it is released here."""
+    from app.services.nats_consumer import _derive_l2_definition_scope
 
     resolver = FabricResolver()
-    numbers = await l2_join_numbers.resolve_add_allocations(
-        res_str, targets, get_db_session, resolver, recorded=ALLOCATION_REFUSALS
-    )
-    if numbers.allocations:
-        scope = await _derive_l2_definition_scope(wires, ctx)
-        await _refresh_allocation_scopes(res_str, scope, get_db_session, resolver)
+    component: dict[uuid.UUID, set[str]] = {}
+    for switch_id in await _derive_l2_definition_scope(wires, ctx):
+        component.setdefault(await resolver.fabric_of(switch_id), set()).add(switch_id)
+    try:
+        numbers = await l2_join_numbers.resolve_add_allocations(
+            res_str, targets, get_db_session, resolver, recorded=ALLOCATION_REFUSALS
+        )
+        # One allocation can serve two components (WIRE-VLAN-1): it gains the switches of both.
+        gained: dict[uuid.UUID, set[str]] = {}
+        for switch_id, (va_id, _vlan) in numbers.allocations.items():
+            gained.setdefault(va_id, set()).update(component[await resolver.fabric_of(switch_id)])
+        for va_id, switch_ids in gained.items():
+            async with get_db_session() as db:
+                await widen_definition_scope(db, va_id, switch_ids)
+    except Exception:
+        release_error = await _release_orphans_if_ended(res_str, ctx, get_db_session)
+        if release_error is not None:
+            logger.warning(
+                "wiring retry: the check for allocations with no member of reservation %s "
+                "failed after its joins could not be numbered (%s)",
+                res_str,
+                type(release_error).__name__,
+                extra={"action": "wiring_retry_number_release_failed", "reservation_id": res_str},
+            )
+        raise
     return numbers
 
 

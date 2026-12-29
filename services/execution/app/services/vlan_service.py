@@ -411,6 +411,24 @@ async def hold_active_allocation(db: AsyncSession, allocation_id: uuid.UUID) -> 
     return found.first() is not None
 
 
+async def widen_definition_scope(
+    db: AsyncSession, allocation_id: uuid.UUID, switch_ids: set[str]
+) -> None:
+    """Add switches to an ACTIVE allocation's definition scope (`switch_device_ids`). Under
+    the row's lock, so a scope another pass committed meanwhile is added to and not lost."""
+    row = (
+        await db.execute(
+            select(VlanAssignment)
+            .where(VlanAssignment.id == allocation_id, VlanAssignment.status == "ACTIVE")
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if row is not None:
+        row.switch_device_ids = sorted({str(s) for s in row.switch_device_ids or []} | switch_ids)
+    await db.commit()
+
+
 async def record_allocation_defined(
     db: AsyncSession, allocation_id: uuid.UUID, switch_id: str, *, created: bool
 ) -> bool:

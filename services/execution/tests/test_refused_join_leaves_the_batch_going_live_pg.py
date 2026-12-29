@@ -19,6 +19,9 @@ reconcile, and picker, with every number of the component assigned:
     it is applied but the refused joins, one row each;
   - the end of the reservation beside that record: a freeze waits for a record under way,
     and the teardown reads its row; a record that waits for a freeze writes no row;
+  - a save's scope of the allocation, uncommitted when the tick comes to widen it and
+    committed while the tick is seen waiting on the row lock (WIRE-VLAN-7): the tick adds
+    to that scope;
   - another writer's failure of the row, uncommitted when the tick comes to record the
     refusal and committed while the tick is seen waiting on the row lock: the tick reads
     the row again under the lock and leaves that failure.
@@ -337,3 +340,31 @@ async def test_a_failure_committed_while_the_record_waits_on_the_row_lock_stays(
     (writer,) = writers
     await writer  # raises TimeoutError when the tick was never seen waiting
     assert await stage.written(stage.refused) == theirs
+
+
+async def test_a_retry_that_waits_for_a_save_s_scope_adds_to_it(stage):
+    row = await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE", last_error=REASON)
+    commits = []
+
+    async def _uncommitted_scope(_reservation_id, _refusal):
+        writer = stage.sessions()
+        await writer.execute(
+            update(VlanAssignment)
+            .where(VlanAssignment.reservation_id == uuid.UUID(stage.a))
+            .values(switch_device_ids=[stage.s1b])
+        )
+
+        async def _commit() -> None:
+            await writer.commit()
+            await writer.close()
+
+        commits.append(asyncio.create_task(_once_waited_on(stage, _commit)))
+
+    with after_each_pick(_uncommitted_scope):
+        await stage.tick((stage.s1, P1))
+    (commit,) = commits
+    await commit  # raises TimeoutError when the retry was never seen waiting
+    async with stage.sessions() as s:
+        va = await s.get(VlanAssignment, (await stage.get(row)).vlan_assignment_id)
+    assert va.switch_device_ids == sorted([stage.s1, stage.s1b])
+    assert stage.defined_on == {stage.s1, stage.s1b}
