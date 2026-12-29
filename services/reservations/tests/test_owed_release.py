@@ -774,7 +774,7 @@ def _set_when_read(inv, device, status):
     inv.before_read = set_it
 
 
-def _assert_only_reserved_is_released(inv, writes: bool):
+def _assert_only_reserved_is_released(inv, writes: bool = True):
     """Every AVAILABLE is asked for RESERVED devices only, and none is when `writes` is
     False."""
     asked = [c for (_, to), c in zip(inv.calls, inv.conditions, strict=True) if to == "AVAILABLE"]
@@ -784,15 +784,15 @@ def _assert_only_reserved_is_released(inv, writes: bool):
 @every_ending
 @every_status
 async def test_a_first_try_changes_only_a_reserved_device(inv, client, ending, status):
-    """With inventory well. An admin's status outlasts the reservation, and it settles the
-    release with no write."""
+    """With inventory well. An admin's status outlasts the reservation, and the release is
+    settled."""
     device = _add_device(inv)
     inv.away_at_the_end = False
     _set_when_read(inv, device, status)
     await ending(inv, client, device)
     assert inv.status(device) == _after(status)
     assert await _owed() == set()
-    _assert_only_reserved_is_released(inv, writes=status in ("RESERVED", "AVAILABLE"))
+    _assert_only_reserved_is_released(inv)
 
 
 @every_ending
@@ -808,7 +808,7 @@ async def test_a_status_somebody_set_meanwhile_stands(inv, client, ending, statu
     await sweep()
     assert inv.status(device) == _after(status)
     assert await _owed() == set()
-    _assert_only_reserved_is_released(inv, writes=status in ("RESERVED", "AVAILABLE"))
+    _assert_only_reserved_is_released(inv)
 
 
 @every_ending
@@ -842,7 +842,12 @@ async def test_a_device_that_cannot_be_read_holds_back_no_other(inv, client):
     inv.unread[unread] = "error"
     rid = await _insert(ACTIVE, [read, unread, by_admin])
     assert (await client.delete(f"/{rid}")).status_code == 204
-    assert inv.calls == [([str(read)], "AVAILABLE")]
+    [(asked, to)] = inv.calls
+    assert (set(asked), to, inv.conditions) == (
+        {str(read), str(by_admin)},
+        "AVAILABLE",
+        ["RESERVED"],
+    )
     assert [inv.status(d) for d in (read, unread, by_admin)] == ["AVAILABLE", "RESERVED", "OFFLINE"]
     assert await _owed() == {(rid, unread)}
 
@@ -857,7 +862,10 @@ async def test_a_device_that_cannot_be_read_holds_back_no_other(inv, client):
         ("AVAILABLE", "OFFLINE", True, "OFFLINE"),
         # Nobody's by now, and a RESERVED was on its way when the device was read.
         ("AVAILABLE", "RESERVED", False, "AVAILABLE"),
+        ("MAINTENANCE", "RESERVED", False, "AVAILABLE"),
+        ("OFFLINE", "RESERVED", False, "AVAILABLE"),
         ("AVAILABLE", "RESERVED", True, "RESERVED"),
+        ("MAINTENANCE", "RESERVED", True, "RESERVED"),
     ],
 )
 async def test_a_status_set_between_the_read_and_the_write(
@@ -877,6 +885,25 @@ async def test_a_status_set_between_the_read_and_the_write(
         await svc.release_owed_devices(s, rid, [device], context_label="t", repeated=repeated)
     assert inv.status(device) == ends
     assert await _owed() == set()
+
+
+@every_status
+@pytest.mark.parametrize(("mode", "counted"), [("refuse", 2), ("reject", 2), ("unreachable", 0)])
+async def test_a_release_inventory_does_not_take_stays_owed_whatever_the_device_reads(
+    inv, status, mode, counted
+):
+    """Inventory's answer to the write settles the debt, not the status that was read. Only an
+    error answer counts toward the last try."""
+    device, rid = _add_device(inv, status=status), uuid.uuid4()
+    await _owe(rid, device)
+    inv.mode = mode
+    for _ in range(2):
+        await sweep()
+    assert (inv.status(device), await _owed()) == (status, {(rid, device)})
+    assert (await _debt(rid, device)).refusals == counted
+    inv.mode = "ok"
+    await sweep()
+    assert (inv.status(device), await _owed()) == (_after(status), set())
 
 
 async def test_a_device_set_maintenance_while_reserved_cannot_be_booked_after(inv, client):

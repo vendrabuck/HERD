@@ -1124,9 +1124,9 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
     it commits the row by itself, then releases (section 13 has what a stop just before
     that leaves).
   - Settled, which deletes the row in the transaction of the release, when inventory has
-    taken `AVAILABLE`; when a reservation has the device by now (RES-HOLD-3 has the
-    exceptions); and when inventory has no such device or says that it is not exclusive
-    (RES-HOLD-5, RES-HOLD-6); and when an admin has set another status (RES-HOLD-13).
+    taken the release, which leaves a status an admin set as it is (RES-HOLD-13); when a
+    reservation has the device by now (RES-HOLD-3 has the exceptions); and when inventory has
+    no such device or says that it is not exclusive (RES-HOLD-5, RES-HOLD-6).
   - Kept, whatever else fails: no answer, an error answer, or the database.
   - A device owed again by the same reservation is a new debt in the same row, which a
     release that read the earlier one does not settle. The debts of one reservation are
@@ -1141,12 +1141,16 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
   - What a try writes, the first and every later one alike (issue #2531). A release changes
     a device from `RESERVED` to `AVAILABLE` and from no other status. By what the device
     reads:
-    - `RESERVED`: released, unless a reservation has it (RES-HOLD-3).
-    - `MAINTENANCE` or `OFFLINE`: an admin has set it, during the hold or after, and means
-      it to last. Settled with no write, whether a reservation has it or not.
-    - `AVAILABLE`, and no reservation has it: released too, which changes nothing unless the
-      device has become `RESERVED` since the read. Inventory may have been writing the
-      `RESERVED` of the hold that ended.
+    - Any status, and no reservation has it: released. That changes nothing unless the
+      device is `RESERVED` when inventory applies it, so a `MAINTENANCE` or `OFFLINE` an
+      admin has set, during the hold or after, lasts, unless a hold's `RESERVED` has
+      replaced it (section 13). It is sent whatever the device reads, because inventory may
+      still be writing the `RESERVED` of the hold that ended. The debt is settled on
+      inventory's answer that it took the call. After no answer or an error answer the
+      release stays owed, and of the sweep's tries only those with an error answer count
+      toward the 1,440 below.
+    - `RESERVED`, `MAINTENANCE`, or `OFFLINE`, and a reservation has it: settled with no
+      write (RES-HOLD-3).
     - `AVAILABLE`, and a reservation has it: set `RESERVED`, then settled. An earlier try
       that inventory did not answer in time can have been applied after that reservation's
       own write.
@@ -1191,7 +1195,7 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
   - Two sweeps at once take no debt twice: each passes by a row the other, or a request, has
     locked. \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_owed_release_reconcile`, `OWED_RELEASES_SECONDS`, `OWED_RELEASES_REFUSED`, `expiration_loop`); `services/reservations/app/services/owed_release.py` (`take_next`, `count_refusal`, `GivenUp`, `MAX_REFUSALS`); `services/reservations/app/services/reservation_service.py` (`release_owed_devices`, `_judge_owed_devices`, `_writes_owed`, `_update_device_statuses`, `DeviceStatusWriteFailed`) \
-  Pinned by: `services/reservations/tests/test_owed_release.py` (`test_a_status_somebody_set_meanwhile_stands`, `test_a_release_applied_after_the_new_holders_write_is_put_right`, `test_an_admins_status_on_a_device_with_a_holder_stands`, `test_a_held_device_that_cannot_be_read_stays_owed`, `test_a_repeated_try_writes_nothing_to_a_device_it_cannot_read`, `test_a_held_device_whose_read_is_an_error_answer_counts_as_a_refused_try`, `test_a_first_try_sets_a_held_device_that_reads_available_reserved_again`, `test_a_first_try_leaves_a_held_device_it_cannot_read_to_the_sweep`, `test_a_first_try_changes_only_a_reserved_device`, `test_a_first_try_leaves_a_device_it_cannot_read_to_the_sweep`, `test_a_status_set_between_the_read_and_the_write`, `test_a_device_set_maintenance_while_reserved_cannot_be_booked_after`, `test_a_refused_device_holds_back_no_other`, `test_refused_devices_delay_another_by_at_most_ceil_s_over_the_tick_bound`, `test_a_device_with_no_answer_ends_the_tick_and_goes_to_the_back`, `test_the_order_is_of_the_tries_and_not_of_the_ticks`, `test_no_try_starts_after_the_ticks_time_is_up`, `test_a_try_that_raises_has_gone_to_the_back_of_the_order`, `test_a_debt_ends_after_its_last_refusal_and_says_so`, `test_a_debt_is_tried_for_a_day_at_the_default_interval`, `test_a_debt_owed_anew_starts_its_count_again_and_keeps_its_place`, `test_the_loop_repeats_what_is_owed_on_its_next_tick`); `services/reservations/tests/test_owed_release_live_pg.py` (`test_two_sweeps_at_once_write_each_device_once`, `test_two_sweeps_at_once_count_a_refused_try_once`, `test_a_holder_that_ends_while_its_device_is_set_reserved_again_releases_it_after`, `test_two_sweeps_that_set_one_device_reserved_again_look_for_its_holder_each`, `test_a_repeated_release_reads_its_device_after_a_write_that_is_under_way`, `test_a_repeated_release_reads_its_device_once_it_has_the_locks`, `test_the_order_is_never_tried_first_then_longest_ago`); `tests/integration/test_owed_release_live.py` (`test_a_status_an_admin_sets_on_a_reserved_device_outlasts_the_reservation`)
+  Pinned by: `services/reservations/tests/test_owed_release.py` (`test_a_status_somebody_set_meanwhile_stands`, `test_a_release_applied_after_the_new_holders_write_is_put_right`, `test_an_admins_status_on_a_device_with_a_holder_stands`, `test_a_held_device_that_cannot_be_read_stays_owed`, `test_a_repeated_try_writes_nothing_to_a_device_it_cannot_read`, `test_a_held_device_whose_read_is_an_error_answer_counts_as_a_refused_try`, `test_a_first_try_sets_a_held_device_that_reads_available_reserved_again`, `test_a_first_try_leaves_a_held_device_it_cannot_read_to_the_sweep`, `test_a_first_try_changes_only_a_reserved_device`, `test_a_first_try_leaves_a_device_it_cannot_read_to_the_sweep`, `test_a_status_set_between_the_read_and_the_write`, `test_a_release_inventory_does_not_take_stays_owed_whatever_the_device_reads`, `test_a_device_set_maintenance_while_reserved_cannot_be_booked_after`, `test_a_refused_device_holds_back_no_other`, `test_refused_devices_delay_another_by_at_most_ceil_s_over_the_tick_bound`, `test_a_device_with_no_answer_ends_the_tick_and_goes_to_the_back`, `test_the_order_is_of_the_tries_and_not_of_the_ticks`, `test_no_try_starts_after_the_ticks_time_is_up`, `test_a_try_that_raises_has_gone_to_the_back_of_the_order`, `test_a_debt_ends_after_its_last_refusal_and_says_so`, `test_a_debt_is_tried_for_a_day_at_the_default_interval`, `test_a_debt_owed_anew_starts_its_count_again_and_keeps_its_place`, `test_the_loop_repeats_what_is_owed_on_its_next_tick`); `services/reservations/tests/test_owed_release_live_pg.py` (`test_two_sweeps_at_once_write_each_device_once`, `test_two_sweeps_at_once_count_a_refused_try_once`, `test_a_holder_that_ends_while_its_device_is_set_reserved_again_releases_it_after`, `test_two_sweeps_that_set_one_device_reserved_again_look_for_its_holder_each`, `test_a_repeated_release_reads_its_device_after_a_write_that_is_under_way`, `test_a_repeated_release_reads_its_device_once_it_has_the_locks`, `test_the_order_is_never_tried_first_then_longest_ago`); `tests/integration/test_owed_release_live.py` (`test_a_status_an_admin_sets_on_a_reserved_device_outlasts_the_reservation`)
 
 **Out of scope.** Wiring teardown on the hardware is execution's
 (`provisioning-and-wiring.md`).

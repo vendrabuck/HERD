@@ -3460,8 +3460,8 @@ class _OwedDevices(NamedTuple):
     one of `unread`."""
 
     settled: list[Debt]
-    reserved: list[Debt]
     available: list[Debt]
+    not_available: list[Debt]
     unread: list[Debt]
     answered: bool
 
@@ -3470,9 +3470,9 @@ async def _judge_owed_devices(debts: list[Debt], *, context_label: str) -> _Owed
     """Read each device of `debts` in inventory and sort the debts by the answer.
 
     Settled: a device inventory has no row for (issue #716: execution's teardown deletes a
-    dynamic booking's devices), since it cannot be left RESERVED; one that is not
-    exclusive (RES-HOLD-2); and one whose status is neither RESERVED nor AVAILABLE, which
-    an admin has set and which outlasts the reservation.
+    dynamic booking's devices), since it cannot be left RESERVED; and one that is not
+    exclusive (RES-HOLD-2). RESERVED and a status an admin has set are not told apart: what
+    is there when a write is applied decides, and inventory judges that (`_writes_owed`).
     """
     records = await _fetch_devices_best_effort([d.device_id for d in debts])
     judged = _OwedDevices(
@@ -3496,15 +3496,13 @@ async def _judge_owed_devices(debts: list[Debt], *, context_label: str) -> _Owed
             )
             # Without the internal token no status is written at all, so no next try could
             # do more and the debt ends with this one (RES-HOLD-8).
-            (judged.unread if settings.internal_api_token else judged.reserved).append(debt)
+            (judged.unread if settings.internal_api_token else judged.not_available).append(debt)
         elif not record.get("exclusive", True):
             judged.settled.append(debt)
         elif record.get("status") == "AVAILABLE":
             judged.available.append(debt)
-        elif record.get("status", "RESERVED") != "RESERVED":
-            judged.settled.append(debt)
         else:
-            judged.reserved.append(debt)
+            judged.not_available.append(debt)
     return judged
 
 
@@ -3516,15 +3514,16 @@ def _writes_owed(
     from AVAILABLE to RESERVED, and the debts it leaves to the next try. Every other debt is
     settled. This is the whole table, of a first try and of a repeated one:
 
-    - reads RESERVED: released, or left to the reservation that has it;
-    - reads AVAILABLE and nobody has it: released too. A RESERVED that inventory was writing
-      when it was read may be there by now, and one that is not RESERVED stays as it is;
+    - read, and nobody has it: released, whatever it reads. A RESERVED that inventory was
+      writing when it was read may be there by now, and one that is not RESERVED, an admin's
+      MAINTENANCE or OFFLINE too, stays as it is;
+    - reads anything but AVAILABLE and a reservation has it: left to that reservation;
     - reads AVAILABLE and a reservation has it: set RESERVED again. An earlier try that
       inventory did not answer in time was applied after that reservation's own write;
     - not read: nothing, whoever has it. An admin may have set its status, and an earlier
       try may still be applied over a holder's; the next try can read it.
     """
-    read = [d for d in owed if d in judged.reserved or d in judged.available]
+    read = [d for d in owed if d not in judged.settled and d not in judged.unread]
     release = [d.device_id for d in read if d.device_id not in held]
     reserve = [d.device_id for d in judged.available if d in owed and d.device_id in held]
     return release, reserve, [d for d in owed if d in judged.unread]
@@ -3571,7 +3570,7 @@ async def release_owed_devices(
     if repeated:
         await _acquire_device_locks(db, [d.device_id for d in debts])
     judged = await _judge_owed_devices(debts, context_label=context_label)
-    undecided = [*judged.reserved, *judged.available, *judged.unread]
+    undecided = [*judged.available, *judged.not_available, *judged.unread]
     await _acquire_device_locks(db, [d.device_id for d in undecided])
     owed = await owed_release.confirm(db, debts)
     held = await _devices_a_reservation_holds(db, [d.device_id for d in undecided if d in owed])
