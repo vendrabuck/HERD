@@ -39,7 +39,7 @@ from app.models.reservation import (
     ReservationStatus,
     TopologyType,
 )
-from app.schemas.reservation import ReservationCreate
+from app.schemas.reservation import ReservationCreate, ReservationUpdate
 from app.services import owed_release
 from app.services import reservation_service as svc
 from app.tasks import expiration
@@ -208,6 +208,17 @@ class _Bench:
                     return
                 await asyncio.sleep(0.02)
 
+    async def lose_connections(self, actor: str) -> None:
+        """The database ends every connection of `actor` that is in a transaction."""
+        async with self.ledger.sessions() as s:
+            await s.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+                    " WHERE application_name = :name AND xact_start IS NOT NULL"
+                ),
+                {"name": self._names[actor]},
+            )
+
 
 @pytest.fixture
 async def bench(monkeypatch):
@@ -294,6 +305,31 @@ async def test_a_scheduled_activation_waits_for_a_release_that_is_being_written(
     await _done(tick)
 
     assert (await bench.status(due), bench.inv.status(device)) == (ACTIVE, "RESERVED")
+    assert await bench.owed() == set()
+
+
+async def test_an_edit_whose_connections_are_lost_while_it_reserves_still_puts_back(bench):
+    """A later edit takes the device off and releases it before the RESERVED of the edit
+    that added it lands; meanwhile the database ends every connection of the first."""
+    kept, added = bench.device(), bench.device(status="AVAILABLE")
+    rid = await bench.insert(ACTIVE, kept)
+
+    async def edit(*devices):
+        async with bench.sessions() as s:
+            body = ReservationUpdate(device_ids=list(devices))
+            return await svc.update_reservation(s, rid, OWNER, body, token="t")
+
+    write = bench.hold_back("RESERVED")
+    first = bench.start("first", lambda: edit(kept, added))
+    await asyncio.wait_for(write.reached.wait(), LIMIT)
+    await _done(bench.start("second", lambda: edit(kept)))
+    assert bench.inv.status(added) == "AVAILABLE"
+    await bench.lose_connections("first")
+    write.go.set()
+    assert set((await _done(first)).device_ids) == {kept, added}
+
+    assert added not in await bench.held()
+    assert bench.inv.status(added) == "AVAILABLE"
     assert await bench.owed() == set()
 
 

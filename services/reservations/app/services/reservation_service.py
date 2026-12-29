@@ -4948,20 +4948,24 @@ async def _hold_added_devices_after_edit(
     here would race the owner's next edit. Inventory shows the device AVAILABLE
     until the next transition of the row writes it.
 
-    Then, when the write succeeded or may have applied, the status is read again:
-    a cancel or auto-complete that committed between the edit's commit and this
-    flip may already have released the row's devices without these, so a row that
-    no longer holds devices gets every device this call tried to reserve put back,
+    Then, when the write succeeded or may have applied, what the row holds is read
+    again: a cancel, an auto-complete, or a later edit that took one of these devices
+    off may have committed since, and its own release may have come before this
+    write. Every device of this call that the row no longer holds is put back,
     holder-aware (the same release a lost create uses). The batch is all or
     nothing, and a failed attempt whose outcome is unknown may have reserved them
-    all, so the whole set is released, never a subset (issue #1351). When every
-    attempt was a known refusal (a 4xx, or no connection made) nothing was written
-    and nothing is released (RES-HOLD-11). A transition that commits after the
-    re-read releases the device itself, since it is then in the row's committed
-    set.
+    all, so each of those is released whatever the attempts answered (issue #1351).
+    When every attempt was a known refusal (a 4xx, or no connection made) nothing was
+    written and nothing is released (RES-HOLD-11). A change that commits after the
+    re-read releases the device itself, since the row then had it. The transaction of
+    `db`, the request's session, is ended before inventory is asked and the re-read has a
+    session of its own (RES-POOL-1), so a connection lost while inventory answers cannot
+    fail it. A re-read that fails all the same changes no answer: every device of this call
+    is then taken for given up, and the release leaves those the row holds alone.
     """
     if not device_ids:
         return
+    await _end_read_transaction(db)
     outcome = _ReserveOutcome()
     try:
         await retry_with_backoff(
@@ -4985,23 +4989,42 @@ async def _hold_added_devices_after_edit(
         )
     if not outcome.may_have_applied:
         return
-    current = (
-        await db.execute(select(Reservation.status).where(Reservation.id == reservation_id))
-    ).scalar_one_or_none()
-    if current in _DEVICE_HOLDING_STATUSES:
+    still_held = select(ReservationDevice.device_id).where(
+        ReservationDevice.reservation_id == Reservation.id,
+        Reservation.id == reservation_id,
+        Reservation.status.in_(_DEVICE_HOLDING_STATUSES),
+    )
+    try:
+        async with AsyncSession(db.bind, expire_on_commit=False) as own:
+            held = set((await own.execute(still_held)).scalars())
+    except Exception as exc:
+        logger.warning(
+            "Reservation %s: could not read which added devices it still has; "
+            "releasing those no reservation holds (%s)",
+            reservation_id,
+            type(exc).__name__,
+            extra={
+                "action": "reservation_update_hold_recheck_failed",
+                "reservation_id": str(reservation_id),
+                "error_class": type(exc).__name__,
+            },
+        )
+        held = set()
+    given_up = [d for d in device_ids if d not in held]
+    if not given_up:
         return
     logger.warning(
-        "Reservation %s left ACTIVE after the edit committed; reverting the added devices",
+        "Reservation %s gave up added devices while they were being reserved; reverting them",
         reservation_id,
         extra={
             "action": "reservation_update_hold_reverted",
             "reservation_id": str(reservation_id),
-            "device_ids": [str(d) for d in device_ids],
+            "device_ids": [str(d) for d in given_up],
         },
     )
     await _revert_flipped_devices_best_effort(
         reservation_id,
-        list(device_ids),
+        given_up,
         db=db,
         log_action="reservation_update_hold_revert_failed",
     )

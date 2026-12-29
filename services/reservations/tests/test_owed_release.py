@@ -31,6 +31,7 @@ from app.models.reservation import (
     TopologyType,
 )
 from app.routers.reservations import bearer_scheme
+from app.schemas.reservation import ReservationUpdate
 from app.services import owed_release
 from app.services import reservation_service as svc
 from app.tasks import expiration
@@ -491,6 +492,61 @@ async def test_an_edit_of_a_pending_reservation_owes_nothing(inv, client):
     assert resp.status_code == 200
     assert await _owed() == set()
     assert inv.calls == []
+
+
+async def test_a_device_taken_off_while_the_edit_that_added_it_reserves_it(inv):
+    """The later edit has released the device before the earlier one's RESERVED lands, and
+    the row stays ACTIVE: the earlier edit puts back what the row no longer has, only that."""
+    kept = _add_device(inv)
+    added, other = (_add_device(inv, status="AVAILABLE") for _ in range(2))
+    rid = await _insert(ACTIVE, [kept])
+
+    async def edit(*devices):
+        async with Session() as s:
+            body = ReservationUpdate(device_ids=list(devices))
+            await svc.update_reservation(s, rid, OWNER, body, token="t")
+
+    async def take_one_off():
+        inv.on_call = None
+        await edit(kept, other)
+        assert inv.status(added) == "AVAILABLE"
+
+    inv.on_call = take_one_off
+    await edit(kept, added, other)
+    assert (inv.status(added), inv.status(other)) == ("AVAILABLE", "RESERVED")
+    assert await _owed() == set()
+
+
+@pytest.mark.parametrize("taken_off", [True, False])
+async def test_an_edit_that_cannot_read_what_its_row_holds_releases_what_nobody_does(
+    inv, monkeypatch, taken_off
+):
+    """The read after the RESERVED fails once. The edit answers all the same, and the added
+    device is put back only when no reservation has it."""
+    kept, added = _add_device(inv), _add_device(inv, status="AVAILABLE")
+    rid = await _insert(ACTIVE, [kept])
+    real = svc.AsyncSession
+
+    async def edit(*devices):
+        async with Session() as s:
+            body = ReservationUpdate(device_ids=list(devices))
+            return await svc.update_reservation(s, rid, OWNER, body, token="t")
+
+    def fails_once(*args, **kwargs):
+        monkeypatch.setattr(svc, "AsyncSession", real)
+        raise ConnectionError("no connection")
+
+    async def meanwhile():
+        inv.on_call = None
+        if taken_off:
+            await edit(kept)
+        monkeypatch.setattr(svc, "AsyncSession", fails_once)
+
+    inv.on_call = meanwhile
+    assert set((await edit(kept, added)).device_ids) == {kept, added}
+    assert svc.AsyncSession is real
+    assert inv.status(added) == ("AVAILABLE" if taken_off else "RESERVED")
+    assert await _owed() == set()
 
 
 @pytest.mark.parametrize("mode", ["reject", "unreachable"])
