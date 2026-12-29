@@ -1224,7 +1224,7 @@ def pw_click_for_response(page, target, method, url_end, *, status=200, timeout=
     timeout still covers more than the request: the click's own actionability
     wait, and anything the page does between the click and the request (in the
     fork editor, a Commit that adds devices sends a device-set PATCH ahead of
-    the save POST, TopologyEditorPage.tsx handleCommitToReservation). Matches
+    the save POST, `addDevices` in useLiveEditCommit.tsx). Matches
     on the request method and on the URL without its query string ending in
     `url_end`. Fails with the response body when the status is not `status`.
 
