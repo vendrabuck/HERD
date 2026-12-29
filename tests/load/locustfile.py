@@ -1832,8 +1832,8 @@ def _p95_budgets_quitting(environment, **kwargs):
 # never race to provision the same account), test_start plants
 # EXPIRED_FLOW_ROWS rows that expired two hours ago, and at the end every one
 # of them must be gone (each begin prunes up to 500) and the rows created since
-# the run started must equal the begins
-# this process counted: exactly one row per sign-in, none left over. Accounts
+# the run started must be one per begin (`flow_table_problems`, which says why a
+# begin is counted both when it is sent and when it is answered). Accounts
 # federated with the lab's issuer, and any planted row left, are deleted when
 # locust quits (nothing is deleted before the run).
 
@@ -1853,7 +1853,7 @@ EXPIRED_FLOW_ROWS = 1000
 EXPIRED_STATE_PREFIX = "oidc-load-expired-"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-_oidc_run = {"begins": 0, "started_at": None, "rows_before": 0, "problem": None}
+_oidc_run = {"sent": 0, "answered": 0, "started_at": None, "rows_before": 0, "problem": None}
 
 
 def _psql(sql: str) -> str:
@@ -1924,10 +1924,11 @@ def _oidc_sign_in(client, email: str) -> bool:
         location = resp.headers.get("location", "")
         return None if location.startswith(f"{OIDC_ISSUER}/auth?") else f"Location {location!r}"
 
+    _oidc_run["sent"] += 1
     begin = _expect(client, "GET", "/api/auth/oidc/login", "/api/auth/oidc/login", {302}, to_issuer)
     if begin is None:
         return False
-    _oidc_run["begins"] += 1
+    _oidc_run["answered"] += 1
     authorization_url = begin.headers["location"]
     redirect_uri = parse_qs(urlsplit(authorization_url).query)["redirect_uri"][0]
 
@@ -2028,6 +2029,33 @@ class OidcLoginUser(HttpUser):
         _oidc_sign_in(self.client, random.choice(OIDC_LOAD_USERS))
 
 
+def flow_table_problems(
+    *, sent: int, answered: int, created: int, rows_before: int, total: int, expired_left: int
+) -> list[str]:
+    """What is wrong with the flow table when the run ends, at whatever moment that is.
+
+    `sent` counts a begin before its request leaves, `answered` once its 302 to the
+    issuer is here. Auth commits the row before it answers, and the time limit stops
+    the users wherever they wait, so a begin that was out at that moment may or may not
+    have its row: `created` is right anywhere from `answered` to `sent`. The two are
+    equal when no begin was out, and differ by at most one per user in a run with no
+    failed begin. Up to that many missing or extra rows can therefore go unseen in one
+    run; a begin that always writes none, or two, cannot."""
+    problems = []
+    if expired_left:
+        problems.append(f"{expired_left} of {EXPIRED_FLOW_ROWS} expired flow rows were not pruned")
+    if created < answered:
+        problems.append(f"{created} flow rows were created for {answered} answered begins")
+    if created > sent:
+        problems.append(f"{created} flow rows were created for {sent} begins sent")
+    if total > rows_before + sent:
+        problems.append(
+            f"the flow table holds {total} rows, more than {rows_before} before plus "
+            f"{sent} begins sent"
+        )
+    return problems
+
+
 def _delete_oidc_load_rows() -> None:
     _psql(
         "DELETE FROM auth.users WHERE id IN (SELECT user_id FROM auth.federated_identities "
@@ -2091,26 +2119,25 @@ def _oidc_quitting(environment, **kwargs):
             )
         )
         total = int(_psql("SELECT count(*) FROM auth.oidc_login_flows"))
-        begins = _oidc_run["begins"]
         logger.info(
-            "OIDC load: %d begins, %d flow rows created, %d of %d expired rows left, "
-            "%d rows before, %d after",
-            begins,
+            "OIDC load: %d begins sent, %d answered, %d flow rows created, %d of %d expired "
+            "rows left, %d rows before, %d after",
+            _oidc_run["sent"],
+            _oidc_run["answered"],
             created,
             left,
             EXPIRED_FLOW_ROWS,
             _oidc_run["rows_before"],
             total,
         )
-        if left:
-            problems.append(f"{left} of {EXPIRED_FLOW_ROWS} expired flow rows were not pruned")
-        if created != begins:
-            problems.append(f"{created} flow rows were created for {begins} begins")
-        if total > _oidc_run["rows_before"] + begins:
-            problems.append(
-                f"the flow table holds {total} rows, more than {_oidc_run['rows_before']} "
-                f"before plus {begins} begins"
-            )
+        problems += flow_table_problems(
+            sent=_oidc_run["sent"],
+            answered=_oidc_run["answered"],
+            created=created,
+            rows_before=_oidc_run["rows_before"],
+            total=total,
+            expired_left=left,
+        )
     except Exception as exc:
         problems.append(f"the flow-table check failed: {exc}")
     finally:
