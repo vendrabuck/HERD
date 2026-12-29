@@ -18,6 +18,7 @@ import {
 } from "./bulkStaging";
 import { errorDetail } from "@/lib/errors";
 import { genId } from "@/lib/id";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import type {
   BulkConnectionResult,
   Connection,
@@ -272,9 +273,11 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
           reviewMarks={(line) => (
             <>
               {line.duplicate && (
-                <span className="text-[10px] uppercase text-amber-700">duplicate</span>
+                <span className="shrink-0 text-[10px] uppercase text-amber-700">duplicate</span>
               )}
-              {line.error && <span className="text-[11px] text-red-600">{line.error}</span>}
+              {line.error && (
+                <span className={`min-w-0 text-[11px] text-red-600 ${BREAK_ANYWHERE_CLASS}`}>{line.error}</span>
+              )}
             </>
           )}
           details={

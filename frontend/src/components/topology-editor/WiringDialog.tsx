@@ -187,7 +187,7 @@ export function WiringDialog({
               <>
                 <LayerBadge layer={c.layer} strokeOverride={status.stroke} />
                 {status.statusLabel && (
-                  <span className="text-[10px]" style={{ color: status.stroke }}>
+                  <span className="shrink-0 text-[10px]" style={{ color: status.stroke }}>
                     {status.statusLabel}
                   </span>
                 )}

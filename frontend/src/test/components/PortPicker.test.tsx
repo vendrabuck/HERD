@@ -364,6 +364,31 @@ describe.each([
     expect(remove).not.toBeInTheDocument();
   });
 
+  it("the review strip holds each port's name as the other sentences do, and its button keeps the raw names", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    const raw = "et\u2069h\u2029\u2067x";
+    const held = "eth \u2067x\u2069";
+    const named = SOURCE_PORTS.map((p, i) => (i === 0 ? { ...p, name: raw } : p));
+    mockUsePorts.mockImplementation((id: string) => ({
+      data: { [SOURCE_DEVICE]: named, [TARGET_DEVICE]: TARGET_PORTS }[id] ?? EMPTY_PORTS,
+      isLoading: false,
+    }));
+    open();
+    drag(row("sp1"), row("tp1"));
+    fireEvent.click(screen.getByRole("button", { name: "Review (1)" }));
+    const strip = screen.getByTestId("review-strip");
+    const names = Array.from(strip.querySelectorAll("bdi"));
+    expect(names.map((el) => el.textContent)).toEqual([held, "0/0/1"]);
+    for (const el of names) expect(el).toHaveClass("[overflow-wrap:anywhere]", "font-mono");
+    expect(within(strip).getByRole("button")).toHaveAttribute("aria-label", `Remove ${raw} to 0/0/1`);
+  });
+
+  it("the review strip says there is nothing to list", () => {
+    open();
+    fireEvent.click(screen.getByRole("button", { name: "Review (0)" }));
+    expect(within(screen.getByTestId("review-strip")).getByText(/^No connections/)).toBeInTheDocument();
+  });
+
   // Both devices are one (a loopback): each port is shown twice and is one port.
   describe("with one device on both sides", () => {
     const rows = (portId: string) => screen.getAllByTestId(`port-row-${portId}`);

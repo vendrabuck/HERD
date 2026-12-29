@@ -2,6 +2,7 @@ import type { MouseEvent, ReactNode, RefObject } from "react";
 import { Button } from "@/components/ui/Button";
 import type { TopologyType } from "@/types/device.types";
 import { PortColumn, type Side } from "./PortColumn";
+import { PortName } from "./PortName";
 import type { PickedLine } from "./portRule";
 import type { PortPickerState } from "./usePortPicker";
 import { useLineGeometry, type LineEnds, type LineGeom } from "./useLineGeometry";
@@ -125,7 +126,10 @@ function LineArea<Line extends LineEnds>({
   );
 }
 
-/** One row for each line not yet confirmed. */
+/**
+ * One row for each line not yet confirmed. A port's name may be 255 characters
+ * long, so it breaks inside the row and the Remove button keeps its place.
+ */
 function ReviewStrip<Line extends PickedLine>({
   lines,
   emptyText,
@@ -148,16 +152,16 @@ function ReviewStrip<Line extends PickedLine>({
           key={line.id}
           className="flex items-center gap-2 px-3 py-1 text-xs border-b border-gray-100 last:border-b-0"
         >
-          <span className="font-mono">{line.sourcePortName}</span>
-          <span className="text-gray-400">to</span>
-          <span className="font-mono">{line.targetPortName}</span>
+          <PortName name={line.sourcePortName} className="font-mono min-w-0" />
+          <span className="text-gray-400 shrink-0">to</span>
+          <PortName name={line.targetPortName} className="font-mono min-w-0" />
           {reviewMarks(line)}
           <button
             type="button"
             onClick={() => onRemove(line.id)}
             disabled={busy}
             aria-label={`Remove ${line.sourcePortName} to ${line.targetPortName}`}
-            className="ml-auto text-gray-400 hover:text-gray-600 disabled:opacity-50"
+            className="ml-auto shrink-0 text-gray-400 hover:text-gray-600 disabled:opacity-50"
           >
             &times;
           </button>
