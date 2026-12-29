@@ -283,14 +283,20 @@ async def test_a_turn_the_server_stops_is_ended_like_any_other(run, path, bounda
     assert left["tokens"] == (10, 10)
 
 
-async def test_one_cancellation_of_the_stream_reaches_its_turn():
-    """The app's middleware repeats a cancellation until the request has ended; the
-    response does not count on it."""
-    begun = asyncio.Event()
+@BOTH_ROUTES
+async def test_one_cancellation_of_the_request_reaches_its_turn_and_is_not_lost(path):
+    """The app's middleware repeats a cancellation until the request has ended; a route
+    does not count on it. The turn takes the cancellation as the end of its loop and
+    returns; the request is cancelled all the same, and after it."""
+    begun, order = asyncio.Event(), []
 
-    async def turn():
+    async def turn() -> None:
         begun.set()
-        await asyncio.sleep(60)
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.01)
+            order.append("turn")
 
     async def receive() -> dict:
         return await asyncio.Event().wait()
@@ -299,13 +305,21 @@ async def test_one_cancellation_of_the_stream_reaches_its_turn():
         return None
 
     task = asyncio.create_task(turn())
-    stream = route._TurnStream(task, asyncio.Queue())
-    scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
-    request = asyncio.create_task(stream(scope, receive, send))
+    waits = (
+        route._end_of(task)
+        if path == BUFFERED
+        else route._TurnStream(task, asyncio.Queue())(
+            {"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send
+        )
+    )
+    request = asyncio.create_task(waits)
+    request.add_done_callback(lambda _: order.append("request"))
     await begun.wait()
     request.cancel()
     await asyncio.wait({request}, timeout=5)
-    assert request.cancelled() and task.cancelled()
+    await asyncio.sleep(0)
+    assert request.cancelled()
+    assert order == ["turn", "request"]
 
 
 async def test_a_loop_that_returned_is_finished_though_the_server_stops_before_its_end(
