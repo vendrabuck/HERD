@@ -240,7 +240,7 @@ Every row is guarded by `X-Internal-Token` (TOPO-FORK-1).
 | GET | `/connections/internal/by-port?device_id&port_name` | `X-Internal-Token` | inventory (port delete and rename guard) | `{connection_count, connection_ids}` | TOPO-CONNINT-2 |
 | GET | `/fabric/internal?device_id` | `X-Internal-Token` | execution (VLAN allocation scope) | `{device_id, fabric_id, component_size}` | TOPO-FABRIC-1 |
 | GET | `/internal/protected-ports?device_id&device_id` | `X-Internal-Token` | execution (protected-port check, ADR 0019; not yet called on main) | `{devices: [{device_id, ports}]}` | TOPO-SHARE-10 |
-| POST | `/topologies/{id}/validate/internal?l3` | `X-Internal-Token` | reservations (create, and a device-set PATCH while there is no fork) | `TopologyValidationResponse` | TOPO-VAL-12, TOPO-VAL-14, TOPO-SHAPE-6 |
+| POST | `/topologies/{id}/validate/internal?l3` | `X-Internal-Token` | reservations (create, and a device-set PATCH while there is no fork) | `StoredTopologyValidationResponse` | TOPO-VAL-12, TOPO-VAL-14, TOPO-VAL-16, TOPO-SHAPE-6 |
 | POST | `/internal/forks` | `X-Internal-Token` | reservations (activation, sweep backstop, lazy read) | `{fork_id, version_number}` (201) | TOPO-FSTATE-1, TOPO-FVER-1, TOPO-FORK-2 to TOPO-FORK-8, TOPO-ORDER-3, TOPO-SHAPE-8, TOPO-SHAPE-11, TOPO-PCHOICE-1 to TOPO-PCHOICE-5 |
 | GET | `/internal/forks?skip&limit` | `X-Internal-Token` | reservations (archive reconcile, wiring heal) | `{reservation_ids, forks, total, skip, limit}` | TOPO-LISTF-1 |
 | GET | `/internal/forks/by-device/{device_id}` | `X-Internal-Token` | inventory (device delete guard) | `{reservation_ids, connection_count, connection_ids}` | TOPO-BYDEV-1, TOPO-BYDEV-2 |
@@ -974,6 +974,16 @@ PUT and restore (TOPO-FORK-11, TOPO-FORK-12), and over a fork's wired lines on
   request.` The edge pass alone (fork canvas PUT and restore) does not place edges. \
   Enforced in: `services/cabling/app/services/topology_validation.py` (`run_full_topology_validation`, `VALIDATION_DEVICE_TYPES_UNAVAILABLE_DETAIL`); `services/cabling/app/services/fork_save_service.py` (`ForkPathContext`, `resolve_canvas_wiring`, `unwireable_as_invalid_edges`) \
   Pinned by: `services/cabling/tests/test_path_choice.py` (`test_validation_reports_a_link_layer1_leaves_without_a_path`, `test_validation_of_layer1_paths_is_blind_to_claims_and_skipped_with_l3_0`, `test_validation_with_inventory_down_when_pairs_meet_is_503`)
+- **TOPO-VAL-16.** The internal validate also answers which stored state of the topology it
+  judged: `name`, `revision` (TOPO-EDIT-7), and `version_id`, the version with the highest
+  number, null when the topology has none. The three and the canvas are read by one
+  statement, and every writer stores the canvas, the revision, and the version in one
+  transaction, so they are of one moment, whatever is saved before or during the judgment.
+  The physical cables and the device types the judgment reads are of their own moments. The
+  person's validate answers none of the three. Reservations holds a booking to the revision
+  and makes its fork from the version (RES-TOPO-7, RES-TOPO-9 in `reservations.md`). \
+  Enforced in: `services/cabling/app/services/version_service.py` (`read_stored_topology`); `services/cabling/app/routes/topologies.py` (`validate_topology_internal`); `services/cabling/app/schemas/topology.py` (`StoredTopologyValidationResponse`) \
+  Pinned by: `services/cabling/tests/test_validate_says_what_it_judged.py` (`test_it_names_the_state_each_kind_of_write_leaves`, `test_the_newest_version_is_the_topologys_own`, `test_canvas_and_revision_come_from_one_statement`, `test_a_save_during_the_judgment_changes_nothing_it_answers`, `test_the_answer_only_adds_to_what_an_older_reservations_reads`)
 
 **Out of scope.** What reservations does with the answer is `reservations.md`
 (RES-TOPO-1 to RES-TOPO-6, RES-PATCH-8). The AI commit flow's use of the user-facing
