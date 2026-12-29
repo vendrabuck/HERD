@@ -23,8 +23,8 @@ MEDIUM, LOW) and a concrete target file path.
   folders, so a type declared elsewhere (`OidcExchangeResult` in `frontend/src/lib/sso.ts`),
   an inline anonymous type on a call (the token refresh in `frontend/src/api/client.ts`),
   and a nested inline object (`PurposePreviewRequest.dynamic_requests`) are not compared;
-  request bodies the UI builds inline are not compared at all (31 of the 67 schemas in the
-  map's two request-body groups are bodies the UI sends, such as `auth.SetRoleRequest` and
+  request bodies the UI builds inline are not compared at all (the map lists them in the
+  first request-body group of its `unmappedSchemas`, such as `auth.SetRoleRequest` and
   `cabling.PathfindBatchRequest`); it checks each type against the schema the map names, not
   which type a call uses for which route (the snapshots record no route-to-schema link and
   store `items` only as `array`), so a list call typed `PaginatedResponse<TopologyDetail>`
@@ -158,8 +158,8 @@ Tests live under `frontend/src/test/api/`. At the v0.9.2 gate every client under
 
 ## E2E
 
-`tests/e2e/` has 102 test files and 496 tests across Selenium and Playwright (the
-three in `test_oidc_login_playwright.py` run only in the OIDC-mode stack phase and skip as
+`tests/e2e/` had 115 test files and 537 tests across Selenium and Playwright on
+2026-12-28 (the three in `test_oidc_login_playwright.py` run only in the OIDC-mode stack phase and skip as
 exempt elsewhere). The v0.9.2 release gate ran the 11 tests marked for the empty stack
 unseeded, all passed, and then the whole suite seeded: 466 passed and 7 exempt skips. Since
 issue #1307 the unseeded pass runs only the tests marked `empty_stack` and the seeded pass
@@ -257,7 +257,7 @@ otherwise, and no GitHub workflow supplies it, so a green PR check and a green
 nightly say nothing about them.
 
 - **[MEDIUM] Live-LDAP auth suite.** `services/auth/tests/test_ldap_service_live.py`
-  (51 test functions, 69 collected items) skips through its module `pytestmark`
+  skips through its module `pytestmark`
   unless `HERD_TEST_LDAP_REQUIRED` is set or a directory answers at
   `HERD_TEST_LDAP_HOST`/`HERD_TEST_LDAP_PORT`. It runs only through `make
   test-auth-ldap`, which `make master` and `make everything` call through
