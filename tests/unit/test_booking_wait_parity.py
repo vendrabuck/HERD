@@ -25,11 +25,12 @@ tables below say:
   itself and a function written inside it included;
 - a loop or a comprehension round a request, or round a step of that way, stands only in
   `LOOPS`, `AT_ONCE`, and `IN_ONE_LIMIT`, whose rounds together have the timeout of one
-  request: the function that starts them awaits them once, in an `asyncio.timeout` of it. In
-  `AT_ONCE`, where the round only starts the requests, nothing is awaited but the request and
-  one `gather`, neither of them in a round, and nothing is entered with `async with` but the
-  client, so one request waits for another only for a connection; and the client is given none
-  of `POOL_ARGUMENTS`, so its connections are as many as httpx's default;
+  request: the function that starts them awaits them once, as a step of an `asyncio.timeout`
+  of it, and names no `reschedule`. In `AT_ONCE`, where the round only starts the requests,
+  nothing is awaited but the request and one `gather`, neither of them in a round, and
+  nothing is entered with `async with` but the client, so one request waits for another only
+  for a connection; and the client is given none of `POOL_ARGUMENTS`, so its connections are
+  as many as httpx's default;
 - only `RETRIED` name `retry_with_backoff`, with the attempts and the waits of the
   committer's constants; nothing reached names `sleep`; and no definition on the way but the
   route has a decorator.
@@ -462,6 +463,9 @@ def _judge_one_limit(definitions: Definitions) -> None:
             f"{name} calls {repeats} {len(named)} times, under {limits}, and not once under "
             f"{expected}"
         )
+        assert "reschedule" not in _used(function), _told(
+            f"{name} moves the limit it calls {repeats} under"
+        )
         callers = {n for n, nodes in _reached(definitions).items() if repeats in _uses(nodes)}
         assert callers == {name}, _told(f"{sorted(callers)} call {repeats}, and not {name} alone")
 
@@ -539,6 +543,12 @@ def test_a_copy_of_the_topology_awaited_outside_its_limit_is_found(limit, inside
     with pytest.raises(AssertionError, match="not once under") as found:
         _judge_one_limit(_with_the_copy_sent_by(limit, inside, after))
     assert WHAT_TO_DO in str(found.value)
+
+
+def test_a_limit_that_is_moved_after_it_was_set_is_found():
+    inside = f"limit.reschedule(None); await {COPY}"
+    with pytest.raises(AssertionError, match="moves the limit"):
+        _judge_one_limit(_with_the_copy_sent_by(f"asyncio.timeout({LIMIT}) as limit", inside))
 
 
 @pytest.mark.parametrize("given", [LIMIT, f"delay={LIMIT}", "10.0"])

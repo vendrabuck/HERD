@@ -510,8 +510,11 @@ WHERE r.status = 'ACTIVE' AND r.pending_fork_prune_device_ids IS NOT NULL ORDER 
 ```
 
 From then on the first query lists only devices with no wires and no routes, and the released
-wires show in each reservation's Wiring tab. A release that stays owed is one that fails:
-look for `reservation_fork_prune_failed` in the reservations log.
+wires show in each reservation's Wiring tab. A release that stays owed is one that fails, which
+the reservations log names as `reservation_fork_prune_failed`, or one of a reservation that has
+a topology and no fork yet. That one is no failure and is not logged: it goes on the next ticks
+after the fork is made, for which opening the reservation's live edit once is enough unless
+cabling refuses the fork, or when the reservation ends.
 
 ## Remote access to NATS and Postgres
 

@@ -289,7 +289,8 @@ async def test_a_write_that_lost_its_version_number_takes_the_number_again(
 
 
 async def test_a_save_and_a_create_take_the_number_before_the_ports(make_fork, monkeypatch):
-    """One order for both, so neither ends up waiting for the other."""
+    """One order for both, so neither ends up waiting for the other. Each takes it once: an
+    edit's call does not wait for the path choice and the routing check of a save."""
     order: dict[str, list[str]] = {}
     for kind in ("save", "create"):
         fork = await make_fork(kind)
@@ -315,7 +316,7 @@ async def test_a_save_and_a_create_take_the_number_before_the_ports(make_fork, m
     for kind, sent in order.items():
         numbers = [i for i, sql in enumerate(sent) if "INSERT INTO fork_device_sets" in sql]
         ports = [i for i, sql in enumerate(sent) if "pg_advisory_xact_lock" in sql]
-        assert numbers and ports and max(numbers) < min(ports), (kind, sent)
+        assert len(numbers) == 1 and ports and numbers[0] < min(ports), (kind, sent)
 
 
 async def test_of_twenty_numbers_at_once_the_highest_stays(make_fork):
