@@ -36,7 +36,6 @@ export interface PortPickerProps<Line extends PickedLine>
   devices: Record<Side, PickerDevice | null>;
   /** The row above the hint, in the header between the two columns. */
   header: ReactNode;
-  hint: ReactNode;
   /** How the count of free ports names each side: "source", "on A". */
   sideNames: Record<Side, string>;
   /** What the review strip says of a line after its two ports. */
@@ -179,7 +178,6 @@ export function PortPicker<Line extends PickedLine>({
   picker,
   devices,
   header,
-  hint,
   sideNames,
   reviewMarks,
   details,
@@ -242,7 +240,7 @@ export function PortPicker<Line extends PickedLine>({
         <div className="flex-1 flex flex-col border-x border-gray-200 min-w-[240px]">
           <div className="h-[94px] shrink-0 bg-gray-50 border-b border-gray-200 px-3 py-2 flex flex-col gap-2">
             {header}
-            <p className="text-[11px] text-gray-500">{hint}</p>
+            <p className="text-[11px] text-gray-500">{picker.hint}</p>
           </div>
           <LineArea
             areaRef={areaRef}

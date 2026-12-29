@@ -104,7 +104,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
   );
 
   const picker = usePortPicker({ availability, link: "cable", busy: submitting, newLine: buildLine });
-  const { lines, setLines, selectLine, setReviewOpen, canConfirm, armed, dragFrom } = picker;
+  const { lines, setLines, selectLine, setReviewOpen, canConfirm } = picker;
   const { setErrorMessage, disarm, onFilterChange } = picker;
   const duplicateCount = useMemo(() => lines.filter((l) => l.duplicate).length, [lines]);
 
@@ -177,14 +177,6 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
   );
   const clearTargetDevice = useCallback(() => handleDeviceChange("target", null), [handleDeviceChange]);
 
-  const hint = !deviceA || !deviceB
-    ? "Pick a device on each side to list its ports"
-    : dragFrom
-      ? "Release on a highlighted port"
-      : armed
-        ? <><PortName name={armed.port.name} /> selected. Click a port on the other side to connect</>
-        : "Drag from one port to another, or click one then the other";
-
   const confirmLabel = submitting
     ? "Creating..."
     : lines.length === 0
@@ -232,7 +224,6 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
           picker={picker}
           devices={{ source: deviceA, target: deviceB }}
           header={<span className="text-xs font-medium text-gray-600">Staged connections</span>}
-          hint={hint}
           emptyText="No connections staged"
           lineTestId="staged-line"
           lineStyle={(line) => ({

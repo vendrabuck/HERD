@@ -284,6 +284,16 @@ describe.each([
     });
   });
 
+  it("the hint names the picked port and no side, whichever column it is in", () => {
+    open();
+    expect(screen.getByText("Drag from one port to another, or click one then the other")).toBeInTheDocument();
+    click(row("sp1"));
+    expect(screen.getByText(wholeText("P", "eth1 selected. Click a port on the other side to connect"))).toBeInTheDocument();
+    click(row("sp1"));
+    click(row("tp1"));
+    expect(screen.getByText(wholeText("P", "0/0/1 selected. Click a port on the other side to connect"))).toBeInTheDocument();
+  });
+
   it.each([
     ["a click", () => {}],
     ["a drag", () => move(50, 50)],
@@ -748,12 +758,6 @@ describe("where the dialogs differ", () => {
     for (const side of ["source", "target"]) {
       expect(within(screen.getByTestId(`port-column-${side}`)).getByText("CLOUD")).toBeInTheDocument();
     }
-  });
-
-  it("today the wiring dialog asks for a target port even when a target port is armed", () => {
-    openWiring();
-    click(row("tp1"));
-    expect(screen.getByText(wholeText("P", "0/0/1 selected. Click a target port to connect"))).toBeInTheDocument();
   });
 
   it("a change of device clears that side's filter and the armed port, and keeps the other filter", () => {

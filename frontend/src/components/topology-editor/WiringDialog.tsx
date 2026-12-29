@@ -4,7 +4,6 @@ import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
 import { usePortAvailability } from "./wiring/usePortAvailability";
 import { EMPTY_ID_SET } from "./wiring/portAvailability";
-import { PortName } from "./wiring/PortName";
 import { PortPicker } from "./wiring/PortPicker";
 import { usePortPicker } from "./wiring/usePortPicker";
 import { LayerSegmentedControl } from "./wiring/LayerSegmentedControl";
@@ -100,7 +99,7 @@ export function WiringDialog({
   );
 
   const picker = usePortPicker({ availability, link: "line", canvasWired, newLine });
-  const { lines, setLines, canConfirm, armed, dragFrom } = picker;
+  const { lines, setLines, canConfirm } = picker;
 
   const handleLayerChange = useCallback(
     (lineId: string, layer: EdgeLayerType) => {
@@ -113,12 +112,6 @@ export function WiringDialog({
   const handleConfirm = useCallback(() => {
     if (canConfirm) onConfirm(lines);
   }, [lines, canConfirm, onConfirm]);
-
-  const hint = dragFrom
-    ? "Release on a highlighted port"
-    : armed
-      ? <><PortName name={armed.port.name} /> selected. Click a target port to connect</>
-      : "Drag from a source port to a target port, or click one then the other";
 
   const confirmLabel =
     lines.length === 0
@@ -158,7 +151,6 @@ export function WiringDialog({
               />
             </div>
           }
-          hint={hint}
           emptyText="No connections yet"
           lineTestId="wiring-line"
           lineStyle={(c) => LAYER_STYLES[c.layer]}

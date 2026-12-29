@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 import type { Port } from "@/types/port.types";
 import type { Side } from "./PortColumn";
+import { PortName } from "./PortName";
 import { EMPTY_ID_SET } from "./portAvailability";
 import {
   pairRefusal,
@@ -32,6 +33,22 @@ const NOTHING_WIRED: Record<Side, ReadonlySet<string>> = { source: EMPTY_ID_SET,
 
 function isFree(visuals: VisualsById, port: Port): boolean {
   return visuals.get(port.id)?.status === "free";
+}
+
+/** What the person may do next. It names no side: a line may be drawn from either column. */
+function hintOf(
+  deviceIds: Record<Side, string>,
+  armed: PortSelection | null,
+  dragFrom: PortSelection | null,
+): ReactNode {
+  if (!deviceIds.source || !deviceIds.target) return "Pick a device on each side to list its ports";
+  if (dragFrom) return "Release on a highlighted port";
+  if (!armed) return "Drag from one port to another, or click one then the other";
+  return (
+    <>
+      <PortName name={armed.port.name} /> selected. Click a port on the other side to connect
+    </>
+  );
 }
 
 /** The lines drawn so far, the one whose control is open, and whether they are listed. */
@@ -212,6 +229,7 @@ export function usePortPicker<Line extends PickedLine>({
     canConfirm: lines.length > 0 && !disabled,
     armed,
     dragFrom,
+    hint: hintOf(deviceIds, armed, dragFrom),
     errorMessage,
     setErrorMessage,
     disarm,
