@@ -136,7 +136,7 @@ services/reservations/app/services/reservation_service.py::_record_wiring_refusa
 
 services/reservations/app/services/reservation_service.py::apply_provision_result 122 17 fde37058
 
-services/reservations/app/services/reservation_service.py::create_reservation 151 32 abc51830
+services/reservations/app/services/reservation_service.py::create_reservation 144 30 1b4797f2
 
 services/reservations/app/services/reservation_service.py::update_reservation 164 42 b96bc0be
 

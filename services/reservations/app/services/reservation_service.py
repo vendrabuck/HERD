@@ -694,6 +694,14 @@ async def _validate_topology_connectivity(
     _judge_validation_answer(_read_validation_answer(resp), device_ids)
 
 
+async def _judge_booked_topology(data: ReservationCreate) -> None:
+    """Judge the topology a booking references: every line maps to a real path in the
+    cabling graph, and every canvas device is in the booking (issue #701 phase 2). A
+    booking without a topology asks nothing."""
+    if data.topology_id is not None:
+        await _validate_topology_connectivity(data.topology_id, data.device_ids)
+
+
 # Cabling's 404 detail on a fork route of a reservation with no fork
 # (`services/cabling/app/routes/forks.py`, `_load_fork`).
 CABLING_NO_FORK_DETAIL = "Fork not found"
@@ -739,13 +747,18 @@ async def _validate_fork_connectivity(
 
 
 def _says_no_fork(resp: httpx.Response) -> bool:
-    """Whether cabling answered that the reservation has no fork: its own 404, by its
-    detail. A 404 of a gateway, or of a cabling without the route, says nothing about the
-    fork."""
+    """Whether cabling answered that the reservation has no fork."""
+    return _says_not_found(resp, CABLING_NO_FORK_DETAIL)
+
+
+def _says_not_found(resp: httpx.Response, detail: str) -> bool:
+    """Whether cabling answered that what was asked about is not stored: its own 404, by
+    its ``detail``. A 404 of a gateway, or of a cabling without the route, says nothing
+    about what is stored."""
     if resp.status_code != 404:
         return False
     try:
-        return read_json_body(resp, expect=dict).get("detail") == CABLING_NO_FORK_DETAIL
+        return read_json_body(resp, expect=dict).get("detail") == detail
     except UpstreamBodyUnusable:
         return False
 
@@ -3813,6 +3826,23 @@ async def _fail_create_after_its_flip(
     return True
 
 
+async def _make_fork_of_started_booking(db: AsyncSession, reservation: Reservation) -> None:
+    """Create the editable per-reservation fork in cabling when the booking is ACTIVE
+    (issue #25). Best-effort: a fork-create failure must not strand the provisioned
+    reservation, so this never raises. Skipped when there is no parent topology (Case A
+    lazy-create). A dynamic-carrying reservation is still PENDING_PROVISION here; its fork is
+    created by the provision-result callback when it activates."""
+    if reservation.status != ReservationStatus.ACTIVE:
+        return
+    # The fork create stores its outcome in sessions of its own (issue #2013).
+    await _end_read_transaction(db)
+    await _create_reservation_fork_best_effort(
+        reservation.id,
+        reservation.topology_id,
+        created_by=str(reservation.user_id),
+    )
+
+
 async def create_reservation(
     db: AsyncSession,
     data: ReservationCreate,
@@ -3838,11 +3868,8 @@ async def create_reservation(
     # existing all-or-nothing uniformity rule stands.
     topology_type = TopologyType(_shared_topology_type(devices) or TopologyType.CLOUD)
 
-    # 2b. If a topology is referenced, validate every edge maps to a real path
-    # in the cabling graph, and (issue #701 phase 2) that every canvas device is
-    # part of this booking. Reservations without a topology are unaffected.
-    if data.topology_id is not None:
-        await _validate_topology_connectivity(data.topology_id, data.device_ids)
+    # 2b. Judge the referenced topology, if any, against this booking.
+    await _judge_booked_topology(data)
 
     # 2c. Validate dynamic requests against inventory (ADR 0004): every
     # template must exist and be a dynamic template. Reservations without
@@ -4053,20 +4080,8 @@ async def create_reservation(
         await db.commit()
         await db.refresh(reservation)
 
-    # 8. Create the editable per-reservation fork in cabling now that the
-    #    reservation is ACTIVE (issue #25). Best-effort: a fork-create failure must
-    #    not strand the provisioned reservation, so this never raises. Skipped when
-    #    there is no parent topology (Case A lazy-create). A dynamic-carrying
-    #    reservation is still PENDING_PROVISION here; its fork is created by the
-    #    provision-result callback when it activates.
-    if reservation.status == ReservationStatus.ACTIVE:
-        # The fork create stores its outcome in sessions of its own (issue #2013).
-        await _end_read_transaction(db)
-        await _create_reservation_fork_best_effort(
-            reservation.id,
-            reservation.topology_id,
-            created_by=str(user_id),
-        )
+    # 8. A started booking gets its fork in cabling.
+    await _make_fork_of_started_booking(db, reservation)
 
     # 9. The last step, after every step this create owes: the devices read as shared
     #    before the lock are read again and a hold over another reservation's on one
