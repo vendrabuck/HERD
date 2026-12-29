@@ -173,20 +173,27 @@ async def get_or_404(
     reservation_id: uuid.UUID,
     conversation_id: uuid.UUID,
 ) -> AssistantConversation | None:
-    """Load a conversation by id and enforce (user_id, reservation_id)
-    ownership. Returns None when the row does not exist OR is owned by a
-    different user OR is scoped to a different reservation. The route turns
-    None into 404 rather than 403 to avoid leaking conversation existence.
+    """Load a conversation by id for a turn on it, held until the turn's transaction ends.
+
+    Returns None when the row does not exist OR is owned by a different user OR is scoped
+    to a different reservation. The route turns None into 404 rather than 403 to avoid
+    leaking conversation existence.
+
+    The row lock makes the turns of one conversation take turns (AI-CONV-14): a turn
+    builds on the messages it reads here and stores its own after them, so one that read
+    while another ran would store over it. The owner is part of the statement, so a
+    caller who is refused waits for nobody.
     """
     result = await db.execute(
-        select(AssistantConversation).where(AssistantConversation.id == conversation_id)
+        select(AssistantConversation)
+        .where(
+            AssistantConversation.id == conversation_id,
+            AssistantConversation.user_id == user_id,
+            AssistantConversation.reservation_id == reservation_id,
+        )
+        .with_for_update()
     )
-    conv = result.scalar_one_or_none()
-    if conv is None:
-        return None
-    if conv.user_id != user_id or conv.reservation_id != reservation_id:
-        return None
-    return conv
+    return result.scalar_one_or_none()
 
 
 async def load_messages(db: AsyncSession, *, conversation_id: uuid.UUID) -> list[Message]:
