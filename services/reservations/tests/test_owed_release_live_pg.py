@@ -442,21 +442,25 @@ async def test_two_sweeps_at_once_count_a_refused_try_once(bench):
 
 
 async def test_a_device_owed_anew_during_its_release_is_still_owed_after(bench):
-    """The later debt may be for a later hold, which the release under way knows nothing of."""
+    """The later debt may be for a later hold, which the release under way knows nothing of.
+    One release and not a sweep, whose next look in the same tick may settle the later debt."""
     device, rid = bench.device(), uuid.uuid4()
     await bench.owe(rid, device)
     write = bench.hold_back("AVAILABLE")
-    release = bench.start("first", sweep)
+
+    async def one_release():
+        async with bench.sessions() as s:
+            await svc.release_owed_devices(s, rid, [device], context_label="t", repeated=True)
+
+    release = bench.start("first", one_release)
     await asyncio.wait_for(write.reached.wait(), LIMIT)
     anew = bench.start("second", lambda: bench.owe(rid, device))
     await bench.waits_on("second", anew, "transactionid")
     write.go.set()
     await _done(anew)
     await _done(release)
-    async with bench.ledger.sessions() as s:
-        debt = await s.get(OwedRelease, (rid, device))
-    # The sweep's next look in the same tick may have carried the new debt out as well.
-    assert (debt is not None) or bench.inv.released() == [str(device)] * 2
+    assert bench.inv.released() == [str(device)]
+    assert await bench.owed() == {(rid, device)}
 
 
 async def test_the_order_is_never_tried_first_then_longest_ago(bench):
