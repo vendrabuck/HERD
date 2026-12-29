@@ -38,7 +38,7 @@ describe("sameJson", () => {
   });
 });
 
-// Issue #1865 (TOPO-UI-41): the stored canvas against the one a write sent.
+// Issue #1865 (TOPO-UI-42): the stored canvas against the one a write sent.
 // `tests/integration/test_topology_save_stores_what_was_sent.py` holds cabling to it.
 describe("isStoredCanvas", () => {
   const roundTrip = (value: unknown): unknown => JSON.parse(JSON.stringify(value));

@@ -5,7 +5,7 @@ import { lostTopologyAnswers } from "../lostTopologyAnswers";
 import apiClient from "@/api/client";
 import { LOST_WRITE_READ_TIMEOUT_MS, judgeLostTopologyWrite } from "@/api/topologies";
 
-// Issue #1865: THE judgment of a Save (TOPO-UI-41) or a Restore (TOPO-UI-11) whose
+// Issue #1865: THE judgment of a Save (TOPO-UI-42) or a Restore (TOPO-UI-11) whose
 // answer was lost, over every state the second read can find.
 const SENT = { nodes: [{ id: "sent" }], edges: [] };
 const OTHER = { nodes: [{ id: "other" }], edges: [] };
@@ -19,7 +19,7 @@ afterEach(() => {
 });
 
 describe("judgeLostTopologyWrite", () => {
-  it.each<[string, unknown, unknown, number | undefined, string]>([
+  const READS: Array<[string, unknown, unknown, number | undefined, string]> = [
     ["a Save: moved by one, the sent canvas", topology(4, SENT), SENT, 3, "stored"],
     ["a Save: moved further, the sent canvas", topology(9, SENT), SENT, 3, "stored"],
     ["a Save: the sent canvas at the revision it named", topology(3, SENT), SENT, 3, "not stored"],
@@ -33,17 +33,19 @@ describe("judgeLostTopologyWrite", () => {
     ["a Restore: another canvas", topology(4, OTHER), SENT, undefined, "not stored"],
     ["a Restore: both without a canvas", topology(4, null), null, undefined, "stored"],
     ["a Restore: a version without a canvas over a stored one", topology(4, OTHER), null, undefined, "not stored"],
-  ])("%s", async (_name, stored, sent, overRevision, kind) => {
+  ];
+  it.each(READS)("%s", async (_name, stored, sent, overRevision, kind) => {
     answer(stored)();
     expect(await judgeLostTopologyWrite("t1", () => sent, overRevision)).toEqual({ kind, topology: stored });
   });
 
   // A read that answers no usable topology says nothing of the write.
-  it.each([
+  const NO_TOPOLOGY: Array<[string, () => Response]> = [
     ...lostTopologyAnswers(topology(4, SENT)),
     ["a 404", () => HttpResponse.json({ detail: "Topology not found" }, { status: 404 })],
     ["the 409 of a stored canvas that cannot be read", () => HttpResponse.json({ detail: "x", current_revision: 4 }, { status: 409 })],
-  ] as Array<[string, () => Response]>)("is unread when the read gets %s", async (_name, respond) => {
+  ];
+  it.each(NO_TOPOLOGY)("is unread when the read gets %s", async (_name, respond) => {
     server.use(http.get("/api/cabling/topologies/t1", () => respond()));
     expect(await judgeLostTopologyWrite("t1", () => SENT, 3)).toEqual({ kind: "unread" });
   });

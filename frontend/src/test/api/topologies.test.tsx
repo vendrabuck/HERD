@@ -197,7 +197,7 @@ describe("topology mutation error toasts (#135)", () => {
     expect(toastSuccess).not.toHaveBeenCalled();
   });
 
-  it.each<[string, number, object, unknown[]]>([
+  const REFUSALS: Array<[string, number, object, unknown[]]> = [
     ["the edit lock's sentence", 409, { message: "in use by another user", reservations: [] }, ["in use by another user", { className: BREAK_ANYWHERE_CLASS }]],
     [
       "the edit lock's sentence and the reservations it names",
@@ -208,7 +208,8 @@ describe("topology mutation error toasts (#135)", () => {
     ["the reservations of a lock with no sentence", 409, { reservations: [{ status: "ACTIVE" }] }, ["Failed to save topology: another user's reservation, ACTIVE", { className: BREAK_ANYWHERE_CLASS }]],
     ["the sentence of a 428 revision_required", 428, { error: "revision_required", message: "send expected_revision" }, ["send expected_revision"]],
     ["the sentence of a topology_changed with no revision to overwrite", 409, { error: "topology_changed", message: "changed" }, ["changed"]],
-  ])("useUpdateTopology toasts %s (issues #1865, #2344)", async (_name, status, detail, shown) => {
+  ];
+  it.each(REFUSALS)("useUpdateTopology toasts %s (issues #1865, #2344)", async (_name, status, detail, shown) => {
     server.use(http.put("/api/cabling/topologies/t1", () => HttpResponse.json({ detail }, { status })));
     const { result } = renderHook(() => useUpdateTopology(), { wrapper });
     await act(async () => {

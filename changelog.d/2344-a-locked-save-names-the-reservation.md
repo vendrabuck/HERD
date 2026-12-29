@@ -1,0 +1,1 @@
+- Fixed: A topology Save refused because another person's reservation uses the topology names that reservation by its purpose and owner, or as "another user's reservation" when you may not see it, as a refused restore does (#2344).

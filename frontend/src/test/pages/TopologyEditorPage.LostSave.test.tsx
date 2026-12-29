@@ -7,7 +7,7 @@ import type { Node } from "@xyflow/react";
 import { createQueryClient } from "@/lib/createQueryClient";
 import type { CanvasData, CanvasNodeData } from "@/types/topology.types";
 
-// Issue #1865 (TOPO-UI-41): a Save that got no usable answer. The topology is read
+// Issue #1865 (TOPO-UI-42): a Save that got no usable answer. The topology is read
 // again, and the page says one of three things: the Save was stored, it was not stored
 // when read, or it may have been saved. The server here keeps one stored topology and
 // takes a Save only onto its revision, as cabling does, so "the next Save meets no
