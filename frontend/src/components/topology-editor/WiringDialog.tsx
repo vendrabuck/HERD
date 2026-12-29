@@ -4,7 +4,8 @@ import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
 import { usePortAvailability } from "./wiring/usePortAvailability";
 import { EMPTY_ID_SET } from "./wiring/portAvailability";
-import type { PortRowVisual, Side } from "./wiring/PortColumn";
+import { portKey, portVisuals } from "./wiring/portRule";
+import { PortName } from "./wiring/PortName";
 import { PortPicker } from "./wiring/PortPicker";
 import { usePortPicker } from "./wiring/usePortPicker";
 import { LayerSegmentedControl } from "./wiring/LayerSegmentedControl";
@@ -62,29 +63,6 @@ const LAYER_TOOLTIP =
   "membership and L3 routes from the resolved path, so this selection does not change what is " +
   "configured.";
 
-function buildVisuals(
-  ports: Port[],
-  cabled: Set<string>,
-  backbone: Set<string>,
-  sessionByPortId: Map<string, EdgeLayerType>,
-  canvasWiredIds: ReadonlySet<string>,
-): Map<string, PortRowVisual> {
-  const map = new Map<string, PortRowVisual>();
-  for (const port of ports) {
-    const sessionLayer = sessionByPortId.get(port.id);
-    if (sessionLayer) {
-      map.set(port.id, { status: "session-wired", layer: sessionLayer, cabled: cabled.has(port.name) });
-    } else if (backbone.has(port.name)) {
-      map.set(port.id, { status: "backbone", cabled: cabled.has(port.name) });
-    } else if (canvasWiredIds.has(port.id)) {
-      map.set(port.id, { status: "canvas-wired", cabled: cabled.has(port.name) });
-    } else {
-      map.set(port.id, { status: "free", cabled: cabled.has(port.name) });
-    }
-  }
-  return map;
-}
-
 // Shared by addLine and the "Connect 1:1 in order" loop: both build the exact
 // same SessionConnection shape from a source port, a target port, and the
 // session's current default layer.
@@ -128,31 +106,23 @@ export function WiringDialog({
   const [selectedLineId, setSelectedLineId] = useState<string | null>(null);
   const [reviewOpen, setReviewOpen] = useState(false);
 
-  const sourceSessionByPortId = useMemo(() => {
-    const map = new Map<string, EdgeLayerType>();
-    for (const c of sessionConnections) map.set(c.sourcePortId, c.layer);
-    return map;
-  }, [sessionConnections]);
-  const targetSessionByPortId = useMemo(() => {
-    const map = new Map<string, EdgeLayerType>();
-    for (const c of sessionConnections) map.set(c.targetPortId, c.layer);
-    return map;
-  }, [sessionConnections]);
-
-  const sourceVisuals = useMemo(
-    () =>
-      buildVisuals(source.ports, source.cabled, source.backbone, sourceSessionByPortId, existingWiredSourcePortIds),
-    [source.ports, source.cabled, source.backbone, sourceSessionByPortId, existingWiredSourcePortIds],
-  );
-  const targetVisuals = useMemo(
-    () =>
-      buildVisuals(target.ports, target.cabled, target.backbone, targetSessionByPortId, existingWiredTargetPortIds),
-    [target.ports, target.cabled, target.backbone, targetSessionByPortId, existingWiredTargetPortIds],
-  );
-  const visuals: Record<Side, Map<string, PortRowVisual>> = useMemo(
-    () => ({ source: sourceVisuals, target: targetVisuals }),
-    [sourceVisuals, targetVisuals],
-  );
+  const visuals = useMemo(() => {
+    const rule = { refusesBackbone: true };
+    const taken = (portIdOf: (c: SessionConnection) => string, deviceId: string) =>
+      new Map(sessionConnections.map((c) => [portKey(deviceId, portIdOf(c)), c.layer]));
+    return {
+      source: portVisuals(source, {
+        ...rule,
+        taken: taken((c) => c.sourcePortId, source.deviceId),
+        canvasWired: existingWiredSourcePortIds,
+      }),
+      target: portVisuals(target, {
+        ...rule,
+        taken: taken((c) => c.targetPortId, target.deviceId),
+        canvasWired: existingWiredTargetPortIds,
+      }),
+    };
+  }, [source, target, sessionConnections, existingWiredSourcePortIds, existingWiredTargetPortIds]);
 
   const addLine = useCallback(
     (src: Port, tgt: Port) => {
@@ -201,7 +171,7 @@ export function WiringDialog({
   const hint = dragFrom
     ? "Release on a highlighted port"
     : armed
-      ? <><bdi className={BREAK_ANYWHERE_CLASS}>{containedText(armed.port.name)}</bdi> selected. Click a target port to connect</>
+      ? <><PortName name={armed.port.name} /> selected. Click a target port to connect</>
       : "Drag from a source port to a target port, or click one then the other";
 
   const confirmLabel = useMemo(() => {

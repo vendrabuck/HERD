@@ -33,6 +33,8 @@ export interface PortSideLoadError {
 }
 
 export interface PortSideData {
+  // The device whose ports these are; "" while none is chosen.
+  deviceId: string;
   ports: Port[];
   isLoading: boolean;
   // Port names with a registered physical connection (see portAvailability).
@@ -168,23 +170,25 @@ export function usePortAvailability(
 
   const source: PortSideData = useMemo(
     () => ({
+      deviceId: sourceDeviceId,
       ports: sourcePorts ?? NO_PORTS,
       isLoading: sourceLoading,
       cabled: sourceCabled,
       backbone: sourceBackbone,
       loadError: sourceLoadError,
     }),
-    [sourcePorts, sourceLoading, sourceCabled, sourceBackbone, sourceLoadError],
+    [sourceDeviceId, sourcePorts, sourceLoading, sourceCabled, sourceBackbone, sourceLoadError],
   );
   const target: PortSideData = useMemo(
     () => ({
+      deviceId: targetDeviceId,
       ports: targetPorts ?? NO_PORTS,
       isLoading: targetLoading,
       cabled: targetCabled,
       backbone: targetBackbone,
       loadError: targetLoadError,
     }),
-    [targetPorts, targetLoading, targetCabled, targetBackbone, targetLoadError],
+    [targetDeviceId, targetPorts, targetLoading, targetCabled, targetBackbone, targetLoadError],
   );
   // A side whose connections failed reads as unknown, never as "nothing
   // cabled": every port would otherwise show, and act, as free to cable.

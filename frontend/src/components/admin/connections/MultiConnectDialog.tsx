@@ -4,7 +4,10 @@ import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
 import { BULK_CONNECTION_LIMIT, useDeviceConnections } from "@/api/connections";
 import { usePortAvailability } from "@/components/topology-editor/wiring/usePortAvailability";
-import type { PortRowVisual, Side } from "@/components/topology-editor/wiring/PortColumn";
+import type { Side } from "@/components/topology-editor/wiring/PortColumn";
+import { EMPTY_ID_SET } from "@/components/topology-editor/wiring/portAvailability";
+import { PortName } from "@/components/topology-editor/wiring/PortName";
+import { portKey, portVisuals } from "@/components/topology-editor/wiring/portRule";
 import { PortPicker } from "@/components/topology-editor/wiring/PortPicker";
 import { usePortPicker } from "@/components/topology-editor/wiring/usePortPicker";
 import { DeviceSearchPicker, type PickedDevice } from "./DeviceSearchPicker";
@@ -13,12 +16,10 @@ import {
   buildBulkItems,
   existingPairKeys,
   pairKey,
-  portKey,
   type StagedLine,
 } from "./bulkStaging";
 import { errorDetail } from "@/lib/errors";
 import { genId } from "@/lib/id";
-import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import type {
   BulkConnectionResult,
   Connection,
@@ -46,24 +47,6 @@ const NO_PAIR_KEYS: ReadonlySet<string> = new Set<string>();
 const LINE_STROKE = "#2563eb";
 const LINE_STROKE_DUPLICATE = "#d97706";
 const LINE_STROKE_REJECTED = "#dc2626";
-
-function buildVisuals(
-  ports: Port[],
-  cabled: Set<string>,
-  deviceId: string | undefined,
-  usedPortKeys: Set<string>,
-): Map<string, PortRowVisual> {
-  const map = new Map<string, PortRowVisual>();
-  for (const port of ports) {
-    map.set(port.id, {
-      // The ONE hard block: a port already claimed by another line in this
-      // staging session. Cabling state never blocks (warn, never block).
-      status: usedPortKeys.has(portKey(deviceId, port.id)) ? "session-wired" : "free",
-      cabled: cabled.has(port.name),
-    });
-  }
-  return map;
-}
 
 function strokeFor(line: StagedLine): string {
   if (line.error) return LINE_STROKE_REJECTED;
@@ -111,28 +94,18 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
   }, [deviceAConnections, deviceA, deviceB]);
 
   // Keyed by device AND port so picking the same device on both sides shares
-  // one claimed-port set instead of two independent per-side ones.
-  const usedPortKeys = useMemo(() => {
-    const keys = new Set<string>();
+  // one claimed-port set instead of two independent per-side ones. The ONE hard
+  // block is a port another staged line uses: cabling state never blocks (warn,
+  // never block).
+  const visuals = useMemo(() => {
+    const taken = new Map<string, undefined>();
     for (const line of lines) {
-      keys.add(portKey(deviceA?.id, line.sourcePortId));
-      keys.add(portKey(deviceB?.id, line.targetPortId));
+      taken.set(portKey(source.deviceId, line.sourcePortId), undefined);
+      taken.set(portKey(target.deviceId, line.targetPortId), undefined);
     }
-    return keys;
-  }, [lines, deviceA, deviceB]);
-
-  const sourceVisuals = useMemo(
-    () => buildVisuals(source.ports, source.cabled, deviceA?.id, usedPortKeys),
-    [source.ports, source.cabled, deviceA, usedPortKeys],
-  );
-  const targetVisuals = useMemo(
-    () => buildVisuals(target.ports, target.cabled, deviceB?.id, usedPortKeys),
-    [target.ports, target.cabled, deviceB, usedPortKeys],
-  );
-  const visuals: Record<Side, Map<string, PortRowVisual>> = useMemo(
-    () => ({ source: sourceVisuals, target: targetVisuals }),
-    [sourceVisuals, targetVisuals],
-  );
+    const blocks = { taken, canvasWired: EMPTY_ID_SET, refusesBackbone: false };
+    return { source: portVisuals(source, blocks), target: portVisuals(target, blocks) };
+  }, [lines, source, target]);
 
   const duplicateCount = useMemo(() => lines.filter((l) => l.duplicate).length, [lines]);
   const interactionDisabled = connectionsUnknown || submitting;
@@ -270,7 +243,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
     : dragFrom
       ? "Release on a highlighted port"
       : armed
-        ? <><bdi className={BREAK_ANYWHERE_CLASS}>{containedText(armed.port.name)}</bdi> selected. Click a port on the other side to connect</>
+        ? <><PortName name={armed.port.name} /> selected. Click a port on the other side to connect</>
         : "Drag from one port to another, or click one then the other";
 
   const confirmLabel = submitting
@@ -331,7 +304,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
             selectedLineId === line.id ? (
               <div className="flex items-center gap-1 bg-white border border-gray-200 rounded-md shadow-xl px-2 py-1">
                 <span className="font-mono text-[11px] text-gray-700">
-                  <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(line.sourcePortName)}</bdi> to <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(line.targetPortName)}</bdi>
+                  <PortName name={line.sourcePortName} /> to <PortName name={line.targetPortName} />
                 </span>
                 <button
                   type="button"

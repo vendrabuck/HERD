@@ -4,7 +4,6 @@ import {
   buildBulkItems,
   existingPairKeys,
   pairKey,
-  portKey,
   type StagedLine,
 } from "@/components/admin/connections/bulkStaging";
 import { connectionFixture } from "../fixtures/wiringFixtures";
@@ -67,16 +66,6 @@ describe("existingPairKeys", () => {
     );
     expect(keys.has(pairKey("eth1", "eth2"))).toBe(true);
     expect(keys.has(pairKey("eth2", "eth1"))).toBe(true);
-  });
-});
-
-describe("portKey", () => {
-  it("separates the same port id on two different devices", () => {
-    expect(portKey("d1", "p1")).not.toBe(portKey("d2", "p1"));
-  });
-
-  it("collapses to one key when the same device is picked on both sides", () => {
-    expect(portKey("d1", "p1")).toBe(portKey("d1", "p1"));
   });
 });
 

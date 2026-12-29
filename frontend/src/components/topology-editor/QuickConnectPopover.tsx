@@ -1,12 +1,14 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
-import { LoadError } from "@/components/ui/LoadError";
 import { usePortAvailability } from "./wiring/usePortAvailability";
 import { EMPTY_ID_SET } from "./wiring/portAvailability";
+import { portVisuals } from "./wiring/portRule";
+import { PortSelect } from "./wiring/PortSelect";
 import { LayerSegmentedControl } from "./wiring/LayerSegmentedControl";
-import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
 import type { EdgeLayerType, LayerEdgeData } from "@/types/topology.types";
+
+const NOTHING_TAKEN: ReadonlyMap<string, undefined> = new Map();
 
 export interface QuickConnectPopoverProps {
   open: boolean;
@@ -59,19 +61,24 @@ export function QuickConnectPopover({
 
   const { source, target, connectionsUnknown } = usePortAvailability(sourceDeviceId, targetDeviceId);
 
-  const selectedSourcePort = source.ports.find((p) => p.id === sourcePortId);
-  const selectedTargetPort = target.ports.find((p) => p.id === targetPortId);
-  const sourcePortCabled = selectedSourcePort ? source.cabled.has(selectedSourcePort.name) : false;
-  const targetPortCabled = selectedTargetPort ? target.cabled.has(selectedTargetPort.name) : false;
+  const visuals = useMemo(() => {
+    const blocks = { taken: NOTHING_TAKEN, refusesBackbone: true };
+    return {
+      source: portVisuals(source, { ...blocks, canvasWired: existingWiredSourcePortIds }),
+      target: portVisuals(target, { ...blocks, canvasWired: existingWiredTargetPortIds }),
+    };
+  }, [source, target, existingWiredSourcePortIds, existingWiredTargetPortIds]);
+  const sourcePort = source.ports.find((p) => p.id === sourcePortId);
+  const targetPort = target.ports.find((p) => p.id === targetPortId);
+  const sourceVisual = visuals.source.get(sourcePortId);
+  const targetVisual = visuals.target.get(targetPortId);
 
   // Never compute selectability/portsCabled against a still-empty connections
   // list (issue #517 review item 6): while either side's cabling fetch is in
   // flight, the whole popover is inert.
   // A backbone port (ADR 0019 BB-PROT-6) is never an end, even when a value
   // reaches the select some other way than its disabled option.
-  const backbonePicked =
-    (!!selectedSourcePort && source.backbone.has(selectedSourcePort.name)) ||
-    (!!selectedTargetPort && target.backbone.has(selectedTargetPort.name));
+  const backbonePicked = sourceVisual?.status === "backbone" || targetVisual?.status === "backbone";
   const canConnect =
     sourcePortId !== "" && targetPortId !== "" && !connectionsUnknown && !backbonePicked;
 
@@ -79,10 +86,10 @@ export function QuickConnectPopover({
     onConfirm({
       layer,
       source_port_id: sourcePortId,
-      source_port_name: selectedSourcePort?.name,
+      source_port_name: sourcePort?.name,
       target_port_id: targetPortId,
-      target_port_name: selectedTargetPort?.name,
-      portsCabled: sourcePortCabled && targetPortCabled,
+      target_port_name: targetPort?.name,
+      portsCabled: !!sourceVisual?.cabled && !!targetVisual?.cabled,
     });
   };
 
@@ -94,103 +101,24 @@ export function QuickConnectPopover({
           <LayerSegmentedControl value={layer} onChange={setLayer} size="md" />
         </div>
 
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1">
-            Source port (<bdi className={BREAK_ANYWHERE_CLASS}>{containedText(sourceDeviceName)}</bdi>)
-          </label>
-          {source.loadError ? (
-            <LoadError
-              what={source.loadError.what}
-              error={source.loadError.error}
-              onRetry={source.loadError.retry}
-              retrying={source.loadError.retrying}
-            />
-          ) : source.isLoading ? (
-            <p className="text-sm text-gray-400">Loading ports...</p>
-          ) : source.ports.length === 0 ? (
-            <select disabled className="w-full border rounded px-3 py-2 text-sm bg-gray-50 text-gray-400">
-              <option>No ports configured</option>
-            </select>
-          ) : (
-            <select
-              value={sourcePortId}
-              onChange={(e) => setSourcePortId(e.target.value)}
-              disabled={connectionsUnknown}
-              className="w-full border rounded px-3 py-2 text-sm font-mono disabled:bg-gray-50 disabled:text-gray-400"
-            >
-              <option value="">Select a port</option>
-              {source.ports.map((port) => {
-                const alreadyWired = existingWiredSourcePortIds.has(port.id);
-                const backbone = source.backbone.has(port.name);
-                const cabled = source.cabled.has(port.name);
-                return (
-                  <option key={port.id} value={port.id} disabled={alreadyWired || backbone}>
-                    {isolated(port.name)}
-                    {backbone
-                      ? " (backbone)"
-                      : alreadyWired
-                        ? " (already connected)"
-                        : cabled
-                          ? ""
-                          : " (no cable)"}
-                  </option>
-                );
-              })}
-            </select>
-          )}
-          {sourcePortId && !sourcePortCabled && (
-            <p className="text-xs text-red-500 mt-1">This port has no physical cable connected</p>
-          )}
-        </div>
-
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1">
-            Target port (<bdi className={BREAK_ANYWHERE_CLASS}>{containedText(targetDeviceName)}</bdi>)
-          </label>
-          {target.loadError ? (
-            <LoadError
-              what={target.loadError.what}
-              error={target.loadError.error}
-              onRetry={target.loadError.retry}
-              retrying={target.loadError.retrying}
-            />
-          ) : target.isLoading ? (
-            <p className="text-sm text-gray-400">Loading ports...</p>
-          ) : target.ports.length === 0 ? (
-            <select disabled className="w-full border rounded px-3 py-2 text-sm bg-gray-50 text-gray-400">
-              <option>No ports configured</option>
-            </select>
-          ) : (
-            <select
-              value={targetPortId}
-              onChange={(e) => setTargetPortId(e.target.value)}
-              disabled={connectionsUnknown}
-              className="w-full border rounded px-3 py-2 text-sm font-mono disabled:bg-gray-50 disabled:text-gray-400"
-            >
-              <option value="">Select a port</option>
-              {target.ports.map((port) => {
-                const alreadyWired = existingWiredTargetPortIds.has(port.id);
-                const backbone = target.backbone.has(port.name);
-                const cabled = target.cabled.has(port.name);
-                return (
-                  <option key={port.id} value={port.id} disabled={alreadyWired || backbone}>
-                    {isolated(port.name)}
-                    {backbone
-                      ? " (backbone)"
-                      : alreadyWired
-                        ? " (already connected)"
-                        : cabled
-                          ? ""
-                          : " (no cable)"}
-                  </option>
-                );
-              })}
-            </select>
-          )}
-          {targetPortId && !targetPortCabled && (
-            <p className="text-xs text-red-500 mt-1">This port has no physical cable connected</p>
-          )}
-        </div>
+        <PortSelect
+          label="Source port"
+          deviceName={sourceDeviceName}
+          data={source}
+          visuals={visuals.source}
+          value={sourcePortId}
+          onChange={setSourcePortId}
+          disabled={connectionsUnknown}
+        />
+        <PortSelect
+          label="Target port"
+          deviceName={targetDeviceName}
+          data={target}
+          visuals={visuals.target}
+          value={targetPortId}
+          onChange={setTargetPortId}
+          disabled={connectionsUnknown}
+        />
 
         <div className="flex justify-between items-center pt-2">
           <Button variant="ghost" size="sm" onClick={onEscalate} className="px-0">

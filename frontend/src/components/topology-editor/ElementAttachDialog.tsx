@@ -2,7 +2,9 @@ import { useCallback, useMemo, useState } from "react";
 import { Modal } from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
 import { usePortAvailability } from "./wiring/usePortAvailability";
-import { PortColumn, type PortRowVisual, type Side } from "./wiring/PortColumn";
+import { EMPTY_ID_SET } from "./wiring/portAvailability";
+import { PortColumn, type Side } from "./wiring/PortColumn";
+import { portKey, portVisuals } from "./wiring/portRule";
 import { filterPorts } from "./wiring/filterPorts";
 import { ElementTypeIcon } from "./ElementTypeIcon";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
@@ -58,7 +60,7 @@ export function ElementAttachDialog({
   deviceTopologyType,
   elementLabel,
   elementType,
-  existingWiredPortIds,
+  existingWiredPortIds = EMPTY_ID_SET,
   onConfirm,
   onCancel,
 }: ElementAttachDialogProps) {
@@ -68,23 +70,15 @@ export function ElementAttachDialog({
 
   const filteredPorts = useMemo(() => filterPorts(source.ports, filter), [source.ports, filter]);
 
-  const visuals = useMemo(() => {
-    const wiredIds = existingWiredPortIds ?? new Set<string>();
-    const map = new Map<string, PortRowVisual>();
-    for (const port of source.ports) {
-      const cabled = source.cabled.has(port.name);
-      if (selected.has(port.id)) {
-        map.set(port.id, { status: "session-wired", cabled });
-      } else if (source.backbone.has(port.name)) {
-        map.set(port.id, { status: "backbone", cabled });
-      } else if (wiredIds.has(port.id)) {
-        map.set(port.id, { status: "canvas-wired", cabled });
-      } else {
-        map.set(port.id, { status: "free", cabled });
-      }
-    }
-    return map;
-  }, [source.ports, source.cabled, source.backbone, selected, existingWiredPortIds]);
+  const visuals = useMemo(
+    () =>
+      portVisuals(source, {
+        taken: new Map(Array.from(selected.keys(), (id) => [portKey(source.deviceId, id), undefined])),
+        canvasWired: existingWiredPortIds,
+        refusesBackbone: true,
+      }),
+    [source, selected, existingWiredPortIds],
+  );
 
   // Multi-select toggle (ADR 0012 "Editing surface"): unlike WiringDialog's
   // arm-then-pair-with-the-other-column model, a click here just flips one

@@ -1,13 +1,12 @@
 import { useCallback, useMemo, useState, type ReactNode } from "react";
-import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import type { Port } from "@/types/port.types";
-import type { PortRowVisual, Side } from "./PortColumn";
+import type { Side } from "./PortColumn";
+import { PortName } from "./PortName";
+import { portRefusal, type VisualsById } from "./portRule";
 import type { PortAvailabilityResult } from "./usePortAvailability";
 import { filterPorts } from "./filterPorts";
 import { useBySide } from "./bySide";
 import { usePortPress, type DropRow, type PortSelection } from "./usePortPress";
-
-type VisualsById = Map<string, PortRowVisual>;
 
 export interface PortPickerOptions {
   availability: PortAvailabilityResult;
@@ -21,26 +20,6 @@ export interface PortPickerOptions {
 
 function isFree(visuals: VisualsById, port: Port): boolean {
   return visuals.get(port.id)?.status === "free";
-}
-
-/** Why a click on this port is refused, or null when the port may be picked. */
-function refusalOf(port: Port, visual: PortRowVisual | undefined): ReactNode {
-  const name = <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(port.name)}</bdi>;
-  switch (visual?.status) {
-    case "session-wired":
-      return <>{name} already has a line in this session</>;
-    case "backbone":
-      return (
-        <>
-          {name} is a backbone port: a shared link between switches uses it, so a drawn link cannot
-          end on it
-        </>
-      );
-    case "canvas-wired":
-      return <>{name} is already connected on the canvas</>;
-    default:
-      return null;
-  }
 }
 
 /** The port lists as the user sees them: a filter per side and what it leaves. */
@@ -113,7 +92,7 @@ export function usePortPicker({ availability, visuals, disabled, addLine }: Port
   const activate = useCallback(
     (side: Side, port: Port) => {
       if (disabled) return;
-      const refusal = refusalOf(port, visuals[side].get(port.id));
+      const refusal = portRefusal(port.name, visuals[side].get(port.id));
       if (refusal) {
         setErrorMessage(refusal);
         return;
@@ -130,7 +109,7 @@ export function usePortPicker({ availability, visuals, disabled, addLine }: Port
       if (!isFree(visuals[armed.side], armed.port)) {
         disarm(
           <>
-            <bdi className={BREAK_ANYWHERE_CLASS}>{containedText(armed.port.name)}</bdi> is no longer available; pick a source port again
+            <PortName name={armed.port.name} /> is no longer available; pick a source port again
           </>,
         );
         return;
