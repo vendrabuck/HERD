@@ -982,15 +982,15 @@ async def test_a_try_that_raises_has_gone_to_the_back_of_the_order(inv, monkeypa
     assert inv.released() == [str(second), str(first)]
 
 
-@pytest.mark.parametrize("stored", [[], ["edge-1"], [None, "old\nname", "new\nname", None]])
+@pytest.mark.parametrize("stored", [[], ["edge-1"], [None, "old\nname", "new\nname"]])
 async def test_a_debt_ends_after_its_last_refusal_and_says_so(inv, monkeypatch, caplog, stored):
     """The line names the device by the newest name any reservation has stored for it, and
-    is written without one too."""
+    is written without one too. The newest row of all knows another device's name alone."""
     device = _add_device(inv)
     rid = uuid.uuid4()
     await _owe(rid, device)
     async with Session() as s:
-        for day, name in enumerate(stored):
+        for day, name in enumerate([*stored, None]):
             row = Reservation(
                 user_id=OWNER,
                 topology_type=TopologyType.PHYSICAL,
@@ -999,8 +999,11 @@ async def test_a_debt_ends_after_its_last_refusal_and_says_so(inv, monkeypatch, 
                 end_time=NOW + HOUR,
                 status=ReservationStatus.COMPLETED,
             )
-            row.add_devices([device, uuid.uuid4()], {device: name} if name else {})
-            row.devices[0].added_at = NOW + timedelta(days=day)
+            another = uuid.uuid4()
+            names = {another: "another"} | ({device: name} if name else {})
+            row.add_devices([device, another], names)
+            for member in row.devices:
+                member.added_at = NOW + timedelta(days=day)
             s.add(row)
         await s.commit()
     monkeypatch.setattr(owed_release, "MAX_REFUSALS", 3)
