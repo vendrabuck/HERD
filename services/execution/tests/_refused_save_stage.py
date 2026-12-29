@@ -41,6 +41,9 @@ class RefusedSaveStage(RefusedJoinStage):
         self.version = 0
         self.dead_letters: list[bytes] = []
         self.l3_calls: list[str] = []
+        # Pairs of switches the fork also wires to each other.
+        self.trunks: list[tuple[str, str]] = []
+        self.defined_on: set[str] = set()
         # Every add and removal as driven: (action, switch, port, number).
         self.membership_calls: list[tuple] = []
 
@@ -48,6 +51,13 @@ class RefusedSaveStage(RefusedJoinStage):
         if str(switch_id) == self.s3:
             return self.third_fabric
         return await super().fabric_id(switch_id)
+
+    def wires(self, *ports) -> list[dict]:
+        trunks = [
+            {**super(RefusedSaveStage, self).wires((b, "0/9/9"))[0], "device_a_id": a}
+            for a, b in self.trunks
+        ]
+        return super().wires(*ports) + trunks
 
     async def _device(self, device_id, client=None):
         device = await super()._device(device_id, client)
@@ -59,6 +69,8 @@ class RefusedSaveStage(RefusedJoinStage):
         switch, mk = context.get("HERD_device_id"), kwargs.get("method_kwargs") or {}
         if action in ("add_to_vlan", "remove_from_vlan"):
             self.membership_calls.append((action, switch, mk.get("port"), mk.get("vlan_id")))
+        if action == "create_vlan":
+            self.defined_on.add(switch)
         if switch == self.l3 and action not in ("login", "logout"):
             self.l3_calls.append(action)
         return super()._execute(driver_path, action, context, **kwargs)

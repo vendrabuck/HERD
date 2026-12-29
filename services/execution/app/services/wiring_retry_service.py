@@ -166,7 +166,7 @@ from app.services.route_service import (
     failed_route_assignments_for_reservation,
     park_stale_route_build,
 )
-from app.services.vlan_service import ALLOCATION_REFUSALS
+from app.services.vlan_service import ALLOCATION_REFUSALS, FabricResolver
 from app.services.wiring.upstream import (
     StoredConfigRefused,
     TransientUpstreamError,
@@ -693,6 +693,25 @@ async def _reattempt_rows(
     return outcomes
 
 
+async def _number_joins(
+    res_str: str, targets: set[tuple[str, str]], wires: list[dict], ctx, get_db_session
+) -> l2_join_numbers.JoinNumbers:
+    """The numbers of one reservation's pending joins, each allocation's definition scope
+    stamped from the fork's `wires` as a save stamps it (WIRE-VLAN-7), so the VLAN is also
+    defined on the switches the traffic only crosses: after the save that was refused the
+    number, no other pass may come."""
+    from app.services.nats_consumer import _derive_l2_definition_scope, _refresh_allocation_scopes
+
+    resolver = FabricResolver()
+    numbers = await l2_join_numbers.resolve_add_allocations(
+        res_str, targets, get_db_session, resolver, recorded=ALLOCATION_REFUSALS
+    )
+    if numbers.allocations:
+        scope = await _derive_l2_definition_scope(wires, ctx)
+        await _refresh_allocation_scopes(res_str, scope, get_db_session, resolver)
+    return numbers
+
+
 async def _record_refusal(
     row: L2PortAssignment, reason: str, claims: WiringRowClaims, get_db_session
 ) -> None:
@@ -1014,11 +1033,14 @@ async def _reattempt_l2_rows(
             continue
         build_rows_by_res.setdefault(str(row.reservation_id), []).append(row)
 
+    # The verified intents, by reservation.
+    intents: dict[str, list[dict]] = {}
     blocked_build_ids: set[uuid.UUID] = set(settled_ids)
     for res_str, res_rows in build_rows_by_res.items():
         try:
             wires = await ctx.read_fork_intent(res_str)
             intended_l2 = await _derive_l2_memberships(wires, ctx)
+            intents[res_str] = wires
         except TransientUpstreamError as exc:
             logger.warning(
                 "wiring retry: cannot verify build intent for reservation %s (%s); "
@@ -1082,9 +1104,7 @@ async def _reattempt_l2_rows(
     resolved: dict[str, l2_join_numbers.JoinNumbers] = {}
     for res_str, targets in resolve_targets.items():
         try:
-            numbers = await l2_join_numbers.resolve_add_allocations(
-                res_str, targets, get_db_session, recorded=ALLOCATION_REFUSALS
-            )
+            numbers = await _number_joins(res_str, targets, intents[res_str], ctx, get_db_session)
         except TransientUpstreamError as exc:
             if upstream_skips is None:
                 raise

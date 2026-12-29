@@ -54,11 +54,9 @@ async def resolve_add_allocations(
     number no other live allocation in reach holds (issue #1003). Allocation happens
     on a component's FIRST built membership (ADR 0009 Decision 4): only switches with
     an add are grouped, so a component with no add allocates nothing here. A NEW
-    allocation is seeded with the add switches as its switch_device_ids; the reconcile
-    then stamps the transit-inclusive definition scope over it via
-    _refresh_allocation_scopes before the define pre-pass reads it (issue #442). The
-    retry channel resolves through here with no wires in hand, so its allocations keep
-    the add-switch seed until the next fork-driven reconcile widens them.
+    allocation is seeded with the add switches as its switch_device_ids; the caller, a
+    save or a retry, then stamps the transit-inclusive definition scope over it via
+    _refresh_allocation_scopes before the define pre-pass reads it (issue #442).
 
     Fail closed (issue #1003): a fabric lookup that cannot be answered raises
     TransientUpstreamError, which NAKs the reconcile, leaves the retry tick's rows

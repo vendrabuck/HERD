@@ -264,6 +264,20 @@ async def test_at_the_attempts_cap_no_tick_drives_it_and_a_save_does(stage, monk
     assert stage.membership_calls == [("add_to_vlan", *port, OLD_NUMBER)]
 
 
+async def test_the_retry_defines_the_vlan_on_the_switches_between_the_ports(stage):
+    """The version is stamped, so no later pass of this save defines the VLAN on a switch
+    the traffic only crosses (WIRE-VLAN-7)."""
+    port = (stage.s1, P1)
+    stage.trunks = [(stage.s1, stage.s1b)]
+    await stage.fill(stage.s1)
+    await stage.event(port)
+    assert stage.defined_on == set()
+    await stage.free_number(OLD_NUMBER)
+    await stage.tick(port)
+    assert stage.membership_calls == [("add_to_vlan", *port, OLD_NUMBER)]
+    assert stage.defined_on == {stage.s1, stage.s1b}
+
+
 # --- beside the end of the reservation, and beside a tick ---
 
 
