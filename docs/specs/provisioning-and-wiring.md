@@ -817,14 +817,16 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
 - **WIRE-LEDGER-23.** On an upgrade past migration 0036, a port whose wiring join only the run
   history records gets a membership row. A wiring join is an `execution_runs` row of action
   `add_to_vlan` under the wiring system user (the nil UUID, which a retry of such a run keeps,
-  CFG-RUN-5), whatever its status; it ended at its `completed_at`, or, with none, at most 10
-  minutes after its `created_at`. The port, (switch, port, VLAN number), of a reservation's
+  CFG-RUN-5), whatever its status; it ended at its `completed_at`, or, with none, at most
+  an hour after its `created_at`. The port, (switch, port, VLAN number), of a reservation's
   latest one is taken up when no successful `remove_from_vlan` of that port from that number,
   by any reservation or by hand, a dry run apart, started after it ended, no admin has settled
   a row of the port in that number since (WIRE-RETRY-27), and no membership row holds the
-  number for the port: one that is not `RELEASED`, of any reservation, on an allocation of the
-  number, but for a pending join on an allocation that is not `ACTIVE`, which the retry moves
-  (WIRE-RETRY-8). One row is written for it, `FAILED`, attempts 0, under no claim, on one of
+  number for the port, one on an allocation of the number: an `ACTIVE` row of any reservation on
+  an `ACTIVE` allocation, or a row of this reservation that is not `RELEASED`, but for a pending
+  join on an allocation that is not `ACTIVE`, which the retry moves (WIRE-RETRY-8). Any other
+  row of another reservation speaks for that reservation's allocation only, and the port gets
+  its row beside it. One row is written for it, `FAILED`, attempts 0, under no claim, on one of
   the reservation's allocations of the number: one that reaches the switch (`switch_device_ids`
   or `defined_switch_ids` names it) before one that does not, then an `ACTIVE` one, then the
   newest. It is intended `ACTIVE` under `JOIN_REASON` when the reservation's wiring is not
@@ -848,7 +850,7 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   a port that is out of the VLAN already costs one removal, which succeeds and changes nothing
   (WIRE-L2-3). \
   Enforced in: `services/execution/migrations/versions/0036_joins_of_the_run_history_have_rows.py` (`upgrade`, `write_rows`, `ports_to_take_up`, `JOIN_REASON`, `REMOVAL_REASON`) \
-  Pinned by: `services/execution/tests/test_joins_of_the_run_history.py` (`test_which_ports_get_a_row`, `test_a_port_whose_row_an_admin_settled_is_out_of_the_number`, `test_a_port_a_row_names_is_left_as_it_is`, `test_the_row_joins_or_removes`, `test_the_retry_finishes_the_rows`, `test_the_allocation_named_is_one_that_reaches_the_switch`, `test_a_pending_join_on_a_released_allocation_does_not_hide_the_port`, `test_a_port_owing_two_removals_keeps_one_pending_join`, `test_a_pending_join_of_an_ended_reservation_owes_its_removal`, `test_an_ended_reservation_gets_no_pending_join`, `test_a_join_turned_into_a_removal_is_counted`, `test_both_reasons_are_ones_the_retry_drives`, `test_the_counts_are_logged`); `services/execution/tests/test_joins_of_the_run_history_live_pg.py` (`test_which_ports_get_a_row`, `test_the_retry_finishes_the_rows`, `test_no_membership_is_written_while_the_migration_runs`)
+  Pinned by: `services/execution/tests/test_joins_of_the_run_history.py` (`test_which_ports_get_a_row`, `test_a_port_whose_row_an_admin_settled_is_out_of_the_number`, `test_which_rows_of_another_reservation_hold_the_port`, `test_a_port_a_row_names_is_left_as_it_is`, `test_the_row_joins_or_removes`, `test_the_retry_finishes_the_rows`, `test_the_allocation_named_is_one_that_reaches_the_switch`, `test_a_pending_join_on_a_released_allocation_does_not_hide_the_port`, `test_a_port_owing_two_removals_keeps_one_pending_join`, `test_a_pending_join_of_an_ended_reservation_owes_its_removal`, `test_an_ended_reservation_gets_no_pending_join`, `test_a_join_turned_into_a_removal_is_counted`, `test_both_reasons_are_ones_the_retry_drives`, `test_the_counts_are_logged`); `services/execution/tests/test_joins_of_the_run_history_live_pg.py` (`test_which_ports_get_a_row`, `test_the_retry_finishes_the_rows`, `test_no_membership_is_written_while_the_migration_runs`)
 - **WIRE-VLAN-1.** `find_or_assign_allocation` returns the existing ACTIVE allocation of
   the reservation that reaches the component being allocated for (WIRE-VLAN-2's
   reachability test), the oldest when several do, so a cable change never gives one

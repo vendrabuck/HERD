@@ -104,6 +104,11 @@ async def test_a_port_whose_row_an_admin_settled_is_out_of_the_number(stage, sin
     await history.a_row_settled_by_hand(stage, since=since, removed=removed)
 
 
+@pytest.mark.parametrize("case", list(history.ANOTHERS))
+async def test_which_rows_of_another_reservation_hold_the_port(stage, case):
+    await history.a_row_of_another_reservation(stage, case)
+
+
 async def test_a_port_a_row_names_is_left_as_it_is(stage):
     await history.a_port_a_row_names_is_left(stage)
 

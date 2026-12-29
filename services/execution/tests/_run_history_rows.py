@@ -123,11 +123,11 @@ TAKEN_UP = {
         True,
     ),
     "removed_while_the_join_may_still_land": (
-        [("add_to_vlan", {"took": None}), ("remove_from_vlan", {"at": 9})],
+        [("add_to_vlan", {"took": None}), ("remove_from_vlan", {"at": 59})],
         True,
     ),
     "removed_after_the_join_could_land": (
-        [("add_to_vlan", {"took": None}), ("remove_from_vlan", {"at": 11})],
+        [("add_to_vlan", {"took": None}), ("remove_from_vlan", {"at": 61})],
         False,
     ),
     "removed_from_another_number": (
@@ -181,6 +181,36 @@ async def a_port_a_row_names_is_left(stage: RunHistoryStage) -> None:
     before = await stage.written()
     await stage.migrate()
     assert await stage.written() == before
+
+
+# case: (the other reservation's allocation of the number, its row on P1, whether that row
+# holds the number for P1)
+ANOTHERS = {
+    "its_member": ("ACTIVE", {}, True),
+    "its_member_on_a_released_allocation": ("RELEASED", {}, False),
+    "its_pending_join": ("ACTIVE", {"status": "FAILED", "last_error": "boom"}, False),
+    "its_owed_removal": (
+        "RELEASED",
+        {"status": "FAILED", "intended": "RELEASED", "last_error": "boom"},
+        False,
+    ),
+}
+
+
+async def a_row_of_another_reservation(stage: RunHistoryStage, case: str) -> None:
+    """Only a member on an ACTIVE allocation holds the number for this reservation's port too;
+    beside any other row of another reservation the port gets its row on N1."""
+    status, row, holds = ANOTHERS[case]
+    await stage.seed_n1()
+    other = uuid.uuid4()
+    theirs = await stage.allocation(stage.vlan, status, apart=True)
+    await _change(stage, theirs, reservation_id=other)
+    await stage.seed_row(P1, reservation_id=other, vlan_assignment_id=theirs, **row)
+    before = await stage.written()
+    await stage.run_row("add_to_vlan")
+    await stage.migrate()
+    after = before + ([] if holds else [(P1, "ACTIVE", stage.n1, JOIN)])
+    assert sorted(await stage.written(), key=str) == sorted(after, key=str)
 
 
 async def _change(stage: RunHistoryStage, allocation: uuid.UUID, **values) -> None:

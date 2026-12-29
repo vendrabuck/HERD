@@ -7,15 +7,17 @@ records. It calls no driver and no other service: the retry finishes the rows it
 A wiring join is an `execution_runs` row of action `add_to_vlan` under the wiring system user
 (the nil UUID), a retry of such a run included, whatever its status: a call that failed or
 never ended may have reached the switch. It ended at its `completed_at`, or, with none, at
-most 10 minutes after it was created. The port (switch, port, VLAN number) of the latest one
+most an hour after it was created. The port (switch, port, VLAN number) of the latest one
 of a reservation is taken up when
 
 - no successful `remove_from_vlan` of that port from that number, by any reservation, a dry
   run apart, was started after it ended, and no admin settled a row of that port in that
   number by hand since (WIRE-RETRY-27); and
-- no membership row holds that number for the port: one that is not `RELEASED`, of any
-  reservation, whose allocation has the number, but for a pending join on an allocation that
-  is not `ACTIVE`, which the retry moves to another allocation (WIRE-RETRY-8).
+- no membership row holds that number for the port, one whose allocation has the number: an
+  `ACTIVE` row of any reservation on an `ACTIVE` allocation, or a row of this reservation that
+  is not `RELEASED`, but for a pending join on an allocation that is not `ACTIVE`, which the
+  retry moves to another allocation (WIRE-RETRY-8). Any other row of another reservation
+  speaks for that reservation's allocation only.
 
 Upgrade, in one transaction:
 
@@ -77,8 +79,10 @@ _schema = os.environ.get("DB_SCHEMA") or None
 logger = logging.getLogger(__name__)
 
 WIRING_USER = uuid.UUID(int=0)
-# How long after its creation a call whose run never ended may have reached the switch.
-UNFINISHED_CALL = timedelta(minutes=10)
+# How long after its creation a call whose run never ended may have reached the switch: three
+# tries of a driver timeout of up to 19 minutes. A longer time costs one removal of a port
+# that is out already.
+UNFINISHED_CALL = timedelta(hours=1)
 JOIN_REASON = "join found in the run history at an upgrade; its result is not recorded"
 # l2_membership_service.LANDED_JOIN_PENDING_REMOVAL as it stands at this revision: the
 # terminal teardown drives a row of that reason too.
@@ -219,12 +223,14 @@ def ports_to_take_up(
     joins: dict[tuple, datetime], removals: dict[tuple, datetime], named: set[tuple]
 ) -> list[tuple]:
     """The (reservation, switch, port, number) of the module docstring's two conditions.
-    `named` is the (switch, port, number) of every membership row that holds its number."""
+    `named` is what `_named` answers."""
     return sorted(
         (
             key
             for key, ended in joins.items()
-            if key[1:] not in named and not removals.get(key[1:], ended) > ended
+            if key not in named
+            and key[1:] not in named
+            and not removals.get(key[1:], ended) > ended
         ),
         key=str,
     )
@@ -253,17 +259,27 @@ def owe_joins_of_ended_reservations(bind) -> int:
 
 
 def _named(bind) -> set[tuple]:
-    """The (switch, port, number) of every membership row that holds its number."""
+    """The rows that hold their number: (switch, port, number) of each `ACTIVE` one on an
+    `ACTIVE` allocation, (reservation, switch, port, number) of each other one."""
     moves = sa.and_(_rows.c.intended == "ACTIVE", _rows.c.status == "FAILED")
     found = bind.execute(
-        sa.select(_rows.c.switch_device_id, _rows.c.port, _allocations.c.vlan_id)
+        sa.select(
+            sa.and_(_rows.c.status == "ACTIVE", _allocations.c.status == "ACTIVE"),
+            _rows.c.reservation_id,
+            _rows.c.switch_device_id,
+            _rows.c.port,
+            _allocations.c.vlan_id,
+        )
         .join(_allocations, _allocations.c.id == _rows.c.vlan_assignment_id)
         .where(
             _rows.c.status != "RELEASED",
             sa.or_(_allocations.c.status == "ACTIVE", sa.not_(moves)),
         )
     )
-    return {(switch, port, str(number)) for switch, port, number in found}
+    return {
+        (*port, str(number)) if live else (reservation, *port, str(number))
+        for live, reservation, *port, number in found
+    }
 
 
 def _allocations_by_number(bind) -> dict[tuple, list]:
