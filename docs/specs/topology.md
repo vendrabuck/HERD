@@ -959,7 +959,7 @@ PUT and restore (TOPO-FORK-11, TOPO-FORK-12), and over a fork's wired lines on
   placement of TOPO-VAL-15 entirely: no wiring resolution, no inventory call, and
   `invalid_routes` empty. \
   Enforced in: `services/cabling/app/routes/topologies.py` (`validate_topology_internal`); `services/cabling/app/services/topology_validation.py` (`run_full_topology_validation`) \
-  Pinned by: none
+  Pinned by: `services/cabling/tests/test_validate_says_what_it_judged.py` (`test_l3_0_resolves_no_wiring`)
 - **TOPO-VAL-15.** Every judgment through `run_full_topology_validation` (both validate
   routes, the internal one unless `l3=0`, and import) also places the canvas's edges as
   an activation with nothing held would (TOPO-PCHOICE-1, TOPO-PCHOICE-4: in canvas
@@ -983,7 +983,7 @@ PUT and restore (TOPO-FORK-11, TOPO-FORK-12), and over a fork's wired lines on
   person's validate answers none of the three. Reservations holds a booking to the revision
   and makes its fork from the version (RES-TOPO-7, RES-TOPO-9 in `reservations.md`). \
   Enforced in: `services/cabling/app/services/version_service.py` (`read_stored_topology`); `services/cabling/app/routes/topologies.py` (`validate_topology_internal`); `services/cabling/app/schemas/topology.py` (`StoredTopologyValidationResponse`) \
-  Pinned by: `services/cabling/tests/test_validate_says_what_it_judged.py` (`test_it_names_the_state_each_kind_of_write_leaves`, `test_the_newest_version_is_the_topologys_own`, `test_canvas_and_revision_come_from_one_statement`, `test_a_save_during_the_judgment_changes_nothing_it_answers`, `test_the_answer_only_adds_to_what_an_older_reservations_reads`)
+  Pinned by: `services/cabling/tests/test_validate_says_what_it_judged.py` (`test_it_names_the_state_each_kind_of_write_leaves`, `test_the_newest_version_is_the_topologys_own`, `test_canvas_and_revision_come_from_one_statement`, `test_a_save_during_the_judgment_changes_nothing_it_answers`, `test_a_topology_that_is_not_stored_is_a_404_reservations_knows_by_its_detail`, `test_the_answer_only_adds_to_what_an_older_reservations_reads`)
 
 **Out of scope.** What reservations does with the answer is `reservations.md`
 (RES-TOPO-1 to RES-TOPO-6, RES-PATCH-8). The AI commit flow's use of the user-facing

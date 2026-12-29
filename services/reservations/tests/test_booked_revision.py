@@ -277,12 +277,20 @@ async def test_a_booking_that_names_no_revision_is_judged_by_the_canvas_alone(
     ("fields", "said"),
     [
         ({"topology_id": None}, "topology_revision needs the topology_id it is the revision of"),
+        ({"topology_id": None, "topology_revision": 0}, "topology_revision needs the topology_id"),
         ({"topology_revision": -1}, "greater than or equal to 0"),
         ({"topology_revision": 2_147_483_648}, "less than or equal to 2147483647"),
         ({"topology_revision": "five"}, "valid integer"),
         ({"topology_revision": 1.5}, "valid integer"),
     ],
-    ids=["no topology", "negative", "over the column", "text", "fraction"],
+    ids=[
+        "no topology",
+        "no topology, revision 0",
+        "negative",
+        "over the column",
+        "text",
+        "fraction",
+    ],
 )
 async def test_a_revision_that_can_be_no_topologys_is_a_422(network, client, fields, said):
     asked = _cabling_answers(network, body=_judged())

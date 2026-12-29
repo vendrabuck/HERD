@@ -182,3 +182,20 @@ async def test_the_answer_only_adds_to_what_an_older_reservations_reads(client):
     public = await client.post(f"/topologies/{topology_id}/validate")
     assert public.json() == known
     assert (await _judge(client, topology_id, l3="0"))["revision"] == 0
+
+
+async def test_a_topology_that_is_not_stored_is_a_404_reservations_knows_by_its_detail(client):
+    """Reservations tells it by these words from a 404 of anything else (RES-TOPO-7)."""
+    resp = await client.post(
+        f"/topologies/{uuid.uuid4()}/validate/internal", headers={"X-Internal-Token": TOKEN}
+    )
+    assert (resp.status_code, resp.json()) == (404, {"detail": "Topology not found"})
+
+
+@pytest.mark.parametrize(("params", "wirings"), [({}, 1), ({"l3": "1"}, 1), ({"l3": "0"}, 0)])
+async def test_l3_0_resolves_no_wiring(client, params, wirings):
+    topology_id = (await client.post("/topologies", json={"name": "Lab"})).json()["id"]
+    real = topology_validation.resolve_canvas_wiring
+    with patch.object(topology_validation, "resolve_canvas_wiring", side_effect=real) as resolve:
+        judged = await _judge(client, topology_id, **params)
+    assert (resolve.await_count, judged["invalid_routes"]) == (wirings, [])
