@@ -714,6 +714,7 @@ describe("AppLayout main navigation by role (issue #1402)", () => {
   it.each([
     ["is not a string", { role: 1 }],
     ["is missing", { role: undefined }],
+    ["is there and whose id is not", { id: undefined }],
   ])("an answer whose role %s is an account that could not be read: no admin entry, and it is said", async (_d, overrides) => {
     server.use(http.get("/api/auth/me", () => HttpResponse.json({ ...user(), ...overrides })));
     renderLayoutInDataRouter("/inventory");

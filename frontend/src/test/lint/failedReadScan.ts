@@ -54,8 +54,7 @@ export function droppedFailures(program: ts.Program, root: string, files: readon
 
   const isRead = (type: ts.Type | undefined): boolean => {
     if (!type || type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return false;
-    // The apparent type: a type parameter reads as what it extends.
-    const present = checker.getApparentType(checker.getNonNullableType(type));
+    const present = checker.getNonNullableType(type);
     const parts = present.isUnion() ? present.types : [present];
     return (
       parts.length > 0 &&
@@ -214,7 +213,6 @@ export function droppedFailures(program: ts.Program, root: string, files: readon
       if ((ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === value) {
         return false;
       }
-      if (ts.isVariableDeclaration(parent) && ts.isObjectBindingPattern(parent.name)) return false;
       // The value alone decides nothing: `if (q)`, `!q`, `q && x`, `q;`.
       if (ts.isExpressionStatement(parent) || ts.isPrefixUnaryExpression(parent)) return false;
       if (ts.isVoidExpression(parent) || ts.isTypeOfExpression(parent) || ts.isIfStatement(parent)) return false;
@@ -226,16 +224,10 @@ export function droppedFailures(program: ts.Program, root: string, files: readon
           (parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken && parent.right === value);
         if (!chooses) return false;
       }
-      // A hook's list of dependencies takes the read and shows nothing of it.
-      if (ts.isArrayLiteralExpression(parent) && isDependencyList(parent)) return false;
+      // `unknown`, as in a hook's list of dependencies or a log call, sees nothing of it.
       const wanted = checker.getContextualType(value);
       return wanted === undefined || holdsRead(wanted) || isTypeParameter(wanted);
     };
-    const isDependencyList = (list: ts.ArrayLiteralExpression): boolean =>
-      ts.isCallExpression(list.parent) &&
-      list.parent.arguments.length > 1 &&
-      list.parent.arguments[list.parent.arguments.length - 1] === list &&
-      /(?:^|\.)use[A-Z]\w*$/.test(list.parent.expression.getText());
     const isTypeParameter = (type: ts.Type) => (type.flags & ts.TypeFlags.TypeParameter) !== 0;
 
     declare(source);

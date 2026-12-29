@@ -592,6 +592,18 @@ describe("the reservation behind the dialog", () => {
     await waitFor(() => expect(strips("status", "this reservation")).toEqual([]));
   });
 
+  it("a new attempt that is out does not take the notice away", async () => {
+    instead = { route: LIVE, answer: refused(503, "restarting") };
+    mount(row);
+    await waitFor(() => expect(strips("status", "this reservation")).toHaveLength(1));
+    instead = { route: LIVE, answer: () => new Promise(() => {}) };
+    asked = [];
+    fireEvent.click(screen.getByRole("button", { name: "Retry loading this reservation" }));
+    await waitFor(() => expect(asked).toContain(LIVE));
+    await act(() => delay(20));
+    expect(strips("status", "this reservation")[0]).toHaveTextContent("restarting");
+  });
+
   it("while it is out, nothing says it failed", async () => {
     instead = { route: LIVE, answer: () => new Promise(() => {}) };
     mount(row);
@@ -628,6 +640,14 @@ describe("a stored category (issue #2399)", () => {
     await act(() => delay(20));
     expect(screen.getByText("Retired Category")).toBeInTheDocument();
     expect(strips("alert", "the purpose categories")).toEqual([]);
+  });
+
+  it("only the owner, who alone gets the assistant, is told that the AI status failed", async () => {
+    useAuthStore.setState({ user: { ...ACCOUNT, id: "someone" } });
+    instead = { route: "GET /ai/status", answer: refused(503, "restarting") };
+    mount({ screen: () => <ReservationDetailModal reservation={RESERVATION} deviceNames={new Map()} onClose={nothing} /> } as Row);
+    await waitFor(() => expect(asked).toContain("GET /ai/status"));
+    await act(() => delay(20));
     expect(strips("alert", "the AI status")).toEqual([]);
   });
 });
@@ -651,6 +671,46 @@ describe("a dynamic template the canvas brought into a new reservation (issue #2
     await act(() => delay(20));
     expect(select).toHaveValue("gone");
     expect(select.querySelector("option:checked")).toHaveTextContent(text);
+    expect(screen.queryAllByText("Loading dynamic templates...")).toHaveLength(text === "Loading name" ? 1 : 0);
+  });
+
+  it("is offered once when the list holds it", async () => {
+    mount({
+      screen: () => (
+        <CreateReservationModal open deviceIds={[]} initialDynamicEntries={[{ templateId: "t-Ubuntu VM", count: 1 }]} onClose={nothing} />
+      ),
+    } as Row);
+    const select = screen.getByRole("combobox", { name: "Dynamic template 1" });
+    await waitFor(() =>
+      expect([...select.querySelectorAll("option")].map((o) => o.textContent)).toEqual(["Ubuntu VM"]),
+    );
+  });
+});
+
+describe("routes that were read and are none", () => {
+  it("a refresh that fails says so beside the empty text", async () => {
+    const PATHS = "POST /cabling/pathfind/batch";
+    instead = { route: PATHS, answer: () => HttpResponse.json({ results: [] }) };
+    const client = mount({ screen: () => <ReservationRoutesTab deviceIds={[DEVICE_A, DEVICE_B]} /> } as Row);
+    expect(await screen.findByText(/No physical routes/)).toBeInTheDocument();
+    instead = { route: PATHS, answer: refused(503, "restarting") };
+    await act(() => client.refetchQueries({ type: "active" }));
+    await waitFor(() => expect(strips("status", "routes")).toHaveLength(1));
+    expect(screen.getByText(/No physical routes/)).toBeInTheDocument();
+  });
+});
+
+describe("a fork that cannot be read because its wiring was refused", () => {
+  it("is explained by the refusal alone", async () => {
+    const refusal = { reason: "other", retrying: false, ports: [], other_ports: 0, refused_at: DATES.created_at };
+    instead = { route: "GET /reservations/res-1/fork", answer: refused(503, "refused") };
+    mount({
+      screen: () => <ReservationWiringTab reservation={{ ...RESERVATION, wiring_refusal: refusal } as Reservation} statusLive />,
+    } as Row);
+    expect(await screen.findByTestId("wiring-refusal-notice")).toBeInTheDocument();
+    await waitFor(() => expect(asked).toContain("GET /reservations/res-1/fork"));
+    await act(() => delay(20));
+    expect(strips("alert", "the newest saved wiring")).toEqual([]);
   });
 });
 
