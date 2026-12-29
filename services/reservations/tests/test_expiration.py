@@ -12,6 +12,8 @@ from app.tasks.expiration import _run_expiration_cycle
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from tests._harness import answer_the_read_of_a_release
+
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 
@@ -22,6 +24,11 @@ async def _outbox_rows(subject=None):
         if subject is not None:
             stmt = stmt.where(OutboxEvent.subject == subject)
         return (await session.execute(stmt.order_by(OutboxEvent.created_at))).scalars().all()
+
+
+@pytest.fixture(autouse=True)
+def _inventory_answers_the_release(monkeypatch):
+    answer_the_read_of_a_release(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -243,23 +250,25 @@ async def test_expiration_handles_multiple():
 
 
 @pytest.mark.asyncio
-async def test_expiration_releases_all_device_ids_without_exclusivity_check():
-    """Bug documentation: expiration releases ALL device_ids without checking exclusivity,
-    unlike cancel/release which partition by exclusive flag."""
-    device_ids = [str(uuid.uuid4()), str(uuid.uuid4())]
+async def test_expiration_releases_the_exclusive_devices_alone():
+    """The end of a reservation reads each device as a cancel does, and releases those that
+    inventory calls exclusive (RES-HOLD-9)."""
+    exclusive, shared = str(uuid.uuid4()), str(uuid.uuid4())
     await _insert_reservation(
-        ReservationStatus.ACTIVE, PAST - timedelta(hours=2), PAST, device_ids=device_ids
+        ReservationStatus.ACTIVE, PAST - timedelta(hours=2), PAST, device_ids=[exclusive, shared]
     )
+
+    async def read(device_ids):
+        return [{"exclusive": str(d) == exclusive, "status": "RESERVED"} for d in device_ids]
+
     mock_update = AsyncMock()
-    with patch(
-        "app.services.reservation_service._update_device_statuses",
-        new=mock_update,
+    with (
+        patch("app.services.reservation_service._fetch_devices_best_effort", new=read),
+        patch("app.services.reservation_service._update_device_statuses", new=mock_update),
     ):
         await _run_expiration_cycle()
-    # Expiration calls with ALL device_ids (no exclusivity partitioning)
     mock_update.assert_called_once()
-    called_ids = [str(d) for d in mock_update.call_args[0][0]]
-    assert set(called_ids) == set(device_ids)
+    assert [str(d) for d in mock_update.call_args[0][0]] == [exclusive]
 
 
 @pytest.mark.asyncio
