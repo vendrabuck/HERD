@@ -74,10 +74,11 @@ def test_a_removal_while_cabling_is_down_says_nothing_was_changed_and_can_be_sav
         expect(detail).to_have_accessible_name("Reservation", timeout=WAIT_MS)
         detail.get_by_role("button", name="Edit Resources", exact=True).click()
         dialog = page.locator("dialog[open]").filter(has_text="Edit Reservation Devices")
-        row = dialog.locator("div").filter(has_text=lab.b.name)
-        remove = row.get_by_role("button", name="Remove", exact=True).last
-        expect(remove).to_be_visible(timeout=WAIT_MS)
-        remove.click()
+        remove = dialog.get_by_role("button", name="Remove", exact=True)
+        # A selected device's row is its name and its own Remove button.
+        of_b = remove.locator("xpath=..").filter(has_text=lab.b.name).get_by_role("button")
+        expect(of_b).to_be_visible(timeout=WAIT_MS)
+        of_b.click()
         expect(dialog.get_by_text("Selected Devices (1)", exact=True)).to_be_visible()
         save = dialog.get_by_role("button", name="Save Changes", exact=True)
 
