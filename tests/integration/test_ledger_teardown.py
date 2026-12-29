@@ -77,11 +77,12 @@ async def _upload_driver(client, subdir: str, connection_type: str) -> dict:
     return resp.json()
 
 
-async def _create_template(client, driver_id: str, model: str) -> dict:
+async def _create_template(client, driver_id: str, model: str, *, exclusive: bool = True) -> dict:
     payload = {
         "name": f"{model}-teardown-tmpl-{uuid.uuid4().hex[:8]}",
         "template_type": "device",
         "driver_id": driver_id,
+        "exclusive": exclusive,
         "vendor": "IntegrationVendor",
         "model": model,
         "sections": [

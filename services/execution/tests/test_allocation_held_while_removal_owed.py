@@ -18,10 +18,11 @@ Two sides, so the rule holds for new state and for state an earlier release left
 
 What frees a held number, each pinned below, for each kind of FAILED row, on a live and on
 an ended reservation: a removal that succeeds (the retry tick, the manual retry, a fork
-save, the teardown), a supersession settle, the admin re-drive. What does not, until an
-operator acts: a row at the attempts cap that owes a removal, a row with a pinned reason,
-and a pending join left on an ended reservation. The staged sequences of saves live in
-_held_allocation_stage.py, which the live-Postgres suite runs too.
+save, the teardown), a supersession settle, the admin re-drive, and on an ended one the
+admin's settle by hand. What does not, until an operator acts: a row at the attempts cap
+that owes a removal, a row with a pinned reason, and a pending join left on an ended
+reservation. The staged sequences of saves live in _held_allocation_stage.py, which the
+live-Postgres suite runs too.
 """
 
 import uuid
@@ -800,16 +801,18 @@ async def test_a_pinned_row_of_a_live_reservation_is_settled_by_joining_the_port
     await stage.check(held=False)
 
 
-async def test_a_build_row_a_retry_held_through_the_teardown_keeps_its_number_for_good():
+async def test_a_build_row_a_retry_held_through_the_teardown_keeps_its_number_until_it_is_settled():
     """The teardown leaves a pending join another pass holds a live claim on
     (WIRE-TEARDOWN-6) and removes the reservation's other port from N1. The
     reservation-wide check already kept N1 for such a row; the per-pass check released it
     when the same teardown removed another port of N1, as here, and now keeps it too.
     When the holder ends without settling the row, no channel drives it: the tick and the
     manual retry leave it, and the frozen-wiring warning counts the row and the
-    allocation."""
+    allocation, until an admin settles it by hand (WIRE-RETRY-27, #2191)."""
+    from app.schemas.wiring_settle import WiringRowSettleRequest
     from app.services.frozen_wiring import find_frozen_unsettled
     from app.services.wiring_retry_service import WiringReservationFrozen
+    from app.services.wiring_settle import settle_token, settle_wiring_row
 
     now = datetime.now(timezone.utc)
     stage = HeldStage(TestSessionLocal, OWN_VLAN)
@@ -834,6 +837,17 @@ async def test_a_build_row_a_retry_held_through_the_teardown_keeps_its_number_fo
         found = await find_frozen_unsettled(s, now)
     assert found.reservation_ids == [stage.a]
     assert (found.rows["l2"], found.rows["l2_allocation"]) == (1, 1)
+
+    body = WiringRowSettleRequest(
+        reason="checked by hand", settle_token=settle_token("l2", await _get(rid))
+    )
+    await stage._run(
+        [],
+        lambda reader: settle_wiring_row(
+            uuid.UUID(stage.a), "l2", rid, uuid.uuid4(), body, stage.factory(), reader=reader
+        ),
+    )
+    await stage.check(held=False)
 
 
 @pytest.mark.parametrize("ended", [False, True], ids=["live", "ended"])
