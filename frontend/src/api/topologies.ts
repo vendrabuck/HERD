@@ -27,6 +27,8 @@ import {
 import { AxiosError } from "axios";
 import { UNREADABLE_ANSWER_CODE, UNREADABLE_ANSWER_MESSAGE } from "./answerGuard";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { forTheAccountSignedIn } from "@/lib/signedInAccount";
+import { sameJson } from "@/lib/topologySaveConflict";
 
 // The list controls the Topologies page sends (issue #958). Every field is
 // optional and only a set field becomes a query parameter, so an unset one
@@ -65,6 +67,29 @@ async function fetchPaginatedTopologies(
 export async function fetchTopology(id: string): Promise<TopologyDetail> {
   const resp = await apiClient.get<TopologyDetail>(`/cabling/topologies/${id}`);
   return resp.data;
+}
+
+/** What a topology write whose answer was lost turned out to be, by reading the topology again. */
+export type LostTopologyWrite = { kind: "stored" | "not stored"; topology: TopologyDetail } | { kind: "unread" };
+
+/**
+ * THE judgment of a topology write that got no usable answer: read the topology
+ * again, and the canvas the write sent, and compare them as JSON values
+ * (`sameJson`). "stored" when they are the same value, a null canvas included;
+ * "unread" when either read fails.
+ */
+export async function judgeLostTopologyWrite(
+  readStored: () => Promise<TopologyDetail>,
+  readSentCanvas: () => Promise<unknown>,
+): Promise<LostTopologyWrite> {
+  let topology: TopologyDetail;
+  let sent: unknown;
+  try {
+    [topology, sent] = await forTheAccountSignedIn(() => Promise.all([readStored(), readSentCanvas()]));
+  } catch {
+    return { kind: "unread" };
+  }
+  return { kind: sameJson(topology.canvas_data, sent) ? "stored" : "not stored", topology };
 }
 
 async function createTopology(data: TopologyCreate): Promise<TopologyDetail> {

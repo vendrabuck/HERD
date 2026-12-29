@@ -28,6 +28,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   fetchTopology,
   fetchVersion,
+  judgeLostTopologyWrite,
   useCloneTopology,
   useTopology,
   useUpdateTopology,
@@ -54,7 +55,6 @@ import {
   restoreAnswerLostText,
   restoreNotTakenText,
   SAVE_REFUSED_AFTER_LANDING_TEXT,
-  sameJson,
 } from "@/lib/topologySaveConflict";
 import { versionOnScreenText } from "@/lib/versionOnScreen";
 import { useForkVersionPreview } from "@/hooks/useForkVersionPreview";
@@ -2222,38 +2222,27 @@ function TopologyEditorInner() {
     [landStoredCanvas],
   );
 
-  // A Restore that got no usable answer (no answer, an unreadable one, a 5xx,
-  // a gateway 502 or 504) may have been stored (issue #1813, TOPO-UI-11): read
-  // the topology and the version again. When the stored canvas is the
-  // version's (a null canvas included), it goes on screen as a Restore's
-  // answer would; when it is not, the restore was not stored when read, but
-  // may still be (cabling may commit it after this read), so the screen is
-  // kept; when either read fails, the restore may have happened. Either way
-  // the next Save, naming the revision the screen was read at, is refused if
-  // the restore was stored (TOPO-UI-37).
+  // A Restore that got no usable answer may have been stored (issue #1813,
+  // TOPO-UI-11): judged by the topology and the version read again
+  // (`judgeLostTopologyWrite`). A stored one goes on screen as a Restore's answer
+  // would. Otherwise the screen is kept, and the next Save, naming the revision the
+  // screen was read at, is refused if the restore was stored after all (TOPO-UI-37).
   const recheckLostRestore = useCallback(
     async (versionId: string): Promise<RestoreLanding | "not-taken" | "unknown"> => {
       if (!id) return "unknown";
-      let stored: TopologyDetail;
-      let versionCanvas: unknown;
-      try {
-        [stored, versionCanvas] = await forTheAccountSignedIn(() =>
-          Promise.all([
+      const judged = await judgeLostTopologyWrite(
+        () =>
+          forTheAccountSignedIn(() =>
             queryClient.fetchQuery({
               queryKey: ["topologies", id],
               queryFn: () => fetchTopology(id),
               staleTime: 0,
             }),
-            fetchVersion(id, versionId).then((v) => v.canvas_data),
-          ]),
-        );
-      } catch {
-        return "unknown";
-      }
-      if (sameJson(stored.canvas_data, versionCanvas)) {
-        return landRestoredTopology(stored);
-      }
-      return "not-taken";
+          ),
+        async () => (await fetchVersion(id, versionId)).canvas_data,
+      );
+      if (judged.kind === "unread") return "unknown";
+      return judged.kind === "stored" ? landRestoredTopology(judged.topology) : "not-taken";
     },
     [id, queryClient, landRestoredTopology],
   );
