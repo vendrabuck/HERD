@@ -13,14 +13,19 @@ The stage lives in _refused_save_stage.py, which the live-PostgreSQL suite uses 
 import itertools
 import uuid
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import pytest
 from app.config import settings
 from app.database import Base
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
-from app.services import l2_join_numbers, vlan_service
-from app.services.l2_join_numbers import SAVE_ALLOCATION_REFUSED_ACTION, record_refused_join
+from app.services import l2_join_numbers, nats_consumer, vlan_service
+from app.services.l2_join_numbers import (
+    SAVE_ALLOCATION_REFUSED_ACTION,
+    is_as_read,
+    record_refused_join,
+)
 from app.services.l2_membership_service import (
     JOIN_LOST_ALLOCATION_RELEASED,
     JOIN_MOVED_PENDING_REMOVAL,
@@ -497,6 +502,126 @@ async def test_a_refusal_is_recorded_only_on_the_row_as_read(stage, change):
     assert await stage.written(row) == before
     await record_refused_join(*args, read=await stage.get(row), **kwargs)
     assert (await stage.written(row))[2:4] == (before[2] + 1, REASON)
+
+
+@pytest.mark.parametrize("released", [False, True])
+@pytest.mark.parametrize("first", ["tick", "save"])
+async def test_a_tick_that_read_an_older_fork_leaves_the_refused_port_a_join(
+    stage, first, released
+):
+    """One save dropped the port and the next, which is refused a number, puts it back. A tick
+    that read the fork between them settles the pending join, before the refusal is recorded
+    or after it. The save is stamped, and the port has a pending join for the retry."""
+    port = (stage.s1, P1)
+    va = await released_allocation(stage, stage.s1) if released else NIL
+    await stage.fill(stage.s1)
+    await stage.failed_row(stage.a, *port, "ACTIVE", va, last_error=REASON)
+    ran = []
+
+    async def _tick(_reservation_id, refusal):
+        if refusal is not None and not ran:
+            ran.append(True)
+            await stage.tick()
+
+    real = nats_consumer._derive_l2_memberships
+
+    async def _save_after_the_ticks_read(wires, ctx):
+        wanted = await real(wires, ctx)
+        if not ran:
+            ran.append(True)
+            assert await stage.event(port) == "ack"
+        return wanted
+
+    if first == "tick":
+        with after_each_pick(_tick):
+            assert await stage.event(port) == "ack"
+    else:
+        with patch.object(nats_consumer, "_derive_l2_memberships", _save_after_the_ticks_read):
+            await stage.tick()
+    assert ran and await stage.stamped() == stage.version
+    assert ("FAILED", "ACTIVE", REASON) in [r[:3] for r in (await stage.live_rows())[port]]
+    await stage.free_number(OLD_NUMBER + 1)
+    for _ in range(3):
+        await stage.tick(port)
+    assert [r[0] for r in (await stage.live_rows())[port]] == ["ACTIVE"]
+
+
+async def test_the_port_s_other_pending_join_out_of_reach_is_parked_when_the_first_is_gone(stage):
+    """The older pending join the save read is released before its record. The port's other one
+    names an ACTIVE allocation out of the component's reach, with a pinned reason."""
+    va = await stage.allocation(stage.a, OLD_NUMBER, stage.s2)
+    await stage.member(stage.s2, P2, va)
+    await stage.fill(stage.s1)
+    pinned = f"{WIRING_UNRESOLVABLE_REASON}: L2 switch not found"
+    other = await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE", va, age=1, last_error=pinned)
+    oldest = await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE")
+
+    async def _released(_reservation_id, _refusal):
+        async with stage.sessions() as s:
+            row = update(L2PortAssignment).where(L2PortAssignment.id == oldest)
+            await s.execute(row.values(status="RELEASED", intended="RELEASED", last_error=None))
+            await s.commit()
+
+    with after_each_pick(_released):
+        assert await stage.event((stage.s1, P1), (stage.s2, P2)) == "ack"
+    assert (await stage.written(other))[:2] == ("FAILED", "RELEASED")
+    assert (await stage.written(other))[3] == JOIN_MOVED_PENDING_REMOVAL
+    assert (await stage.live_rows())[(stage.s1, P1)][1] == REFUSED
+
+
+@pytest.mark.parametrize("released", [False, True])
+async def test_a_tick_leaves_an_unwanted_join_another_pass_holds(stage, released):
+    """The hold came after the tick read the row, and changed nothing else on it."""
+    va = await released_allocation(stage, stage.s1) if released else NIL
+    row = await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE", va)
+    real = nats_consumer._derive_l2_memberships
+    until = datetime.now(timezone.utc) + timedelta(minutes=5)
+
+    async def _held_after_the_ticks_read(wires, ctx):
+        async with stage.sessions() as s:
+            held = update(L2PortAssignment).where(L2PortAssignment.id == row)
+            await s.execute(held.values(claimed_until=until))
+            await s.commit()
+        return await real(wires, ctx)
+
+    with patch.object(nats_consumer, "_derive_l2_memberships", _held_after_the_ticks_read):
+        await stage.tick()
+    assert (await stage.written(row))[:2] == ("FAILED", "ACTIVE")
+    assert (await stage.get(row)).claimed_until is not None
+
+
+async def test_a_released_row_is_not_as_read_with_no_reason_to_tell_it_by(stage):
+    """A pending join with no reason is released: its attempts and reason stay the same."""
+    row = await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE", last_error=None, attempts=0)
+    read = await stage.get(row)
+    await stage.tick()
+    assert (await stage.written(row))[0] == "RELEASED"
+    async with stage.sessions() as s:
+        assert not await is_as_read(s, read)
+
+
+async def test_a_tick_that_read_an_older_fork_leaves_a_newer_save_s_failed_join(stage):
+    """The same with a number: the switch refuses the join of the save that puts the port back."""
+    port = (stage.s1, P1)
+    va = await released_allocation(stage, stage.s1)
+    await stage.failed_row(stage.a, *port, "ACTIVE", va)
+    real = nats_consumer._derive_l2_memberships
+    ran = []
+
+    async def _save_after_the_ticks_read(wires, ctx):
+        wanted = await real(wires, ctx)
+        if not ran:
+            ran.append(True)
+            stage.refuse = {(stage.s1, "add_to_vlan")}
+            assert await stage.event(port) == "ack"
+            stage.refuse = set()
+        return wanted
+
+    with patch.object(nats_consumer, "_derive_l2_memberships", _save_after_the_ticks_read):
+        await stage.tick()
+    assert [r[:2] for r in (await stage.live_rows())[port]] == [("FAILED", "ACTIVE")]
+    await stage.tick(port)
+    assert [r[0] for r in (await stage.live_rows())[port]] == ["ACTIVE"]
 
 
 # --- what still ends the pass ---

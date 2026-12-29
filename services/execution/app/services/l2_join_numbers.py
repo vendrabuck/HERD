@@ -113,9 +113,11 @@ async def record_refused_join(
     *,
     read: L2PortAssignment | None,
     claims: WiringRowClaims,
-) -> None:
+) -> bool:
     """Record that this pass could assign the port's join no VLAN number: the port has a row
-    FAILED intended ACTIVE with the fixed `reason`, unclaimed, one attempt more.
+    FAILED intended ACTIVE with the fixed `reason`, unclaimed, one attempt more. False, and
+    nothing recorded, when the row read is no pending join any more: another pass joined the
+    port, or, on an older fork, released the row or turned it to its removal.
 
     The one record of a refusal, of a save and of a retry (WIRE-VLAN-3, WIRE-RETRY-8).
     `read` is the port's pending join as the pass read it, None when it has none.
@@ -127,15 +129,16 @@ async def record_refused_join(
     a newer outcome stays, and of two passes refused at once one counts an attempt. One that
     names an ACTIVE allocation is parked there as an owed removal, beside a new row, as the
     start of a join parks it: that number is out of the component's reach, and the retry
-    would join the port on it. A port that still owes the removal of a lost join gets no
-    row: that one becomes the pending join once the removal succeeded.
+    drives no join on a row that owes a removal. A port that still owes the removal of a lost
+    join gets no row: that one becomes the pending join once the removal succeeded.
     """
 
-    async def _record(db, *, row_id=None, on=None) -> None:
+    async def _record(db, *, row_id=None) -> None:
         await l2_membership_service.record_l2_failed(
             db,
             reservation_id,
-            on,
+            # The row written by id keeps its allocation.
+            NO_ALLOCATION if row_id is None else None,
             switch_id,
             port,
             1,
@@ -148,33 +151,40 @@ async def record_refused_join(
     async with get_db_session() as db:
         if await hold_wiring_state(db, reservation_id):
             await db.rollback()
-            return
+            return True
         if read is None:
             if await membership_owes_undo(db, reservation_id, switch_id, port):
                 await db.rollback()
             else:
                 await _record(db)
-            return
+            return True
         async with write_guard(db, L2PortAssignment, read.id, claims) as writable:
-            if not writable or not await _is_as_read(db, read):
-                return
-            if await _pending_join_elsewhere(db, read.id, NO_ALLOCATION) is None:
-                await _record(db, row_id=read.id)
-            else:
-                await _record(db, on=NO_ALLOCATION)
+            if writable and await is_as_read(db, read):
+                if await _pending_join_elsewhere(db, read.id, NO_ALLOCATION) is None:
+                    await _record(db, row_id=read.id)
+                else:
+                    await _record(db)
+                return True
+            now = await db.get(L2PortAssignment, read.id, populate_existing=True)
+            return now is not None and now.status == "FAILED" and now.intended == "ACTIVE"
 
 
-async def _is_as_read(db, read: L2PortAssignment) -> bool:
-    """Whether no writer recorded anything on the pending join since the pass read it. (One
-    that turned its direction refuses the write itself, `direction_admits`.)"""
+async def is_as_read(db, read: L2PortAssignment) -> bool:
+    """Whether no writer recorded anything on the pending join since the pass read it."""
     now = await db.execute(
         select(
+            L2PortAssignment.status,
             L2PortAssignment.attempts,
             L2PortAssignment.last_error,
             L2PortAssignment.vlan_assignment_id,
         ).where(L2PortAssignment.id == read.id)
     )
-    return now.first() == (read.attempts, read.last_error, read.vlan_assignment_id)
+    return now.first() == (
+        read.status,
+        read.attempts,
+        read.last_error,
+        read.vlan_assignment_id,
+    )
 
 
 async def drivable_joins(
@@ -198,15 +208,11 @@ async def drivable_joins(
             log_refused_join(
                 reservation_id, switch_id, port, reason, action=SAVE_ALLOCATION_REFUSED_ACTION
             )
-            await record_refused_join(
-                get_db_session,
-                reservation_id,
-                switch_id,
-                port,
-                reason,
-                read=pending.get((switch_id, port)),
-                claims=WiringRowClaims(),
-            )
+            row = pending.get((switch_id, port))
+            args = (get_db_session, reservation_id, switch_id, port, reason)
+            if not await record_refused_join(*args, read=row, claims=WiringRowClaims()):
+                # The port is wanted and the version is stamped: the retry finds it by its row.
+                await record_refused_join(*args, read=None, claims=WiringRowClaims())
             continue
         va_id, vlan_id = numbers.allocations[switch_id]
         adds.append(

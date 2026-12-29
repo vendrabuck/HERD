@@ -155,6 +155,7 @@ from app.services.l1_assignment_service import (
 )
 from app.services.l2_join_numbers import (
     RETRY_ALLOCATION_REFUSED_ACTION,
+    is_as_read,
     log_refused_join,
     record_refused_join,
 )
@@ -770,9 +771,10 @@ async def _record_refusal(
 async def _settle_unwanted_join(
     row: L2PortAssignment, has_number: bool, claims: WiringRowClaims, get_db_session
 ) -> None:
-    """Settle a pending join whose port the fork this pass read does not wire. With a number
-    it is parked for the release channel; without one no driver was ever called for it, and it
-    is released."""
+    """Settle a pending join whose port the fork this pass read does not wire, only while the
+    row is as this pass read it: a save that has written it since read a newer fork, and its
+    row is then the only record that the port is wanted. With a number it is parked for the
+    release channel; without one no driver was ever called for it, and it is released."""
     from app.services.l2_membership_service import release_l2_membership
     from app.services.nats_consumer import WIRING_STALE_BUILD_REASON
 
@@ -780,7 +782,7 @@ async def _settle_unwanted_join(
         get_db_session() as db,
         write_guard(db, L2PortAssignment, row.id, claims) as writable,
     ):
-        if not writable:
+        if not writable or not await is_as_read(db, row):
             return
         if has_number:
             await park_stale_l2_build(db, row.id, WIRING_STALE_BUILD_REASON)
