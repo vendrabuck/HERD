@@ -95,6 +95,11 @@ async def test_which_ports_get_a_row(stage, case):
     await history.taken_up(stage, case)
 
 
+@pytest.mark.parametrize("since", [True, False], ids=["after_the_join", "before_it"])
+async def test_a_port_whose_row_an_admin_settled_is_out_of_the_number(stage, since):
+    await history.a_row_settled_by_hand(stage, since=since)
+
+
 async def test_a_port_a_row_names_is_left_as_it_is(stage):
     await history.a_port_a_row_names_is_left(stage)
 

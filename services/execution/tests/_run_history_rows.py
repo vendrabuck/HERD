@@ -148,6 +148,21 @@ async def taken_up(stage: RunHistoryStage, case: str) -> None:
     assert await stage.written() == ([(P1, "ACTIVE", stage.n1, JOIN)] if expected else [])
 
 
+async def a_row_settled_by_hand(stage: RunHistoryStage, *, since: bool) -> None:
+    """An admin settled P1's row after its join ended, or before the port joined again."""
+    await stage.seed_n1()
+    await stage.seed_row(
+        P1,
+        status="RELEASED",
+        intended="RELEASED",
+        last_error=f"{migration.SETTLED_PREFIX}; user u; reason: r",
+        released_at=T0 + timedelta(minutes=9),
+    )
+    await stage.run_row("add_to_vlan", at=5 if since else 20)
+    await stage.migrate()
+    assert await stage.written() == ([] if since else [(P1, "ACTIVE", stage.n1, JOIN)])
+
+
 async def a_port_a_row_names_is_left(stage: RunHistoryStage) -> None:
     """Its member, a pending join, an owed removal, and another reservation's member."""
     await stage.seed_n1()

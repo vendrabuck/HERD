@@ -9,6 +9,7 @@ from app.database import Base
 from app.services.l2_membership_service import LANDED_JOIN_PENDING_REMOVAL
 from app.services.nats_consumer import NON_RETRYABLE_REASON_PREFIXES
 from app.services.wiring_retry_service import is_retryable_failure
+from app.services.wiring_settle import SETTLED_BY_HAND_PREFIX
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -34,6 +35,11 @@ async def stage():
 @pytest.mark.parametrize("case", history.TAKEN_UP)
 async def test_which_ports_get_a_row(stage, case):
     await history.taken_up(stage, case)
+
+
+@pytest.mark.parametrize("since", [True, False], ids=["after_the_join", "before_it"])
+async def test_a_port_whose_row_an_admin_settled_is_out_of_the_number(stage, since):
+    await history.a_row_settled_by_hand(stage, since=since)
 
 
 async def test_a_port_a_row_names_is_left_as_it_is(stage):
@@ -75,6 +81,7 @@ def test_both_reasons_are_ones_the_retry_drives():
     assert history.REMOVAL == LANDED_JOIN_PENDING_REMOVAL
     assert is_retryable_failure(history.JOIN) and is_retryable_failure(history.REMOVAL)
     assert history.migration.PINNED_PREFIXES == NON_RETRYABLE_REASON_PREFIXES
+    assert history.migration.SETTLED_PREFIX == SETTLED_BY_HAND_PREFIX
 
 
 async def test_the_counts_are_logged(stage, caplog):

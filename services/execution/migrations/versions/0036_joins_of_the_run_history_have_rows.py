@@ -11,7 +11,8 @@ most 10 minutes after it was created. The port (switch, port, VLAN number) of th
 of a reservation is taken up when
 
 - no successful `remove_from_vlan` of that port from that number, by any reservation, a dry
-  run apart, was started after it ended; and
+  run apart, was started after it ended, and no admin settled a row of that port in that
+  number by hand since (WIRE-RETRY-27); and
 - no membership row holds that number for the port: one that is not `RELEASED`, of any
   reservation, whose allocation has the number, but for a pending join on an allocation that
   is not `ACTIVE`, which the retry moves to another allocation (WIRE-RETRY-8).
@@ -86,6 +87,9 @@ REMOVAL_REASON = (
     "pending removal from its number"
 )
 
+# wiring_settle.SETTLED_BY_HAND_PREFIX at this revision: an admin found the port out of the
+# row's number.
+SETTLED_PREFIX = "settled by an admin, HERD drove no removal"
 # nats_consumer.NON_RETRYABLE_REASON_PREFIXES at this revision: no retry drives such a row.
 PINNED_PREFIXES = ("recorded hop unresolvable", "hop set is not a simple chain")
 NO_ALLOCATION = uuid.UUID(int=0)
@@ -103,6 +107,7 @@ _rows = sa.table(
     sa.column("last_error", sa.Text()),
     sa.column("created_at", sa.DateTime(timezone=True)),
     sa.column("claimed_until", sa.DateTime(timezone=True)),
+    sa.column("released_at", sa.DateTime(timezone=True)),
     schema=_schema,
 )
 _allocations = sa.table(
@@ -174,7 +179,8 @@ def _joins(bind) -> dict[tuple, datetime]:
 
 
 def _removals(bind) -> dict[tuple, datetime]:
-    """(switch, port, number) to the start of its latest successful removal, by anyone. A dry
+    """(switch, port, number) to when the port was last out of the number: the start of its
+    latest successful removal, by anyone, or an admin's later settle of its row by hand. A dry
     run removed nothing."""
     found = bind.execute(
         sa.select(_runs.c.device_id, _runs.c.port_a, _NUMBER, sa.func.max(_runs.c.created_at))
@@ -187,7 +193,26 @@ def _removals(bind) -> dict[tuple, datetime]:
         )
         .group_by(_runs.c.device_id, _runs.c.port_a, _NUMBER)
     )
-    return {(switch, port, number): _utc(at) for switch, port, number, at in found}
+    settled = bind.execute(
+        sa.select(
+            _rows.c.switch_device_id,
+            _rows.c.port,
+            sa.cast(_allocations.c.vlan_id, sa.String()),
+            sa.func.max(_rows.c.released_at),
+        )
+        .join(_allocations, _allocations.c.id == _rows.c.vlan_assignment_id)
+        .where(
+            _rows.c.status == "RELEASED",
+            sa.func.substr(_rows.c.last_error, 1, len(SETTLED_PREFIX)) == SETTLED_PREFIX,
+            _rows.c.released_at.is_not(None),
+        )
+        .group_by(_rows.c.switch_device_id, _rows.c.port, _allocations.c.vlan_id)
+    )
+    out: dict[tuple, datetime] = {}
+    for switch, port, number, at in (*found, *settled):
+        key = (switch, port, number)
+        out[key] = max(_utc(at), out.get(key, _utc(at)))
+    return out
 
 
 def ports_to_take_up(
