@@ -206,7 +206,7 @@ def test_editor_toasts_cover_no_control_and_save_stays_clickable(pw_page, empty_
             put_status = 500
             save.click(timeout=5_000)
             expect(
-                pw_page.locator(TOAST_BARS).filter(has_text="The save was not stored")
+                pw_page.locator(TOAST_BARS).filter(has_text="did not hold this save")
             ).to_be_visible(timeout=WAIT_MS)
             _assert_no_control_covered(pw_page, toasts=1, where=f"{where}, a save not stored")
             pw_page.get_by_role("button", name="Dismiss", exact=True).click(timeout=5_000)

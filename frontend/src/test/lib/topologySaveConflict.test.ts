@@ -87,7 +87,7 @@ describe("the lost-answer texts", () => {
   it("say what became of a Save, and hold whatever is on screen by then", () => {
     expect(SAVE_UNCONFIRMED_TEXT).toEqual({
       "not stored":
-        "The save was not stored when the topology was read again, and it may still be applied. It changed nothing on this screen. You can save again: if the topology changed in the meantime, Save says so instead of replacing it.",
+        "The topology was read again and did not hold this save. The save may be stored after that read, or may have been stored before it and then replaced. It changed nothing on this screen. You can save again: if the topology changed in the meantime, Save says so instead of replacing it.",
       unread:
         "No usable answer came back, so the topology may have been saved, and it could not be read again. The save changed nothing on this screen. You can save again: if the topology changed in the meantime, Save says so instead of replacing it.",
     });

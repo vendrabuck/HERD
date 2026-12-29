@@ -49,7 +49,8 @@ SAVE_AGAIN = (
     "replacing it."
 )
 NOT_STORED_TEXT = (
-    "The save was not stored when the topology was read again, and it may still be applied. "
+    "The topology was read again and did not hold this save. The save may be stored after that "
+    "read, or may have been stored before it and then replaced. "
     f"It changed nothing on this screen. {SAVE_AGAIN}"
 )
 UNREAD_TEXT = (

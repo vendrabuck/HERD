@@ -2497,9 +2497,10 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   topology read (TOPO-UI-37): `Topology saved`, the page reads clean, and the next Save
   names the revision read. \
   Not stored: the topology was read and one of the two does not hold. A toast that stays
-  until dismissed reads `The save was not stored when the topology was read again, and it
-  may still be applied. It changed nothing on this screen. You can save again: if the
-  topology changed in the meantime, Save says so instead of replacing it.` \
+  until dismissed reads `The topology was read again and did not hold this save. The save
+  may be stored after that read, or may have been stored before it and then replaced. It
+  changed nothing on this screen. You can save again: if the topology changed in the
+  meantime, Save says so instead of replacing it.` \
   Not known: the read failed, answered no topology, or passed the bound. The toast, which
   stays too, reads `No usable answer came back, so the topology may have been saved, and it
   could not be read again. The save changed nothing on this screen. You can save again: if
