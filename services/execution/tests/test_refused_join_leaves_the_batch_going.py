@@ -201,7 +201,7 @@ async def test_a_manual_retry_releases_a_superseded_row_s_allocation_past_a_refu
     await stage.seed_refused_join()
     va = await stage.allocation(stage.a, 200, stage.s2)
     owed = await stage.failed_row(stage.a, stage.s2, P2, "RELEASED", va, age=1)
-    holder = await stage.allocation(stage.d, 201, stage.s2)
+    holder = await stage.allocation(stage.d, 200, stage.s2, fabric=uuid.uuid4())
     await stage.failed_row(stage.d, stage.s2, P2, "ACTIVE", holder, status="ACTIVE")
     outcomes = await stage.manual_retry((stage.s1, P1))
     assert outcomes == {stage.refused: "still_failed", owed: "superseded"}

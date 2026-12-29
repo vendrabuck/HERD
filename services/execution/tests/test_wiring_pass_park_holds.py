@@ -563,9 +563,9 @@ async def test_a_park_of_a_row_another_pass_is_removing(layer, hold_given):
     """The park over a FAILED row already intended RELEASED under another pass's live
     claim (a retry pass, or a pass that holds it for its own removal). A park with
     `hold` (the reconcile's and the teardown's) answers None and writes nothing, on
-    every layer: that pass is driving the same removal. A park without `hold` (the retry
-    channels' stale park, always inside `write_guard`, which refuses such a row first)
-    keeps its behavior from before #1823."""
+    every layer: that pass is driving the same removal. On L2 a park without `hold` answers
+    the same. On L1 and L3 one (the retry channels' stale park, always inside `write_guard`,
+    which refuses such a row first) keeps its behavior from before #1823."""
     from app.services.l1_assignment_service import park_stale_l1_build
     from app.services.l2_membership_service import park_stale_l2_build
     from app.services.route_service import park_stale_route_build
@@ -580,14 +580,9 @@ async def test_a_park_of_a_row_another_pass_is_removing(layer, hold_given):
     holds = ParkHolds() if hold_given else None
     async with TestSessionLocal() as s:
         parked = await park[layer](s, row_id, "parked", hold=holds)
-    if hold_given:
+    if hold_given or layer == "l2":
         assert parked is None
-        assert holds.held == []
-        assert await _row(layer, row_id) == before
-        assert await _stamp(layer, row_id) == live
-    elif layer == "l2":
-        # The L2 park leaves a row no longer intended ACTIVE as it is (#1413).
-        assert parked is not None and parked.id == row_id
+        assert holds is None or (holds.held, holds.opposed) == ([], set())
         assert await _row(layer, row_id) == before
         assert await _stamp(layer, row_id) == live
     else:

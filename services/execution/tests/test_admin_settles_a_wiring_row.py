@@ -2,7 +2,7 @@
 (issues #2177 and #2191, WIRE-RETRY-27 to WIRE-RETRY-30, WIRE-STATUS-14).
 
 Every test runs beside reservation E, whose rows and allocations a settle would also take
-and which must stay as they are. The stage, and the three kinds of row, are in
+and which must stay as they are. The stage, and the two kinds of row, are in
 _settle_stage.py, which the live-Postgres suite runs too.
 """
 
@@ -50,7 +50,6 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from tests._held_allocation_stage import P1, P2, P3
-from tests._raised_apply_stage import V_VLAN as landed_on
 from tests._raised_apply_stage import RaisedApplyStage
 from tests._settle_stage import KINDS, OLD, REASON, SettleStage, auth
 
@@ -384,12 +383,6 @@ async def test_only_an_admin_settles(stage, headers, status, detail):
         {"reason": "a\u2029b"},
         {"settle_token": "short"},
         {"settle_token": "0" * 65},
-        {"checked_vlan_ids": [4095]},
-        {"checked_vlan_ids": [True]},
-        {"checked_vlan_ids": ["300"]},
-        {"checked_vlan_ids": [300.0]},
-        {"checked_vlan_ids": [0]},
-        {"checked_vlan_ids": [5] * 101},
     ],
     ids=str,
 )
@@ -401,24 +394,13 @@ async def test_a_body_outside_the_bounds_is_422(stage, body):
     assert (await stage.read("l2", rid)).status == "FAILED"
 
 
-@pytest.mark.parametrize(
-    "body",
-    [
-        {"reason": "r" * 500},
-        {"reason": "a \u202e b"},
-        {"checked_vlan_ids": [1, 4094]},
-        {"checked_vlan_ids": [5] * 100},
-    ],
-    ids=str,
-)
-async def test_a_body_at_its_bounds_is_accepted(stage, body):
-    """The longest reason, a format character, the lowest and highest numbers, and the most
-    numbers, repeated ones included."""
+@pytest.mark.parametrize("reason", ["r" * 500, "a \u202e b"], ids=["longest", "format_character"])
+async def test_a_body_at_its_bounds_is_accepted(stage, reason):
     await stage.end()
     rid = await stage.layer_row("l2")
-    resp = await stage.settle("l2", rid, **body)
+    resp = await stage.settle("l2", rid, reason=reason)
     assert resp.status_code == 200, resp.text
-    assert body.get("reason", REASON) in (await stage.read("l2", rid)).last_error
+    assert reason in (await stage.read("l2", rid)).last_error
 
 
 async def test_a_token_whose_subject_is_no_user_id_is_401(stage):
@@ -427,16 +409,6 @@ async def test_a_token_whose_subject_is_no_user_id_is_401(stage):
     resp = await stage.settle("l2", rid, headers=auth(user="not-an-id"))
     assert (resp.status_code, resp.json()["detail"]) == (401, "Invalid subject in token")
     assert (await stage.read("l2", rid)).status == "FAILED"
-
-
-@pytest.mark.parametrize("layer", ["l1", "l3"])
-async def test_checked_numbers_have_no_effect_on_l1_and_l3(stage, layer):
-    """N1 has no row, so an L2 settle that sent its number would release it."""
-    await stage.end()
-    rid = await stage.layer_row(layer)
-    resp = await stage.settle(layer, rid, checked_vlan_ids=[VLAN])
-    assert (resp.status_code, resp.json()["allocations"]) == (200, [])
-    assert await stage.n1_status() == "ACTIVE" and stage.driven == []
 
 
 # --- the allocation ---
@@ -496,78 +468,52 @@ async def test_an_owed_row_on_a_released_allocation_stops_holding_the_number(sta
     await stage.check(held=False)
 
 
-async def test_the_answer_names_every_confirmed_number_and_where_each_is_defined(stage):
-    """A confirmed number that another row names is listed and kept. `defined_on` holds a
-    switch where the VLAN was there before HERD, which no delete was driven on."""
+async def test_the_answer_names_every_number_the_check_asked_about(stage):
+    """The row's own, and V, which no row names; not the one another row names. `defined_on`
+    holds a switch where the VLAN was there before HERD, which no delete was driven on."""
     await stage.end()
     rid = await stage.layer_row("l2")
-    other = await stage.allocation(stage.a, V_VLAN)
-    await stage.layer_row("l2", port=P3, vlan_assignment_id=other)
+    v = await stage.allocation(stage.a, V_VLAN)
+    held = await stage.allocation(stage.a, 302)
+    await stage.layer_row("l2", port=P3, vlan_assignment_id=held)
     async with stage.sessions() as s:
         va = await s.get(wiring_settle.VlanAssignment, stage.n1)
         va.created_switch_ids = [stage.s2]
         await s.commit()
-    resp = await stage.settle("l2", rid, checked_vlan_ids=[V_VLAN])
+    resp = await stage.settle("l2", rid)
     assert resp.json()["allocations"] == [
         {"id": str(stage.n1), "vlan_id": VLAN, "released": True, "defined_on": [stage.s1]},
-        {"id": str(other), "vlan_id": V_VLAN, "released": False, "defined_on": [stage.s1]},
+        {"id": str(v), "vlan_id": V_VLAN, "released": True, "defined_on": []},
     ]
-
-
-# --- a number a port may be in with no row naming it ---
-
-
-async def _asked_for(stage, rid, *vlans) -> None:
-    """The settle is refused naming `vlans`, with nothing written."""
-    before = await _columns(stage, "l2", rid)
-    for sent in ([], vlans[:-1], [4000]):
-        resp = await stage.settle("l2", rid, checked_vlan_ids=list(sent))
-        assert resp.status_code == 409, resp.text
-        detail = resp.json()["detail"]
-        assert detail["error"] == "vlan_numbers_not_checked"
-        assert detail["message"] == (
-            "Check on the switches that no port of this reservation is in these VLANs, then "
-            "send the numbers in checked_vlan_ids"
-        )
-        assert detail["vlan_ids"] == sorted(set(vlans) - set(sent))
-        assert await _columns(stage, "l2", rid) == before and stage.driven == []
-
-
-async def test_a_number_no_row_names_is_released_only_once_confirmed(stage):
-    """Another row of the reservation is settled: V, which a join may have landed on with no
-    record, is not among the row's own, and the status answer does not show it."""
-    await stage.end()
-    v = await stage.allocation(stage.a, V_VLAN)
-    rid = await stage.layer_row("l2")
-    await _asked_for(stage, rid, V_VLAN)
-    assert await stage.va_status(v) == "ACTIVE"
-    resp = await stage.settle("l2", rid, checked_vlan_ids=[V_VLAN])
-    assert [(a["vlan_id"], a["released"]) for a in resp.json()["allocations"]] == [
-        (VLAN, True),
-        (V_VLAN, True),
-    ]
+    assert await stage.va_status(held) == "ACTIVE"
 
 
 @pytest.mark.parametrize("names", ["none", "released"])
-async def test_a_join_that_may_have_landed_elsewhere_asks_for_every_number(stage, names):
-    """The join's row names no ACTIVE allocation, so its port may be in N1, which another
-    row names, or in V, which none does."""
+async def test_a_settled_join_that_holds_no_number_frees_none_another_row_names(stage, names):
+    """The join's row names no ACTIVE allocation, so nothing of its own is released; N1 is
+    kept by the row that names it."""
     await stage.end()
-    await stage.allocation(stage.a, V_VLAN)
     await stage.layer_row("l2")
     own = NIL if names == "none" else await stage.allocation(stage.a, 302, "RELEASED")
     join = await stage.layer_row("l2", port=P3, intended="ACTIVE", vlan_assignment_id=own)
-    await _asked_for(stage, join, VLAN, V_VLAN)
-    resp = await stage.settle("l2", join, checked_vlan_ids=[VLAN, V_VLAN])
-    assert resp.status_code == 200
-    assert await stage.n1_status() == "ACTIVE", "a FAILED row still names N1"
+    resp = await stage.settle("l2", join)
+    assert (resp.status_code, resp.json()["outcome"]) == (200, "settled")
+    assert await stage.n1_status() == "ACTIVE" and stage.driven == []
 
 
-@pytest.mark.parametrize("settled", ["the_join", "another_row"])
-async def test_a_join_that_landed_with_no_record_is_named_before_its_number_is_freed(settled):
+async def test_a_pending_join_that_names_no_number_keeps_none(stage):
+    """Beside the row that is settled: N1 is the settled row's alone."""
+    await stage.end()
+    rid = await stage.layer_row("l2")
+    await stage.layer_row("l2", port=P3, intended="ACTIVE", vlan_assignment_id=NIL)
+    assert (await stage.settle("l2", rid)).status_code == 200
+    await stage.check(held=False)
+
+
+async def test_a_join_whose_record_raised_keeps_its_number_until_its_own_row_is_settled():
     """The real retry pass: P1's add landed on V, its record raised as the reservation was
-    ending, and its row names no allocation (WIRE-RETRY-26). Once the claim has run out, a
-    settle of either row of the reservation names V before anything is written."""
+    ending, and its row names V since before the add (WIRE-L2-9). The settle of another row
+    leaves V, and the settle of the join's own row releases it."""
     async with test_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     raised = RaisedApplyStage(TestSessionLocal)
@@ -580,65 +526,16 @@ async def test_a_join_that_landed_with_no_record_is_named_before_its_number_is_f
 
     stage = SettleStage(TestSessionLocal, V_VLAN)
     stage.a, stage.s1, stage.s2, stage.fabric = raised.a, raised.s1, raised.s2, raised.fabric
-    rid = raised.raised if settled == "the_join" else other
-    resp = await stage.settle("l2", rid)
-    assert resp.status_code == 409 and landed_on in resp.json()["detail"]["vlan_ids"]
-    assert (await stage.read("l2", rid)).status == "FAILED"
-    assert await stage.va_status(raised.va_v) == "ACTIVE" and stage.driven == []
+    for rid, status in ((other, "ACTIVE"), (raised.raised, "RELEASED")):
+        resp = await stage.settle("l2", rid)
+        assert (resp.status_code, resp.json()["outcome"]) == (200, "settled"), resp.text
+        assert await stage.va_status(raised.va_v) == status
     async with test_engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
 
 
-async def test_the_row_s_own_number_is_asked_for_while_such_a_join_is_unsettled(stage):
-    await stage.end()
-    rid = await stage.layer_row("l2")
-    join = await stage.layer_row("l2", port=P3, intended="ACTIVE", vlan_assignment_id=NIL)
-    await _asked_for(stage, rid, VLAN)
-    await stage.settle("l2", join, checked_vlan_ids=[VLAN])
-    resp = await stage.settle("l2", rid)
-    assert resp.status_code == 200
-    await stage.check(held=False)
-
-
-async def test_a_join_on_its_own_active_number_asks_for_nothing_more(stage):
-    await stage.end()
-    rid = await stage.layer_row("l2")
-    await stage.layer_row("l2", port=P3, intended="ACTIVE")
-    assert (await stage.settle("l2", rid)).status_code == 200
-
-
-async def test_a_row_that_is_not_failed_asks_for_nothing(stage):
-    """Only a FAILED row is a pending join (WIRE-RETRY-29). No writer leaves this ACTIVE row:
-    it is written by hand to show that the row's status is read."""
-    await stage.end()
-    rid = await stage.layer_row("l2")
-    released = await stage.allocation(stage.a, 302, "RELEASED")
-    values = {"status": "ACTIVE", "intended": "ACTIVE", "vlan_assignment_id": released}
-    await stage.layer_row("l2", port=P3, **values)
-    assert (await stage.settle("l2", rid)).status_code == 200
-
-
-async def test_another_reservation_s_pending_join_asks_for_nothing(stage):
-    await stage.end()
-    rid = await stage.layer_row("l2")
-    await stage.layer_row("l2", stage.e, port=P3, intended="ACTIVE", vlan_assignment_id=NIL)
-    stage.foreign_before = await stage.foreign()
-    assert (await stage.settle("l2", rid)).status_code == 200
-
-
-@pytest.mark.parametrize("settled", ["the_owed_row", "another_row"])
-async def test_an_owed_row_on_a_released_allocation_asks_for_nothing(stage, settled):
-    """Only a pending join asks for a number (WIRE-RETRY-29)."""
-    await stage.end()
-    released = await stage.allocation(stage.a, 302, "RELEASED")
-    owed = await stage.layer_row("l2", port=P3, vlan_assignment_id=released)
-    other = await stage.layer_row("l2")
-    resp = await stage.settle("l2", owed if settled == "the_owed_row" else other)
-    assert resp.status_code == 200, resp.text
-
-
-async def test_a_number_that_lost_its_last_row_after_the_confirmation_is_kept(stage):
-    """The check after the settle releases only the numbers the settle was answered for."""
+async def test_a_number_that_lost_its_last_row_after_the_settle_is_released_too(stage):
+    """The check asks which numbers no row names after the row is written."""
     await stage.end()
     rid = await stage.layer_row("l2")
     v = await stage.allocation(stage.a, V_VLAN)
@@ -651,8 +548,8 @@ async def test_a_number_that_lost_its_last_row_after_the_confirmation_is_kept(st
 
     with patch.object(wiring_settle, "_write_settled", _and_the_other_row_goes):
         resp = await stage.settle("l2", rid)
-    assert [a["vlan_id"] for a in resp.json()["allocations"]] == [VLAN]
-    assert await stage.n1_status() == "RELEASED" and await stage.va_status(v) == "ACTIVE"
+    assert [a["vlan_id"] for a in resp.json()["allocations"]] == [VLAN, V_VLAN]
+    assert await stage.n1_status() == await stage.va_status(v) == "RELEASED"
 
 
 # --- the same call again ---
@@ -696,41 +593,37 @@ async def test_a_check_that_raises_leaves_the_row_settled_and_the_repeat_finishe
     await stage.check(held=False)
 
 
-async def test_a_live_claim_elsewhere_keeps_the_number_until_the_call_is_repeated(stage):
+async def test_a_started_join_keeps_the_number_until_its_own_row_ends(stage):
+    """Another pass is joining P3 to N1: the settle of P1's row leaves N1, and that of the
+    join's own row is refused until its claim has ended."""
     held = datetime.now(timezone.utc) + timedelta(hours=1)
     await stage.end()
     rid = await stage.layer_row("l2")
-    join = await stage.layer_row(
-        "l2", port=P3, intended="ACTIVE", vlan_assignment_id=NIL, claimed_until=held
-    )
-    resp = await stage.settle("l2", rid, checked_vlan_ids=[VLAN])
+    join = await stage.layer_row("l2", port=P3, intended="ACTIVE", claimed_until=held)
+    resp = await stage.settle("l2", rid)
     assert [a["released"] for a in resp.json()["allocations"]] == [False]
     assert await stage.n1_status() == "ACTIVE" and stage.driven == []
-    refused = await stage.settle("l2", join, checked_vlan_ids=[VLAN])
-    assert refused.json()["detail"] == CLAIMED
+    assert (await stage.settle("l2", join)).json()["detail"] == CLAIMED
     await stage.write("l2", join, claimed_until=OLD)
-    assert (await _repeat(stage, rid)).status_code == 409, "the join's port may be in it"
-    assert await stage.n1_status() == "ACTIVE"
-    await _repeat(stage, rid, checked_vlan_ids=[VLAN])
+    assert (await stage.settle("l2", join)).status_code == 200
     assert await stage.n1_status() == "RELEASED"
 
 
-async def test_a_claim_taken_after_the_check_read_its_candidates_keeps_the_number(stage):
-    """A pending join comes under a live claim between the read of the orphans and the
-    release: the release itself judges the reservation's joins again."""
+async def test_a_row_put_on_the_number_after_the_check_read_its_candidates_keeps_it(stage):
+    """Between the read of the orphans and the release: the release itself judges again."""
     await stage.end()
     rid = await stage.layer_row("l2")
-    join = await stage.layer_row("l2", port=P3, intended="ACTIVE", vlan_assignment_id=NIL)
+    other = await stage.layer_row("l2", port=P3, vlan_assignment_id=NIL)
     real = nats_consumer._release_orphaned_allocations
     read = []
 
-    async def _claimed_first(candidates, *args, **kwargs):
+    async def _named_first(candidates, *args, **kwargs):
         read.extend(candidates)
-        await stage.write("l2", join, claimed_until=FAR)
+        await stage.write("l2", other, vlan_assignment_id=stage.n1)
         await real(candidates, *args, **kwargs)
 
-    with patch.object(nats_consumer, "_release_orphaned_allocations", _claimed_first):
-        resp = await stage.settle("l2", rid, checked_vlan_ids=[VLAN])
+    with patch.object(nats_consumer, "_release_orphaned_allocations", _named_first):
+        resp = await stage.settle("l2", rid)
     assert read == [stage.n1]
     assert [a["released"] for a in resp.json()["allocations"]] == [False]
     assert await stage.n1_status() == "ACTIVE" and stage.driven == []

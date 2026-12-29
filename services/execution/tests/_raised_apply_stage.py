@@ -7,25 +7,25 @@ Six FAILED L2 rows, oldest first, so A is applied first:
 
 - A: a pending join of (S1, P1), the one whose record raises, and one of (S1, P2), both on
   A's allocation V, and a row that owes the removal of (S2, P5) from A's allocation in S2's
-  component, which D's ACTIVE membership of that port supersedes;
+  component, which D's ACTIVE membership of that port in the same number supersedes;
 - B: a row that owes the removal of (S1, P3), and a pending join of (S2, P4) that names no
   allocation;
 - C: a row that owes the removal of (S1, P5), which D's ACTIVE membership supersedes.
 
 `raising(fault)` makes the join's record raise in one of two ways:
 
-- `lost_rounds`: a second writer, on its own session, moves the row between V and A's other
-  allocation X after each round's read, so the record loses its three rounds and raises the
-  real LiveRowWriteRefused;
+- `lost_rounds`: a second writer, on its own session, moves the row from V to A's other
+  allocation X after each round's read, and back before the next, so the record loses its
+  three rounds and raises the real LiveRowWriteRefused;
 - `undo_error`: a second writer releases V once the add has landed, so the join loses its
   allocation and is undone, and the first read of the undo raises a database error.
 
 `seed_landed_join(names)` turns A's two joins into ones whose own allocation is unusable
-(RELEASED, or none), so the pass drives them on V, and adds a row of A that owes (S1, P5) on V,
-which D's membership supersedes. `unrecorded_join()` then makes the first statement of the
-join's record raise a database error: the add has landed and no row names V.
+(RELEASED, or none), so the pass drives them on V, and adds a row of A that owes (S1, P5) on V.
+`unrecorded_join()` then makes the first statement of the join's record raise a database
+error: the add has landed, and the row it was started on names V (WIRE-L2-9).
 `seed_second_raising_reservation` and `seed_second_component` add another such join, of B or
-of A, in S2's component, beside a superseded row on the allocation it is driven on.
+of A, in S2's component, beside a row that owes a removal on the allocation it is driven on.
 """
 
 import uuid
@@ -35,6 +35,7 @@ from unittest.mock import patch
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services import l2_membership_service, vlan_service
+from app.services.l2_join_start import JOIN_STARTED
 from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL
 from sqlalchemy import update
 from sqlalchemy.exc import OperationalError
@@ -43,7 +44,6 @@ from tests._held_allocation_stage import P1, P2, P3
 from tests._refused_join_stage import (
     B_VLAN,
     C_VLAN,
-    D_VLAN,
     NIL,
     OLD,
     P4,
@@ -53,7 +53,7 @@ from tests._refused_join_stage import (
     RefusedJoinStage,
 )
 
-V_VLAN, X_VLAN, A2_VLAN, D2_VLAN, B2_VLAN = 300, 301, 302, 303, 304
+V_VLAN, X_VLAN, A2_VLAN, B2_VLAN = 300, 301, 302, 304
 # Text of the database error, which must reach no log line of the tick.
 DB_TEXT = "UPDATE secret_table password=hunter2"
 FAULTS = {"lost_rounds": "LiveRowWriteRefused", "undo_error": "OperationalError"}
@@ -67,8 +67,8 @@ class RaisedApplyStage(RefusedJoinStage):
         self.va_a2 = await self.allocation(self.a, A2_VLAN, self.s2)
         self.va_b = await self.allocation(self.b, B_VLAN, self.s1)
         self.va_c = await self.allocation(self.c, C_VLAN, self.s1)
-        self.va_d = await self.allocation(self.d, D_VLAN, self.s1)
-        self.va_d2 = await self.allocation(self.d, D2_VLAN, self.s2)
+        self.va_d = await self.allocation(self.d, C_VLAN, self.s1, fabric=uuid.uuid4())
+        self.va_d2 = await self.allocation(self.d, A2_VLAN, self.s2, fabric=uuid.uuid4())
         self.raised = await self.failed_row(self.a, self.s1, P1, "ACTIVE", self.va_v)
         self.a_next = await self.failed_row(self.a, self.s1, P2, "ACTIVE", self.va_v, age=1)
         self.a_owed = await self.failed_row(self.a, self.s2, P5, "RELEASED", self.va_a2, age=2)
@@ -77,8 +77,8 @@ class RaisedApplyStage(RefusedJoinStage):
         self.c_owed = await self.failed_row(self.c, self.s1, P5, "RELEASED", self.va_c, age=5)
         self.d_row = await self.failed_row(self.d, self.s1, P5, "ACTIVE", self.va_d, **held)
         self.d_row2 = await self.failed_row(self.d, self.s2, P5, "ACTIVE", self.va_d2, **held)
-        # The second writer's commits on the row that raises.
-        self.moves: list[uuid.UUID] = []
+        # The second writer's moves of the row that raises.
+        self.moves = 0
 
     @property
     def wired(self) -> tuple:
@@ -93,18 +93,24 @@ class RaisedApplyStage(RefusedJoinStage):
     def _lost_rounds(self):
         real = l2_membership_service._find_reusable_failed
 
+        async def _move(to) -> None:
+            async with self.sessions() as writer:
+                await writer.execute(
+                    update(L2PortAssignment)
+                    .where(L2PortAssignment.id == self.raised)
+                    .values(vlan_assignment_id=to)
+                )
+                await writer.commit()
+
         async def _read_then_moved(db, res, switch, port, **kwargs):
+            raised = (str(res), str(switch), port) == (self.a, self.s1, P1)
+            if raised and self.moves:
+                await _move(self.va_v)
             found = await real(db, res, switch, port, **kwargs)
-            if found[0] is not None and found[0].id == self.raised:
-                to = self.va_x if len(self.moves) % 2 == 0 else self.va_v
-                async with self.sessions() as writer:
-                    await writer.execute(
-                        update(L2PortAssignment)
-                        .where(L2PortAssignment.id == self.raised)
-                        .values(vlan_assignment_id=to)
-                    )
-                    await writer.commit()
-                self.moves.append(to)
+            if raised:
+                assert found[0].id == self.raised
+                await _move(self.va_x)
+                self.moves += 1
             return found
 
         with patch.object(l2_membership_service, "_find_reusable_failed", new=_read_then_moved):
@@ -154,7 +160,7 @@ class RaisedApplyStage(RefusedJoinStage):
         self.v_owed = await self.failed_row(self.a, self.s1, P5, "RELEASED", self.va_v, age=6)
 
     async def seed_second_raising_reservation(self) -> None:
-        """B's join of (S2, P4) is driven on `va_b2`, which a superseded row of B is on."""
+        """B's join of (S2, P4) is driven on `va_b2`, which a row of B owes a removal from."""
         self.va_b2 = await self.allocation(self.b, B2_VLAN, self.s2)
         self.b2_owed = await self.failed_row(self.b, self.s2, P5, "RELEASED", self.va_b2, age=7)
 
@@ -196,29 +202,30 @@ class RaisedApplyStage(RefusedJoinStage):
             yield
 
     async def check_the_landed_join_keeps_its_number(self) -> None:
-        """P1's add landed on V with no row naming V: V is ACTIVE and its VLAN is not
-        deleted, while the allocation of A's other superseded row is released."""
+        """P1's add landed on V and could not be recorded: its row names V, so V is ACTIVE and
+        its VLAN is not deleted, while the allocation of A's superseded row is released."""
         assert ("add_to_vlan", P1, V_VLAN) in self.drives
         assert ("remove_from_vlan", P1, V_VLAN) not in self.drives
-        assert (await self.get(self.raised)).vlan_assignment_id != self.va_v
+        row = await self.get(self.raised)
+        assert (row.status, row.vlan_assignment_id) == ("FAILED", self.va_v)
         assert (await self.get(self.v_owed)).status == "RELEASED"
         assert await self.va_status(self.va_v) == "ACTIVE"
         assert ("delete_vlan", None, V_VLAN) not in self.drives
         assert (await self.get(self.a_owed)).status == "RELEASED"
         assert await self.va_status(self.va_a2) == "RELEASED"
-        assert ("delete_vlan", None, A2_VLAN) in self.drives
 
     async def check_the_row_that_raised(self, fault: str) -> None:
-        """Lost rounds write nothing of the pass: attempts and reason as loaded, and the
-        drive claim stays. A raised undo leaves the owed removal its own record wrote."""
+        """Lost rounds leave the row as the join's start wrote it, its attempts as loaded and
+        its drive claim live, where the second writer moved it. A raised undo leaves the owed
+        removal its own record wrote."""
         status, intended, attempts, reason, claimed_until, va = await self.written(self.raised)
         if fault == "lost_rounds":
-            assert self.moves == [self.va_x, self.va_v, self.va_x]
+            assert self.moves == 3
             assert (status, intended, attempts, reason, va) == (
                 "FAILED",
                 "ACTIVE",
                 SEEDED_ATTEMPTS,
-                SEEDED_REASON,
+                JOIN_STARTED,
                 self.va_x,
             )
             assert claimed_until is not None

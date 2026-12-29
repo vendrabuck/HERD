@@ -46,9 +46,9 @@ export const RESERVATION_STATUSES_AT_REST: Readonly<Record<string, "final" | "st
 };
 
 /**
- * The wiring-ledger row statuses at rest. A row exists only once a switch has
- * answered, so ACTIVE, RELEASED, and FAILED are each a recorded outcome. FAILED
- * is counted at rest by decision: the background retry reattempts it once a
+ * The wiring-ledger row statuses at rest. ACTIVE, RELEASED, and FAILED are each a
+ * recorded outcome, but for a FAILED row that is `in_progress`: a VLAN join whose
+ * switch has not answered yet (`wiringRowsInFlight`). FAILED is counted at rest by decision: the background retry reattempts it once a
  * minute up to an attempt limit the browser cannot see, and the Wiring tab's
  * Retry refreshes the list itself.
  */
@@ -162,9 +162,11 @@ export function wiringApplyPending(
   return latestForkVersion > (wiring.last_applied_fork_version ?? 0);
 }
 
-/** Whether a wiring row has a status outside `WIRING_ROW_STATUSES_AT_REST`. */
+/** Whether a wiring row is `in_progress` or has a status outside `WIRING_ROW_STATUSES_AT_REST`. */
 export function wiringRowsInFlight(wiring: Pick<WiringStatusResponse, "connections">): boolean {
-  return wiring.connections.some((row) => !WIRING_ROW_STATUSES_AT_REST.has(row.status));
+  return wiring.connections.some(
+    (row) => row.in_progress === true || !WIRING_ROW_STATUSES_AT_REST.has(row.status),
+  );
 }
 
 /**

@@ -18,7 +18,6 @@ from app.services.l1_assignment_service import freeze_reservation_wiring, stamp_
 from app.services.l2_membership_service import (
     FROZEN_JOIN_PENDING_REMOVAL,
     STALE_JOIN_SUPERSEDED_PENDING_REMOVAL,
-    count_active_memberships_for_vlan,
     is_membership_active,
     membership_needs_remove,
     record_l2_failed,
@@ -219,38 +218,30 @@ async def test_membership_needs_remove_false_when_absent(db):
 # --- supersede_l2_release_if_reclaimed ---
 
 
-async def test_supersede_when_other_reservation_active_on_same_port(db):
-    va1, va2 = uuid.uuid4(), uuid.uuid4()
-    res1, res2 = uuid.uuid4(), uuid.uuid4()
+async def test_a_holder_in_another_number_does_not_settle_an_owed_removal(db):
+    """WIRE-LEDGER-16: only a live membership in the row's own number settles it. The port of
+    an owed removal from 100, joined since by another reservation in 200, is still to be
+    removed from 100."""
     sw = uuid.uuid4()
-    # res2 now holds the port ACTIVE (a re-wire reclaimed it).
-    await _join(db, res2, va2, sw, "eth1")
-    stale = await record_l2_failed(db, res1, va1, sw, "eth1", 1, "boom", intended="RELEASED")
-    superseded = await supersede_l2_release_if_reclaimed(db, stale)
-    assert superseded is True
-    await db.refresh(stale)
-    assert stale.status == "RELEASED"
+    held = {}
+    for number in (100, 200):
+        va = VlanAssignment(
+            reservation_id=uuid.uuid4(), fabric_id=uuid.uuid4(), vlan_id=number, status="ACTIVE"
+        )
+        db.add(va)
+        await db.commit()
+        held[number] = (va.reservation_id, va.id)
+    await _join(db, *held[200], sw, "eth1")
+    owed = await record_l2_failed(db, *held[100], sw, "eth1", 1, "boom", intended="RELEASED")
+    assert await supersede_l2_release_if_reclaimed(db, owed) is False
+    await db.refresh(owed)
+    assert (owed.status, owed.intended) == ("FAILED", "RELEASED")
 
 
 async def test_supersede_false_when_no_other_reservation(db):
     res, va, sw = _ids()
     stale = await record_l2_failed(db, res, va, sw, "eth1", 1, "boom", intended="RELEASED")
     assert await supersede_l2_release_if_reclaimed(db, stale) is False
-
-
-# --- count_active_memberships_for_vlan (allocation coupling) ---
-
-
-async def test_count_active_memberships_tracks_allocation_lifecycle(db):
-    res, va, sw = _ids()
-    assert await count_active_memberships_for_vlan(db, va) == 0
-    await _join(db, res, va, sw, "eth1")
-    await _join(db, res, va, sw, "eth2")
-    assert await count_active_memberships_for_vlan(db, va) == 2
-    await release_l2_membership(db, res, sw, "eth1")
-    assert await count_active_memberships_for_vlan(db, va) == 1
-    await release_l2_membership(db, res, sw, "eth2")
-    assert await count_active_memberships_for_vlan(db, va) == 0
 
 
 # --- compute_backfill_l2_memberships ---

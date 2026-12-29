@@ -90,12 +90,16 @@ class HeldStage:
     async def seed_row(self, port, *, switch=None, status="ACTIVE", intended="ACTIVE", **values):
         async with self.sessions() as s:
             row = L2PortAssignment(
-                reservation_id=uuid.UUID(self.a),
                 switch_device_id=uuid.UUID(switch or self.s1),
                 port=port,
                 status=status,
                 intended=intended,
-                **{"vlan_assignment_id": self.n1, "attempts": 0, **values},
+                **{
+                    "reservation_id": uuid.UUID(self.a),
+                    "vlan_assignment_id": self.n1,
+                    "attempts": 0,
+                    **values,
+                },
             )
             s.add(row)
             await s.commit()

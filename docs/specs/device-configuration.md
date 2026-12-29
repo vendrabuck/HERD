@@ -328,7 +328,7 @@ Execution routes:
 | GET | `/runs` | admin; a user, with the `reservation_id` of a reservation they own (runs on devices they may see) | 200 | CFG-RUN-1 to CFG-RUN-3, CFG-RUN-9, CFG-RUN-10 |
 | GET | `/runs/{id}` | admin | 200 | CFG-RUN-4, CFG-RUN-9, CFG-RUN-10 |
 | GET | `/runs/{id}/commands` | admin; a user who owns the run's reservation and may see the run's device | 200 | CFG-TX-5 |
-| POST | `/runs/{id}/retry` | admin | 200 | CFG-RUN-5 to CFG-RUN-7, CFG-RUN-9 to CFG-RUN-11, CFG-EXEC-19 to CFG-EXEC-22 |
+| POST | `/runs/{id}/retry` | admin | 200 | CFG-RUN-5 to CFG-RUN-7, CFG-RUN-9 to CFG-RUN-11, CFG-RUN-13, CFG-EXEC-19 to CFG-EXEC-22 |
 
 `GET /runs` takes `device_id`, `reservation_id`, `status`, `created_after`,
 `created_before`, `initiator` and `exclude_initiator` (each repeatable), `skip`
@@ -2149,6 +2149,17 @@ reservation can list the runs tagged with it.
   Enforced in: `services/execution/app/routers/executions.py` (`get_run_outcome_internal`, `internal_execute`); `services/execution/app/schemas/execution.py` (`InternalExecuteRequest`, `RunOutcomeResponse`) \
   Pinned by: `services/execution/tests/test_configure_lease.py` (`test_a_run_is_written_and_found_under_the_id_its_sender_chose`, `test_the_outcome_read_needs_the_internal_token`, `test_a_manual_execute_names_no_run_id`)
 
+- **CFG-RUN-13.** A retry of an `add_to_vlan` run whose user is the wiring system user (the
+  nil UUID, a retry of such a run included) is refused with 409 `A port's VLAN join made by a
+  reservation's wiring cannot be retried as a run; use Retry failed on the reservation's
+  Wiring tab instead`, after the status check of CFG-RUN-5 and before any other check, run
+  row, or driver call: wiring joins a port only for a membership row committed first
+  (`provisioning-and-wiring.md`, WIRE-L2-9), and a run retry writes none. A retry of a wiring
+  `remove_from_vlan`, of any other wiring action, and of an `add_to_vlan` a person ran
+  through `POST /execute` is as before. \
+  Enforced in: `services/execution/app/routers/executions.py` (`retry_run`, `RETRY_WIRING_JOIN_DETAIL`) \
+  Pinned by: `services/execution/tests/test_protected_port_manual.py` (`test_a_retry_of_a_wiring_join_is_refused_409`, `test_every_other_vlan_run_is_retried_as_before`); `tests/integration/test_l2_reconcile.py` (`test_l2_failed_add_surfaces_and_manual_retry_recovers`)
+
 **Out of scope.** The wiring status and wiring retry routes, which are not run history
 (`provisioning-and-wiring.md`).
 
@@ -3158,6 +3169,7 @@ status.
 | 409 | `Could not allocate a config version number under concurrent writes; retry the request` | a create or restore that collided five times | CFG-VER-5 |
 | 409 | `Source job is not a dry-run; nothing to promote`, `Source dry-run is '<status>'; only successful dry-runs can be promoted` | a confirm of the wrong kind of job | CFG-JOB-11 |
 | 409 | `This run does not record whether it was a dry run, so it cannot be retried; start a new run instead` | a retry of a run written before runs recorded `dry_run` | CFG-RUN-6 |
+| 409 | `A port's VLAN join made by a reservation's wiring cannot be retried as a run; use Retry failed on the reservation's Wiring tab instead` | a retry of a wiring `add_to_vlan` run | CFG-RUN-13 |
 | 409 | `This run stores its configuration masked and names no config version to read it back from, so it cannot be retried; start a new run instead` | a retry of a masked run with no `config_version_id` | CFG-RUN-7 |
 | 409 | `The configuration this run pushed could not be read back from its config version, so it cannot be retried; start a new run instead` | a retry whose config version is unknown, refused by inventory (CFG-VER-3), or no longer matches | CFG-RUN-7 |
 | 422 | `Device has no driver-defined connection_type; cannot validate config` | a version for a device without a driver connection type | CFG-VER-2 |

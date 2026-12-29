@@ -1848,7 +1848,7 @@ POST /api/execution/runs/{run_id}/retry
 Authorization: Bearer <admin-token>
 ```
 
-Only runs with status FAILED or TIMEOUT can be retried. A retry repeats the original run's mode: a dry run is retried as a dry run. A run that does not record whether it was a dry run (one created before that record existed) is refused with 409. A run stores its keyword arguments masked; when masking changed them, the retry reads the configuration back from the run's config version with the admin's token and refuses with 409 when the run names none or the version no longer matches (503 when inventory cannot answer).
+Only runs with status FAILED or TIMEOUT can be retried. A retry repeats the original run's mode: a dry run is retried as a dry run. A run that does not record whether it was a dry run (one created before that record existed) is refused with 409. A run stores its keyword arguments masked; when masking changed them, the retry reads the configuration back from the run's config version with the admin's token and refuses with 409 when the run names none or the version no longer matches (503 when inventory cannot answer). An `add_to_vlan` run of a reservation's wiring is refused with 409: **Retry failed** on the reservation's Wiring tab retries that join.
 
 ### Re-drive pinned release wiring rows
 
@@ -1868,12 +1868,11 @@ Content-Type: application/json
 
 {
   "reason": "port 0/0/1 is out of VLAN 300, checked on the console",
-  "settle_token": "<the row's settle_token from GET /api/reservations/{id}/wiring-status>",
-  "checked_vlan_ids": []
+  "settle_token": "<the row's settle_token from GET /api/reservations/{id}/wiring-status>"
 }
 ```
 
-For a reservation that has ended, marks one FAILED row (`layer` is `l1`, `l2`, or `l3`) RELEASED with the reason and the admin's user id, which the reservation's owner can read (issues #2177 and #2191). HERD drives no removal for the row: check the switch first. On L2 the VLAN allocation is then released when no other row names it. Answers 200 with `outcome` `settled`, or `already_settled` for a row this call settled before, on which it only runs the allocation check again; 404 for a row that is not the reservation's on that layer; 409 when the reservation has not ended, the row is ACTIVE, was RELEASED by anything else, is being driven, or changed since it was read, or when a VLAN number must be confirmed in `checked_vlan_ids` first (`vlan_numbers_not_checked`, with the numbers); 401 without a token and 403 for a user. The steps are in [OPERATIONS.md](OPERATIONS.md), "Settling a wiring row by hand".
+For a reservation that has ended, marks one FAILED row (`layer` is `l1`, `l2`, or `l3`) RELEASED with the reason and the admin's user id, which the reservation's owner can read (issues #2177 and #2191). HERD drives no removal for the row: check the switch first. On L2 every VLAN allocation of the reservation that no row names is then released, the row's own included. Answers 200 with `outcome` `settled`, or `already_settled` for a row this call settled before, on which it only runs the allocation check again; 404 for a row that is not the reservation's on that layer; 409 when the reservation has not ended, or the row is ACTIVE, was RELEASED by anything else, is being driven, or changed since it was read; 401 without a token and 403 for a user. The steps are in [OPERATIONS.md](OPERATIONS.md), "Settling a wiring row by hand".
 
 ### Trigger device status check (internal)
 

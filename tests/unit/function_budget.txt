@@ -70,15 +70,15 @@ services/execution/app/services/l2_membership_service.py::_record_l2_failed_for_
 
 services/execution/app/services/l2_membership_service.py::_record_l2_membership_active_once 323 46 bf31678b
 
-services/execution/app/services/l2_membership_service.py::record_l2_failed 154 40 898b9ee7
+services/execution/app/services/l2_membership_service.py::record_l2_failed 149 39 9f62fa9a
 
-services/execution/app/services/nats_consumer.py::_apply_l2_memberships 348 71 48f8de5b
+services/execution/app/services/nats_consumer.py::_apply_l2_memberships 330 67 50e70cea
 
 services/execution/app/services/nats_consumer.py::_apply_l3_adjacency 339 72 f3808608
 
 services/execution/app/services/nats_consumer.py::_apply_one_port_action 103 9 739303c6
 
-services/execution/app/services/nats_consumer.py::_apply_one_vlan_action 139 13 71a056df
+services/execution/app/services/nats_consumer.py::_apply_one_vlan_action 111 11 b43bebed
 
 services/execution/app/services/nats_consumer.py::_apply_wiring_changed 112 20 4924f3eb
 
@@ -90,17 +90,17 @@ services/execution/app/services/nats_consumer.py::_reconcile_l2_memberships 153 
 
 services/execution/app/services/nats_consumer.py::_reconcile_l3_adjacency 157 36 e19de2b9
 
-services/execution/app/services/nats_consumer.py::_release_orphaned_allocations 151 25 1f3985d3
+services/execution/app/services/nats_consumer.py::_release_orphaned_allocations 105 21 beca6530
 
 services/execution/app/services/nats_consumer.py::_teardown_attempt 148 18 cbdf809a
 
-services/execution/app/services/nats_consumer.py::_teardown_ledger_rows 229 69 8c6e3741
+services/execution/app/services/nats_consumer.py::_teardown_ledger_rows 200 63 08fa4093
 
 services/execution/app/services/package_validator.py::_credential_literal_errors 34 24 a1d11c68
 
 services/execution/app/services/route_service.py::_record_route_active_once 118 16 69aaf778
 
-services/execution/app/services/wiring_retry_service.py::_reattempt_l2_rows 231 64 a388ebfa
+services/execution/app/services/wiring_retry_service.py::_reattempt_l2_rows 230 64 91207c8a
 
 services/execution/app/services/wiring_retry_service.py::_reattempt_l3_rows 174 35 2365b839
 

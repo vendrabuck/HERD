@@ -195,7 +195,6 @@ async def test_two_passes_at_once_record_the_refusal_once_and_drive_nothing_twic
             ("add_to_vlan", "0/0/4", b_join),
             ("delete_vlan", None, 200),
             ("delete_vlan", None, B_VLAN),
-            ("delete_vlan", None, C_VLAN),
         ],
         key=str,
     )

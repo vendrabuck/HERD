@@ -11,15 +11,9 @@ terminal teardown, and, on a frozen reservation, each retry pass's apply now end
 the reservation.
 
 The release condition, per allocation A of reservation R
-(`vlan_service.held_by_a_failed_membership` false):
-  - no ACTIVE membership references A;
-  - no FAILED membership of R, of either direction, names A (a build's add may have
-    landed on its number; a release's removal from it is pending);
-  - R is frozen, or R has no FAILED membership that is intended ACTIVE or owes the
-    removal of a lost join's add (JOIN_UNDO_PENDING_REMOVAL, issue #1413);
-  - no FAILED intended-ACTIVE membership of R holds a live drive claim (a retry pass
-    that claimed it before the freeze may still land its join; the teardown leaves
-    such a row alone, WIRE-TEARDOWN-6).
+(`vlan_service.named_by_an_unreleased_membership` false): no membership row that is not
+RELEASED names A. Every add is driven only after such a row is committed (WIRE-L2-9), so a
+row on another allocation, on none, or under a claim says nothing about A.
 
 What this file pins:
   - the issue's two-switch raise-then-redeliver interleaving, for the reconcile and
@@ -32,8 +26,8 @@ What this file pins:
     rows seeded (frozen, with a FAILED join, an orphaned ACTIVE allocation) and
     asserted untouched;
   - the guard inside the release's own UPDATE (a failed join committed after the
-    candidate read keeps the allocation), the held-claim hold on a frozen reservation
-    and what a held build's ending releases afterwards (review finding 3), the
+    candidate read keeps the allocation), a join started before the freeze and what its
+    ending releases afterwards (review finding 3), the
     no-delta order (review finding 5), that a retry pass on a live reservation does not
     run the check, and fail-closed reads;
   - the functional path: `process_reservation_message` with a real wiring_changed
@@ -505,13 +499,11 @@ async def test_the_check_releases_exactly_when_the_condition_holds(
     path, frozen, failed, member, caplog
 ):
     """At each site, allocation A of R (ACTIVE, defined on S1, VLAN SEEDED_VLAN) is
-    released by the check iff no ACTIVE membership references it and
-    held_by_a_failed_membership is false: no FAILED row of R names A (`real`, a FAILED
-    join on A; `release_row`, a FAILED removal from A), and either R is frozen or R has
-    no FAILED membership that is intended ACTIVE or owes a lost join's removal (`nil`,
-    a FAILED join on the nil allocation; `other_real`, one on another allocation of R;
-    `owed_row`, a row of R owing the removal of a lost join's add from a RELEASED
-    allocation, JOIN_UNDO_PENDING_REMOVAL; each holds A only while R is not frozen).
+    released by the check iff no unreleased membership names it: not its member, not a
+    FAILED join on A (`real`), not a FAILED removal from A (`release_row`). A FAILED join on
+    the nil allocation (`nil`) or on another allocation of R (`other_real`), and a row owing
+    the removal of a lost join's add from a RELEASED allocation (`owed_row`,
+    JOIN_UNDO_PENDING_REMOVAL), do not name A and do not hold it, frozen or not.
     The FAILED row, A's member, and the freeze are written just before the check runs
     (module docstring). Another reservation's rows never change, and the
     per-pass check of the site's own work still runs (the delta's new allocation keeps
@@ -583,9 +575,7 @@ async def test_the_check_releases_exactly_when_the_condition_holds(
             await _wiring_changed(up, 1)
 
     assert seen == [RES_ID], "the site runs the reservation-wide check once"
-    expect_released = not member and (
-        failed == "absent" or (frozen and failed in ("nil", "other_real", "owed_row"))
-    )
+    expect_released = not member and failed not in ("real", "release_row")
     rows = await _allocations()
     assert rows[target].status == ("RELEASED" if expect_released else "ACTIVE")
     assert ((None, SEEDED_VLAN) in up.actions("delete_vlan")) is expect_released
@@ -605,10 +595,9 @@ async def test_the_check_releases_exactly_when_the_condition_holds(
 
 
 async def test_a_failed_join_committed_after_the_candidate_read_keeps_the_allocation(caplog):
-    """The candidate read finds A orphaned and R with no failed join. A join of R then
-    fails and commits before the release's UPDATE: the guard in that UPDATE sees it,
-    the release loses like any lost race (one INFO line, no delete_vlan) and A stays
-    ACTIVE with its definition."""
+    """The candidate read finds A orphaned. A join of R on A then fails and commits before
+    the release's UPDATE: the guard in that UPDATE sees it, one INFO line says which row
+    keeps A, there is no delete_vlan, and A stays ACTIVE with its definition."""
     import logging
 
     from app.services import vlan_service
@@ -617,10 +606,10 @@ async def test_a_failed_join_committed_after_the_candidate_read_keeps_the_alloca
     real = vlan_service.release_allocation_if_orphaned
     outcomes = []
 
-    async def _join_fails_first(db, allocation_id, **kwargs):
-        await _add_membership(RES, NIL, S2, "0/0/9", status="FAILED")
-        won = await real(db, allocation_id, **kwargs)
-        outcomes.append((won, kwargs))
+    async def _join_fails_first(db, allocation_id):
+        await _add_membership(RES, alloc, S2, "0/0/9", status="FAILED")
+        won = await real(db, allocation_id)
+        outcomes.append(won)
         return won
 
     up = _Upstreams()
@@ -639,76 +628,50 @@ async def test_a_failed_join_committed_after_the_candidate_read_keeps_the_alloca
             RES_ID, up.reader(), _db_session_factory()
         )
 
-    assert outcomes == [(False, {"reservation_wide": True})]
+    assert outcomes == [False]
     row = (await _allocations())[alloc]
     assert (row.status, row.defined_switch_ids) == ("ACTIVE", [S1])
     assert up.calls == []
-    assert [r for r in caplog.records if getattr(r, "action", None) == "vlan_release_lost_race"]
+    assert "vlan_release_held_for_failed_row" in [
+        getattr(r, "action", None) for r in caplog.records
+    ]
 
 
-@pytest.mark.parametrize(
-    ("names", "per_pass_releases"),
-    [("this_allocation", False), ("nil", True), ("another_allocation", True)],
-)
-async def test_the_per_pass_release_counts_only_the_failed_joins_that_name_the_allocation(
-    names, per_pass_releases
-):
-    """What the two checks share and where they differ (WIRE-VLAN-4), on a reservation
-    that is not frozen: a FAILED join that names the allocation holds it at both. One on
-    the nil allocation or on another allocation of R holds it at the reservation-wide
-    check alone (clause 1), so the per-pass compare-and-swap releases it."""
-    from app.services.vlan_service import release_allocation_if_orphaned
+@pytest.mark.parametrize("names", ["this_allocation", "nil", "another_allocation"])
+@pytest.mark.parametrize("claimed", [False, True], ids=["unclaimed", "claimed"])
+@pytest.mark.parametrize("frozen", [False, True], ids=["not_frozen", "frozen"])
+async def test_a_failed_join_holds_the_allocation_it_names_and_no_other(names, claimed, frozen):
+    """Both checks ask one question (WIRE-VLAN-4): the candidates of the reservation-wide one
+    and the release's own UPDATE agree in every state a failed join can be in."""
+    from app.services.vlan_service import (
+        release_allocation_if_orphaned,
+        reservation_orphaned_allocations,
+    )
 
     alloc = await _add_allocation(RES, SEEDED_VLAN, FABRIC_1, [S1])
     named = {"this_allocation": alloc, "nil": NIL}.get(names)
     if named is None:
         named = await _add_allocation(RES, SEEDED_VLAN + 5, uuid.uuid4(), [S1])
-    await _add_membership(RES, named, S1, "0/0/7", status="FAILED")
+    claim = datetime.now(timezone.utc) + timedelta(minutes=5) if claimed else None
+    await _add_membership(RES, named, S1, "0/0/7", status="FAILED", claimed_until=claim)
+    if frozen:
+        await _freeze()
+    held = names == "this_allocation"
     async with TestSessionLocal() as s:
-        assert await release_allocation_if_orphaned(s, alloc, reservation_wide=True) is False
+        assert await reservation_orphaned_allocations(s, RES) == ([] if held else [alloc])
     async with TestSessionLocal() as s:
-        assert await release_allocation_if_orphaned(s, alloc) is per_pass_releases
+        assert await release_allocation_if_orphaned(s, alloc) is not held
 
 
-@pytest.mark.parametrize("reservation_wide", [True, False])
-async def test_the_guarded_release_never_touches_an_allocation_with_an_active_member(
-    reservation_wide,
-):
+async def test_the_guarded_release_never_touches_an_allocation_with_an_active_member():
     from app.services.vlan_service import release_allocation_if_orphaned
 
     alloc = await _add_allocation(RES, SEEDED_VLAN, FABRIC_1, [S1])
     await _add_membership(RES, alloc, S1, "0/0/1")
     await _freeze()
     async with TestSessionLocal() as s:
-        assert (
-            await release_allocation_if_orphaned(s, alloc, reservation_wide=reservation_wide)
-            is False
-        )
+        assert await release_allocation_if_orphaned(s, alloc) is False
     assert (await _allocations())[alloc].status == "ACTIVE"
-
-
-@pytest.mark.parametrize("allocation", ["real", "nil"])
-async def test_a_live_claim_on_a_failed_join_keeps_allocations_of_a_frozen_reservation(
-    allocation,
-):
-    """A retry pass claimed a build row before the freeze and is inside its drive: its
-    add_to_vlan may still land. The teardown leaves the row alone (WIRE-TEARDOWN-6) and
-    its check keeps every allocation of the reservation, with no delete_vlan."""
-    alloc = await _add_allocation(RES, SEEDED_VLAN, FABRIC_1, [S1], defined=[S1])
-    claim = datetime.now(timezone.utc) + timedelta(minutes=5)
-    await _add_membership(
-        RES,
-        alloc if allocation == "real" else NIL,
-        S1,
-        "0/0/7",
-        status="FAILED",
-        claimed_until=claim,
-    )
-    await _freeze()
-    up = _Upstreams()
-    await _teardown(up)
-    assert (await _allocations())[alloc].status == "ACTIVE"
-    assert up.calls == []
 
 
 async def test_an_expired_claim_holds_nothing_on_a_frozen_reservation():
@@ -727,46 +690,9 @@ async def test_an_expired_claim_holds_nothing_on_a_frozen_reservation():
     assert up.actions("delete_vlan") == [(None, SEEDED_VLAN)]
 
 
-@pytest.mark.parametrize("limited", [False, True])
-async def test_a_check_limited_to_some_allocations_releases_no_other(limited):
-    """`only` narrows the candidates and frees nothing the check would keep: B is named by a
-    FAILED row, D is another reservation's. With no `only` the check releases every orphan."""
-    a = await _add_allocation(RES, SEEDED_VLAN, FABRIC_1, [S1])
-    b = await _add_allocation(RES, SEEDED_VLAN + 1, uuid.uuid4(), [S1])
-    c = await _add_allocation(RES, SEEDED_VLAN + 2, uuid.uuid4(), [S1])
-    await _add_membership(RES, b, S1, "0/0/7", status="FAILED", intended="RELEASED")
-    await _freeze()
-    d = await _add_allocation(OTHER, SEEDED_VLAN + 3, uuid.uuid4(), [S1])
-    limit = {"only": {a, b, d}} if limited else {}
-    up = _Upstreams()
-    with ExitStack() as stack:
-        up.enter(stack)
-        await nats_consumer._release_reservation_orphaned_allocations(
-            RES_ID, up.reader(), _db_session_factory(), **limit
-        )
-    rows = await _allocations()
-    kept = "ACTIVE" if limited else "RELEASED"
-    assert [rows[va].status for va in (a, b, c)] == ["RELEASED", "ACTIVE", kept]
-    assert (await _allocations(OTHER))[d].status == "ACTIVE"
-
-
-async def test_a_check_limited_to_no_allocation_releases_none():
-    """An empty `only` is a limit, not the absence of one."""
-    a = await _add_allocation(RES, SEEDED_VLAN, FABRIC_1, [S1])
-    await _freeze()
-    up = _Upstreams()
-    with ExitStack() as stack:
-        up.enter(stack)
-        await nats_consumer._release_reservation_orphaned_allocations(
-            RES_ID, up.reader(), _db_session_factory(), only=set()
-        )
-    assert (await _allocations())[a].status == "ACTIVE"
-
-
 async def test_a_claimed_release_row_holds_nothing_on_a_frozen_reservation():
-    """Clause 2 counts a live claim on a FAILED intended-ACTIVE row only. A release
-    retry holding its claim on a FAILED intended-RELEASED row of a frozen reservation
-    (here on an allocation already RELEASED) does not keep R's other memberless
+    """A release retry holding its claim on a FAILED intended-RELEASED row of a frozen
+    reservation (here on an allocation already RELEASED) does not keep R's other memberless
     allocation."""
     from app.services.vlan_service import reservation_orphaned_allocations
 
@@ -784,23 +710,10 @@ async def test_a_claimed_release_row_holds_nothing_on_a_frozen_reservation():
         assert await reservation_orphaned_allocations(s, RES) == [orphan]
 
 
-async def test_a_live_claim_on_a_reservation_that_is_not_frozen_keeps_its_allocations():
-    """Not frozen, any FAILED join keeps the allocations, claimed or not."""
-    alloc = await _add_allocation(RES, SEEDED_VLAN, FABRIC_1, [S1])
-    claim = datetime.now(timezone.utc) + timedelta(minutes=5)
-    await _add_membership(RES, NIL, S1, "0/0/7", status="FAILED", claimed_until=claim)
-    async with TestSessionLocal() as s:
-        from app.services.vlan_service import reservation_orphaned_allocations
-
-        assert await reservation_orphaned_allocations(s, RES) == []
-    assert (await _allocations())[alloc].status == "ACTIVE"
-
-
 @pytest.mark.parametrize("frozen", [True, False], ids=["frozen", "not_frozen"])
 async def test_a_failed_release_row_holds_its_own_allocation_and_no_other(frozen):
-    """A FAILED intended-RELEASED row (a removal to retry) is not a pending join, so it
-    holds no other allocation of R; its own allocation is kept until its removal
-    succeeds (clause 3 of held_by_a_failed_membership), frozen or not."""
+    """A FAILED intended-RELEASED row (a removal to retry) holds no other allocation of R;
+    its own allocation is kept until its removal succeeds, frozen or not."""
     from app.services.vlan_service import reservation_orphaned_allocations
 
     named = await _add_allocation(RES, SEEDED_VLAN, FABRIC_1, [S1])
@@ -878,10 +791,9 @@ async def test_a_stale_failed_join_settled_in_the_same_pass_no_longer_holds_the_
     assert (await _allocations())[alloc].status == "RELEASED"
 
 
-async def test_a_failed_join_in_the_same_pass_keeps_the_leaked_allocation_until_it_is_built():
-    """The leak heals on the first pass with no pending join: while a join of R fails,
-    the memberless allocation is kept (the coarse rule); the pass that builds the join
-    releases it."""
+async def test_a_failed_join_in_the_same_pass_does_not_keep_the_leaked_allocation():
+    """The redelivered pass heals the leak although another join of R fails in it: the
+    failed join's row names its own allocation, never the memberless one."""
     up = _Upstreams()
     alloc = await _two_switch_reservation(up)
     up.wires = []
@@ -889,31 +801,26 @@ async def test_a_failed_join_in_the_same_pass_keeps_the_leaked_allocation_until_
     with pytest.raises(TransientUpstreamError):
         await _wiring_changed(up, 2)
     (leaked,) = await _memberless_active()
-    gone_switch = S1 if leaked == alloc[S1] else S2
-    kept_switch = S2 if gone_switch == S1 else S1
+    kept_switch = S2 if leaked == alloc[S1] else S1
 
     # The redelivery now also asks for a join on the switch that kept its member, on a
     # new port, and that join fails.
-    new_port = "0/0/8"
     dut = DUT1 if kept_switch == S1 else DUT2
     old_wire = WIRE_S1 if kept_switch == S1 else WIRE_S2
-    up.wires = [old_wire, _wire(dut, "eth5", kept_switch, new_port)]
+    up.wires = [old_wire, _wire(dut, "eth5", kept_switch, "0/0/8")]
     up.fail_template_read = None
     real_execute = up._execute
 
     def _join_fails(driver_path, action, context, **kwargs):
         if action == "add_to_vlan":
-            up.calls.append((action, (kwargs.get("method_kwargs") or {}).get("port"), None))
             return {"success": False, "output": None, "error": "boom", "duration_ms": 1}
         return real_execute(driver_path, action, context, **kwargs)
 
     up._execute = _join_fails
     await _wiring_changed(up, 2)
-    assert (await _allocations())[leaked].status == "ACTIVE", "kept while a join is failed"
-
-    up._execute = real_execute
-    await _wiring_changed(up, 3)
-    assert (await _allocations())[leaked].status == "RELEASED"
+    rows = await _allocations()
+    assert rows[leaked].status == "RELEASED"
+    assert rows[alloc[kept_switch]].status == "ACTIVE"
     assert await _memberless_active() == set()
 
 
@@ -1033,74 +940,43 @@ async def test_a_retry_pass_on_a_live_reservation_does_not_run_the_check():
     assert rows[leaked].status == "ACTIVE"
 
 
-async def _held_build(claims) -> uuid.UUID:
-    """A FAILED intended-ACTIVE join H of R on (S1, 0/0/1), on allocation Ah (defined on
-    S1), claimed by `claims` (a retry pass) before R freezes."""
-    from app.services.wiring_claim import ROW_DRIVER_ACTIONS, claim_budget
-
+@pytest.mark.parametrize("ending", ["join_fails", "join_lands"])
+async def test_a_join_ending_after_the_teardown_releases_only_what_it_holds(ending):
+    """Review finding 3. A retry pass has started a join on allocation Ah when R ends: the
+    teardown turns that row into an owed removal and leaves it to the pass, and releases R's
+    memberless allocation O at once. The pass's own record, a failed join (its add may have
+    landed) or a landed one, is a pending release that keeps Ah; the next pass removes the
+    port and releases Ah."""
     ah = await _add_allocation(RES, SEEDED_VLAN, FABRIC_1, [S1], defined=[S1])
     row_id = await _add_membership(RES, ah, S1, "0/0/1", status="FAILED")
-    async with TestSessionLocal() as s:
-        assert await claims.claim(
-            s,
-            L2PortAssignment,
-            row_id,
-            intended="ACTIVE",
-            budget=claim_budget(ROW_DRIVER_ACTIONS + 1),
-        )
-    return row_id
-
-
-@pytest.mark.parametrize("ending", ["join_fails", "join_lands"])
-async def test_a_held_build_ending_after_the_teardown_releases_the_other_allocations(ending):
-    """Review finding 3. A retry pass holds a live claim on build row H when R ends:
-    the teardown leaves H alone and keeps every memberless allocation of R (O here).
-    The holder's own pass then ends on the frozen reservation and runs the check: O is
-    released. H's allocation Ah is kept while H names it: a failed join (its add may have
-    landed) and a landed one are both recorded as a pending release, and the next pass
-    removes the port and releases Ah."""
-    from app.services.wiring_claim import WiringRowClaims
-    from app.services.wiring_retry_service import _reattempt_l2_rows
-
-    claims = WiringRowClaims()
-    row_id = await _held_build(claims)
     leaked = await _add_allocation(RES, SEEDED_VLAN + 1, FABRIC_2, [S2], defined=[S2])
-    await _freeze()
     up = _Upstreams(wires=[WIRE_S1])
-    await _teardown(up)
+    real_call = nats_consumer._run_driver_with_retry
+    seen = {}
+
+    async def _ends_during_the_add(driver_path, action, *args, **kwargs):
+        if action != "add_to_vlan" or seen:
+            return await real_call(driver_path, action, *args, **kwargs)
+        seen["called"] = True
+        await _freeze()
+        await _teardown(up)
+        seen.update({va: row.status for va, row in (await _allocations()).items()})
+        if ending == "join_fails":
+            return False, 3, "boom", None
+        return await real_call(driver_path, action, *args, **kwargs)
+
+    with patch.object(nats_consumer, "_run_driver_with_retry", new=_ends_during_the_add):
+        await _tick(up)
+
+    assert (seen[ah], seen[leaked]) == ("ACTIVE", "RELEASED")
     rows = await _allocations()
-    assert {r.status for r in rows.values()} == {"ACTIVE"}, "kept under the live claim"
-    assert up.calls == []
-
-    if ending == "join_fails":
-        real_execute = up._execute
-
-        def _add_fails(driver_path, action, context, **kwargs):
-            if action == "add_to_vlan":
-                return {"success": False, "output": None, "error": "boom", "duration_ms": 1}
-            return real_execute(driver_path, action, context, **kwargs)
-
-        up._execute = _add_fails
-    async with TestSessionLocal() as s:
-        h_row = (
-            await s.execute(select(L2PortAssignment).where(L2PortAssignment.id == row_id))
-        ).scalar_one()
-    with ExitStack() as stack:
-        up.enter(stack)
-        await _reattempt_l2_rows([h_row], _db_session_factory(), claims, set(), ctx=up.reader())
-
-    rows = await _allocations()
-    assert rows[leaked].status == "RELEASED"
-    assert (None, SEEDED_VLAN + 1) in up.actions("delete_vlan")
-    (ah,) = {a for a in rows if a != leaked}
     assert rows[ah].status == "ACTIVE"
     async with TestSessionLocal() as s:
-        h = (
-            await s.execute(select(L2PortAssignment).where(L2PortAssignment.id == row_id))
-        ).scalar_one()
+        h = await s.get(L2PortAssignment, row_id)
     assert (h.status, h.intended, h.vlan_assignment_id) == ("FAILED", "RELEASED", ah)
-    up._execute = _Upstreams._execute.__get__(up)
+    assert (h.attempts, h.claimed_until) == (0, None)
     await _tick(up)
+    assert up.actions("remove_from_vlan") == [("0/0/1", SEEDED_VLAN)]
     assert (await _allocations())[ah].status == "RELEASED"
     assert await _memberless_active() == set()
 

@@ -120,6 +120,7 @@ async def l2_switch_template(base_url, admin_token, l2_driver):
                     "fields": [
                         {"key": "model", "label": "Model", "type": "string"},
                         {"key": "mock_fail_actions", "label": "Mock fail", "type": "string"},
+                        {"key": "mock_sleep_ms", "label": "Mock sleep ms", "type": "string"},
                     ],
                 }
             ],
@@ -377,6 +378,13 @@ async def test_l2_failed_add_surfaces_and_manual_retry_recovers(
         assert failed is not None and failed["outcome"] == "still_failed", (
             "no FAILED L2 membership surfaced as still_failed while the knob was armed"
         )
+
+        # The run of the failed join is not repeated on its own (CFG-RUN-13).
+        runs = await _runs(admin_client, rid, "add_to_vlan", "FAILED")
+        assert runs, "the failed join left no run"
+        repeated = await admin_client.post(f"/execution/runs/{runs[0]['id']}/retry")
+        assert repeated.status_code == 409, repeated.text
+        assert "cannot be retried as a run" in repeated.json()["detail"]
 
         # Clear the knob and retry: the join converges ACTIVE.
         cleared = await admin_client.put(
@@ -730,6 +738,85 @@ async def test_l2_failed_leave_holds_its_number_until_the_retry_removes_it(
             await admin_client.delete(f"/cabling/connections/{conn['id']}")
         await delete_device_checked(admin_client, sw_a["id"])
         await delete_device_checked(admin_client, sw_b["id"])
+
+
+# Every driver call of the switch takes four seconds.
+@pytest.mark.timeout(240)
+async def test_l2_join_is_on_the_status_before_the_switch_answers_and_keeps_its_vlan(
+    base_url, admin_token, admin_client, fresh_devices, l2_switch_template
+):
+    """The switch takes seconds to answer. While it is being asked to join port 1, the wiring
+    status lists the membership with its VLAN, in progress (WIRE-L2-9, WIRE-STATUS-1). The
+    reservation is cancelled in that moment: the row owes the removal, and the VLAN is deleted
+    only after the last removal of a port from it succeeded."""
+    nats_err = await probe_nats()
+    if nats_err:
+        pytest.skip(nats_err)
+    dut_a, dut_b = await fresh_devices(2)
+    switch = await _create_switch(
+        admin_client, l2_switch_template["id"], {"model": "test", "mock_sleep_ms": "4000"}
+    )
+    connections = []
+    rid = topology_id = None
+    try:
+        connections.append(await _connect(admin_client, dut_a["id"], "eth0", switch["id"], "1"))
+        connections.append(await _connect(admin_client, dut_b["id"], "eth0", switch["id"], "2"))
+        topology_id = await _create_topology(admin_client, {"nodes": [], "edges": []})
+        res = await _reserve(admin_client, [dut_a["id"], dut_b["id"], switch["id"]], topology_id)
+        rid = res["id"]
+        assert await _poll_active(admin_client, rid), "reservation never activated"
+        saved = await _save_fork(admin_client, rid, _canvas_edge(dut_a["id"], dut_b["id"]))
+        assert saved.status_code == 200, saved.text
+
+        def _joining(rows):
+            return any(r["in_progress"] for r in rows)
+
+        started = []
+        deadline = asyncio.get_event_loop().time() + 90.0
+        while not started and asyncio.get_event_loop().time() < deadline:
+            for port in ("1", "2"):
+                started += [r for r in await _l2_rows(admin_client, rid, port) if _joining([r])]
+            await asyncio.sleep(0.2)
+        assert started, "no membership was listed while its join was on the wire"
+        row = started[0]
+        assert (row["status"], row["intended"]) == ("FAILED", "ACTIVE"), row
+        assert row["vlan"] is not None and row["retryable"] is True, row
+
+        cancelled = await admin_client.delete(f"/reservations/{rid}")
+        assert cancelled.status_code in (200, 204), cancelled.text
+        fast = await admin_client.put(
+            f"/inventory/devices/{switch['id']}", json={"field_data": {"model": "test"}}
+        )
+        assert fast.status_code == 200, fast.text
+        await _poll_l2_rows(
+            admin_client,
+            rid,
+            row["port"],
+            lambda rows: rows and all(r["status"] == "RELEASED" for r in rows),
+            "the port was never released",
+            timeout=150.0,
+        )
+        deleted = []
+        for _ in range(60):
+            deleted = [
+                r
+                for r in await _runs(admin_client, rid, "delete_vlan")
+                if _vlan_of(r) == row["vlan"]
+            ]
+            if deleted:
+                break
+            await asyncio.sleep(0.5)
+        assert deleted, "the VLAN was never deleted"
+        removals = await _runs(admin_client, rid, "remove_from_vlan")
+        assert removals, "no removal was driven"
+        assert max(r["created_at"] for r in removals) < min(r["created_at"] for r in deleted)
+    finally:
+        await _end_with_switches_answering(admin_client, [rid] if rid else [], [switch])
+        if topology_id:
+            await delete_topology_checked(admin_client, topology_id)
+        for conn in connections:
+            await admin_client.delete(f"/cabling/connections/{conn['id']}")
+        await delete_device_checked(admin_client, switch["id"])
 
 
 # One reservation, four saves, a retry poll: past the suite's 30 s default.

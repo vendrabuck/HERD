@@ -102,6 +102,14 @@ describe("wiring in flight (issue #1331)", () => {
     expect(wiringInFlight(answer, AT_REST)).toBe(true);
   });
 
+  it("treats a FAILED row that is in progress as in flight, and one that is not as at rest", () => {
+    const joining = (in_progress?: boolean) =>
+      wiring({ connections: [row("ACTIVE"), { ...row("FAILED"), in_progress }] });
+    expect(wiringInFlight(joining(true), AT_REST)).toBe(true);
+    expect(wiringInFlight(joining(false), AT_REST)).toBe(false);
+    expect(wiringInFlight(joining(undefined), AT_REST)).toBe(false);
+  });
+
   it("is in flight while the reservation itself is", () => {
     expect(wiringInFlight(wiring(), { ...AT_REST, reservationInFlightSince: NOW })).toBe(true);
   });
