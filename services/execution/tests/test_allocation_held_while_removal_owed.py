@@ -405,9 +405,9 @@ async def test_the_per_pass_check_goes_on_after_an_allocation_it_keeps(caplog):
     "row", ["member", "owed_at_cap", "owed_elsewhere", "pending_join", "settled"]
 )
 async def test_a_release_leaves_the_vlan_where_another_allocation_s_row_has_a_port_in_it(row):
-    """N1 is released. Another reservation's row on a RELEASED allocation of the same number
-    has its port in it on the same switch, or owes the port's removal: the VLAN stays there.
-    A row on another switch, a pending join, and a settled row keep nothing."""
+    """N1 is released. Another reservation's row on another allocation of the same number keeps
+    the number in use on the same switch: the VLAN stays there. A row on another switch, a
+    pending join, and a settled row keep nothing."""
     from app.services.nats_consumer import _release_orphaned_allocations
 
     n1 = await _alloc(OWN_VLAN)
