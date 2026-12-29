@@ -163,7 +163,7 @@ async function createTopology(data: TopologyCreate): Promise<TopologyDetail> {
 export type TopologySaveRequest = TopologySave & { id: string; adoptsAnswer?: () => boolean };
 
 /**
- * Answers the stored topology. A lost answer is part of the Save (TOPO-UI-37): it is
+ * Answers the stored topology. A lost answer is part of the Save (TOPO-UI-42): it is
  * judged before the Save settles, so a Save found stored settles as one that was
  * answered, whoever sent it.
  */

@@ -73,17 +73,16 @@ function joinValidationEntries(entries: string[]): string {
  * #1314). A HERD backend service answers with a plain string, or, on a
  * pydantic validation failure (FastAPI's default 422), a list of
  * {type, loc, msg, input, ctx} objects. A non-blank string passes through,
- * cut to STRING_DETAIL_MAX_LENGTH characters. An object with a non-blank string
- * `message` is that sentence, by the same rule: a structured refusal is
- * `{error, message, ...}` or `{message, reservations}`, and the `message` is written
- * for the person. A list whose every entry
- * carries a string `msg` becomes "field: message" per entry (the location's
- * non-blank parts dotted, without a leading body, query, path, header, or
+ * cut to STRING_DETAIL_MAX_LENGTH characters. A structured refusal,
+ * `{error, message, ...}` or `{message, reservations}`, is its string `message`,
+ * which the service writes for the person, by the rule of a plain string. A list
+ * whose every entry carries a string `msg` becomes "field: message" per entry (the
+ * location's non-blank parts dotted, without a leading body, query, path, header, or
  * cookie source unless that source is all there is), the first
  * VALIDATION_DETAIL_MAX_ITEMS joined with "; "
  * plus " (and N more)", cut to VALIDATION_DETAIL_MAX_LENGTH characters. The
- * `input` echo is never shown. Anything else (an empty string or list, an
- * object with no such `message`, a number, null, a nested list, an entry without `msg`) is the
+ * `input` echo is never shown. Anything else (an empty string or list, an object with
+ * no such `message`, a number, null, a nested list, an entry without `msg`) is the
  * caller's fallback, so the result is always a string.
  */
 export function detailText(detail: unknown, fallback: string): string {

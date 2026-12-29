@@ -1,7 +1,7 @@
 /**
  * What the topology editor says when a Save is refused because the topology
  * changed after its canvas was read (TOPO-UI-37, issue #1813), and what it says
- * after a Save (TOPO-UI-37) or a version Restore (TOPO-UI-11) that got no usable
+ * after a Save (TOPO-UI-42) or a version Restore (TOPO-UI-11) that got no usable
  * answer.
  */
 
