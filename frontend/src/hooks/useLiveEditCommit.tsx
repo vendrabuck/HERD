@@ -3,15 +3,8 @@ import { onlineManager, useQueryClient } from "@tanstack/react-query";
 import type { Node } from "@xyflow/react";
 import toast from "react-hot-toast";
 import {
-  forkConflictDetail,
-  forkDeviceNotMemberDetail,
-  forkL3ConfigUnavailableDetail,
-  forkL3IntentInvalidDetail,
-  forkL3IntentMalformedDetail,
-  forkWriteMayBeStored,
   readReservationAgain,
   readReservationDeviceIds,
-  structuredMessage,
   useSaveReservationFork,
   useUpdateReservation,
 } from "@/api/reservations";
@@ -36,7 +29,13 @@ import {
   toastDeviceSetAfterSave,
 } from "@/lib/deviceSetAfterSave";
 import { applySkippedConstrainedEdges, type ServerEdgeProblems } from "@/lib/edgeProblems";
-import { detailText, errorDetail, responseStatus, type DeviceNameLookup } from "@/lib/errors";
+import { detailText, responseStatus, type DeviceNameLookup } from "@/lib/errors";
+import {
+  forkSaveRefusal,
+  type ForkSaveRefusal,
+  type ForkSaveRefusalDetails,
+  type ForkSaveRefusalKind,
+} from "@/lib/forkSaveRefusal";
 import { forkSaveDeviceLabels } from "@/lib/forkSaveResult";
 import {
   isBlockingRouteProblem,
@@ -79,6 +78,56 @@ export interface LiveEditCommitInputs {
   setDraftOfVersion: (versionNumber: number) => void;
   setRouteProblems: (problems: ResolvedRouteProblem[]) => void;
   setServerEdgeProblems: Dispatch<SetStateAction<ServerEdgeProblems>>;
+}
+
+/** What answering a refused save needs of the Commit. */
+interface RefusedSave extends Pick<LiveEditCommitInputs, "canvas" | "autosave" | "setRouteProblems"> {
+  /** Each device of the canvas as the canvas draws it, by its id. */
+  canvasLabels: Map<string, string>;
+  setSaveConflict: (conflict: ForkConflictDetail) => void;
+}
+
+// What the person is told when the fork save fails, by what became of it. The drawing
+// stays as it is each time, so it can be worked on and committed again.
+const ON_REFUSAL: {
+  [K in ForkSaveRefusalKind]: (detail: ForkSaveRefusalDetails[K], save: RefusedSave) => void;
+} = {
+  "port claimed": (conflict, { setSaveConflict }) => setSaveConflict(conflict),
+  "device not booked": ({ device_ids }, { canvasLabels }) => {
+    const names = device_ids.map((deviceId) => {
+      const name = canvasLabels.get(deviceId);
+      return name === undefined ? UNKNOWN_DEVICE_LABEL : isolated(name);
+    });
+    toast.error(`These devices are not part of the reservation: ${names.join(", ")}`, {
+      className: BREAK_ANYWHERE_CLASS,
+    });
+  },
+  "routes refused": ({ invalid_routes }, { canvas, setRouteProblems }) => {
+    // Resolved against the canvas that was sent: an index alone could name another route
+    // after an edit. The count leaves out what is only informational.
+    setRouteProblems(resolveRouteProblems(invalid_routes, canvas.nodes));
+    const count = invalid_routes.filter(isBlockingRouteProblem).length;
+    toast.error(`Routing intent refused: ${count} problem${count === 1 ? "" : "s"}`);
+  },
+  "routes unreadable": ({ message, node_id }, { canvas }) => {
+    const label = canvasNodeLabel(canvas.nodes.find((n) => n.id === node_id));
+    const reason = routingSentence(detailText(message, "no reason given"), label);
+    toast.error(`Routing intent malformed: ${reason}`, { className: BREAK_ANYWHERE_CLASS });
+  },
+  "routes unchecked": () =>
+    toast.error("Could not verify routing intent: inventory unavailable"),
+  "may be stored": (_, { autosave }) => {
+    autosave.storedIsUnknown();
+    toastErrorUntilDismissed(COMMIT_MAY_BE_STORED_TEXT, { id: COMMIT_MAY_BE_STORED_TOAST_ID });
+  },
+  refused: (sentence) => toast.error(sentence),
+};
+
+function answerRefusal<K extends ForkSaveRefusalKind>(
+  { kind, detail }: ForkSaveRefusal<K>,
+  save: RefusedSave,
+): void {
+  ON_REFUSAL[kind](detail, save);
 }
 
 /**
@@ -264,70 +313,13 @@ export function useLiveEditCommit({
           canvasData: persistableCanvas,
         });
       } catch (err) {
-        // A structured 409 (cross-reservation port claim) opens the conflict
-        // dialog and keeps the drawing so the user can rework it. A
-        // fork_device_not_member 409 (a device the PATCH above could not add,
-        // or a race with a concurrent removal) names the offending devices.
-        // ADR 0014 (issue #34): an l3_intent_invalid 409 renders the same
-        // per-row reasons the Routing panel already knows how to show (E4/E5
-        // page state); an l3_intent_malformed 422 means the canvas carried a
-        // shape the server refused outright (the panel should make this
-        // impossible to produce, so it is surfaced rather than swallowed); an
-        // l3_config_unavailable 503 means the gate itself could not run.
-        // With no answer, or one that does not say what became of the save, the
-        // server may still store it (TOPO-UIFORK-19).
-        // Any other error (a plain 409 for a non-ACTIVE or ARCHIVED fork, a
-        // save the server gave up as too late) toasts generically.
-        const conflict = forkConflictDetail(err);
-        const notMember = forkDeviceNotMemberDetail(err);
-        const l3Invalid = forkL3IntentInvalidDetail(err);
-        const l3Malformed = forkL3IntentMalformedDetail(err);
-        const l3Unavailable = forkL3ConfigUnavailableDetail(err);
-        if (conflict) {
-          setSaveConflict(conflict);
-        } else if (notMember) {
-          toast.error(
-            `These devices are not part of the reservation: ${notMember.device_ids
-              .map((deviceId) => {
-                const name = canvasLabels.get(deviceId);
-                return name === undefined ? UNKNOWN_DEVICE_LABEL : isolated(name);
-              })
-              .join(", ")}`,
-            { className: BREAK_ANYWHERE_CLASS },
-          );
-        } else if (l3Invalid) {
-          // Review fix F4: resolve against persistableCanvas.nodes, the
-          // exact canvas that was just sent to the fork save. Review fix
-          // F1: the toast count is blocking entries only.
-          setRouteProblems(resolveRouteProblems(l3Invalid.invalid_routes, persistableCanvas.nodes));
-          const count = l3Invalid.invalid_routes.filter(isBlockingRouteProblem).length;
-          toast.error(`Routing intent refused: ${count} problem${count === 1 ? "" : "s"}`);
-        } else if (l3Malformed) {
-          toast.error(
-            `Routing intent malformed: ${routingSentence(
-              detailText(l3Malformed.message, "no reason given"),
-              canvasNodeLabel(persistableCanvas.nodes.find((n) => n.id === l3Malformed.node_id)),
-            )}`,
-            { className: BREAK_ANYWHERE_CLASS },
-          );
-        } else if (l3Unavailable) {
-          toast.error("Could not verify routing intent: inventory unavailable");
-        } else if (forkWriteMayBeStored(err)) {
-          autosave.storedIsUnknown();
-          toastErrorUntilDismissed(COMMIT_MAY_BE_STORED_TEXT, {
-            id: COMMIT_MAY_BE_STORED_TOAST_ID,
-          });
-        } else {
-          // Issue #1406: a structured body none of the narrowers above
-          // accepted (a port-claim 409 whose fields are not in shape among
-          // them) lands here. Its `message` is shown only when it is a
-          // non-blank string, bounded like any other detail; everything else
-          // is the plain detail or the fixed fallback. The drawing is never
-          // touched on this path.
-          toast.error(
-            structuredMessage(err) ?? errorDetail(err, "Failed to save the reservation fork"),
-          );
-        }
+        answerRefusal(forkSaveRefusal(err), {
+          canvas: persistableCanvas,
+          canvasLabels,
+          autosave,
+          setSaveConflict,
+          setRouteProblems,
+        });
         return;
       }
 
