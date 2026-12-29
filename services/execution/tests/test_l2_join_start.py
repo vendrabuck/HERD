@@ -176,6 +176,19 @@ async def test_a_port_another_pass_has_in_hand_is_not_joined(stage, state, alloc
     assert claims.held == {}
 
 
+async def test_a_join_started_elsewhere_is_found_beside_a_row_on_this_allocation(stage):
+    """The port owes a removal from N1, the row a join on N1 would take, while another pass is
+    joining it to `other`: the port is not joined to a second number meanwhile."""
+    owed = await _seed(stage, OWED, "n1")
+    started = await _seed(stage, PENDING, "other", claimed_until=_in(60))
+    before = {k: _facts(r) for k, r in (await _rows(stage)).items()}
+    holds = ParkHolds()
+    assert await _start(stage, holds=holds) is None
+    assert {k: _facts(r) for k, r in (await _rows(stage)).items()} == before
+    assert set(before) == {owed, started}
+    assert holds.opposed == {(stage.s1, P1, str(stage.other))}
+
+
 async def test_an_ended_claim_holds_nothing(stage):
     row = await _seed(stage, PENDING, "n1", claimed_until=_in(-1))
     assert await _start(stage) == row

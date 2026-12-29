@@ -134,6 +134,14 @@ TAKEN_UP = {
         [("add_to_vlan", {}), ("remove_from_vlan", {"at": 5, "vlan": 999})],
         True,
     ),
+    "a_later_join_that_never_ended": (
+        [
+            ("add_to_vlan", {}),
+            ("add_to_vlan", {"at": 20, "took": None}),
+            ("remove_from_vlan", {"at": 21}),
+        ],
+        True,
+    ),
     "joined_by_hand": ([("add_to_vlan", {"user_id": uuid.uuid4()})], False),
     "no_vlan_number_stored": ([("add_to_vlan", {"input_params": {"dry_run": False}})], False),
 }

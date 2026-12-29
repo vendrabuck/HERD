@@ -108,6 +108,18 @@ async def test_a_join_turned_into_a_removal_is_counted(stage, caplog):
     assert (line.to_join, line.to_remove, line.without_allocation) == (0, 1, 0)
 
 
+async def test_a_join_turned_is_counted_beside_the_rows_written(stage, caplog):
+    """P1's pending join is turned, and P2's row is written: two rows owe a removal."""
+    await stage.seed_n1()
+    await stage.seed_row(history.P1, status="FAILED", last_error="boom")
+    await stage.run_row("add_to_vlan", port=history.P2)
+    await stage.freeze()
+    with caplog.at_level(logging.INFO):
+        await stage.migrate()
+    (line,) = [r for r in caplog.records if getattr(r, "action", "") == "l2_rows_written_from_runs"]
+    assert (line.to_join, line.to_remove, line.without_allocation) == (0, 2, 0)
+
+
 async def test_the_counts_are_logged(stage, caplog):
     await stage.seed_n1()
     await stage.run_row("add_to_vlan")
