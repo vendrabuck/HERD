@@ -2012,9 +2012,9 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	[ "$$sig" = 0 ] && HERD_TEST_NOS_REQUIRED=1 uv run pytest $(NOS_FEATURE_TESTS) -v -p no:randomly && \
 	[ "$$sig" = 0 ]
 
-# Postgres-live suites: every services/*/tests/*_live_pg.py (eighty-five today,
-# in auth, common, cabling, execution, reservations, inventory, secrets, integration,
-# notifications, and user-profile), each run from its own service directory. They prove what the
+# Postgres-live suites: every services/*/tests/*_live_pg.py (in auth, common, cabling,
+# execution, reservations, inventory, secrets, integration, notifications, and
+# user-profile), each run from its own service directory. They prove what the
 # SQLite engine every unit suite uses cannot: advisory locks, row locks and SKIP
 # LOCKED, native enum and uuid columns, collation, VARCHAR width. It began (issue #572) as the ADR 0011
 # sync surface, where the advisory-lock SQL and _SyncSlot's cross-replica
@@ -2184,6 +2184,8 @@ _gate-pg-live-tests:
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_fork_port_claim_race_live_pg.py -v -p no:randomly) && \
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_fork_write_order_live_pg.py -v -p no:randomly) && \
+	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_fork_lines_live_pg.py -v -p no:randomly) && \
 	(cd services/cabling && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_fork_prune_permit_live_pg.py -v -p no:randomly) && \
@@ -2259,6 +2261,8 @@ _gate-pg-live-tests:
 		uv run pytest tests/test_a_join_is_recorded_before_it_is_driven_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_joins_of_the_run_history_live_pg.py -v -p no:randomly) && \
+	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_admin_settles_a_wiring_row_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_health_row_removal_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \

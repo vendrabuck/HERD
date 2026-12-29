@@ -18,9 +18,10 @@ Two sides, so the rule holds for new state and for state an earlier release left
 
 What frees a held number, each pinned below, for each kind of FAILED row, on a live and on
 an ended reservation: a removal that succeeds (the retry tick, the manual retry, a fork
-save, the teardown), a settle beside a holder of the number, the admin re-drive. What does not,
-until an operator acts: a row at the attempts cap that owes a removal, a row with a pinned reason,
-and a pending join left on an ended reservation. The staged sequences of saves live in
+save, the teardown), a settle beside a holder of the number, the admin re-drive. On an ended
+one also the admin's settle by hand (test_admin_settles_a_wiring_row.py). What does not,
+until an operator acts: a row at the attempts cap that owes a removal, a row with a pinned
+reason, and a pending join left on an ended reservation. The staged sequences of saves live in
 _held_allocation_stage.py, which the live-Postgres suite runs too.
 """
 

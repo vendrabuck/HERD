@@ -3834,8 +3834,13 @@ async def _release_reservation_orphaned_allocations(
     reservation_id: str,
     ctx: UpstreamReader,
     get_db_session,
+    *,
+    only: set[uuid.UUID] | None = None,
 ) -> None:
     """The reservation-wide allocation check (issue #1497, ADR 0018 D11).
+
+    `only`, passed by an admin's settle of one row by hand (wiring_settle,
+    WIRE-RETRY-29), limits the check to those allocations; None means every one.
 
     _apply_l2_memberships checks only the allocations its own removes touched, and only
     when it reaches its last statement. A pass that raises after removing a membership
@@ -3863,6 +3868,8 @@ async def _release_reservation_orphaned_allocations(
 
     async with get_db_session() as db:
         candidates = await reservation_orphaned_allocations(db, reservation_id)
+    if only is not None:
+        candidates = [va_id for va_id in candidates if va_id in only]
     if candidates:
         await _release_orphaned_allocations(candidates, get_db_session, ctx)
 

@@ -1111,7 +1111,7 @@ class ToolDispatcher:
         never runs, even though a call that landed before the cancellation (its side
         effect already recorded) is real. A write whose POST was in flight stays in
         unknown_writes: its record was marked before the POST was awaited. See
-        answer_reservation_question_with_tools's gather call and
+        ai_client.py's _dispatch_calls and
         reservation_assistant.py's _finalize_incomplete_turn for how the route
         surfaces that gap rather than silently losing it.
         """
@@ -1967,7 +1967,7 @@ class ToolDispatcher:
         # verbatim (issue #871 review follow-up): the route uses it to name a
         # landed side effect in the closing message if the mid-dispatch
         # cancellation gap (see ToolDispatcher.dispatch's docstring, and
-        # answer_reservation_question_with_tools's gather call) meant this
+        # the gather call of ai_client.py's _dispatch_calls) meant this
         # iteration was never persisted. A `job_id` of None (the answer could not
         # be read) makes `pending_apply` null: the modal polls the job by its id.
         self.side_effects.append(

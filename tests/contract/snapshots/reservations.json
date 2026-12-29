@@ -411,16 +411,25 @@
     },
     "ForkCanvasBody": {
       "properties": {
-        "canvas_data": "object"
+        "canvas_data": "object",
+        "write_order": "anyOf"
       },
       "required": [
         "canvas_data"
       ],
       "type": "object"
     },
+    "ForkRestoreBody": {
+      "properties": {
+        "write_order": "anyOf"
+      },
+      "required": [],
+      "type": "object"
+    },
     "ForkSaveBody": {
       "properties": {
-        "canvas_data": "object"
+        "canvas_data": "object",
+        "write_order": "anyOf"
       },
       "required": [
         "canvas_data"
@@ -903,6 +912,17 @@
       "required": [
         "device_id",
         "port"
+      ],
+      "type": "object"
+    },
+    "WriteOrder": {
+      "properties": {
+        "number": "integer",
+        "session_id": "string"
+      },
+      "required": [
+        "number",
+        "session_id"
       ],
       "type": "object"
     }

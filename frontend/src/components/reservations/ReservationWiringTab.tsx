@@ -25,11 +25,13 @@ import { WiringRefusalNotice } from "./WiringRefusalNotice";
 // wiring, execution applies each layer connection-by-connection; this panel
 // groups the applied rows by layer (L1 switch cross-connects, L2 VLAN
 // memberships, L3 route pins) and surfaces each row's state (ACTIVE / RELEASED
-// / FAILED, or CONNECTING while a switch is being asked to join a port), the reservation-level last-applied fork version and frozen marker,
-// and, for an ACTIVE reservation, a manual retry of the hardware-retryable
-// FAILED rows across every layer. FAILED rows that are not hardware-retryable
+// / FAILED, or CONNECTING while a switch is being asked to join a port), the
+// reservation-level last-applied fork version and frozen marker, and, for an
+// ACTIVE reservation, a manual retry of the hardware-retryable FAILED rows
+// across every layer. FAILED rows that are not hardware-retryable
 // (an unresolvable or not-a-simple-chain intent) explain that a fork re-save is
-// the recovery, not a retry (ADR 0007 Decision 5/6).
+// the recovery, not a retry (ADR 0007 Decision 5/6); once the reservation has ended
+// they name what an admin does instead.
 
 interface Props {
   // The reservation shown. The retry endpoint 409s for a non-ACTIVE reservation,
@@ -96,11 +98,38 @@ function rowDetail(conn: WiringConnectionStatus): string {
   return `${conn.port_a} to ${conn.port_b}`;
 }
 
+// What to do about a FAILED row that a retry does not help, or null. Once the
+// wiring is frozen no save can change it and HERD builds nothing, so a pending
+// build gets the hint too, whatever its reason (issues #2177 and #2191). The
+// answer does not say when the teardown is done, so the hint names that condition.
+function rowHint(conn: WiringConnectionStatus, frozen: boolean): string | null {
+  if (!isFailedRow(conn)) return null;
+  if (frozen && (!conn.retryable || conn.intended === "ACTIVE")) {
+    const settle =
+      "This reservation has ended, so its wiring cannot be saved again. If this row is still " +
+      "failed once HERD has finished releasing the wiring, HERD does not retry it, and an " +
+      "admin can settle it after checking the switch by hand.";
+    // The admin's re-drive only removes, so a pending build is not offered it.
+    if (conn.intended !== "RELEASED") return settle;
+    return (
+      `${settle} A removal that failed on a broken driver package, a missing template, or ` +
+      "withheld field data can be driven again by an admin once that is fixed."
+    );
+  }
+  if (conn.retryable) return null;
+  return (
+    "This connection cannot be reapplied to hardware as recorded. Recovery is to re-save " +
+    "the fork wiring, which re-resolves the path against current inventory, then retry."
+  );
+}
+
 function ConnectionRow({
   conn,
+  frozen,
   deviceNames,
 }: {
   conn: WiringConnectionStatus;
+  frozen: boolean;
   deviceNames: Map<string, string> | undefined;
 }) {
   // The switch's name from the row, else the viewer's name map, else a fixed
@@ -108,7 +137,8 @@ function ConnectionRow({
   const switchLabel = wiringSwitchLabel(conn.switch_name, conn.switch_device_id, deviceNames);
   const connecting = isConnecting(conn);
   const isFailed = isFailedRow(conn);
-  const notRetryable = isFailed && !conn.retryable;
+  const settledByHand = conn.settled_by_hand === true;
+  const hint = rowHint(conn, frozen);
 
   return (
     <div className="border border-gray-200 rounded overflow-hidden">
@@ -127,6 +157,11 @@ function ConnectionRow({
         {isFailed && conn.intended === "RELEASED" && (
           <span className="text-xs px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-medium">
             release pending
+          </span>
+        )}
+        {settledByHand && (
+          <span className="text-xs px-1.5 py-0.5 rounded bg-gray-200 text-gray-700 font-medium">
+            settled by hand
           </span>
         )}
         <span
@@ -154,12 +189,12 @@ function ConnectionRow({
           {wiringErrorText(conn.last_error, conn.switch_device_id)}
         </p>
       )}
-      {notRetryable && (
-        <p className="px-3 pb-2 text-xs text-amber-700">
-          This connection cannot be reapplied to hardware as recorded. Recovery is to re-save
-          the fork wiring, which re-resolves the path against current inventory, then retry.
+      {settledByHand && conn.last_error && (
+        <p className="px-3 pb-2 text-xs text-gray-600 break-words">
+          {wiringErrorText(conn.last_error, conn.switch_device_id)}
         </p>
       )}
+      {hint && <p className="px-3 pb-2 text-xs text-amber-700">{hint}</p>}
     </div>
   );
 }
@@ -289,7 +324,12 @@ export function ReservationWiringTab({ reservation, statusLive }: Props) {
             {LAYER_HEADINGS[section.layer]}
           </p>
           {section.rows.map((conn) => (
-            <ConnectionRow key={conn.id} conn={conn} deviceNames={deviceNames} />
+            <ConnectionRow
+              key={conn.id}
+              conn={conn}
+              frozen={data?.frozen ?? false}
+              deviceNames={deviceNames}
+            />
           ))}
         </div>
       ))}

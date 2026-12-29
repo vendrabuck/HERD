@@ -19,6 +19,7 @@ import inspect
 import logging
 import uuid
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import Text, cast, func, select, update
@@ -28,6 +29,7 @@ from sqlalchemy.orm import InstrumentedAttribute
 
 from app.models.fork import ForkVersion, ReservationFork
 from app.models.topology import Topology, TopologyVersion
+from app.services.fork_write_order import commit_in_time
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +48,7 @@ async def _commit_with_new_version(
     snapshot: Any,
     reapply_pending: Callable[[], Any],
     scope_label: str,
+    apply_by: datetime | None = None,
 ) -> None:
     """Allocate ``max+1`` under a unique constraint and commit, with bounded retry.
 
@@ -59,7 +62,8 @@ async def _commit_with_new_version(
     an awaitable return is awaited. Concurrent writers collide on the unique
     constraint; the loser rolls back, recomputes ``max+1`` against the now-committed
     rows, and retries up to ``_MAX_ALLOCATE_RETRIES``. Past the cap the IntegrityError
-    propagates rather than corrupting the version sequence.
+    propagates rather than corrupting the version sequence. ``apply_by`` is the moment the
+    commit must start by (``commit_in_time``); past it nothing is committed.
     """
     for attempt in range(_MAX_ALLOCATE_RETRIES):
         max_number = (
@@ -68,7 +72,7 @@ async def _commit_with_new_version(
         snapshot.version_number = max_number + 1
         db.add(snapshot)
         try:
-            await db.commit()
+            await commit_in_time(db, apply_by)
             return
         except IntegrityError:
             await db.rollback()
@@ -208,6 +212,7 @@ async def commit_fork_with_new_version(
     fork: ReservationFork,
     snapshot: ForkVersion,
     reconcile: Callable[[], Any] | None = None,
+    apply_by: datetime | None = None,
 ) -> None:
     """Commit a fork mutation together with a freshly numbered fork_versions snapshot.
 
@@ -232,13 +237,21 @@ async def commit_fork_with_new_version(
     copy before calling this) must not let a version-race rollback silently restore
     the pre-clear value. A caller that never touches the field (prune-devices) just
     reapplies its current, unchanged value, a harmless no-op.
+
+    The rollback also gives up the fork's row lock, so a retry takes it again before
+    anything else: ``reconcile`` raises the write's mark (``fork_write_order.take_turn``),
+    which every writer does under that lock.
     """
+    fork_id = fork.id
     pending_changes = {
         "canvas_data": fork.canvas_data,
         "draft_restored_from_id": fork.draft_restored_from_id,
     }
 
     async def _reapply() -> None:
+        await db.execute(
+            select(ReservationFork.id).where(ReservationFork.id == fork_id).with_for_update()
+        )
         fork.canvas_data = pending_changes["canvas_data"]
         fork.draft_restored_from_id = pending_changes["draft_restored_from_id"]
         if reconcile is not None:
@@ -248,8 +261,9 @@ async def commit_fork_with_new_version(
         db,
         version_column=ForkVersion.version_number,
         scope_column=ForkVersion.fork_id,
-        scope_id=fork.id,
+        scope_id=fork_id,
         snapshot=snapshot,
         reapply_pending=_reapply,
         scope_label="fork",
+        apply_by=apply_by,
     )

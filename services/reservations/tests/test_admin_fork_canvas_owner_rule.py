@@ -16,7 +16,7 @@ visibility lookup and the cabling call are patched.
 
 import uuid
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 import httpx
 import pytest
@@ -201,7 +201,10 @@ async def test_an_admins_draft_naming_only_devices_the_owner_can_see_is_stored(
     assert admins.call_count == 1
     visibility.assert_awaited_once_with(owner, "fake-token")
     cabling.assert_awaited_once_with(
-        "PUT", f"/internal/forks/{rid}/canvas", json_body={"canvas_data": canvas}
+        "PUT",
+        f"/internal/forks/{rid}/canvas",
+        json_body={"canvas_data": canvas, "apply_by": ANY},
+        timeout=ANY,
     )
 
 

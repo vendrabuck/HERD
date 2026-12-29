@@ -262,8 +262,10 @@ def named_by_an_unreleased_membership():
     The retry tick drives no row at the attempts cap (but for a started join whose claim has
     ended) or with a pinned reason, so such a row keeps its allocation until something else
     ends the hold: a manual retry for one at the cap; the admin re-drive for a pinned removal
-    of an ended reservation (#1199); a fork save that keeps or puts back the port. A pending
-    join with a pinned reason on an ended reservation is driven by no channel of HERD.
+    of an ended reservation (#1199); a fork save that keeps or puts back the port. Neither a
+    pending join with a pinned reason on an ended reservation nor a removal owed on a switch
+    inventory no longer has is driven by any channel of HERD: an admin settles the row by hand
+    (wiring_settle, WIRE-RETRY-27).
 
     An EXISTS, two-valued for every row.
     """

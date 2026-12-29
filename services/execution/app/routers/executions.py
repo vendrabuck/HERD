@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from herd_common.acl import user_has_grant
-from herd_common.auth import make_auth_dependencies
+from herd_common.auth import caller_id, make_auth_dependencies
 from herd_common.column_text import ColumnText, column_text
 from herd_common.config_redaction import redact_config
 from herd_common.internal_auth import internal_token_matches
@@ -37,6 +37,7 @@ from app.schemas.execution import (
     PaginatedExecutionRunResponse,
     RunOutcomeResponse,
 )
+from app.schemas.wiring_settle import WiringRowSettleRequest, WiringRowSettleResponse
 from app.services import device_names, device_visibility
 from app.services.driver_loader import (
     DriverPackageError,
@@ -70,6 +71,12 @@ from app.services.wiring_retry_service import (
     make_session_ctx_factory,
     reattempt_reservation,
     redrive_pinned_releases,
+)
+from app.services.wiring_settle import (
+    SettleRefused,
+    is_settled_by_hand,
+    settle_token,
+    settle_wiring_row,
 )
 
 logger = logging.getLogger(__name__)
@@ -789,6 +796,11 @@ class WiringConnectionStatus(BaseModel):
     on, read from inventory once per status read (`device_names.fetch_device_names`),
     so a person reads the unit's name instead of its id. It is null when the name
     could not be read: the read fails open, so the rows still answer.
+
+    `settle_token` (additive) is what an admin sends back to settle this FAILED row by hand
+    once the reservation has ended, null on any other row. `settled_by_hand` (additive) is
+    true for a RELEASED row an admin settled so: HERD drove no removal for it, and
+    `last_error` holds the recorded text (WIRE-STATUS-14).
     """
 
     id: uuid.UUID
@@ -816,6 +828,8 @@ class WiringConnectionStatus(BaseModel):
     in_progress: bool = False
     created_at: datetime | None = None
     released_at: datetime | None = None
+    settle_token: str | None = None
+    settled_by_hand: bool = False
 
 
 class WiringStatusResponse(BaseModel):
@@ -874,6 +888,14 @@ class WiringRetryResponse(BaseModel):
     results: list[WiringRetryOutcome]
 
 
+def _settle_fields(layer: str, row) -> dict:
+    """What the status answer says about settling a row by hand (WIRE-STATUS-14)."""
+    return {
+        "settle_token": settle_token(layer, row) if row.status == "FAILED" else None,
+        "settled_by_hand": is_settled_by_hand(row),
+    }
+
+
 @router.get(
     "/internal/reservations/{reservation_id}/wiring-status",
     response_model=WiringStatusResponse,
@@ -917,6 +939,7 @@ async def internal_wiring_status(
             retryable=(row.status == "FAILED" and is_retryable_failure(row.last_error)),
             created_at=row.created_at,
             released_at=row.released_at,
+            **_settle_fields("l1", row),
         )
         for row in rows
     ]
@@ -946,6 +969,7 @@ async def internal_wiring_status(
             retryable=(row.status == "FAILED" and is_retryable_failure(row.last_error)),
             created_at=row.created_at,
             released_at=row.released_at,
+            **_settle_fields("l2", row),
         )
         for row in l2_rows
     )
@@ -962,6 +986,7 @@ async def internal_wiring_status(
             retryable=(row.status == "FAILED" and is_retryable_failure(row.last_error)),
             created_at=row.created_at,
             released_at=row.released_at,
+            **_settle_fields("l3", row),
         )
         for row in l3_rows
     )
@@ -1190,3 +1215,46 @@ async def redrive_pinned_release_rows(
         },
     )
     return result
+
+
+@router.post(
+    "/reservations/{reservation_id}/wiring/{layer}/{row_id}/settle",
+    response_model=WiringRowSettleResponse,
+)
+async def settle_wiring_row_by_hand(
+    reservation_id: uuid.UUID,
+    layer: Literal["l1", "l2", "l3"],
+    row_id: uuid.UUID,
+    body: WiringRowSettleRequest,
+    payload: dict = Depends(require_admin),
+):
+    """Settle one FAILED wiring row of an ended reservation by hand. Admin only.
+
+    For a row HERD drives no more: its switch is gone from inventory, or a build is still
+    pending after the reservation has ended. Check the switch first. HERD drives no removal for the
+    row: it becomes RELEASED with the reason and the admin's user id, which the
+    reservation's owner can read.
+
+    On L2 the VLAN allocation is then released when no other row names it, and its VLAN
+    deleted on the switches where HERD created it, inside this request, so the call can take
+    minutes. If the connection drops, the row may already be settled: read the wiring
+    status, and send the same call again. On a row settled this way it writes nothing,
+    answers `already_settled`, and runs the allocation check again.
+
+    Refused with 404 for a row that is not this reservation's on this layer, and with 409
+    when the reservation has not ended, when the row is ACTIVE, was RELEASED by anything
+    else, is being driven, or changed since `settle_token` was read, and when
+    `checked_vlan_ids` lacks a VLAN number this call asks for (the detail names them).
+    A refused call writes nothing.
+    """
+    try:
+        return await settle_wiring_row(
+            reservation_id,
+            layer,
+            row_id,
+            caller_id(payload),
+            body,
+            make_session_ctx_factory(),
+        )
+    except SettleRefused as refused:
+        raise HTTPException(status_code=refused.status_code, detail=refused.detail) from None
