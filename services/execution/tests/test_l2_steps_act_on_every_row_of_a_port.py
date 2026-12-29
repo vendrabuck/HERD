@@ -363,13 +363,14 @@ async def _the_add_lands(stage: PortRowsStage, row_id, claims, allocation=None):
 
 
 async def test_a_landed_add_leaves_the_row_a_save_parked_owing_the_removal(stage, caplog):
-    """The save dropped the port while a retry was inside its add, and could not log in to
-    the switch, so it left the row owing the removal. The add lands: the row goes on owing
-    it, under the reason that says its join landed, every other column as the save left it,
-    and one line says so."""
+    """The save dropped the port after the claim of a retry inside its add had ended, and
+    could not log in to the switch, so it left the row owing the removal. The add lands: the
+    row goes on owing it, under the reason that says its join landed, every other column as
+    the save left it, and one line says so."""
     await stage.seed()
     row = await stage.seed_row(P1, status="FAILED", attempts=2)
     claims = await _claimed(stage, row)
+    await stage.set_row(row, claimed_until=None)
     stage.refuse = {(stage.s1, "login")}
     await stage.save(stage.far)
     assert await stage.row(row) == (*OWED, stage.n1)

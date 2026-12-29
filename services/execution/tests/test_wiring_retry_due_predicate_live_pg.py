@@ -111,8 +111,7 @@ _OWN_TABLES = (*_LEDGER_MODELS, ReservationWiringState)
 # tests/unit/test_no_table_schema_reassignment.py): the ORM memoizes
 # table-derived constructs the first time a statement is built, so a schema flipped
 # for one file can outlive the fixture and reach a later SQLite test in the same
-# pytest run, which then fails with "no such table: execution.<table>" (seen here
-# with l2_membership_service.count_active_memberships_for_vlan). Instead every
+# pytest run, which then fails with "no such table: execution.<table>". Instead every
 # connection this suite opens has its search_path set to the one schema, so the
 # unqualified statements the due queries build resolve to the real tables and no
 # shared mapper state is touched. It also means the suite does not depend on the

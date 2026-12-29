@@ -493,7 +493,7 @@ async def test_a_join_committed_after_the_orphan_check_keeps_the_allocation_acti
             None,
             list(h.switches),
         )
-        assert len(_lost_race_records(caplog)) == 1
+        assert _lost_race_records(caplog) == [], "its member keeps it: nothing to say"
         assert await _foreign_snapshot(session_factory, h) == before
         assert await _runs_of(session_factory, h.foreign) == 0
     finally:

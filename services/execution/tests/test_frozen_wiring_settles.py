@@ -714,23 +714,33 @@ async def _reconcile_build_that_fails(layer: str, allocation=None) -> None:
                 ctx,
                 _db_session_factory(),
             )
-    assert BUILD_ACTION[layer] in calls
+    assert (BUILD_ACTION[layer] in calls) is (layer != "l2")
 
 
-@pytest.mark.parametrize("layer", ["l1", "l2", "l3"])
+async def test_an_l2_join_reached_after_the_freeze_is_not_driven():
+    """The case below on L2: a reconcile that passed its frozen gate reaches the port after
+    the reservation ended. The join's start finds the wiring frozen, so the switch is not
+    asked and no row is written (WIRE-L2-9)."""
+    allocation = await _allocation()
+    nothing, _calls = _recorder()
+    await _terminal_event(nothing)
+    await _reconcile_build_that_fails("l2", allocation)
+    assert await _rows("l2") == []
+
+
+@pytest.mark.parametrize("layer", ["l1", "l3"])
 async def test_a_build_failure_landing_after_the_teardown_is_released_by_the_next_tick(layer):
-    """The issue's case 2 on every layer: the reservation ends (freeze, teardown with
+    """The issue's case 2 on L1 and L3: the reservation ends (freeze, teardown with
     nothing to release), then a reconcile's build fails and records by key. The row is
     a pending release, and the next tick removes it: every row ends RELEASED. Before
     #1501 the row was FAILED intended ACTIVE and the tick left it out as a frozen build."""
     await _seed_foreign()
     foreign_before = await _foreign_snapshot()
-    allocation = await _allocation() if layer == "l2" else None
     nothing, calls = _recorder()
     await _terminal_event(nothing)
     assert calls == []
 
-    await _reconcile_build_that_fails(layer, allocation)
+    await _reconcile_build_that_fails(layer)
     assert [r[1:4] for r in await _rows(layer)] == [("FAILED", "RELEASED", 0)]
 
     execute_fn, calls = _recorder()

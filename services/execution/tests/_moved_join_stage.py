@@ -122,6 +122,16 @@ class MovedJoinStage(HeldStage):
                 setattr(row, name, value)
             await s.commit()
 
+    async def end_claims(self) -> None:
+        """Every drive claim has ended (their stamps are in the past)."""
+        async with self.sessions() as s:
+            await s.execute(
+                update(L2PortAssignment)
+                .where(L2PortAssignment.claimed_until.is_not(None))
+                .values(claimed_until=datetime(2026, 1, 1, tzinfo=timezone.utc))
+            )
+            await s.commit()
+
     async def release_allocation(self, allocation_id) -> None:
         async with self.sessions() as s:
             await s.execute(

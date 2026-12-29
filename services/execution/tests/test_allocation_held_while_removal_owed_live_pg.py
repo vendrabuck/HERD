@@ -36,6 +36,9 @@ asserted unchanged:
     release sees the member ACTIVE and releases nothing, and once the failure commits
     the row owes the removal on an N1 that is still ACTIVE.
 
+Beside them, the query of the operations runbook that lists the VLANs that stay defined on a
+switch (`left_definitions.sql`), on the same ledger.
+
 Used ledger (issue #819 and docs/specs/TESTING.md): every test runs in a scratch schema
 of its own, created and committed for the test and dropped after, whose tables are built
 from the models; in the gate's `_gate-pg-live-tests` phase the suite writes nothing to
@@ -50,10 +53,14 @@ HERD_TEST_PG_REQUIRED, herd_common.pg_live_suite).
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from app.database import Base
+from app.models.execution_run import ExecutionRun
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services.l2_membership_service import (
@@ -459,3 +466,75 @@ async def test_a_failed_leave_uncommitted_while_the_release_runs_keeps_the_alloc
     assert await ledger.status(n1) == "ACTIVE"
     _b_va, b_vlan = await ledger.pick(_reservation_preferring(HELD_VLAN))
     assert b_vlan != HELD_VLAN
+
+
+async def _left_definitions(ledger) -> list[tuple[int, str]]:
+    """What the runbook's query lists on the scratch schema;
+    `tests/unit/test_housekeeping_queries.py` holds the file to the runbook."""
+    query = Path(__file__).with_name("left_definitions.sql").read_text()
+    query = re.sub(r"\bexecution\.(?=[a-z])", f'"{ledger.schema_name}".', query)
+    async with ledger.engine.connect() as conn:
+        return [(r.vlan_id, r.switch_id) for r in await conn.exec_driver_sql(query)]
+
+
+async def test_the_query_of_the_runbook_lists_the_vlans_that_stay_defined(ledger):
+    """The number is listed for a switch HERD created the VLAN on and has no delete of, once
+    no live allocation and no unreleased row has it in use there."""
+
+    async def listed():
+        return await _left_definitions(ledger)
+
+    left = await ledger.alloc(HELD_VLAN, status="RELEASED")
+    assert await listed() == []
+    now = datetime.now(timezone.utc)
+    async with ledger.sf() as s:
+        row = await s.get(VlanAssignment, left)
+        row.created_switch_ids, row.released_at = [str(ledger.sw)], now
+        await s.commit()
+    assert await listed() == [(HELD_VLAN, str(ledger.sw))]
+    owed = await ledger.row(left, status="FAILED", intended="RELEASED")
+    assert await listed() == []
+    async with ledger.sf() as s:
+        (await s.get(L2PortAssignment, owed)).status = "RELEASED"
+        await s.commit()
+    await ledger.alloc(HELD_VLAN, res=uuid.uuid4(), far=True)
+    assert await listed() == [(HELD_VLAN, str(ledger.sw))]
+    await ledger.alloc(HELD_VLAN, res=uuid.uuid4())
+    assert await listed() == []
+
+
+@pytest.mark.parametrize(
+    ("minutes", "status", "dry_run", "still"),
+    [
+        (1, "SUCCESS", False, False),
+        (1, "SUCCESS", True, True),
+        (1, "FAILED", False, True),
+        (-1, "SUCCESS", False, True),
+    ],
+    ids=["deleted", "a_dry_run", "a_failed_delete", "deleted_before"],
+)
+async def test_the_query_of_the_runbook_leaves_out_a_vlan_deleted_since(
+    ledger, minutes, status, dry_run, still
+):
+    """A successful `delete_vlan` run on the switch after the release, a dry run apart, takes
+    the number off the list."""
+    now = datetime.now(timezone.utc)
+    left = await ledger.alloc(HELD_VLAN, status="RELEASED")
+    async with ledger.sf() as s:
+        row = await s.get(VlanAssignment, left)
+        row.created_switch_ids, row.released_at = [str(ledger.sw)], now
+        s.add(
+            ExecutionRun(
+                device_id=ledger.sw,
+                driver_id=uuid.uuid4(),
+                driver_sha256="sha",
+                action="delete_vlan",
+                status=status,
+                user_id=uuid.UUID(int=0),
+                input_params={"method_kwargs": {"vlan_id": HELD_VLAN}, "dry_run": dry_run},
+                initiator="wiring",
+                created_at=now + timedelta(minutes=minutes),
+            )
+        )
+        await s.commit()
+    assert bool(await _left_definitions(ledger)) is still

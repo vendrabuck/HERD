@@ -25,9 +25,10 @@ import { WiringRefusalNotice } from "./WiringRefusalNotice";
 // wiring, execution applies each layer connection-by-connection; this panel
 // groups the applied rows by layer (L1 switch cross-connects, L2 VLAN
 // memberships, L3 route pins) and surfaces each row's state (ACTIVE / RELEASED
-// / FAILED), the reservation-level last-applied fork version and frozen marker,
-// and, for an ACTIVE reservation, a manual retry of the hardware-retryable
-// FAILED rows across every layer. FAILED rows that are not hardware-retryable
+// / FAILED, or CONNECTING while a switch is being asked to join a port), the
+// reservation-level last-applied fork version and frozen marker, and, for an
+// ACTIVE reservation, a manual retry of the hardware-retryable FAILED rows
+// across every layer. FAILED rows that are not hardware-retryable
 // (an unresolvable or not-a-simple-chain intent) explain that a fork re-save is
 // the recovery, not a retry (ADR 0007 Decision 5/6); once the reservation has ended
 // they name what an admin does instead.
@@ -60,6 +61,13 @@ const STATUS_COLORS: Record<string, string> = {
   RELEASED: "bg-gray-100 text-gray-600",
   FAILED: "bg-red-200 text-red-900",
 };
+
+// A row whose port HERD is asking the switch to join right now: recorded before the
+// switch answers, so it has not failed (WIRE-STATUS-4). A server older than the field
+// sends none.
+const isConnecting = (conn: WiringConnectionStatus) => conn.in_progress === true;
+const isFailedRow = (conn: WiringConnectionStatus) =>
+  conn.status === "FAILED" && !isConnecting(conn);
 
 const LAYER_ORDER: WiringLayer[] = ["l1", "l2", "l3"];
 
@@ -95,7 +103,7 @@ function rowDetail(conn: WiringConnectionStatus): string {
 // build gets the hint too, whatever its reason (issues #2177 and #2191). The
 // answer does not say when the teardown is done, so the hint names that condition.
 function rowHint(conn: WiringConnectionStatus, frozen: boolean): string | null {
-  if (conn.status !== "FAILED") return null;
+  if (!isFailedRow(conn)) return null;
   if (frozen && (!conn.retryable || conn.intended === "ACTIVE")) {
     const settle =
       "This reservation has ended, so its wiring cannot be saved again. If this row is still " +
@@ -127,7 +135,8 @@ function ConnectionRow({
   // The switch's name from the row, else the viewer's name map, else a fixed
   // label; the id is only in the fallback's tooltip, for support (issue #2139).
   const switchLabel = wiringSwitchLabel(conn.switch_name, conn.switch_device_id, deviceNames);
-  const isFailed = conn.status === "FAILED";
+  const connecting = isConnecting(conn);
+  const isFailed = isFailedRow(conn);
   const settledByHand = conn.settled_by_hand === true;
   const hint = rowHint(conn, frozen);
 
@@ -157,10 +166,12 @@ function ConnectionRow({
         )}
         <span
           className={`ml-auto text-xs px-1.5 py-0.5 rounded font-medium ${
-            ownValue(STATUS_COLORS, conn.status) ?? "bg-gray-100 text-gray-600"
+            connecting
+              ? "bg-amber-100 text-amber-800"
+              : (ownValue(STATUS_COLORS, conn.status) ?? "bg-gray-100 text-gray-600")
           }`}
         >
-          {conn.status}
+          {connecting ? "CONNECTING" : conn.status}
         </span>
       </div>
       <div className="flex items-center gap-3 px-3 py-1.5 text-xs text-gray-500">
@@ -168,6 +179,11 @@ function ConnectionRow({
           Attempts: <span className="font-medium text-gray-700">{conn.attempts}</span>
         </span>
       </div>
+      {connecting && (
+        <p className="px-3 pb-2 text-xs text-gray-600">
+          Adding this port to the VLAN on the switch.
+        </p>
+      )}
       {isFailed && conn.last_error && (
         <p className="px-3 pb-2 text-xs text-red-600 break-words">
           {wiringErrorText(conn.last_error, conn.switch_device_id)}
@@ -259,8 +275,8 @@ export function ReservationWiringTab({ reservation, statusLive }: Props) {
   // only for an ACTIVE reservation with at least one retryable FAILED row (the
   // endpoint 409s for a non-provisioned reservation, and a retry with nothing to
   // retry is a no-op).
-  const hasRetryable = connections.some((c) => c.status === "FAILED" && c.retryable);
-  const failedCount = connections.filter((c) => c.status === "FAILED").length;
+  const hasRetryable = connections.some((c) => isFailedRow(c) && c.retryable);
+  const failedCount = connections.filter(isFailedRow).length;
 
   // Group rows by layer, in fixed L1/L2/L3 order; a section renders only when it
   // has rows, so an L1-only reservation still reads as a single flat list under

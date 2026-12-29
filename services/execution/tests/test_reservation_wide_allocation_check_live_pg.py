@@ -1,32 +1,24 @@
 """Postgres-live proof of the reservation-wide allocation check against a concurrent
 join (issue #1497, ADR 0018 D11, WIRE-VLAN-4).
 
-`_release_reservation_orphaned_allocations` reads its candidates (the reservation's
-ACTIVE allocations with no ACTIVE member that `held_by_a_failed_membership` does not
-hold) and releases each through `release_allocation_if_orphaned(...,
-reservation_wide=True)`, which locks the allocation row FOR UPDATE (issue #1413) and
-then re-checks both the membership and the failed-membership condition in one guarded
-UPDATE. The SQLite suite (tests/test_reservation_wide_allocation_check.py) pins the
-predicate on one connection. Here the check runs on its own Postgres connections while
-another connection commits or drives a join of the same reservation:
+`_release_reservation_orphaned_allocations` reads its candidates (the reservation's ACTIVE
+allocations no unreleased membership names) and releases each through
+`release_allocation_if_orphaned`, which locks the allocation row FOR UPDATE (issue #1413) and
+then asks the same question in one guarded UPDATE. The SQLite suite
+(tests/test_reservation_wide_allocation_check.py) pins the predicate on one connection. Here
+the check runs on its own Postgres connections while another connection commits or drives a
+join of the same reservation:
 
-  - a FAILED intended-ACTIVE join (nil allocation, the WIRE-RETRY-8 shape) committed
-    after the candidate read and before the UPDATE keeps every allocation of the
-    reservation ACTIVE, drives no delete_vlan, and logs the lost race;
-  - a join that flips to an ACTIVE membership of the allocation in that window keeps
-    it ACTIVE the same way;
-  - the frozen fact and the failed joins are read for the allocation's OWN reservation:
-    another reservation that is frozen and has a FAILED join changes nothing, and a
-    frozen reservation's own orphan is released;
+  - a join on the allocation, FAILED or ACTIVE, committed after the candidate read and
+    before the UPDATE keeps it ACTIVE and drives no delete_vlan; one on no allocation (the
+    WIRE-RETRY-8 shape) does not hold it;
+  - another reservation's rows change nothing;
   - a failed join committed while the release waits on the allocation's row lock is
     seen, since the lock is taken before the UPDATE's snapshot (#1413);
-  - review finding 1's three interleavings, in which the check releases an allocation
-    a join it cannot see is about to record (a first join in flight on another
+  - the check while a join of the reservation is on the wire (a first join on another
     replica, in both orders; a retried nil join whose port a save removes; a teardown
-    against a reconcile whose first join is in flight): the join loses at #1413's
-    guard, with no ACTIVE membership on a RELEASED allocation, and its add is undone in
-    the same pass or, on the frozen reservation, parked for removal and removed by the
-    next retry.
+    against a reconcile whose first join is in flight): the started row names the
+    allocation, which is kept until the port is recorded and then removed (WIRE-L2-9).
 
 Inventory, the template read, the driver load, the sandbox, and cabling's fabric lookup
 are patched; everything from the ledger down is real.
@@ -382,7 +374,7 @@ async def _check(h: _Harness, get_db):
     await _release_reservation_orphaned_allocations(str(h.reservation), h.reader(), get_db)
 
 
-@pytest.mark.parametrize("join", ["failed_nil", "failed_real", "active"])
+@pytest.mark.parametrize("join", ["failed", "active"])
 async def test_a_join_committed_between_the_candidate_read_and_the_update_keeps_the_allocation(
     session_factory, caplog, join
 ):
@@ -394,11 +386,10 @@ async def test_a_join_committed_between_the_candidate_read_and_the_update_keeps_
         arrived, proceed = asyncio.Event(), asyncio.Event()
         outcomes: list[bool] = []
 
-        async def _held(db, allocation_id, **kwargs):
-            assert kwargs == {"reservation_wide": True}
+        async def _held(db, allocation_id):
             arrived.set()
             await proceed.wait()
-            won = await real(db, allocation_id, **kwargs)
+            won = await real(db, allocation_id)
             outcomes.append(won)
             return won
 
@@ -409,8 +400,7 @@ async def test_a_join_committed_between_the_candidate_read_and_the_update_keeps_
                 if join == "active":
                     s.add(_membership(h.reservation, alloc, h.switch, "0/0/9"))
                 else:
-                    target = NIL if join == "failed_nil" else alloc
-                    s.add(_membership(h.reservation, target, h.switch, "0/0/9", status="FAILED"))
+                    s.add(_membership(h.reservation, alloc, h.switch, "0/0/9", status="FAILED"))
                 await s.commit()
             proceed.set()
             await asyncio.wait_for(task, timeout=30)
@@ -419,7 +409,7 @@ async def test_a_join_committed_between_the_candidate_read_and_the_update_keeps_
         assert h.calls == []
         row = await _allocation(session_factory, alloc)
         assert (row.status, row.released_at, row.defined_switch_ids) == ("ACTIVE", None, [h.switch])
-        assert len(_lost_race_records(caplog)) == 1
+        assert _lost_race_records(caplog) == []
         assert await _foreign_snapshot(session_factory, h) == before
     finally:
         await _cleanup(session_factory, h)
@@ -444,12 +434,10 @@ async def test_the_check_reads_its_own_reservation_on_a_used_ledger(session_fact
         await _cleanup(session_factory, h)
 
 
-async def test_a_failed_join_of_a_frozen_reservation_does_not_hold_and_of_a_live_one_does(
-    session_factory,
-):
-    """The two branches of the condition on Postgres, in one used ledger: the same
-    FAILED nil-allocation join keeps the allocation while the reservation is live, and
-    no longer once it is frozen (no live claim)."""
+@pytest.mark.parametrize("frozen", [False, True], ids=["live", "frozen"])
+async def test_a_failed_join_that_names_no_allocation_holds_none(session_factory, frozen):
+    """On a used ledger: a FAILED join on the nil allocation says nothing about the
+    reservation's memberless allocation, whether the reservation is live or ended."""
     h = _Harness()
     try:
         alloc = await _seed(session_factory, h)
@@ -457,12 +445,8 @@ async def test_a_failed_join_of_a_frozen_reservation_does_not_hold_and_of_a_live
             s.add(_membership(h.reservation, NIL, h.switch, "0/0/9", status="FAILED"))
             await s.commit()
         before = await _foreign_snapshot(session_factory, h)
-        with h.patches():
-            await _check(h, _session_ctx(session_factory))
-        assert (await _allocation(session_factory, alloc)).status == "ACTIVE"
-        assert h.calls == []
-
-        await _freeze(session_factory, h.reservation)
+        if frozen:
+            await _freeze(session_factory, h.reservation)
         with h.patches():
             await _check(h, _session_ctx(session_factory))
         assert (await _allocation(session_factory, alloc)).status == "RELEASED"
@@ -599,11 +583,9 @@ async def test_a_failed_join_committed_while_the_release_waits_on_the_row_lock_i
 ):
     """The reservation-wide release takes the allocation's row lock FOR UPDATE in its
     own statement before its guarded UPDATE (release_allocation_if_orphaned, issue
-    #1413), as every release does. A failed join of the reservation that commits while
-    the release waits on that lock (held here by a third connection) is therefore in
-    the UPDATE's snapshot: the allocation is kept and the race is logged as lost. Before
-    #1413 the wait was inside the UPDATE, whose snapshot predated the join, and the
-    allocation was released."""
+    #1413), as every release does. A failed join on the allocation that commits while the
+    release waits on that lock (held here by a third connection) is therefore in the
+    UPDATE's snapshot, and the allocation is kept."""
     h = _Harness()
     checker_engine = None
     try:
@@ -621,14 +603,13 @@ async def test_a_failed_join_committed_while_the_release_waits_on_the_row_lock_i
                     "the release must wait on the allocation's row lock"
                 )
                 async with session_factory() as s:
-                    s.add(_membership(h.reservation, NIL, h.switch, "0/0/9", status="FAILED"))
+                    s.add(_membership(h.reservation, alloc, h.switch, "0/0/9", status="FAILED"))
                     await s.commit()
                 await holder.rollback()
             await asyncio.wait_for(task, timeout=30)
         row = await _allocation(session_factory, alloc)
         assert (row.status, row.defined_switch_ids) == ("ACTIVE", [h.switch])
         assert h.calls == []
-        assert len(_lost_race_records(caplog)) == 1
         assert await _foreign_snapshot(session_factory, h) == before
     finally:
         if checker_engine is not None:
@@ -645,14 +626,10 @@ async def test_a_failed_join_committed_while_the_release_waits_on_the_row_lock_i
 # reservation, parked for removal and removed by the next retry).
 
 
-async def test_a_first_join_in_flight_loses_to_the_check_and_is_undone(session_factory):
+async def test_the_check_keeps_the_allocation_of_a_first_join_in_flight(session_factory):
     """Two consumer replicas. Replica 1 is driving the first join of the reservation on
-    allocation A (its add_to_vlan is in flight; no membership row exists yet). Replica
-    2's reservation-wide check sees A memberless with no failed join, releases it, and
-    deletes its VLAN. Replica 1's join then finds A RELEASED at its share lock: it
-    records no ACTIVE membership, removes the port from the number its add used (the
-    undo, after the delete), and fails its row for re-allocation."""
-    from app.services.l2_membership_service import JOIN_LOST_ALLOCATION_RELEASED
+    allocation A: its add_to_vlan is in flight, and the row it started names A. Replica 2's
+    reservation-wide check keeps A, and the join is recorded ACTIVE on it."""
     from app.services.nats_consumer import _apply_l2_memberships
 
     h = _Harness()
@@ -682,7 +659,8 @@ async def test_a_first_join_in_flight_loses_to_the_check_and_is_undone(session_f
                 )
                 assert await asyncio.to_thread(h.blocked.wait, COORDINATION_TIMEOUT)
                 await _check(h, _session_ctx(async_sessionmaker(replica_2, expire_on_commit=False)))
-                released = (await _allocation(session_factory, alloc)).status
+                kept = (await _allocation(session_factory, alloc)).status
+                (started,) = await _own_memberships(session_factory, h)
                 h.unblock.set()
                 await asyncio.wait_for(join, COORDINATION_TIMEOUT)
         finally:
@@ -691,15 +669,15 @@ async def test_a_first_join_in_flight_loses_to_the_check_and_is_undone(session_f
             await replica_2.dispose()
         await _hide_failed(session_factory, h)
 
-        assert released == "RELEASED", "the check released A while the join was in flight"
-        assert h.actions() == ["add_to_vlan", "delete_vlan", "remove_from_vlan"]
-        (row,) = await _own_memberships(session_factory, h)
-        assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == (
+        assert kept == "ACTIVE"
+        assert (started.status, started.intended, started.vlan_assignment_id) == (
             "FAILED",
             "ACTIVE",
             alloc,
-            JOIN_LOST_ALLOCATION_RELEASED,
         )
+        assert h.actions() == ["add_to_vlan"]
+        (row,) = await _own_memberships(session_factory, h)
+        assert (row.id, row.status, row.vlan_assignment_id) == (started.id, "ACTIVE", alloc)
         await _assert_invariants(session_factory, h, before)
     finally:
         await _cleanup(session_factory, h)
@@ -753,7 +731,7 @@ async def test_a_first_join_holding_its_lock_makes_the_check_wait_and_lose(
         allocation = await _allocation(session_factory, alloc)
         assert (allocation.status, allocation.defined_switch_ids) == ("ACTIVE", [h.switch])
         assert h.calls == []
-        assert len(_lost_race_records(caplog)) == 1
+        assert _lost_race_records(caplog) == []
         await _assert_invariants(session_factory, h, before)
     finally:
         for engine in (join_engine, check_engine):
@@ -762,17 +740,17 @@ async def test_a_first_join_holding_its_lock_makes_the_check_wait_and_lose(
         await _cleanup(session_factory, h)
 
 
-async def test_a_retried_nil_join_whose_port_a_save_removes_loses_to_the_check(session_factory):
-    """A manual retry of a FAILED join with the nil allocation resolves allocation A and
-    drives add_to_vlan. Meanwhile a save removes the port: the reconcile settles the
-    stale nil row RELEASED with no driver call, and its reservation-wide check, seeing
-    no failed join left, releases A and deletes its VLAN. The retry's join then loses at
-    its share lock, undoes its add, and its failure write by row id is refused (the row
-    is RELEASED): no ACTIVE membership, no row on A, and the port out of the number."""
+async def test_a_save_that_removes_the_port_of_a_retried_nil_join_waits_for_it(session_factory):
+    """A manual retry of a FAILED join with the nil allocation resolves allocation A, starts
+    the join on it, and drives add_to_vlan. Meanwhile a save removes the port: the row is the
+    retry's (WIRE-L2-9), so the reconcile settles nothing, its check keeps A, and it is not
+    done (`ParkHolds.opposed`). The join is recorded ACTIVE on A; the save applied again
+    removes the port and releases A."""
     from app.services.nats_consumer import _reconcile_l2_memberships
+    from app.services.wiring_claim import ParkHolds
     from app.services.wiring_retry_service import reattempt_reservation
 
-    h = _Harness()
+    h, holds = _Harness(), ParkHolds()
     try:
         await _seed(session_factory, h, own=False)
         async with session_factory() as s:
@@ -802,21 +780,28 @@ async def test_a_retried_nil_join_whose_port_a_save_removes_loses_to_the_check(s
                     [],
                     h.reader(),
                     _session_ctx(async_sessionmaker(save_engine, expire_on_commit=False)),
+                    holds=holds,
                 )
-                released = (await _allocation(session_factory, alloc.id)).status
+                kept = (await _allocation(session_factory, alloc.id)).status
                 h.unblock.set()
                 result = await asyncio.wait_for(retry, COORDINATION_TIMEOUT)
         finally:
             h.unblock.set()
             await retry_engine.dispose()
             await save_engine.dispose()
-        await _hide_failed(session_factory, h)
+        assert (kept, len(holds.opposed)) == ("ACTIVE", 1)
+        assert h.actions() == ["create_vlan", "add_to_vlan"]
+        assert [r["outcome"] for r in result["results"]] == ["reconnected"]
 
-        assert released == "RELEASED", "the save's check released A while the join was in flight"
-        assert h.actions() == ["create_vlan", "add_to_vlan", "delete_vlan", "remove_from_vlan"]
-        assert [r["outcome"] for r in result["results"]] == ["released"]
+        h.block = None
+        with h.patches():
+            await _reconcile_l2_memberships(
+                str(h.reservation), [], h.reader(), _session_ctx(session_factory)
+            )
+        assert h.actions() == ["create_vlan", "add_to_vlan", "remove_from_vlan", "delete_vlan"]
         rows = await _own_memberships(session_factory, h)
         assert [(r.id, r.status) for r in rows] == [(row_id, "RELEASED")]
+        assert (await _allocation(session_factory, alloc.id)).status == "RELEASED"
         await _assert_invariants(session_factory, h, before)
     finally:
         await _cleanup(session_factory, h)
@@ -824,12 +809,10 @@ async def test_a_retried_nil_join_whose_port_a_save_removes_loses_to_the_check(s
 
 async def test_a_teardown_against_a_reconcile_whose_first_join_is_in_flight(session_factory):
     """A reconcile passed its frozen gate before the reservation froze and is driving
-    its first join on a fresh allocation A (no row yet). The terminal teardown finds no
-    L2 row and its reservation-wide check, on the frozen reservation, releases A and
-    deletes its VLAN. The join then lands: the record-time freeze check parks it FAILED
-    intended RELEASED on A (no allocation lock, WIRE-LEDGER-4), so the port's
-    membership in A's number stays tracked, and the next retry removes it. At no point
-    is a membership ACTIVE on a RELEASED allocation."""
+    its first join on a fresh allocation A. The terminal teardown finds the started row,
+    which owes the removal from then on, and its reservation-wide check keeps A. The join
+    then lands: the record-time freeze check parks it FAILED intended RELEASED on A
+    (WIRE-LEDGER-4), and the next retry removes the port and releases A."""
     from app.services.l2_membership_service import FROZEN_JOIN_PENDING_REMOVAL
     from app.services.nats_consumer import _reconcile_l2_memberships, _teardown_from_ledgers
     from app.services.wiring_retry_service import reattempt_reservation
@@ -860,7 +843,8 @@ async def test_a_teardown_against_a_reconcile_whose_first_join_is_in_flight(sess
                     h.reader(),
                     _session_ctx(async_sessionmaker(teardown_engine, expire_on_commit=False)),
                 )
-                released = (await _allocation(session_factory, alloc.id)).status
+                kept = (await _allocation(session_factory, alloc.id)).status
+                (owed,) = await _own_memberships(session_factory, h)
                 h.unblock.set()
                 await asyncio.wait_for(reconcile, COORDINATION_TIMEOUT)
         finally:
@@ -869,10 +853,13 @@ async def test_a_teardown_against_a_reconcile_whose_first_join_is_in_flight(sess
             await teardown_engine.dispose()
         await _hide_failed(session_factory, h)
 
-        assert released == "RELEASED", (
-            "the teardown's check released A while the join was in flight"
+        assert kept == "ACTIVE"
+        assert (owed.status, owed.intended, owed.claimed_until is None) == (
+            "FAILED",
+            "RELEASED",
+            False,
         )
-        assert h.actions() == ["create_vlan", "add_to_vlan", "delete_vlan"]
+        assert h.actions() == ["create_vlan", "add_to_vlan"]
         (row,) = await _own_memberships(session_factory, h)
         assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == (
             "FAILED",
@@ -888,7 +875,7 @@ async def test_a_teardown_against_a_reconcile_whose_first_join_is_in_flight(sess
             await reattempt_reservation(
                 h.reservation, _session_ctx(session_factory), reader=h.reader()
             )
-        assert h.actions() == ["remove_from_vlan"]
+        assert h.actions() == ["remove_from_vlan", "delete_vlan"]
         assert [c[2] for c in h.calls if c[0] == "remove_from_vlan"] == [alloc.vlan_id]
         (row,) = await _own_memberships(session_factory, h)
         assert row.status == "RELEASED"
@@ -897,18 +884,15 @@ async def test_a_teardown_against_a_reconcile_whose_first_join_is_in_flight(sess
         await _cleanup(session_factory, h)
 
 
-async def test_a_live_reservation_keeps_another_allocation_while_its_row_owes_a_removal(
+async def test_a_row_owing_a_lost_joins_removal_holds_only_the_allocation_it_names(
     session_factory,
 ):
-    """#1413's window 5, right after the owed write by key, on a live reservation: R's
-    row for the port is FAILED intended RELEASED on the RELEASED allocation N, owing the
-    removal of a lost join's add (JOIN_UNDO_PENDING_REMOVAL), and the port may still be
-    in R's other allocation N' (ACTIVE, defined on the switch, no member, no row naming
-    it). A full reconcile that still intends the port drives no add for it (the row
-    owes) and its reservation-wide check keeps N': the owed row counts as a join of a
-    live reservation (clause 1), so no delete_vlan runs. Then the retries converge: the
-    removal from N's number turns the row into a pending join, and the build retry
-    reuses N' and adds the port to it, so the row ends ACTIVE on N'."""
+    """A row an earlier release wrote: FAILED intended RELEASED on the RELEASED allocation N,
+    owing the removal of a lost join's add (JOIN_UNDO_PENDING_REMOVAL), on a live reservation
+    whose other allocation N' no row names. A full reconcile that still intends the port
+    drives no add for it (the row owes), and its check releases N'. The retries converge: the
+    removal from N's number turns the row into a pending join, and the build retry resolves a
+    fresh allocation and joins the port on it."""
     from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL
     from app.services.nats_consumer import _reconcile_l2_memberships
     from app.services.wiring_retry_service import _reattempt_l2_rows
@@ -961,21 +945,20 @@ async def test_a_live_reservation_keeps_another_allocation_while_its_row_owes_a_
                 h.reader(),
                 _session_ctx(session_factory),
             )
-            assert h.calls == [], "no add for a port that owes, and no delete_vlan of N'"
-            kept = await _allocation(session_factory, n_prime_id)
-            assert (kept.status, kept.defined_switch_ids) == ("ACTIVE", [h.switch])
+            assert h.actions() == ["delete_vlan"], "no add for a port that owes"
+            assert (await _allocation(session_factory, n_prime_id)).status == "RELEASED"
 
             await _retry()
             await _retry()
 
-        assert [(a, v) for a, _sid, v in h.calls if a not in ("login", "logout")] == [
-            ("remove_from_vlan", n_vlan),
-            ("add_to_vlan", n_prime_vlan),
-        ]
         (row,) = await _own_memberships(session_factory, h)
-        assert (row.id, row.status, row.vlan_assignment_id) == (row_id, "ACTIVE", n_prime_id)
-        assert (await _allocation(session_factory, n_id)).status == "RELEASED"
-        assert (await _allocation(session_factory, n_prime_id)).status == "ACTIVE"
+        fresh = await _allocation(session_factory, row.vlan_assignment_id)
+        assert (row.id, row.status, fresh.status) == (row_id, "ACTIVE", "ACTIVE")
+        assert fresh.id not in (n_id, n_prime_id)
+        assert [(a, v) for a, _sid, v in h.calls if a in ("add_to_vlan", "remove_from_vlan")] == [
+            ("remove_from_vlan", n_vlan),
+            ("add_to_vlan", fresh.vlan_id),
+        ]
         await _assert_invariants(session_factory, h, before)
     finally:
         await _cleanup(session_factory, h)

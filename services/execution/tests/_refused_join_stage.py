@@ -11,7 +11,9 @@ reservations. Every number of S1's component is assigned. The L2 ledger's FAILED
 - B: a row that owes the removal of (S1, P3) from B's allocation in S1's component, and a
   pending join of (S2, P4) that names no allocation;
 - C: a row that owes the removal of (S1, P5) from C's allocation in S1's component, which
-  D's ACTIVE membership of that port supersedes.
+  D's ACTIVE membership of that port supersedes: D holds C's own number there, on an
+  allocation of its own from before the two switches' components were cabled together
+  (WIRE-LEDGER-16).
 
 The driver child, the driver load, inventory's reads, the fork intent, and cabling's
 fabric lookup are stand-ins; everything from the ledger down is real.
@@ -33,8 +35,9 @@ from tests._held_allocation_stage import P1, P2, P3, HeldStage
 P4, P5 = "0/0/4", "0/0/5"
 NIL = uuid.UUID(int=0)
 OLD = datetime(2026, 1, 1, tzinfo=timezone.utc)
-# The numbers of S1's component that B, C, and D hold; the filler holds every other one.
-B_VLAN, C_VLAN, D_VLAN = 100, 101, 102
+# The numbers of S1's component that B and C hold (D holds C's); the filler holds every other
+# one.
+B_VLAN, C_VLAN = 100, 101
 SEEDED_ATTEMPTS = 2
 SEEDED_REASON = "add_to_vlan failed: boom"
 
@@ -61,11 +64,12 @@ class RefusedJoinStage(HeldStage):
 
     # --- the ledger ---
 
-    async def allocation(self, res, vlan: int, switch: str) -> uuid.UUID:
+    async def allocation(self, res, vlan: int, switch: str, *, fabric=None) -> uuid.UUID:
+        """`fabric`: the fabric id stored with it, when it is not the switch's current one."""
         async with self.sessions() as s:
             va = VlanAssignment(
                 reservation_id=uuid.UUID(res),
-                fabric_id=await self.fabric_id(switch),
+                fabric_id=fabric or await self.fabric_id(switch),
                 vlan_id=vlan,
                 switch_device_ids=[switch],
                 defined_switch_ids=[switch],
@@ -143,7 +147,7 @@ class RefusedJoinStage(HeldStage):
         self.va_a = await self.allocation(self.a, 200, self.s2)
         self.va_b = await self.allocation(self.b, B_VLAN, self.s1)
         self.va_c = await self.allocation(self.c, C_VLAN, self.s1)
-        self.va_d = await self.allocation(self.d, D_VLAN, self.s1)
+        self.va_d = await self.allocation(self.d, C_VLAN, self.s1, fabric=uuid.uuid4())
         await self.fill_component()
         self.refused = await self.failed_row(self.a, self.s1, P1, "ACTIVE", age=refused_age)
         self.a_owed = await self.failed_row(self.a, self.s2, P2, "RELEASED", self.va_a, age=1)

@@ -19,9 +19,8 @@ the release winner re-read the row was never undefined. Now:
     allocation keep both switches; the release winner's trim removes only what it
     deleted from the list as it stands;
   - two joins of one allocation hold their share locks at once;
-  - a retry's join that loses after its add_to_vlan landed, with its undo failing, keeps
-    a row naming that number until a later retry removes the port from it; the row then
-    becomes a pending join, and the next retry re-allocates and adds on the new number;
+  - a retry's join whose start waits on a release that wins is not driven (WIRE-L2-9): its
+    row is a pending join, and the next retry re-allocates and adds on the new number;
   - a failed join on an allocation the retry reads as released is re-resolved before
     its add_to_vlan, which names the fresh allocation's number.
   - two joins on one port, on connections whose plans yield the port's foreign ACTIVE
@@ -35,10 +34,9 @@ the release winner re-read the row was never undefined. Now:
   - the wiring_changed reconcile (issue #2092) settles a stale join the same way, with
     the check at the row's own step under its lock: a port where another reservation's
     ACTIVE membership on an ACTIVE allocation holds the row's number keeps it, also when
-    that membership was committed after the reconcile read its rows; a row another pass
-    holds a build claim on is parked with that claim cleared and no removal driven, also
-    while the build's add is on the wire, which then ends undone; and the check reads
-    the row under its lock, waiting for a claim being written.
+    that membership was committed after the reconcile read its rows; a join another pass
+    has started is left to that pass, also while its add is on the wire (WIRE-L2-9); and the
+    check reads the row under its lock, waiting for a claim being written.
 
 The SQLite suites (test_l2_membership_service.py, test_nats_consumer_vlan_definitions.py,
 test_wiring_retry_l2.py) pin each guard's predicate on one connection; here each party
@@ -1169,22 +1167,14 @@ async def _assert_number_tracked(session_factory, h: _Harness, allocation_id):
             assert allocations[r.vlan_assignment_id].status == "ACTIVE"
 
 
-async def test_a_lost_retry_join_owes_its_removal_until_it_succeeds_then_re_allocates(
+async def test_a_retry_join_whose_start_waits_on_a_release_that_wins_is_not_driven(
     session_factory, pg_engine, tagged, pending
 ):
-    """End to end on a real race: the release holds its guarded UPDATE uncommitted while
-    a retry pass's join waits on the row lock, so the join loses after its add_to_vlan
-    landed on the number N. The retried row named an older, RELEASED allocation until
-    then, and the pass resolved N's for it, so it did not hold N's (WIRE-VLAN-4). Its
-    undo fails: the row owes the removal, and names N from that write on.
-    The next retry removes the port from N and turns the row into a pending join, still
-    on N; the one after re-allocates and adds on the fresh number. At every step a row
-    names N until the removal succeeded, and no ACTIVE membership sits on an allocation
-    that is not ACTIVE."""
-    from app.services.l2_membership_service import (
-        JOIN_LOST_ALLOCATION_RELEASED,
-        JOIN_UNDO_PENDING_REMOVAL,
-    )
+    """End to end on a real race: the release holds its guarded UPDATE uncommitted while a
+    retry pass's join, resolved on that allocation, starts. The start is seen waiting on the
+    allocation's row lock; once the release commits it finds the allocation RELEASED, so
+    add_to_vlan is not driven and the row is a pending join under the lost-allocation reason
+    (WIRE-L2-9). The next retry re-allocates and adds on the fresh number."""
     from app.services.vlan_service import _derive_vlan_id
     from app.services.wiring_retry_service import _reattempt_l2_rows
 
@@ -1223,8 +1213,6 @@ async def test_a_lost_retry_join_owes_its_removal_until_it_succeeds_then_re_allo
         retry_engine, retry_app = tagged("retry")
         outcomes: list[bool] = []
         with h.patches(wires=wires):
-            # Pass 1: the join loses to a held release, and its undo fails.
-            h.fail = {"remove_from_vlan"}
             release = pending.task(
                 _releaser(
                     "no_removal",
@@ -1243,46 +1231,20 @@ async def test_a_lost_retry_join_owes_its_removal_until_it_succeeds_then_re_allo
             gate.proceed.set()
             await asyncio.wait_for(asyncio.gather(release, retry), COORDINATION_TIMEOUT)
             assert release_was_holding and waited and outcomes == [True]
-            assert h.of("add_to_vlan") == [(switch, vlan_id)]
-            assert set(h.of("remove_from_vlan")) == {(switch, vlan_id)}
+            assert h.of("add_to_vlan") == h.of("remove_from_vlan") == []
             row = await _own_row(session_factory, rid)
-            assert (row.status, row.intended, row.last_error, row.vlan_assignment_id) == (
-                "FAILED",
-                "RELEASED",
-                JOIN_UNDO_PENDING_REMOVAL,
-                alloc,
-            )
-            await _assert_number_tracked(session_factory, h, alloc)
-
-            # Pass 2: the removal succeeds; the row is a pending join, still on N.
-            h.fail = set()
-            h.calls.clear()
-            await _retry(_session_ctx(session_factory))
-            assert h.of("remove_from_vlan") == [(switch, vlan_id)]
-            assert h.of("add_to_vlan") == []
-            row = await _own_row(session_factory, rid)
-            assert (row.status, row.intended, row.last_error, row.vlan_assignment_id) == (
+            assert (row.status, row.intended, row.last_error, row.claimed_until) == (
                 "FAILED",
                 "ACTIVE",
                 JOIN_LOST_ALLOCATION_RELEASED,
-                alloc,
+                None,
             )
-            # Hide the row from the gate stack's own tick again (the pending join was
-            # written with attempts 0); the pass below loads it by id.
-            async with session_factory() as s:
-                await s.execute(
-                    update(L2PortAssignment)
-                    .where(L2PortAssignment.id == rid)
-                    .values(attempts=HIDDEN_ATTEMPTS)
-                )
-                await s.commit()
 
-            # Pass 3: re-allocated, then added on the fresh number.
             h.calls.clear()
             await _retry(_session_ctx(session_factory))
             allocations = await _own_allocations(session_factory, h)
             (fresh,) = [a for a in allocations.values() if a.status == "ACTIVE"]
-            assert fresh.vlan_id != vlan_id
+            assert fresh.id != alloc
             assert h.of("add_to_vlan") == [(switch, fresh.vlan_id)]
             row = await _own_row(session_factory, rid)
             assert (row.status, row.vlan_assignment_id) == ("ACTIVE", fresh.id)
@@ -2030,9 +1992,8 @@ async def test_a_holder_committed_after_the_reconcile_read_keeps_the_port_on_pos
     committed, on its own connection, after the reconcile read the reservation's FAILED
     rows and before the row's step in the apply. The check, under the row's lock at
     that step, sees it: no removal is driven. A row no pass claimed is released with no
-    driver call; a row another pass claimed in the same window (a retry's build claim,
-    committed with the holder) is parked FAILED intended RELEASED under the stale-build
-    reason, attempts 0, its claim cleared and no hold written, for the release retry.
+    driver call; a join another pass started in the same window (its claim committed with
+    the holder) is left to that pass, every value kept.
     The holder's row and every other foreign row are unchanged. (A holder committed
     after the check, before the driver call, is the two-step window the specification
     records; it is not pinned here.)"""
@@ -2097,15 +2058,12 @@ async def test_a_holder_committed_after_the_reconcile_read_keeps_the_port_on_pos
         assert h.of("remove_from_vlan") == []
         row = await _own_row(session_factory, rid)
         if claimed:
-            from app.services.nats_consumer import WIRING_STALE_BUILD_REASON
-
-            assert (row.status, row.intended, row.attempts, row.last_error) == (
+            assert (row.status, row.intended, row.last_error) == (
                 "FAILED",
-                "RELEASED",
-                0,
-                WIRING_STALE_BUILD_REASON,
+                "ACTIVE",
+                JOIN_LOST_ALLOCATION_RELEASED,
             )
-            assert (row.claimed_until, row.vlan_assignment_id) == (None, released)
+            assert (row.claimed_until, row.vlan_assignment_id) == (claim, released)
         else:
             assert (row.status, row.claimed_until, row.vlan_assignment_id) == (
                 "RELEASED",
@@ -2127,29 +2085,25 @@ async def test_a_holder_committed_after_the_reconcile_read_keeps_the_port_on_pos
 
 
 @pytest.mark.parametrize("port", ["9/9/1", "9/9/3"], ids=["number_held", "number_free"])
-async def test_a_build_in_flight_when_the_reconcile_reaches_its_row_ends_undone_on_postgres(
+async def test_a_save_that_drops_the_port_waits_for_a_join_in_flight_on_postgres(
     session_factory, pending, port
 ):
-    """Review of #2102, must-fix 1, each party on its own connection. A lost join's row
-    R on the released allocation's number N is retried: the retry claims R, reads the
-    port as intended, resolves a fresh allocation Y, and its add_to_vlan of Y's number
-    blocks in the driver. The save drops the port and the wiring_changed reconcile runs
-    to the end. On 9/9/1, where another reservation's ACTIVE membership on an ACTIVE
-    allocation holds N (the foreign rows `_seed` writes), R is parked FAILED intended
-    RELEASED, attempts 0, its claim cleared, and N is never removed; on 9/9/3 the same
-    park is followed by the removal of N and R ends RELEASED. Either way the
-    reservation-wide check releases Y, and once the add returns the build loses to that
-    release: its add is undone (Y's number removed from the port) and its failure write
-    is refused, so R keeps the reconcile's values. On 9/9/1 a later retry then releases
-    R with no driver call (WIRE-LEDGER-16). No own ACTIVE membership is left and every
-    foreign row is unchanged."""
-    from app.services.nats_consumer import WIRING_STALE_BUILD_REASON, _reconcile_l2_memberships
+    """Review of #2102, must-fix 1, each party on its own connection. A lost join's row R on
+    the released allocation's number N is retried: the retry reads the port as intended,
+    resolves a fresh allocation Y, starts the join on it, and its add_to_vlan of Y's number
+    blocks in the driver. The save drops the port and the wiring_changed reconcile runs to
+    the end: R is the retry's (WIRE-L2-9), so it changes no value of R, drives nothing, keeps
+    Y, and is not done (`ParkHolds.opposed`). The join is recorded ACTIVE on Y; the save
+    applied again removes the port from Y's number and releases Y. N is never removed,
+    whether another reservation holds it live on the port (9/9/1, the foreign rows `_seed`
+    writes) or not."""
+    from app.services.nats_consumer import _reconcile_l2_memberships
     from app.services.vlan_service import _derive_vlan_id
+    from app.services.wiring_claim import ParkHolds
     from app.services.wiring_retry_service import _reattempt_l2_rows
 
     h = _Harness(n_switches=1)
     switch = h.switches[0]
-    held = port == "9/9/1"
     preferred = _derive_vlan_id(str(h.reservation))
     vlan = next(n for n in await _free_vlan_numbers(session_factory, 2) if n != preferred)
     wires = [
@@ -2164,6 +2118,7 @@ async def test_a_build_in_flight_when_the_reconcile_reaches_its_row_ends_undone_
         }
     ]
     pending.harnesses.append(h)
+    holds = ParkHolds()
     try:
         released = await _seed(
             session_factory, h, vlan, scope=[switch], defined=[], status="RELEASED"
@@ -2173,52 +2128,41 @@ async def test_a_build_in_flight_when_the_reconcile_reaches_its_row_ends_undone_
         rows = [await _own_row(session_factory, rid)]
         h.block = ("add_to_vlan", switch)
 
+        async def _the_save(**kwargs):
+            h._wires = []
+            await _reconcile_l2_memberships(
+                str(h.reservation), [], h.reader(), _session_ctx(session_factory), **kwargs
+            )
+
+        def _values(row):
+            return row.status, row.intended, row.vlan_assignment_id, row.claimed_until
+
         with h.patches(wires=wires):
             retry = pending.task(
                 _reattempt_l2_rows(rows, _session_ctx(session_factory), ctx=h.reader())
             )
             assert await asyncio.to_thread(h.blocked.wait, COORDINATION_TIMEOUT)
-            assert (await _own_row(session_factory, rid)).claimed_until is not None
-            # The save lands: the reconcile reads no intended wire.
-            h._wires = []
-            await _reconcile_l2_memberships(
-                str(h.reservation), [], h.reader(), _session_ctx(session_factory)
-            )
-            parked = await _own_row(session_factory, rid)
+            started = await _own_row(session_factory, rid)
+            allocations = await _own_allocations(session_factory, h)
+            (fresh,) = [a for a in allocations.values() if a.id != released]
+            assert _values(started)[:3] == ("FAILED", "ACTIVE", fresh.id)
+            assert started.claimed_until is not None
+            await _the_save(holds=holds)
+            assert _values(await _own_row(session_factory, rid)) == _values(started)
+            assert holds.opposed == {(switch, port, str(fresh.id))}
             assert not h.block_returned
             h.unblock.set()
             await asyncio.wait_for(retry, COORDINATION_TIMEOUT)
 
-        allocations = await _own_allocations(session_factory, h)
-        (fresh,) = [a for a in allocations.values() if a.id != released]
-        assert fresh.status == "RELEASED" and fresh.vlan_id != vlan
-        removal = [] if held else [(switch, vlan)]
-        assert h.of("add_to_vlan") == [(switch, fresh.vlan_id)]
-        assert h.of("remove_from_vlan") == [*removal, (switch, fresh.vlan_id)]
-        row = await _own_row(session_factory, rid)
-        if held:
-            assert (parked.status, parked.intended, parked.attempts, parked.last_error) == (
-                "FAILED",
-                "RELEASED",
-                0,
-                WIRING_STALE_BUILD_REASON,
-            )
-            assert (parked.claimed_until, parked.vlan_assignment_id) == (None, released)
-            # The build's failure write was refused: R is as the reconcile parked it.
-            assert (row.status, row.intended, row.attempts, row.last_error) == (
-                "FAILED",
-                "RELEASED",
-                0,
-                WIRING_STALE_BUILD_REASON,
-            )
-            assert (row.claimed_until, row.vlan_assignment_id) == (None, released)
-            h.calls.clear()
-            with h.patches(wires=[]):
-                await _reattempt_l2_rows([row], _session_ctx(session_factory), ctx=h.reader())
+            assert h.of("add_to_vlan") == [(switch, fresh.vlan_id)]
             assert h.of("remove_from_vlan") == []
             row = await _own_row(session_factory, rid)
-        assert (row.status, row.intended, row.claimed_until) == ("RELEASED", "RELEASED", None)
-        assert row.vlan_assignment_id == released
+            assert _values(row) == ("ACTIVE", "ACTIVE", fresh.id, None)
+            await _the_save()
+
+        assert h.of("remove_from_vlan") == [(switch, fresh.vlan_id)]
+        assert (await _own_row(session_factory, rid)).status == "RELEASED"
+        assert (await _own_allocations(session_factory, h))[fresh.id].status == "RELEASED"
         await _assert_invariants(session_factory, h, before)
     finally:
         await pending.settle()
@@ -2233,10 +2177,10 @@ async def test_the_reconciles_check_waits_for_a_claim_being_written_on_postgres(
     row lock with a write uncommitted, as a retry's claim compare-and-swap would: a live
     build claim, or R's release. The number is held live on the port by another
     reservation. The step is seen waiting on the lock in pg_stat_activity and, once the
-    write commits, judges the committed row: under the committed claim R is parked
-    FAILED intended RELEASED with the claim cleared and None is answered; a row released
-    meanwhile is answered as it is, RELEASED, which `RemovalParks` declines. Read
-    without the lock, the step sees no claim and releases R over the committed claim."""
+    write commits, judges the committed row: under the committed claim R is left as it is and
+    None is answered; a row released meanwhile is answered as it is, RELEASED, which
+    `RemovalParks` declines. Read without the lock, the step sees no claim and releases R
+    over the committed claim."""
     from datetime import datetime, timedelta, timezone
 
     from app.services.l2_membership_service import park_stale_l2_build_unless_number_held
@@ -2282,13 +2226,12 @@ async def test_the_reconciles_check_waits_for_a_claim_being_written_on_postgres(
         row = await _own_row(session_factory, rid)
         if then == "claim_commits":
             assert answer is None
-            assert (row.status, row.intended, row.attempts, row.last_error) == (
+            assert (row.status, row.intended, row.last_error, row.claimed_until) == (
                 "FAILED",
-                "RELEASED",
-                0,
-                WIRING_STALE_BUILD_REASON,
+                "ACTIVE",
+                JOIN_LOST_ALLOCATION_RELEASED,
+                claim,
             )
-            assert row.claimed_until is None
         else:
             assert (answer.status, answer.intended) == ("RELEASED", "RELEASED")
             assert (row.status, row.last_error) == ("RELEASED", JOIN_LOST_ALLOCATION_RELEASED)

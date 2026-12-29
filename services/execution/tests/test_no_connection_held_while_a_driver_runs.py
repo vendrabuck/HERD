@@ -381,13 +381,12 @@ def test_no_driver_call_in_the_source_follows_an_open_transaction():
         "_apply_l2_memberships",
         "_apply_l3_adjacency",
         "_apply_one_port_action",
-        "_apply_one_vlan_action",
+        "_drive_vlan_call",
         "_apply_wiring_pairs",
         "_drive_l3_route",
         "_drive_run",
         "_run_recipe_step",
         "_run_vlan_definition_op",
-        "_undo_lost_join",
         "load_driver",
     }
 

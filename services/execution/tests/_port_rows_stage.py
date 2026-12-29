@@ -173,14 +173,15 @@ class PortRowsStage(MovedJoinStage):
         self.configured[self.s1, P1] = {self.older_vlan, self.vlan}
 
     async def a_join_that_lands_after_its_row_was_parked(self) -> None:
-        """A retry holds P1's pending join on N1 while a save joins P1 on N0 and parks that
-        row; the retry's add then succeeds and is recorded."""
+        """A retry has started P1's join on N1 and its claim has ended when a save joins P1 on
+        N0 and parks that row; the retry's add then succeeds and is recorded."""
         await self.seed()
         row = await self.seed_row(P1, status="FAILED", last_error="add_to_vlan failed: boom")
         self.join_components()
         claims = WiringRowClaims()
         async with self.sessions() as s:
             assert await claims.claim(s, L2PortAssignment, row, intended="ACTIVE")
+        await self.set_row(row, claimed_until=T0)
         await self.save(P1, self.far)
         self.configured[self.s1, P1].add(self.vlan)
         async with self.sessions() as s:
@@ -378,16 +379,17 @@ async def two_pending_joins_and_one_tick(stage: PortRowsStage, order: str):
 
 
 async def two_pending_joins_of_which_a_tick_reads_one(stage: PortRowsStage):
-    """Another pass holds the second pending join while a tick lands the first one's add,
-    so this tick leaves it. The first tick after the hold ends settles it."""
+    """Another pass has started the second pending join, so a tick starts no other join of
+    the port. The first tick after that claim's end drives the older one and settles the
+    other at the gate."""
     until = datetime.now(timezone.utc) + timedelta(hours=1)
     _n0_row, n1_row = await stage.two_rows(PENDING, PENDING, "n0_first", claimed_until=until)
     await stage.tick(P1, stage.far)
-    assert await stage.state() == {stage.n0: ACTIVE, stage.n1: PENDING}
+    assert stage.port_calls() == []
+    assert await stage.state() == {stage.n0: PENDING, stage.n1: PENDING}
     await stage.set_row(n1_row, claimed_until=None)
-    opened = stage.sessions_opened
-    assert await stage.tick(P1, stage.far) == []
-    assert stage.sessions_opened == opened
+    await stage.tick(P1, stage.far)
+    assert stage.port_calls() == [("add_to_vlan", stage.older_vlan)]
     await stage.check_owed_beside(ACTIVE)
     await _the_tick_removes_the_settled_join(stage)
 

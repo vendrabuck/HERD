@@ -59,7 +59,8 @@ from app.services.l1_assignment_service import (
     all_assignments_for_reservation,
     get_wiring_state,
 )
-from app.services.l2_membership_service import all_memberships_for_reservation
+from app.services.l2_membership_service import all_memberships_for_reservation, is_started_join
+from app.services.nats_consumer import WIRING_SYSTEM_USER
 from app.services.route_service import all_route_assignments_for_reservation
 from app.services.unreleased_ports import unreleased_port_holds
 from app.services.wiring.upstream import TransientUpstreamError
@@ -89,6 +90,12 @@ UPSTREAM_UNAVAILABLE_DETAIL = "Upstream service unavailable"
 REDRIVE_NOT_ENDED_DETAIL = (
     "Reservation wiring is not frozen; pinned release rows are re-driven only after "
     "the reservation has ended"
+)
+
+# A retry of a wiring run that joined a port to a VLAN (CFG-RUN-13).
+RETRY_WIRING_JOIN_DETAIL = (
+    "A port's VLAN join made by a reservation's wiring cannot be retried as a run; use Retry "
+    "failed on the reservation's Wiring tab instead"
 )
 
 # Pinned: the by-id run reads answer an unknown run and a run on a device the
@@ -694,7 +701,8 @@ async def retry_run(
     db: AsyncSession = Depends(get_db),
     authorization: str | None = Header(None),
 ):
-    """Retry a failed execution run. Admin only.
+    """Retry a failed execution run. Admin only. A wiring pass's `add_to_vlan` is refused with
+    409: the reservation's wiring retry drives the join.
 
     The new run keeps the original run's user (CFG-RUN-5); its initiator is `retry`
     and its `retried_by` is the retrying admin's JWT subject (CFG-RUN-10).
@@ -704,6 +712,9 @@ async def retry_run(
         raise HTTPException(status_code=404, detail=RUN_NOT_FOUND_DETAIL)
     if original.status not in ("FAILED", "TIMEOUT"):
         raise HTTPException(status_code=400, detail="Only failed or timed-out runs can be retried")
+    # A wiring join is driven only for a row committed first (WIRE-L2-9), which a run is not.
+    if original.action == "add_to_vlan" and original.user_id == WIRING_SYSTEM_USER:
+        raise HTTPException(status_code=409, detail=RETRY_WIRING_JOIN_DETAIL)
     input_params = original.input_params or {}
     # A retry repeats what the original run was, dry run included (issue #1091):
     # retrying a failed dry run for real would push a configuration nobody asked
@@ -777,6 +788,10 @@ class WiringConnectionStatus(BaseModel):
     to connect) from a FAILED teardown (still needs to disconnect) instead of the
     row's status alone, which is FAILED either way.
 
+    `in_progress` (additive field) is true while a pass is joining the row's port to its VLAN
+    (an L2 row FAILED intended ACTIVE under a live claim, WIRE-L2-9): the switch was asked, or
+    is about to be, and the result is not recorded yet, so the row has not failed.
+
     `switch_name` (issue #2139; additive field) is the name of the switch the row is
     on, read from inventory once per status read (`device_names.fetch_device_names`),
     so a person reads the unit's name instead of its id. It is null when the name
@@ -810,6 +825,7 @@ class WiringConnectionStatus(BaseModel):
     attempts: int
     last_error: str | None = None
     retryable: bool
+    in_progress: bool = False
     created_at: datetime | None = None
     released_at: datetime | None = None
     settle_token: str | None = None
@@ -945,6 +961,7 @@ async def internal_wiring_status(
             port=row.port,
             vlan_assignment_id=row.vlan_assignment_id,
             vlan=vlan_by_va.get(row.vlan_assignment_id),
+            in_progress=is_started_join(row),
             status=row.status,
             intended=row.intended,
             attempts=row.attempts,
@@ -1225,10 +1242,9 @@ async def settle_wiring_row_by_hand(
     answers `already_settled`, and runs the allocation check again.
 
     Refused with 404 for a row that is not this reservation's on this layer, and with 409
-    when the reservation has not ended, when the row is ACTIVE, was RELEASED by anything
-    else, is being driven, or changed since `settle_token` was read, and when
-    `checked_vlan_ids` lacks a VLAN number this call asks for (the detail names them).
-    A refused call writes nothing.
+    when the reservation has not ended, or when the row is ACTIVE, was RELEASED by anything
+    else, is being driven, or changed since `settle_token` was read. A refused call writes
+    nothing.
     """
     try:
         return await settle_wiring_row(

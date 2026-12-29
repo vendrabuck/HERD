@@ -6,17 +6,18 @@ ACTIVE row for it; and a pending join of a port that is ACTIVE on another alloca
 settled by the pass that meets it. Proven with the real functions on PostgreSQL 16:
 
   - the staged sequences of _port_rows_stage.py, through the real reconcile and retry tick;
-  - a tick inside its add on N1 while a save parks that row and joins the port on N0, the
-    add then landing: one ACTIVE row, the other owing its removal, and one save without the
-    port, or the next tick, ends it;
+  - a tick inside its add on N1, its claim ended, while a save parks that row and joins the
+    port on N0, the add then landing: one ACTIVE row, the other owing its removal, and one
+    save without the port, or the next tick, ends it;
   - the same, and then the port leaves and a row on a second number is recorded on it before
     the next tick: the removal from the landed add's number is driven all the same;
   - the same, with the parked row's removal driven by another tick before the add lands:
     the port comes to have two ACTIVE rows, and one save without it removes both;
   - two passes at once on one pending join beside an ACTIVE row, the second seen waiting on
     the row's lock while the first settles it: one settlement, one removal later;
-  - a save that joins the port on N0's pending row while a tick is inside its add on N1's:
-    the save leaves the held row to the tick, whose add fails, and the next tick settles it.
+  - a save that wants the port on N0 while a tick is inside its add on N1, its claim live:
+    the save starts nothing and is not done; the add fails, and the save applied again
+    settles N1's row.
 
 Used ledger (issue #819 and docs/specs/TESTING.md): every test runs in a scratch schema of
 its own, created and committed for the test and dropped after, whose tables are built from
@@ -40,6 +41,7 @@ from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services import l2_membership_service as l2
 from app.services.nats_consumer import _reconcile_l2_memberships
+from app.services.wiring_claim import ParkHolds
 from app.services.wiring_retry_service import reattempt_reservation, run_wiring_retry_tick
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import select, text
@@ -205,9 +207,10 @@ async def test_a_pending_join_whose_number_the_port_holds_is_released(make_stage
 # --- a tick's add on N1 while a save joins the port on N0 ---
 
 
-async def _add_lands_after(stage: LiveStage, wires, meanwhile) -> None:
-    """P1's row is a pending join on N1. A tick claims it and is inside its add on N1 when
-    `meanwhile(reader)` runs to its end; the add then succeeds and the tick ends."""
+async def _add_lands_after(stage: LiveStage, wires, meanwhile, *, claim_ended=True) -> None:
+    """P1's row is a pending join on N1. A tick has started it and is inside its add on N1
+    when `meanwhile(reader)` runs to its end, by default after the tick's claim has ended (a
+    holder slower than its claim allows); the add then succeeds and the tick ends."""
     entered, release = threading.Event(), threading.Event()
     stage.gate = (entered, release)
 
@@ -215,6 +218,8 @@ async def _add_lands_after(stage: LiveStage, wires, meanwhile) -> None:
         tick = asyncio.create_task(run_wiring_retry_tick(stage.factory(), reader=reader))
         try:
             assert await asyncio.to_thread(entered.wait, WAIT_SECONDS)
+            if claim_ended:
+                await stage.end_claims()
             await meanwhile(reader)
         finally:
             release.set()
@@ -369,26 +374,31 @@ async def test_two_passes_at_once_settle_a_pending_join_once(stage, other):
     assert await stage.state() == {stage.n0: ACTIVE}
 
 
-async def test_a_save_that_joins_beside_a_pending_join_a_tick_is_driving(stage):
+async def test_a_save_waits_for_a_join_a_tick_has_started_on_another_allocation(stage):
     """Two pending joins, on N0 and N1, and two writers. The tick is inside its add on N1
-    when the save joins the port on N0's own row, which does not touch N1's. The save's
-    settlement leaves N1's row to the tick that holds it. The add fails, and the next tick
-    settles the row: one row in the join direction."""
+    when a save wants the port on N0: it drives nothing for the port, changes neither row,
+    and is not done (`ParkHolds.opposed`). The add fails, and the tick goes on to its next
+    row, the join on N0; the save applied again settles N1's row, whose removal the next tick
+    drives."""
     # N1's row is the older one, so the tick drives it first and stops there.
     n0_row, n1_row = await stage.two_rows(PENDING, PENDING, "n1_first")
     wires = stage.wires(P1, stage.far)
     stage.refuse_numbers = {("add_to_vlan", stage.vlan)}
+    holds = ParkHolds()
 
     async def the_save(reader):
-        await _reconcile_l2_memberships(stage.a, wires, reader.fresh(), stage.factory())
-        assert await stage.state() == {stage.n0: ACTIVE, stage.n1: PENDING}
+        await _reconcile_l2_memberships(
+            stage.a, wires, reader.fresh(), stage.factory(), holds=holds
+        )
+        assert await stage.state() == {stage.n0: PENDING, stage.n1: PENDING}
+        assert set(stage.port_calls()) <= {("add_to_vlan", stage.vlan)}
 
-    await _add_lands_after(stage, wires, the_save)
+    await _add_lands_after(stage, wires, the_save, claim_ended=False)
+    assert holds.opposed == {(stage.s1, P1, str(stage.n1))}
+    assert await stage.state() == {stage.n0: ACTIVE, stage.n1: PENDING}
+    await stage.save(P1, stage.far)
     assert (await stage.row(n0_row))[:2] == ACTIVE
-    assert await stage.row(n1_row) == (*PENDING, stage.n1)
-    opened = stage.sessions_opened
-    await stage.tick(P1, stage.far)
-    assert stage.sessions_opened == opened
+    assert await stage.row(n1_row) == (*OWED, stage.n1)
     await stage.check_owed_beside(ACTIVE)
     stage.drives.clear()
     await stage.tick(P1, stage.far)

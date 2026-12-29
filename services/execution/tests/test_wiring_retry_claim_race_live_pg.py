@@ -1718,15 +1718,16 @@ async def test_a_build_failure_landing_after_the_freeze_and_teardown_is_released
     session_factory, layer
 ):
     """Issue #1501, staged with events on a used ledger. A reconcile apply (the real
-    shared apply: key-based failure writes, no claims) is inside its build's driver call
-    when the reservation ends: the real freeze and the real teardown run, and the
-    teardown reads no row of this reservation. The build then fails and the apply
-    records the failure by key, after the freeze and after the teardown's read. The
-    write reads the freeze in its own statement on Postgres and records FAILED intended
-    RELEASED, attempts 0; a scoped tick then removes it and the row is RELEASED (on L2
-    the emptied allocation too). Before #1501 the row was FAILED intended ACTIVE, which
-    no tick selects on a frozen reservation. The other frozen reservation's rows, and
-    every other foreign row, are unchanged.
+    shared apply: key-based failure writes, no claims) is inside its build's driver call when
+    the reservation ends: the real freeze and the real teardown run. On L1 and L3 the teardown
+    reads no row of this reservation, and the build that then fails is recorded by key, after
+    the freeze and after the teardown's read. On L2 it reads the row the join was started on,
+    which owes the removal from then on under the pass's claim (WIRE-L2-9), and the failure is
+    recorded on that row. The write reads the freeze in its own statement on Postgres and
+    records FAILED intended RELEASED, attempts 0; a scoped tick then removes it and the row is
+    RELEASED (on L2 the emptied allocation too). Before #1501 the row was FAILED intended
+    ACTIVE, which no tick selects on a frozen reservation. The other frozen reservation's
+    rows, and every other foreign row, are unchanged.
 
     The write leaves attempts 0, so between it and `_hide` (a few milliseconds) a
     stack's own tick could select the row; on a throwaway Postgres there is no stack.
@@ -1822,9 +1823,10 @@ async def test_a_build_failure_landing_after_the_freeze_and_teardown_is_released
         try:
             await _wait_entered(entered, builder)
             await _reservation_ends()
-            assert await _reservation_rows(session_factory, model, reservation_id) == [], (
-                "the teardown must run before the build's failure is recorded"
-            )
+            seen = await _reservation_rows(session_factory, model, reservation_id)
+            assert [r[1:] for r in seen] == (
+                [("FAILED", "RELEASED", 0)] if layer == "l2" else []
+            ), "the teardown must run before the build's failure is recorded"
         finally:
             release.set()
             await asyncio.wait_for(builder, COORDINATION_TIMEOUT)
