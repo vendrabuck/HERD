@@ -917,7 +917,10 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   A refusal stops only the joins of its component, in a fork save (issue #2231) and in a
   retry (WIRE-RETRY-8) alike. The save drives its removals, its joins in other components,
   and its Layer 3 pass, and its version is stamped, so nothing is dead-lettered and the
-  retry tick tries the refused joins. No switch is asked for a refused join. One function
+  retry tick tries the refused joins up to `WIRING_RETRY_MAX_ATTEMPTS` (WIRE-RETRY-8), about
+  ten minutes at the defaults. After that a number that becomes free is not used by itself,
+  since the stamped version leaves the lag sweep nothing to apply: a person joins the port,
+  with a manual retry or with a fork save that keeps it. No switch is asked for a refused join. One function
   records it for both passes, `record_refused_join`: the port has a row `FAILED` intended
   `ACTIVE`, unclaimed, with one more attempt and the fixed reason `no free VLAN number in the
   switch's cabling component`. A port with no pending join gets a new row that names no
@@ -926,10 +929,13 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   read it and no other pass holds it. When another pass, which may have read an older fork,
   has released that row or turned it to its removal meanwhile, a save records its refusal on
   the port as it stands then, on a new row or on another pending join of the port, and a
-  retry records nothing. Two cases differ. A pending join on an `ACTIVE`
-  allocation, which cannot reach the component or it would have answered, is parked there as
-  an owed removal in the same commit as the new row, as the start of a join parks it
-  (WIRE-L2-9): with the retryable reason on it the tick would join the port on that number.
+  retry records nothing. The one
+  written is the port's oldest pending join. Two cases differ. When it names an `ACTIVE`
+  allocation, which does not reach the component (one that does is the answer, WIRE-VLAN-1),
+  the refusal is recorded on the port's pending join that names no allocation, and the oldest
+  is left as it is; with no such row the oldest is parked there as an owed removal in the
+  same commit as a new row, as the start of a join parks it (WIRE-L2-9), so the retry drives
+  no join on it.
   A port that owes the removal of a lost join gets no row: that row becomes the pending join
   once the removal succeeded (WIRE-VLAN-4). \
   So a refused join holds no number. A new row names no allocation; one that keeps its
@@ -948,7 +954,7 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   number for its own refused joins: a reservation with a member in the component has its
   allocation there, and is answered with that instead of refused (WIRE-VLAN-1). \
   Enforced in: `services/execution/app/services/vlan_service.py` (`find_or_assign_allocation`, `NoFreeVlanNumber`); `services/execution/app/services/l2_join_numbers.py` (`resolve_add_allocations`, `drivable_joins`, `record_refused_join`); `services/execution/app/services/nats_consumer.py` (`_reconcile_l2_memberships`) \
-  Pinned by: `services/execution/tests/test_vlan_service_edges.py` (`test_assign_vlan_raises_when_all_in_use`); `services/execution/tests/test_allocation_held_while_removal_owed.py` (`test_a_nearly_full_pool_still_assigns_its_last_free_number`, `test_a_pool_whose_last_free_number_is_held_refuses_with_a_permanent_error`, `test_each_ending_with_the_switch_down_holds_one_number`); `services/execution/tests/test_a_refused_number_stops_only_its_own_joins.py` (`test_every_part_of_a_save_but_the_refused_joins_is_applied`, `test_a_join_refused_again_is_recorded_on_the_same_row`, `test_a_pending_join_keeps_the_released_allocation_it_names`, `test_of_two_pending_joins_the_oldest_records_the_refusal`, `test_a_pending_join_on_a_number_out_of_reach_is_parked_there`, `test_an_owed_removal_keeps_its_row_beside_the_refused_join`, `test_a_port_that_owes_a_lost_join_s_removal_gets_no_second_row`, `test_a_join_another_pass_drives_is_left_to_it`, `test_a_save_without_the_port_settles_the_refused_join_undriven`, `test_at_the_attempts_cap_no_tick_drives_it_and_a_save_does`, `test_the_end_after_the_refusal_settles_the_row_undriven`, `test_a_save_whose_reservation_ended_meanwhile_records_no_refusal`, `test_a_tick_that_wrote_the_row_after_the_refusal_is_not_overwritten`, `test_a_refusal_is_recorded_only_on_the_row_as_read`, `test_a_tick_that_read_an_older_fork_leaves_the_refused_port_a_join`, `test_the_port_s_other_pending_join_out_of_reach_is_parked_when_the_first_is_gone`, `test_an_unanswered_fabric_lookup_is_redelivered`, `test_each_refused_join_of_a_save_is_logged_once`); `services/execution/tests/test_refused_join_leaves_the_batch_going_live_pg.py` (`test_a_save_applies_everything_but_the_refused_joins`, `test_a_freeze_waits_for_the_record_of_a_refusal_and_the_teardown_reads_its_row`, `test_the_record_of_a_refusal_waits_for_a_freeze_and_writes_no_row`)
+  Pinned by: `services/execution/tests/test_vlan_service_edges.py` (`test_assign_vlan_raises_when_all_in_use`); `services/execution/tests/test_allocation_held_while_removal_owed.py` (`test_a_nearly_full_pool_still_assigns_its_last_free_number`, `test_a_pool_whose_last_free_number_is_held_refuses_with_a_permanent_error`, `test_each_ending_with_the_switch_down_holds_one_number`); `services/execution/tests/test_a_refused_number_stops_only_its_own_joins.py` (`test_every_part_of_a_save_but_the_refused_joins_is_applied`, `test_a_join_refused_again_is_recorded_on_the_same_row`, `test_a_pending_join_keeps_the_released_allocation_it_names`, `test_of_two_pending_joins_the_oldest_records_the_refusal`, `test_a_pending_join_on_a_number_out_of_reach_is_parked_there`, `test_a_pending_join_that_names_no_allocation_records_it_for_one_out_of_reach`, `test_an_owed_removal_keeps_its_row_beside_the_refused_join`, `test_a_port_that_owes_a_lost_join_s_removal_gets_no_second_row`, `test_a_join_another_pass_drives_is_left_to_it`, `test_a_save_without_the_port_settles_the_refused_join_undriven`, `test_at_the_attempts_cap_no_tick_drives_it_and_a_save_does`, `test_a_save_with_every_join_refused_still_defines_a_new_switch_between`, `test_the_end_after_the_refusal_settles_the_row_undriven`, `test_a_save_whose_reservation_ended_meanwhile_records_no_refusal`, `test_a_tick_that_wrote_the_row_after_the_refusal_is_not_overwritten`, `test_a_refusal_is_recorded_only_on_the_row_as_read`, `test_a_tick_that_read_an_older_fork_leaves_the_refused_port_a_join`, `test_the_port_s_other_pending_join_out_of_reach_is_parked_when_the_first_is_gone`, `test_an_unanswered_fabric_lookup_is_redelivered`, `test_each_refused_join_of_a_save_is_logged_once`); `services/execution/tests/test_refused_join_leaves_the_batch_going_live_pg.py` (`test_a_save_applies_everything_but_the_refused_joins`, `test_a_freeze_waits_for_the_record_of_a_refusal_and_the_teardown_reads_its_row`, `test_the_record_of_a_refusal_waits_for_a_freeze_and_writes_no_row`)
 - **WIRE-VLAN-4.** An allocation is released when no membership row that is not `RELEASED`
   names it (`named_by_an_unreleased_membership`), read in the release's own `UPDATE`. One
   function decides it, `release_allocation_if_orphaned`, and nothing else is asked anywhere:

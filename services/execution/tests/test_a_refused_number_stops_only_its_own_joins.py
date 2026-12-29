@@ -196,9 +196,8 @@ async def test_of_two_pending_joins_the_oldest_records_the_refusal(stage):
 
 
 async def test_a_pending_join_on_a_number_out_of_reach_is_parked_there(stage):
-    """A pinned pending join names an ACTIVE allocation that no longer reaches the switch.
-    Left on it with a retryable reason, the tick would join the port on that number, which
-    another reservation may hold in the switch's component."""
+    """A pinned pending join names an ACTIVE allocation that no longer reaches the switch. It
+    becomes an owed removal on that number, and a new row records the refusal."""
     va = await stage.allocation(stage.a, OLD_NUMBER, stage.s2)
     await stage.member(stage.s2, P2, va)
     await stage.fill(stage.s1)
@@ -218,6 +217,20 @@ async def test_a_pending_join_on_a_number_out_of_reach_is_parked_there(stage):
     await stage.tick(*ports)
     assert stage.membership_calls == [("remove_from_vlan", stage.s1, P1, OLD_NUMBER)]
     assert await stage.va_status(va) == "ACTIVE"
+
+
+async def test_a_pending_join_that_names_no_allocation_records_it_for_one_out_of_reach(stage):
+    va = await stage.allocation(stage.a, OLD_NUMBER, stage.s2)
+    await stage.member(stage.s2, P2, va)
+    await stage.fill(stage.s1)
+    pinned = f"{WIRING_UNRESOLVABLE_REASON}: L2 switch not found"
+    oldest = await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE", va, last_error=pinned)
+    unnumbered = await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE", age=1)
+    before = await stage.written(oldest)
+    assert await stage.event((stage.s1, P1), (stage.s2, P2)) == "ack"
+    assert await stage.written(oldest) == before
+    assert await stage.written(unnumbered) == ("FAILED", "ACTIVE", 3, REASON, None, NIL)
+    assert len(await stage.rows_of_port(stage.a, stage.s1, P1)) == 2
 
 
 async def test_an_owed_removal_keeps_its_row_beside_the_refused_join(stage):
@@ -281,6 +294,17 @@ async def test_at_the_attempts_cap_no_tick_drives_it_and_a_save_does(stage, monk
     assert stage.membership_calls == []
     await stage.event(port)
     assert stage.membership_calls == [("add_to_vlan", *port, OLD_NUMBER)]
+
+
+async def test_a_save_with_every_join_refused_still_defines_a_new_switch_between(stage):
+    """The reservation's allocation in the open component gains a switch its wires cross."""
+    va = await stage.allocation(stage.a, OLD_NUMBER, stage.s1)
+    await stage.member(stage.s1, P1, va)
+    await stage.fill(stage.s2)
+    stage.trunks = [(stage.s1, stage.s1b)]
+    assert await stage.event((stage.s1, P1), (stage.s2, P2)) == "ack"
+    assert (await stage.live_rows())[(stage.s2, P2)] == [REFUSED]
+    assert stage.defined_on == {stage.s1b} and stage.membership_calls == []
 
 
 async def test_the_retry_defines_the_vlan_on_the_switches_between_the_ports(stage):
