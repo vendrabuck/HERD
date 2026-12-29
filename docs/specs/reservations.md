@@ -3794,11 +3794,11 @@ than an integration test's bound.
     shows that booking's device `AVAILABLE`. A release sends one for every free device it
     can read, whatever its status, one that is `AVAILABLE` already included (RES-HOLD-13), so
     each of them can be that late write. Its release is still owed, since it got no answer,
-    and the sweep sets the device `RESERVED` at its next try that can read it. But a try that
-    reads the device before the late write is applied finds the status right and settles the
-    debt. With no release of the device owed, nothing puts right what is applied after that:
-    the device reads `AVAILABLE` until that booking ends or gives it up, or an admin sets it
-    `RESERVED` (issue #2533). The row conflict check prevents a double booking in either case;
+    and the sweep sets the device `RESERVED` at its next try that can read it. But a later try
+    can settle the debt before the late write is applied: it reads the status the holder set,
+    or inventory answers the write it makes itself. With no release of the device owed,
+    nothing puts right what is applied after that: the device reads `AVAILABLE` until that
+    booking ends or gives it up, or an admin sets it `RESERVED` (issue #2533). The row conflict check prevents a double booking in either case;
   - a `RESERVED` applied so late, after the release that followed it, leaves the device
     `RESERVED` with nothing owed. The query named in the next item finds it;
   - a device an admin sets `RESERVED` by hand while its release is owed is released;
