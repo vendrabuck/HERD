@@ -192,10 +192,21 @@ async def test_a_topology_that_is_not_stored_is_a_404_reservations_knows_by_its_
     assert (resp.status_code, resp.json()) == (404, {"detail": "Topology not found"})
 
 
-@pytest.mark.parametrize(("params", "wirings"), [({}, 1), ({"l3": "1"}, 1), ({"l3": "0"}, 0)])
-async def test_l3_0_resolves_no_wiring(client, params, wirings):
+@pytest.mark.parametrize(("params", "passes"), [({}, 1), ({"l3": "1"}, 1), ({"l3": "0"}, 0)])
+async def test_l3_0_skips_the_routing_pass_and_the_placement(client, params, passes):
+    canvas = _canvas(str(uuid.uuid4()))
+    canvas["nodes"][0]["data"]["l3"] = {"routes": []}
     topology_id = (await client.post("/topologies", json={"name": "Lab"})).json()["id"]
-    real = topology_validation.resolve_canvas_wiring
-    with patch.object(topology_validation, "resolve_canvas_wiring", side_effect=real) as resolve:
+    body = {"canvas_data": canvas, "expected_revision": 0}
+    assert (await client.put(f"/topologies/{topology_id}", json=body)).status_code == 200
+    placement, routing = "resolve_canvas_wiring", "validate_canvas_l3"
+    with (
+        patch.object(
+            topology_validation, placement, side_effect=getattr(topology_validation, placement)
+        ) as placed,
+        patch.object(
+            topology_validation, routing, side_effect=getattr(topology_validation, routing)
+        ) as routed,
+    ):
         judged = await _judge(client, topology_id, **params)
-    assert (resolve.await_count, judged["invalid_routes"]) == (wirings, [])
+    assert (placed.await_count, routed.await_count, judged["valid"]) == (passes, passes, True)

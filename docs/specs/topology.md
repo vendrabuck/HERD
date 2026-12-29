@@ -959,7 +959,7 @@ PUT and restore (TOPO-FORK-11, TOPO-FORK-12), and over a fork's wired lines on
   placement of TOPO-VAL-15 entirely: no wiring resolution, no inventory call, and
   `invalid_routes` empty. \
   Enforced in: `services/cabling/app/routes/topologies.py` (`validate_topology_internal`); `services/cabling/app/services/topology_validation.py` (`run_full_topology_validation`) \
-  Pinned by: `services/cabling/tests/test_validate_says_what_it_judged.py` (`test_l3_0_resolves_no_wiring`)
+  Pinned by: `services/cabling/tests/test_validate_says_what_it_judged.py` (`test_l3_0_skips_the_routing_pass_and_the_placement`)
 - **TOPO-VAL-15.** Every judgment through `run_full_topology_validation` (both validate
   routes, the internal one unless `l3=0`, and import) also places the canvas's edges as
   an activation with nothing held would (TOPO-PCHOICE-1, TOPO-PCHOICE-4: in canvas
@@ -4334,8 +4334,4 @@ None at present.
 ### Rules with no test
 
 - TOPO-CONN-11: deleting a connection that a live fork's wiring uses.
-- TOPO-VAL-14: `l3=0` on the internal validate skipping the routing pass (reservations
-  pins that it sends `l3=0`; nothing in cabling pins the skip of the routing pass, while
-  `test_validation_of_layer1_paths_is_blind_to_claims_and_skipped_with_l3_0` pins the
-  skip of the edge placement).
 - TOPO-TMPL-9: instantiate not checking assigned device ids.
