@@ -836,8 +836,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   removes the port and the number is not assigned to another reservation in reach meanwhile,
   also when the allocation is `RELEASED` (WIRE-VLAN-2). When a pending join of the port is on
   that allocation already, that row owes the removal instead, and a live reservation whose port
-  has no other pending join gets one on no allocation, under `JOIN_REASON`, a row of the port
-  on none already becoming it. Before that, each
+  has no other pending join gets one on no allocation, under `JOIN_REASON`; a row of the port
+  that is on none already becomes that one. Before that, each
   pending join of an ended reservation on a stored allocation, one with a pinned reason apart,
   is turned into an owed removal, attempts 0, no claim, as the terminal teardown leaves a
   started join (WIRE-L2-9). A port whose reservation has no allocation of the number gets no

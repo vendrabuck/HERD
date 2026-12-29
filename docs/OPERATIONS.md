@@ -342,9 +342,10 @@ joins it.
 
 After upgrading past this change, numbers released by an earlier release while a row
 still owed a removal from them are held from the first start: the allocation step counts
-them as in use, and those a row still reads `ACTIVE` on too. Nothing is changed in the
+them as in use, as it does a number a row reads `ACTIVE` on. Nothing is changed in the
 stored rows and the upgrade itself drives no removal; the retry tick goes on driving the
-`FAILED` rows below the attempts cap, as before. To list those rows, run against the stack's database (for example
+`FAILED` rows below the attempts cap, as before. To list the rows whose allocation is
+`RELEASED`, run against the stack's database (for example
 `docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"`):
 
 ```sql
@@ -356,9 +357,9 @@ WHERE v.status = 'RELEASED'
 ORDER BY p.reservation_id, p.switch_device_id, p.port;
 ```
 
-A row that reads `ACTIVE` on a live reservation asks nothing of you: its port is a member, and
-the number is held until a fork save drops the port or the reservation ends. On a reservation
-that has ended already, follow step 3 of `wiring_frozen_unsettled` in `docs/TROUBLESHOOTING.md`.
+A row that reads `ACTIVE` on a live reservation asks nothing of you: it holds the number until
+a fork save drops the port or the reservation ends. On a reservation that has ended already,
+follow step 3 of `wiring_frozen_unsettled` in `docs/TROUBLESHOOTING.md`.
 For each reservation the query lists with a `FAILED` row, run the manual retry once the switch
 answers, as above.
 The retry removes the port from the number and settles the row, and the row then no
@@ -409,10 +410,10 @@ GROUP BY a.vlan_id, s.switch_id
 ORDER BY s.switch_id, a.vlan_id;
 ```
 
-The list can name a VLAN that somebody has removed on the switch since, and it does not name one
-whose creation HERD did not record (WIRE-VLAN-8). Look at the switch first; when the VLAN is
-there and has no port in it, remove it with the switch's own CLI.
-Execution's `Skipping delete_vlan for VLAN <n>` line and the `vlan_delete_*` lines
+The list can name a VLAN that is gone from the switch, by hand or by a delete whose result HERD
+did not record, and it does not name one whose creation HERD did not record (WIRE-VLAN-8). Look
+at the switch first; when the VLAN is there and has no port in it, remove it with the switch's
+own CLI. Execution's `Skipping delete_vlan for VLAN <n>` line and the `vlan_delete_*` lines
 (`docs/TROUBLESHOOTING.md`) say why a delete did not run.
 
 ### Settling a wiring row by hand
