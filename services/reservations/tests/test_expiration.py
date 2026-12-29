@@ -35,6 +35,13 @@ def _clock():
 
 
 @pytest.fixture(autouse=True)
+def _releases_reach_no_inventory():
+    """The release of a completed row goes through the service's shared helper."""
+    with patch("app.services.reservation_service._update_device_statuses", new=AsyncMock()):
+        yield
+
+
+@pytest.fixture(autouse=True)
 async def setup_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -117,7 +124,7 @@ async def test_expiration_releases_devices_on_completion():
     )
     mock_update = AsyncMock()
     with patch(
-        "app.tasks.expiration._update_device_statuses",
+        "app.services.reservation_service._update_device_statuses",
         new=mock_update,
     ):
         await _run_expiration_cycle()
@@ -245,7 +252,7 @@ async def test_expiration_releases_all_device_ids_without_exclusivity_check():
     )
     mock_update = AsyncMock()
     with patch(
-        "app.tasks.expiration._update_device_statuses",
+        "app.services.reservation_service._update_device_statuses",
         new=mock_update,
     ):
         await _run_expiration_cycle()

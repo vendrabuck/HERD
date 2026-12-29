@@ -951,7 +951,7 @@ def test_every_terminal_claim_in_app_passes_a_time_and_nothing_else_writes_ended
     offences, sites = _scan_app()
     assert offences == []
     assert sites == {
-        ("services/reservation_service.py", "create_reservation"): 1,
+        ("services/reservation_service.py", "_fail_create_after_its_flip"): 1,
         ("services/reservation_service.py", "apply_provision_result"): 1,
         ("services/reservation_service.py", "cancel_reservation"): 1,
         ("services/reservation_service.py", "release_reservation"): 1,
