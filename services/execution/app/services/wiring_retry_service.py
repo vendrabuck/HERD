@@ -738,17 +738,12 @@ async def _apply_l2_reservation(
     """Apply one reservation's L2 retry ops; the Exception that ended it, or None.
 
     Any Exception is returned, never raised, so the caller decides what it stops (issue
-    #2232); a cancellation propagates. Issue #1497: on a frozen reservation no reconcile
-    or teardown follows this pass, so the reservation-wide allocation check runs here,
+    #2232); a cancellation propagates. The allocations of an ended reservation are checked
     also after an apply that raised partway (a removal on one switch, then a failed read
-    for the next), whose per-pass check never ran. The freeze is never undone
-    (WIRE-FREEZE-1), so a reservation read frozen here stays frozen. When the apply and the
-    check both raised, the apply's exception is the one returned.
+    for the next), whose per-pass check never ran. When the apply and the check both raised,
+    the apply's exception is the one returned.
     """
-    from app.services.nats_consumer import (
-        _apply_l2_memberships,
-        _release_reservation_orphaned_allocations,
-    )
+    from app.services.nats_consumer import _apply_l2_memberships
 
     error: Exception | None = None
     try:
@@ -757,14 +752,30 @@ async def _apply_l2_reservation(
         )
     except Exception as exc:  # noqa: BLE001 - one reservation's, for the caller to judge
         error = exc
+    release_error = await _release_orphans_if_ended(res_str, ctx, get_db_session)
+    return error or release_error
+
+
+async def _release_orphans_if_ended(
+    res_str: str, ctx: UpstreamReader, get_db_session
+) -> Exception | None:
+    """Release the allocations no membership names of a reservation that has ended; the
+    Exception that stopped it, or None.
+
+    Issue #1497: on a frozen reservation no reconcile or teardown follows a retry pass, so
+    the reservation-wide check runs in the pass. The freeze is never undone (WIRE-FREEZE-1),
+    so a reservation read frozen here stays frozen; one read live is checked by its own next
+    reconcile or its teardown."""
+    from app.services.nats_consumer import _release_reservation_orphaned_allocations
+
     try:
         async with get_db_session() as db:
             state = await get_wiring_state(db, res_str)
         if state is not None and state.frozen:
             await _release_reservation_orphaned_allocations(res_str, ctx, get_db_session)
-    except Exception as exc:  # noqa: BLE001 - as above
-        error = error or exc
-    return error
+    except Exception as exc:  # noqa: BLE001 - one reservation's, for the caller to judge
+        return exc
+    return None
 
 
 async def _release_superseded_allocations(
