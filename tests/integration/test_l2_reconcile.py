@@ -39,6 +39,11 @@ reservation.wiring_changed, split from the per-fabric VLAN-number allocation:
   save after it resolves the older allocation. The port's row on the younger one owes the
   removal beside the new join's row, and the retry drives that removal once the switch
   answers.
+- A refused number stops only its own joins (WIRE-VLAN-3), with one reservation on two
+  switches in two cabling components: every number of one component is assigned in the
+  database, and one save leaves the other component and joins this one. The save is
+  applied, the refused ports are on the status with their reason and no driver call, and
+  the retry joins them once the numbers are free.
 - Every row of a port (WIRE-L2-2): a second ACTIVE row of a joined port, on another
   allocation of the reservation, is written in the database; one save without the port
   drives a removal from each number and leaves no row of the port ACTIVE.
@@ -54,7 +59,7 @@ import asyncio
 import io
 import tarfile
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1171,3 +1176,101 @@ async def test_l2_pending_join_beside_an_active_row_is_settled_by_the_retry(
         live = [r for r in await _l2_rows(admin_client, rid, "1") if r["status"] != "RELEASED"]
         assert [(r["id"], r["status"]) for r in live] == [(joined["id"], "ACTIVE")], live
         assert len(of_the_second(await _runs(admin_client, rid, "remove_from_vlan"))) == 1
+
+
+@contextmanager
+def _every_number_assigned(switch_id: str):
+    """Every VLAN number of the switch's component is assigned inside the block: one ACTIVE
+    allocation on each, all of one reservation id that exists nowhere else, written and
+    removed in one statement each. The removal runs however the block ends."""
+    filler = uuid.uuid4()
+    try:
+        _written(
+            _psql(
+                "INSERT INTO execution.vlan_assignments (id, reservation_id, fabric_id, vlan_id, "
+                "switch_device_ids, defined_switch_ids, created_switch_ids, status, created_at) "
+                f"SELECT gen_random_uuid(), '{filler}', '{uuid.uuid4()}', n, "
+                f"'[\"{switch_id}\"]', '[]', '[]', 'ACTIVE', now() "
+                "FROM generate_series(2, 4094) AS n"
+            ),
+            "assigning every number",
+        )
+        yield
+    finally:
+        _written(
+            _psql(f"DELETE FROM execution.vlan_assignments WHERE reservation_id = '{filler}'"),
+            "removing the assigned numbers",
+        )
+
+
+@pytest.mark.timeout(180)
+async def test_l2_save_refused_a_number_applies_the_rest_and_the_retry_joins_later(
+    base_url, admin_token, admin_client, fresh_devices, l2_switch_template
+):
+    """DUTs 1 and 3 on switch A, DUTs 2 and 4 on switch B, no cable between A and B. Save 1
+    wires B's pair. With no number free in A's component, save 2 drops B's pair and wires
+    A's."""
+    nats_err = await probe_nats()
+    if nats_err:
+        pytest.skip(nats_err)
+    d1, d2, d3, d4 = await fresh_devices(4)
+    sw_a = await _create_switch(admin_client, l2_switch_template["id"], {"model": "test"})
+    sw_b = await _create_switch(admin_client, l2_switch_template["id"], {"model": "test"})
+    connections = []
+    rid = None
+    topology_id = None
+    try:
+        for dut, switch, port in (
+            (d1, sw_a, "1"),
+            (d3, sw_a, "3"),
+            (d2, sw_b, "2"),
+            (d4, sw_b, "4"),
+        ):
+            connections.append(await _connect(admin_client, dut["id"], "eth0", switch["id"], port))
+        topology_id = await _create_topology(admin_client, {"nodes": [], "edges": []})
+        devices = [d["id"] for d in (d1, d2, d3, d4, sw_a, sw_b)]
+        rid = (await _reserve(admin_client, devices, topology_id))["id"]
+        assert await _poll_active(admin_client, rid), "reservation never activated"
+
+        async def save(pair) -> None:
+            saved = await _save_fork(admin_client, rid, _canvas_edges(pair))
+            assert saved.status_code == 200, saved.text
+            await _poll_applied(admin_client, rid, saved.json()["version_number"])
+
+        await save((d2["id"], d4["id"]))
+        (on_b,) = await _l2_rows(admin_client, rid, "2")
+        assert on_b["status"] == "ACTIVE", on_b
+        with _every_number_assigned(sw_a["id"]):
+            await save((d1["id"], d3["id"]))
+
+            for port in ("2", "4"):
+                (left,) = await _l2_rows(admin_client, rid, port)
+                assert left["status"] == "RELEASED", left
+            refused = {}
+            for port in ("1", "3"):
+                (refused[port],) = await _l2_rows(admin_client, rid, port)
+                row = refused[port]
+                assert (row["status"], row["intended"], row["vlan"]) == (
+                    "FAILED",
+                    "ACTIVE",
+                    None,
+                ), row
+                assert row["last_error"] == "no free VLAN number in the switch's cabling component"
+            assert {r["port_a"] for r in await _runs(admin_client, rid, "add_to_vlan")} == {
+                "2",
+                "4",
+            }
+
+        for port, row in refused.items():
+            joined = await _poll_retry_l2(
+                admin_client, rid, port, "reconnected", failed_row_id=row["id"]
+            )
+            assert joined is not None, f"port {port} was not joined once a number was free"
+    finally:
+        await _end_with_switches_answering(admin_client, [rid] if rid else [], [sw_a, sw_b])
+        if topology_id:
+            await delete_topology_checked(admin_client, topology_id)
+        for conn in connections:
+            await admin_client.delete(f"/cabling/connections/{conn['id']}")
+        await delete_device_checked(admin_client, sw_a["id"])
+        await delete_device_checked(admin_client, sw_b["id"])
