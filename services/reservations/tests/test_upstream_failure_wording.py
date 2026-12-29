@@ -733,8 +733,8 @@ async def test_a_release_whose_device_read_and_status_update_fail_logs_no_error_
         rid, [DEVICE, read_well], "release_wording_test", owe_first=True
     )
     assert flip.call_count == 1
-    (read,) = [r for r in _records(caplog) if "assuming exclusive" in r.getMessage()]
-    assert read.getMessage().endswith("assuming exclusive (HTTP 500)")
+    (read,) = [r for r in _records(caplog) if "Could not fetch device" in r.getMessage()]
+    assert read.getMessage().endswith("leaving its status as it is (HTTP 500)")
     assert read.exc_info is None
     updates = [r for r in _records(caplog) if "status to AVAILABLE (HTTP 502)" in r.getMessage()]
     assert len(updates) == 1 and all(r.exc_info is None for r in updates)
@@ -772,7 +772,7 @@ async def test_an_auto_expire_whose_device_read_fails_logs_no_error_status_text(
         assert (await s.get(Reservation, rid)).status == ReservationStatus.COMPLETED
     assert flip.call_count == 0
     (read,) = [r for r in _records(caplog) if "Could not fetch device" in r.getMessage()]
-    assert read.getMessage().endswith("assuming exclusive (HTTP 503)")
+    assert read.getMessage().endswith("leaving its status as it is (HTTP 503)")
     assert read.exc_info is None
     _assert_absent(caplog, await _stored_text())
 

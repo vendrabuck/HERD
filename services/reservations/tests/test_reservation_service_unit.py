@@ -1679,8 +1679,8 @@ async def test_fetch_devices_best_effort_404_excludes_id():
 @pytest.mark.asyncio
 async def test_release_exclusive_devices_drops_404_fetch_result(caplog):
     """_release_exclusive_devices_best_effort must drop a _DeviceGoneFromInventory
-    result from the release set (logging INFO, not the "assuming exclusive"
-    WARNING) instead of re-POSTing a status update for a device inventory
+    result from the release set (logging INFO, not the "Could not fetch
+    device" WARNING) instead of re-POSTing a status update for a device inventory
     already reports gone, and must still release the other exclusive device."""
     fetch_results = [
         _DeviceGoneFromInventory(f"Device {DEVICE_A} not found in inventory"),

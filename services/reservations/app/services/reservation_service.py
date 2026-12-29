@@ -417,7 +417,7 @@ async def _fetch_devices_best_effort(
             resp.raise_for_status()
             # Issue #1577: a body that is not an object, or whose `exclusive` is not
             # a boolean, raises UpstreamBodyUnusable, which gather collects like any
-            # other failed fetch, so every reader treats the device as exclusive.
+            # other failed fetch, so every reader treats it as a device it could not read.
             body = read_json_body(resp, expect=dict)
             if not isinstance(body.get("exclusive", True), bool):
                 raise UpstreamBodyUnusable(WRONG_FIELD)
@@ -3488,7 +3488,7 @@ async def _judge_owed_devices(debts: list[Debt], *, context_label: str) -> _Owed
             judged.settled.append(debt)
         elif isinstance(record, BaseException):
             logger.warning(
-                "Could not fetch device %s during %s; assuming exclusive (%s)",
+                "Could not fetch device %s during %s; leaving its status as it is (%s)",
                 debt.device_id,
                 context_label,
                 failure_label(record),

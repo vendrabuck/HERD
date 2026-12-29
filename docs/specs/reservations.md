@@ -2997,7 +2997,7 @@ provision-result callback.
   group), is an `httpx.HTTPStatusError`, whose text is the status line the other
   service sent and the request URL; the line names that status as `HTTP <status>`
   instead. That covers the device status update, the device reads of a release and
-  of the auto-expire (`... assuming exclusive (<label>)`), the active-fork listing of
+  of the auto-expire (`... leaving its status as it is (<label>)`), the active-fork listing of
   the fork reconcile (`could not fetch active forks from cabling (<label>)`), and the
   cycle lines of the expiration and purpose classify loops (`... cycle failed
   (<label>)`). Any other error keeps its traceback, which holds the exception's text:
