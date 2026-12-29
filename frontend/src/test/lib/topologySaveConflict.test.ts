@@ -5,6 +5,7 @@ import {
   restoreNotTakenText,
   SAVE_REFUSED_AFTER_LANDING_TEXT,
   SAVE_UNCONFIRMED_TEXT,
+  saveUnconfirmedToastId,
   sameJson,
 } from "@/lib/topologySaveConflict";
 
@@ -90,6 +91,10 @@ describe("the lost-answer texts", () => {
       unread:
         "No usable answer came back, so the topology may have been saved, and it could not be read again. The save changed nothing on this screen. You can save again: if the topology changed in the meantime, Save says so instead of replacing it.",
     });
+  });
+
+  it("a Save's stands under an id of its topology's own, so another topology's Save leaves it", () => {
+    expect(saveUnconfirmedToastId("t-1")).not.toBe(saveUnconfirmedToastId("t-2"));
   });
 
   it("name the version", () => {

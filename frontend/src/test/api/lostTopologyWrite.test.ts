@@ -74,6 +74,7 @@ describe("judgeLostTopologyWrite", () => {
     expect(judged).toBeNull();
     await vi.advanceTimersByTimeAsync(1);
     expect(judged).toEqual({ kind: "unread" });
+    expect(LOST_WRITE_READ_TIMEOUT_MS).toBe(15_000);
     // The read is given up, not left out.
     expect((get.mock.calls[0][1] as { signal: AbortSignal }).signal.aborted).toBe(true);
   });

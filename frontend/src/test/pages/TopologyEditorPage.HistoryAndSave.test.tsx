@@ -1404,10 +1404,48 @@ describe("TopologyEditorPage a Restore with no usable answer (issue #1813)", () 
       await confirmRestoreOfV1();
       await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Restored v1"));
       expect(toastError).not.toHaveBeenCalled();
+      // Nor does it take the place of the topology read again: the page stays clean.
+      useAuthStore.setState({ isAuthenticated: true } as never);
+      releaseEarly();
+      await act(() => new Promise((resolve) => realSetTimeout(resolve, 50)));
+      const leaving = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(leaving);
+      expect(leaving.defaultPrevented).toBe(false);
       expect(await saveAndReadExpectedRevision(puts)).toBe(4);
     } finally {
       releaseEarly();
       focusManager.setFocused(undefined);
+      useAuthStore.setState({ isAuthenticated: false } as never);
+    }
+  });
+
+  it("a restore found stored reads clean from the topology that was read, not only once it is read once more", async () => {
+    lostAnswerHandlers(() => HttpResponse.error(), { restoreStores: true });
+    await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+    let release: () => void = () => {};
+    const later = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const stored = { ...PARENT_TOPOLOGY, revision: 4, canvas_data: V1_CANVAS };
+    let reads = 0;
+    server.use(
+      http.get(`/api/cabling/topologies/${TOPO_ID}`, async () => {
+        reads += 1;
+        if (reads > 1) await later;
+        return HttpResponse.json(stored);
+      }),
+    );
+    useAuthStore.setState({ isAuthenticated: true } as never);
+    try {
+      await confirmRestoreOfV1();
+      await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Restored v1"));
+      await waitFor(() => expect(reads).toBe(2));
+      const leaving = new Event("beforeunload", { cancelable: true });
+      window.dispatchEvent(leaving);
+      expect(leaving.defaultPrevented).toBe(false);
+    } finally {
+      release();
+      useAuthStore.setState({ isAuthenticated: false } as never);
     }
   });
 

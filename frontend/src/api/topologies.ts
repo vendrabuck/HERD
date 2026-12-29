@@ -86,7 +86,6 @@ function isTopologyAnswer(data: unknown): data is TopologyDetail {
     typeof record.id === "string" &&
     typeof record.revision === "number" &&
     Number.isInteger(record.revision) &&
-    "canvas_data" in record &&
     (canvas === null || (typeof canvas === "object" && !Array.isArray(canvas)))
   );
 }
