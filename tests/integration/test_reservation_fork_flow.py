@@ -42,6 +42,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 
+from ._reservation_teardown import cancel_reservation_checked, cancel_reservations_checked
 from ._topology_teardown import delete_topology_checked
 
 pytestmark = pytest.mark.asyncio
@@ -176,7 +177,7 @@ async def test_fork_lifecycle_read_edit_save_archive(admin_client, fresh_devices
         assert refused.status_code == 409, refused.text
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         await delete_topology_checked(admin_client, topology_id)
         await admin_client.delete(f"/cabling/connections/{connection_id}")
 
@@ -492,7 +493,7 @@ async def test_fork_restore_to_draft_is_canvas_only_then_save_reconciles(
         assert v4["restored_from_id"] == v1["id"]
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         await delete_topology_checked(admin_client, topology_id)
         await admin_client.delete(f"/cabling/connections/{connection_ab}")
         await admin_client.delete(f"/cabling/connections/{connection_ac}")
@@ -536,7 +537,7 @@ async def test_save_fork_non_member_device_refused_409(
         assert len(after_body["versions"]) == versions_before
         assert after_body["connections"] == connections_before
     finally:
-        await user_client.delete(f"/reservations/{reservation_id}")
+        await cancel_reservation_checked(user_client, reservation_id)
 
 
 async def _cable(client, device_a_id: str, port_a: str, device_b_id: str, port_b: str) -> str:
@@ -702,8 +703,7 @@ async def test_a_port_claimed_at_activation_is_wired_after_the_holder_ends(
         assert await _notifications_of(admin_client, unblocked, holder) == []
         assert await _notifications_of(user_client, unblocked, waiting) == []
     finally:
-        for reservation_id in reservations:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+        await cancel_reservations_checked(admin_client, reservations)
         for topology_id in topologies:
             await delete_topology_checked(admin_client, topology_id)
         for connection_id in connections:
@@ -760,8 +760,7 @@ async def test_a_fork_save_refused_by_a_port_claim_names_the_holder(admin_client
             assert _instant(conflict["end_time"]) == _instant(held["end_time"])
         assert {c["device_id"] for c in conflicts} <= {s1_id, s2_id}
     finally:
-        for reservation_id in reservations:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+        await cancel_reservations_checked(admin_client, reservations)
         for topology_id in topologies:
             await delete_topology_checked(admin_client, topology_id)
         for connection_id in connections:
@@ -839,6 +838,6 @@ async def test_an_older_canvas_of_one_session_is_refused_and_changes_nothing(
             assert (await fork())["canvas_data"]["nodes"][0]["position"]["x"] == x
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         await delete_topology_checked(admin_client, topology_id)
         await admin_client.delete(f"/cabling/connections/{connection_id}")

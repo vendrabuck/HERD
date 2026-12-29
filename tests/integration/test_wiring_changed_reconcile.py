@@ -52,6 +52,7 @@ import pytest
 
 from ._device_teardown import delete_device_checked
 from ._nats_helpers import fetch_events_for_reservation, probe_nats, publish_raw
+from ._reservation_teardown import cancel_reservation_checked, cancel_reservations_checked
 from ._stale_writer import (
     ARMED_LOGIN_PROOF_SECONDS,
     GIVE_UP,
@@ -541,7 +542,7 @@ async def test_failed_build_surfaces_and_manual_retry_recovers(
         assert remaining == [], "no FAILED row should remain after a successful retry"
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:
@@ -648,7 +649,7 @@ async def test_cancelled_disconnect_failure_direction_aware_retry(
     finally:
         if reservation_id:
             # Already CANCELLED; a second cancel is a terminal-status no-op.
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:
@@ -1013,7 +1014,7 @@ async def test_stale_wiring_writer_does_not_clobber_concurrent_winner(
                 sleep=asyncio.sleep,
             )
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:
@@ -1054,8 +1055,7 @@ async def _book_ordering_anchor(
 
 
 async def _release_anchor(client, cleanup: dict) -> None:
-    for reservation_id in cleanup["reservations"]:
-        await client.delete(f"/reservations/{reservation_id}")
+    await cancel_reservations_checked(client, cleanup["reservations"])
     for topology_id in cleanup["topologies"]:
         await delete_topology_checked(client, topology_id)
     for conn in cleanup["connections"]:
@@ -1097,7 +1097,7 @@ async def test_fork_save_release_drives_disconnect(admin_client, l1_template, fr
         assert disconnects >= 1, "wiring_changed reconcile did not disconnect the released pair"
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:
@@ -1188,7 +1188,7 @@ async def test_wiring_changed_for_completed_reservation_does_not_reconnect(
     finally:
         await _release_anchor(admin_client, anchor)
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:
@@ -1274,7 +1274,7 @@ async def test_wiring_changed_stale_replay_no_double_apply(
     finally:
         await _release_anchor(admin_client, anchor)
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:
@@ -1486,7 +1486,7 @@ async def test_heal_seam_purpose_sentinel_does_not_affect_unrelated_reservation(
         )
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:
@@ -1683,7 +1683,7 @@ async def test_a_removed_failed_build_on_a_two_switch_reservation_is_disconnecte
         )
     finally:
         if reservation_id:
-            await admin_client.delete(f"/reservations/{reservation_id}")
+            await cancel_reservation_checked(admin_client, reservation_id)
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         for conn in connections:

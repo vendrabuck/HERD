@@ -33,6 +33,7 @@ from ._device_teardown import delete_device_checked
 from ._l3_helpers import create_connection as _create_connection
 from ._l3_helpers import create_device as _create_device
 from ._l3_helpers import create_l3_driver, create_l3_template
+from ._reservation_teardown import cancel_reservation_checked
 from ._topology_teardown import delete_topology_checked
 
 pytestmark = pytest.mark.asyncio
@@ -240,7 +241,7 @@ async def test_routes_configured_on_reservation_create_with_l3_switch(
         assert _as_kwarg_set(runs) == _expected_set(ROUTES)
     finally:
         if reservation:
-            await admin_client.delete(f"/reservations/{reservation['id']}")
+            await cancel_reservation_checked(admin_client, reservation["id"])
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:
@@ -287,7 +288,7 @@ async def test_routes_removed_on_reservation_cancel(admin_client, l3_template, f
         if reservation:
             # A no-op once the body cancelled; on a failure before that, the
             # reservation must end before its topology and devices can go.
-            await admin_client.delete(f"/reservations/{reservation['id']}")
+            await cancel_reservation_checked(admin_client, reservation["id"])
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:
@@ -346,7 +347,7 @@ async def test_route_removal_matches_provisioned_set_after_config_edit(
         if reservation:
             # A no-op once the body cancelled; on a failure before that, the
             # reservation must end before its topology and devices can go.
-            await admin_client.delete(f"/reservations/{reservation['id']}")
+            await cancel_reservation_checked(admin_client, reservation["id"])
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:
@@ -408,7 +409,7 @@ async def test_one_route_pin_per_switch_through_provision_and_cancel(
         if reservation:
             # A no-op once the body cancelled; on a failure before that, the
             # reservation must end before its topology and devices can go.
-            await admin_client.delete(f"/reservations/{reservation['id']}")
+            await cancel_reservation_checked(admin_client, reservation["id"])
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:
@@ -461,7 +462,7 @@ async def test_no_route_ops_when_l3_device_has_no_config(admin_client, l3_templa
         )
     finally:
         if reservation:
-            await admin_client.delete(f"/reservations/{reservation['id']}")
+            await cancel_reservation_checked(admin_client, reservation["id"])
         if topology_id:
             await delete_topology_checked(admin_client, topology_id)
         if connection:
