@@ -54,6 +54,7 @@ vi.mock("@/components/topology-editor/AIDialog", () => ({
 import { server } from "../mocks/server";
 import { MemoryDataRouter } from "../dataRouter";
 import { waitForCanvasReady } from "../canvasReady";
+import { SAVE_UNCONFIRMED_TEXT } from "@/lib/topologySaveConflict";
 import { toastText } from "../toastText";
 import { TopologyEditorPage } from "@/pages/TopologyEditorPage";
 import { useAuthStore } from "@/stores/authStore";
@@ -499,7 +500,7 @@ describe("Reserve Topology asks before it books a canvas that is not the saved o
   it.each([
     ["the edit lock", () => HttpResponse.json({ detail: { message: LOCK_TEXT, reservations: [{ status: "ACTIVE" }] } }, { status: 409 }), `${LOCK_TEXT}: another user's reservation, ACTIVE`],
     ["a refusal", () => HttpResponse.json({ detail: "Not authorized to update this topology" }, { status: 403 }), "Not authorized to update this topology"],
-    ["no answer", () => HttpResponse.error(), "Failed to save topology"],
+    ["no answer", () => HttpResponse.error(), SAVE_UNCONFIRMED_TEXT["not stored"]],
   ])("a save that fails (%s) says why, opens no form, and books nothing", async (_label, respond, text) => {
     const lab = serve();
     await open();
@@ -512,6 +513,21 @@ describe("Reserve Topology asks before it books a canvas that is not the saved o
     expect(form()).toBeNull();
     expect(lab.sent.bookings).toEqual([]);
     expect(store().nodes.map((n) => n.id)).toContain("n-c");
+  });
+
+  it("a save stored behind a lost answer opens the form, as one that was answered", async () => {
+    const lab = serve();
+    await open();
+    addDevice();
+    lab.answer.put = async () => {
+      lab.store(TOPO_ID, lab.sent.puts[0].canvas_data);
+      return HttpResponse.error();
+    };
+    pressReserve();
+    fireEvent.click(within(question()!).getByRole("button", { name: "Save and reserve" }));
+    await waitFor(() => expect(form()).toBeInTheDocument());
+    expect(errors()).toEqual([]);
+    expect(lab.sent.puts).toHaveLength(1);
   });
 
   it("a save refused because the topology changed opens that dialog, not the form", async () => {
@@ -821,8 +837,8 @@ describe("a person who may not save the topology (TOPO-EDIT-1, issue #2343)", ()
     fireEvent.click(await screen.findByRole("button", { name: "Leave" }));
     expect(await screen.findByText("another page")).toBeInTheDocument();
     put.release();
-    await waitFor(() => expect(errors()).toHaveLength(2));
-    expect(errors()[1]).toMatch(/^Topology cloned as \u2068Shared lab \(copy\)\u2069, .* Open it to see before you clone again\.$/);
+    await waitFor(() => expect(errors()).toHaveLength(1));
+    expect(errors()[0]).toMatch(/^Topology cloned as \u2068Shared lab \(copy\)\u2069, .* Open it to see before you clone again\.$/);
   });
 
   it("a clone that fails says why and changes nothing", async () => {
@@ -840,22 +856,23 @@ describe("a person who may not save the topology (TOPO-EDIT-1, issue #2343)", ()
   });
 
   it.each([
-    ["the save was not stored", false],
-    ["the save was stored and its answer lost", true],
-  ])("a clone whose save failed is named, with what it may hold, and the canvas stays: %s", async (_label, wasStored) => {
+    ["the save was not stored", false, false],
+    ["the clone could not be read again, and holds the canvas", true, true],
+    ["the clone could not be read again, and does not hold it", false, true],
+  ])("a clone whose save failed is named once, with what it may hold, and the canvas stays: %s", async (_label, wasStored, unread) => {
     signInAs("u-other");
     const lab = serve();
     await open();
     addDevice();
     lab.answer.put = async () => {
       if (wasStored) lab.store(CLONE_ID, lab.sent.puts[0].canvas_data);
+      if (unread) lab.answer.read = async () => HttpResponse.error();
       return HttpResponse.error();
     };
     pressReserve();
     fireEvent.click(within(cloneQuestion()!).getByRole("button", { name: "Clone topology" }));
     await waitFor(() =>
       expect(errors()).toEqual([
-        "Failed to save topology",
         "Topology cloned as \u2068Shared lab (copy)\u2069, but saving the canvas in it was not confirmed. The clone holds either that canvas or the topology as it was last saved. Open it in another tab to see before you clone again: this page still has the canvas.",
       ]),
     );
@@ -863,5 +880,23 @@ describe("a person who may not save the topology (TOPO-EDIT-1, issue #2343)", ()
     expect(cloneQuestion()).toBeNull();
     expect(screen.getByTestId("path")).toHaveTextContent(`/topology/${TOPO_ID}`);
     expect(store().nodes.map((n) => n.id)).toContain("n-c");
+  });
+
+  it("a clone whose save was stored behind a lost answer opens, as one whose save was answered", async () => {
+    signInAs("u-other");
+    const lab = serve();
+    await open();
+    addDevice();
+    lab.answer.put = async () => {
+      lab.store(CLONE_ID, lab.sent.puts[0].canvas_data);
+      return HttpResponse.error();
+    };
+    pressReserve();
+    fireEvent.click(within(cloneQuestion()!).getByRole("button", { name: "Clone topology" }));
+    await waitFor(() => expect(screen.getByTestId("path")).toHaveTextContent(CLONE_ID));
+    expect(errors()).toEqual([]);
+    expect(toastSuccess.mock.calls.map(([message]) => toastText(message))).toEqual([
+      "Topology cloned as \u2068Shared lab (copy)\u2069, with this canvas. You can reserve it from here.",
+    ]);
   });
 });

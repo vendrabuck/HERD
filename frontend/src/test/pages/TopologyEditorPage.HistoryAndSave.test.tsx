@@ -1,6 +1,6 @@
 import { http, HttpResponse } from "msw";
 import { render, screen, waitFor, fireEvent, act, within } from "@testing-library/react";
-import { QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, QueryClientProvider } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
 import { Routes, Route, useLocation } from "react-router-dom";
 import { MemoryDataRouter } from "../dataRouter";
@@ -77,12 +77,14 @@ import { useAuthStore } from "@/stores/authStore";
 import { HYDRATION_TIMEOUT_MS } from "@/api/inventory";
 import type { CanvasNodeData } from "@/types/topology.types";
 import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
+import { lostTopologyAnswers } from "../lostTopologyAnswers";
 import { toastText } from "../toastText";
 import {
   KEEP_EDITING_LABEL,
   OVERWRITE_LABEL,
   RELOAD_LABEL,
   SAVE_REFUSED_AFTER_LANDING_TEXT,
+  SAVE_UNCONFIRMED_TEXT,
   TOPOLOGY_CHANGED_TEXT,
   TOPOLOGY_CHANGED_TITLE,
   restoreAnswerLostText,
@@ -1265,38 +1267,8 @@ describe("TopologyEditorPage a Restore with no usable answer (issue #1813)", () 
     return puts[before].expected_revision;
   }
 
-  const LOST: Array<[string, () => Response]> = [
-    ["a 500", () => HttpResponse.json({ detail: "Internal Server Error" }, { status: 500 })],
-    ["a gateway 502", () => HttpResponse.json({}, { status: 502 })],
-    ["a gateway 504", () => HttpResponse.json({}, { status: 504 })],
-    ["no answer (a dropped connection)", () => HttpResponse.error()],
-    [
-      "an unreadable answer (HTML with a 200)",
-      () => new HttpResponse("<html></html>", { headers: { "content-type": "text/html" } }),
-    ],
-    ["a JSON answer that is not a topology", () => HttpResponse.json({ ok: true })],
-    // A topology answer is usable only with a whole-number revision, which the
-    // next Save names (TOPO-UI-37); the revisions here differ from the stored 4.
-    [
-      "a topology answer with no revision",
-      () => {
-        const { revision: _revision, ...rest } = PARENT_TOPOLOGY;
-        return HttpResponse.json({ ...rest, canvas_data: V1_CANVAS });
-      },
-    ],
-    [
-      "a topology answer whose revision is text",
-      () => HttpResponse.json({ ...PARENT_TOPOLOGY, revision: "4", canvas_data: V1_CANVAS }),
-    ],
-    [
-      "a topology answer whose revision is not a whole number",
-      () => HttpResponse.json({ ...PARENT_TOPOLOGY, revision: 4.5, canvas_data: V1_CANVAS }),
-    ],
-    [
-      "a topology answer whose revision is null",
-      () => HttpResponse.json({ ...PARENT_TOPOLOGY, revision: null, canvas_data: V1_CANVAS }),
-    ],
-  ];
+  // The revision differs from the stored 4, so an answer read by mistake shows.
+  const LOST = lostTopologyAnswers({ ...PARENT_TOPOLOGY, revision: 6, canvas_data: V1_CANVAS });
 
   it.each(LOST)(
     "after %s, a stored restore goes on screen as a success would, and the next Save names its revision",
@@ -1388,6 +1360,55 @@ describe("TopologyEditorPage a Restore with no usable answer (issue #1813)", () 
     // The Save names the revision the screen was read at, so cabling refuses it
     // when the restore did happen (TOPO-EDIT-7).
     expect(await saveAndReadExpectedRevision(puts)).toBe(3);
+  });
+
+  it("when the topology read again is no topology, it says the restore may have happened", async () => {
+    lostAnswerHandlers(() => HttpResponse.error(), { restoreStores: true });
+    await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+    server.use(http.get(`/api/cabling/topologies/${TOPO_ID}`, () => HttpResponse.json(null)));
+
+    await confirmRestoreOfV1();
+
+    await waitFor(() =>
+      expect(toastError.mock.calls.map(([m]) => toastText(m))).toEqual([restoreAnswerLostText(1)]),
+    );
+    expect(useTopologyStore.getState().nodes.map((n) => n.id)).toEqual(["n-live"]);
+    // The answer that is no topology stays out of the page.
+    expect(screen.queryByText("Loading topology...")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+  });
+
+  it("a read of the topology already out when the restore is sent does not judge it", async () => {
+    let releaseEarly: () => void = () => {};
+    const early = new Promise<void>((resolve) => {
+      releaseEarly = resolve;
+    });
+    const { puts } = lostAnswerHandlers(() => HttpResponse.error(), { restoreStores: true });
+    await renderPageWithCanvas([deviceNode("n-live", "d-live")]);
+    let earlyReads = 0;
+    server.use(
+      http.get(
+        `/api/cabling/topologies/${TOPO_ID}`,
+        async () => {
+          earlyReads += 1;
+          await early;
+          return HttpResponse.json({ ...PARENT_TOPOLOGY, canvas_data: { nodes: [], edges: [] } });
+        },
+        { once: true },
+      ),
+    );
+    act(() => focusManager.setFocused(false));
+    act(() => focusManager.setFocused(true));
+    try {
+      await waitFor(() => expect(earlyReads).toBe(1));
+      await confirmRestoreOfV1();
+      await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Restored v1"));
+      expect(toastError).not.toHaveBeenCalled();
+      expect(await saveAndReadExpectedRevision(puts)).toBe(4);
+    } finally {
+      releaseEarly();
+      focusManager.setFocused(undefined);
+    }
   });
 
   it("a Restore answered 200 sets what the next Save names to the answer's revision", async () => {
@@ -1774,7 +1795,9 @@ describe("TopologyEditorPage a Save refused because the topology changed (issue 
     const dialog = await saveRefused(puts);
 
     fireEvent.click(within(dialog).getByRole("button", { name: OVERWRITE_LABEL }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Database unavailable"));
+    await waitFor(() =>
+      expect(toastError.mock.calls.map(([m]) => toastText(m))).toEqual([SAVE_UNCONFIRMED_TEXT["not stored"]]),
+    );
     await waitFor(() =>
       expect(within(dialog).getByRole("button", { name: OVERWRITE_LABEL })).toBeEnabled(),
     );
@@ -1818,7 +1841,8 @@ describe("TopologyEditorPage a Save refused because the topology changed (issue 
       expect(conflictDialog()).toBeInTheDocument();
 
       release();
-      await waitFor(() => expect(toastError).toHaveBeenCalledWith("Database unavailable"));
+      const text = action === OVERWRITE_LABEL ? SAVE_UNCONFIRMED_TEXT["not stored"] : "Database unavailable";
+      await waitFor(() => expect(toastError.mock.calls.map(([m]) => toastText(m))).toEqual([text]));
       await waitFor(() => expect(keepEditing).toBeEnabled());
       expect(conflictDialog()).toBeInTheDocument();
       // Once nothing is out, the same Escape closes it.
@@ -1860,6 +1884,7 @@ describe("TopologyEditorPage a Save answered after a canvas landed (issue #1887)
   }
 
   type LateAnswer = {
+    lost?: boolean;
     respond: (body: Record<string, unknown>) => Response;
     // The toasts the answer shows, and nothing else.
     errors: string[];
@@ -1895,13 +1920,15 @@ describe("TopologyEditorPage a Save answered after a canvas landed (issue #1887)
       "500",
       {
         respond: () => HttpResponse.json({ detail: "Database unavailable" }, { status: 500 }),
-        errors: ["Database unavailable"],
+        lost: true,
+        errors: [SAVE_UNCONFIRMED_TEXT["not stored"]],
         successes: [],
       },
     ],
     [
       "no answer (a dropped connection)",
-      { respond: () => HttpResponse.error(), errors: ["Failed to save topology"], successes: [] },
+      { respond: () => HttpResponse.error(), lost: true,
+        errors: [SAVE_UNCONFIRMED_TEXT["not stored"]], successes: [] },
     ],
   ];
 
@@ -1921,9 +1948,11 @@ describe("TopologyEditorPage a Save answered after a canvas landed (issue #1887)
     const state = { stored: PARENT_TOPOLOGY as Record<string, unknown>, holdReads: false };
     const puts: Array<Record<string, unknown>> = [];
     const validates: number[] = [];
+    let judged = 0;
     server.use(
       http.get(`/api/cabling/topologies/${TOPO_ID}`, async () => {
-        if (state.holdReads) await readsHeld;
+        // The read that judges a lost answer is let through: the Save waits for it.
+        if (state.holdReads && !(late.lost && judged++ === 0)) await readsHeld;
         return HttpResponse.json(state.stored);
       }),
       http.get(`/api/cabling/topologies/${TOPO_ID}/versions/v-1`, () =>

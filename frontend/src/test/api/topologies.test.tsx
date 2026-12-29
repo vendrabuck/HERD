@@ -37,10 +37,14 @@ const TOPO = {
   description: null,
   topology_type: "PHYSICAL",
   canvas_data: null,
+  revision: 1,
   version_number: 1,
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-01T00:00:00Z",
 };
+
+// A Save as the editor sends it.
+const SAVE = { id: "t1", canvas_data: { nodes: [], edges: [] }, expected_revision: 1 };
 
 describe("topologies api hooks", () => {
   it("useTopology is disabled without an id", () => {
@@ -98,7 +102,7 @@ describe("topologies api hooks", () => {
     const { result } = renderHook(() => useUpdateTopology(), { wrapper });
     await act(async () => {
       await result.current.mutateAsync({
-        id: "t1",
+        ...SAVE,
         description: "now with rationale",
       });
     });
@@ -186,7 +190,7 @@ describe("topology mutation error toasts (#135)", () => {
     );
     const { result } = renderHook(() => useUpdateTopology(), { wrapper });
     await act(async () => {
-      await result.current.mutateAsync({ id: "t1", description: "x" }).catch(() => {});
+      await result.current.mutateAsync(SAVE).catch(() => {});
     });
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(toastError).toHaveBeenCalledWith("stale version conflict");
@@ -208,21 +212,19 @@ describe("topology mutation error toasts (#135)", () => {
     server.use(http.put("/api/cabling/topologies/t1", () => HttpResponse.json({ detail }, { status })));
     const { result } = renderHook(() => useUpdateTopology(), { wrapper });
     await act(async () => {
-      await result.current.mutateAsync({ id: "t1", description: "x" }).catch(() => {});
+      await result.current.mutateAsync(SAVE).catch(() => {});
     });
     expect(toastError.mock.calls).toEqual([shown]);
   });
 
-  it("useUpdateTopology falls back to a generic save error message", async () => {
-    server.use(
-      http.put("/api/cabling/topologies/t1", () => HttpResponse.json({}, { status: 500 })),
-    );
+  it("useUpdateTopology falls back to a generic message for a refusal with no text", async () => {
+    server.use(http.put("/api/cabling/topologies/t1", () => HttpResponse.json({}, { status: 403 })));
     const { result } = renderHook(() => useUpdateTopology(), { wrapper });
     await act(async () => {
-      await result.current.mutateAsync({ id: "t1", description: "x" }).catch(() => {});
+      await result.current.mutateAsync(SAVE).catch(() => {});
     });
     await waitFor(() => expect(result.current.isError).toBe(true));
-    expect(toastError).toHaveBeenCalledWith("Failed to save topology");
+    expect(toastError.mock.calls).toEqual([["Failed to save topology"]]);
   });
 
   it("useCreateTopology toasts on failure", async () => {

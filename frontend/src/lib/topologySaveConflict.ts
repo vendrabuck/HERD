@@ -1,7 +1,8 @@
 /**
  * What the topology editor says when a Save is refused because the topology
  * changed after its canvas was read (TOPO-UI-37, issue #1813), and what it says
- * after a version Restore that got no usable answer (TOPO-UI-11).
+ * after a Save (TOPO-UI-37) or a version Restore (TOPO-UI-11) that got no usable
+ * answer.
  */
 
 export const TOPOLOGY_CHANGED_TITLE = "Topology changed";
@@ -42,10 +43,36 @@ export function restoreAnswerLostText(versionNumber: number): string {
 }
 
 /**
+ * After a Save whose answer was lost and that was not found stored. As for a Restore,
+ * one read shows only what is stored at that moment. Both texts hold too when a landing
+ * (a Restore, a Reload) replaced the canvas the Save sent while it was out: they speak of
+ * what the Save did to the screen, and the next Save names the revision on screen.
+ */
+export const SAVE_UNCONFIRMED_TEXT = {
+  "not stored":
+    "The save was not stored when the topology was read again, and it may still be applied. It changed nothing on this screen. You can save again: if the topology changed in the meantime, Save says so instead of replacing it.",
+  unread:
+    "No usable answer came back, so the topology may have been saved, and it could not be read again. The save changed nothing on this screen. You can save again: if the topology changed in the meantime, Save says so instead of replacing it.",
+} as const;
+
+/** The toast of `SAVE_UNCONFIRMED_TEXT`, which the next Save of that topology takes down. */
+export const saveUnconfirmedToastId = (topologyId: string) => `topology-save-unconfirmed-${topologyId}`;
+
+/**
+ * THE equality of a stored canvas and the one a write sent: the same JSON value, once
+ * the sent one is what its JSON text says (a key whose value is undefined is not in it).
+ * Exact, since cabling stores a canvas as it was sent: it only takes out of a node's
+ * `data.device` the keys outside its allowlist (TOPO-STRIP-1), which the editor sends
+ * none of (TOPO-STRIP-6).
+ */
+export function isStoredCanvas(stored: unknown, sent: unknown): boolean {
+  const text = JSON.stringify(sent);
+  return text !== undefined && sameJson(stored, JSON.parse(text));
+}
+
+/**
  * Whether two JSON values are the same value: objects compared key by key
- * whatever their key order, arrays item by item in order. The restore check
- * compares the stored canvas with the version's canvas this way, since both
- * come back from cabling as JSON.
+ * whatever their key order, arrays item by item in order.
  */
 export function sameJson(a: unknown, b: unknown): boolean {
   if (a === b) return true;
