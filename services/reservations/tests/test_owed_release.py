@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import herd_common.retry as retry_module
+import httpx
 import pytest
 import respx
 from app.config import settings
@@ -405,6 +406,30 @@ async def test_a_held_device_that_cannot_be_read_stays_owed(inv, applied_late):
     await sweep()
     assert inv.calls == ([([str(device)], "RESERVED")] if applied_late else [])
     assert inv.status(device) == "RESERVED"
+    assert await _owed() == set()
+
+
+@pytest.mark.parametrize("answered", [False, True])
+@pytest.mark.parametrize("status", ["RESERVED", "MAINTENANCE", "OFFLINE"])
+async def test_a_repeated_try_writes_nothing_to_a_device_it_cannot_read(
+    inv, monkeypatch, status, answered
+):
+    """Nobody has the device, and an admin may have set it since the hold ended. The try that
+    can read it releases it, or leaves the admin's status alone."""
+    device, rid = _add_device(inv, status=status), uuid.uuid4()
+    await _owe(rid, device)
+    failure = svc.UpstreamBodyUnusable(svc.WRONG_FIELD) if answered else httpx.ReadTimeout("t")
+
+    async def unread(device_ids):
+        return [failure for _ in device_ids]
+
+    with monkeypatch.context() as patched:
+        patched.setattr(svc, "_fetch_devices_best_effort", unread)
+        await sweep()
+    assert inv.calls == []
+    assert (await _debt(rid, device)).refusals == int(answered)
+    await sweep()
+    assert inv.status(device) == ("AVAILABLE" if status == "RESERVED" else status)
     assert await _owed() == set()
 
 

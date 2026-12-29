@@ -1031,7 +1031,8 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
   Pinned by: `services/reservations/tests/test_reservation_hold_invariant.py` (`test_a_release_whose_holder_lookup_fails_writes_nothing_and_stays_owed`)
 - **RES-HOLD-5.** Every release is made by one function, which reads each device first: a
   device whose exclusivity cannot
-  be read is treated as exclusive, and a device inventory answers 404 for, or that is not
+  be read is treated as exclusive (a repeated try leaves it to the next one instead,
+  RES-HOLD-13), and a device inventory answers 404 for, or that is not
   exclusive, is settled with no write. A device record that cannot be read includes a 200 whose body does not parse
   (not JSON, not UTF-8, or nested deeper than the decoder's recursion limit), is not an
   object, or holds an `exclusive` that is not a boolean (issue #1577: a list, a string,
@@ -1146,18 +1147,19 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
     - `AVAILABLE`, and a reservation has it: set `RESERVED`, then settled. An earlier try
       that inventory did not answer in time can have been applied after that reservation's
       own write.
-    - Not read: released as if it read `RESERVED` when no reservation has it. When one does,
-      the debt stays: the earlier try may still be applied. Without `INTERNAL_API_TOKEN` no
-      try writes, and the debt ends (RES-HOLD-8).
+    - Not read: nothing is written and the debt stays, whether a reservation has it or not.
+      An admin may have set its status since, and an earlier try may still be applied over a
+      later reservation's status. Without `INTERNAL_API_TOKEN` no try writes, and the debt
+      ends (RES-HOLD-8).
   - It takes the locks of RES-HOLD-3 before it reads, not only before it looks for a holder.
     So it reads what a release or a `RESERVED` of another try under way has written, and the
     release of a reservation that ends while the sweep sets its device `RESERVED` comes last.
   - A first try that finds a holder of a device that reads `AVAILABLE`, or that it could not
     read, leaves the debt to the sweep, so a request makes no second write (RES-HOLD-7).
   - The step ends when nothing is left; at a try inventory does not answer (no connection,
-    or no answer within 10 seconds, to the write or to the read of a device a reservation
-    has); after 20 tries it answers with an error; and it starts no
-    try after 30 seconds. What it did not reach comes first on the next tick.
+    or no answer within 10 seconds, to the read or to the write); after 20 tries it answers
+    with an error; and it starts no try after 30 seconds. What it did not reach comes first
+    on the next tick.
   - The bound, once inventory answers again and takes the device, for a debt with S refused
     ones and U unanswered ones ahead of it: it is tried no later than tick
     U + ceil((S + 1) / 20), as long as no new debt goes before it and the tries of a tick
@@ -1176,7 +1178,7 @@ tick after inventory answers again as a rule (RES-HOLD-13 has the bound).
   - Two sweeps at once take no debt twice: each passes by a row the other, or a request, has
     locked. \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_owed_release_reconcile`, `OWED_RELEASES_SECONDS`, `OWED_RELEASES_REFUSED`, `expiration_loop`); `services/reservations/app/services/owed_release.py` (`take_next`, `count_refusal`, `MAX_REFUSALS`); `services/reservations/app/services/reservation_service.py` (`release_owed_devices`, `_judge_owed_devices`, `_writes_owed`, `DeviceStatusWriteFailed`) \
-  Pinned by: `services/reservations/tests/test_owed_release.py` (`test_a_status_somebody_set_meanwhile_stands`, `test_a_release_applied_after_the_new_holders_write_is_put_right`, `test_an_admins_status_on_a_device_with_a_holder_stands`, `test_a_held_device_that_cannot_be_read_stays_owed`, `test_a_held_device_whose_read_is_an_error_answer_counts_as_a_refused_try`, `test_a_first_try_leaves_a_held_device_that_reads_available_to_the_sweep`, `test_the_first_try_releases_whatever_the_status_says`, `test_a_refused_device_holds_back_no_other`, `test_refused_devices_delay_another_by_at_most_ceil_s_over_the_tick_bound`, `test_a_device_with_no_answer_ends_the_tick_and_goes_to_the_back`, `test_the_order_is_of_the_tries_and_not_of_the_ticks`, `test_no_try_starts_after_the_ticks_time_is_up`, `test_a_try_that_raises_has_gone_to_the_back_of_the_order`, `test_a_debt_ends_after_its_last_refusal_and_says_so`, `test_a_debt_is_tried_for_a_day_at_the_default_interval`, `test_a_debt_owed_anew_starts_its_count_again_and_keeps_its_place`, `test_the_loop_repeats_what_is_owed_on_its_next_tick`); `services/reservations/tests/test_owed_release_live_pg.py` (`test_two_sweeps_at_once_write_each_device_once`, `test_two_sweeps_at_once_count_a_refused_try_once`, `test_a_holder_that_ends_while_its_device_is_set_reserved_again_releases_it_after`, `test_two_sweeps_that_set_one_device_reserved_again_look_for_its_holder_each`, `test_a_repeated_release_reads_its_device_after_a_write_that_is_under_way`, `test_the_order_is_never_tried_first_then_longest_ago`)
+  Pinned by: `services/reservations/tests/test_owed_release.py` (`test_a_status_somebody_set_meanwhile_stands`, `test_a_release_applied_after_the_new_holders_write_is_put_right`, `test_an_admins_status_on_a_device_with_a_holder_stands`, `test_a_held_device_that_cannot_be_read_stays_owed`, `test_a_repeated_try_writes_nothing_to_a_device_it_cannot_read`, `test_a_held_device_whose_read_is_an_error_answer_counts_as_a_refused_try`, `test_a_first_try_leaves_a_held_device_that_reads_available_to_the_sweep`, `test_the_first_try_releases_whatever_the_status_says`, `test_a_refused_device_holds_back_no_other`, `test_refused_devices_delay_another_by_at_most_ceil_s_over_the_tick_bound`, `test_a_device_with_no_answer_ends_the_tick_and_goes_to_the_back`, `test_the_order_is_of_the_tries_and_not_of_the_ticks`, `test_no_try_starts_after_the_ticks_time_is_up`, `test_a_try_that_raises_has_gone_to_the_back_of_the_order`, `test_a_debt_ends_after_its_last_refusal_and_says_so`, `test_a_debt_is_tried_for_a_day_at_the_default_interval`, `test_a_debt_owed_anew_starts_its_count_again_and_keeps_its_place`, `test_the_loop_repeats_what_is_owed_on_its_next_tick`); `services/reservations/tests/test_owed_release_live_pg.py` (`test_two_sweeps_at_once_write_each_device_once`, `test_two_sweeps_at_once_count_a_refused_try_once`, `test_a_holder_that_ends_while_its_device_is_set_reserved_again_releases_it_after`, `test_two_sweeps_that_set_one_device_reserved_again_look_for_its_holder_each`, `test_a_repeated_release_reads_its_device_after_a_write_that_is_under_way`, `test_the_order_is_never_tried_first_then_longest_ago`)
 
 **Out of scope.** Wiring teardown on the hardware is execution's
 (`provisioning-and-wiring.md`).
@@ -3606,7 +3608,7 @@ the row's other failures unless the row says otherwise.
 | Out | inventory | `POST /devices/batch` (caller's JWT) | device existence, visibility, type, exclusivity, status on create and on a PATCH that adds devices; the names a removal's kept devices lack (RES-CREATE-24) | Fail closed: 503 on create and on a PATCH that adds devices, a 200 that cannot be read included (RES-CREATE-9, RES-PATCH-6); a removal is never refused for it; on a PATCH end-time extension every device is treated as exclusive |
 | Out | inventory | `GET /templates/{id}` (caller's JWT) | dynamic template check | Fail closed: 503, a 200 that cannot be read included (RES-DYN-1) |
 | Out | inventory | `GET /hypervisors/{id}/internal` (internal token) | the hypervisor of a dynamic template | 404: the booking is refused with 422. Anything else that is not a usable 200, a 200 that cannot be read included: fail closed, 503 (RES-DYN-10) |
-| Out | inventory | `GET /devices/{id}/internal` (internal token) | exclusivity on release and scheduled activation; the type of a kept device the caller's batch left out, on a PATCH that adds devices | Fail toward exclusive: an unreadable device, a 200 that cannot be read included, is treated as exclusive; a 404 settles its release (RES-HOLD-5). For a kept device's type: 503 and nothing changed, and a 404 leaves it out (RES-PATCH-6) |
+| Out | inventory | `GET /devices/{id}/internal` (internal token) | exclusivity on release and scheduled activation; the type of a kept device the caller's batch left out, on a PATCH that adds devices | Fail toward exclusive: an unreadable device, a 200 that cannot be read included, is treated as exclusive, and a repeated release leaves it to the next try (RES-HOLD-13); a 404 settles its release (RES-HOLD-5). For a kept device's type: 503 and nothing changed, and a 404 leaves it out (RES-PATCH-6) |
 | Out | inventory | `POST /devices/status/batch` (internal token), one call for every device of a transition (RES-HOLD-10) | set `RESERVED` or `AVAILABLE` | Create path: three attempts then `FAILED`, the whole batch released unless every attempt was a known refusal (a 4xx, or no connection made), and 503 (RES-CREATE-15, RES-HOLD-11). Scheduled activation: three attempts then back to `PENDING`, the whole batch released. Releases: one attempt, logged, the change stands, and the sweep repeats it, one device a call (RES-HOLD-7, RES-HOLD-13); a 404 naming gone devices drops them and sends the rest (RES-HOLD-6). A PATCH's hold: after the commit, three attempts, logged, edit stands (RES-PATCH-10) |
 | Out | cabling | `POST /topologies/{id}/validate/internal` (internal token) | topology connectivity, membership, routing intent | 404: treated as nothing to validate (RES-TOPO-5). Other error, transport, or a 200 that cannot be read: fail closed, 503 (RES-TOPO-6) |
 | Out | cabling | `POST /internal/forks/{id}/validate` (internal token) | whether an `ACTIVE` reservation has a fork, and the fork's lines for its new device set, on a device-set PATCH | 404: no fork, the topology is asked instead. Other error, transport, or a 200 that cannot be read: fail closed, 503 and nothing changed (RES-PATCH-8) |

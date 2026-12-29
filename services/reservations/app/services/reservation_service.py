@@ -3519,15 +3519,18 @@ def _writes_owed(
     holder that came since. So a held device settles its debt only when it was read and does
     not read AVAILABLE. One that does is set RESERVED again by a repeated try; a first try
     makes no second write and leaves it to the sweep.
+
+    A repeated try writes nothing to a device it could not read, held or not: an admin may
+    have set its status since the hold ended, and the next try can read it.
     """
     free = [d for d in owed if d.device_id not in held]
-    release = [d.device_id for d in free if d in judged.reserved or d in judged.unread]
+    release = [d.device_id for d in free if d in judged.reserved]
     overwritten = [d for d in judged.available if d.device_id in held]
-    left = [d for d in judged.unread if d.device_id in held]
     if repeated:
+        left = [d for d in owed if d in judged.unread]
         return release, [d.device_id for d in overwritten], left
-    release += [d.device_id for d in free if d in judged.available]
-    return release, [], left + overwritten
+    release += [d.device_id for d in free if d in judged.available or d in judged.unread]
+    return release, [], [d for d in judged.unread if d.device_id in held] + overwritten
 
 
 async def release_owed_devices(
@@ -3591,7 +3594,7 @@ async def release_owed_devices(
     await db.commit()
     if left:
         raise DeviceStatusWriteFailed(
-            f"{len(left)} device(s) a reservation holds may not read RESERVED",
+            f"the release of {len(left)} device(s) is left to the next try",
             answered=judged.answered,
         )
 
