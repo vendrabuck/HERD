@@ -143,7 +143,7 @@ override STACK_COMPOSE_FILE := $(TEST_STACK_COMPOSE_FILE):docker-compose.stack.y
 override STACK_PORT_BASES := 10000 20000 30000 40000 50000
 override STACK_NAME_CHARS := a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9 - _
 override STACK_TARGETS := stack-up stack-down gateway-url down logs \
-	test-contract test-integration test-smoke test-e2e test-e2e-seeded _test-e2e-run test-e2e-stop test-load test-load-slow-drivers \
+	test-contract test-integration test-smoke test-e2e test-e2e-seeded _test-e2e-run test-e2e-stop test-load test-load-slow-drivers test-load-device-plans \
 	seed seed-frr seed-nos seed-manual manual-screenshots manual-screenshots-check \
 	migrate $(addprefix migrate-,$(DB_SERVICES))
 override strip_chars = $(if $(2),$(call strip_chars,$(subst $(firstword $(2)),,$(1)),$(wordlist 2,$(words $(2)),$(2))),$(1))
@@ -311,7 +311,7 @@ cov_pkg = $(if $(filter common,$(1)),herd_common,app)
 	$(addprefix coverage-,$(SERVICES)) \
 	$(addprefix migrate-,$(DB_SERVICES)) \
 	$(addprefix shell-,$(DB_SERVICES)) \
-	test-frontend test-frontend-tz check-image-lock test-integration test-integration-ai test-integration-service test-contract test-load test-load-ui test-load-slow-drivers test-e2e test-e2e-seeded test-e2e-stop test-smoke test-auth-ldap test-auth-oidc ai-eval \
+	test-frontend test-frontend-tz check-image-lock test-integration test-integration-ai test-integration-service test-contract test-load test-load-ui test-load-slow-drivers test-load-device-plans test-e2e test-e2e-seeded test-e2e-stop test-smoke test-auth-ldap test-auth-oidc ai-eval \
 	test-root test-restarter test-ai-mock recursion-census coverage-restarter coverage-ai-mock coverage-parallel coverage-frontend _gate-backend-coverage \
 	coverage-shard-guards coverage-shard-execution coverage-shard-rest \
 	install frontend-install frontend-dev manual-index manual-screenshots manual-screenshots-check lint format clean clean-data gate-clean gate-down seed seed-frr seed-nos seed-manual \
@@ -1422,8 +1422,8 @@ test-frontend-tz:  ## Run the frontend vitest suite under TZ=America/Los_Angeles
 # target starts anything (the e2e run's Selenium container included); when it is
 # installed the check prints nothing and the target runs as before. Any other
 # failure of `uv run` keeps uv's own message and exit status. test-load,
-# test-load-slow-drivers, and test-load-ui are not in the list: they run locust, which the root dev group
-# installs, so they work before `make install`. ci.yml and nightly.yml run
+# test-load-slow-drivers, test-load-device-plans, and test-load-ui are not in the list: they
+# run locust, which the root dev group installs, so they work before `make install`. ci.yml and nightly.yml run
 # `uv sync --all-extras` before any of these targets. Pinned by
 # tests/unit/test_stack_test_preflight.py.
 TEST_DEPS_TARGETS := test-integration test-integration-ai test-contract ai-eval _test-e2e-run test-smoke nos-test-feature
@@ -1475,6 +1475,12 @@ test-load:  ## Run headless locust load test, judged against the p95 budgets (ne
 # budgets. No gate runs it. The stop timeout outlasts the calls that are out when it ends.
 test-load-slow-drivers:  ## Run the slow-driver load test alone (needs a running stack)
 	cd tests/load && HERD_LOAD_SLOW_DRIVERS=1 uv run locust -f locustfile.py SlowDriverCaller --host $(LOAD_HOST) --headless -u 1 -r 1 --run-time 1m --stop-timeout 60 --csv "$(HERD_LOAD_RESULTS_DIR)/slow_drivers"
+
+# More slow AI drafts at once than ai-orchestrator's pool has connections, with a quota read
+# beside them, then a confirmed plan of 50 devices beside device lists (issue #2592): judged
+# by the locustfile itself, never by the p95 budgets. No gate runs it. Needs the AI mock.
+test-load-device-plans:  ## Run the device plan load test alone (needs a running stack on the AI mock)
+	cd tests/load && HERD_LOAD_DEVICE_PLANS=1 uv run locust -f locustfile.py DevicePlanner --host $(LOAD_HOST) --headless -u 1 -r 1 --run-time 1m --stop-timeout 60 --csv "$(HERD_LOAD_RESULTS_DIR)/device_plans"
 
 test-load-ui:  ## Run locust with its web UI (needs a running stack)
 	cd tests/load && uv run locust -f locustfile.py --host $(LOAD_HOST)

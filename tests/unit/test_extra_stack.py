@@ -1414,6 +1414,7 @@ ALLOWED_UNDER_STACK = frozenset(
         "test-e2e-stop",
         "test-load",
         "test-load-slow-drivers",
+        "test-load-device-plans",
         "seed",
         "seed-frr",
         "seed-nos",

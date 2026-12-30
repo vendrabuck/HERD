@@ -4,7 +4,7 @@ HERD's load tests drive the HTTP API with [Locust](https://locust.io/), a Python
 
 ## What the tests do
 
-The locustfile lives at `tests/load/locustfile.py`. It defines one abstract base class and twelve concrete user classes in the default mix (plus the opt-in `OidcLoginUser`, which runs only in the OIDC-mode stack phase, and `SlowDriverCaller`, which runs only under `make test-load-slow-drivers`):
+The locustfile lives at `tests/load/locustfile.py`. It defines one abstract base class and twelve concrete user classes in the default mix (plus the opt-in `OidcLoginUser`, which runs only in the OIDC-mode stack phase, `SlowDriverCaller`, which runs only under `make test-load-slow-drivers`, and `DevicePlanner`, which runs only under `make test-load-device-plans`):
 
 ### `HerdUser` (base)
 
@@ -237,6 +237,14 @@ make test-load-slow-drivers
 ```
 
 A run of its own (issue #2386), in no gate and not in the default mix: `SlowDriverCaller` creates a driver whose `status` takes two seconds, a template, and a device, sends 30 `status` calls at once (row `/api/execution/execute [slow driver call]`), more than execution's pool has connections, and lists runs until all have answered (row `/api/execution/runs [beside slow driver calls]`). The run fails when a call does not end `SUCCESS`, or when the p95 of that list is over 1000 ms: a list that waited for a connection would take as long as a call. These rows have no budget in `p95_budgets.json`. Its stats go to `slow_drivers_stats.csv` beside the others. The class is abstract unless `HERD_LOAD_SLOW_DRIVERS=1`, which the target sets.
+
+### Device plans
+
+```bash
+make test-load-device-plans
+```
+
+A run of its own (issue #2592), in no gate and not in the default mix; it needs a stack on the AI mock with the administrators' assistant on. `DevicePlanner` creates a driver and a template, then repeats: 30 drafts at once whose model answers after three seconds (row `/api/ai/admin/plans [slow draft]`), more than ai-orchestrator's pool has connections, with quota reads beside them; a plan of 50 devices, drafted and confirmed, with device lists beside the confirm; and the deletion of those devices. The run fails when a draft or a confirm does not end as it should, or when a p95 is over its limit: 1000 ms for `/api/ai/quota [beside slow drafts]` (a read that waited for a connection would take as long as a draft), 5000 ms for `/api/ai/admin/plans/[id]/confirm [50 devices]`, and 1000 ms for `/api/inventory/devices [beside a plan confirm]`. These rows have no budget in `p95_budgets.json`. Its stats go to `device_plans_stats.csv` beside the others. The class is abstract unless `HERD_LOAD_DEVICE_PLANS=1`, which the target sets.
 
 ### Custom parameters
 
