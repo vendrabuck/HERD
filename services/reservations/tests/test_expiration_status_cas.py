@@ -20,11 +20,18 @@ from app.tasks.expiration import _activate_pending_reservation, _run_expiration_
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from tests._harness import answer_the_read_of_a_release
+
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 EXP = "app.tasks.expiration"
 SVC = "app.services.reservation_service"
 DEV = uuid.uuid4()
+
+
+@pytest.fixture(autouse=True)
+def _inventory_answers_the_release(monkeypatch):
+    answer_the_read_of_a_release(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
