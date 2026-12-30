@@ -320,15 +320,23 @@ async def test_a_topology_that_may_exist_is_always_named(end, stored):
 
 # --- The one owner --------------------------------------------------------------------
 
-_STATUS_WORDS = {"is_success", "is_error", "is_client_error", "is_server_error", "is_redirect"}
+_STATUS_WORDS = {
+    "is_success",
+    "is_error",
+    "is_client_error",
+    "is_server_error",
+    "is_redirect",
+    "raise_for_status",
+}
+_NOT_SENT_NAMES = {"PUSH_NOT_SENT_ERRORS", *(e.__name__ for e in committer.PUSH_NOT_SENT_ERRORS)}
 # Which status a refusal is relayed with is no judgment of what was done.
 _NOT_A_JUDGMENT = {"outcome_of", "_refused"}
 
 
 def _own_judgments(source: str) -> list[str]:
     """`<function>:<line>` for each place outside the owner that reads what an answer says
-    from its status: an ordering comparison of a `status_code`, a status class of httpx, or
-    an `except` naming the not-sent errors."""
+    from its status: a comparison of a `status_code` by order or by `in`, a status class of
+    httpx or its `raise_for_status`, or the name of an error that means not sent."""
     found = []
     for function in ast.walk(ast.parse(source)):
         if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
@@ -337,12 +345,14 @@ def _own_judgments(source: str) -> list[str]:
             continue
         for node in ast.walk(function):
             compared = isinstance(node, ast.Compare) and any(
-                isinstance(op, ast.Lt | ast.LtE | ast.Gt | ast.GtE) for op in node.ops
+                isinstance(op, ast.Lt | ast.LtE | ast.Gt | ast.GtE | ast.In | ast.NotIn)
+                for op in node.ops
             )
+            named = getattr(node, "attr", None) or getattr(node, "id", None)
             own = (
                 (compared and "status_code" in ast.unparse(node))
                 or (isinstance(node, ast.Attribute) and node.attr in _STATUS_WORDS)
-                or (isinstance(node, ast.Name) and node.id == "PUSH_NOT_SENT_ERRORS")
+                or (isinstance(node, ast.Name | ast.Attribute) and named in _NOT_SENT_NAMES)
             )
             if own:
                 found.append(f"{function.name}:{node.lineno}")
@@ -360,7 +370,12 @@ def test_no_other_function_of_the_committer_judges_a_status():
         "if 500 <= resp.status_code < 600: pass",
         "if resp.is_success: pass",
         "return not resp.is_error",
+        "resp.raise_for_status()",
+        "if resp.status_code in (500, 502, 504): pass",
+        "if resp.status_code not in range(200, 300): pass",
         "try: pass\n    except PUSH_NOT_SENT_ERRORS: pass",
+        "try: pass\n    except httpx.ConnectError: pass",
+        "try: pass\n    except (httpx.ReadTimeout, ConnectTimeout): pass",
     ],
 )
 def test_the_scan_finds_a_second_judgment(line):
@@ -374,6 +389,8 @@ def test_the_scan_finds_a_second_judgment(line):
         "return resp.status_code == 409",
         "log(resp.status_code)",
         "return size > limit",
+        "try: pass\n    except httpx.HTTPStatusError as exc: raise outcome(exc.response)",
+        "return exc.role in roles",
     ],
 )
 def test_the_scan_leaves_an_honest_place_alone(line):
