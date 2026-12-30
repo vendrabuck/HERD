@@ -567,6 +567,31 @@ describe("the batch form alone", () => {
     expect(screen.queryByText("REJECTED")).not.toBeInTheDocument();
   });
 
+  it("a line found stored and refused since keeps its mark and loses its reason when the next answer is lost", async () => {
+    answer = (keep) => {
+      keep();
+      return HttpResponse.error();
+    };
+    await openPage("batch");
+    fireEvent.click(form.button());
+    await waitFor(() => expect(screen.getAllByText("stored now")).toHaveLength(2));
+    answer = (_keep, items) =>
+      HttpResponse.json({
+        created: 0,
+        rejected: 2,
+        rows: items.map((_, index) => ({ index, status: "rejected", connection_id: null, error: "not in one group" })),
+      });
+    fireEvent.click(form.button());
+    expect(await screen.findAllByText("not in one group")).toHaveLength(2);
+    await waitFor(() => expect(form.button()).toBeEnabled());
+    answer = () => HttpResponse.error();
+    readFails = true;
+    fireEvent.click(form.button());
+    await screen.findByText(form.unread);
+    expect(screen.queryByText("not in one group")).not.toBeInTheDocument();
+    expect(screen.getAllByText("stored now")).toHaveLength(2);
+  });
+
   it("a late answer that refuses a row names the row and why, and stays", async () => {
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
