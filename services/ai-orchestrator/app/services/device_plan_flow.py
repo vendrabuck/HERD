@@ -33,6 +33,7 @@ from app.services.ai_client import (
     AIError,
     AIProviderUnavailableError,
     AIReplyCutError,
+    AIReplyNotWholeError,
 )
 from app.services.committer import Outcome, outcome_of
 from app.services.device_plan import (
@@ -43,6 +44,7 @@ from app.services.device_plan import (
     PlanField,
     PlanRefused,
     accepted_rows,
+    answer_unreadable,
     build_draft_tool,
     fingerprint,
     masked_text,
@@ -205,6 +207,8 @@ def _model_failure(exc: AIError) -> Exception:
             f"Draft a shorter list: {MAX_DEVICES} devices with many fields may not fit in one "
             "answer.",
         )
+    if isinstance(exc, AIReplyNotWholeError):
+        return answer_unreadable()
     return PlanRefused(
         502, "assistant_failed", "The assistant did not answer, so no plan was made. Try again."
     )
@@ -242,7 +246,7 @@ async def _rehearse_and_store(
 
 
 def content_of(plan: DevicePlan) -> PlanContent:
-    """What a plan's review shows, as its fingerprint covers it."""
+    """What the plan is, as its fingerprint covers it."""
     shown = {field.name: getattr(plan, field.name) for field in fields(PlanContent)}
     shown["template_id"] = str(plan.template_id)
     shown["from_plan_id"] = str(plan.from_plan_id) if plan.from_plan_id else None

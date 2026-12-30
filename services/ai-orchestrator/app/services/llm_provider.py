@@ -50,6 +50,13 @@ class AIReplyCutError(AIError):
     """
 
 
+class AIReplyNotWholeError(AIError):
+    """Raised when a reply is not one whole call of the tool, where only that can be used:
+    it holds another call, or it did not end by itself. The one call read alone could be a
+    shorter answer nobody gave.
+    """
+
+
 class AIProviderUnavailableError(AIError):
     """Raised when the configured provider endpoint is unreachable at the
     transport layer: connection refused, DNS failure, TLS/CA verification

@@ -122,45 +122,101 @@ def test_a_long_explanation_is_cut_and_a_value_of_the_wrong_kind_is_kept():
 # --- The marks -------------------------------------------------------------------------
 
 
+HELD = [
+    # White space, signs, brackets, and quotation marks end a word.
+    *((text, 22) for text in ("22", "a 22 b", "a\t22\tb", "a\r\n22\r\nb", "a\u00a022", "a,22,b")),
+    *((text, 22) for text in ("a;22;b", "a|22|b", "port=22", "port:22", "port: 22", "<22>")),
+    *((text, 22) for text in ("(22)", "[22]", "{22}", "'22'", '"22"', "`22`", "\u201c22\u201d")),
+    # So does the end of a sentence.
+    *((text, 22) for text in ("x 22.", "is it 22?", "22!", "22...", "22, 23", "22: ssh")),
+    ("port 22", 22.0),
+    ("port 22.5", 22.5),
+    ("offset -1", -1),
+    ("say true", True),
+    # A value may hold any of them itself.
+    ("cfg /etc/herd/x.conf", "/etc/herd/x.conf"),
+    ("name leaf_01.lab-2", "leaf_01.lab-2"),
+    ("rack A 12 here", "rack A 12"),
+    ("Ethernet1/1", "Ethernet1/1"),
+    ("a (b) c", "(b)"),
+    ("leaf(1", "leaf(1"),
+    ("O'Brien", "O'Brien"),
+    ("caf\u00e9 x", "caf\u00e9"),
+    ("at 10.0.0.1:22", "10.0.0.1:22"),
+    ("00:11:22:33:44:55", "00:11:22:33:44:55"),
+    ("leaf-01,10.0.0.1,22,admin", "leaf-01"),
+    ("leaf-01,10.0.0.1,22,admin", 22),
+    ("- leaf-01 - 10.0.0.1 -", "leaf-01"),
+    ("leaf-01(10.0.0.1)", "10.0.0.1"),
+    ("leaf-01:10.0.0.1", "leaf-01"),
+    # An address stands before a port, and before the length of its prefix.
+    ("leaf-01: 10.0.0.1:22", "10.0.0.1"),
+    ("leaf-01: 10.0.0.1:22", 22),
+    ("[fe80::1]:22", "fe80::1"),
+    ("[fe80::1]:22", 22),
+    ("leaf-01 10.0.0.1/24.", "10.0.0.1"),
+    ("leaf-01 fe80::1/64, up", "fe80::1"),
+    # The first place is a part of a word and a later one is not.
+    ("leaf-22 port 22", 22),
+]
+NOT_HELD = [
+    # A part of a longer word, number, or range.
+    *((text, 22) for text in ("leaf-22", "sw_22", "leaf.22", "22-leaf", "eth1/22", "tcp/22")),
+    *((text, 22) for text in ("22/tcp", "122", "221", "022", "22.0", "0.22", "-22", "+22", "22%")),
+    *((text, 22) for text in ("22ms", "#22", "*22*", "22-24", "22..24", "22,000", "22\u0662")),
+    *((text, "leaf-01") for text in ("leaf-01-old", "old-leaf-01", "leaf-01x", "leaf-01.lab")),
+    *((text, "leaf") for text in ("leaf_01", "\u00e9leaf", "leaf\u00e9", "\u4e2dleaf", "leaf@lab")),
+    ("vlan-10", 10),
+    ("1,000 of them", 1),
+    ("/etc/herd/conf", "herd"),
+    ("O'Brien", "Brien"),
+    ("cafe\u0301", "cafe"),
+    ("leaf\u200b-01", "leaf"),
+    # A part of an address, a hardware address, or a time.
+    *((text, 22) for text in ("10.0.22.1", "00:11:22:33:44:55", "mac:00:11:22:33:44:55")),
+    *((text, 22) for text in ("a,00:11:22:33:44:55,b", "fe80::22", "fe80::22,up", "at 10:22")),
+    *((text, "10.0.0.1") for text in ("10.0.0.12", "110.0.0.1", "10.0.0.1.5", "::ffff:10.0.0.1")),
+    ("10.0.0.1-10.0.0.9", "10.0.0.1"),
+    ("10.0.0.1-10.0.0.9", "10.0.0.9"),
+    ("10.0.0.1", "10.0.0"),
+    ("10.0.0.1/24", 24),
+    ("22/24", 22),
+    ("fe80::1:5", "fe80::1"),
+    ("fe80::1", "::1"),
+    ("fe80:: x", "fe80"),
+    # Another case, another form, another spacing, and nothing.
+    ("Leaf-01", "leaf-01"),
+    ("cafe\u0301", "caf\u00e9"),
+    ("10-0-0-1", "10.0.0.1"),
+    ("a.b", "a+b"),
+    ("leaf-\n01", "leaf-01"),
+    ("rack  A", "rack A"),
+    ("leaf-01", "-01"),
+    ("say 1", True),
+    ("untrue", True),
+    ("", "leaf-01"),
+    ("leaf-01", ""),
+]
+
+
 @pytest.mark.parametrize(
     ("text", "value", "held"),
-    [
-        ("leaf-01 10.0.0.1", "10.0.0.1", True),
-        ("leaf-01 10.0.0.12", "10.0.0.1", False),
-        ("leaf-01 110.0.0.1", "10.0.0.1", False),
-        ("leaf-01 10.0.0.1/24.", "10.0.0.1", True),
-        ("at 10.0.0.1.", "10.0.0.1", True),
-        ("leaf-01 10.0.0.1", "10.0.0", False),
-        ("leaf-01 10.0.22.1", 22, False),
-        ("leaf-01 10.0.22.1", "22.1", False),
-        ("port 22, please", 22, True),
-        ("port 22, please", 22.0, True),
-        ("port 22.5", 22.5, True),
-        ("Leaf-01", "leaf-01", False),
-        ("leaf-01x", "leaf-01", False),
-        ("say true", True, True),
-        ("say 1", True, False),
-        ("a (b) c", "(b)", True),
-        ("a.b", "a+b", False),
-        ("", "leaf-01", False),
-    ],
+    [(*pair, True) for pair in HELD] + [(*pair, False) for pair in NOT_HELD],
 )
 def test_a_value_is_in_the_text_only_as_it_is_written(text, value, held):
     assert KnownText(text).holds(value) is held
 
 
-def test_an_unchanged_value_keeps_its_mark_and_only_a_new_one_is_looked_for_in_the_remark():
+def test_a_refinement_knows_what_either_text_held():
     drafted = [DraftedDevice("leaf-01", {"ip": "10.0.0.1", "port": 830})]
     earlier = plans.plan_rows(drafted, FIELDS, KnownText("leaf-01 10.0.0.1"))
     assert earlier[0]["marks"]["values"] == {"port": ["not_in_text"]}
-    known = KnownText("830 and 10.0.0.9", earlier)
-    assert [known.holds(value) for value in ("leaf-01", "10.0.0.1", "10.0.0.9", "10.0.0.8")] == [
-        True,
-        True,
-        True,
-        False,
-    ]
-    assert known.holds(830) is False
+    # Known from the first text, though the remark does not say them.
+    unsaid = KnownText("10.0.0.9", earlier)
+    assert [unsaid.holds(value) for value in ("leaf-01", "10.0.0.1", "10.0.0.9")] == [True] * 3
+    # In neither, until the remark writes it.
+    assert not unsaid.holds("10.0.0.8") and not unsaid.holds(830)
+    assert KnownText("yes, 830", earlier).holds(830)
 
 
 def test_a_value_the_text_held_anywhere_stays_known():
@@ -212,7 +268,6 @@ CONTENT = plans.PlanContent(
     topology_type="PHYSICAL",
     fields=[dataclasses.asdict(field) for field in FIELDS],
     rows=plans.plan_rows([DraftedDevice("a1", {"ip": "i"})], FIELDS, KnownText("a1")),
-    explanation="e",
     masked_lines=[1],
     from_plan_id=None,
 )

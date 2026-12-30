@@ -3304,7 +3304,8 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   stored or typed credential. The mask knows a credential by the keyword before it and hides
   everything from there to the end of the line; the answer's `masked_lines` names the lines
   it cut. It is a heuristic: the passwords in a column of a table separated by commas or
-  tabs are not masked (section 13). The text is neither stored nor logged. \
+  tabs are not masked (section 13). The text is neither stored nor logged, but the
+  explanation, or a value under a plain field, can repeat a part of it that was not masked. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`masked_text`, `model_fields`, `build_draft_tool`, `user_message`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan.py` (`test_the_mask_cuts_from_a_credential_to_the_end_of_its_line`, `test_the_model_never_hears_of_a_password_field_or_of_a_default`, `test_a_field_of_no_known_type_counts_as_a_password`); `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_no_credential_reaches_the_model_a_stored_row_or_a_log_line`, `test_the_lines_the_mask_cut_are_named_and_the_rest_of_them_is_lost`, `test_a_field_that_became_a_password_is_not_sent_to_the_model`)
 - **AI-PLAN-6.** The model has one tool, `draft_devices`, which fills rows and does nothing
@@ -3313,17 +3314,28 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   password field's key in any case (`answer_held_a_password`), no device (`no_devices`), or
   more than 50 (`too_many_devices`) makes no plan, and nothing is left out without a word.
   A reply cut at the token limit is refused (`answer_cut`) whatever it holds, since a cut
-  list can read as a shorter one. A value of the wrong kind for its field stays, and the
-  rehearsal refuses its row. \
+  list can read as a shorter one. So is a reply with a second call, of this tool or of
+  another name, and one whose stop reason is neither `tool_use` nor `end_turn`
+  (`answer_unreadable`). Text beside the one call is not read. A value of the wrong kind for
+  its field stays, and the rehearsal refuses its row. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`read_answer`); `services/ai-orchestrator/app/services/ai_client.py` (`draft_devices`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_an_answer_that_is_no_list_of_devices_makes_no_plan`, `test_fifty_devices_fit_and_a_reply_cut_at_the_token_limit_is_never_a_shorter_plan`, `test_an_odd_row_is_shown_whole_with_inventorys_judgment`, `test_no_text_the_model_wrote_or_read_can_cause_a_write`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_long_explanation_is_cut_and_a_value_of_the_wrong_kind_is_kept`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_an_answer_that_is_no_list_of_devices_makes_no_plan`, `test_fifty_devices_fit_and_a_reply_cut_at_the_token_limit_is_never_a_shorter_plan`, `test_a_reply_that_is_not_one_whole_list_is_never_a_shorter_plan`, `test_only_a_reply_that_ended_by_itself_is_a_whole_list`, `test_an_odd_row_is_shown_whole_with_inventorys_judgment`, `test_no_text_the_model_wrote_or_read_can_cause_a_write`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_long_explanation_is_cut_and_a_value_of_the_wrong_kind_is_kept`)
 - **AI-PLAN-7.** Each row marks a name or value that does not occur in the person's own text
   as it is written, one with a space at an end, and one with characters that do not show; it
   names the fields the template fills, the required ones with no value, and the password
-  fields that wait for the person. A refinement keeps the mark of a value the earlier plan
-  had, since that text is gone, and looks for a new value in the remark. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`plan_rows`, `value_marks`, `KnownText`, `occurs_in`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_value_is_in_the_text_only_as_it_is_written`, `test_an_unchanged_value_keeps_its_mark_and_only_a_new_one_is_looked_for_in_the_remark`, `test_spaces_at_the_ends_and_characters_that_do_not_show_are_marked`, `test_a_row_names_what_the_template_fills_what_is_missing_and_what_waits`)
+  fields that wait for the person. \
+  A value occurs only as whole words, in the same case. White space, `; | = < >`, brackets,
+  quotation marks, commas, colons, and apostrophes end a word; `.`, `!`, and `?` do at its
+  end. A comma does not where digits and commas stand alone (`1,000`), nor a colon between
+  two numbers (`10:22`) or where a word has several (`00:11:22`, `fe80::1`), nor an
+  apostrophe between two letters or digits. Every other character joins: 22 is not in
+  `leaf-22` or `eth1/22`, `leaf-01` not in `leaf-01-old`, and neither end is in
+  `10.0.0.1-10.0.0.9`. The one exception is an address before its prefix length
+  (`10.0.0.1/24`). \
+  A refinement marks a value that is in neither the remark nor, by the earlier plan's marks,
+  the text before it. The mark says nothing of the row or the field the person meant. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`plan_rows`, `value_marks`, `KnownText`, `word_ends`, `occurs_in`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_value_is_in_the_text_only_as_it_is_written`, `test_a_refinement_knows_what_either_text_held`, `test_a_value_the_text_held_anywhere_stays_known`, `test_spaces_at_the_ends_and_characters_that_do_not_show_are_marked`, `test_a_row_names_what_the_template_fills_what_is_missing_and_what_waits`)
 - **AI-PLAN-8.** Every plan is rehearsed before it is stored, by inventory's own dry run of
   its device import with `create_only=true` (INV-BULK-31), carrying a fixed stand-in for each
   password nobody has typed; only the function that builds that body knows the stand-in. A
@@ -3335,11 +3347,13 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   the request again. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`_rehearse`); `services/ai-orchestrator/app/services/device_plan_bodies.py` (`rehearsal_items`); `services/ai-orchestrator/app/services/device_plan_results.py` (`read_report`, `is_database_failure`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_draft_is_rehearsed_stored_and_answered_and_creates_nothing`, `test_a_row_the_busy_database_did_not_judge_is_not_said_to_be_refused`, `test_no_plan_is_made_of_a_list_that_was_not_checked`, `test_a_rehearsal_refused_whole_says_so_and_makes_no_plan`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_the_stand_in_is_put_into_a_copy_for_the_rehearsal_only`)
-- **AI-PLAN-9.** What a plan shows is stored once and never changes: a refinement is a new
-  plan that names the one it came from. The fingerprint covers everything the review shows
-  and the write sends but the typed passwords, and a confirm computes it again from the
-  stored plan. A confirm that names another is 409 `another_plan`. A plan that was refined
-  since can still be confirmed, and writes itself. \
+- **AI-PLAN-9.** What a plan shows is stored once and never changes, but that its confirm
+  removes the explanation (AI-PLAN-16). A refinement is a new plan that names the one it
+  came from in `from_plan_id`, in the list too. The fingerprint covers everything the review
+  shows and the write sends but the typed passwords and the explanation, which inventory is
+  never sent; so it can be computed again from a confirmed plan too. A confirm computes it
+  from the stored plan, and one that names another is 409 `another_plan`. A plan that was
+  refined since can still be confirmed, and writes itself. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`PlanContent`, `fingerprint`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`, `content_of`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan.py` (`test_the_fingerprint_changes_with_every_part_of_the_content_and_every_part_of_a_row`); `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_refinement_is_a_new_plan_and_the_old_one_stays_as_it_was`, `test_a_plan_that_was_refined_writes_only_itself`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_a_plan_reads_back_exactly_as_it_was_shown`, `test_a_plan_altered_in_the_database_is_not_written`)
 - **AI-PLAN-10.** A route ends its database transaction before it waits for the model or for
@@ -3367,9 +3381,10 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   inventory's reason; `not_known`; `not_tried`, for a row the rehearsal refused and for every
   row of a request that was refused whole or never sent. `outcome_of` (AI-COMMIT-23) judges
   the request, and the report judges its rows only when it answers exactly the rows sent:
-  another number, order, or name makes every row `not_known`. Nothing is rolled back. \
+  another number, order, or name, or a field of another type, makes every row `not_known`.
+  Nothing is rolled back. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_results.py` (`results_of_import`, `read_report`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_write_refused_whole_or_never_sent_was_not_tried`, `test_a_lost_answer_is_settled_by_reading_the_names`, `test_a_name_taken_after_the_review_is_a_refused_row_and_that_device_stays`); `tests/integration/test_admin_assistant_devices.py` (`test_a_name_taken_between_the_review_and_the_confirm_keeps_its_device`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_write_refused_whole_or_never_sent_was_not_tried`, `test_a_report_with_a_field_of_the_wrong_shape_is_never_read_as_created`, `test_a_report_under_a_failure_status_is_not_believed`, `test_a_lost_answer_is_settled_by_reading_the_names`, `test_a_name_taken_after_the_review_is_a_refused_row_and_that_device_stays`); `tests/integration/test_admin_assistant_devices.py` (`test_a_name_taken_between_the_review_and_the_confirm_keeps_its_device`)
 - **AI-PLAN-14.** ai-orchestrator settles a row that is `not_known`, at the end of the
   confirm and again each time the plan is opened, by reading in inventory the device of
   exactly its name. A device the confirming person created from the confirm on is this
@@ -3391,9 +3406,11 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   again, and only they read it while it is open; every admin reads a confirmed one. Anything
   else is 404 `plan_not_found`. A plan nobody confirmed is gone 24 hours after it was made,
   for every route at once and from the table at the sweeper's next run; a confirmed one is
-  kept, since HERD has no audit log. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_store.py` (`readable`, `own`, `page`, `delete_expired`); `services/ai-orchestrator/app/tasks/conversation_sweeper.py` (`_sweep_plans`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_another_admin_reads_confirmed_plans_and_no_open_one`, `test_an_open_plan_is_gone_after_its_day_and_a_confirmed_one_is_kept`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_failed_sweep_of_plans_is_logged_by_its_class_and_ends_quietly`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_the_list_is_newest_first_and_pages`)
+  kept, since HERD has no audit log. The assistant's explanation is stored with an open plan
+  alone: the update that marks the plan confirmed empties it, before the write is sent, so
+  no other admin reads it in any state and it is not kept. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_store.py` (`readable`, `own`, `page`, `mark_confirmed`, `delete_expired`); `services/ai-orchestrator/app/tasks/conversation_sweeper.py` (`_sweep_plans`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_another_admin_reads_confirmed_plans_and_no_open_one`, `test_the_explanation_is_its_owners_until_the_confirm_and_nobodys_after`, `test_an_open_plan_is_gone_after_its_day_and_a_confirmed_one_is_kept`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_failed_sweep_of_plans_is_logged_by_its_class_and_ends_quietly`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_the_list_is_newest_first_and_pages`)
 - **AI-PLAN-17.** An `update` or `skip` in inventory's report means that the create-only mode
   was not honored. In a rehearsal it makes no plan and answers 502 `create_only_not_honored`,
   naming the devices. After a confirm the row says `changed_existing`, the plan's `problem`

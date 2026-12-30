@@ -17,6 +17,7 @@ import re
 import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
+from ipaddress import ip_address
 from typing import Any
 
 from herd_common.column_text import refuse_nul_deep
@@ -91,7 +92,8 @@ class PlanField:
 
 @dataclass(frozen=True)
 class PlanContent:
-    """Everything the review shows and the write sends, but the typed passwords."""
+    """What a plan is: everything the review shows and the write sends, but the typed
+    passwords and the assistant's explanation, which is not kept (`mark_confirmed`)."""
 
     template_id: str
     template_name: str
@@ -99,7 +101,6 @@ class PlanContent:
     topology_type: str
     fields: list[dict[str, Any]]
     rows: list[dict[str, Any]]
-    explanation: str
     masked_lines: list[int]
     from_plan_id: str | None
 
@@ -273,7 +274,7 @@ class DraftedDevice:
     values: dict[str, Any]
 
 
-def _unreadable() -> PlanRefused:
+def answer_unreadable() -> PlanRefused:
     return PlanRefused(
         502,
         "answer_unreadable",
@@ -299,10 +300,10 @@ def _is_plain_value(value: Any) -> bool:
 
 def _read_device(item: Any, known: set[str], spells_a_password_field: Any) -> DraftedDevice:
     if not isinstance(item, dict):
-        raise _unreadable()
+        raise answer_unreadable()
     values = item.get("values", {})
     if not isinstance(values, dict):
-        raise _unreadable()
+        raise answer_unreadable()
     others = [key for key in item if key not in ("name", "values")]
     if any(spells_a_password_field(key) for key in (*values, *others)):
         raise PlanRefused(
@@ -313,11 +314,11 @@ def _read_device(item: Any, known: set[str], spells_a_password_field: Any) -> Dr
         )
     name = item.get("name")
     if others or not set(values) <= known or not isinstance(name, str | None):
-        raise _unreadable()
+        raise answer_unreadable()
     # Null and an empty text are what inventory reads as no value.
     given = {key: value for key, value in values.items() if value not in (None, "")}
     if not all(_is_plain_value(value) for value in given.values()):
-        raise _unreadable()
+        raise answer_unreadable()
     return DraftedDevice(name=name or "", values=given)
 
 
@@ -335,7 +336,7 @@ def read_answer(answer: Any, fields: list[PlanField]) -> tuple[list[DraftedDevic
         or nested_deeper_than(answer, _ANSWER_MAX_DEPTH)
         or _holds_unstorable_text(answer)
     ):
-        raise _unreadable()
+        raise answer_unreadable()
     if len(devices) > MAX_DEVICES:
         raise PlanRefused(
             422,
@@ -389,44 +390,86 @@ def text_form(value: Any) -> str:
     return str(value)
 
 
-def occurs_in(text: str, value: str) -> bool:
-    """Whether `text` holds `value` as it is written, and not as a part of a longer word,
-    number, or dotted number: `10.0.0.1` is not in `10.0.0.12`, nor 22 in `10.0.22.1`."""
-    if not value:
+# White space, a few signs, brackets, and quotation marks: each ends a word wherever it is.
+_BREAK = r"\s;|=<>()\[\]{}\"`\u201c\u201d\u00ab\u00bb"
+_ENDS_A_WORD = re.compile(rf"[{_BREAK},:'\u2018\u2019]")
+# Where a comma, a colon, or an apostrophe ends none: in a number (`1,000`), between two
+# numbers (`10:22`), as one of several colons of a word (`00:11:22`, `fe80::1`), and between
+# two letters.
+_ENDS_NO_WORD = (
+    re.compile(rf"(?<![^{_BREAK}])[0-9]+(?:,[0-9]+)+(?=[.!?]*(?:[{_BREAK}]|\Z))"),
+    re.compile(rf"(?<![^{_BREAK},])[0-9]+:[0-9]+(?=[.!?]*(?:[{_BREAK},]|\Z))"),
+    re.compile(rf"(?<![^{_BREAK},])(?:[^{_BREAK},:]*:){{2,}}[^{_BREAK},:]*"),
+    re.compile(r"(?<=[^\W_])['\u2018\u2019](?=[^\W_])"),
+)
+# What may follow a value in its word: the end of a sentence, and after an address the
+# length of its prefix.
+_AFTER_A_VALUE = re.compile(r"[.!?]*")
+_AFTER_AN_ADDRESS = re.compile(r"(?:/[0-9]{1,3})?[.!?]*")
+
+
+def word_ends(text: str) -> bytearray:
+    """1 for each character of `text` that ends a word, 0 for each that is part of one.
+
+    Only the characters known to separate do. Every other one, `-`, `.`, `/`, and `@` among
+    them, joins what stands beside it, so a value next to it is not found: a mark too many
+    asks the person to look, and one too few shows an invented value as theirs.
+    """
+    ends = bytearray(len(text))
+    for found in _ENDS_A_WORD.finditer(text):
+        ends[found.start()] = 1
+    for joined in _ENDS_NO_WORD:
+        for found in joined.finditer(text):
+            ends[found.start() : found.end()] = bytes(len(found[0]))
+    return ends
+
+
+def occurs_in(text: str, ends: bytearray, value: str) -> bool:
+    """Whether `text`, with its `word_ends`, holds `value` as it is written and as whole
+    words: 22 is not in `leaf-22`, `10.0.22.1`, or `00:11:22`, nor `leaf-01` in
+    `leaf-01-old`."""
+    after = _AFTER_AN_ADDRESS if _is_address(value) else _AFTER_A_VALUE
+    start = text.find(value) if value else -1
+    while start != -1:
+        stop = start + len(value)
+        rest = after.match(text, stop).end()
+        if (start == 0 or ends[start - 1] or ends[start]) and (
+            rest == len(text) or ends[rest] or ends[stop - 1]
+        ):
+            return True
+        start = text.find(value, start + 1)
+    return False
+
+
+def _is_address(value: str) -> bool:
+    try:
+        ip_address(value)
+    except ValueError:
         return False
-    before = r"(?<![A-Za-z0-9])" if value[0].isalnum() else ""
-    after = r"(?![A-Za-z0-9])" if value[-1].isalnum() else ""
-    if value[0].isdigit():
-        before += r"(?<![0-9]\.)"
-    if value[-1].isdigit():
-        after += r"(?!\.[0-9])"
-    return re.search(f"{before}{re.escape(value)}{after}", text) is not None
+    return True
 
 
 class KnownText:
-    """Which values the person's own text held.
+    """Which values the person wrote.
 
-    A draft asks the text. A refinement asks the remark for a new value only: a value the
-    earlier plan already had keeps the mark it had there, since the first text is gone.
+    A draft asks the text. A refinement asks the remark, and the earlier plan: a value that
+    was in the text of that one stays known, since that text is gone.
     """
 
     def __init__(self, text: str, earlier_rows: Iterable[Mapping[str, Any]] = ()) -> None:
-        self._text = text
-        self._earlier: dict[str, bool] = {}
+        self._text, self._ends = text, word_ends(text)
+        self._earlier: set[str] = set()
         for row in earlier_rows:
             marks = row["marks"]
             pairs = [(row["name"], marks["name"])]
             pairs += [(value, marks["values"].get(key, [])) for key, value in row["values"].items()]
-            for value, value_marks in pairs:
-                form = text_form(value)
-                held = NOT_IN_TEXT not in value_marks
-                self._earlier[form] = held or self._earlier.get(form, False)
+            self._earlier |= {
+                text_form(value) for value, value_marks in pairs if NOT_IN_TEXT not in value_marks
+            }
 
     def holds(self, value: Any) -> bool:
         form = text_form(value)
-        if form in self._earlier:
-            return self._earlier[form]
-        return occurs_in(self._text, form)
+        return form in self._earlier or occurs_in(self._text, self._ends, form)
 
 
 def value_marks(value: Any, known: KnownText) -> list[str]:

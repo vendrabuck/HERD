@@ -4,6 +4,7 @@ stored, and what a person reads (ADR 0020, issue #2592)."""
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import get_args
 
 import httpx
 import pytest
@@ -31,7 +32,9 @@ from app.services.llm_provider import (
     AIError,
     AIProviderUnavailableError,
     ProviderResponse,
+    StopReason,
     TextBlock,
+    ToolUseBlock,
     Usage,
 )
 from sqlalchemy import delete, select, update
@@ -315,6 +318,54 @@ async def test_fifty_devices_fit_and_a_reply_cut_at_the_token_limit_is_never_a_s
     assert len(await _stored()) == 1
 
 
+def _reply(*tools: str, stop_reason: str = "tool_use", text: str = "") -> ProviderResponse:
+    """A reply that calls each of `tools`, each with a list of one device of its own."""
+    calls = [
+        ToolUseBlock(f"t{n}", tool, {"devices": [device(f"leaf-0{n}", ip="10.0.0.1")]})
+        for n, tool in enumerate(tools, start=1)
+    ]
+    return ProviderResponse(
+        [TextBlock(text), *calls] if text else calls, stop_reason, Usage(7, 5), "m"
+    )
+
+
+@pytest.mark.parametrize(
+    ("answer", "code"),
+    [
+        (_reply("draft_devices", "draft_devices"), "answer_unreadable"),
+        (_reply("draft_devices", "draft_devices", "draft_devices"), "answer_unreadable"),
+        # The rows of a call under another name would be left out without a word.
+        (_reply("import_devices", "draft_devices"), "answer_unreadable"),
+        (_reply("draft_devices", "draft_device"), "answer_unreadable"),
+        (_reply("import_devices"), "answer_unreadable"),
+        (_reply("draft_devices", "draft_devices", stop_reason="max_tokens"), "answer_cut"),
+        (_reply(text="Which rack?", stop_reason="end_turn"), "assistant_failed"),
+    ],
+    ids=["two", "three", "another-first", "another-last", "another-alone", "two-cut", "text"],
+)
+async def test_a_reply_that_is_not_one_whole_list_is_never_a_shorter_plan(
+    world, monkeypatch, answer, code
+):
+    monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 10**6)
+    world.model.answer = answer
+    assert _refusal(await world.draft()) == (502, code)
+    assert not world.inventory.imports and not await _stored()
+    assert await _booked() == 12
+
+
+@pytest.mark.parametrize("stop_reason", [*get_args(StopReason), "a reason of tomorrow", None])
+async def test_only_a_reply_that_ended_by_itself_is_a_whole_list(world, stop_reason):
+    """Every stop reason the provider layer has: one that nobody judged refuses the list."""
+    world.model.answer = _reply("draft_devices", stop_reason=stop_reason, text="Here it is.")
+    resp = await world.draft()
+    if stop_reason in ("tool_use", "end_turn"):
+        assert [row["name"] for row in resp.json()["rows"]] == ["leaf-01"]
+    else:
+        code = "answer_cut" if stop_reason == "max_tokens" else "answer_unreadable"
+        assert _refusal(resp) == (502, code)
+        assert not await _stored()
+
+
 @pytest.mark.parametrize(
     ("devices", "refused"),
     [
@@ -474,6 +525,12 @@ async def test_a_refinement_is_a_new_plan_and_the_old_one_stays_as_it_was(world)
     }
     second = (await _refine(world, first)).json()
     assert second["from_plan_id"] == first["id"] != second["id"]
+    # Both stay open, so the list says which of them came from the other.
+    listed = (await world.client.get("/admin/plans", headers=headers())).json()["items"]
+    assert {item["id"]: item["from_plan_id"] for item in listed} == {
+        first["id"]: None,
+        second["id"]: first["id"],
+    }
     assert second["fingerprint"] != first["fingerprint"]
     # The old address is known from the first text, the new one from the remark; the port
     # is in neither.
@@ -653,6 +710,30 @@ async def test_a_plan_whose_every_row_was_refused_has_nothing_to_confirm(world):
     assert not world.inventory.writes
 
 
+WRONG_FIELDS = {
+    "row": [None, "0", 0.5, False, [0], {}],
+    "identity": [None, "", 7, True, ["leaf-01"], {}],
+    "action": [None, "", 7, True, ["create"], {"create": 1}],
+    "reason": [7, True, ["taken"], {}],
+}
+
+
+@pytest.mark.parametrize("field", WRONG_FIELDS)
+async def test_a_report_with_a_field_of_the_wrong_shape_is_never_read_as_created(world, field):
+    """Each wrong shape of each field, in a report of the rehearsal and of the write: no
+    plan of the one, and rows not known, never a 500, after the other."""
+    world.inventory.on_search = lambda *_: httpx.ReadTimeout("slow")
+    for value in WRONG_FIELDS[field]:
+        wrong = _report(lambda body, value=value: body["rows"][0].update({field: value}))
+        world.inventory.devices.clear()
+        world.inventory.on_rehearsal = wrong
+        assert _refusal(await world.draft()) == (502, "list_not_checked"), value
+        world.inventory.on_rehearsal, world.inventory.on_import = None, wrong
+        ended = await world.confirm(await world.plan())
+        assert ended.status_code == 200, value
+        assert outcomes(ended.json()) == [("not_known", LOST_ANSWER_TEXT)] * 2, value
+
+
 async def test_a_name_taken_after_the_review_is_a_refused_row_and_that_device_stays(world):
     plan = await world.plan()
     world.inventory.store("leaf-02", OTHER_ADMIN)
@@ -822,6 +903,81 @@ async def test_a_write_that_changed_a_device_is_told_loudly(world, caplog):
     assert "device_plan_changed_existing_devices" in caplog.text
 
 
+async def test_a_problem_outlives_the_reader_that_settles_the_rest(world):
+    plan = await world.plan()
+
+    def answer(_sent, honest):
+        body = honest.json()
+        body["rows"][0]["action"] = "update"
+        body["rows"][1] |= {"action": "reject", "reason": DATABASE_UNAVAILABLE_REASON}
+        return httpx.Response(200, json=body)
+
+    world.inventory.on_import = answer
+    world.inventory.on_search = lambda *_: httpx.ReadTimeout("slow")
+    done = (await world.confirm(plan)).json()
+    assert done["outcomes"] == {"changed_existing": 1, "not_known": 1} and done["problem"]
+    world.inventory.on_search = None
+    read = (await world.get(plan)).json()
+    assert read["outcomes"] == {"changed_existing": 1, "created": 1}
+    assert read["problem"] == done["problem"]
+
+
+async def test_a_report_under_a_failure_status_is_not_believed(world):
+    plan = await world.plan()
+
+    def answer(_sent, honest):
+        world.inventory.devices.clear()
+        return httpx.Response(500, json=honest.json())
+
+    world.inventory.on_import = answer
+    done = (await world.confirm(plan)).json()
+    assert outcomes(done) == [("not_known", LOST_ANSWER_TEXT)] * 2
+
+
+async def _explanations(world, plan) -> dict:
+    """What is stored, and what the owner and another admin read; None for a 404."""
+    [stored] = [row.explanation for row in await _stored() if str(row.id) == plan["id"]]
+    reads = {"stored": stored}
+    for who, person in (("owner", ADMIN), ("other", OTHER_ADMIN)):
+        resp = await world.get(plan, person)
+        assert resp.status_code in (200, 404)
+        reads[who] = resp.json()["explanation"] if resp.status_code == 200 else None
+    return reads
+
+
+async def test_the_explanation_is_its_owners_until_the_confirm_and_nobodys_after(world):
+    pasted = "The table gives leaf-01 the password pasted-7c1."
+    world.model.answer["explanation"] = pasted
+    world.model.answer["devices"].append(device("leaf-03"))
+    open_plan = {"stored": pasted, "owner": pasted, "other": None}
+    gone = {"stored": "", "owner": "", "other": ""}
+    plan = await world.plan()
+    assert plan["explanation"] == pasted and await _explanations(world, plan) == open_plan
+    # A confirm that is refused marks nothing, so the plan is as it was.
+    assert (await world.confirm(plan, passwords={})).status_code == 422
+    assert (await world.confirm(plan, fingerprint="0" * 64)).status_code == 409
+    assert await _explanations(world, plan) == open_plan
+
+    during = []
+
+    async def look(_sent, _honest):
+        during.append(await _explanations(world, plan))
+        return httpx.ConnectError("down")
+
+    # Gone before the write is sent, whatever becomes of the write.
+    world.inventory.on_import = look
+    ended = (await world.confirm(plan)).json()
+    assert ended["outcomes"] == {"not_tried": 3} and ended["explanation"] == ""
+    assert during == [gone] and await _explanations(world, plan) == gone
+    # The fingerprint does not cover it, so a second confirm still finds the same plan.
+    assert (await world.confirm(plan)).json() == ended
+    rest = (await _again(world, plan)).json()
+    assert await _explanations(world, rest) == {"stored": "", "owner": "", "other": None}
+    # A refinement of a confirmed plan is an open plan of its own.
+    assert await _explanations(world, (await _refine(world, plan)).json()) == open_plan
+    assert await _explanations(world, plan) == gone
+
+
 async def test_the_record_names_the_person_before_the_write_is_sent(world):
     plan = await world.plan()
     seen = []
@@ -837,6 +993,20 @@ async def test_the_record_names_the_person_before_the_write_is_sent(world):
     assert (await world.confirm(plan)).status_code == 200
     # Meanwhile it reads as still being written.
     assert seen == [("confirmed", ADMIN, "ada", None), ("confirmed", {})]
+
+
+async def test_a_confirm_that_stopped_keeps_the_rehearsals_reason_of_a_row_never_sent(world):
+    world.inventory.store("leaf-02", ADMIN)
+    plan = await world.plan()
+    async with AsyncSessionLocal() as db:
+        at = datetime.now(UTC) - timedelta(seconds=store.IMPORT_TIMEOUT_SECONDS + 1)
+        values = {"state": "confirmed", "confirmed_by": ADMIN, "confirmed_at": at}
+        await db.execute(update(DevicePlan).values(values))
+        await db.commit()
+    assert outcomes((await world.get(plan)).json()) == [
+        ("not_known", LOST_ANSWER_TEXT),
+        ("not_tried", "Device with name 'leaf-02' already exists"),
+    ]
 
 
 async def test_a_confirm_that_stopped_reads_as_not_known_after_the_imports_own_timeout(world):
@@ -891,6 +1061,21 @@ async def test_the_devices_not_created_make_a_new_plan_without_the_model(world):
     assert (rest["from_plan_id"], rest["explanation"]) == (plan["id"], "")
     assert len(world.model.calls) == 1
     assert (await world.confirm(rest)).json()["outcomes"] == {"created": 1, "not_tried": 1}
+
+
+async def test_a_device_of_unknown_outcome_is_not_planned_again(world):
+    plan = await world.plan()
+
+    def lost(*_):
+        world.inventory.devices.clear()
+        world.inventory.store("leaf-02", OTHER_ADMIN)
+        return httpx.ReadTimeout("slow")
+
+    world.inventory.on_import = lost
+    done = (await world.confirm(plan)).json()
+    assert done["outcomes"] == {"not_known": 1, "refused": 1}
+    rest = (await _again(world, plan)).json()
+    assert [row["name"] for row in rest["rows"]] == ["leaf-02"]
 
 
 async def test_a_plan_with_nothing_left_or_of_another_person_makes_no_other(world):

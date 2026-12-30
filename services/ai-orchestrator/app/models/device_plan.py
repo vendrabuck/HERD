@@ -2,10 +2,10 @@
 
 One row per plan. What the review shows (`fields`, `rows`, `explanation`, `masked_lines`,
 the template, the topology type) is written once, with the plan's `fingerprint`, and never
-changes; a refinement is another row that names this one in `from_plan_id`. Only the
-confirmation (`state`, `confirmed_*`) and the results (`results`, `problem`,
-`finished_at`) are added later. Nothing here holds a password: a row names the fields that
-wait for one.
+changes, but that the confirmation empties `explanation`; a refinement is another row that
+names this one in `from_plan_id`. Only the confirmation (`state`, `confirmed_*`) and the
+results (`results`, `problem`, `finished_at`) are added later. No column is for a
+password: a row names the fields that wait for one.
 
 The JSON columns are `json`, not `jsonb`: a plan is read back exactly as it was stored, so
 its fingerprint can be computed again from it.
