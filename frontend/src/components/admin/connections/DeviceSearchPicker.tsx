@@ -15,6 +15,8 @@ export interface DeviceSearchPickerProps {
   device: PickedDevice | null;
   onSelect: (device: PickedDevice) => void;
   onClear: () => void;
+  /** While true the device stays as it is: its lines are out for an answer. */
+  disabled?: boolean;
 }
 
 /**
@@ -23,7 +25,7 @@ export interface DeviceSearchPickerProps {
  * once a device is picked the column header underneath carries its name and
  * topology badge, so this collapses to just the label and a Change button.
  */
-export function DeviceSearchPicker({ label, device, onSelect, onClear }: DeviceSearchPickerProps) {
+export function DeviceSearchPicker({ label, device, onSelect, onClear, disabled = false }: DeviceSearchPickerProps) {
   const [search, setSearch] = useState("");
   const { active, query: results } = useDeviceSearch(search);
 
@@ -37,7 +39,8 @@ export function DeviceSearchPicker({ label, device, onSelect, onClear }: DeviceS
             setSearch("");
             onClear();
           }}
-          className="text-xs text-blue-600 hover:text-blue-800 hover:underline"
+          disabled={disabled}
+          className="text-xs text-blue-600 hover:text-blue-800 hover:underline disabled:opacity-50"
         >
           Change
         </button>

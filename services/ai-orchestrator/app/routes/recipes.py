@@ -154,8 +154,10 @@ async def _run_authoring(
         await usage_repo.record_failed_usage(db, user_id, usage_repo.usage_of(e))
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, RECIPE_DRAFT_AI_FAILED_DETAIL) from e
 
-    await usage_repo.record_usage(db, user_id, usage, fallback_text=prompt + draft.driver_py)
-    return _to_response(draft)
+    # Read before the tokens are booked: a booking that fails expires the draft's row.
+    response = _to_response(draft)
+    await usage_repo.record_usage(db, user_id, usage, fallback_text=prompt + response.driver_py)
+    return response
 
 
 @router.post("/draft", response_model=DraftResponse)

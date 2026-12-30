@@ -1,0 +1,1 @@
+- Fixed: In both wiring dialogs, a line whose port a filter had hidden ends at the port again as soon as the filter is cleared, not after the next scroll (TOPO-WIRE-12, issue #2481).

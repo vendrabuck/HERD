@@ -7,6 +7,7 @@ import {
   SOURCE_PORTS,
   TARGET_PORTS,
   EMPTY_PORTS,
+  EMPTY_CONNECTIONS,
   mockStandardPorts,
   mockNoConnections,
   connectionFixture,
@@ -92,6 +93,17 @@ describe("QuickConnectPopover - cabling semantics", () => {
     expect(screen.getByText("This port has no physical cable connected")).toBeInTheDocument();
   });
 
+  it("shows no warning for a selected port that is cabled", () => {
+    const cabled = [connectionFixture("c1", SOURCE_DEVICE, "eth1", OTHER_DEVICE, "eth9")];
+    mockUseDeviceConnections.mockImplementation((id: string) => ({
+      data: id === SOURCE_DEVICE ? cabled : EMPTY_CONNECTIONS,
+      isLoading: false,
+    }));
+    render(<QuickConnectPopover {...baseProps()} />);
+    fireEvent.change(screen.getAllByRole("combobox")[0], { target: { value: "sp1" } });
+    expect(screen.queryByText("This port has no physical cable connected")).not.toBeInTheDocument();
+  });
+
   it("sets portsCabled=false on the edge data when either port is uncabled", () => {
     mockUseDeviceConnections.mockImplementation((deviceId: string) => {
       if (deviceId === SOURCE_DEVICE) {
@@ -139,16 +151,15 @@ describe("QuickConnectPopover - cabling semantics", () => {
     expect(connect.disabled).toBe(false);
   });
 
-  it("while connections are loading, both selects are disabled and Connect stays disabled", () => {
+  it("while connections are loading, neither side can be picked and Connect stays disabled", () => {
     mockUseDeviceConnections.mockImplementation((deviceId: string) => {
-      if (deviceId === SOURCE_DEVICE) return { data: [], isLoading: true };
+      if (deviceId === SOURCE_DEVICE) return { data: undefined, isLoading: true };
       return { data: [], isLoading: false };
     });
     render(<QuickConnectPopover {...baseProps()} />);
-    const [sourceSelect, targetSelect] = screen.getAllByRole("combobox", { hidden: true });
-    expect(sourceSelect).toBeDisabled();
+    expect(screen.getByText("Loading ports...")).toBeInTheDocument();
+    const targetSelect = screen.getByRole("combobox", { hidden: true });
     expect(targetSelect).toBeDisabled();
-    fireEvent.change(sourceSelect, { target: { value: "sp1" } });
     fireEvent.change(targetSelect, { target: { value: "tp1" } });
     expect(screen.getByRole("button", { name: "Connect" })).toBeDisabled();
   });
@@ -199,6 +210,77 @@ describe("QuickConnectPopover - cabling semantics", () => {
 
     const freeOption = options.find((o) => o.value === "sp2")!;
     expect(freeOption.disabled).toBe(false);
+  });
+
+  describe("with one device on both sides", () => {
+    const oneDevice = (overrides = {}) =>
+      baseProps({ targetDeviceId: SOURCE_DEVICE, targetDeviceName: "dut-01", ...overrides });
+    const optionsOf = (select: HTMLElement) =>
+      Array.from(select.querySelectorAll("option"), (o) => [o.value, o.disabled, o.textContent]);
+
+    it("the port picked on either side is not offered on the other, and is on its own", () => {
+      render(<QuickConnectPopover {...oneDevice()} />);
+      const selects = screen.getAllByRole("combobox");
+      for (const [here, there] of [selects, [...selects].reverse()]) {
+        fireEvent.change(here, { target: { value: "sp1" } });
+        expect(optionsOf(there)[1]).toEqual(["sp1", true, "\u2068eth1\u2069 (already picked)"]);
+        expect(optionsOf(there)[2]).toEqual(["sp2", false, "\u2068eth2\u2069 (no cable)"]);
+        expect(optionsOf(here)[1]).toEqual(["sp1", false, "\u2068eth1\u2069 (no cable)"]);
+        fireEvent.change(here, { target: { value: "" } });
+      }
+    });
+
+    it("a port picked on both sides some other way than an option is not connected", () => {
+      const onConfirm = vi.fn();
+      render(<QuickConnectPopover {...oneDevice({ onConfirm })} />);
+      const [source, target] = screen.getAllByRole("combobox");
+      fireEvent.change(source, { target: { value: "sp1" } });
+      fireEvent.change(target, { target: { value: "sp1" } });
+      expect(screen.getByRole("button", { name: "Connect" })).toBeDisabled();
+      fireEvent.change(target, { target: { value: "sp2" } });
+      fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+      expect(onConfirm).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("two devices may join ports of one name", () => {
+    const twins = [{ ...TARGET_PORTS[0], name: "eth1" }];
+    mockUsePorts.mockImplementation((id: string) => ({
+      data: id === SOURCE_DEVICE ? SOURCE_PORTS : twins,
+      isLoading: false,
+    }));
+    render(<QuickConnectPopover {...baseProps()} />);
+    const [source, target] = screen.getAllByRole("combobox");
+    fireEvent.change(source, { target: { value: "sp1" } });
+    fireEvent.change(target, { target: { value: "tp1" } });
+    expect(screen.getByRole("button", { name: "Connect" })).toBeEnabled();
+  });
+
+  it.each([
+    ["left the list", { ports: SOURCE_PORTS.slice(1), connections: EMPTY_CONNECTIONS }],
+    [
+      "became a backbone port",
+      {
+        ports: SOURCE_PORTS,
+        connections: [
+          { ...connectionFixture("c1", SOURCE_DEVICE, "eth1", OTHER_DEVICE, "x"), sharing: "shared" as const },
+        ],
+      },
+    ],
+  ])("a picked port that %s before Connect is not connected", (_what, now) => {
+    render(<QuickConnectPopover {...baseProps()} />);
+    const [source, target] = screen.getAllByRole("combobox");
+    fireEvent.change(source, { target: { value: "sp1" } });
+    mockUsePorts.mockImplementation((id: string) => ({
+      data: id === SOURCE_DEVICE ? now.ports : TARGET_PORTS,
+      isLoading: false,
+    }));
+    mockUseDeviceConnections.mockImplementation((id: string) => ({
+      data: id === SOURCE_DEVICE ? now.connections : EMPTY_CONNECTIONS,
+      isLoading: false,
+    }));
+    fireEvent.change(target, { target: { value: "tp1" } });
+    expect(screen.getByRole("button", { name: "Connect" })).toBeDisabled();
   });
 
   it("a device with no ports shows the disabled empty-state select (review item 9)", () => {

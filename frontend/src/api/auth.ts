@@ -134,7 +134,6 @@ export function useCurrentUser() {
     queryKey: ["currentUser"],
     queryFn: getCurrentUser,
     enabled: isAuthenticated,
-    retry: false,
   });
 }
 

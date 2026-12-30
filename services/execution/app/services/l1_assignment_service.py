@@ -605,9 +605,10 @@ async def get_wiring_state(
 async def hold_wiring_state(db: AsyncSession, reservation_id: uuid.UUID | str) -> bool:
     """Take the reservation's wiring state for a record; True when the wiring is frozen.
 
-    Every record of a build (its success, a failure written by key, or an L1 or L2 failure
-    written by row id on a row the pass holds) calls this before it reads or writes a ledger
-    row, in the transaction that commits the record. The state row
+    Every record of a build (its success, a failure written by key, an L1 or L2 failure
+    written by row id on a row the pass holds, or an L2 one that names an allocation on a row
+    it does not hold) calls this before it reads or writes a ledger row, in the transaction
+    that commits the record. The state row
     is read `FOR SHARE` and the lock is held to that transaction's commit or rollback, and
     `freeze_reservation_wiring` updates the same row, so of a record and a freeze one comes
     first: the freeze waits for a record that read the wiring as not frozen, and the

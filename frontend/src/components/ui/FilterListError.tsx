@@ -1,7 +1,5 @@
 import { LoadError, type RefreshableQuery } from "@/components/ui/LoadError";
 import type { PageCheckedFilter } from "@/hooks/useCheckedFilter";
-import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
-import { cn } from "@/lib/cn";
 
 /**
  * The error beside a filter whose list of choices could not be read (issue
@@ -35,7 +33,7 @@ export function FilterListError<T>({
       }
       onRetry={() => void list.refetch()}
       retrying={list.isFetching}
-      className={cn("flex-col items-start gap-2 px-3 py-2 text-xs", BREAK_ANYWHERE_CLASS)}
+      compact
     />
   );
 }

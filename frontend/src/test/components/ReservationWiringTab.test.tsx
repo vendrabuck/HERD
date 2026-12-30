@@ -160,7 +160,7 @@ describe("ReservationWiringTab", () => {
   it("shows an error state", () => {
     setStatus({ isError: true });
     render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
-    expect(screen.getByText(/Failed to load wiring status/i)).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load wiring status.");
   });
 
   it("shows a clean empty state for a reservation with no wiring rows", () => {
@@ -515,13 +515,13 @@ describe("ReservationWiringTab polling context (issue #1331)", () => {
 
     expect(screen.getByText("leaf-a")).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("Could not refresh wiring status.");
-    expect(screen.queryByText("Failed to load wiring status.")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("a failed first load still shows the load failure", () => {
     setStatus({ data: undefined, isError: true });
     render(<ReservationWiringTab reservation={resv("ACTIVE")} statusLive />);
-    expect(screen.getByText("Failed to load wiring status.")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load wiring status.");
   });
 });
 

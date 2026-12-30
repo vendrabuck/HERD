@@ -8,6 +8,7 @@ correctness lives in test_anthropic_provider.py.
 
 import json
 import logging
+import uuid
 from typing import Any
 
 import pytest
@@ -29,7 +30,7 @@ from app.services.llm_provider import (
     ToolUseBlock,
     Usage,
 )
-from app.services.tools import ToolCallRecord, get_active_tool_definitions
+from app.services.tools import ToolCallRecord, ToolDispatcher, get_active_tool_definitions
 
 
 class _FakeProvider:
@@ -266,13 +267,13 @@ async def test_propose_topology_forces_tool_choice():
 # --- answer_reservation_question_with_tools (tool-use loop) ---
 
 
-class _FakeDispatcher:
-    """Test double for ToolDispatcher."""
+class _FakeDispatcher(ToolDispatcher):
+    """The real call log with a dispatch of its own."""
 
     def __init__(self, returns: list[dict] | None = None) -> None:
+        super().__init__(token="t", reservation_id=uuid.uuid4())
         self._returns = list(returns or [])
         self.dispatch_calls: list[tuple[str, dict]] = []
-        self.call_log: list = []
 
     async def dispatch(self, name: str, args: dict) -> dict:
         self.dispatch_calls.append((name, args))

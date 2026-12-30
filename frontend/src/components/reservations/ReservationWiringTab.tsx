@@ -5,15 +5,19 @@ import {
   useReservationWiringStatus,
   useRetryReservationWiring,
 } from "@/api/reservations";
-import { LoadErrorNotice } from "@/components/ui/LoadError";
+import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
+import { ReadFailure } from "@/components/ui/ReadFailure";
 import { wiringErrorText, wiringSwitchLabel } from "@/lib/deviceLabels";
+import { loadState } from "@/lib/loadState";
 import { actsOnReservationAs } from "@/lib/reservationStatus";
 import { ownValue } from "@/lib/ownValue";
 import { reservationInFlightSince } from "@/lib/statusPolling";
 import { shownWiringRefusal } from "@/lib/wiringRefusal";
 import { useAuthStore } from "@/stores/authStore";
 import type {
+  WiringStatusResponse,
   ForkVersionSummary,
+  ReservationFork,
   Reservation,
   WiringConnectionStatus,
   WiringLayer,
@@ -199,6 +203,10 @@ function ConnectionRow({
   );
 }
 
+/** `loadState`'s predicates for the fork and for the wiring answer: each holds its list. */
+const hasVersions = (fork: ReservationFork) => Array.isArray(fork?.versions);
+const hasConnections = (answer: WiringStatusResponse) => Array.isArray(answer?.connections);
+
 export function ReservationWiringTab({ reservation, statusLive }: Props) {
   const reservationId = reservation.id;
   const active = reservation.status === "ACTIVE";
@@ -216,20 +224,24 @@ export function ReservationWiringTab({ reservation, statusLive }: Props) {
   // server does not retry, the read is the way to try again after the cause
   // is fixed, so it is made once each time the tab opens (`whileRefused`).
   const refusal = shownWiringRefusal(reservation);
-  const { data: fork } = useReservationFork(
+  const forkQuery = useReservationFork(
     mayReadFork && active && reservation.topology_id && !refusal?.retrying ? reservationId : null,
     { whileRefused: refusal !== null },
   );
-  const latestVersion = fork?.versions.reduce<ForkVersionSummary | null>(
-    (latest, v) => (latest === null || v.version_number > latest.version_number ? v : latest),
-    null,
-  );
+  const latestVersion =
+    loadState(forkQuery, undefined, hasVersions) === "loaded"
+      ? forkQuery.data?.versions.reduce<ForkVersionSummary | null>(
+          (latest, v) => (latest === null || v.version_number > latest.version_number ? v : latest),
+          null,
+        )
+      : null;
   const wiringQuery = useReservationWiringStatus(reservationId, {
     reservationInFlightSince: statusLive ? reservationInFlightSince(reservation) : null,
     latestForkVersion: latestVersion?.version_number ?? null,
     latestForkVersionSavedAt: latestVersion ? Date.parse(latestVersion.created_at) : null,
   });
-  const { data, isLoading, isError } = wiringQuery;
+  const { data } = wiringQuery;
+  const state = loadState(wiringQuery, undefined, hasConnections);
   const { data: deviceNames } = useAllDeviceNames();
   // The refusal's held ports are on the reservation's own devices: named
   // through the shared name source (issue #2141), so an instance device or a
@@ -239,16 +251,36 @@ export function ReservationWiringTab({ reservation, statusLive }: Props) {
   const refusalNames = useDeviceNames(refusalDeviceIds, { enabled: refusalDeviceIds.length > 0 });
   const retry = useRetryReservationWiring();
 
-  if (isLoading) {
+  if (state === "loading") {
     return <p className="text-xs text-gray-400 text-center py-8">Loading wiring status...</p>;
   }
 
   // A failed refresh keeps the rows already read and says so above them (the
   // list polls while wiring is in flight, so one failed poll must not blank it).
-  if (isError && !data) {
-    return <p className="text-sm text-red-500 text-center py-8">Failed to load wiring status.</p>;
+  if (state === "error") {
+    return (
+      <LoadError
+        what="wiring status"
+        error={wiringQuery.error}
+        onRetry={() => void wiringQuery.refetch()}
+        retrying={wiringQuery.isFetching}
+      />
+    );
   }
-  const refreshNotice = <LoadErrorNotice what="wiring status" query={wiringQuery} />;
+  const refreshNotice = (
+    <LoadErrorNotice what="wiring status" query={wiringQuery} isValid={hasConnections} />
+  );
+  // Without the newest saved version the tab cannot tell that a save is still being
+  // applied, and does not follow it. A refusal says why the fork is not there itself.
+  const forkNotice = refusal === null && (
+    <ReadFailure
+      what="the newest saved wiring"
+      query={forkQuery}
+      isValid={hasVersions}
+      note="A save made in the last moments may not show in the rows below."
+      of={reservationId}
+    />
+  );
   // An ACTIVE reservation whose wiring was refused says why, in place of the
   // empty line (and above any rows an earlier wiring left).
   const refusalNotice = refusal && (
@@ -261,6 +293,7 @@ export function ReservationWiringTab({ reservation, statusLive }: Props) {
     return (
       <div className="space-y-3">
         {refreshNotice}
+        {forkNotice}
         {refusalNotice || (
           <p className="text-sm text-gray-400 text-center py-8">
             No per-connection wiring for this reservation.
@@ -289,6 +322,7 @@ export function ReservationWiringTab({ reservation, statusLive }: Props) {
   return (
     <div className="space-y-3">
       {refreshNotice}
+      {forkNotice}
       {refusalNotice}
       <div className="flex items-center gap-3 text-xs text-gray-500">
         <span>

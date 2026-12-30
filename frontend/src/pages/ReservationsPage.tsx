@@ -48,7 +48,7 @@ import type {
   ReservationPeriod,
   ReservationSavedFilter,
 } from "@/lib/reservationFilters";
-import { purposeCategoryLabel } from "@/lib/purposeCategories";
+import { isCategoryAnswer, purposeCategoryLabel } from "@/lib/purposeCategories";
 import {
   CANCELLED_HELD_SHORT,
   CANCELLED_HELD_TEXT,
@@ -466,7 +466,7 @@ export function ReservationsPage() {
     categoriesQuery,
     {
       has: (answer, value) => answer.categories.includes(value),
-      isValid: (answer) => Array.isArray(answer?.categories),
+      isValid: isCategoryAnswer,
       unchecked: [PURPOSE_CATEGORY_NONE],
     },
     restartView,

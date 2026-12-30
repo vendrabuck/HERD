@@ -3,6 +3,8 @@ import { HIDDEN_DEVICE_LABEL, type DeviceLabel } from "@/lib/deviceLabels";
 import { useDeviceNames, type DeviceNames } from "@/hooks/useDeviceNames";
 import { usePathfindPairs } from "@/api/connections";
 import type { DevicePair } from "@/api/connections";
+import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
+import { loadState } from "@/lib/loadState";
 import type { PathHop } from "@/types/connection.types";
 
 interface Props {
@@ -132,7 +134,9 @@ export function ReservationRoutesTab({ deviceIds, keptNames }: Props) {
     return result;
   }, [deviceIds]);
 
-  const { data: routeMap, isLoading, isError } = usePathfindPairs(pairs);
+  const routesQuery = usePathfindPairs(pairs);
+  const routeMap = routesQuery.data;
+  const state = loadState(routesQuery);
 
   // The ids a card names: every booked device and every hop the routes pass.
   // Asked once the routes are in (the tab shows only its loading line before),
@@ -154,13 +158,21 @@ export function ReservationRoutesTab({ deviceIds, keptNames }: Props) {
     return <p className="text-sm text-gray-400 text-center py-8">Routes require at least 2 devices.</p>;
   }
 
-  if (isLoading) {
+  if (state === "loading") {
     return <p className="text-xs text-gray-400 text-center py-8">Discovering routes...</p>;
   }
 
-  if (isError) {
-    return <p className="text-sm text-red-500 text-center py-8">Failed to load routes.</p>;
+  if (state === "error") {
+    return (
+      <LoadError
+        what="routes"
+        error={routesQuery.error}
+        onRetry={() => void routesQuery.refetch()}
+        retrying={routesQuery.isFetching}
+      />
+    );
   }
+  const refreshNotice = <LoadErrorNotice what="routes" query={routesQuery} />;
 
   const reachableRoutes = pairs.filter((p) => {
     const result = routeMap?.get(`${p.sourceDeviceId}::${p.targetDeviceId}`);
@@ -173,11 +185,17 @@ export function ReservationRoutesTab({ deviceIds, keptNames }: Props) {
   });
 
   if (reachableRoutes.length === 0 && unreachableRoutes.length === 0) {
-    return <p className="text-sm text-gray-400 text-center py-8">No physical routes found between reservation devices.</p>;
+    return (
+      <>
+        {refreshNotice}
+        <p className="text-sm text-gray-400 text-center py-8">No physical routes found between reservation devices.</p>
+      </>
+    );
   }
 
   return (
     <div className="space-y-3">
+      {refreshNotice}
       <div>
         <h3 className="text-sm font-medium text-gray-800">{ROUTES_TAB_HEADING}</h3>
         <p className="text-xs text-gray-500">{ROUTES_TAB_NOTE}</p>

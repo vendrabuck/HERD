@@ -36,14 +36,15 @@ export function useLineGeometry(
   lines: LineEnds[],
   sourcePorts: Port[],
   targetPorts: Port[],
-  filter: Record<Side, string>,
 ) {
   const [geomById, setGeomById] = useState<Map<string, LineGeom>>(() => new Map());
   // A number of pixels, not "100%": an SVG path's `d` takes no percentage, and
   // only a real browser shows that such a path paints nothing.
   const [areaWidth, setAreaWidth] = useState(0);
   // Counts what moves the rows without a render of its own: a scroll of either
-  // column, and a resize of the area.
+  // column, a resize of the area, and a row that comes or goes. A filter only takes
+  // rows out and brings them back, and react-window mounts the ones it brings back a
+  // render later, so it is the rows that say when to measure.
   const [layoutTick, setLayoutTick] = useState(0);
   const areaRef = useRef<HTMLDivElement>(null);
   const rowRefs = useRef<Record<Side, Map<string, HTMLDivElement>>>({
@@ -57,6 +58,9 @@ export function useLineGeometry(
   const registerRow = useCallback((side: Side, portId: string, el: HTMLDivElement | null) => {
     if (el) rowRefs.current[side].set(portId, el);
     else rowRefs.current[side].delete(portId);
+    // Rows that come and go in one commit measure once. This cannot loop: a
+    // measurement sets the state of the lines only, which mounts no row.
+    setLayoutTick((t) => t + 1);
   }, []);
 
   const handleScroll = useCallback((side: Side, e: UIEvent<HTMLDivElement>) => {
@@ -87,7 +91,7 @@ export function useLineGeometry(
     }
     setAreaWidth(areaRect.width);
     setGeomById(geoms);
-  }, [lines, filter.source, filter.target, layoutTick, sourceIndex, targetIndex]);
+  }, [lines, layoutTick, sourceIndex, targetIndex]);
 
   // The review strip and the window both resize the area without a render here.
   useEffect(() => {

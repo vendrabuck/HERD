@@ -939,7 +939,12 @@ const comeBackToTheTab = () =>
     focusManager.setFocused(false);
     focusManager.setFocused(true);
   });
-const alerts = () => screen.queryAllByRole("alert").map((alert) => alert.textContent);
+/** What is said of the preferences; the account's own failure has its own strip (issue #2400). */
+const alerts = () =>
+  screen
+    .queryAllByRole("alert")
+    .map((alert) => alert.textContent)
+    .filter((text) => !text?.startsWith("Could not load your account."));
 const saveNotice = (reason: string) => `${SAVE_NOTICE} ${reason}${SAVE_NOTE}Retry`;
 
 describe("a change is saved, or the page says that it is not (issues #2272 and #2274)", () => {

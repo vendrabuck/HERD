@@ -253,6 +253,18 @@ describe("MultiConnectDialog", () => {
     ]);
   });
 
+  it("a port of a shared connection takes a cable: cabling decides on the chain, not the dialog", () => {
+    const shared = [{ ...connectionFixture("c1", SOURCE_DEVICE, "eth1", "device-other", "x"), sharing: "shared" as const }];
+    mockUseDeviceConnections.mockImplementation((id: string | undefined) => ({
+      data: id === SOURCE_DEVICE ? shared : EMPTY_CONNECTIONS,
+      isLoading: false,
+    }));
+    render(<MultiConnectDialog {...baseProps()} />);
+    pickBothDevices();
+    connectViaClick("eth1", "0/0/1");
+    expect(screen.getByRole("button", { name: "Create 1 connection" })).toBeEnabled();
+  });
+
   it("a pair duplicating an existing connection is flagged, and is still confirmable", async () => {
     mockUseDeviceConnections.mockImplementation((deviceId: string | undefined) => {
       if (deviceId === SOURCE_DEVICE) {
@@ -298,13 +310,16 @@ describe("MultiConnectDialog", () => {
 
   it("while connections are loading every path is inert: staging, 1:1, and confirm", () => {
     mockUseDeviceConnections.mockImplementation((deviceId: string | undefined) => {
-      if (deviceId === SOURCE_DEVICE) return { data: EMPTY_CONNECTIONS, isLoading: true };
+      if (deviceId === SOURCE_DEVICE) return { data: undefined, isLoading: true };
       return { data: EMPTY_CONNECTIONS, isLoading: false };
     });
     render(<MultiConnectDialog {...baseProps()} />);
     pickBothDevices();
 
-    connectViaClick("eth1", "0/0/1");
+    expect(screen.getAllByText("Loading ports...")).toHaveLength(1);
+    expect(rowFor("0/0/1")).toHaveAttribute("aria-disabled", "true");
+    clickPort("0/0/1");
+    expect(rowFor("0/0/1")).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByRole("button", { name: "Create connections" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Connect 1:1 in order" })).toBeDisabled();
     expect(screen.queryByText("WIRED")).not.toBeInTheDocument();
@@ -625,6 +640,68 @@ describe("MultiConnectDialog", () => {
     expect(screen.getByRole("button", { name: "Create 2 connections" })).toBeEnabled();
   });
 
+  // What Create ends in is read out once, and again after each retry (issue #2508).
+  it("each refused or partly refused batch, and each failed request, is one new alert", async () => {
+    const refused = (created: number): BulkConnectionResult => ({
+      created,
+      rejected: 1,
+      rows: [0, 1].slice(0, created + 1).map((index) => ({
+        index,
+        status: index < created ? ("created" as const) : ("rejected" as const),
+        connection_id: index < created ? "c" : null,
+        error: index < created ? null : "no",
+      })),
+    });
+    const onSubmit = vi
+      .fn()
+      .mockResolvedValueOnce(refused(1))
+      .mockResolvedValueOnce(refused(0))
+      .mockResolvedValueOnce(refused(0))
+      .mockRejectedValueOnce({ response: { status: 500, data: { detail: "cabling is down" } } })
+      .mockRejectedValueOnce({ response: { status: 500, data: { detail: "cabling is down" } } });
+    render(<MultiConnectDialog {...baseProps({ onSubmit })} />);
+    pickBothDevices();
+    connectViaClick("eth1", "0/0/1");
+    connectViaClick("eth2", "0/0/2");
+    const seen = new Set<Element>();
+    const words = [
+      "Created 1 of 2 connections, 1 rejected. Fix the flagged lines and retry.",
+      "Created 0 of 1 connection, 1 rejected. Fix the flagged lines and retry.",
+      "Created 0 of 1 connection, 1 rejected. Fix the flagged lines and retry.",
+      "cabling is down",
+      "cabling is down",
+    ];
+    for (const text of words) {
+      fireEvent.click(screen.getByRole("button", { name: /^Create \d connections?$/ }));
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(await screen.findByRole("alert")).toHaveTextContent(text);
+      seen.add(screen.getByRole("alert"));
+      await screen.findByRole("button", { name: "Create 1 connection" });
+    }
+    expect(seen.size).toBe(words.length);
+    // Another device takes the last word back: it was about the lines that went.
+    onSubmit.mockResolvedValueOnce(refused(0));
+    fireEvent.click(screen.getByRole("button", { name: "Create 1 connection" }));
+    await screen.findByTestId("submit-summary");
+    fireEvent.click(screen.getAllByRole("button", { name: "Change" })[0]);
+    expect(screen.queryByTestId("submit-summary")).not.toBeInTheDocument();
+  });
+
+  it("each refusal of its own is an alert, gone when it is answered", () => {
+    render(<MultiConnectDialog {...baseProps()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Connect 1:1 in order" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Pick a device on each side first");
+    pickBothDevices();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    connectViaClick("eth1", "0/0/1");
+    fireEvent.click(screen.getAllByRole("button", { name: "Change" })[0]);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Staged connections were cleared because the device changed",
+    );
+    pickDevice("Device A", DEVICE_A_NAME);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("refuses to submit a batch past the server cap instead of letting the whole batch fail", async () => {
     const bigSource = ports(210, SOURCE_DEVICE, "sa");
     const bigTarget = ports(210, TARGET_DEVICE, "tb");
@@ -640,7 +717,7 @@ describe("MultiConnectDialog", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Create 210 connections" }));
     expect(
-      screen.getByText("Batches are capped at 200 connections; remove some lines"),
+      within(screen.getByRole("alert")).getByText("Batches are capped at 200 connections; remove some lines"),
     ).toBeInTheDocument();
     expect(onSubmit).not.toHaveBeenCalled();
   });
@@ -715,7 +792,7 @@ describe("MultiConnectDialog", () => {
 
     clickPort("0/0/1");
     expect(
-      screen.getByText(wholeText("P", "eth1 is no longer available; pick a source port again")),
+      screen.getByText(wholeText("P", "eth1 is no longer available; pick a port again")),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create connections" })).toBeDisabled();
   });
@@ -777,7 +854,7 @@ describe("MultiConnectDialog", () => {
       });
       rerender(<MultiConnectDialog {...props} />);
       clickPort("0/0/1");
-      const gone = `${SHOWN} is no longer available; pick a source port again`;
+      const gone = `${SHOWN} is no longer available; pick a port again`;
       contained(screen.getByText(wholeText("P", gone)), [SHOWN], gone);
     });
   });

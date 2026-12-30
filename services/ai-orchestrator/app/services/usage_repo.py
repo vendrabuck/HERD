@@ -222,7 +222,8 @@ async def record_usage(
     omitted usage), fall back to a chars/4 estimate over fallback_text, booked
     as output tokens; precision is not required for budget enforcement. The
     cache counters pass straight through for observability and are never part of
-    the fallback estimate or the quota total.
+    the fallback estimate or the quota total. Best effort, as `_book` says: the
+    model's answer stands whether or not its tokens could be counted.
     """
     if settings.ai_daily_token_quota <= 0:
         return
@@ -230,16 +231,54 @@ async def record_usage(
     output_tokens = usage.output_tokens
     if input_tokens == 0 and output_tokens == 0:
         output_tokens = max(1, len(fallback_text) // 4)
-    await add_tokens(
+    await _book(
         db,
         user_id,
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
         # getattr-default so any duck-typed usage object missing the (optional)
         # cache fields still meters cleanly; a real Usage always supplies them.
-        cache_creation_input_tokens=getattr(usage, "cache_creation_input_tokens", 0),
-        cache_read_input_tokens=getattr(usage, "cache_read_input_tokens", 0),
+        Usage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_creation_input_tokens=getattr(usage, "cache_creation_input_tokens", 0),
+            cache_read_input_tokens=getattr(usage, "cache_read_input_tokens", 0),
+        ),
     )
+
+
+async def _book(db: AsyncSession, user_id: uuid.UUID, spent: Usage) -> None:
+    """THE one way a request's tokens are added after the model has answered: best effort.
+
+    By then the request's own outcome stands (a stored turn, a draft, an error to
+    surface), so a failure to count its tokens never becomes that outcome. It is logged
+    with the counts the quota is now short of, and the session is rolled back so the
+    rest of the request can use it. The rollback expires every object loaded through the
+    session: a caller reads what it answers from them before it books.
+    """
+    try:
+        await add_tokens(
+            db,
+            user_id,
+            input_tokens=spent.input_tokens,
+            output_tokens=spent.output_tokens,
+            cache_creation_input_tokens=spent.cache_creation_input_tokens,
+            cache_read_input_tokens=spent.cache_read_input_tokens,
+        )
+    except Exception as exc:
+        logger.error(
+            "ai_usage_not_recorded",
+            extra={
+                "error_class": type(exc).__name__,
+                "user_id": str(user_id),
+                "input_tokens": spent.input_tokens,
+                "output_tokens": spent.output_tokens,
+            },
+        )
+        try:
+            await db.rollback()
+        except Exception as rollback_exc:
+            logger.error(
+                "ai_usage_rollback_failed", extra={"error_class": type(rollback_exc).__name__}
+            )
 
 
 def usage_of(exc: BaseException) -> Usage | None:
@@ -264,26 +303,10 @@ async def record_failed_usage(
     quota check itself is unchanged: enforce_quota still runs before the next
     call, against a total that now includes failed calls.
 
-    Best effort: the caller is about to surface its own error, so a metering
-    failure is logged (class name only), the session is rolled back, and the
-    original error is what the client sees.
+    Best effort, as `_book` says: the original error is what the client sees.
     """
     if settings.ai_daily_token_quota <= 0 or usage is None:
         return
     if usage.input_tokens == 0 and usage.output_tokens == 0:
         return
-    try:
-        await add_tokens(
-            db,
-            user_id,
-            input_tokens=usage.input_tokens,
-            output_tokens=usage.output_tokens,
-            cache_creation_input_tokens=usage.cache_creation_input_tokens,
-            cache_read_input_tokens=usage.cache_read_input_tokens,
-        )
-    except Exception as exc:
-        logger.warning("ai_failed_usage_not_recorded", extra={"error_class": type(exc).__name__})
-        try:
-            await db.rollback()
-        except Exception:
-            logger.warning("ai_failed_usage_rollback_failed")
+    await _book(db, user_id, usage)

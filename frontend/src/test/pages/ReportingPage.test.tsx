@@ -847,8 +847,22 @@ describe("ReportingPage By Template and the read of the report's devices (issue 
     expect(csvButton(card)).toBeDisabled();
   });
 
+  it("shows the load error when the answer has no items list, and Retry loads the devices", async () => {
+    answerBatch(() => HttpResponse.json({}));
+    renderPage();
+    const card = await templateCard();
+    expect(await within(card).findByRole("alert")).toHaveTextContent(
+      "Could not load the report's devices. The server's answer could not be read.",
+    );
+    expect(within(card).queryByRole("table")).not.toBeInTheDocument();
+    expect(csvButton(card)).toBeDisabled();
+    answerBatch(() => items(DEVICE_FW1, DEVICE_FW2));
+    fireEvent.click(within(card).getByRole("button", { name: RETRY_NAME }));
+    expect(await within(card).findByText("FW-3200")).toBeInTheDocument();
+    expect(within(card).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it.each([
-    ["no items list", {}],
     ["an items list of null", { items: [null] }],
     ["a device with no id", { items: [{ name: "fw-edge-01", template_name: "FW-3200" }] }],
     ["a device with no template field", { items: [{ id: "dev-fw-1", name: "fw-edge-01" }] }],

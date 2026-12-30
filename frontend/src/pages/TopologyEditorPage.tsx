@@ -20,7 +20,10 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { isAxiosError } from "axios";
+import { UseAIButton } from "@/components/topology-editor/UseAIButton";
+import { AIStatusFailure } from "@/components/ui/AIStatusFailure";
 import { LoadError } from "@/components/ui/LoadError";
+import { ReadFailure } from "@/components/ui/ReadFailure";
 import { NOT_STARTED_TEXT, NO_AS_BUILT_RECORD_TEXT, forkLoadFailure } from "@/lib/forkLoad";
 import toast from "react-hot-toast";
 
@@ -124,7 +127,6 @@ import { useTopologyStore } from "@/stores/topologyStore";
 import { useAuthStore } from "@/stores/authStore";
 import { reservationReadAs } from "@/lib/reservationStatus";
 import { isAdminRole } from "@/lib/roles";
-import { aiUnavailableReason } from "@/lib/aiUnavailable";
 import { useCanvasDevicesHeld } from "@/hooks/useCanvasDevicesHeld";
 import { useForkAutosave } from "@/hooks/useForkAutosave";
 import { useLiveEditCommit } from "@/hooks/useLiveEditCommit";
@@ -133,6 +135,8 @@ import { FloatingPanel } from "@/components/ui/FloatingPanel";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { CreateReservationModal } from "@/components/reservations/CreateReservationModal";
 import { WiringDialog, type SessionConnection } from "@/components/topology-editor/WiringDialog";
+import { EMPTY_ID_SET } from "@/components/topology-editor/wiring/portAvailability";
+import { wiredPortsOf } from "@/components/topology-editor/wiring/portRule";
 import {
   ElementAttachDialog,
   type ElementAttachSelection,
@@ -617,8 +621,7 @@ function TopologyEditorInner() {
   // and it come back on exit (issue #2228).
   const isVersionOnScreen = isHistoryViewActive || previewVersion !== null;
 
-  const { data: aiStatus } = useAIStatus();
-  const viewerRole = useAuthStore((s) => s.user?.role);
+  const aiStatusQuery = useAIStatus();
 
   // Resolve a stable map: React Flow node id to inventory device id. Edges store
   // node ids; pathfind needs device ids.
@@ -649,7 +652,8 @@ function TopologyEditorInner() {
     return pairs;
   }, [edges, nodeIdToDeviceId]);
 
-  const { data: pathfindResults } = usePathfindPairs(pathfindPairs);
+  const pathfindQuery = usePathfindPairs(pathfindPairs);
+  const pathfindResults = pathfindQuery.data;
 
   // Render-only view of the canvas edges (issue #517): two or more edges
   // sharing a device pair collapse into one bundledEdge with a count badge.
@@ -891,20 +895,11 @@ function TopologyEditorInner() {
   // counterpart; scoping this to only edges between the exact pending pair
   // (the original implementation) missed that case entirely.
   const existingWiredPortIds = useMemo(() => {
-    const sourcePortIds = new Set<string>();
-    const targetPortIds = new Set<string>();
-    if (!pendingConnection) return { sourcePortIds, targetPortIds };
-    const { source: pendingSourceNode, target: pendingTargetNode } = pendingConnection.connection;
-    for (const e of edges) {
-      if (isAnnotationEdge(e.data)) continue;
-      const srcPortId = e.data?.source_port_id;
-      const tgtPortId = e.data?.target_port_id;
-      if (e.source === pendingSourceNode && srcPortId) sourcePortIds.add(srcPortId);
-      if (e.target === pendingSourceNode && tgtPortId) sourcePortIds.add(tgtPortId);
-      if (e.source === pendingTargetNode && srcPortId) targetPortIds.add(srcPortId);
-      if (e.target === pendingTargetNode && tgtPortId) targetPortIds.add(tgtPortId);
-    }
-    return { sourcePortIds, targetPortIds };
+    const pair = pendingConnection?.connection;
+    return {
+      sourcePortIds: pair?.source ? wiredPortsOf(pair.source, edges) : EMPTY_ID_SET,
+      targetPortIds: pair?.target ? wiredPortsOf(pair.target, edges) : EMPTY_ID_SET,
+    };
   }, [edges, pendingConnection]);
 
   // Same cross-session duplicate-prevention rule for ElementAttachDialog (ADR
@@ -913,19 +908,10 @@ function TopologyEditorInner() {
   // unavailable. Only the pending device's own node id is relevant here;
   // there is no counterpart-device side to also track.
   const existingWiredElementDevicePortIds = useMemo(() => {
-    const portIds = new Set<string>();
-    if (!pendingElementAttach) return portIds;
-    const pendingDeviceNode = pendingElementAttach.connection.source === pendingElementAttach.elementNodeId
-      ? pendingElementAttach.connection.target
-      : pendingElementAttach.connection.source;
-    for (const e of edges) {
-      if (isAnnotationEdge(e.data)) continue;
-      const srcPortId = e.data?.source_port_id;
-      const tgtPortId = e.data?.target_port_id;
-      if (e.source === pendingDeviceNode && srcPortId) portIds.add(srcPortId);
-      if (e.target === pendingDeviceNode && tgtPortId) portIds.add(tgtPortId);
-    }
-    return portIds;
+    if (!pendingElementAttach) return EMPTY_ID_SET;
+    const { connection, elementNodeId } = pendingElementAttach;
+    const deviceNodeId = connection.source === elementNodeId ? connection.target : connection.source;
+    return deviceNodeId ? wiredPortsOf(deviceNodeId, edges) : EMPTY_ID_SET;
   }, [edges, pendingElementAttach]);
 
   const [pendingProposal, setPendingProposal] = useState<AIGenerateResponse | null>(null);
@@ -2572,39 +2558,12 @@ function TopologyEditorInner() {
                 {heldControlText(canvasHold)}
               </span>
             )}
-            {aiStatus?.enabled ? (
-              <button
-                {...holdControl(canvasHold !== null, () => setShowAIDialog(true))}
-                aria-describedby={canvasHold ? HELD_REASON_ID : undefined}
-                title={canvasHold ? heldControlText(canvasHold) : undefined}
-                disabled={!canvasReady}
-                className={`text-sm text-purple-600 hover:text-purple-800 px-2 py-1 rounded hover:bg-purple-50 ${HELD_CONTROL_CLASS}`}
-              >
-                Use AI
-              </button>
-            ) : (
-              aiStatus && (
-                /* AI-UI-1: the status answered and AI is off, so the button
-                   shows disabled with the reason (lib/aiUnavailable.ts) on hover
-                   and as its description. aria-disabled, not disabled, keeps it
-                   in the tab order, so the reason stays reachable by keyboard;
-                   it has no click handler. */
-                <>
-                  <button
-                    type="button"
-                    aria-disabled="true"
-                    aria-describedby="use-ai-off-reason"
-                    title={aiUnavailableReason(aiStatus, isAdminRole(viewerRole))}
-                    className="text-sm text-purple-600 px-2 py-1 rounded opacity-50 cursor-not-allowed"
-                  >
-                    Use AI
-                  </button>
-                  <span id="use-ai-off-reason" className="sr-only">
-                    {aiUnavailableReason(aiStatus, isAdminRole(viewerRole))}
-                  </span>
-                </>
-              )
-            )}
+            <UseAIButton
+              status={aiStatusQuery.data}
+              canvasReady={canvasReady}
+              held={canvasHold ? { reason: heldControlText(canvasHold), reasonId: HELD_REASON_ID } : null}
+              onOpen={() => setShowAIDialog(true)}
+            />
             {versionReason !== undefined && (
               <span id="version-on-screen-reason" className="sr-only">
                 {versionReason}
@@ -2692,6 +2651,14 @@ function TopologyEditorInner() {
             </button>
           </div>
         </div>
+
+        <AIStatusFailure query={aiStatusQuery} className="rounded-none border-x-0 border-t-0 py-2" />
+        <ReadFailure
+          what="the path check of the connections"
+          query={pathfindQuery}
+          note="A line keeps the look it had before the check, so it may not show whether a path exists."
+          className="rounded-none border-x-0 border-t-0 py-2"
+        />
 
         {/* React Flow canvas */}
         <div ref={canvasAreaRef} className="flex-1 relative">

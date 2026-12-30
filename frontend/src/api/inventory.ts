@@ -72,7 +72,10 @@ async function fetchDevicesBatch(ids: string[], signal?: AbortSignal): Promise<D
     { device_ids: ids },
     signal ? { signal } : undefined,
   );
-  return resp.data.items;
+  const items: unknown = resp.data?.items;
+  // An answer with no list says nothing of the ids; read as "none", it would take their names away.
+  if (!Array.isArray(items)) throw new Error("The device batch answer could not be read");
+  return items as Device[];
 }
 
 // Fetch an arbitrary id set through the batch endpoint, chunked past the
