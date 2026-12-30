@@ -11,7 +11,7 @@ hypervisor deletes (INV-TPL-19, INV-HYP-7), the driver delete (INV-DRV-13), the
 port writes (INV-PORT-3), the config version and apply job writes (CFG-VER-5,
 CFG-JOB-7, CFG-JOB-12), the device group create, update, bulk add, and grant add
 (INV-GRP-2, INV-GRP-6, INV-GRP-7), the driver upload and update (INV-DRV-8), and the
-"No Pool" membership and startup seed (INV-DEV-4, INV-GRP-14) all classify through
+"No Pool" startup seed (INV-GRP-14) all classify through
 ``sqlstate_of``, which lives in ``herd_common.db_refusal`` (issue #1822) and is
 imported here with ``SQLITE_SQLSTATES`` and ``UNIQUE_VIOLATION``. ``read_committed``
 is the read-back after a commit that another request's delete can overtake: the

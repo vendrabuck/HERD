@@ -483,34 +483,51 @@ async def test_get_no_pool_group_not_exists():
 
 @pytest.mark.asyncio
 async def test_add_device_to_no_pool_success():
+    """The device joins the group named "No Pool" and no other, however like its name."""
     async with TestSessionLocal() as db:
+        for name in ("Lab", "No Pool 2", "no pool"):
+            await create_device_group(db, name, None)
         no_pool = await create_device_group(db, "No Pool", "Default")
         dev = await _make_device(db, "NPDev")
+        other = await _make_device(db, "Other")
         await add_device_to_no_pool(db, dev.id)
 
-        reloaded = await get_device_group(db, no_pool.id)
-        device_ids = [d.device_id for d in reloaded.devices]
-        assert dev.id in device_ids
+        assert await _memberships(db) == {(no_pool.id, dev.id)}
+        assert other.id != dev.id
+
+
+@pytest.mark.asyncio
+async def test_add_device_to_no_pool_commits_nothing():
+    """The membership belongs to the caller's transaction: a rollback takes it back."""
+    async with TestSessionLocal() as db:
+        await create_device_group(db, "No Pool", "Default")
+        dev_id = (await _make_device(db, "NPDev")).id
+        await add_device_to_no_pool(db, dev_id)
+        await db.rollback()
+        assert await _memberships(db) == set()
 
 
 @pytest.mark.asyncio
 async def test_add_device_to_no_pool_no_group():
     """If No Pool group does not exist, add_device_to_no_pool is a no-op."""
     async with TestSessionLocal() as db:
+        await create_device_group(db, "Lab", None)
         dev = await _make_device(db, "NPDev")
         # Should not raise
         await add_device_to_no_pool(db, dev.id)
+        assert await _memberships(db) == set()
 
 
 @pytest.mark.asyncio
 async def test_add_device_to_no_pool_duplicate():
-    """Adding same device twice to No Pool should not raise (IntegrityError caught)."""
+    """A device already in No Pool stays in it once, and nothing is raised."""
     async with TestSessionLocal() as db:
-        await create_device_group(db, "No Pool", "Default")
+        no_pool = await create_device_group(db, "No Pool", "Default")
         dev = await _make_device(db, "NPDev")
         await add_device_to_no_pool(db, dev.id)
-        # Second call should be a silent no-op
+        await db.commit()
         await add_device_to_no_pool(db, dev.id)
+        assert await _memberships(db) == {(no_pool.id, dev.id)}
 
 
 # --- scoping: every query keyed by a group, a device, or a user group leaves the
