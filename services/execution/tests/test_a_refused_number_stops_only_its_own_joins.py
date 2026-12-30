@@ -492,6 +492,17 @@ async def test_a_retry_widens_an_allocation_that_serves_two_components_for_both(
     assert stage.defined_on == {stage.s1b, stage.s2, stage.s3}  # s1 has it already
 
 
+async def test_a_retry_widens_the_allocation_of_each_component_it_joins_a_port_in(stage):
+    stage.third_fabric = await stage.fabric_id(stage.s2)
+    stage.trunks = [(stage.s1, stage.s1b), (stage.s2, stage.s3)]
+    ports = ((stage.s1, P1), (stage.s2, P2))
+    for port in ports:
+        await stage.failed_row(stage.a, *port, "ACTIVE", last_error=REASON)
+    await stage.tick(*ports)
+    assert len(await numbers_kept(stage)) == 2
+    assert stage.defined_on == {stage.s1, stage.s1b, stage.s2, stage.s3}
+
+
 async def test_a_released_allocation_is_not_widened(stage):
     """Its switches still say which components a removal owed on it holds the number in."""
     va = await released_allocation(stage, stage.s1)
