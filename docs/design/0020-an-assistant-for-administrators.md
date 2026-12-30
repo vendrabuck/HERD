@@ -1,8 +1,9 @@
 # Decision: An AI Assistant for Administrators
 
 Status: Accepted 2026-12-30; nothing is built. The owner decided D1 to D9 that day, all as
-recommended. Two questions beside the nine were not answered; "Open questions" holds the
-working answer to each. No code in this document. Tracking issue: #2589.
+recommended. "What this record adds to the decisions" lists what the owner was not asked. Two
+questions beside the nine were not answered; "Open questions" holds the working answer to
+each. No code in this document. Tracking issue: #2589.
 
 The statements about today's code describe main at `1bce7b39c`. A rule id names a rule of a
 document under `docs/specs/`, which is the living source. Token counts are estimates.
@@ -29,7 +30,8 @@ administrator has the facts, in some other shape than HERD wants.
 
 ### What HERD already proves
 
-HERD has four AI writers, and each keeps a person between the model and a change:
+Four of HERD's AI features prepare a change, and each keeps a person between the model and
+the change:
 
 | Writer | What the model does | What the person does | Who sends the write |
 |---|---|---|---|
@@ -60,7 +62,7 @@ These parts are ready to use again:
 |---|---|---|
 | An import row whose name exists updates that device in place; a `field_data` cell replaces the whole object | INV-BULK-8, INV-BULK-12 | A row shown as "create" becomes an overwrite when somebody creates that name between the review and the write |
 | The dry run answers create, update, or reject for each row, and no values | `RowResult` in `services/inventory/app/schemas/bulk.py` | It cannot show an administrator what an update changes |
-| A device create commits the device and then its `No Pool` membership; the import reports a failure of the second step as a rejected row, although the device is stored | `create_device` in `services/inventory/app/services/inventory_service.py`, INV-BULK-28 | "Rejected" is not always "not created": a row rejected for a failure of the database has to be read again |
+| A device create commits the device and then its `No Pool` membership; the import reports a failure of the second step as a rejected row, although the device is stored | `create_device` in `services/inventory/app/services/inventory_service.py`, INV-BULK-28 | "Rejected" is not always "not created": a row rejected for a failure of the database has to be read again. The report marks such a row only by the wording of its `reason`. |
 | Inventory names one missing required field at a time, a password among them | `validate_field_data` in `services/inventory/app/services/inventory_service.py` | A rehearsal before the password is typed would refuse every row for it and hide what else is wrong |
 | A new device needs a topology type, physical or cloud | INV-BULK-9, INV-DEV-6 | A list from an email does not say it |
 | The device and the template import are two requests in two transactions | `services/inventory/app/routers/bulk.py` | Devices cannot be rehearsed on a template that does not exist yet |
@@ -80,18 +82,20 @@ These hold whatever a slice builds.
 
 | # | Invariant | How it is enforced | How it is tested |
 |---|---|---|---|
-| ADM-1 | The assistant never does what the administrator could not do themself. | Its routes use `require_admin`. Every read, rehearsal, and write goes to the ordinary route with the person's own bearer token, so the owning service judges the role again. Its code never reads the internal token. | Functional: each call to another service carries the caller's bearer and no `X-Internal-Token`; a user gets 403 on every route. Unit: an AST guard refuses `internal_api_token` in the assistant's modules. Integration: a user's token against the running stack. |
-| ADM-2 | Nothing is written until the person has seen the exact change and confirmed it, and what is written is what was shown. | The model has no tool that writes to another service. It can only fill a plan, which HERD stores and never changes; a refinement is a new plan. The review is drawn from the stored plan, never from the model's words. Confirm sends the fingerprint of the plan shown, and the server refuses any other. The write creates only: a name that exists by then is a refused row, never an update. | Functional: with a model that calls every tool, no write reaches inventory before Confirm; a wrong fingerprint is 409; the body sent equals the stored plan plus what the person typed. Live PostgreSQL: two Confirms at once write once. Integration: create a planned name in between and see that device unchanged. |
+| ADM-1 | The assistant never does what the administrator could not do themself. | Its routes use `require_admin`. Every read, rehearsal, and write goes to the ordinary route with the person's own bearer token, so the owning service judges the role again. The token is the one of the request being served and is never stored: a confirm uses the confirm's token, not the draft's. Its code never reads the internal token. | Functional: each call to another service carries the caller's bearer and no `X-Internal-Token`; a user gets 403 on every route. Unit: an AST guard refuses `internal_api_token` in the assistant's modules. Integration: a user's token against the running stack. |
+| ADM-2 | Nothing is written until the person has seen the exact change and confirmed it, and what is written is what was shown. | The model has no tool that writes to another service. It can only fill a plan, which HERD stores and never changes; a refinement is a new plan. The review is drawn from the stored plan, never from the model's words. Confirm sends the fingerprint of the plan shown, and the server refuses any other. The write creates only: a name that exists by then is a refused row, never an update. A row the rehearsal refused is not sent, and the button does not count it. | Functional: with a model that calls every tool, no write reaches inventory before Confirm; a wrong fingerprint is 409; the body sent equals the rows of the stored plan that the rehearsal accepted, plus the passwords the person typed. Live PostgreSQL: two Confirms at once write once. Integration: create a planned name in between and see that device unchanged. |
 | ADM-3 | Text the tools or the draft read can never cause a write by itself. | It follows from ADM-2: a hostile device name, document, or pasted line can at most change a plan, and a person reads the plan. The text is framed as untrusted data, and the review shows values as plain text and marks spaces at the ends and characters that do not show. | Functional, with a scripted model that obeys an instruction hidden in a list: a plan appears and nothing is written. Browser: a value that holds markup is shown as text. |
 | ADM-4 | HERD never sends a stored or typed credential's value to the model and never takes one from it. | Password fields leave every template and device before the model sees them, by the shared rules of `services/common/herd_common/field_masking.py`. A plan that holds a value for a password field is refused, as AI-WRITE-2 does. The person types a needed password into the review; it is held in memory for the one request and is never stored or logged by ai-orchestrator. | Functional: a marked secret in a template default and in a stored device appears in no request to the model, no row of ai-orchestrator, and no log line, and the same for a typed password. |
 | ADM-5 | Every write the assistant made can be traced: who confirmed, when, and what. | A record of the plan, the person, the time, and the result of each row. It is marked as confirmed before the first request is sent. | Functional: the record exists before the first write, and after a process stop in between it says that the outcome is not known. Integration: the record matches the rows stored. |
-| ADM-6 | An answer that ends in failure says what was written, what was not, and what is not known. | Each row ends as created, refused with its reason, not known, or not tried. `outcome_of` judges the request; the import's report judges its rows, except that a row rejected for a failure of the database is not known until its name was read again. | Functional: each class of answer and of lost answer, and a device stored although its row was rejected. Browser: the lost answer. |
+| ADM-6 | An answer that ends in failure says what was written, what was not, and what is not known. | Each row ends as created, refused with its reason, not known, or not tried. `outcome_of` judges the request; the import's report judges its rows, except that a row rejected for a failure of the database is not known until ai-orchestrator has read its name again. A device of that name counts as created by the plan only when its `created_by` is the person and it was created after the plan was marked confirmed. | Functional: each class of answer and of lost answer, and a device stored although its row was rejected. Browser: the lost answer. |
 
 One limit of ADM-4 has to be said plainly. It covers what HERD reads and what a plan holds. It
 cannot fully cover what a person types or pastes. The mask HERD has works on a keyword before a
 value, and its known gaps (section 13 of `docs/specs/ai-features.md`) include a secret with no
-keyword before it on its line, as in a column of a table. Slice 1 therefore puts a warning
-beside the box and runs the text through that mask. Slice 2 reads a pasted table by its header
+keyword before it on its line, as in a column of a table. It also hides more than the secret:
+everything from the value to the end of its line, so an address written after a password on
+the same line is lost to the model. Slice 1 therefore puts a warning beside the box, runs the
+text through that mask, and shows which lines it cut. Slice 2 reads a pasted table by its header
 and withholds each column that looks like a credential.
 
 ## Decisions
@@ -110,18 +114,18 @@ and withholds each column that looks like a credential.
 
 ### D1. What it may create and configure
 
-**Decided: inventory objects, creating only.** Devices, then templates and device groups, then
-ports and cables. It covers the first day of a lab, and every write is a new row. Access is its
-own later slice. The reason: a wrong new row costs a delete, while a wrong access row or a wrong
-change costs somebody else's work or privacy.
+**Decided: inventory objects, creating only.** Devices, then templates and device groups. It
+covers the first day of a lab, and every write is a new row. Access is its own later slice.
+The reason: a wrong new row costs a delete, while a wrong access row or a wrong change costs
+somebody else's work or privacy.
 
 | Kind | Gain | Cost of a wrong write that passed the review | Verdict |
 |---|---|---|---|
 | Devices, create | High: long lists, tedious by hand | Low. The device is new, so nobody has booked it, and it can be deleted. It joins `No Pool` (INV-DEV-4), so whoever may see that group sees it. | Slice 1 |
 | Templates, create | High: the fields are the hard part of a first day | Low to medium. A template that no device or port uses can be deleted (INV-TPL-19); a wrong field is felt once devices use it. | Slice 3 |
 | Device groups and their devices | Medium | Medium. Adding a device to a group changes who sees it, and takes it out of `No Pool` (INV-GRP-5). | Slice 3 |
-| Ports, create | Medium | Low | Slice 6 |
-| Connections, create | Medium | Medium. A record that does not match the lab is noticed only when a booking uses the cable, and duplicates are not refused. | Slice 6 |
+| Ports, create | Medium | Low | Slice 6, proposed |
+| Connections, create | Medium | Medium. A record that does not match the lab is noticed only when a booking uses the cable, and duplicates are not refused. | Slice 6, proposed |
 | User groups, members, a pool's access, grants | Medium: few clicks, but on several pages | High. It decides which people see and use which devices and secrets. | Slice 5, with a stricter review |
 | Hypervisors | Low: a lab has a few | Medium. It names a secret, by reference only. | Later |
 | Changing or deleting what exists | High | High. No device or template update names the version it read, so an older view can overwrite a newer one, and the dry run shows no values. | Later, after inventory can show and check a change |
@@ -167,8 +171,7 @@ gets 403. The person's own token decides every write. A request for something on
 may do, such as a role change, gets one sentence: a superadmin does this, and where. No plan is
 made. This matches the owner's decision of 2026-12-12 on issue #2059 that superadmin-only entries
 do not appear to an admin at all. Under D1 no superadmin-only action is in scope, so the rule only
-guards what comes later. The feature has a setting that is off by default, as the write tools and
-recipe authoring have (AI-WRITE-1, AI-RECIPE-1).
+guards what comes later.
 
 Not taken:
 
@@ -204,7 +207,7 @@ Not taken:
 
 **Decided: its own page in the Administration menu.** It has the room a list of forty rows needs,
 and it becomes a card when the landing page of issue #2059 is built. The cost is one more entry in
-a menu the owner finds crowded.
+a menu that is already long.
 
 What the person sees of a change:
 
@@ -232,10 +235,10 @@ written for a person, and size limits. Device groups, access, ports, and cables 
 own routes, most of which already take a batch. The import needs one change in inventory first: a
 way to say "create only", so that an existing name is a refused row.
 
-For long lists the model does not write the rows at all. From slice 2 on it sees the header and a
-few sample rows and answers a mapping, for example column "Mgmt IP" is the field `ip`. HERD's own
-code then copies every value. That costs the same few hundred tokens for 40 rows and for 500, and
-the model cannot mistype an address it never writes.
+Proposed for long lists: the model does not write the rows at all. From slice 2 on it sees
+the header and a few sample rows and answers a mapping, for example column "Mgmt IP" is the
+field `ip`. HERD's own code then copies every value. That costs the same few hundred tokens
+for 40 rows and for 500, and the model cannot mistype an address it never writes.
 
 Not taken:
 
@@ -275,10 +278,9 @@ Not taken:
 
 ### D9. A password the template requires
 
-**Decided: the person types it in the review.** One box per password field, used for every row,
-with a way to give one row its own. The placeholder is `password`. This cannot wait: both field
-sets of the seeded device catalog (`seedtools/catalog.py`) have a required password field with no
-default, and inventory refuses a device without it.
+**Decided: the person types it in the review.** The placeholder is `password`. This cannot
+wait: both field sets of the seeded device catalog (`seedtools/catalog.py`) have a required
+password field with no default, and inventory refuses a device without it.
 
 Not taken:
 
@@ -286,6 +288,29 @@ Not taken:
   useless on the seeded lab.
 - **Tell the person to set a default on the template.** It stores one shared credential on the
   template to work around the assistant.
+
+## What this record adds to the decisions
+
+The owner was not asked about these. Each is a proposal that a slice may change without
+touching D1 to D9, except the first, which needs the owner's word before slice 6.
+
+- **Ports and cables (slice 6).** D1 names devices, templates, pools, and access. Ports are
+  inventory objects; a cable is a record of cabling, not of inventory.
+- **A setting, off by default,** as the write tools and recipe authoring have (AI-WRITE-1,
+  AI-RECIPE-1).
+- **The topology type** is picked by the person beside the template, because inventory refuses
+  a new device without one (INV-BULK-9).
+- **A stand-in for a password in the rehearsal.** The rehearsal runs before the password is
+  typed, and inventory refuses a row whose required password is missing. The stand-in is one
+  fixed text that is no credential. It is put into a copy of the rows by the function that
+  builds the rehearsal's body, and nowhere else: it is not in the stored plan, and the
+  confirmed body is built from the stored plan by a function that refuses a row with a needed
+  password still missing. Inventory rolls the dry run back (INV-BULK-11).
+- **One box per password field,** used for every row, with a way to give one row its own.
+- **What is kept of the person's text:** nothing. The plan holds its rows and, for each value,
+  whether the text contained it. A refinement carries those marks over and compares only the
+  new values with the remark.
+- **Long lists (slice 2):** up to 500 rows, and the model maps columns instead of writing rows.
 
 ## Consequences
 
@@ -340,8 +365,9 @@ assistant writes to another service.
 
 ## The plan in slices
 
-Each slice is usable alone, except slice 0, which only prepares slice 1. Each ships with its
-tests, its specification rules, and, where a page changes, its manual page.
+Each slice is usable alone; slice 0 serves a script that must not overwrite a device, and no
+page. Each ships with its tests, its specification rules, and, where a page changes, its
+manual page.
 
 ### Slice 0: the import can create only
 
@@ -361,9 +387,11 @@ page changes, and nothing changes for a caller that does not send it.
 The smallest useful slice. On a new Administration page a person picks an existing device template
 and the topology type, describes or pastes up to 50 devices, and presses Draft. HERD shows the
 plan with its rehearsal. The rehearsal runs before any password is typed, so it carries a fixed
-stand-in for each password still to be typed; the stand-in goes into a dry run only. The person
-types passwords, refines or confirms, and reads the result of each row. The page lists their
-earlier plans.
+stand-in for each password still to be typed; the stand-in goes into a dry run only. When the
+rehearsal gets no answer, or is refused whole (the person's token can run out while the model
+works), no plan is stored: the route answers an error that says so, and the tokens are
+booked. The person types passwords, refines or confirms, and reads the result of each row.
+The page lists their earlier plans.
 
 | Level | What it runs |
 |---|---|
@@ -435,6 +463,8 @@ first, because it names people.
 | Browser | The stricter review |
 
 ### Slice 6: ports and cables
+
+Proposed; the owner has not decided it.
 
 Ports on many devices, and the cables of a rack, checked against the ports that exist and the
 cables already recorded.
