@@ -10,6 +10,7 @@ import { server } from "../mocks/server";
 import apiClient from "@/api/client";
 import { useAICommit, useAIGenerate, useAIStatus } from "@/api/ai";
 import type { AICommitRequest } from "@/types/ai.types";
+import { LONGEST_WRITE_LIMIT_MS, WRITE_LIMIT_MS } from "@/api/boundWrites";
 
 function wrapper({ children }: { children: ReactNode }) {
   const client = createQueryClient({
@@ -46,8 +47,10 @@ describe("useAICommit", () => {
   const COMMITTED = { topology_id: "t", reservation_id: "r", config_results: [] };
 
   // Issue #2358: a commit may take minutes, and the page must not be the first to stop.
-  it("waits for a commit without a limit of its own", async () => {
+  it("waits for a commit longer than for any other write", async () => {
     const sent: InternalAxiosRequestConfig[] = [];
+    const limits: unknown[] = [];
+    const timers = vi.spyOn(globalThis, "setTimeout");
     const watch = apiClient.interceptors.request.use((config) => {
       sent.push(config);
       return config;
@@ -56,12 +59,14 @@ describe("useAICommit", () => {
       server.use(http.post("/api/ai/commit", () => HttpResponse.json(COMMITTED)));
       const { result } = renderHook(() => useAICommit(), { wrapper });
       await act(() => result.current.mutateAsync({} as AICommitRequest));
+      limits.push(...timers.mock.calls.map(([, ms]) => ms).filter((ms) => (ms ?? 0) >= WRITE_LIMIT_MS));
     } finally {
+      timers.mockRestore();
       apiClient.interceptors.request.eject(watch);
     }
-    expect(sent.map(({ url, timeout, signal }) => ({ url, timeout, signal }))).toEqual([
-      { url: "/ai/commit", timeout: 0, signal: undefined },
-    ]);
+    expect(sent.map(({ url, timeout }) => ({ url, timeout }))).toEqual([{ url: "/ai/commit", timeout: 0 }]);
+    expect(limits).toContain(LONGEST_WRITE_LIMIT_MS);
+    expect(limits).not.toContain(WRITE_LIMIT_MS);
   });
 
   it.each([

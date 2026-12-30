@@ -87,7 +87,7 @@ export function useCreateTemplateFromTopology() {
       name: string;
       description?: string;
     }) => createFromTopology(topologyId, body),
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["topology-templates"] }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["topology-templates"] }),
   });
 }
 
@@ -113,6 +113,6 @@ export function useInstantiateTemplate() {
       name: string;
       role_assignments: Record<string, string>;
     }) => instantiateTemplate(id, body),
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["topologies"] }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["topologies"] }),
   });
 }

@@ -1,6 +1,6 @@
-import toast from "react-hot-toast";
 import { detailText, errorDetail, responseDetail } from "@/lib/errors";
 import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
+import { toastWriteFailure } from "@/lib/removalOutcome";
 
 const UUID = /\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi;
 
@@ -11,7 +11,8 @@ interface NamedItem {
 }
 
 /**
- * The toast of an add to a group that failed (issue #2333). A refusal names what
+ * The toast of an add to a group that failed. With no usable answer the items may have
+ * been added, and `lostText` says so (issue #2489). A refusal (issue #2333) names what
  * it refused by id in its sentence (`Devices not found: <ids>`, INV-GRP-7; `Users
  * not found: <ids>`, IAM-GROUP-13), for machine readers, and the page's list shows
  * names, so each id of an item in `offered` (what the list offered when the add was
@@ -20,19 +21,25 @@ interface NamedItem {
  * page cannot name stays, and a failure that names none of them reads as
  * `errorDetail` words it.
  */
-export function toastRefusedAdd(err: unknown, offered: readonly NamedItem[], fallback: string): void {
+export function toastFailedAdd(
+  err: unknown,
+  offered: readonly NamedItem[],
+  lostText: string,
+  fallback: string,
+): void {
+  // A name is operator text: it may be one long unbroken word.
+  toastWriteFailure(err, lostText, (refusal) => refusedAddText(refusal, offered, fallback), undefined, {
+    className: BREAK_ANYWHERE_CLASS,
+  });
+}
+
+function refusedAddText(err: unknown, offered: readonly NamedItem[], fallback: string): string {
   const detail = responseDetail(err);
-  if (typeof detail === "string") {
-    const labels = new Map(offered.map((item) => [item.id.toLowerCase(), item.label]));
-    const named = detail.replace(UUID, (id) => {
-      const label = labels.get(id.toLowerCase());
-      return label === undefined ? id : isolated(label);
-    });
-    if (named !== detail) {
-      // A name is operator text: it may be one long unbroken word.
-      toast.error(detailText(named, fallback), { className: BREAK_ANYWHERE_CLASS });
-      return;
-    }
-  }
-  toast.error(errorDetail(err, fallback));
+  if (typeof detail !== "string") return errorDetail(err, fallback);
+  const labels = new Map(offered.map((item) => [item.id.toLowerCase(), item.label]));
+  const named = detail.replace(UUID, (id) => {
+    const label = labels.get(id.toLowerCase());
+    return label === undefined ? id : isolated(label);
+  });
+  return detailText(named, fallback);
 }

@@ -1,8 +1,12 @@
-import axios, { CanceledError, type AxiosError, type InternalAxiosRequestConfig } from "axios";
+import axios, { type AxiosError, type InternalAxiosRequestConfig } from "axios";
 import { readStoredTokens, useAuthStore, type StoredTokens } from "@/stores/authStore";
-import { dropped, forTheAccountSignedIn, isSignedInAs, sameAccount } from "@/lib/signedInAccount";
+import { dropped, isSignedInAs, sameAccount } from "@/lib/signedInAccount";
 import { rejectUnreadableAnswer } from "./answerGuard";
+import { boundWrites } from "./boundWrites";
+import { withClientTimeout } from "./clientTimeout";
 import { sendBodiesAsBuilt } from "./sendAsBuilt";
+
+export { rejectOnAbort, withClientTimeout } from "./clientTimeout";
 
 interface AccountRequest extends InternalAxiosRequestConfig {
   _retry?: boolean;
@@ -21,6 +25,9 @@ const apiClient = axios.create({
 // Every body is sent exactly as the caller built it, keys named `__proto__`,
 // `constructor`, and `prototype` included (`sendAsBuilt.ts`).
 sendBodiesAsBuilt(apiClient);
+
+// Every write ends within its limit, whatever it waits on (`boundWrites.ts`).
+boundWrites(apiClient);
 
 // Attach the access token of the account signed in at the call, and keep it as
 // the request's account. Synchronous, so the token is read in the call itself
@@ -94,48 +101,6 @@ export const LOCK_WAIT_TIMEOUT_MS = REFRESH_TIMEOUT_MS + 5000;
 
 /** The client-side limit on `POST /api/auth/login` (issue #1333). */
 export const LOGIN_TIMEOUT_MS = 15000;
-
-/**
- * Run `send` with an AbortSignal that fires after `ms`, or as soon as `outer`
- * fires when one is given (a query's own signal, so a superseded request is
- * aborted too). axios rejects an aborted request at once with a CanceledError
- * that carries no response.
- */
-export async function withClientTimeout<T>(
-  ms: number,
-  send: (signal: AbortSignal) => Promise<T>,
-  outer?: AbortSignal,
-): Promise<T> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ms);
-  const forward = () => controller.abort();
-  if (outer?.aborted) controller.abort();
-  else outer?.addEventListener("abort", forward, { once: true });
-  try {
-    return await send(controller.signal);
-  } finally {
-    clearTimeout(timer);
-    outer?.removeEventListener("abort", forward);
-  }
-}
-
-/**
- * A promise that rejects, with the CanceledError an aborted axios request rejects
- * with, once `signal` fires. Raced with work under `withClientTimeout` that the
- * signal does not reach (a wait on the token refresh after a 401, a wait on
- * requests sent earlier), so that wait ends at the bound too. The bound passes
- * its failure on only while the account signed in at the call still is (IAM-UI-19).
- */
-export function rejectOnAbort(signal: AbortSignal): Promise<never> {
-  return forTheAccountSignedIn(
-    () =>
-      new Promise<never>((_, reject) => {
-        const fail = () => reject(new CanceledError());
-        if (signal.aborted) fail();
-        else signal.addEventListener("abort", fail, { once: true });
-      }),
-  );
-}
 
 function webLocks(): LockManager | null {
   try {

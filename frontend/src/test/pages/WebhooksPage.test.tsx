@@ -917,7 +917,7 @@ describe("WebhooksPage register form mirrors the server (INTEG-UI-7)", () => {
     ["a 503 when the key cannot be stored", 503, { detail: "Secrets service unavailable" }, "Secrets service unavailable"],
     ["a 403", 403, { detail: "Admin or superadmin role required" }, "Admin or superadmin role required"],
     ["a 413 with no detail", 413, {}, "Failed to register webhook"],
-    ["a 503 from the gateway with no detail", 503, {}, "Failed to register webhook"],
+    ["a 403 with no detail", 403, {}, "Failed to register webhook"],
   ])("%s shows the server's text and keeps the form", async (_case, status, body, text) => {
     registerAnswer = () => HttpResponse.json(body, { status });
     renderPage();

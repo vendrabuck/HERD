@@ -13,11 +13,12 @@ import { Modal } from "@/components/ui/Modal";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import type { ConnectionType } from "@/types/driver.types";
-import { errorDetail } from "@/lib/errors";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
+
+const UPLOAD_ANSWER_LOST_TEXT = answerLostText("the driver may have been uploaded");
 
 const CONNECTION_TYPES: ConnectionType[] = [
   "Management",
@@ -94,8 +95,7 @@ export function DriversPage() {
       setUploadConnectionType("");
       setUploadFile(null);
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to upload driver");
-      toast.error(msg);
+      toastWriteFailure(err, UPLOAD_ANSWER_LOST_TEXT, "Failed to upload driver");
     }
   };
 
@@ -106,7 +106,7 @@ export function DriversPage() {
       listRead.succeeded();
       toast.success("Driver deleted");
     } catch (err: unknown) {
-      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete driver");
+      toastWriteFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete driver");
     }
     setDeleteId(null);
   };

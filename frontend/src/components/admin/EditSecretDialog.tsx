@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import toast from "react-hot-toast";
-import { mayHaveBeenCreated } from "@/api/oneTimeSecret";
+import { toastWriteFailure } from "@/lib/removalOutcome";
 import { useUpdateSecret } from "@/api/secrets";
 import { Modal } from "@/components/ui/Modal";
 import { OneTimeSecretLeaveGuard } from "@/components/admin/OneTimeSecretLeaveGuard";
@@ -8,7 +8,6 @@ import { SecretTypeField } from "@/components/admin/CreateSecretDialog";
 import { PasteNotice, SecretEntriesFields } from "@/components/admin/SecretEntriesFields";
 import { PASSWORD_MANAGER_OPT_OUT, describedBy, useOneLinePasteGuard } from "@/components/admin/secretFieldGuards";
 import { SecretName } from "@/components/admin/SecretName";
-import { errorDetail } from "@/lib/errors";
 import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
 import {
   SECRET_DESCRIPTION_MAX,
@@ -173,8 +172,7 @@ function EditSecretFlow({
       toast.success(replaceValue ? "Secret value replaced" : "Secret updated");
       onSaved();
     } catch (err: unknown) {
-      if (mayHaveBeenCreated(err)) toastErrorUntilDismissed(EDIT_ANSWER_LOST_TEXT);
-      else toast.error(errorDetail(err, "Failed to update secret"));
+      toastWriteFailure(err, EDIT_ANSWER_LOST_TEXT, "Failed to update secret");
     }
   };
 

@@ -1,4 +1,5 @@
 import type { LastRestart, RestartResult } from "@/api/config";
+import { wroteDetail } from "@/lib/errors";
 
 // Issue #1433: Save and Restart's verdict comes from whether the restart finished,
 // not from whether the one POST /apply survived it. Restarting a container on a
@@ -26,16 +27,15 @@ const GATEWAY_STATUSES = new Set([502, 503, 504]);
  * True when a config request failed without an answer from the config service: no
  * response at all (a network error, ERR_NETWORK_CHANGED, a reset connection, a
  * timeout), or a 502, 503, or 504 from the gateway. Every 503 the config service
- * itself sends carries a string `detail`, so a gateway status with a string `detail`
- * is config's own refusal, not a lost answer.
+ * itself sends carries a `detail` (`wroteDetail`), so a gateway status with one is
+ * config's own refusal, not a lost answer.
  */
 export function answerWasLost(err: unknown): boolean {
   const response = (err as { response?: { status?: number; data?: unknown } } | null)
     ?.response;
   if (!response) return true;
   if (response.status === undefined || !GATEWAY_STATUSES.has(response.status)) return false;
-  const detail = (response.data as { detail?: unknown } | null | undefined)?.detail;
-  return typeof detail !== "string";
+  return !wroteDetail(err);
 }
 
 export type RestartOutcome =

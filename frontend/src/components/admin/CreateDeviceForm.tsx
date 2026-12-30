@@ -9,7 +9,9 @@ import { EMPTY_LAB_TEMPLATES_PATH, NO_DEVICE_TEMPLATES_ID } from "@/lib/firstRun
 import { DynamicFieldRenderer } from "@/components/devices/DynamicFieldRenderer";
 import type { TopologyType, DeviceStatus } from "@/types/device.types";
 import type { DeviceTemplate } from "@/types/template.types";
-import { errorDetail } from "@/lib/errors";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
+
+const CREATE_ANSWER_LOST_TEXT = answerLostText("the device may have been created");
 
 const TOPOLOGY_TYPES: { label: string; value: TopologyType }[] = [
   { label: "Physical", value: "PHYSICAL" },
@@ -87,8 +89,7 @@ export function CreateDeviceForm() {
       toast.success("Device created");
       setForm(INITIAL_FORM);
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to create device");
-      toast.error(msg);
+      toastWriteFailure(err, CREATE_ANSWER_LOST_TEXT, "Failed to create device");
     }
   };
 

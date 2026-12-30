@@ -9,7 +9,7 @@ import {
   useUnreadCount,
   type Notification,
 } from "@/api/notifications";
-import { removalFailureText } from "@/lib/removalOutcome";
+import { writeFailureText } from "@/lib/removalOutcome";
 import { isPlainObject, loadState, noItems } from "@/lib/loadState";
 import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
@@ -106,7 +106,7 @@ export function NotificationBell() {
       await request();
       return true;
     } catch (err: unknown) {
-      setActionError(removalFailureText(err, lostText, fallback));
+      setActionError(writeFailureText(err, lostText, fallback));
       return false;
     }
   };

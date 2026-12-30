@@ -5,6 +5,9 @@ import { recipePackageFile, useDraftRecipe, useRefineRecipeDraft } from "@/api/r
 import { Modal } from "@/components/ui/Modal";
 import type { RecipeDraftResponse, RecipeValidationReport } from "@/types/ai.types";
 import { errorDetail } from "@/lib/errors";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
+
+const UPLOAD_ANSWER_LOST_TEXT = answerLostText("the recipe may have been uploaded", "the Drivers page");
 
 export function RecipeDraftPanel({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [prompt, setPrompt] = useState("");
@@ -75,7 +78,7 @@ export function RecipeDraftPanel({ open, onClose }: { open: boolean; onClose: ()
       toast.success("Recipe uploaded as a driver");
       handleClose();
     } catch (err) {
-      toast.error(errorDetail(err, "Failed to upload recipe"));
+      toastWriteFailure(err, UPLOAD_ANSWER_LOST_TEXT, "Failed to upload recipe");
     }
   };
 

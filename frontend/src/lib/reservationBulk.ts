@@ -3,7 +3,7 @@ import type { Reservation } from "@/types/reservation.types";
 import {
   REFUSES_WITH_4XX_OR_503,
   bulkAnswerLostSentence,
-  type RemovalOutcomeRule,
+  type WriteOutcomeRule,
 } from "@/lib/removalOutcome";
 
 /**
@@ -174,7 +174,7 @@ export function applySettled(
   ids: readonly string[],
   results: readonly PromiseSettledResult<unknown>[],
   reasonOf: (err: unknown) => string | null,
-  mayHaveActed: RemovalOutcomeRule = REFUSES_WITH_4XX_OR_503,
+  mayHaveActed: WriteOutcomeRule = REFUSES_WITH_4XX_OR_503,
 ): BulkOutcome {
   const remaining = new Set(selection);
   const failures: BulkOutcome["failures"] = [];

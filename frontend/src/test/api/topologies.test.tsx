@@ -23,6 +23,7 @@ import {
   useDeleteTopology,
   useCloneTopology,
 } from "@/api/topologies";
+import { toastText } from "../toastText";
 
 function wrapper({ children }: { children: ReactNode }) {
   const client = createQueryClient({
@@ -300,6 +301,8 @@ describe("topology mutation error toasts (#135)", () => {
       await result.current.mutateAsync({ id: "t1", name: "copy" }).catch(() => {});
     });
     await waitFor(() => expect(result.current.isError).toBe(true));
-    expect(toastError).toHaveBeenCalledWith("Failed to clone topology");
+    expect(toastError.mock.calls.map(([m]) => toastText(m))).toContain(
+        "No usable answer came back, so the copy may have been created. Check the Topologies page before trying again.",
+      );
   });
 });

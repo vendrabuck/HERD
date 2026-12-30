@@ -14,10 +14,11 @@ import { Pagination } from "@/components/ui/Pagination";
 import { BulkImportExport } from "@/components/ui/BulkImportExport";
 import { exportTemplates, importTemplates } from "@/api/bulk";
 import type { DeviceTemplate } from "@/types/template.types";
-import { errorDetail } from "@/lib/errors";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
+
+const COPY_ANSWER_LOST_TEXT = answerLostText("the copy may have been created");
 
 function fieldCount(template: DeviceTemplate): number {
   return template.sections.reduce((sum, s) => sum + (s.fields?.length ?? 0), 0);
@@ -93,7 +94,7 @@ export function TemplatesPage() {
       });
       toast.success("Template duplicated");
     } catch (err: unknown) {
-      toast.error(errorDetail(err, "Failed to duplicate template"));
+      toastWriteFailure(err, COPY_ANSWER_LOST_TEXT, "Failed to duplicate template");
     }
   };
 
@@ -104,7 +105,7 @@ export function TemplatesPage() {
       listRead.succeeded();
       toast.success("Template deleted");
     } catch (err: unknown) {
-      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete template");
+      toastWriteFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete template");
     }
     setDeleteTarget(null);
   };

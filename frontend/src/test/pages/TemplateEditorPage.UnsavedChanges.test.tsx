@@ -36,6 +36,7 @@ vi.mock("@/api/ai", () => ({
 import { TemplateEditorPage } from "@/pages/TemplateEditorPage";
 import { useAuthStore } from "@/stores/authStore";
 import { MemoryDataRouter } from "../dataRouter";
+import { toastText } from "../toastText";
 
 const PORT_TEMPLATE = {
   id: "tmpl-1",
@@ -166,7 +167,9 @@ describe("TemplateEditorPage unsaved changes: a new template (issue #1342)", () 
     fireEvent.change(screen.getByLabelText("Type"), { target: { value: "port" } });
     fireEvent.change(nameInput(), { target: { value: "QSFP" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Failed to save template"));
+    await waitFor(() => expect(toastError.mock.calls.map(([m]) => toastText(m))).toContain(
+        "No usable answer came back, so the template may have been saved. Check the Templates page before trying again.",
+      ));
     expect(where()).toBe("/templates/new");
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(await screen.findByRole("dialog", QUESTION)).toBeInTheDocument();

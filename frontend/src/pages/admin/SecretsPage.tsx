@@ -1,16 +1,14 @@
 import { useState } from "react";
 import toast from "react-hot-toast";
-import { mayHaveBeenCreated } from "@/api/oneTimeSecret";
 import { SECRETS_KEY, useDeleteSecret, useRotateSecretKeys, useSecrets } from "@/api/secrets";
 import { CreateSecretDialog } from "@/components/admin/CreateSecretDialog";
 import { EditSecretDialog } from "@/components/admin/EditSecretDialog";
 import { SecretName } from "@/components/admin/SecretName";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
-import { errorDetail } from "@/lib/errors";
 import { loadState } from "@/lib/loadState";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { toastWriteFailure } from "@/lib/removalOutcome";
 import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
 import { adminSecrets, secretInUseHypervisors, secretTypeLabel } from "@/lib/secrets";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
@@ -83,7 +81,7 @@ export function SecretsPage() {
       if (hypervisors) {
         toastErrorUntilDismissed(inUseText(deleteTarget, hypervisors), { className: BREAK_ANYWHERE_CLASS });
       } else {
-        toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete secret");
+        toastWriteFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete secret");
       }
     }
     setDeleteTarget(null);
@@ -98,8 +96,7 @@ export function SecretsPage() {
           : "Encryption key rotated",
       );
     } catch (err: unknown) {
-      if (mayHaveBeenCreated(err)) toastErrorUntilDismissed(ROTATE_ANSWER_LOST_TEXT);
-      else toast.error(errorDetail(err, "Failed to rotate the encryption key"));
+      toastWriteFailure(err, ROTATE_ANSWER_LOST_TEXT, "Failed to rotate the encryption key");
     }
     setConfirmRotate(false);
   };

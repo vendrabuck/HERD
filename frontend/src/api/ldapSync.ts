@@ -119,7 +119,7 @@ export function useCreateMapping() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createMapping,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["ldap-sync", "mappings"] }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["ldap-sync", "mappings"] }),
   });
 }
 
@@ -148,6 +148,6 @@ export function useStartSyncRun() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: startSyncRun,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["ldap-sync", "runs"] }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["ldap-sync", "runs"] }),
   });
 }

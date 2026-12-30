@@ -794,7 +794,7 @@ describe("ApiTokensPage create refusals", () => {
     ],
     ["a 404 principal", 404, { detail: "Principal user not found" }, "Principal user not found"],
     ["a 422 with no detail", 422, {}, "Failed to create API token"],
-    ["a 503 from the gateway with no detail", 503, {}, "Failed to create API token"],
+    ["a 403 with no detail", 403, {}, "Failed to create API token"],
   ])("%s shows the server's text and keeps the form", async (_case, status, body, text) => {
     createAnswer = () => HttpResponse.json(body, { status });
     renderPage();

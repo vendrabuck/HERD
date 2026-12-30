@@ -361,7 +361,7 @@ describe("DeviceConfigSection", () => {
     await user.click(screen.getByRole("button", { name: "New version" }));
     await user.click(screen.getByRole("button", { name: "Save" }));
     expect(
-      await screen.findByText("Could not save the config version. Try again."),
+      await screen.findByText("No usable answer came back, so the config version may have been saved. Check the versions before trying again."),
     ).toBeInTheDocument();
     expect(screen.queryByText(/status code/)).not.toBeInTheDocument();
   });

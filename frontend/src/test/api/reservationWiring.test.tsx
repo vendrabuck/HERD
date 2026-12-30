@@ -19,6 +19,7 @@ const { toastFn, toastSuccess, toastError } = vi.hoisted(() => {
 vi.mock("react-hot-toast", () => ({ default: toastFn }));
 
 import { server } from "../mocks/server";
+import { toastText } from "../toastText";
 import {
   useReservationWiringStatus,
   useRetryReservationWiring,
@@ -185,6 +186,23 @@ describe("reservation wiring status api", () => {
     expect(toastSuccess).toHaveBeenCalledTimes(1);
     expect(toastSuccess.mock.calls[0][0]).toContain("1 reconnected");
     expect(invalidate).toHaveBeenCalledWith({ queryKey: wiringStatusKey(RES_ID) });
+  });
+
+  it.each([
+    [503, "Execution service is unavailable", /^No usable answer came back, so the retry may have been made\./],
+    [409, "The reservation is not provisioned", /^The reservation is not provisioned$/],
+  ])("a retry answered %s says what is known: reservations answers 503 also after execution took it", async (status, detail, said) => {
+    toastError.mockClear();
+    server.use(
+      http.post(`/api/reservations/${RES_ID}/wiring/retry`, () => HttpResponse.json({ detail }, { status })),
+    );
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={makeClient()}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => useRetryReservationWiring(), { wrapper });
+    result.current.mutate(RES_ID);
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    expect(toastText(toastError.mock.calls[0][0])).toMatch(said);
   });
 
   it("useRetryReservationWiring success toast counts released and superseded rows", async () => {

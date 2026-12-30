@@ -282,7 +282,7 @@ describe("RecipeDraftPanel", () => {
 
   it("surfaces the backend detail when the approve upload fails", async () => {
     mockCreateDriver.mutateAsync.mockRejectedValue({
-      response: { data: { detail: "driver name already exists" } },
+      response: { status: 409, data: { detail: "driver name already exists" } },
     });
     render(<RecipeDraftPanel open onClose={vi.fn()} />);
     await draftInPanel(draftResponse());

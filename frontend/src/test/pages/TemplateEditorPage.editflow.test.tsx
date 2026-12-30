@@ -63,6 +63,7 @@ vi.mock("@/api/ai", () => ({
 import { TemplateEditorPage } from "@/pages/TemplateEditorPage";
 import { MemoryDataRouter } from "../dataRouter";
 import { INHERITED_MEMBER_NAMES } from "../inheritedMemberNames";
+import { toastText } from "../toastText";
 
 function renderEditor() {
   return render(
@@ -309,7 +310,7 @@ describe("TemplateEditorPage edit mode: entering, cancel, and save/update", () =
 
   it("surfaces the backend detail toast on a failed save", async () => {
     mockUpdateTemplate.mutateAsync.mockRejectedValueOnce({
-      response: { data: { detail: "name already taken" } },
+      response: { status: 409, data: { detail: "name already taken" } },
     });
     renderEditor();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
@@ -347,7 +348,9 @@ describe("TemplateEditorPage edit mode: entering, cancel, and save/update", () =
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     fireEvent.click(selectSave());
     await waitFor(() =>
-      expect(mockToastError).toHaveBeenCalledWith("Failed to save template"),
+      expect(mockToastError.mock.calls.map(([m]) => toastText(m))).toContain(
+        "No usable answer came back, so the template may have been saved. Check the Templates page before trying again.",
+      ),
     );
   });
 });

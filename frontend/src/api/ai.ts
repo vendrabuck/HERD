@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAuthStore } from "@/stores/authStore";
 import { dropped, forTheAccountSignedIn, isSignedInAs } from "@/lib/signedInAccount";
+import { MODEL_LIMIT_MS } from "./boundWrites";
 import apiClient, { freshTokenOfSameAccount } from "./client";
 import { readAgainWithoutWaiting } from "./readAgain";
 import { dailyAiLimitText, detailText } from "@/lib/errors";
@@ -28,12 +29,16 @@ async function generateTopology(req: AIGenerateRequest): Promise<AIGenerateRespo
   }
   const resp = await apiClient.post<AIGenerateResponse>("/ai/generate", formData, {
     headers: { "Content-Type": "multipart/form-data" },
+    limitMs: MODEL_LIMIT_MS,
   });
   return resp.data;
 }
 
 async function commitProposal(req: AICommitRequest): Promise<AICommitResponse> {
-  const resp = await apiClient.post<AICommitResponse>("/ai/commit", req);
+  const resp = await apiClient.post<AICommitResponse>("/ai/commit", req, {
+    // It pushes a configuration to each device of the proposal, one after another.
+    limitMs: MODEL_LIMIT_MS,
+  });
   return resp.data;
 }
 
@@ -253,6 +258,7 @@ async function suggestTemplateIdentity(
   const resp = await apiClient.post<IdentitySuggestion>(
     "/ai/templates/suggest-identity",
     req,
+    { limitMs: MODEL_LIMIT_MS },
   );
   return resp.data;
 }
@@ -278,7 +284,7 @@ export async function classifyPurposePreview(
   const resp = await apiClient.post<PurposeClassification>(
     "/ai/classify-purpose/preview",
     body,
-    { signal },
+    { signal, limitMs: MODEL_LIMIT_MS },
   );
   return resp.data;
 }

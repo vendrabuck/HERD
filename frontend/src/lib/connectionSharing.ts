@@ -1,4 +1,3 @@
-import { mayHaveBeenCreated } from "@/api/oneTimeSecret";
 import {
   errorDetail,
   hasFields,
@@ -10,6 +9,7 @@ import {
 } from "@/lib/errors";
 import { reservationNameText } from "@/lib/nameLabels";
 import { isolated } from "@/lib/operatorText";
+import { answerLostText, writeFailureText } from "@/lib/removalOutcome";
 import type { Connection, ConnectionSharing } from "@/types/connection.types";
 
 /**
@@ -41,8 +41,13 @@ export const EXCLUSIVE_MEANING =
 export const CHAIN_CHANGED_TEXT =
   "The chain changed since it was shown. It has been read again: check it and confirm again.";
 
-export const CHANGE_ANSWER_LOST_TEXT =
-  "No usable answer came back, so the change may have been made. Check the list before trying again.";
+export const CHANGE_ANSWER_LOST_TEXT = answerLostText("the change may have been made");
+
+/** A create of `count` cables that got no usable answer (issue #2574). */
+export const createAnswerLostText = (count: number) =>
+  answerLostText(
+    count === 1 ? "the connection may have been created" : `the ${count} connections may have been created`,
+  );
 
 export const CANNOT_CHECK_FALLBACK =
   "HERD could not check the chain just now; nothing was changed. Try again.";
@@ -246,9 +251,11 @@ export function sharingChangeErrorText(
   if (refusal) return sharingRefusalText(refusal, nameOf, reservationOf);
   const status = responseStatus(err);
   if (status === 404) return CONNECTION_GONE_TEXT;
-  if (status === 503) return errorDetail(err, CANNOT_CHECK_FALLBACK);
-  if (mayHaveBeenCreated(err)) return CHANGE_ANSWER_LOST_TEXT;
-  return errorDetail(err, "The change was refused; nothing was changed.");
+  return writeFailureText(
+    err,
+    CHANGE_ANSWER_LOST_TEXT,
+    status === 503 ? CANNOT_CHECK_FALLBACK : "The change was refused; nothing was changed.",
+  );
 }
 
 /** The text of a failed chain read: gone, or the server's sentence, or the fallback. */

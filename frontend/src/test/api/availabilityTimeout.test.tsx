@@ -1,4 +1,4 @@
-import axios from "axios";
+import axios, { isCancel } from "axios";
 import { http, HttpResponse } from "msw";
 import { act, renderHook } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
@@ -243,47 +243,60 @@ describe("the availability check's client bound (issue #1971)", () => {
   });
 });
 
+/** What the call rejected with. */
+const failure = (call: Promise<unknown>) => call.then(() => undefined, (error: unknown) => error);
+
 describe("withClientTimeout with a caller's signal (issue #1971)", () => {
   it("fires at the bound, or when the caller's signal fires, and lets the caller's signal go after", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     // The bound alone.
     let seen: AbortSignal | null = null;
-    void withClientTimeout(100, (signal) => {
-      seen = signal;
-      return new Promise<never>(() => {});
-    });
+    const bound = failure(
+      withClientTimeout(100, (signal) => {
+        seen = signal;
+        return new Promise<never>(() => {});
+      }),
+    );
     await vi.advanceTimersByTimeAsync(99);
     expect(seen!.aborted).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
     expect(seen!.aborted).toBe(true);
+    // The call ends with it, though `send` never heard of the signal (issue #2467).
+    expect(isCancel(await bound)).toBe(true);
 
     // A caller's signal that fires first.
     const caller = new AbortController();
     let inner: AbortSignal | null = null;
-    void withClientTimeout(
-      100,
-      (signal) => {
-        inner = signal;
-        return new Promise<never>(() => {});
-      },
-      caller.signal,
+    const innerEnd = failure(
+      withClientTimeout(
+        100,
+        (signal) => {
+          inner = signal;
+          return new Promise<never>(() => {});
+        },
+        caller.signal,
+      ),
     );
     caller.abort();
     expect(inner!.aborted).toBe(true);
+    expect(isCancel(await innerEnd)).toBe(true);
 
     // A caller's signal that already fired.
     const fired = new AbortController();
     fired.abort();
     let early: AbortSignal | null = null;
-    void withClientTimeout(
-      100,
-      (signal) => {
-        early = signal;
-        return new Promise<never>(() => {});
-      },
-      fired.signal,
+    const earlyEnd = failure(
+      withClientTimeout(
+        100,
+        (signal) => {
+          early = signal;
+          return new Promise<never>(() => {});
+        },
+        fired.signal,
+      ),
     );
     expect(early!.aborted).toBe(true);
+    expect(isCancel(await earlyEnd)).toBe(true);
 
     // Once `send` settles, the caller's signal is let go: firing it later
     // aborts nothing.

@@ -20,7 +20,7 @@ import { forTheAccountSignedIn } from "@/lib/signedInAccount";
 // Query-key factory. Splits the "devices" namespace into list queries (paginated,
 // all-names, all filtered, by ids) and detail queries (per-id). Mutations invalidate
 // lists as a group while patching the detail cache surgically.
-const deviceKeys = {
+export const deviceKeys = {
   all: ["devices"] as const,
   lists: () => [...deviceKeys.all, "list"] as const,
   paginated: (filters: DeviceFilters | undefined, skip: number, limit: number) =>
@@ -138,25 +138,14 @@ export async function hydrateCanvasNodes(data: CanvasData): Promise<CanvasData> 
   // A failed batch request (outage, 5xx) hydrates nothing but never throws,
   // so every node just keeps its existing data, same as the old per-device
   // catch behavior. The chunking itself lives in fetchDevicesByIds. A batch
-  // that has not answered within HYDRATION_TIMEOUT_MS is aborted (issue
-  // #1659) and counts as failed, so the canvas load waiting on it goes on
-  // with the stored data. The wait is raced with the abort as well: a batch
-  // that got a 401 waits on the token refresh in the API client, which the
-  // signal does not reach, so aborting the request alone would not end that
-  // wait. When that refresh answers after the bound, the batch's retry is
-  // never sent, as its signal has fired. The race subscribes to both promises, so the one that loses never
-  // rejects unhandled; once the batch settles, the timer is cleared and the
-  // abort listener is dropped with its signal.
+  // that has not answered within HYDRATION_TIMEOUT_MS, a wait on a token refresh
+  // included, is aborted (issue #1659) and counts as failed, so the canvas load
+  // waiting on it goes on with the stored data.
   // The bound also ends the wait for a dropped answer, so the outcome is passed
   // on only for the account that asked (IAM-UI-19).
   const fetched = await forTheAccountSignedIn(() =>
     withClientTimeout(HYDRATION_TIMEOUT_MS, (signal) =>
-      Promise.race([
-        fetchDevicesByIds(ids, signal),
-        new Promise<never>((_, reject) => {
-          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-        }),
-      ]),
+      fetchDevicesByIds(ids, signal),
     ).catch((): Device[] => []),
   );
   const fresh = new Map<string, Device>();
@@ -268,6 +257,10 @@ export function useUpdateDevice() {
       queryClient.invalidateQueries({ queryKey: deviceKeys.lists() });
       // The cables carry the names of the devices at their ends (TOPO-CONN-15).
       queryClient.invalidateQueries({ queryKey: ["connections"] });
+    },
+    onError: (_err, { id }) => {
+      readAgainWithoutWaiting(queryClient, { queryKey: deviceKeys.detail(id) });
+      readAgainWithoutWaiting(queryClient, { queryKey: deviceKeys.lists() });
     },
   });
 }
@@ -439,7 +432,7 @@ export function useCreateDevice() {
     onSuccess: (created) => {
       // Seed the detail cache so an immediate navigate-to-detail is instant.
       queryClient.setQueryData(deviceKeys.detail(created.id), created);
-      queryClient.invalidateQueries({ queryKey: deviceKeys.lists() });
     },
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: deviceKeys.lists() }),
   });
 }

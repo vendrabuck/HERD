@@ -2,6 +2,7 @@ import { useQuery, useMutation, useQueryClient, keepPreviousData } from "@tansta
 import type { DriverPackageInfo } from "@/types/driver.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
 import { readAgainWithoutWaiting } from "./readAgain";
+import { LONG_WRITE_LIMIT_MS } from "./boundWrites";
 import apiClient from "./client";
 import { fetchAllPages } from "./paging";
 
@@ -36,7 +37,7 @@ async function createDriver({
   const resp = await apiClient.post<DriverPackageInfo>(
     "/inventory/drivers",
     formData,
-    { headers: { "Content-Type": "multipart/form-data" } },
+    { headers: { "Content-Type": "multipart/form-data" }, limitMs: LONG_WRITE_LIMIT_MS },
   );
   return resp.data;
 }
@@ -71,9 +72,7 @@ export function useCreateDriver() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createDriver,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["drivers"] });
-    },
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["drivers"] }),
   });
 }
 

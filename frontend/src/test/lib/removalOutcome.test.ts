@@ -4,7 +4,7 @@ import { REFUSES_WITH_4XX_ONLY, REFUSES_WITH_4XX_OR_503 } from "@/lib/removalOut
 // The two removal outcome rules (issue #1782), at the edges of each band: a
 // rule answers true when the failure may have taken effect, false when the
 // route's answer says nothing changed.
-const failure = (status: number) => ({ response: { status } });
+const failure = (status: number) => ({ response: { status, data: { detail: "why" } } });
 
 describe("the removal outcome rules", () => {
   it.each([

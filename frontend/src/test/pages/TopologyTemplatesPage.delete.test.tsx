@@ -194,7 +194,6 @@ describe("TopologyTemplatesPage delete outcome (TOPO-UI-34)", () => {
 
   it.each([
     ["a 403 with no detail", () => new HttpResponse(null, { status: 403 })],
-    ["a gateway 503", () => new HttpResponse("Service Unavailable", { status: 503 })],
   ])("a refusal with no text of its own (%s) shows the fallback and keeps the row", async (_case, answer) => {
     deleteAnswer = answer;
     renderPage();
