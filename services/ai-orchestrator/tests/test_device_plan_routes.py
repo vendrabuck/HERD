@@ -897,6 +897,37 @@ async def test_a_write_that_changed_a_device_is_told_loudly(world, caplog):
     assert "device_plan_changed_existing_devices" in caplog.text
 
 
+async def test_a_problem_outlives_the_reader_that_settles_the_rest(world):
+    plan = await world.plan()
+
+    def answer(_sent, honest):
+        body = honest.json()
+        body["rows"][0]["action"] = "update"
+        body["rows"][1] |= {"action": "reject", "reason": DATABASE_UNAVAILABLE_REASON}
+        return httpx.Response(200, json=body)
+
+    world.inventory.on_import = answer
+    world.inventory.on_search = lambda *_: httpx.ReadTimeout("slow")
+    done = (await world.confirm(plan)).json()
+    assert done["outcomes"] == {"changed_existing": 1, "not_known": 1} and done["problem"]
+    world.inventory.on_search = None
+    read = (await world.get(plan)).json()
+    assert read["outcomes"] == {"changed_existing": 1, "created": 1}
+    assert read["problem"] == done["problem"]
+
+
+async def test_a_report_under_a_failure_status_is_not_believed(world):
+    plan = await world.plan()
+
+    def answer(_sent, honest):
+        world.inventory.devices.clear()
+        return httpx.Response(500, json=honest.json())
+
+    world.inventory.on_import = answer
+    done = (await world.confirm(plan)).json()
+    assert outcomes(done) == [("not_known", LOST_ANSWER_TEXT)] * 2
+
+
 async def test_the_record_names_the_person_before_the_write_is_sent(world):
     plan = await world.plan()
     seen = []
@@ -912,6 +943,20 @@ async def test_the_record_names_the_person_before_the_write_is_sent(world):
     assert (await world.confirm(plan)).status_code == 200
     # Meanwhile it reads as still being written.
     assert seen == [("confirmed", ADMIN, "ada", None), ("confirmed", {})]
+
+
+async def test_a_confirm_that_stopped_keeps_the_rehearsals_reason_of_a_row_never_sent(world):
+    world.inventory.store("leaf-02", ADMIN)
+    plan = await world.plan()
+    async with AsyncSessionLocal() as db:
+        at = datetime.now(UTC) - timedelta(seconds=store.IMPORT_TIMEOUT_SECONDS + 1)
+        values = {"state": "confirmed", "confirmed_by": ADMIN, "confirmed_at": at}
+        await db.execute(update(DevicePlan).values(values))
+        await db.commit()
+    assert outcomes((await world.get(plan)).json()) == [
+        ("not_known", LOST_ANSWER_TEXT),
+        ("not_tried", "Device with name 'leaf-02' already exists"),
+    ]
 
 
 async def test_a_confirm_that_stopped_reads_as_not_known_after_the_imports_own_timeout(world):
@@ -966,6 +1011,21 @@ async def test_the_devices_not_created_make_a_new_plan_without_the_model(world):
     assert (rest["from_plan_id"], rest["explanation"]) == (plan["id"], "")
     assert len(world.model.calls) == 1
     assert (await world.confirm(rest)).json()["outcomes"] == {"created": 1, "not_tried": 1}
+
+
+async def test_a_device_of_unknown_outcome_is_not_planned_again(world):
+    plan = await world.plan()
+
+    def lost(*_):
+        world.inventory.devices.clear()
+        world.inventory.store("leaf-02", OTHER_ADMIN)
+        return httpx.ReadTimeout("slow")
+
+    world.inventory.on_import = lost
+    done = (await world.confirm(plan)).json()
+    assert done["outcomes"] == {"not_known": 1, "refused": 1}
+    rest = (await _again(world, plan)).json()
+    assert [row["name"] for row in rest["rows"]] == ["leaf-02"]
 
 
 async def test_a_plan_with_nothing_left_or_of_another_person_makes_no_other(world):
