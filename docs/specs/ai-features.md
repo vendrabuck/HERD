@@ -3367,9 +3367,10 @@ page yet.
   inventory's reason; `not_known`; `not_tried`, for a row the rehearsal refused and for every
   row of a request that was refused whole or never sent. `outcome_of` (AI-COMMIT-23) judges
   the request, and the report judges its rows only when it answers exactly the rows sent:
-  another number, order, or name makes every row `not_known`. Nothing is rolled back. \
+  another number, order, or name, or a field of another type, makes every row `not_known`.
+  Nothing is rolled back. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_results.py` (`results_of_import`, `read_report`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_write_refused_whole_or_never_sent_was_not_tried`, `test_a_lost_answer_is_settled_by_reading_the_names`, `test_a_name_taken_after_the_review_is_a_refused_row_and_that_device_stays`); `tests/integration/test_admin_assistant_devices.py` (`test_a_name_taken_between_the_review_and_the_confirm_keeps_its_device`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_write_refused_whole_or_never_sent_was_not_tried`, `test_a_report_with_a_field_of_the_wrong_shape_is_never_read_as_created`, `test_a_report_under_a_failure_status_is_not_believed`, `test_a_lost_answer_is_settled_by_reading_the_names`, `test_a_name_taken_after_the_review_is_a_refused_row_and_that_device_stays`); `tests/integration/test_admin_assistant_devices.py` (`test_a_name_taken_between_the_review_and_the_confirm_keeps_its_device`)
 - **AI-PLAN-14.** ai-orchestrator settles a row that is `not_known`, at the end of the
   confirm and again each time the plan is opened, by reading in inventory the device of
   exactly its name. A device the confirming person created from the confirm on is this

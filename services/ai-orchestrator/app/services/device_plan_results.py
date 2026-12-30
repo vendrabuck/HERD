@@ -115,17 +115,19 @@ def read_report(resp: httpx.Response, names: Sequence[str], *, dry_run: bool) ->
     for index, (row, name) in enumerate(zip(rows, names, strict=True)):
         if (
             not isinstance(row, dict)
-            or row.get("row") != index
+            or type(row.get("row")) is not int
+            or row["row"] != index
             or not isinstance(row.get("action"), str)
             or row["action"] not in _ACTIONS
             or row.get("identity") not in (name, None)
             or (row["action"] != "reject" and row.get("identity") is None)
+            or not isinstance(row.get("reason"), str | None)
         ):
             raise UpstreamBodyUnusable(WRONG_FIELD)
-        reason = row.get("reason")
-        if row["action"] == "reject" and not (isinstance(reason, str) and reason.strip()):
+        reason = row.get("reason") or ""
+        if row["action"] == "reject" and not reason.strip():
             raise UpstreamBodyUnusable(WRONG_FIELD)
-        report.append(ReportRow(row["action"], reason or ""))
+        report.append(ReportRow(row["action"], reason))
     return report
 
 

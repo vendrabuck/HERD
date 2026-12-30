@@ -704,18 +704,28 @@ async def test_a_plan_whose_every_row_was_refused_has_nothing_to_confirm(world):
     assert not world.inventory.writes
 
 
-@pytest.mark.parametrize("action", [["create"], {"create": 1}, None], ids=repr)
-async def test_an_action_that_is_no_text_is_a_report_that_cannot_be_read(world, action):
-    def answer(_sent, honest):
-        body = honest.json()
-        body["rows"][0]["action"] = action
-        return httpx.Response(200, json=body)
+WRONG_FIELDS = {
+    "row": [None, "0", 0.5, False, [0], {}],
+    "identity": [None, "", 7, True, ["leaf-01"], {}],
+    "action": [None, "", 7, True, ["create"], {"create": 1}],
+    "reason": [7, True, ["taken"], {}],
+}
 
-    world.inventory.on_rehearsal = answer
-    assert _refusal(await world.draft()) == (502, "list_not_checked")
-    world.inventory.on_rehearsal, world.inventory.on_import = None, answer
-    ended = (await world.confirm(await world.plan())).json()
-    assert (ended["state"], outcomes(ended)) == ("done", [("created", None)] * 2)
+
+@pytest.mark.parametrize("field", WRONG_FIELDS)
+async def test_a_report_with_a_field_of_the_wrong_shape_is_never_read_as_created(world, field):
+    """Each wrong shape of each field, in a report of the rehearsal and of the write: no
+    plan of the one, and rows not known, never a 500, after the other."""
+    world.inventory.on_search = lambda *_: httpx.ReadTimeout("slow")
+    for value in WRONG_FIELDS[field]:
+        wrong = _report(lambda body, value=value: body["rows"][0].update({field: value}))
+        world.inventory.devices.clear()
+        world.inventory.on_rehearsal = wrong
+        assert _refusal(await world.draft()) == (502, "list_not_checked"), value
+        world.inventory.on_rehearsal, world.inventory.on_import = None, wrong
+        ended = await world.confirm(await world.plan())
+        assert ended.status_code == 200, value
+        assert outcomes(ended.json()) == [("not_known", LOST_ANSWER_TEXT)] * 2, value
 
 
 async def test_a_name_taken_after_the_review_is_a_refused_row_and_that_device_stays(world):
