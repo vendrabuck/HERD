@@ -1988,8 +1988,7 @@ async def _compensate(execute, instance_ref):
             await _destroy_orphaned_instance(
                 db,
                 uuid.UUID(HYPERVISOR_ID),
-                uuid.UUID(DRIVER_ID),
-                "sha256abc",
+                TEMPLATE_DATA,
                 uuid.UUID(USER_ID),
                 {},
                 uuid.UUID(RES_ID),
@@ -2711,7 +2710,7 @@ async def test_failed_create_after_teardown_retired_the_row_is_compensated(tmp_p
     seen = {"teardown": False}
 
     async def _teardown_before_create(db, *args, **kwargs):
-        if args[3] == "create_instance" and not seen["teardown"]:
+        if args[2] == "create_instance" and not seen["teardown"]:
             seen["teardown"] = True
             await _execute_dynamic_teardown(
                 RES_ID,
@@ -3260,14 +3259,22 @@ async def test_recipe_run_status_follows_the_recipe_verdict():
 async def test_full_recipe_cycle_never_stores_secret_plaintext():
     """ADR 0004's promised pin: across a full create cycle and its teardown, no
     hypervisor secret value and no password-typed template default appears in
-    any column of any ExecutionRun row, and the redaction marker does."""
+    any column of any ExecutionRun row, and the redaction marker does.
+
+    The same holds for what the recipe returns in `field_data` under a password field's
+    key (DYN-CTX-6), one not named like a credential and one in another case included,
+    while inventory is sent the recipe's own values."""
     template = json.loads(json.dumps(TEMPLATE_DATA))
     template["sections"][0]["fields"].append(
         {"key": "vm_password", "type": "password", "default": "tmpl-pw-5150"}
     )
+    template["sections"][0]["fields"].append({"key": "console_pin", "type": "password"})
     secret = {"username": "svc-hv", "password": "hunter2", "api_token": "tok-8675309"}
     plaintexts = ["hunter2", "tok-8675309", "tmpl-pw-5150"]
-    calls, execute = _recipe_execute({"create_instance": CREATE_OK, "destroy_instance": DESTROY_OK})
+    generated = {"vm_password": "gen-7731", "console_pin": "gen-4242", "Console_PIN": "gen-9009"}
+    returned = {"mgmt_ip": "10.0.0.9", **generated}
+    create = {**CREATE_OK, "output": {**CREATE_OK["output"], "field_data": returned}}
+    calls, execute = _recipe_execute({"create_instance": create, "destroy_instance": DESTROY_OK})
     with ExitStack() as stack:
         for p in _create_patches(execute):
             stack.enter_context(p)
@@ -3286,6 +3293,12 @@ async def test_full_recipe_cycle_never_stores_secret_plaintext():
             dedupe_key="s:1",
             reader=_upstream(template=template, secret=secret),
         )
+        assert nats_consumer._create_dynamic_device.await_args.args[3] == {
+            "mgmt_ip": "10.0.0.9",
+            "vm_password": "gen-7731",
+            "console_pin": "gen-4242",
+            "Console_PIN": "gen-9009",
+        }
         await _execute_dynamic_teardown(
             RES_ID,
             USER_ID,
@@ -3309,7 +3322,13 @@ async def test_full_recipe_cycle_never_stores_secret_plaintext():
             value = json.dumps(getattr(run, column.name), default=str)
             for plaintext in plaintexts:
                 assert plaintext not in value, (run.action, column.name)
+            assert not [v for v in generated.values() if v in value], (run.action, column.name)
         assert "***REDACTED***" in json.dumps(run.input_params, default=str)
+    [created] = [json.loads(r.output) for r in runs if r.action == "create_instance"]
+    assert created["field_data"] == {
+        "mgmt_ip": "10.0.0.9",
+        **dict.fromkeys(generated, "***REDACTED***"),
+    }
 
 
 # --- issue #1203: a non-404 answer to the template read is transient, never missing ---

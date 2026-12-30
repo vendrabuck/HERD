@@ -105,12 +105,27 @@ class Driver(_MockHypervisorDriver):
 """
 
 
-def _nan_field_data_recipe_tarball() -> bytes:
+# A recipe that makes a console PIN for its instance and returns it under the key its
+# template declares as a password field (DYN-CTX-6). The mock hypervisor itself returns no
+# such value.
+_CONSOLE_PIN = "pin-48151623"
+_CONSOLE_PIN_SUFFIX = f"""
+
+
+class Driver(_MockHypervisorDriver):
+    def create_instance(self, **kwargs):
+        result = super().create_instance(**kwargs)
+        if result.get("success"):
+            result["field_data"] = dict(result["field_data"], console_pin={_CONSOLE_PIN!r})
+        return result
+"""
+
+
+def _wrapped_mock_recipe_tarball(suffix: str) -> bytes:
+    """The mock hypervisor's package with `suffix`, a `Driver` that extends the mock's."""
     source = (_MOCK_HV_DIR / "driver.py").read_text()
     assert source.count("\nclass Driver:") == 1
-    source = source.replace("\nclass Driver:", "\nclass _MockHypervisorDriver:") + (
-        _NAN_FIELD_DATA_SUFFIX
-    )
+    source = source.replace("\nclass Driver:", "\nclass _MockHypervisorDriver:") + suffix
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for name, content in (
@@ -348,7 +363,11 @@ async def nan_field_data_driver(base_url, admin_token):
     """Upload the recipe whose create_instance answers a NaN in field_data."""
     async with _admin_session_client(base_url, admin_token) as client:
         files = {
-            "file": ("nan_field_data.tar.gz", _nan_field_data_recipe_tarball(), "application/gzip")
+            "file": (
+                "nan_field_data.tar.gz",
+                _wrapped_mock_recipe_tarball(_NAN_FIELD_DATA_SUFFIX),
+                "application/gzip",
+            )
         }
         data = {
             "name": f"nan-hv-{uuid.uuid4().hex[:8]}",
@@ -372,6 +391,31 @@ async def nan_field_data_template(base_url, admin_token, nan_field_data_driver, 
         template = resp.json()
         yield template
         await client.delete(f"/inventory/templates/{template['id']}")
+
+
+@pytest.fixture
+async def console_pin_template(admin_client, hypervisor):
+    """A dynamic template with a password field, bound to the recipe that returns its value."""
+    package = _wrapped_mock_recipe_tarball(_CONSOLE_PIN_SUFFIX)
+    resp = await admin_client.post(
+        "/inventory/drivers",
+        files={"file": ("console_pin.tar.gz", package, "application/gzip")},
+        data={
+            "name": f"pin-hv-{uuid.uuid4().hex[:8]}",
+            "connection_type": "Hypervisor",
+            "description": "integration recipe that returns a password field's value",
+        },
+    )
+    resp.raise_for_status()
+    driver = resp.json()
+    field = {"key": "console_pin", "label": "Console PIN", "type": "password", "default": ""}
+    payload = _dynamic_template_payload(driver["id"], hypervisor["id"], [field])
+    resp = await admin_client.post("/inventory/templates", json=payload)
+    resp.raise_for_status()
+    template = resp.json()
+    yield template
+    await admin_client.delete(f"/inventory/templates/{template['id']}")
+    await admin_client.delete(f"/inventory/drivers/{driver['id']}")
 
 
 # --- helpers ------------------------------------------------------------------
@@ -583,6 +627,44 @@ async def test_dynamic_reservation_materializes_device_and_activates(
         creates = await _runs(admin_client, reservation["id"], "create_instance", "SUCCESS")
         assert len(creates) == 1
         assert creates[0]["device_id"] == hypervisor["id"]
+    finally:
+        await _cancel_and_drain(admin_client, reservation["id"], device_id)
+
+
+@pytest.mark.timeout(180)
+async def test_a_create_run_follows_the_template_field_types(
+    admin_client, console_pin_template, fresh_device
+):
+    """DYN-CTX-6, live: the instance device holds the PIN the recipe returned, and the
+    create's run, in the list and by its id, holds the mask in its place, during the booking
+    and after its teardown."""
+    template = console_pin_template
+    reservation = await _reserve_dynamic(admin_client, fresh_device["id"], template["id"])
+    device_id = None
+
+    async def _assert_run_follows_the_types():
+        [listed] = await _runs(admin_client, reservation["id"], "create_instance")
+        detail = await admin_client.get(f"/execution/runs/{listed['id']}")
+        detail.raise_for_status()
+        for run in (listed, detail.json()):
+            assert run["status"] == "SUCCESS", run
+            returned = json.loads(run["output"])["field_data"]
+            assert returned["console_pin"] == "***REDACTED***"
+            assert returned["mgmt_address"].startswith("10.66.")
+            assert _CONSOLE_PIN not in json.dumps(run)
+
+    try:
+        active = await _poll_reservation_status(admin_client, reservation["id"], "ACTIVE")
+        assert active is not None, "reservation never became ACTIVE"
+        device_id = _dynamic_device_id(active, fresh_device["id"])
+        device = await admin_client.get(f"/inventory/devices/{device_id}")
+        assert device.json()["field_data"]["console_pin"] == _CONSOLE_PIN
+        await _assert_run_follows_the_types()
+
+        resp = await admin_client.delete(f"/reservations/{reservation['id']}")
+        assert resp.status_code == 204, resp.text
+        assert await _poll_device_gone(admin_client, device_id)
+        await _assert_run_follows_the_types()
     finally:
         await _cancel_and_drain(admin_client, reservation["id"], device_id)
 

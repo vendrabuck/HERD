@@ -598,6 +598,32 @@ the credentials leaking into the process environment or the run records.
   `template_id` and the hypervisor by the row's `hypervisor_id`. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`, `_fetch_recipe_deps`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_creating_without_instance_ref_runs_keyed_destroy`, `test_compensation_without_instance_ref_runs_keyed_destroy`)
+- **DYN-CTX-6.** The run of a recipe step stores what the step returned with each
+  `field_data` value treated by the template's field types, as inventory treats that key
+  on a read by an account that may not see passwords:
+  `herd_common.field_masking.keys_treated_as_password` names the keys (INV-RED-4 in
+  `inventory.md`), and the value of each is `***REDACTED***` in the run, whatever it is, an
+  empty one included. When the template does not name its fields (`FIELDS_UNKNOWN`) every
+  value is `***REDACTED***`; so is a `field_data` that is not an object, whole, and so is
+  an answer that is not an object, which has no keys to judge. Every other key of the
+  answer is stored as returned. The rule holds for every step (`login`,
+  `create_instance`, `logout`, `destroy_instance`), whether or not it succeeded, and for
+  every run of a driver of connection type `Hypervisor` on an instance device
+  (`POST /execute`, a retry, the health poll, the device check). The types are those of
+  the template as the step's flow read it. Only the run follows the rule: the flow goes on
+  with the recipe's own answer, so inventory is sent every value as the recipe returned
+  it. The runs API and the assistant's run tool answer what the run stores. \
+  Enforced in: `services/execution/app/services/execution_service.py` (`stored_run_output`, `_recipe_output_in_run`, `REDACTED_IN_RUN`, `run_driver_action`, `_drive_run`); `services/execution/app/services/nats_consumer.py` (`_run_recipe_step`); `services/common/herd_common/field_masking.py` (`keys_treated_as_password`) \
+  Pinned by: `services/execution/tests/test_recipe_run_output.py` (`test_each_returned_key_follows_its_field_type`, `test_the_values_replaced_are_the_ones_the_shared_rule_names`, `test_every_value_is_replaced_when_the_template_does_not_name_its_fields`, `test_a_field_data_that_is_not_an_object_is_withheld_whole`, `test_an_answer_that_is_not_an_object_is_withheld_whole`, `test_a_falsy_answer_stores_no_output`, `test_an_answer_with_no_field_data_and_an_empty_one_are_stored_as_they_are`, `test_the_answer_of_a_driver_that_is_no_recipe_is_stored_as_it_is`, `test_the_runs_answer_follows_the_types_and_inventory_gets_the_recipes_values`, `test_a_create_that_counts_as_failed_follows_the_types_too`, `test_a_run_on_an_instance_device_follows_the_types`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_run_list_passes_on_a_recipe_runs_output_as_the_run_stores_it`); `tests/integration/test_dynamic_resources.py` (`test_a_create_run_follows_the_template_field_types`)
+- **DYN-CTX-7.** Execution migration 0037 writes the form DYN-CTX-6 has for a template that
+  does not name its fields on every stored recipe run, since a migration reads no template
+  of inventory: each `field_data` value is `***REDACTED***`, its keys kept. A recipe run is
+  one of action `create_instance` or `destroy_instance`, or one of a driver that has a run
+  of initiator `dynamic_instance` or a successful run of either action. Every other run and
+  every other column is left as it is, and an instance device keeps its `field_data`. The
+  downgrade changes nothing. \
+  Enforced in: `services/execution/migrations/versions/0037_recipe_runs_follow_the_field_types.py` (`upgrade`, `rewrite_outputs`, `output_by_the_rule`) \
+  Pinned by: `services/execution/tests/test_recipe_runs_follow_the_field_types.py` (`test_every_shape_of_run`, `test_more_rows_than_one_batch`, `test_the_count_is_logged`, `test_the_form_is_the_one_a_run_gets_when_the_template_names_no_fields`); `services/execution/tests/test_recipe_runs_follow_the_field_types_live_pg.py` (`test_every_shape_of_run`, `test_more_rows_than_one_batch`, `test_runs_are_written_while_the_migration_runs`)
 
 **Out of scope.** How the sandbox writes the context file and applies resource limits
 (`device-configuration.md`).
@@ -639,7 +665,7 @@ consumer and the package validator.
 - **DYN-RESULT-4.** A run record's status follows the physical runs' rule: `FAILED`
   when the sandbox call failed or the returned object carries a present, falsy
   `success` (with the recipe's own `error`, or `driver reported failure`), else
-  `SUCCESS`; the output is stored either way (issue #1027). A create or destroy with no
+  `SUCCESS`; the output is stored either way, as DYN-CTX-6 says (issue #1027). A create or destroy with no
   `success` key is a `SUCCESS` row that the flows still treat as failed (DYN-RESULT-1). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_run_recipe_step`); `services/execution/app/services/execution_service.py` (`driver_result_failed`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_recipe_run_status_follows_the_recipe_verdict`, `test_create_login_payload_failure_is_a_failed_create`)
@@ -1305,9 +1331,9 @@ row.
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/execution/tests/test_nats_consumer_dynamic.py` (in-memory SQLite, sandbox stubbed, plus a stateful recipe double run through the real sandbox); `services/execution/tests/test_nats_consumer.py`; `services/execution/tests/test_nats_consumer_event_verification.py`; `tests/unit/test_mock_hypervisor_driver.py`; the frontend tests named in section 8.10 | Compare-and-swap races are driven by interleaving inside one process, not by concurrent replicas |
-| Functional (through the service API) | `services/reservations/tests/test_dynamic_requests.py`, `services/inventory/tests/test_devices_internal.py`, and `services/inventory/tests/test_live_ledger_rows.py` (httpx against the app, execution's count stubbed at the HTTP layer); `services/execution/tests/test_dynamic_instance_live_rows.py` (the live-count route through the app); live Postgres: `services/execution/tests/test_dynamic_instance_hypervisor_live_pg.py` (the consumer's create and teardown handlers called directly, against the real `execution.dynamic_instances` table), `services/execution/tests/test_dynamic_instance_live_rows_live_pg.py` (the count, its partial indexes and plan, the retire), and `services/inventory/tests/test_live_ledger_hold_live_pg.py` (each admin write and the hold read in both orders on one cluster) | The live suites run in the `make master` and `make everything` gates (`_gate-pg-live-tests`); no live suite covers the ledger's other compare-and-swaps |
-| Integration (running stack) | `tests/integration/test_dynamic_resources.py` | Uses `drivers/mock_hypervisor/`. `test_provision_requested_redelivery_is_idempotent` replays the event while the reservation is `ACTIVE`, so the corroboration gate refuses it before the ledger is consulted; its docstring says so and points at the unit pin for the ledger guard (issue #1032) |
+| Unit | `services/execution/tests/test_nats_consumer_dynamic.py` (in-memory SQLite, sandbox stubbed, plus a stateful recipe double run through the real sandbox); `services/execution/tests/test_recipe_run_output.py` (the rule of a run's output, DYN-CTX-6) and `services/execution/tests/test_recipe_runs_follow_the_field_types.py` (migration 0037); `services/execution/tests/test_nats_consumer.py`; `services/execution/tests/test_nats_consumer_event_verification.py`; `tests/unit/test_mock_hypervisor_driver.py`; the frontend tests named in section 8.10 | Compare-and-swap races are driven by interleaving inside one process, not by concurrent replicas |
+| Functional (through the service API) | `services/reservations/tests/test_dynamic_requests.py`, `services/inventory/tests/test_devices_internal.py`, and `services/inventory/tests/test_live_ledger_rows.py` (httpx against the app, execution's count stubbed at the HTTP layer); `services/execution/tests/test_dynamic_instance_live_rows.py` (the live-count route through the app); `services/execution/tests/test_recipe_run_output.py` (recipe runs of a real driver child read through `GET /runs`, `GET /runs/{id}`, and `POST /execute`); live Postgres: `services/execution/tests/test_recipe_runs_follow_the_field_types_live_pg.py` (migration 0037 on every shape of run), `services/execution/tests/test_dynamic_instance_hypervisor_live_pg.py` (the consumer's create and teardown handlers called directly, against the real `execution.dynamic_instances` table), `services/execution/tests/test_dynamic_instance_live_rows_live_pg.py` (the count, its partial indexes and plan, the retire), and `services/inventory/tests/test_live_ledger_hold_live_pg.py` (each admin write and the hold read in both orders on one cluster) | The live suites run in the `make master` and `make everything` gates (`_gate-pg-live-tests`); no live suite covers the ledger's other compare-and-swaps |
+| Integration (running stack) | `tests/integration/test_dynamic_resources.py` | Uses `drivers/mock_hypervisor/`; three tests upload a recipe of their own (a broken one, and two that change what the mock's create returns). `test_provision_requested_redelivery_is_idempotent` replays the event while the reservation is `ACTIVE`, so the corroboration gate refuses it before the ledger is consulted; its docstring says so and points at the unit pin for the ledger guard (issue #1032) |
 | Stress and load | None | `tests/load/locustfile.py` books no dynamic request; ADR 0004 skipped load testing because creation is bound by the hypervisor. The live-count query is checked instead to plan on a partial live-row index (`test_the_count_statement_is_planned_on_the_partial_index`); the four admin writes that ask it are driven by no load profile |
 | Browser end-to-end | `tests/e2e/test_flows_effects_playwright.py` (`test_reservation_create_dynamic_via_modal`), `tests/e2e/test_dynamic_template_authoring_playwright.py` | The placeholder flow on the canvas has no browser test; nothing checks in a browser that the instance device is deleted after cancel |
 
@@ -1344,6 +1370,8 @@ None at present. (#2004 and #2005 are resolved by DYN-HOLD-1 to DYN-HOLD-4.)
   (DYN-HOLD-3, DYN-LEDGER-9). Whether such a row, with no recipe step run yet, should
   instead take the template's new hypervisor is open for the owner; nothing does so
   today.
+- A run's output holds the field types its template had when the step's flow read it: a
+  later change of the template rewrites no run (DYN-CTX-6).
 - A template's sections, and a driver package's file replaced in place, are not held
   while a live row needs them: teardown builds its context from the template's sections
   as they are then (DYN-CTX-5), and loads the package the template's driver holds then.

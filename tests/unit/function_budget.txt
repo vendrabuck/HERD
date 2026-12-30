@@ -56,7 +56,7 @@ services/common/herd_common/outbox.py::run_outbox_relay 95 25 43f66b70
 
 services/execution/app/services/driver_sandbox.py::execute_driver_method 165 30 adc6eb91
 
-services/execution/app/services/execution_service.py::_drive_run 161 26 fea05f61
+services/execution/app/services/execution_service.py::_drive_run 161 25 5dccfb74
 
 services/execution/app/services/health_scheduler.py::fire_poll 146 27 95cc6667
 
@@ -82,7 +82,7 @@ services/execution/app/services/nats_consumer.py::_apply_wiring_changed 112 20 4
 
 services/execution/app/services/nats_consumer.py::_apply_wiring_pairs 312 48 4771b979
 
-services/execution/app/services/nats_consumer.py::_provision_one_instance 242 32 e3ed01d8
+services/execution/app/services/nats_consumer.py::_provision_one_instance 236 32 44379d61
 
 services/execution/app/services/nats_consumer.py::_reconcile_l2_memberships 114 28 99a5afc3
 
@@ -90,7 +90,7 @@ services/execution/app/services/nats_consumer.py::_reconcile_l3_adjacency 157 36
 
 services/execution/app/services/nats_consumer.py::_release_orphaned_allocations 105 21 beca6530
 
-services/execution/app/services/nats_consumer.py::_teardown_attempt 148 18 cbdf809a
+services/execution/app/services/nats_consumer.py::_teardown_attempt 145 18 fa71e9dd
 
 services/execution/app/services/nats_consumer.py::_teardown_ledger_rows 200 63 08fa4093
 
