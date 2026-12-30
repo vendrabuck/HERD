@@ -70,6 +70,7 @@ BOOKING_VALIDATORS = {
     "as_utc_instant": 1,  # booking_window, through window_instant
     "end_after_start": 1,  # CommitRequest.end_after_start and booking_window
     "require_device_or_dynamic": 1,  # CommitRequest.devices_not_empty
+    "revision_is_of_a_topology": 1,  # the commit names no topology_revision
     "validate_window": 0,  # booking_window, through the shared checks
 }
 

@@ -965,6 +965,24 @@
       ],
       "type": "object"
     },
+    "StoredTopologyValidationResponse": {
+      "properties": {
+        "device_ids": "array",
+        "invalid_edges": "array",
+        "invalid_routes": "array",
+        "name": "string",
+        "revision": "integer",
+        "valid": "boolean",
+        "version_id": "anyOf"
+      },
+      "required": [
+        "invalid_edges",
+        "name",
+        "revision",
+        "valid"
+      ],
+      "type": "object"
+    },
     "TemplateCreate": {
       "properties": {
         "canvas_data": "anyOf",

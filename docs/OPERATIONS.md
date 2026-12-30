@@ -198,7 +198,9 @@ constant default 0, and `make migrate-cabling` revision 0019 adds the empty tabl
 `fork_device_sets`; neither rewrites a row (RES-FORK-28, TOPO-ORDER-3). Upgrade cabling
 before reservations, and stop the old reservations process before the new one starts: only
 the new one raises the number. Until cabling is upgraded, an edit of an active reservation's
-devices answers 503 and changes nothing; saves, creates, and releases go on. Once both are
+devices answers 503 and changes nothing, and so does a booking that names the revision of its
+topology, as every one made from an upgraded topology editor does (issue #2427,
+RES-TOPO-8); saves, other bookings, and releases go on. Once both are
 upgraded, run the housekeeping step below ("Wires of devices a reservation no longer holds").
 `make migrate-reservations` revision 0028 adds the empty table `owed_releases` (issue #2384):
 the devices whose release inventory has not taken yet, which the expiration sweep repeats.

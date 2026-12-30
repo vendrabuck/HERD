@@ -870,6 +870,55 @@ async def test_a_create_forwards_the_topology_id_as_given_or_null(monkeypatch, g
     assert CAPTURED["json"]["topology_id"] == (str(topology_id) if topology_id else None)
 
 
+# --- topology_revision (INTEG-FACADE-3, issue #2427) --------------------------
+
+
+@pytest.mark.parametrize("given", [{}, {"topology_revision": None}, {"topology_revision": 0}])
+async def test_a_create_forwards_the_topology_revision_as_given_or_null(monkeypatch, given):
+    """0 is the revision of a topology nobody has saved, not a field left out."""
+
+    def handler(method, url, headers, json, params):
+        return httpx.Response(201, json=_sample_internal())
+
+    _install_handler(monkeypatch, handler)
+    body = _create_body(topology_id=str(uuid.uuid4()), **given)
+    async with _client() as c:
+        resp = await c.post("/reservations", json=body, headers=_auth(_token()))
+
+    assert resp.status_code == 201, resp.text
+    assert "topology_revision" in CAPTURED["json"]
+    assert CAPTURED["json"]["topology_revision"] == given.get("topology_revision")
+
+
+@pytest.mark.parametrize("error,revision", [("topology_changed", 6), ("topology_gone", None)])
+async def test_a_topology_not_as_seen_is_relayed_whole(monkeypatch, error, revision):
+    detail = {"error": error, "message": "words", "current_revision": revision}
+
+    def handler(method, url, headers, json, params):
+        return httpx.Response(409, json={"detail": detail})
+
+    _install_handler(monkeypatch, handler)
+    body = _create_body(topology_id=str(uuid.uuid4()), topology_revision=5)
+    async with _client() as c:
+        resp = await c.post("/reservations", json=body, headers=_auth(_token()))
+
+    assert (resp.status_code, resp.json()) == (409, {"detail": detail})
+
+
+@pytest.mark.parametrize("revision", [-1, 2_147_483_648, "five"])
+async def test_a_topology_revision_no_topology_can_have_is_not_forwarded(monkeypatch, revision):
+    def handler(method, url, headers, json, params):
+        raise AssertionError("nothing may be forwarded")
+
+    _install_handler(monkeypatch, handler)
+    body = _create_body(topology_id=str(uuid.uuid4()), topology_revision=revision)
+    async with _client() as c:
+        resp = await c.post("/reservations", json=body, headers=_auth(_token()))
+
+    assert resp.status_code == 422
+    assert [item["loc"] for item in resp.json()["detail"]] == [["body", "topology_revision"]]
+
+
 # The routes whose answer is a v1 reservation view, or a list of them.
 _VIEW_ROUTES = [
     ("POST", "/reservations"),

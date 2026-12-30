@@ -10,7 +10,8 @@ can only interleave the two saves one after the other: SQLite never holds a row 
 for a second session to wait on. This file holds the first save's transaction open
 after its UPDATE, starts the second save from an independent session, proves it is
 blocked at the database, then lets the first commit and checks the second is refused
-with nothing written.
+with nothing written. The last test holds a version restore the same way, after the
+statement that reads the row again under its lock.
 
 Env contract identical to the sibling cabling live-PG files:
     HERD_TEST_PG_DSN        SQLAlchemy asyncpg DSN of the database to use. Unset or
@@ -29,11 +30,19 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 from app.models.topology import Topology, TopologyVersion
-from app.services.version_service import TopologySaveRefused, commit_topology_save
+from app.routes import versions
+from app.schemas.topology import TopologyRestoreRequest
+from app.services.version_service import (
+    TopologySaveRefused,
+    commit_topology_save,
+    commit_with_new_version,
+    read_stored_topology,
+)
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -256,3 +265,58 @@ async def test_a_rename_naming_no_revision_waits_then_is_written_after_the_save(
     finally:
         release_a.set()
         await db_a.close()
+
+
+@pytest.mark.asyncio
+async def test_a_save_beside_a_restore_waits_and_the_newest_version_stays_the_stored_canvas(
+    session_factory, owned_topology
+):
+    """A restore of the canvas it reads as stored has taken the row's lock and not written yet.
+    A save of another canvas, from another session, waits for it (TOPO-VAL-16). Without the
+    lock the save lands in between, the restore finds nothing to change on the row it read,
+    and its version, the newest, holds another canvas than the topology."""
+    topology_id = await owned_topology(CANVAS_A)
+    async with session_factory() as s:
+        first = _snapshot(topology_id, CANVAS_A)
+        first.version_number = 1
+        s.add(first)
+        await s.commit()
+    saves: list[asyncio.Task] = []
+
+    async def save_b():
+        async with session_factory() as db:
+            await commit_topology_save(
+                db,
+                topology_id,
+                {"canvas_data": CANVAS_B},
+                expected_revision=0,
+                snapshot=_snapshot(topology_id, CANVAS_B),
+            )
+
+    async def a_save_is_sent_first(db, topology, snapshot):
+        saves.append(asyncio.create_task(save_b()))
+        await asyncio.wait(saves, timeout=0.5)
+        assert not saves[0].done(), "the save should wait on the restore's row lock"
+        await commit_with_new_version(db, topology, snapshot)
+
+    async with session_factory() as db:
+        owner = (await db.get(Topology, topology_id)).created_by
+        await db.rollback()
+        with patch.object(versions, "commit_with_new_version", a_save_is_sent_first):
+            restored = await versions.restore_version(
+                topology_id,
+                first.id,
+                TopologyRestoreRequest(),
+                SimpleNamespace(headers={}),
+                {"sub": str(owner), "username": "live"},
+                db,
+            )
+        assert restored.canvas_data == CANVAS_A
+    # The restore wrote who restored, so it moved the revision the save names.
+    with pytest.raises(TopologySaveRefused):
+        await asyncio.wait_for(saves[0], timeout=5.0)
+    assert await _stored(session_factory, topology_id) == (1, CANVAS_A, 2)
+    async with session_factory() as s:
+        judged = await read_stored_topology(s, topology_id)
+        newest = await s.get(TopologyVersion, judged.version_id)
+    assert (newest.version_number, newest.canvas_data) == (2, judged.canvas_data)

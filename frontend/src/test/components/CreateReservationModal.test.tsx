@@ -1357,12 +1357,17 @@ describe("CreateReservationModal availability (issue #1939)", () => {
 });
 
 describe("CreateReservationModal beforeCreate: the caller's check before a booking is sent (issue #2343)", () => {
-  function openWithCheck(beforeCreate: () => Promise<boolean>) {
-    const sent: unknown[] = [];
+  function openWithCheck(
+    beforeCreate: (isAwaited: () => boolean) => Promise<number | null>,
+    // What the server answers each booking with; the last answer stands for the rest.
+    ...answers: { status: number; body: object }[]
+  ) {
+    const sent: Record<string, unknown>[] = [];
     server.use(
       http.post("/api/reservations/", async ({ request }) => {
-        sent.push(await request.json());
-        return HttpResponse.json({ id: "r-1" });
+        sent.push((await request.json()) as Record<string, unknown>);
+        const answer = answers[Math.min(sent.length, answers.length) - 1];
+        return HttpResponse.json(answer?.body ?? { id: "r-1" }, { status: answer?.status ?? 201 });
       }),
     );
     const onClose = vi.fn();
@@ -1373,8 +1378,8 @@ describe("CreateReservationModal beforeCreate: the caller's check before a booki
   }
 
   it("waits for it, asks once for two presses, and then books once", async () => {
-    let answer!: (go: boolean) => void;
-    const check = vi.fn(() => new Promise<boolean>((resolve) => (answer = resolve)));
+    let answer!: (revision: number | null) => void;
+    const check = vi.fn(() => new Promise<number | null>((resolve) => (answer = resolve)));
     const { sent, onClose, create } = openWithCheck(check);
     act(() => {
       create.click();
@@ -1385,13 +1390,14 @@ describe("CreateReservationModal beforeCreate: the caller's check before a booki
     expect(create).toHaveAttribute("aria-busy", "true");
     expect(create).toHaveTextContent("Creating...");
     expect(sent).toEqual([]);
-    await act(async () => answer(true));
+    await act(async () => answer(5));
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ topology_revision: 5 });
   });
 
-  it("books nothing when it answers false, and may be pressed again", async () => {
-    const check = vi.fn().mockResolvedValue(false);
+  it("books nothing when it answers null, and may be pressed again", async () => {
+    const check = vi.fn().mockResolvedValue(null);
     const { sent, onClose, create } = openWithCheck(check);
     fireEvent.click(create);
     await waitFor(() => expect(create).toBeEnabled());
@@ -1402,13 +1408,136 @@ describe("CreateReservationModal beforeCreate: the caller's check before a booki
     expect(onClose).not.toHaveBeenCalled();
   });
 
+  it("says that it failed, books nothing, and may be pressed again", async () => {
+    const check = vi.fn().mockRejectedValueOnce(new Error("no answer")).mockResolvedValue(5);
+    const { sent, onClose, create } = openWithCheck(check);
+    fireEvent.click(create);
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Failed to create reservation"));
+    await waitFor(() => expect(create).toBeEnabled());
+    expect(sent).toEqual([]);
+    fireEvent.click(create);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(sent).toHaveLength(1);
+  });
+
   it("books nothing when the dialog is gone before it answers", async () => {
-    let answer!: (go: boolean) => void;
-    const { sent, view, create } = openWithCheck(() => new Promise<boolean>((resolve) => (answer = resolve)));
+    let answer!: (revision: number | null) => void;
+    const { sent, view, create } = openWithCheck(() => new Promise<number | null>((resolve) => (answer = resolve)));
     fireEvent.click(create);
     view.unmount();
-    await act(async () => answer(true));
+    await act(async () => answer(5));
     await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
     expect(sent).toEqual([]);
+  });
+
+  // Issue #2427 (TOPO-UI-43): the topology was written between the check and the booking.
+  const CHANGED = {
+    status: 409,
+    body: {
+      detail: {
+        error: "topology_changed",
+        message: "The topology 'Rack 4' was changed after it was read, so nothing was booked",
+        current_revision: 6,
+      },
+    },
+  };
+  const BOOKED = { status: 201, body: { id: "r-1" } };
+
+  it("asks again when the topology was changed since, and books once with the revision it reads then", async () => {
+    const check = vi.fn().mockResolvedValueOnce(5).mockResolvedValueOnce(6);
+    const { sent, onClose, create } = openWithCheck(check, CHANGED, BOOKED);
+    fireEvent.click(create);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(sent.map((body) => body.topology_revision)).toEqual([5, 6]);
+    expect({ ...sent[1], topology_revision: 5 }).toEqual(sent[0]);
+    expect(toastError).not.toHaveBeenCalled();
+    expect(toastSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it("names revision 0, of a topology nobody has saved", async () => {
+    const { sent, onClose, create } = openWithCheck(vi.fn().mockResolvedValue(0));
+    fireEvent.click(create);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(sent.map((body) => body.topology_revision)).toEqual([0]);
+  });
+
+  it("sends no second booking when the check then answers null", async () => {
+    const check = vi.fn().mockResolvedValueOnce(5).mockResolvedValueOnce(null);
+    const { sent, onClose, create } = openWithCheck(check, CHANGED);
+    fireEvent.click(create);
+    await waitFor(() => expect(check).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(create).toBeEnabled());
+    expect(sent).toHaveLength(1);
+    expect(onClose).not.toHaveBeenCalled();
+    // The caller has said why.
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("books by itself a second time and never a third, and may be pressed again", async () => {
+    const check = vi.fn().mockResolvedValueOnce(5).mockResolvedValueOnce(6).mockResolvedValue(7);
+    const { sent, onClose, create } = openWithCheck(check, CHANGED, CHANGED, BOOKED);
+    fireEvent.click(create);
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    expect(toastError).toHaveBeenCalledWith(CHANGED.body.detail.message);
+    await waitFor(() => expect(create).toBeEnabled());
+    expect(sent).toHaveLength(2);
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.click(create);
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(sent.map((body) => body.topology_revision)).toEqual([5, 6, 7]);
+  });
+
+  it.each([
+    ["a time conflict", "Time conflict", { status: 409, body: { detail: "Time conflict" } }],
+    [
+      "a topology that is gone",
+      "It was deleted",
+      { status: 409, body: { detail: { error: "topology_gone", message: "It was deleted", current_revision: null } } },
+    ],
+    [
+      "cabling not answering",
+      "Cabling validation returned 500",
+      { status: 503, body: { detail: "Cabling validation returned 500" } },
+    ],
+  ])("a booking refused for %s is said and not sent again", async (_why, said, answer) => {
+    const check = vi.fn().mockResolvedValue(5);
+    const { sent, onClose, create } = openWithCheck(check, answer);
+    fireEvent.click(create);
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    expect(toastError).toHaveBeenCalledWith(said);
+    await waitFor(() => expect(create).toBeEnabled());
+    expect([sent.length, check.mock.calls.length]).toEqual([1, 1]);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("asks and books nothing more when the dialog is gone before the first booking is refused", async () => {
+    const check = vi.fn().mockResolvedValue(5);
+    const { sent, view, create } = openWithCheck(check, CHANGED, BOOKED);
+    let refuse!: () => void;
+    const held = new Promise<void>((resolve) => (refuse = resolve));
+    server.use(
+      http.post("/api/reservations/", async ({ request }) => {
+        sent.push((await request.json()) as Record<string, unknown>);
+        await held;
+        return HttpResponse.json(CHANGED.body, { status: 409 });
+      }),
+    );
+    fireEvent.click(create);
+    await waitFor(() => expect(sent).toHaveLength(1));
+    view.unmount();
+    await act(async () => refuse());
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect([sent.length, check.mock.calls.length]).toEqual([1, 1]);
+  });
+
+  it("names no revision for a caller that has no check", async () => {
+    const { sent, view } = openWithCheck(vi.fn());
+    view.unmount();
+    renderWithProviders(<CreateReservationModal open deviceIds={DEVICE_IDS} prefillWindow onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).not.toHaveProperty("topology_revision");
   });
 });

@@ -6,6 +6,9 @@ holds (issue #2343; TOPO-UI-9).
   through the API, hold the same devices.
 - The topology saved elsewhere while the form is open: Create books nothing and asks, and
   the save it offers is then refused with the Topology changed dialog.
+- The topology written after Create read it, while the booking is on its way (issue #2427;
+  TOPO-UI-43): another canvas books nothing and the editor asks; a rename is booked on the
+  page's second try, once.
 - A person who may not save the topology is offered a clone instead of a save. The clone
   holds the canvas on screen, and the topology keeps its own.
 
@@ -154,6 +157,91 @@ def test_a_topology_saved_elsewhere_while_the_form_is_open_is_not_booked(pw_page
         timeout=WAIT_MS
     )
     assert bookings == []
+
+
+def _write_under_the_first_booking(page, write) -> list[dict]:
+    """Holds the page's first booking, runs `write`, and lets it go; every booking the page
+    sends is in the list returned, in order. The write is over before the server sees the
+    booking, whatever the two take."""
+    bodies: list[dict] = []
+
+    def pass_on(route):
+        if _is_booking(route.request):
+            bodies.append(route.request.post_data_json)
+            if len(bodies) == 1:
+                write()
+        route.continue_()
+
+    page.route(lambda url: "/api/reservations" in url, pass_on)
+    return bodies
+
+
+@pytest.fixture
+def open_form(pw_page, lab, cleanup):
+    """A topology of two devices, the reservation form open on it, and the topology's path."""
+    canvas = {
+        "nodes": [device_node("n-a", lab.a, 0, 0), device_node("n-b", lab.b, 400, 0)],
+        "edges": [],
+    }
+    topology_id = cleanup.topology(lab.name("topo"), canvas)
+    pw_page.goto(f"{HOST_BASE_URL}/topology/{topology_id}")
+    wait_canvas_ready(pw_page)
+    pw_page.get_by_role("button", name="Reserve Topology (2 devices)", exact=True).click()
+    form = _dialog(pw_page, "Create Reservation")
+    expect(form).to_be_visible(timeout=WAIT_MS)
+    start, end = pw_page.evaluate(NOW_AND_LATER_JS)
+    form.locator("#res-start").fill(start)
+    form.locator("#res-end").fill(end)
+    return form, f"/cabling/topologies/{topology_id}"
+
+
+def _live_reservations_of(lab, topology_path: str) -> list[str]:
+    """Live reservations of the first device that refer to the topology."""
+    rows = lab.api.call("GET", f"/reservations/?device_id={lab.a.id}&limit=100").json()["items"]
+    return [r["id"] for r in rows if topology_path.endswith(str(r["topology_id"]))]
+
+
+def test_a_topology_saved_while_the_booking_is_on_its_way_is_not_booked(pw_page, lab, open_form):
+    form, path = open_form
+    read = lab.api.call("GET", path).json()["revision"]
+    one_device = {"nodes": [device_node("n-a", lab.a, 0, 0)], "edges": []}
+    bodies = _write_under_the_first_booking(
+        pw_page,
+        lambda: lab.api.call(
+            "PUT", path, json={"canvas_data": one_device, "expected_revision": read}
+        ),
+    )
+    with pw_page.expect_response(lambda r: _is_booking(r.request), timeout=WAIT_MS) as refused:
+        form.get_by_role("button", name="Create", exact=True).click()
+    assert refused.value.status == 409, refused.value.text()
+    assert refused.value.json()["detail"]["error"] == "topology_changed"
+
+    expect(_dialog(pw_page, QUESTION)).to_be_visible(timeout=WAIT_MS)
+    expect(form).to_have_count(0)
+    assert [body["topology_revision"] for body in bodies] == [read]
+    assert _live_reservations_of(lab, path) == []
+
+
+def test_a_topology_renamed_while_the_booking_is_on_its_way_is_booked_once(
+    pw_page, lab, cleanup, open_form
+):
+    form, path = open_form
+    read = lab.api.call("GET", path).json()["revision"]
+    renamed = {"name": lab.name("renamed"), "expected_revision": read}
+    bodies = _write_under_the_first_booking(
+        pw_page, lambda: lab.api.call("PUT", path, json=renamed)
+    )
+    with pw_page.expect_response(
+        lambda r: _is_booking(r.request) and r.status == 201, timeout=WAIT_MS
+    ) as created:
+        form.get_by_role("button", name="Create", exact=True).click()
+    reservation_id = created.value.json()["id"]
+    cleanup.reservation_ids.append(reservation_id)
+
+    expect(form).to_have_count(0, timeout=WAIT_MS)
+    expect(_dialog(pw_page, QUESTION)).to_have_count(0)
+    assert [body["topology_revision"] for body in bodies] == [read, read + 1]
+    assert _live_reservations_of(lab, path) == [reservation_id]
 
 
 def _register_user() -> tuple[str, str]:

@@ -26,6 +26,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 _SERVICE = Path(__file__).resolve().parents[2] / "cabling"
 _START_SECONDS = 60
+# What signs a token that cabling takes from a person, for a suite that calls its routes.
+CABLING_SECRET_KEY = "cabling-beside-reservations-in-a-live-suite"
 
 
 def _free_port() -> int:
@@ -51,7 +53,7 @@ class CablingProcess:
             "DATABASE_URL": self._dsn,
             "DB_SCHEMA": self.schema_name,
             "INTERNAL_API_TOKEN": settings.internal_api_token,
-            "AUTH_SECRET_KEY": "cabling-beside-reservations-in-a-live-suite",
+            "SECRET_KEY": CABLING_SECRET_KEY,
             # Nothing listens there: no test here asks cabling for what inventory knows.
             "INVENTORY_SERVICE_URL": "http://127.0.0.1:9",
         }

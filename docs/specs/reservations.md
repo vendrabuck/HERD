@@ -338,7 +338,7 @@ as confirmed under its lock (RES-PATCH-15).
 
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
-| POST | `/` | any signed-in user; a non-admin only on devices and dynamic templates visible to them | 201 | RES-CREATE-1 to RES-CREATE-20, RES-CREATE-24, RES-CONFLICT-1 to RES-CONFLICT-5, RES-TOPO-1 to RES-TOPO-6, RES-DYN-1 to RES-DYN-4, RES-DYN-10, RES-PURPOSE-1, RES-PURPOSE-17 |
+| POST | `/` | any signed-in user; a non-admin only on devices and dynamic templates visible to them | 201 | RES-CREATE-1 to RES-CREATE-20, RES-CREATE-24, RES-CONFLICT-1 to RES-CONFLICT-5, RES-TOPO-1 to RES-TOPO-9, RES-DYN-1 to RES-DYN-4, RES-DYN-10, RES-PURPOSE-1, RES-PURPOSE-17 |
 | GET | `/` | any signed-in user (own rows); admin with `all=true` (every row) | 200 | RES-LIST-1 to RES-LIST-9, RES-LIST-16, RES-PURPOSE-17, RES-ACTIVITY-11 |
 | GET | `/calendar` | any signed-in user | 200 | RES-CAL-1 to RES-CAL-4, RES-VIEW-10, RES-VIEW-11, RES-PURPOSE-17 |
 | POST | `/availability` | any signed-in user; a non-admin only on devices visible to them | 200 | RES-AVAIL-1 to RES-AVAIL-7 |
@@ -909,8 +909,9 @@ on the canvas must be part of the booking, and any routing intent must be valid.
   carrying cabling's raw `invalid_routes`. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`TopologyRoutingIntentInvalid`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_create_reservation_blocked_by_invalid_routing_intent`)
-- **RES-TOPO-5.** A cabling 404 (topology gone) is treated as "nothing to validate" and
-  the booking proceeds with that `topology_id`. When it activates, cabling creates the
+- **RES-TOPO-5.** For a booking that names no revision (RES-TOPO-7), a cabling 404
+  (topology gone) is treated as "nothing to validate" and the booking proceeds with that
+  `topology_id`. When it activates, cabling creates the
   fork with an empty (null) canvas, so nothing is wired from the missing topology. By
   decision (the comment at the 404 branch of `_validate_topology_connectivity`); see
   section 13. \
@@ -925,6 +926,50 @@ on the canvas must be part of the booking, and any routing intent must be valid.
   #1577). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_validate_topology_connectivity`, `_usable_validation_answer`) \
   Pinned by: `services/reservations/tests/test_reservations.py` (`test_create_reservation_cabling_unreachable_is_503`); `services/reservations/tests/test_coverage_gaps.py` (`test_validate_topology_connectivity_503_from_cabling_raises_runtime`); `services/reservations/tests/test_upstream_answer_unusable.py` (`test_create_with_a_topology_answers_503_for_a_validation_it_cannot_use`, `test_create_with_a_topology_books_with_a_usable_validation`)
+- **RES-TOPO-7.** A create may name `topology_revision`, the revision of the topology its
+  caller saw (TOPO-EDIT-7), beside `topology_id`. It is then booked only when the revision
+  cabling's validate answer says it judged is that one. Cabling reads that revision, the
+  canvas, and the version that holds it by one statement (TOPO-VAL-16), and the one answer
+  is the only read of the topology a create makes, so what is judged is what the caller saw.
+  Any other revision, a lower one included, is 409 `{"error": "topology_changed",
+  "message": "The topology '<name>' was changed after it was read, so nothing was booked;
+  read it again and book what it holds now", "current_revision": <the stored revision>}`. A
+  topology that is gone, by cabling's own 404 `Topology not found`, is 409 `{"error":
+  "topology_gone", "message": "The topology was deleted after it was read, so nothing was
+  booked", "current_revision": null}`; any other 404 is the 503 of RES-TOPO-6. Both come
+  before RES-TOPO-2 to RES-TOPO-4: what a changed canvas holds is nothing the caller saw.
+  Nothing is written. Every write of a topology moves its revision, a rename included
+  (TOPO-EDIT-8), so a booking can be refused that would have been the same; the editor books
+  again by itself then (TOPO-UI-43). `topology_revision` is a whole number from 0 to
+  2147483647, and needs a `topology_id` (422 otherwise); null is the field left out, and
+  without it nothing here applies. By decision (issue #2427). \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_validate_topology_connectivity`, `_version_at_the_revision_seen`, `TopologyNotAsSeen`); `services/reservations/app/schemas/reservation.py` (`ReservationCreate`); `services/reservations/app/routers/reservations.py` (`create_new_reservation`) \
+  Pinned by: `services/reservations/tests/test_booked_revision.py` (`test_a_topology_still_at_the_revision_named_is_booked`, `test_any_other_revision_is_refused_with_the_stored_one`, `test_a_changed_topology_is_said_to_be_changed_whatever_its_canvas_holds`, `test_a_topology_that_is_gone_is_refused_only_when_a_revision_was_named`, `test_a_404_that_is_not_cablings_own_does_not_say_the_topology_is_gone`, `test_a_booking_that_names_no_revision_is_judged_by_the_canvas_alone`, `test_a_revision_that_can_be_no_topologys_is_a_422`); `services/reservations/tests/test_booked_revision_live_pg.py` (`test_a_save_that_landed_first_refuses_the_booking`, `test_a_topology_deleted_first_refuses_the_booking`)
+- **RES-TOPO-8.** When a revision is named and cabling's usable answer says none, or says a
+  `revision` that is not a whole number or a `version_id` that is neither null nor a UUID,
+  the booking fails closed: 503 `Cabling validation did not say which revision of the
+  topology it judged`, one warning with action `cabling_validation_names_no_revision`, and
+  nothing is written. While services of two releases run side by side, a reservations with
+  this rule and an older cabling refuses so every booking that names a revision and books the
+  others as before; an older reservations ignores both the field a caller names and the
+  fields cabling adds, and books as it did, so the revision protects nothing until
+  reservations is upgraded. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_version_at_the_revision_seen`, `CABLING_JUDGED_NO_REVISION`) \
+  Pinned by: `services/reservations/tests/test_booked_revision.py` (`test_an_answer_that_names_no_revision_books_only_a_caller_that_names_none`, `test_a_cabling_that_does_not_judge_books_nothing`); `services/cabling/tests/test_validate_says_what_it_judged.py` (`test_the_answer_only_adds_to_what_an_older_reservations_reads`)
+- **RES-TOPO-9.** A booking that names a revision and starts at once has its fork made from
+  the version that was judged: create sends that version's id as `parent_version_id`
+  (TOPO-FORK-2), so a save between the judgment and the fork changes nothing the reservation
+  holds. The limit: a fork made at any other moment is made from the topology as it is
+  stored then, so a write after the judgment, by the topology's owner or an admin (the edit
+  lock stops anyone else, TOPO-EDIT-4), is in the reservation's drawing. That is the fork of
+  a booking that starts later or waits for dynamic instances, one the sweep or a first read
+  makes because the create's own tries failed or had not come yet (RES-FORK-2), and one of a
+  topology that has no version. A topology deleted after the judgment and before the
+  reservation is stored, which no guard refuses since nothing refers to it yet, leaves an
+  empty drawing. What puts it right: before the start, another save of the topology; after
+  it, a live edit of the reservation's drawing. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_make_fork_of_started_booking`, `_create_reservation_fork`) \
+  Pinned by: `services/reservations/tests/test_booked_revision.py` (`test_a_booking_that_starts_now_makes_its_fork_from_the_version_judged`, `test_a_scheduled_booking_makes_no_fork_yet`); `services/reservations/tests/test_booked_revision_live_pg.py` (`test_a_save_between_the_judgment_and_the_fork`, `test_a_save_and_a_booking_at_the_same_moment`)
 
 **Out of scope.** What makes an edge or a route valid is cabling's rule (`topology.md`).
 
@@ -3555,6 +3600,8 @@ sweep, and event delivery never return an error to a caller.
 | 404 | `Reservation not found` | an internal status lookup or provision result for an unknown id | RES-INTERNAL-2, RES-DYN-6 |
 | 404 | `Reservation not found` | `POST /availability` with an `exclude_reservation_id` the caller may not name (not their own, for a non-admin) or that no reservation has | RES-AVAIL-6 |
 | 404 | `Fork not found` | reading the fork of a non-`ACTIVE` reservation that has none | RES-FORK-5 |
+| 409 | `{"error": "topology_changed", "message": "...", "current_revision": <n>}` | create names a revision the topology is not at | RES-TOPO-7 |
+| 409 | `{"error": "topology_gone", "message": "...", "current_revision": null}` | create names a revision of a topology that is gone | RES-TOPO-7 |
 | 409 | `Time conflict: devices [<ids>] already reserved in the requested window`, with `conflicts` beside it | create overlaps another live booking of an exclusive device | RES-CONFLICT-1, RES-CONFLICT-6 |
 | 409 | `Time conflict: devices [<ids>] already reserved in the extended window`, with `conflicts` beside it | PATCH extension overlaps another live booking | RES-PATCH-4, RES-CONFLICT-6 |
 | 409 | `Time conflict: devices [<ids>] already reserved in the requested window`, with `conflicts` beside it | PATCH-add overlaps another live booking (create's wording) | RES-PATCH-9, RES-CONFLICT-6 |
@@ -3603,6 +3650,7 @@ sweep, and event delivery never return an error to a caller.
 | 503 | `Failed to reserve devices in inventory after retries` | the create-path inventory flip exhausted its attempts | RES-CREATE-15, RES-UPSTREAM-1 |
 | 503 | `Cabling validation returned <status>` or `Failed to contact cabling service: <class>` | topology validation failed on create or PATCH, or fork validation on PATCH | RES-TOPO-6, RES-PATCH-8, RES-UPSTREAM-1 |
 | 503 | `Cabling validation returned an answer that could not be read` | cabling answered topology validation on create or PATCH, or fork validation on PATCH, with a 200 whose body does not parse or is not the declared shape | RES-TOPO-6, RES-PATCH-8 |
+| 503 | `Cabling validation did not say which revision of the topology it judged` | create names a revision, and cabling's answer names none it judged | RES-TOPO-8 |
 | 503 | `Cabling device set returned <status>` or `Failed to contact cabling service: <class>` | a PATCH that changes the devices of an `ACTIVE` reservation, when cabling answers its number with anything but 204, cannot be reached, or does not answer within 5 seconds; nothing is changed | RES-FORK-27, RES-UPSTREAM-1 |
 | 503 | `{"error": "fork_device_set_changed", "message": "The reservation's devices kept changing, so nothing was stored. Try again."}` | a fork save that three edits of the reservation's devices in a row outran | RES-FORK-28 |
 | 503 | `{"error": "purpose_classification_disabled"}` | Classify now with the feature off | RES-PURPOSE-13 |
@@ -3642,7 +3690,7 @@ the row's other failures unless the row says otherwise.
 | Out | inventory | `GET /devices/{id}/internal` (internal token) | exclusivity on release and scheduled activation; the type of a kept device the caller's batch left out, on a PATCH that adds devices | Fail toward exclusive: an unreadable device, a 200 that cannot be read included, is treated as exclusive, and its release is left to the next try (RES-HOLD-13); a 404 settles its release (RES-HOLD-5). For a kept device's type: 503 and nothing changed, and a 404 leaves it out (RES-PATCH-6) |
 | Out | inventory | `POST /internal/devices/batch` (internal token), every device a live reservation has, 500 a call, once a tick | the held devices shown `AVAILABLE` (RES-HOLD-15) | Nothing is stored for the ones not read, one WARNING, and the next tick reads them; no answer at all ends the tick's status step |
 | Out | inventory | `POST /devices/status/batch` (internal token), one call for every device of a transition that gets the same status (RES-HOLD-10) | set `RESERVED` or `AVAILABLE`, each from the other alone (`only_from`, INV-STATUS-14) and with a number (`write_number`, INV-STATUS-15, RES-HOLD-14) | Create path: three attempts then `FAILED`, the whole batch released, and 503 (RES-CREATE-15, RES-HOLD-11). Scheduled activation: three attempts then back to `PENDING`, the whole batch released. Releases: one attempt, logged, the change stands, and the sweep repeats it, one device a call (RES-HOLD-7, RES-HOLD-13); a 404 naming gone devices drops them and sends the rest (RES-HOLD-6). A PATCH's hold: after the commit, three attempts, logged, edit stands (RES-PATCH-10) |
-| Out | cabling | `POST /topologies/{id}/validate/internal` (internal token) | topology connectivity, membership, routing intent | 404: treated as nothing to validate (RES-TOPO-5). Other error, transport, or a 200 that cannot be read: fail closed, 503 (RES-TOPO-6) |
+| Out | cabling | `POST /topologies/{id}/validate/internal` (internal token) | topology connectivity, membership, routing intent | 404: treated as nothing to validate (RES-TOPO-5), or 409 when the booking names a revision (RES-TOPO-7). Other error, transport, a 200 that cannot be read, or one that names no revision when the booking does: fail closed, 503 (RES-TOPO-6, RES-TOPO-8) |
 | Out | cabling | `POST /internal/forks/{id}/validate` (internal token) | whether an `ACTIVE` reservation has a fork, and the fork's lines for its new device set, on a device-set PATCH | 404: no fork, the topology is asked instead. Other error, transport, or a 200 that cannot be read: fail closed, 503 and nothing changed (RES-PATCH-8) |
 | Out | cabling | `POST /internal/forks` (internal token) | fork create at activation, by the sweep, or lazily on read | Activation: three attempts; sweep: one try cancelled after 10 seconds, at most 5 reservations a tick in rotation (RES-FORK-14); both logged, reservation stays `ACTIVE`; a 409 or 422 is not retried within the call and is stored on the reservation, and its owner is told once (RES-FORK-23), and told once again when a later create succeeds (RES-FORK-25); a port claim is asked again by the sweep at its turn, every other 409 or 422 is final, whatever its body; a 2xx that cannot be read is one logged failure, not retried (RES-FORK-2, RES-FORK-21). Lazy read: a 409 or 422 stored the same way, 503 to the caller |
 | Out | cabling | `GET`, `PUT`, `POST` on `/internal/forks/{id}/...` (internal token) | the forwarded fork routes | 4xx relayed with its JSON detail, else `Cabling request failed`; 5xx and transport 503; a 2xx that does not parse or nests past 65 levels 503, any other 2xx relayed (RES-FORK-10) |
@@ -3768,8 +3816,8 @@ than an integration test's bound.
   unavailable device, unreachable edges, canvas device not booked). ROLES.md records the
   split for the canvas membership refusal (section "Reservation Topology Fork"); the
   router maps every other PATCH refusal of that kind the same way.
-- A cabling 404 during topology validation is treated as nothing to validate
-  (RES-TOPO-5), recorded at the 404 branch of `_validate_topology_connectivity`. The
+- A cabling 404 during topology validation is treated as nothing to validate when the
+  booking names no revision (RES-TOPO-5), recorded at the 404 branch of `_validate_topology_connectivity`. The
   topology delete guard of issue #977 bounds it: a topology a `PENDING`,
   `PENDING_PROVISION`, or `ACTIVE` reservation references cannot be deleted, so the 404
   arises only for a topology deleted before the booking is submitted, and that booking's
