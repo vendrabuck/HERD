@@ -96,7 +96,7 @@ class Inventory:
         self.calls: list[tuple[list[str], str]] = []
         self.on_reserved = on_reserved
 
-    async def __call__(self, ids, status, **_):
+    async def __call__(self, ids, status, number):
         self.calls.append(([str(i) for i in ids], status))
         if status == "RESERVED" and self.on_reserved is not None:
             await self.on_reserved()
@@ -124,15 +124,13 @@ async def test_scheduled_activation_loses_to_cancel_during_flip(fork):
         await _set_status(rid, ReservationStatus.CANCELLED)
 
     inv = Inventory(on_reserved=cancel_now)
-    with (
-        patch(f"{EXP}._update_device_statuses", new=inv),
-        patch(f"{SVC}._update_device_statuses", new=inv),
-    ):
+    with patch(f"{SVC}._update_device_statuses", new=inv):
         assert await _activate_pending_reservation(rid) is False
     assert await _status(rid) == ReservationStatus.CANCELLED
     assert await _subjects() == []
     fork.assert_not_called()
-    assert inv.calls == [([str(DEV)], "RESERVED"), ([str(DEV)], "AVAILABLE")]
+    # The winner owes the device its status, with a newer number than this write's.
+    assert inv.calls == [([str(DEV)], "RESERVED")]
 
 
 async def test_scheduled_activation_win_still_activates(fork):
@@ -140,7 +138,7 @@ async def test_scheduled_activation_win_still_activates(fork):
         ReservationStatus.PENDING_PROVISION, NOW - timedelta(minutes=1), NOW + timedelta(hours=1)
     )
     inv = Inventory()
-    with patch(f"{EXP}._update_device_statuses", new=inv):
+    with patch(f"{SVC}._update_device_statuses", new=inv):
         assert await _activate_pending_reservation(rid) is True
     assert await _status(rid) == ReservationStatus.ACTIVE
     assert await _subjects() == ["herd.reservations.created"]
@@ -159,7 +157,7 @@ async def test_auto_complete_loses_to_a_concurrent_release_is_a_noop(fork):
 
     inv = Inventory()
     with (
-        patch(f"{EXP}._update_device_statuses", new=inv),
+        patch(f"{SVC}._update_device_statuses", new=inv),
         patch(f"{EXP}._claim_status_transition", new=racing),
     ):
         await _run_expiration_cycle()

@@ -1,7 +1,7 @@
 import logging
 import uuid
 from decimal import Decimal
-from typing import Any
+from typing import Any, NamedTuple
 
 from fastapi import HTTPException
 from herd_common.connection_types import DUT_CONNECTION_TYPES
@@ -595,47 +595,87 @@ async def set_device_status(
     return await read_committed(db, Device, device_id)
 
 
+class StatusBatchResult(NamedTuple):
+    """What `set_device_statuses` did. When `missing`, the ids no device row has in request
+    order, is not empty, nothing was written and the rest is empty. `at_status` are the ids
+    now at the status asked for. `newer_number` is the newest number a listed device had
+    that is above the write's own, None when there is none."""
+
+    missing: list[uuid.UUID]
+    at_status: list[uuid.UUID]
+    newer_number: int | None
+
+
 async def set_device_statuses(
     db: AsyncSession,
     device_ids: list[uuid.UUID],
     status: DeviceStatus,
     only_from: DeviceStatus | None = None,
-) -> tuple[list[uuid.UUID], list[uuid.UUID]]:
+    write_number: int | None = None,
+) -> StatusBatchResult:
     """Set every device in `device_ids` to `status` in one transaction, all or nothing
     (issue #1351, INV-STATUS-10). With `only_from`, a device at any other status keeps it,
     judged under the row lock, so no other write comes between (INV-STATUS-14).
 
-    Returns the ids no device row has, in request order, and the ids now at `status`. When
-    the first list is not empty nothing was written and the second is empty.
+    With `write_number`, a device whose `status_write_number` is above it is left as it is:
+    a newer write came first, and this one is late (issue #2533, INV-STATUS-15). Every other
+    device takes the number, one whose status does not change too, so that no older write
+    changes it after this one was answered.
 
-    Two statements whatever the batch size: one SELECT of the listed rows FOR UPDATE,
-    in id order, so a concurrent delete or status write of one of them waits for this
-    transaction and two overlapping batches lock their common rows in the same order;
-    then one UPDATE of the rows whose status differs. A row already at `status` is not
-    written, so its `updated_at` stays as it was. An error in either statement or in
-    the commit leaves the transaction uncommitted, and closing the session rolls it
-    back, so no row is changed.
+    One SELECT of the listed rows FOR UPDATE, in id order, whatever the batch size, so a
+    concurrent delete or status write of one of them waits for this transaction and two
+    overlapping batches lock their common rows in the same order; then one UPDATE of the
+    rows whose status differs, and one of those that take the number alone. `updated_at`
+    changes with the status only. An error in any statement or in the commit leaves the
+    transaction uncommitted, and closing the session rolls it back, so no row is changed.
     """
     rows = (
         await db.execute(
-            select(Device.id, Device.status)
+            select(Device.id, Device.status, Device.status_write_number)
             .where(Device.id.in_(device_ids))
             .order_by(Device.id)
             .with_for_update()
         )
     ).all()
-    current = {row.id: row.status for row in rows}
-    missing = [d for d in device_ids if d not in current]
+    found = {row.id for row in rows}
+    missing = [d for d in device_ids if d not in found]
     if missing:
         await db.rollback()
-        return missing, []
-    changing = [d for d, was in current.items() if was != status and only_from in (None, was)]
-    if changing:
+        return StatusBatchResult(missing, [], None)
+    late = [row for row in rows if write_number and row.status_write_number > write_number]
+    taking = [row for row in rows if row not in late]
+    changing = [r.id for r in taking if r.status != status and only_from in (None, r.status)]
+    await _write_statuses(db, changing, status, write_number)
+    if write_number:
+        rest = [row.id for row in taking if row.id not in changing]
+        await _write_number_alone(db, rest, write_number)
+    await db.commit()
+    return StatusBatchResult(
+        [],
+        [row.id for row in rows if row.id in changing or row.status == status],
+        max((row.status_write_number for row in late), default=None),
+    )
+
+
+async def _write_statuses(
+    db: AsyncSession, device_ids: list[uuid.UUID], status: DeviceStatus, number: int | None
+) -> None:
+    if device_ids:
+        numbered = {"status_write_number": number} if number else {}
         await db.execute(
             update(Device)
-            .where(Device.id.in_(changing))
-            .values(status=status)
+            .where(Device.id.in_(device_ids))
+            .values(status=status, **numbered)
             .execution_options(synchronize_session=False)
         )
-    await db.commit()
-    return [], [d for d, was in current.items() if d in changing or was == status]
+
+
+async def _write_number_alone(db: AsyncSession, device_ids: list[uuid.UUID], number: int) -> None:
+    """`updated_at` stays as it was: nothing a reader sees of the device has changed."""
+    if device_ids:
+        await db.execute(
+            update(Device)
+            .where(Device.id.in_(device_ids))
+            .values(status_write_number=number, updated_at=Device.updated_at)
+            .execution_options(synchronize_session=False)
+        )

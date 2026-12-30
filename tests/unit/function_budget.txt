@@ -128,10 +128,10 @@ services/reservations/app/services/reservation_service.py::_judge_validation_ans
 
 services/reservations/app/services/reservation_service.py::_record_wiring_refusal 102 12 ca818a36
 
-services/reservations/app/services/reservation_service.py::apply_provision_result 122 17 fde37058
+services/reservations/app/services/reservation_service.py::apply_provision_result 121 17 ef149ce0
 
-services/reservations/app/services/reservation_service.py::create_reservation 144 30 1b4797f2
+services/reservations/app/services/reservation_service.py::create_reservation 138 29 50860aa1
 
-services/reservations/app/services/reservation_service.py::update_reservation 164 42 b96bc0be
+services/reservations/app/services/reservation_service.py::update_reservation 163 41 3031258f
 
-services/reservations/app/tasks/expiration.py::_run_expiration_cycle 113 12 fdd994e8
+services/reservations/app/tasks/expiration.py::_run_expiration_cycle 111 12 8a2c99a4

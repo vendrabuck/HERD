@@ -177,7 +177,7 @@ async def test_expiry_autocomplete_stamps_marker():
     rid = await _insert(ReservationStatus.ACTIVE, end_offset_h=-1)  # already expired
     with (
         patch("app.tasks.expiration._fetch_devices_best_effort", AsyncMock(return_value=[])),
-        patch("app.tasks.expiration._update_device_statuses", AsyncMock()),
+        patch("app.services.reservation_service._update_device_statuses", AsyncMock()),
         patch("app.tasks.expiration._archive_reservation_fork_best_effort", AsyncMock()),
     ):
         await _run_expiration_cycle()
@@ -260,7 +260,7 @@ class _FailedFlip:
     def __init__(self):
         self.calls: list[tuple[list[str], str]] = []
 
-    async def __call__(self, ids, status, *, only_from=None, raise_on_failure=False):
+    async def __call__(self, ids, status, number):
         self.calls.append(([str(i) for i in ids], status))
         if status == "RESERVED":
             raise RuntimeError("inventory down")

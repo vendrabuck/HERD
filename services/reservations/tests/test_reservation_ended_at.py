@@ -305,7 +305,7 @@ def _inventory_seams(*, exclusive: bool, fail_flip: bool):
             for i in ids
         ]
 
-    async def update(ids, status, *, only_from=None, raise_on_failure=False, succeeded=None):
+    async def update(ids, status, number):
         calls.append(([str(i) for i in ids], status))
         if status == "RESERVED" and fail_flip:
             raise RuntimeError("inventory down")
@@ -479,7 +479,7 @@ async def test_site_release_stores_the_request_clock_before_end_time():
 def _sweep_seams():
     return (
         patch(f"{EXP}._fetch_devices_best_effort", AsyncMock(return_value=[])),
-        patch(f"{EXP}._update_device_statuses", AsyncMock()),
+        patch(f"{SVC}._update_device_statuses", AsyncMock()),
         patch(f"{EXP}._archive_reservation_fork_best_effort", AsyncMock()),
         patch(f"{EXP}._release_exclusive_devices_best_effort", AsyncMock()),
         patch(f"{EXP}._create_reservation_fork_best_effort", AsyncMock()),

@@ -737,7 +737,8 @@
       "properties": {
         "device_ids": "array",
         "only_from": "anyOf",
-        "status": "#/components/schemas/DeviceStatus"
+        "status": "#/components/schemas/DeviceStatus",
+        "write_number": "anyOf"
       },
       "required": [
         "device_ids",
@@ -748,11 +749,15 @@
     "DeviceStatusBatchResponse": {
       "properties": {
         "device_ids": "array",
-        "status": "#/components/schemas/DeviceStatus"
+        "newer_number": "anyOf",
+        "status": "#/components/schemas/DeviceStatus",
+        "write_number": "anyOf"
       },
       "required": [
         "device_ids",
-        "status"
+        "newer_number",
+        "status",
+        "write_number"
       ],
       "type": "object"
     },
@@ -931,12 +936,14 @@
     "InternalDeviceBatchEntry": {
       "properties": {
         "connection_type": "anyOf",
+        "exclusive": "boolean",
         "id": "string",
         "name": "string",
         "resolved_poll_interval_seconds": "anyOf",
         "status": "#/components/schemas/DeviceStatus"
       },
       "required": [
+        "exclusive",
         "id",
         "name",
         "resolved_poll_interval_seconds",

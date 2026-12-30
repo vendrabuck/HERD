@@ -113,7 +113,7 @@ class Inventory:
         self.calls: list[tuple[list[str], str]] = []
         self.on_reserved = on_reserved
 
-    async def __call__(self, ids, status, *, only_from=None, raise_on_failure=False):
+    async def __call__(self, ids, status, number):
         self.calls.append(([str(i) for i in ids], status))
         if status == "RESERVED" and self.on_reserved is not None:
             await self.on_reserved()
@@ -204,15 +204,16 @@ async def test_create_loses_to_cancel_during_flip_stays_cancelled(seams):
     assert (await _row(ids["rid"])).status == CANCELLED
     assert await _subjects() == []
     seams.assert_not_called()
-    assert inv.calls == [([str(DEV)], "RESERVED"), ([str(DEV)], "AVAILABLE")]
+    # The winner owes the device its status, with a newer number than this write's.
+    assert inv.calls == [([str(DEV)], "RESERVED")]
 
 
 async def test_create_flip_failure_loses_to_cancel_stays_cancelled(seams):
     ids: dict = {}
 
     class Boom(Inventory):
-        async def __call__(self, ids_, status, **kw):
-            await super().__call__(ids_, status, **kw)
+        async def __call__(self, ids_, status, number):
+            await super().__call__(ids_, status, number)
             if status == "RESERVED":
                 raise RuntimeError("inventory down")
             return list(ids_)
@@ -229,7 +230,7 @@ async def test_create_flip_failure_loses_to_cancel_stays_cancelled(seams):
     assert res.status == CANCELLED
     assert await _subjects() == []
     seams.assert_not_called()
-    assert inv.calls[-1] == ([str(DEV)], "AVAILABLE")
+    assert inv.calls == [([str(DEV)], "RESERVED")]
 
 
 async def test_create_dynamic_loses_to_cancel_stages_no_provision_request(seams):
@@ -247,11 +248,11 @@ async def test_create_dynamic_loses_to_cancel_stages_no_provision_request(seams)
             res = await create_reservation(db, body, USER_ID, "tok")
     assert res.status == CANCELLED
     assert await _subjects() == []
-    assert inv.calls[-1] == ([str(DEV)], "AVAILABLE")
+    assert inv.calls == [([str(DEV)], "RESERVED")]
 
 
-async def test_lost_create_revert_skips_a_device_a_newer_booking_holds(seams):
-    """The revert is holder-aware: the cancel freed the device, a successor took it."""
+async def test_a_lost_create_writes_nothing_to_a_device_a_newer_booking_holds(seams):
+    """The cancel freed the device, a successor took it, and the lost create leaves it."""
     ids: dict = {}
 
     async def cancel_and_rebook():

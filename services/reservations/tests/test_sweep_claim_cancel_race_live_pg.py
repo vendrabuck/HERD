@@ -136,14 +136,13 @@ async def scope(session_factory):
 
 @pytest.fixture
 def inventory():
-    update = AsyncMock(side_effect=lambda ids, status, **_: list(ids))
+    update = AsyncMock(side_effect=lambda ids, status, number: None)
 
     async def exclusive(ids):
         return [{"id": str(i), "exclusive": True} for i in ids]
 
     with (
         patch(f"{SVC}._update_device_statuses", new=update),
-        patch(f"{EXP}._update_device_statuses", new=update),
         patch(f"{SVC}._fetch_devices_best_effort", new=exclusive),
         patch(f"{EXP}._fetch_devices_best_effort", new=exclusive),
         patch(f"{SVC}._archive_reservation_fork_best_effort", new=AsyncMock()),

@@ -121,16 +121,10 @@ class Inventory:
         self.fail = fail
         self.on_reserved = on_reserved
 
-    async def __call__(
-        self, ids, status, *, only_from=None, raise_on_failure=False, succeeded=None
-    ):
+    async def __call__(self, ids, status, number):
         self.calls.append(([str(i) for i in ids], status))
         if self.fail:
-            if raise_on_failure:
-                raise RuntimeError("inventory 503")
-            return []
-        if succeeded is not None:
-            succeeded.update(ids)
+            raise RuntimeError("inventory 503")
         if status == "RESERVED" and self.on_reserved is not None:
             await self.on_reserved()
         return list(ids)
@@ -220,7 +214,7 @@ async def test_active_remove_skips_a_device_another_live_row_holds(seams, caplog
     inv = Inventory()
     with patch(f"{SVC}._update_device_statuses", new=inv), caplog.at_level(logging.INFO):
         await _patch(rid, device_ids=[HELD])
-    assert inv.calls == []
+    assert inv.calls == [([str(OTHER)], "RESERVED")]
     (rec,) = _actions(caplog, "release_skipped_device_held")
     assert rec.device_id == str(OTHER)
 
@@ -378,8 +372,9 @@ async def test_a_corrupt_marker_discard_is_logged_only_when_the_edit_commits(sea
         assert json.loads(await _raw_marker(rid)) == [str(OTHER)]
 
 
-async def test_cancel_committing_after_the_edit_reverts_the_added_hold(seams, caplog):
-    """The cancel released the row's devices before the added one was flipped."""
+async def test_an_edit_takes_nothing_back_from_a_cancel_that_commits_after_it(seams, caplog):
+    """The cancel owes the added device its status too, with a newer number than this write's
+    (RES-HOLD-14)."""
     rid = await _insert(ACTIVE, [HELD])
 
     async def cancel_now():
@@ -388,8 +383,8 @@ async def test_cancel_committing_after_the_edit_reverts_the_added_hold(seams, ca
     inv = Inventory(on_reserved=cancel_now)
     with patch(f"{SVC}._update_device_statuses", new=inv), caplog.at_level(logging.WARNING):
         await _patch(rid, device_ids=[HELD, OTHER])
-    assert inv.calls == [([str(OTHER)], "RESERVED"), ([str(OTHER)], "AVAILABLE")]
-    assert _actions(caplog, "reservation_update_hold_reverted")
+    assert inv.calls == [([str(OTHER)], "RESERVED")]
+    assert _actions(caplog, "reservation_update_hold_failed") == []
 
 
 async def test_patch_route_answers_409_when_the_status_guard_loses(seams):
@@ -534,7 +529,6 @@ async def test_device_added_to_a_pending_row_is_reserved_at_activation(seams):
         return [{"id": str(i), "exclusive": True} for i in ids]
 
     with (
-        patch(f"{EXP}._update_device_statuses", new=inv),
         patch(f"{SVC}._update_device_statuses", new=inv),
         patch(f"{EXP}._fetch_devices_best_effort", new=exclusive),
         patch(f"{EXP}._create_reservation_fork_best_effort", new=AsyncMock()),
