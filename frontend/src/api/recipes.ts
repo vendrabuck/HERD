@@ -1,12 +1,15 @@
 import { useMutation } from "@tanstack/react-query";
 import type { RecipeDraftResponse } from "@/types/ai.types";
+import { MODEL_LIMIT_MS } from "./boundWrites";
 import apiClient from "./client";
 
 async function draftRecipe(req: {
   prompt: string;
   hypervisor_type?: string;
 }): Promise<RecipeDraftResponse> {
-  const resp = await apiClient.post<RecipeDraftResponse>("/ai/recipes/draft", req);
+  const resp = await apiClient.post<RecipeDraftResponse>("/ai/recipes/draft", req, {
+    limitMs: MODEL_LIMIT_MS,
+  });
   return resp.data;
 }
 
@@ -17,6 +20,7 @@ async function refineRecipeDraft(req: {
   const resp = await apiClient.post<RecipeDraftResponse>(
     `/ai/recipes/draft/${req.draft_id}/refine`,
     { feedback: req.feedback },
+    { limitMs: MODEL_LIMIT_MS },
   );
   return resp.data;
 }

@@ -1,13 +1,13 @@
+import { SETTINGS_SAVE_LIMIT_MS } from "./boundWrites";
 import apiClient, { withClientTimeout } from "./client";
 
 /**
- * The client-side limit on the preferences read (issue #2253) and on a save of
- * them (issue #2272): the bound of the refresh and login calls. The API client has
- * no timeout of its own, so without this a request that never answers would hold
- * the user's changes with nothing said; past the limit it has failed, with the
- * notice and Retry.
+ * The client-side limit on the preferences read (issue #2253), the one a save of them has
+ * (`SETTINGS_SAVE_LIMIT_MS`, issue #2272). The API client puts none on a read, so without
+ * this one that never answers would say nothing; past the limit it has failed, with the
+ * notice and Retry, a wait on a token refresh included (issue #2467).
  */
-export const PREFERENCES_TIMEOUT_MS = 15000;
+export const PREFERENCES_TIMEOUT_MS = SETTINGS_SAVE_LIMIT_MS;
 
 export interface Preferences {
   user_id: string;
@@ -37,8 +37,8 @@ export async function getPreferences(): Promise<Preferences> {
 }
 
 export async function patchPreferences(patch: PreferencesPatch): Promise<Preferences> {
-  const resp = await withClientTimeout(PREFERENCES_TIMEOUT_MS, (signal) =>
-    apiClient.patch<Preferences>("/user-profile/preferences", patch, { signal }),
-  );
+  const resp = await apiClient.patch<Preferences>("/user-profile/preferences", patch, {
+    limitMs: SETTINGS_SAVE_LIMIT_MS,
+  });
   return resp.data;
 }
