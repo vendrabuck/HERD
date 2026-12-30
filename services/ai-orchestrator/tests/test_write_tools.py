@@ -448,8 +448,8 @@ async def test_schedule_config_apply_delay_seconds_clamped_to_range():
 
 @pytest.mark.asyncio
 async def test_schedule_config_apply_records_side_effect():
-    """A successful schedule appends a scheduled_apply entry to side_effects so
-    the route handler can surface it as pending_apply on the response."""
+    """A successful schedule leaves its job on the call's own record, which the route
+    surfaces as pending_apply on the response."""
 
     def post_handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content)
@@ -484,8 +484,7 @@ async def test_schedule_config_apply_records_side_effect():
             {"device_id": str(DEVICE_ID), "version_id": VERSION_ID},
         )
         assert len(dispatcher.side_effects) == 1
-        entry = dispatcher.side_effects[0]
-        assert entry["kind"] == "scheduled_apply"
+        entry = dispatcher.call_log[0].side_effect
         assert entry["job_id"] == JOB_ID
         assert entry["dry_run"] is True
 
@@ -687,8 +686,6 @@ async def test_propose_config_change_success_records_one_config_version_side_eff
     assert result["is_error"] is False
     assert dispatcher.side_effects == [
         {
-            "kind": "config_version_created",
-            "tool": "propose_config_change",
             "device_id": str(DEVICE_ID),
             "version_id": VERSION_ID,
             "version_number": 7,
@@ -757,4 +754,4 @@ async def test_every_write_tool_records_a_side_effect_on_success():
             result = await dispatcher.dispatch(tool, args)
         assert result["is_error"] is False, tool
         assert len(dispatcher.side_effects) == 1, tool
-        assert dispatcher.side_effects[0]["tool"] == tool
+        assert dispatcher.call_log[0].side_effect is dispatcher.side_effects[0], tool

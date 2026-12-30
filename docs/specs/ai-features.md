@@ -48,8 +48,8 @@ AI-PURPOSE-1).
 | Commit | Turning an accepted proposal into a cabling topology and a reservation | cabling and reservations | their own tables; `topology_id` and `reservation_id` are bare ids |
 | Conversation | One multi-turn assistant thread, scoped to one user and one reservation. `reservation_id` and `user_id` are bare ids with no foreign key | ai-orchestrator | `assistant_conversations` (`AssistantConversation` in `services/ai-orchestrator/app/models/conversation.py`) |
 | Message | One stored turn part: `USER`, `ASSISTANT`, or `TOOL` content blocks, replayed to the provider as AI-CONV-7 says | ai-orchestrator | `assistant_messages` (`AssistantMessage`) |
-| Side effect | A durable write a write tool made during a turn (`config_version_created` or `scheduled_apply`) | ai-orchestrator (in memory per turn); the write itself is inventory's | `ToolDispatcher.side_effects`, not persisted |
-| Write of unknown outcome | A write tool's POST that was sent, or may have been sent, and whose outcome is not known; never also a side effect | ai-orchestrator (in memory per turn) | `ToolDispatcher.unknown_writes`, not persisted |
+| Side effect | A durable write a write tool made during a turn (a stored configuration version or a scheduled dry run) | ai-orchestrator (in memory per turn); the write itself is inventory's | `ToolCallRecord.side_effect`, on the record of the call that made it, not persisted |
+| Write of unknown outcome | A write tool's POST that was sent, or may have been sent, and whose outcome is not known; never also a side effect | ai-orchestrator (in memory per turn) | `ToolCallRecord.outcome_unknown`, on the record of the call, not persisted |
 | Daily usage | Input and output tokens one user spent on one UTC day, plus cache counters | ai-orchestrator | `ai_usage` (`AIUsage` in `services/ai-orchestrator/app/models/ai_usage.py`) |
 | Recipe draft | An AI-drafted hypervisor driver package awaiting admin review, with its validation report | ai-orchestrator | `recipe_drafts` (`RecipeDraft` in `services/ai-orchestrator/app/models/recipe_draft.py`) |
 | Documentation source | A named read-only corpus (`herd-manual` or an operator directory) or the allowlisted web | ai-orchestrator | files on disk; an in-memory index |
@@ -72,8 +72,8 @@ to `reservations.md`.
 | GET | `/status` | anyone, no token | 200 | AI-PROV-5, AI-PROV-6, AI-PROV-7, AI-PROV-8 |
 | POST | `/generate` | any signed-in user | 200 | AI-PROV-2, AI-PROV-22, AI-GEN-1 to AI-GEN-22, AI-UPLOAD-1 to AI-UPLOAD-28, AI-RESOLVE-1 to AI-RESOLVE-16, AI-QUOTA-2 |
 | POST | `/commit` | any signed-in user; upstream services apply their own rules to the caller's JWT | 200 | AI-COMMIT-1 to AI-COMMIT-22 |
-| POST | `/reservations/{id}/assistant` | the reservation's owner (first turn); the conversation's creator on the same reservation (later turns) | 200 | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-TURN-1 to AI-TURN-10, AI-TOOL-1 to AI-TOOL-18, AI-WRITE-1 to AI-WRITE-7 |
-| POST | `/reservations/{id}/assistant/stream` | as above | 200 (`text/event-stream`) | AI-PROV-2, AI-CONV-1 to AI-CONV-12, AI-LOOP-1 to AI-LOOP-9, AI-TURN-2 to AI-TURN-4, AI-TURN-6 to AI-TURN-8, AI-TURN-10, AI-STREAM-1 to AI-STREAM-7, AI-TOOL-1 to AI-TOOL-18, AI-WRITE-1 to AI-WRITE-7 |
+| POST | `/reservations/{id}/assistant` | the reservation's owner (first turn); the conversation's creator on the same reservation (later turns) | 200 | AI-PROV-2, AI-CONV-1 to AI-CONV-14, AI-LOOP-1 to AI-LOOP-9, AI-TURN-1 to AI-TURN-12, AI-STREAM-8, AI-STREAM-9, AI-TOOL-1 to AI-TOOL-18, AI-WRITE-1 to AI-WRITE-8 |
+| POST | `/reservations/{id}/assistant/stream` | as above | 200 (`text/event-stream`) | AI-PROV-2, AI-CONV-1 to AI-CONV-14, AI-LOOP-1 to AI-LOOP-9, AI-TURN-2 to AI-TURN-4, AI-TURN-6 to AI-TURN-8, AI-TURN-10 to AI-TURN-12, AI-STREAM-1 to AI-STREAM-9, AI-TOOL-1 to AI-TOOL-18, AI-WRITE-1 to AI-WRITE-8 |
 | POST | `/templates/suggest-identity` | admin or superadmin | 200 | AI-PROV-2, AI-IDENT-1 to AI-IDENT-5, AI-QUOTA-2 |
 | GET | `/quota` | any signed-in user (own usage) | 200 | AI-QUOTA-7 |
 | GET | `/usage` | admin or superadmin | 200 | AI-QUOTA-8 |
@@ -950,8 +950,7 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   Pinned by: `services/ai-orchestrator/tests/test_extractor_tgz_child.py` (`test_honest_archives_read_through_the_child_as_the_walk_reads_them`, `test_a_second_file_gets_what_the_first_left`); `services/ai-orchestrator/tests/test_extractor_branches.py` (`test_tgz_small_archive_extracts_the_same_text_as_before`, `test_tgz_member_larger_than_the_budget_is_read_one_character_past_it`, `test_tgz_from_git_archive_extracts_the_same_text_as_without_its_global_header`, `test_tgz_pax_archive_with_long_utf8_paths_extracts`, `test_tgz_gnu_archive_of_the_entry_ceiling_with_long_names_extracts`)
 - **AI-UPLOAD-29.** The service's shutdown is bounded around the capped children (issue
   #1741). The lifespan, after it stops the conversation sweeper and before it returns,
-  waits at most `SHUTDOWN_DRAIN_SECONDS` (5, under compose's default stop grace period of
-  10 s) for every capped-child start still in progress and every background reap of a
+  waits at most `SHUTDOWN_DRAIN_SECONDS` (5, inside compose's stop grace period of 30 s) for every capped-child start still in progress and every background reap of a
   child whose request was cancelled during its start (AI-UPLOAD-20); a start that ends
   during the wait gets its reap, which is waited for too. The bound is one wall-clock
   bound from the call, however many waits it takes. Then it sends SIGKILL to the
@@ -967,14 +966,14 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   3.13 added a check for this case), so `asyncio.run` never returned and the container
   stopped only at the runtime's SIGKILL. A start still pending after the bound can still
   hang the loop's close on 3.12; the runtime's kill stays the last bound then. What
-  ends the children then: compose gives ai-orchestrator `init: true` and no
-  `stop_grace_period`, so Docker's default of 10 s applies, after which Docker sends
+  ends the children then: compose gives ai-orchestrator `init: true` and a
+  `stop_grace_period` of 30 s, after which Docker sends
   SIGKILL to the container's PID 1 (the init); the kernel then tears down the
   container's PID namespace and kills every process in it, every reader child
-  included, whatever its process group. The 5 s are not all the grace: the image runs
-  uvicorn with no `--timeout-graceful-shutdown`, so on SIGTERM uvicorn first waits,
-  with no bound of its own, for every in-flight request to finish before it runs the
-  lifespan's shutdown, and a long request can use up the 10 s before drain starts. \
+  included, whatever its process group. The 5 s are not all the grace: on SIGTERM
+  uvicorn first gives the requests in flight 10 s (`--timeout-graceful-shutdown`) and
+  cancels what is left, and the lifespan waits at most 5 s for cancelled assistant turns
+  (AI-TURN-12) before drain starts. \
   Enforced in: `services/ai-orchestrator/app/services/capped_child.py` (`drain`, `SHUTDOWN_DRAIN_SECONDS`, `DRAIN_WARNING`, `_track_start`, `_STARTS`, `_CHILDREN`, `_BACKGROUND`, `_kill_and_reap`, `run_capped_child`); `services/ai-orchestrator/app/main.py` (`lifespan`) \
   Pinned by: `services/ai-orchestrator/tests/test_capped_child_drain.py` (`test_drain_waits_for_a_pending_start_and_its_reap`, `test_a_start_past_the_bound_is_one_warning_and_a_later_drain_ends_it`, `test_a_reap_past_the_bound_is_one_warning_and_the_child_is_killed`, `test_drain_kills_an_in_flight_read`, `test_drain_with_nothing_pending_returns_at_once_without_a_warning`, `test_drain_kills_only_unreaped_children_of_the_running_loop`, `test_the_bound_is_one_wall_clock_bound_across_the_waits`, `test_a_start_that_ends_in_the_step_drain_checks_is_killed_and_counted`, `test_a_start_that_ends_without_a_child_in_that_step_is_not_counted`, `test_drain_kills_the_whole_group_of_every_child_of_the_running_loop`, `test_the_lifespan_shutdown_drains_a_pending_start`, `test_the_lifespan_drains_with_the_shutdown_bound_after_the_sweeper_stops`)
 
@@ -1566,7 +1565,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
 - **AI-CONV-6.** A turn is one transaction: the new user message is only flushed, and is
   committed together with the reply; a turn that fails without a side effect leaves no
   conversation row or trailing user message behind. \
-  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_prepare_turn`, `_persist_turn`) \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_prepare_turn`, `_store_turn`, `_discard_turn`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_failure_leaves_no_orphan_and_next_turn_succeeds`, `test_stream_failure_leaves_no_orphan_and_next_turn_succeeds`, `test_stream_no_answer_leaves_no_orphan`)
 - **AI-CONV-7.** Each loop iteration is stored as an `ASSISTANT` message with every block
   the model returned (save the tool calls of a reply that ends the loop, AI-LOOP-9, and a
@@ -1586,9 +1585,11 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
 - **AI-CONV-9.** Every `ASSISTANT_SWEEPER_INTERVAL_SECONDS` the sweeper deletes every
   conversation, with its messages, whose `last_used_at` is older than
   `ASSISTANT_CONVERSATION_TTL_HOURS`; a failed cycle is logged and the loop continues.
-  The delete re-applies the cutoff, so a conversation used during the cycle survives. \
+  The delete re-applies the cutoff, so a conversation used during the cycle survives. A
+  conversation whose turn is running is passed over, not waited for; if that turn leaves
+  nothing, the conversation is as idle as before for the next cycle. \
   Enforced in: `services/ai-orchestrator/app/services/conversation_repo.py` (`expire_idle`); `services/ai-orchestrator/app/tasks/conversation_sweeper.py` (`conversation_sweeper_loop`) \
-  Pinned by: `services/ai-orchestrator/tests/test_conversation_repo.py` (`test_expire_idle_deletes_old_conversations_and_keeps_recent`, `test_expire_idle_custom_ttl_setting_moves_the_cutoff`); `services/ai-orchestrator/tests/test_conversation_sweeper.py` (`test_run_sweeper_cycle_deletes_idle_conversations`, `test_loop_swallows_cycle_exception_and_keeps_running`); `services/ai-orchestrator/tests/test_transcript_retention.py` (`test_a_conversation_used_during_the_lookups_is_not_deleted`)
+  Pinned by: `services/ai-orchestrator/tests/test_conversation_repo.py` (`test_expire_idle_deletes_old_conversations_and_keeps_recent`, `test_expire_idle_custom_ttl_setting_moves_the_cutoff`); `services/ai-orchestrator/tests/test_conversation_sweeper.py` (`test_run_sweeper_cycle_deletes_idle_conversations`, `test_loop_swallows_cycle_exception_and_keeps_running`); `services/ai-orchestrator/tests/test_transcript_retention.py` (`test_a_conversation_used_during_the_lookups_is_not_deleted`); `services/ai-orchestrator/tests/test_assistant_turns_of_one_conversation_live_pg.py` (`test_the_sweeper_passes_over_an_idle_conversation_whose_turn_runs`)
 - **AI-CONV-13.** While `AI_PURPOSE_CLASSIFICATION_ENABLED` and
   `AI_PURPOSE_INCLUDE_TRANSCRIPTS` are both on, the sweeper keeps an idle conversation
   whose reservation is not terminal, or is terminal with `purpose_classification_pending`
@@ -1614,6 +1615,24 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   over-quota caller gets 429 and the model is not called. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_prepare_turn`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_over_quota_returns_429_without_calling_ai`, `test_stream_over_quota_returns_429_without_calling_ai`)
+- **AI-CONV-14.** One turn of a conversation runs at a time. A later turn locks the
+  conversation's row (`SELECT ... FOR UPDATE NOWAIT`) before it reads anything of it and
+  holds the lock until its own transaction ends. A question sent while another of the same
+  conversation is still answered, from another window or after its reader left
+  (AI-STREAM-8), is refused at once: 429 with `error` `conversation_busy` and `message`
+  `The assistant is still answering an earlier question in this conversation. Wait until
+  it has finished, then ask again.`, on the streaming route before its stream opens. It
+  waits for no other turn and stores nothing. A question sent after that turn ended reads
+  it whole, or nothing of it when it failed. The lock is in the database, so this holds
+  between processes of the service too. It is taken by the owner's statement only: a
+  caller AI-CONV-4 refuses gets that 404 whether or not a turn runs in the conversation,
+  and a turn of one conversation never makes a question in another busy. The sweeper's
+  delete (AI-CONV-9) locks the idle conversations it deletes, for as long as its own
+  statements take: a question in one of them at that moment gets this 429 too, and the 404
+  after it. No read of a conversation (AI-PURPOSE-6) takes the lock or is
+  refused by it. \
+  Enforced in: `services/ai-orchestrator/app/services/conversation_repo.py` (`get_or_404`, `ConversationBusyError`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_prepare_turn`, `CONVERSATION_BUSY_DETAIL`) \
+  Pinned by: `services/ai-orchestrator/tests/test_assistant_turns_of_one_conversation_live_pg.py` (`test_a_question_sent_while_another_is_answered_is_refused_and_later_sees_the_whole_turn`, `test_a_question_after_a_turn_that_failed_sees_nothing_of_it`, `test_a_conversation_that_is_not_the_askers_is_refused_without_waiting`, `test_turns_of_other_conversations_do_not_wait`, `test_pairs_of_turns_at_the_same_moment_leave_whole_conversations`); `services/ai-orchestrator/tests/test_conversation_repo.py` (`test_only_a_locked_row_is_told_as_a_busy_conversation`); `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_turn_that_cannot_begin_gives_its_place_back`)
 - **AI-LOOP-1.** Each loop call sends the system prompt, the history, the active tools,
   automatic tool choice, and the per-call timeout `ASSISTANT_PER_CALL_TIMEOUT_S`. \
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`_turn_events`) \
@@ -1650,7 +1669,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   request. The fallback is logged once as `ai_assistant_closing_call_fallback` with its
   reason and the error's class and status only. The turn's token usage counts every answered
   request, the discarded first reply included, and a refused request reports none;
-  the turn's iteration count is the loop's, and a buffered turn's
+  the turn's iteration count is the loop's, and the
   `ai_assistant_iteration_cap` log names the closing requests made. The closing call
   is buffered on the streaming route as well, so no frame is sent from a request it
   refused or a reply it discarded. A model that returns tool calls in the reply kept
@@ -1664,9 +1683,13 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
 - **AI-LOOP-5.** A reply that ends the loop with no text raises `AIError`
   (`AI returned no text content`) when no tool was dispatched in this turn; when at least
   one was (even one that errored), the answer becomes `NO_SUMMARY_FALLBACK_ANSWER`, stored
-  as a text block, and `ai_assistant_no_text_after_tools` is logged. \
-  Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`_turn_events`, `_no_summary_answer`, `NO_SUMMARY_FALLBACK_ANSWER`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_no_text_exact_error_wording`, `test_buffered_no_text_after_tool_dispatch_returns_fallback_and_persists`); `services/ai-orchestrator/tests/test_ai_client.py` (`test_tool_loop_no_text_after_successful_tool_returns_fallback`, `test_tool_loop_no_text_after_failed_tool_returns_fallback`, `test_tool_loop_no_text_after_tools_logs_warning`, `test_streaming_no_text_after_successful_tool_returns_fallback`, `test_streaming_empty_final_text_raises`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_the_log_line_of_a_turn_that_ends_without_a_word`)
+  as a text block, and `ai_assistant_no_text_after_tools` is logged. When the outcome of a
+  write of the turn is not known (AI-WRITE-7), the answer is
+  `NO_SUMMARY_UNKNOWN_WRITES_ANSWER` instead, which does not invite the person to ask
+  again, followed by the list of AI-TURN-10; the turn is a finished one all the same,
+  `incomplete` null (issue #2468). \
+  Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`_turn_events`, `_no_summary_answer`, `NO_SUMMARY_FALLBACK_ANSWER`, `NO_SUMMARY_UNKNOWN_WRITES_ANSWER`) \
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_no_text_exact_error_wording`, `test_buffered_no_text_after_tool_dispatch_returns_fallback_and_persists`); `services/ai-orchestrator/tests/test_ai_client.py` (`test_tool_loop_no_text_after_successful_tool_returns_fallback`, `test_tool_loop_no_text_after_failed_tool_returns_fallback`, `test_tool_loop_no_text_after_tools_logs_warning`, `test_streaming_no_text_after_successful_tool_returns_fallback`, `test_streaming_empty_final_text_raises`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_the_log_line_of_a_turn_that_ends_without_a_word`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_turn_that_ends_without_a_word_names_its_writes_of_unknown_outcome`)
 - **AI-LOOP-6.** The system prompt gains the documentation-tools section only when a
   documentation source is enabled (AI-DOCS-2). \
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`reservation_assistant_system_prompt`, `RESERVATION_ASSISTANT_DOCS_TOOLS_PROMPT`) \
@@ -1704,7 +1727,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   configured `AI_MODEL`), `input_tokens`, `output_tokens`, `stop_reason`, `tool_calls`,
   `tool_iterations`, `conversation_id`, `pending_apply`, and `incomplete: null`. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant`, `_finish_turn`); `services/ai-orchestrator/app/schemas/assistant.py` (`AssistantResponse`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_happy_path_returns_answer`, `test_response_includes_tool_calls_array`, `test_first_turn_creates_conversation_and_returns_id`, `test_second_turn_with_provided_conversation_id_appends_to_existing`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_a_finished_turn_answers_the_loops_result_and_only_the_buffered_route_logs_it`)
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_happy_path_returns_answer`, `test_response_includes_tool_calls_array`, `test_first_turn_creates_conversation_and_returns_id`, `test_second_turn_with_provided_conversation_id_appends_to_existing`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_a_finished_turn_answers_the_loops_result_and_logs_what_it_spent`)
 - **AI-TURN-2.** `tool_calls` lists every attempted call, in the order the calls started, refused
   and failed ones and ones the turn's end cut off included, each with `name`, an argument
   summary of at most 80 characters, `duration_ms`, and `error`. `error` is null only for a
@@ -1714,28 +1737,30 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   `the turn ended before it answered`; its `duration_ms` is the time up to then. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`dispatch`, `_summarise_args`, `ToolDispatcher`, `CALL_CUT_OFF_ERROR`, `WRITE_CUT_OFF_CAUSE`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_response_propagates_tool_error_in_summary`); `services/ai-orchestrator/tests/test_tools.py` (`test_dispatch_records_duration_and_args_summary`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_call_still_closing_is_listed_with_the_time_it_has_taken`, `test_a_call_that_ended_keeps_its_time_when_the_turn_ends_later`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_write_the_deadline_cancels_in_flight_is_named`, `test_a_cancelled_write_that_closes_after_its_sibling_is_named`)
-- **AI-TURN-3.** `pending_apply` is built from the most recent `scheduled_apply` side effect
-  of the turn and is null when there is none; a created config version never sets it. It is
-  null too when that side effect has no job id, because inventory's answer could not be
-  read (AI-WRITE-5), and null when a later `schedule_config_apply` call of the turn, by the
-  order the calls started, is a write of unknown outcome (AI-WRITE-7), whether the turn
-  failed or finished: the dialog polls the job by its id, and an earlier job of the turn
-  does not stand in for a later one that may exist. An earlier call of unknown outcome, a
-  later one that failed, and a call of another tool change nothing. The most recent side
-  effect is the one inventory answered last: of two dry runs asked for in one reply that
-  both land, that can be the first. Known gap, see #2470. \
-  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_pending_apply_from_side_effects`, `_last_schedule_is_unknown`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_persist_turn_surfaces_pending_apply_from_side_effect`, `test_persist_turn_no_side_effect_returns_none`, `test_buffered_route_surfaces_pending_apply`); `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_timeout_after_propose_persists_turn_without_pending_apply`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_the_dialog_names_the_most_recent_job_or_none`, `test_a_job_whose_answer_is_read_still_opens_the_dialog`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_the_dialog_opens_for_the_last_job_or_not_at_all`, `test_a_later_job_that_lands_beside_a_cancelled_one_opens_the_dialog`, `test_a_later_call_of_another_tool_changes_nothing_for_the_dialog`)
-- **AI-TURN-4.** `ASSISTANT_OVERALL_DEADLINE_S` bounds the model-and-tool loop only;
-  saving a finished turn runs outside it, at most once. \
-  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant`, `_turn_frames`, `_finish_turn`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_deadline_during_persist_does_not_interrupt_or_duplicate`, `test_buffered_deadline_during_persist_with_side_effect_persists_once`, `test_stream_deadline_during_persist_emits_done_not_error`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_the_deadline_covers_the_dispatchers_close_only_on_the_buffered_route`)
+- **AI-TURN-3.** `pending_apply` is the job of the turn's last `schedule_config_apply` call,
+  by the order the calls started, that scheduled one or may have, whether the turn failed
+  or finished; inventory may answer the calls of one reply in any order (issue #2470). It
+  is null when there is no such call, when that call is a write of unknown outcome
+  (AI-WRITE-7), and when its job's id could not be read (AI-WRITE-5): the dialog polls the
+  job by its id, and an earlier job of the turn does not stand in for a later one that may
+  exist. An earlier call of unknown outcome, a later one that scheduled nothing, and a call
+  of another tool change nothing; a created config version never sets it. \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_pending_apply`) \
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_pending_apply_is_the_dry_run_the_turn_scheduled`, `test_pending_apply_is_none_when_no_dry_run_landed`, `test_buffered_route_surfaces_pending_apply`); `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_timeout_after_propose_persists_turn_without_pending_apply`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_the_dialog_names_the_most_recent_job_or_none`, `test_a_job_whose_answer_is_read_still_opens_the_dialog`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_the_dialog_opens_for_the_last_job_or_not_at_all`, `test_of_two_jobs_of_one_reply_the_dialog_is_for_the_one_asked_for_last`, `test_a_later_job_that_lands_beside_a_cancelled_one_opens_the_dialog`, `test_a_later_call_of_another_tool_changes_nothing_for_the_dialog`)
+- **AI-TURN-4.** `ASSISTANT_OVERALL_DEADLINE_S` bounds the model-and-tool loop only, on
+  both routes; a turn's end (AI-TURN-11) runs outside it, once. So does the close of the
+  tools' HTTP client: a loop that returned has finished, and one that failed keeps its own
+  reason, also when the close raises or has not come back after
+  `CLIENT_CLOSE_TIMEOUT_SECONDS` (5), which is one WARNING,
+  `ai_tool_client_close_failed`, with the class only (issue #2513). \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_run_turn`); `services/ai-orchestrator/app/services/tools.py` (`ToolDispatcher`, `CLIENT_CLOSE_TIMEOUT_SECONDS`) \
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_deadline_during_persist_does_not_interrupt_or_duplicate`, `test_buffered_deadline_during_persist_with_side_effect_persists_once`, `test_stream_deadline_during_persist_emits_done_not_error`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_a_client_that_does_not_close_changes_nothing_of_the_turn`, `test_the_whole_loop_has_one_deadline`); `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_loop_that_returned_is_finished_though_the_server_stops_before_its_end`)
 - **AI-TURN-5.** A buffered turn that fails with no write side effect and no write of unknown
   outcome (AI-WRITE-7) is rolled back and answers 504
   `Assistant did not respond within <N>s` on the deadline, 503
   `AI provider is unreachable`, or 502 `Assistant call failed` for any other `AIError`
   (and for any other exception, AI-TURN-9); provider text never reaches the client. \
-  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant`, `_settle_failed_turn`) \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant`, `_finish_turn`, `_read_failure`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_overall_timeout_returns_504`, `test_buffered_provider_unreachable_returns_503`, `test_ai_error_returns_502`, `test_buffered_incomplete_turn_with_no_side_effect_still_rolls_back`); `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_buffered_route_ai_error_maps_to_502_with_generic_detail`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_turn_that_fails_after_a_write_that_did_not_land_is_rolled_back`, `test_a_deadline_before_the_write_is_sent_rolls_back`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_a_failed_turn_leaves_no_row_books_its_tokens_and_logs_one_line`)
 - **AI-TURN-6.** The same failures after a write tool recorded a side effect, or after a write
   whose outcome is not known (AI-WRITE-7, issue #2265), keep the turn: the
@@ -1743,18 +1768,22 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   (`INCOMPLETE_AFTER_TOOLS_ANSWER`) are committed, and the route answers 200 with
   `stop_reason: "incomplete"`, `incomplete` set to `timeout`, `provider_unavailable`, or
   `ai_error`, and the real `tool_calls` and `pending_apply`. \
-  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_settle_failed_turn`, `_finalize_incomplete_turn`, `INCOMPLETE_REASON_TIMEOUT`, `INCOMPLETE_REASON_PROVIDER_UNAVAILABLE`, `INCOMPLETE_REASON_AI_ERROR`) \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_finish_turn`, `_stored_as`, `_read_failure`, `INCOMPLETE_REASON_TIMEOUT`, `INCOMPLETE_REASON_PROVIDER_UNAVAILABLE`, `INCOMPLETE_REASON_AI_ERROR`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_incomplete_turn_with_side_effect_persists_and_returns_200`, `test_buffered_timeout_after_propose_persists_turn_without_pending_apply`, `test_buffered_incomplete_turn_next_turn_replays_without_error`, `test_incomplete_log_carries_reason_as_its_own_key`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_turn_that_fails_after_a_write_nobody_confirmed_is_kept`, `test_an_unreachable_provider_after_a_write_nobody_confirmed_keeps_the_turn`, `test_a_write_the_deadline_cancels_in_flight_is_named`)
 - **AI-TURN-7.** The closing message also names, under
-  `Actions that landed before the failure:`, each side effect whose tool call never
-  reached a stored iteration, matching by tool name and ignoring calls whose result was an
-  error. \
+  `Actions that landed before the failure:`, each call that recorded a side effect
+  (AI-WRITE-8) and whose iteration was cut before it could be stored, by its tool's name,
+  one line a call. The calls of the stored iterations are the first of the turn's records,
+  one for each of their tool results; the calls after those are the cut iteration's. A
+  stored call of the same tool, landed or refused, changes nothing, a 422 of
+  `propose_config_change`, which carries no error, included (issue #2469). \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_closing_incomplete_text`, `INCOMPLETE_LANDED_ACTIONS_HEADER`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_mid_dispatch_gap_names_landed_tool_in_closing_message`, `test_closing_text_names_landed_call_when_earlier_same_tool_call_errored`, `test_closing_text_omits_call_recorded_by_successful_tool_use`, `test_closing_text_uses_kind_fallback_name_for_config_version_created`)
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_mid_dispatch_gap_names_landed_tool_in_closing_message`, `test_closing_text_names_each_landed_call_of_a_cut_iteration_and_no_other`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_write_that_lands_after_a_refused_one_is_named_when_its_iteration_is_cut`)
 - **AI-TURN-8.** A finished turn's tokens, and those of a turn AI-TURN-6 keeps, are recorded
-  after the commit; a turn is stored once, also when recording them fails. \
-  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_persist_turn`, `_finalize_incomplete_turn`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_assistant_records_usage_when_quota_enabled`); `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_buffered_route_records_usage_against_quota`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_kept_turn_is_stored_once_when_metering_it_fails`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_a_stored_turn_is_held_to_the_history_budget_and_its_unreported_tokens_estimated`)
+  after the commit, best effort (AI-QUOTA-9): a stored turn is answered as what was stored,
+  also when its tokens cannot be recorded (issue #2492). \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_finish_turn`) \
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_assistant_records_usage_when_quota_enabled`); `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_buffered_route_records_usage_against_quota`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_stored_turn_whose_tokens_cannot_be_booked_is_answered_as_stored`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_a_stored_turn_is_held_to_the_history_budget_and_its_unreported_tokens_estimated`)
 - **AI-TURN-9.** Any other exception the loop raises (an exception class none of the
   AI-TURN-5 branches names, such as a bug in a tool handler or a database error inside the
   loop) is handled like an `AIError`: before any write side effect or write of
@@ -1763,9 +1792,9 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   never FastAPI's plain 500; after either the turn is kept as AI-TURN-6 describes,
   with `incomplete: "ai_error"`. The response and the stored rows never carry the
   exception's text. Either way it logs one ERROR line, `ai_assistant_unexpected_error`,
-  carrying `reservation_id`, `error_class`, and the traceback, as the streaming guard
-  does. This is the buffered twin of AI-STREAM-6 (#1280). \
-  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant`, `_settle_failed_turn`, `ASSISTANT_CALL_FAILED_DETAIL`, `INCOMPLETE_REASON_AI_ERROR`) \
+  carrying `reservation_id`, `error_class`, and the traceback. This is the buffered twin of
+  AI-STREAM-6 (#1280). \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_finish_turn`, `_read_failure`, `_log_failure`, `ASSISTANT_CALL_FAILED_DETAIL`, `INCOMPLETE_REASON_AI_ERROR`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_unnamed_exception_rolls_back_and_answers_502`, `test_buffered_unnamed_exception_after_a_landed_write_keeps_the_turn`, `test_buffered_unnamed_exception_meters_tokens_spent`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_an_unnamed_exception_after_a_write_nobody_confirmed_keeps_the_turn`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_a_failed_turn_leaves_no_row_books_its_tokens_and_logs_one_line`)
 - **AI-TURN-10.** The closing message also names, under
   `Actions whose outcome is not known:` and after the list of AI-TURN-7 when there is one,
@@ -1777,17 +1806,50 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   in them. A call is under one heading only, and one whose outcome is not known never sets
   `pending_apply` (AI-TURN-3). The stored message and the returned `answer` are the same
   text, and the next turn replays it (issue #2265). \
-  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_closing_incomplete_text`, `INCOMPLETE_UNKNOWN_ACTIONS_HEADER`, `INCOMPLETE_UNKNOWN_ACTION_LINE`); `services/ai-orchestrator/app/services/tools.py` (`WRITE_SUBJECTS`) \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_closing_incomplete_text`); `services/ai-orchestrator/app/services/tools.py` (`unknown_writes_text`, `UNKNOWN_WRITES_HEADER`, `UNKNOWN_WRITE_LINE`, `WRITE_SUBJECTS`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_closing_text_lists_landed_and_unknown_actions_apart`, `test_closing_text_names_an_unknown_action_whose_iteration_is_stored`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_turn_that_fails_after_a_write_nobody_confirmed_is_kept`, `test_the_same_tool_landed_once_and_unknown_once_is_under_each_heading_once`, `test_two_cancelled_writes_of_one_tool_are_two_lines`, `test_two_unknown_writes_are_listed_in_the_order_they_were_asked_for`)
-- **AI-STREAM-1.** The streaming route does the token, provider, quota, conversation, and
-  seed checks before the stream opens, so their failures are ordinary HTTP statuses. \
+- **AI-TURN-11.** Every turn that started ends once, in one place for both routes, whatever
+  ended its loop: a result, an error, the deadline, or a cancellation. The turn is stored
+  (a result, or AI-TURN-6) or leaves nothing (AI-TURN-5). Its answer is built before the
+  commit. Up to the commit, any failure, to build the answer or to save the turn, loses the
+  turn: it is rolled back, the tokens its calls spent are recorded (AI-QUOTA-5), the
+  buffered route answers 502 `Assistant call failed` and the streaming route sends the same
+  words in its `error` frame, and one ERROR line, `ai_assistant_not_saved` or
+  `ai_assistant_stream_not_saved`, holds the traceback, the reservation's id, and, since no
+  stored turn tells of them, the names of the tools whose writes landed and of those whose
+  outcome is not known (issue #2514). After the commit nothing reports the turn as failed.
+  A stored turn leaves one line with the same facts whichever way it was sent: reservation,
+  conversation, model, input and output tokens, stop reason, question length, iterations,
+  tool calls, and turn count. It is `ai_reservation_assistant` for a finished turn and the
+  WARNING `ai_assistant_incomplete_after_tools`, with `reason`, for one of AI-TURN-6
+  (issue #2515). A turn that cannot be rolled back records no tokens, since that commit
+  would store its question. Known limit: a commit whose answer is lost on the way from the
+  database is told as failed, although the turn may be stored. \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_finish_turn`, `_stored_as`, `_store_turn`, `_discard_turn`, `_log_stored_turn`) \
+  Pinned by: `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_a_turn_that_cannot_be_saved_is_rolled_back_logged_and_told_as_failed`, `test_a_turn_whose_answer_cannot_be_built_is_not_stored`, `test_a_turn_that_cannot_be_rolled_back_is_still_told_as_failed`, `test_a_finished_turn_answers_the_loops_result_and_logs_what_it_spent`, `test_a_failed_turn_that_wrote_answers_and_books_what_its_loop_spent`); `services/ai-orchestrator/tests/test_reservation_assistant_stream_terminal.py` (`test_persist_failure_after_a_finished_answer_ends_in_one_error_frame`, `test_failure_to_save_an_incomplete_turn_still_ends_in_one_error_frame`)
+- **AI-TURN-12.** A service that stops ends the turns that still run. On SIGTERM the server
+  waits 10 seconds for the requests in flight (`--timeout-graceful-shutdown` in the image's
+  command) and then cancels them. A cancelled request cancels its turn's loop, which ends
+  like any other failure: nothing is kept before a write, and from the write on the turn is
+  stored as AI-TURN-6 says, `incomplete` `ai_error`, with the ERROR line of AI-TURN-9 or
+  AI-STREAM-6 naming `CancelledError`. An end that has begun is carried through, whatever
+  further cancellations come. The lifespan's shutdown waits at most `TURNS_DRAIN_SECONDS`
+  (5) for the ends still running, and logs the WARNING `ai_assistant_turns_not_ended` with
+  their count if any is left. Compose gives the service `stop_grace_period: 30s`, more than
+  the three bounds of its shutdown together (AI-UPLOAD-29 is the third). A process that is
+  killed records nothing. \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_run_turn`, `_end_of`, `_TurnStream`, `drain_turns`, `TURNS_DRAIN_SECONDS`); `services/ai-orchestrator/app/services/uncancellable.py` (`uncancellable`); `services/ai-orchestrator/app/main.py` (`lifespan`); `services/ai-orchestrator/Dockerfile` (`CMD`); `docker-compose.yml` (`stop_grace_period`) \
+  Pinned by: `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_turn_the_server_stops_is_ended_like_any_other`, `test_one_cancellation_of_the_request_reaches_its_turn_and_is_not_lost`, `test_the_shutdown_waits_for_the_turns_the_server_cancelled`, `test_the_lifespan_waits_for_the_turns_before_it_returns`); `services/ai-orchestrator/tests/test_uncancellable.py` (`test_the_work_ends_through_every_cancellation_which_is_raised_after_it`); `tests/unit/test_ai_orchestrator_stop_grace.py` (`test_the_stop_grace_covers_every_bound_of_the_shutdown`)
+- **AI-STREAM-1.** The streaming route does the token, provider, running-turns
+  (AI-STREAM-9), quota, conversation, and seed checks before the stream opens, so their
+  failures are ordinary HTTP statuses. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant_stream`, `_begin_turn`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_stream_requires_auth`, `test_stream_503_when_api_key_blank`, `test_stream_over_quota_returns_429_without_calling_ai`, `test_stream_unknown_conversation_id_returns_404`)
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_stream_requires_auth`, `test_stream_503_when_api_key_blank`, `test_stream_over_quota_returns_429_without_calling_ai`, `test_stream_unknown_conversation_id_returns_404`); `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_question_over_the_bound_is_refused_before_anything_is_read`)
 - **AI-STREAM-2.** Frames are `event: status` with `{message, tools, interim}` (`analyzing`
   or `running tools`), `event: token` with `{text}`, `event: done` with the same body as
   the buffered route, and `event: error` with `{message}`; the response sends
   `Cache-Control: no-cache` and `X-Accel-Buffering: no`. \
-  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant_stream`, `_turn_frames`, `_sse`) \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_TurnStream`, `_send_events`, `_turn_frames`, `_sse`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_stream_emits_status_tokens_then_done`, `test_stream_status_frame_carries_interim_flag`); `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_sse_frames_event_and_json_data`, `test_stream_route_emits_status_token_done`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_the_stream_is_sent_unbuffered_and_uncached`)
 - **AI-STREAM-3.** Text streams as it arrives; when a reply that streamed text turns out to
   call tools, the next `status` frame has `interim: true`, telling the client to discard
@@ -1802,32 +1864,55 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   `Assistant produced no answer`, each after a rollback; with either the turn ends
   in `done` carrying `incomplete` (AI-TURN-6), `ai_error` for a stream that ends without a
   result. \
-  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_event_stream`, `_turn_frames`, `_settle_failed_turn`) \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_turn_frames`, `_send_events`, `_finish_turn`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_stream_emits_error_event_on_ai_failure`, `test_stream_provider_unreachable_emits_error_event`, `test_stream_overall_timeout_emits_error_and_leaves_no_orphan`, `test_stream_incomplete_turn_with_side_effect_returns_done_event`); `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_stream_route_no_done_event_emits_error_no_answer`); `services/ai-orchestrator/tests/test_reservation_assistant_stream_deadline.py` (`test_stalled_client_with_no_tool_gets_one_timeout_error`, `test_stalled_client_with_landed_tool_still_gets_one_done`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_turn_that_fails_after_a_write_nobody_confirmed_is_kept`, `test_a_write_the_deadline_cancels_in_flight_is_named`, `test_a_turn_that_fails_after_a_write_that_did_not_land_is_rolled_back`, `test_a_stream_with_no_result_keeps_a_turn_whose_write_may_have_landed`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_a_failed_turn_leaves_no_row_books_its_tokens_and_logs_one_line`)
-- **AI-STREAM-5.** The deadline is one absolute instant that bounds only the wait for the
-  next event; no frame is yielded inside a timeout scope, time spent handing a frame to a
-  slow client counts against the deadline, and the inner generator is closed on every
-  exit. The repository guard is an AST scan that recognizes `asyncio.timeout`,
+- **AI-STREAM-5.** A reader holds nothing up. The turn runs in a task of its own and puts
+  its frames in a queue with no bound; the response hands them on as the reader takes them.
+  So the deadline (AI-TURN-4) covers the loop's own time only, a slow reader costs the turn
+  none of it, and the loop's generators are closed on every exit. No async generator of a
+  service may yield inside a timeout scope or a task group. The repository guard is an AST
+  scan that recognizes `asyncio.timeout`,
   `asyncio.timeout_at`, and `asyncio.TaskGroup` under every spelling that names them:
   the module under its own name or an alias (`import asyncio as aio`), the function
   imported bare or under an alias (`from asyncio import timeout as t`), a walrus inside
   the `with`, and a name assigned from a scope call in the same function
   (`scope = asyncio.timeout_at(d)` then `async with scope:`); a yield inside a nested
   function is not counted against the enclosing scope (#1145). \
-  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_turn_frames`, `_STREAM_END`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant_stream_deadline.py` (`test_stalled_client_with_landed_tool_still_gets_one_done`, `test_consumer_leaving_at_a_yield_closes_inner_generator_without_leaks`); `tests/unit/test_no_yield_inside_cancel_scope.py` (`test_no_service_app_yields_inside_a_cancel_scope`)
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_start_turn`, `_run_turn`, `_send_events`, `_turn_frames`) \
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant_stream_deadline.py` (`test_stalled_client_with_landed_tool_still_gets_one_done`, `test_stalled_client_with_no_tool_gets_one_timeout_error`); `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_slow_reader_does_not_hold_the_turn_up`); `tests/unit/test_no_yield_inside_cancel_scope.py` (`test_no_service_app_yields_inside_a_cancel_scope`)
 - **AI-STREAM-6.** Any other exception, raised by the loop, by saving a finished turn (a
-  database error, for example), or by one of the handlers above, still ends the stream in
+  database error, for example), or by saving one of AI-TURN-6, still ends the stream in
   exactly one frame: `error` `Assistant call failed` after a rollback, with the exception
   logged and never sent. An exception from the loop after a write landed, or may have,
   keeps the turn and
   ends in `done` with `incomplete: "ai_error"` (AI-TURN-6). \
-  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_event_stream`, `_settle_failed_turn`, `ASSISTANT_CALL_FAILED_DETAIL`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant_stream_terminal.py` (`test_unexpected_exception_mid_stream_ends_in_one_error_frame`, `test_unexpected_exception_rolls_back_and_next_turn_succeeds`, `test_unexpected_exception_after_a_landed_write_keeps_the_turn`, `test_persist_failure_after_a_finished_answer_ends_in_one_error_frame`, `test_failure_inside_a_handler_still_ends_in_one_error_frame`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_an_unnamed_exception_after_a_write_nobody_confirmed_keeps_the_turn`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_a_turn_that_cannot_be_saved_is_rolled_back_logged_and_ends_in_an_error_frame`)
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_finish_turn`, `_read_failure`, `ASSISTANT_CALL_FAILED_DETAIL`) \
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant_stream_terminal.py` (`test_unexpected_exception_mid_stream_ends_in_one_error_frame`, `test_unexpected_exception_rolls_back_and_next_turn_succeeds`, `test_unexpected_exception_after_a_landed_write_keeps_the_turn`, `test_persist_failure_after_a_finished_answer_ends_in_one_error_frame`, `test_failure_to_save_an_incomplete_turn_still_ends_in_one_error_frame`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_an_unnamed_exception_after_a_write_nobody_confirmed_keeps_the_turn`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_a_turn_that_cannot_be_saved_is_rolled_back_logged_and_told_as_failed`)
 - **AI-STREAM-7.** The turn is saved before its `done` frame is sent, so a streamed
   `conversation_id` can continue on either route. \
-  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_turn_frames`, `_finish_turn`, `_persist_turn`) \
-  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_stream_persists_conversation`)
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_turn_frames`, `_finish_turn`) \
+  Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_stream_persists_conversation`); `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_the_stream_carries_the_same_answer_the_turn_is_stored_with`)
+- **AI-STREAM-8.** A turn whose reader left runs to its end and is recorded as any other
+  turn: the same stored messages, the same tokens, the same log line, whatever step the
+  reader left at (issue #2471, decided 2026-12-29). Only the frames stop. The buffered route
+  behaves the same. The request ends with its turn, so the turn's database session and the
+  server's shutdown (AI-TURN-12) both wait for it; until then the turn holds its database
+  connection and spends the caller's quota like one whose reader stayed. \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_start_turn`, `_TurnStream`, `_end_of`) \
+  Pinned by: `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_turn_whose_reader_left_is_recorded_as_any_other`, `test_a_reader_who_left_before_the_answer_began_leaves_a_whole_turn`); `tests/integration/test_ai_assistant_tools.py` (`test_turns_whose_reader_leaves_on_the_mock_are_stored_whole`)
+- **AI-STREAM-9.** One person has at most `TURNS_PER_PERSON` (3) turns running in a
+  process of the service, on both routes and in all conversations together, whether or not
+  their readers are still there. One more question is refused before it takes a database
+  connection: 429 with `error` `too_many_turns` and `message` `The assistant is still
+  answering your earlier questions. Wait until one of them has finished, then ask again.`
+  A place is given back when its turn has ended, whatever ended it, or could not begin.
+  The number is a constant, not a setting. Each process counts its own turns, so with two
+  processes a person has at most 6; the image runs one. The bound is per person: fifteen
+  turns at once, of five persons or more, still hold every connection of a process with
+  the default pool (5 + 10), and another request that needs one then waits, and fails after
+  30 seconds without one. \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_take_a_place`, `_give_the_place_back`, `_begin_turn`, `_start_turn`, `TURNS_PER_PERSON`, `TOO_MANY_TURNS_DETAIL`) \
+  Pinned by: `services/ai-orchestrator/tests/test_assistant_turns_of_one_conversation_live_pg.py` (`test_a_person_has_a_bounded_number_of_turns_running`, `test_of_questions_at_the_same_moment_only_the_free_places_begin`); `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_turn_whose_reader_left_is_recorded_as_any_other`, `test_a_turn_the_server_stops_is_ended_like_any_other`, `test_a_turn_whose_end_itself_fails_gives_its_place_back`, `test_a_turn_that_cannot_begin_gives_its_place_back`, `test_a_question_over_the_bound_is_refused_before_anything_is_read`)
 - **AI-TOOL-1.** Seven read tools are always offered: `get_device`, `get_device_ports`,
   `get_device_current_config`, `list_device_config_history`, `find_path`,
   `get_device_config_schema`, and `list_executions_for_reservation`. \
@@ -2185,13 +2270,13 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   write`; otherwise it creates a config version through inventory with the
   description cut to 500 characters. A 422 comes back as a soft
   `{validation: errors, detail}` result, its `detail` as AI-WRITE-6 says, and a 403 as a
-  tool error; success records a `config_version_created` side effect. \
+  tool error; success is recorded as the call's side effect (AI-WRITE-8). \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_propose_config_change`, `_password_keys_of_device`, `_flatten_password_keys_present`); `services/common/herd_common/field_masking.py` (`sections_name_their_fields`) \
   Pinned by: `services/ai-orchestrator/tests/test_write_tools.py` (`test_propose_config_change_success`, `test_propose_config_change_password_field_rejected`, `test_propose_config_change_403_becomes_tool_error`, `test_propose_config_change_422_returns_soft_validation_errors`, `test_propose_config_change_success_records_one_config_version_side_effect`, `test_propose_config_change_failure_records_no_side_effect`, `test_flatten_password_keys_finds_nested`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_no_write_without_a_template_to_check_the_fields_against`, `test_a_template_without_a_section_refuses_with_no_write_request`, `test_no_write_when_the_device_does_not_name_its_template`, `test_no_write_for_a_device_without_a_template`, `test_a_template_that_was_read_and_refuses_nothing_lets_the_write_through`, `test_a_payload_key_is_compared_without_regard_to_case`, `test_a_payload_key_that_differs_by_more_than_case_is_written`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_a_payload_that_could_not_be_checked_is_not_written`)
 - **AI-WRITE-3.** `schedule_config_apply` always schedules a dry run, whatever the
   arguments say, `delay_seconds` (5 to 600, default 30) from now and tagged with the
   route's reservation id; a 403, 409, or 422 becomes a tool error carrying the refusal's
-  words (AI-WRITE-6), and only success records a `scheduled_apply` side effect. Confirming a dry run into a real apply is a separate non-AI route
+  words (AI-WRITE-6), and only success is recorded as the call's side effect (AI-WRITE-8). Confirming a dry run into a real apply is a separate non-AI route
   (`device-configuration.md`). \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_schedule_config_apply`) \
   Pinned by: `services/ai-orchestrator/tests/test_write_tools.py` (`test_schedule_config_apply_defaults_dry_run_true`, `test_schedule_config_apply_ignores_attacker_supplied_dry_run_false`, `test_schedule_config_apply_delay_seconds_clamped_to_range`, `test_schedule_config_apply_records_side_effect`, `test_schedule_config_apply_422_from_inventory_bubbles_up`, `test_schedule_config_apply_no_side_effect_on_failure`); `services/ai-orchestrator/tests/test_tools_error_branches.py` (`test_schedule_config_apply_409_structured_detail_surfaces_message`)
@@ -2210,8 +2295,8 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   (issue #2249). When that body cannot be used (not JSON, nested too deep to parse, not an
   object, or without what the tool goes by: a version's UUID `id` and `version_number`
   of 1 or more; a job's UUID `id`), the answer is taken for none of its fields, and the
-  call is still a success: `is_error` false, no `error` in `tool_calls`, and the side effect of AI-WRITE-2 or
-  AI-WRITE-3 recorded, so AI-TURN-6 keeps the turn. The result carries null for what only the
+  call is still a success: `is_error` false, no `error` in `tool_calls`, and the side effect of
+  AI-WRITE-8 recorded, so AI-TURN-6 keeps the turn. The result carries null for what only the
   answer held (`version_id` and `version_number`; `job_id` and `status`), `dry_run` and
   `scheduled_for` as they were asked for, `answer_unreadable` with the reader's fixed reason,
   and a fixed `note` (`VERSION_STORED_UNREAD_NOTE`, `DRY_RUN_SCHEDULED_UNREAD_NOTE`) that
@@ -2256,6 +2341,16 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   side effect, and what becomes of one call never changes another's mark. \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`ToolDispatcher`, `ToolCallRecord`, `_write_answer`); `services/ai-orchestrator/app/services/committer.py` (`PUSH_NOT_SENT_ERRORS`) \
   Pinned by: `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_write_nobody_confirmed_is_said_to_be_unknown`, `test_a_write_that_did_not_land_keeps_its_plain_failure`, `test_an_answered_write_is_not_one_of_unknown_outcome`, `test_a_send_that_fails_with_any_other_exception_is_unknown_too`, `test_a_request_that_cannot_be_built_was_never_sent`, `test_a_write_that_lands_leaves_another_of_its_tool_unknown`, `test_a_write_in_flight_is_held_as_unknown_through_its_cancellation`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_cancelled_write_that_closes_after_its_sibling_is_named`, `test_a_write_cancelled_on_a_real_connection_is_named`, `test_a_deadline_before_the_write_is_sent_rolls_back`)
+- **AI-WRITE-8.** What a tool call did is stated once, on its own record
+  (`ToolCallRecord`), and every reader reads it there: the answer's `tool_calls` and
+  `pending_apply`, the closing message, the answer of a turn without a summary, whether a
+  failed turn is kept, and the line of a turn that could not be saved. A write is exactly
+  one of three. It landed: `side_effect` holds what it left in inventory, set the moment a
+  2xx arrives, before its body is read, with null for each id the body did not give. Its
+  outcome is not known: `outcome_unknown` (AI-WRITE-7). Or it changed nothing: neither.
+  A call's place in the list is the order it started in. \
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`ToolCallRecord`, `_write_answer`, `ToolDispatcher`) \
+  Pinned by: `services/ai-orchestrator/tests/test_write_tools.py` (`test_every_write_tool_records_a_side_effect_on_success`, `test_schedule_config_apply_records_side_effect`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_an_answered_write_is_not_one_of_unknown_outcome`, `test_a_write_that_lands_leaves_another_of_its_tool_unknown`, `test_a_stored_version_whose_answer_cannot_be_read_is_reported_as_done`, `test_a_scheduled_dry_run_whose_answer_cannot_be_read_is_reported_as_done`, `test_the_record_says_what_a_call_did_whichever_of_its_answers_is_lost`)
 
 **Out of scope.** Who may create a config version or schedule an apply: inventory's rule,
 which admits a device `manage` grant or an active reservation of the device through
@@ -2659,14 +2754,13 @@ and `GET /usage`.
   Pinned by: `services/ai-orchestrator/tests/test_usage_repo.py` (`test_add_tokens_inserts_then_increments`, `test_add_tokens_is_per_user`, `test_prior_day_usage_is_a_separate_total`)
 - **AI-QUOTA-5.** A request that ends in an error after reaching the provider records the
   provider-reported tokens its calls spent: a generation that fails after its attempts, an
-  assistant turn that is rolled back (on either route), a recipe run whose validator is
+  assistant turn that is not stored (on either route, one that could not be saved included), a recipe run whose validator is
   unreachable or whose model call fails, a classification with no usable answer, and an
   identity or other single call whose answer had no usable tool call. Unlike AI-QUOTA-3
   there is no characters estimate: nothing known spent books nothing (an unreachable
-  provider, for example). A metering failure is logged and never replaces the request's
-  own error. \
-  Enforced in: `services/ai-orchestrator/app/services/usage_repo.py` (`record_failed_usage`, `usage_of`); `services/ai-orchestrator/app/services/llm_provider.py` (`AIError`); `services/ai-orchestrator/app/routes/generate.py` (`generate`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_settle_failed_turn`); `services/ai-orchestrator/app/routes/recipes.py` (`_run_authoring`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`_run_classification`); `services/ai-orchestrator/app/routes/template_identity.py` (`suggest_identity`) \
-  Pinned by: `services/ai-orchestrator/tests/test_usage_repo.py` (`test_record_failed_usage_books_reported_tokens`, `test_record_failed_usage_zero_or_none_books_nothing`, `test_record_failed_usage_disabled_quota_writes_no_row`, `test_record_failed_usage_swallows_a_metering_failure`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_failed_after_repairs_meters_every_attempt`, `test_generate_ai_error_with_reported_usage_is_metered`, `test_generate_unreachable_provider_meters_nothing`); `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_rolled_back_turn_meters_tokens_spent`, `test_stream_rolled_back_turn_meters_tokens_spent`); `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_failed_draft_validator_unreachable_meters_the_attempt`, `test_failed_draft_ai_error_on_a_later_attempt_meters_earlier_attempts`); `services/ai-orchestrator/tests/test_purpose_classification_routes.py` (`test_preview_no_usable_distribution_meters_both_attempts`); `services/ai-orchestrator/tests/test_template_identity_route.py` (`test_suggest_identity_ai_error_with_reported_usage_is_metered`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_a_failed_turn_leaves_no_row_books_its_tokens_and_logs_one_line`)
+  provider, for example). A failure to record them is AI-QUOTA-9. \
+  Enforced in: `services/ai-orchestrator/app/services/usage_repo.py` (`record_failed_usage`, `usage_of`); `services/ai-orchestrator/app/services/llm_provider.py` (`AIError`); `services/ai-orchestrator/app/routes/generate.py` (`generate`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_discard_turn`); `services/ai-orchestrator/app/routes/recipes.py` (`_run_authoring`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`_run_classification`); `services/ai-orchestrator/app/routes/template_identity.py` (`suggest_identity`) \
+  Pinned by: `services/ai-orchestrator/tests/test_usage_repo.py` (`test_record_failed_usage_books_reported_tokens`, `test_record_failed_usage_zero_or_none_books_nothing`, `test_record_failed_usage_disabled_quota_writes_no_row`, `test_tokens_that_cannot_be_booked_are_logged_and_the_session_goes_on`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_failed_after_repairs_meters_every_attempt`, `test_generate_ai_error_with_reported_usage_is_metered`, `test_generate_unreachable_provider_meters_nothing`); `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_rolled_back_turn_meters_tokens_spent`, `test_stream_rolled_back_turn_meters_tokens_spent`); `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_failed_draft_validator_unreachable_meters_the_attempt`, `test_failed_draft_ai_error_on_a_later_attempt_meters_earlier_attempts`); `services/ai-orchestrator/tests/test_purpose_classification_routes.py` (`test_preview_no_usable_distribution_meters_both_attempts`); `services/ai-orchestrator/tests/test_template_identity_route.py` (`test_suggest_identity_ai_error_with_reported_usage_is_metered`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_a_failed_turn_leaves_no_row_books_its_tokens_and_logs_one_line`)
 - **AI-QUOTA-6.** `GET /quota` answers the caller's own `{enabled, limit, used, remaining, reset_at}`
   for any signed-in user, also when over the limit, and is not gated on the provider. \
   Enforced in: `services/ai-orchestrator/app/routes/quota.py` (`get_quota`); `services/ai-orchestrator/app/services/usage_repo.py` (`get_status`) \
@@ -2680,6 +2774,14 @@ and `GET /usage`.
   ordered by date then user. \
   Enforced in: `services/ai-orchestrator/app/routes/usage.py` (`get_usage`, `_MAX_RANGE_DAYS`); `services/ai-orchestrator/app/services/usage_repo.py` (`query_usage`) \
   Pinned by: `services/ai-orchestrator/tests/test_usage_route.py` (`test_usage_requires_auth`, `test_usage_rejects_non_admin`, `test_usage_allows_admin_roles`, `test_usage_defaults_to_last_30_days`, `test_usage_rejects_start_after_end`, `test_usage_rejects_oversized_range`, `test_usage_lists_multiple_users`)
+- **AI-QUOTA-9.** Recording a request's tokens is best effort on every billable route, after
+  an answer and after an error: the request's own outcome stands. A failure is one ERROR
+  line, `ai_usage_not_recorded`, with the user's id, the error's class, and the input and
+  output tokens the quota is short of, never the database's text, and the session is rolled
+  back so the rest of the request can use it (issue #2492). A route reads what it answers
+  from its stored rows before it records, since that rollback expires them. \
+  Enforced in: `services/ai-orchestrator/app/services/usage_repo.py` (`_book`, `record_usage`, `record_failed_usage`); `services/ai-orchestrator/app/routes/recipes.py` (`_run_authoring`) \
+  Pinned by: `services/ai-orchestrator/tests/test_usage_repo.py` (`test_tokens_that_cannot_be_booked_are_logged_and_the_session_goes_on`); `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_a_draft_whose_tokens_cannot_be_booked_is_still_answered`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_a_stored_turn_whose_tokens_cannot_be_booked_is_answered_as_stored`); `services/ai-orchestrator/tests/test_assistant_turns_of_one_conversation_live_pg.py` (`test_tokens_that_postgresql_refuses_to_book_leave_the_turn_and_its_answer`)
 
 **Out of scope.** No frontend page calls `GET /quota` or `GET /usage` at this commit.
 
@@ -2695,7 +2797,7 @@ log extras is `operations-and-observability.md`.
 
 - **AI-LOG-1.** The assistant's question text and tool result bodies are never logged; the
   per-turn log records counts, lengths, token totals, and tool names. \
-  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`reservation_assistant`); `services/ai-orchestrator/app/services/ai_client.py` (`_log_loop_reply`, `_closing_reply`, `_no_summary_answer`) \
+  Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_log_stored_turn`, `_finish_turn`); `services/ai-orchestrator/app/services/ai_client.py` (`_log_loop_reply`, `_closing_reply`, `_no_summary_answer`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_question_text_not_logged`, `test_tool_call_names_logged_but_result_bodies_not_logged`); `services/ai-orchestrator/tests/test_ai_client.py` (`test_tool_loop_question_text_not_in_log_records`)
 - **AI-LOG-2.** A malformed openai_compat tool-call argument is logged only by shape: tool
   name, length, decoder error position, and error class. \
@@ -2707,7 +2809,7 @@ log extras is `operations-and-observability.md`.
   Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_schema_violation_never_leaks_offending_input`)
 - **AI-LOG-4.** Provider exception text is logged server-side only: the generate,
   assistant, identity, recipe, and purpose routes answer fixed details. \
-  Enforced in: `services/ai-orchestrator/app/services/generator.py` (`generate_topology`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_settle_failed_turn`); `services/ai-orchestrator/app/routes/template_identity.py` (`suggest_identity`); `services/ai-orchestrator/app/routes/recipes.py` (`_run_authoring`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`_run_classification`) \
+  Enforced in: `services/ai-orchestrator/app/services/generator.py` (`generate_topology`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_finish_turn`, `_log_failure`); `services/ai-orchestrator/app/routes/template_identity.py` (`suggest_identity`); `services/ai-orchestrator/app/routes/recipes.py` (`_run_authoring`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`_run_classification`) \
   Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_bare_exception_never_leaks_text`); `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_draft_502_on_ai_error_never_leaks_provider_text`); `services/ai-orchestrator/tests/test_purpose_classification_routes.py` (`test_preview_502_on_ai_error_never_leaks_provider_text`); `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_buffered_route_ai_error_maps_to_502_with_generic_detail`)
 - **AI-LOG-5.** The identity route's malformed-suggestion branch logs only the failing
   fields' locations and error types, without the model's values, and its 502 detail is
@@ -2744,8 +2846,12 @@ plain sentences.
 **Rules.**
 
 - **AI-UI-1.** The topology editor's Use AI button follows the status. Until the status
-  answers, and when its request fails, there is no button. When it reports `enabled`, the
-  button opens the generate dialog (disabled while the canvas loads, and held with its
+  answers there is no button. When its request fails, or answers without saying whether
+  AI is on, there is none either, and a strip under the toolbar says so: `Could not load
+  the AI status.` with the reason, `AI features stay hidden until it loads.`, and Retry.
+  The same strip stands where the template editor's Suggest with AI would, on the drivers
+  page, and, for the reservation's owner, in the reservation dialog. When it reports
+  `enabled`, the button opens the generate dialog (disabled while the canvas loads, and held with its
   reason while a restore holds a live edit's canvas, TOPO-UIFORK-6). Otherwise the
   button is shown disabled (`aria-disabled`, so it stays in the tab order, and with no
   click handler) with one reason as its hover text and its accessible description: for
@@ -2757,8 +2863,8 @@ plain sentences.
   not available here. Ask an administrator to turn it on.` The assistant tab, recipe
   drafting, the template editor's Suggest with AI, and the purpose suggestion stay hidden
   while AI is off. \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`useAIStatus`, `aiUnavailableReason`); `frontend/src/lib/aiUnavailable.ts` (`aiUnavailableReason`, `AI_OFF_ADMIN_TEXT`, `AI_BROKEN_ADMIN_TEXT`, `AI_OFF_USER_TEXT`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorPage.UseAIButton.test.tsx` (`when AI is enabled, is a plain enabled button that opens the generate dialog, with no reason`, `when AI is off, a %s sees it disabled with the reason for that role (status %j)`, `with no account loaded, the reason is the one for a regular user`, `when the status request fails, shows no Use AI button at all`); `tests/e2e/test_ai_feature_gate.py` (`test_use_ai_button_matches_status`)
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`useAIStatus`, `UseAIButton`); `frontend/src/components/topology-editor/UseAIButton.tsx` (`UseAIButton`); `frontend/src/lib/aiUnavailable.ts` (`aiUnavailableReason`, `AI_OFF_ADMIN_TEXT`, `AI_BROKEN_ADMIN_TEXT`, `AI_OFF_USER_TEXT`); `frontend/src/api/ai.ts` (`fetchAIStatus`); `frontend/src/components/ui/AIStatusFailure.tsx` (`AIStatusFailure`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorPage.UseAIButton.test.tsx` (`when AI is enabled, is a plain enabled button that opens the generate dialog, with no reason`, `when AI is off, a %s sees it disabled with the reason for that role (status %j)`, `with no account loaded, the reason is the one for a regular user`, `when the status request fails, shows no Use AI button and says that the status could not be read; Retry brings it`); `tests/e2e/test_ai_feature_gate.py` (`test_use_ai_button_matches_status`); `frontend/src/test/components/failedReadTable.test.tsx` (`%s: said with its reason, never as absent, and Retry brings it`)
 - **AI-UI-2.** The generate dialog disables Generate for an empty prompt, names each
   unwireable connection on a `topology_unconnectable` 422, shows the server detail on a
   503 (or a provider-neutral sentence) and on a 504 (or `The AI model did not answer in
@@ -3149,6 +3255,8 @@ stream opens are `error` frames, listed at the end.
 | 422 | `{"error": "topology_mixed_types", "groups": [...], "message": "..."}` | resolved devices of more than one topology type after repairs | AI-GEN-15 |
 | 422 | `{"error": "topology_unwireable", "invalid_edges": [...], "message": "..."}`, with `topology_left` when the topology could not be deleted | cabling's validate answered `valid: false` at commit, or reservations refused the create with `unreachable_edges` in shape | AI-COMMIT-10, AI-COMMIT-11, AI-COMMIT-13 |
 | 429 | `{"limit", "used", "remaining": 0, "reset_at"}` | daily quota reached | AI-QUOTA-2, AI-CONV-12, AI-RECIPE-4, AI-PURPOSE-3 |
+| 429 | `{"error": "conversation_busy", "message": "..."}` | a question in a conversation whose last question is still being answered | AI-CONV-14 |
+| 429 | `{"error": "too_many_turns", "message": "..."}` | a question of a person who has three being answered | AI-STREAM-9 |
 | 502 | `AI returned no usable response`, `AI call failed`, `AI returned a response that did not match the expected schema` | generation model failure | AI-GEN-7, AI-GEN-8, AI-GEN-9, AI-GEN-17 |
 | 502 | `AI referenced unknown templates: ...`, `AI proposed more devices than are available: ...`, `AI returned duplicate role names: ...`, `Edge references unknown role: ...`, `AI proposed a self-loop edge ...`, `AI proposed an element_to_element edge ...`, `AI proposed a duplicate edge ...` | a proposal mistake left after the last repair | AI-GEN-10, AI-GEN-11 |
 | 502 | `Unexpected upstream failure (<ExceptionClass>)` | unexpected exception during commit | AI-COMMIT-12 |
@@ -3161,7 +3269,7 @@ stream opens are `error` frames, listed at the end.
 | 502 | `Failed to create reservation: reservations' answer could not be read. ...` | the same, and the topology was deleted: nothing was booked | AI-COMMIT-11 |
 | 502 | `The reservation may have been booked: reservations' answer could not be read, ...` | the same, and the delete gave no answer or another one: not known | AI-COMMIT-11 |
 | 502 | the last three, with `reservations answered with an error (HTTP 500)` in place of `reservations' answer could not be read` | the commit's reservation create answered 500, by what became of the topology's delete | AI-COMMIT-11 |
-| 502 | `Assistant call failed` | buffered assistant model failure with no side effect | AI-TURN-5 |
+| 502 | `Assistant call failed` | buffered assistant model failure with no side effect, or a turn that could not be saved | AI-TURN-5, AI-TURN-11 |
 | 502 | `AI suggestion failed` or `AI returned a malformed suggestion` | identity model failure or bad answer | AI-IDENT-3, AI-IDENT-4 |
 | 502 | `AI recipe drafting failed` | recipe model failure | AI-RECIPE-13 |
 | 502 | `AI classification failed` or `Purpose classifier returned no usable distribution` | purpose model failure | AI-PURPOSE-10, AI-PURPOSE-12 |
@@ -3178,7 +3286,7 @@ stream opens are `error` frames, listed at the end.
 | 504 | `The AI model did not answer in time; no topology was generated. Retry the request.` | a generation model request past its timeout or the deadline | AI-GEN-22 |
 | 504 | `Assistant did not respond within <N>s` | buffered assistant deadline with no side effect and no write of unknown outcome | AI-TURN-5 |
 | 504 | `Reservation seed gather exceeded its deadline` | seed read past 30 seconds | AI-CONV-1 |
-| SSE `error` | `Assistant did not respond within <N>s`, `AI provider is unreachable`, `Assistant call failed`, `Assistant produced no answer` | a streamed turn failed with no side effect and no write of unknown outcome | AI-STREAM-4 |
+| SSE `error` | `Assistant did not respond within <N>s`, `AI provider is unreachable`, `Assistant call failed`, `Assistant produced no answer` | a streamed turn failed with no side effect and no write of unknown outcome, or could not be saved | AI-STREAM-4, AI-TURN-11 |
 
 Successes that report a failure inside: an assistant turn whose later step failed after a
 write landed, or may have landed, answers 200 with `incomplete` set (AI-TURN-6); a commit whose config push
@@ -3279,7 +3387,7 @@ availability chunk (200) and timeout (15 s).
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/ai-orchestrator/tests/` (providers, client, resolver, generator, extractor, committer helpers, tools, docs, recipes, purpose, usage, conversation repo, all with stub providers and mocked HTTP); `tests/unit/test_ai_eval_scoring.py`, `tests/unit/test_compose_settings_wiring.py`, `tests/unit/test_no_yield_inside_cancel_scope.py`; frontend `frontend/src/test/components/AIDialog.test.tsx`, `AICommitDialog.test.tsx`, `AIAssistantTab.test.tsx`, `AIApplyConfirmModal.test.tsx`, `RecipeDraftPanel.test.tsx`, `frontend/src/test/lib/errors.test.ts`, `frontend/src/test/hooks/usePurposeSuggestion.test.tsx` | No unit test calls a real provider |
-| Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_assistant_deep_tool_input_route.py`, `test_assistant_loop_ending_tool_call_route.py`, `test_assistant_run_names_route.py`, `test_assistant_unreadable_answers_route.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
+| Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_assistant_turn_ends_once.py`, `test_assistant_deep_tool_input_route.py`, `test_assistant_loop_ending_tool_call_route.py`, `test_assistant_run_names_route.py`, `test_assistant_unreadable_answers_route.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
 | Integration (running stack) | `tests/integration/test_ai_status.py`, `test_ai_provider_wiring.py`, `test_ai_commit_route.py`, `test_ai_commit_outcomes_live.py`, `test_ai_assistant_multi_turn.py`, `test_ai_assistant_tools.py`, `test_ai_assistant_path_names.py`, `test_ai_assistant_run_names.py`, `test_ai_generate_uploads.py`, `test_ai_generate_window.py`, `test_template_identity.py`, `test_recipe_authoring_gate.py`, `test_execution_configure_gate.py`, `test_purpose_review_flow.py` | The gates, CI's integration job, and the nightly run the stack on the scripted AI mock (issue #1408; `docker-compose.ai-mock.yml`, `infra/ai-mock/ai_mock.py`, docs/specs/TESTING.md): every AI path runs there against fixed answers, and the tests named `*_on_the_mock` and the upload tests assert those answers exactly; the unconfigured 503 tests skip there. The tests that judge a real model's own tool-call choices carry `@pytest.mark.ai_model`, skip on the mock, and run only in the opt-in `make test-integration-ai` against a stack whose `.env` names a real provider; no gate runs them (`tests/unit/test_ai_model_marker_wiring.py`, `tests/unit/test_ai_mock_wiring.py`) |
 | Stress and load | None | No locust task calls an AI route or uploads an archive. `find_path`'s hop names cost one inventory batch read per call, whatever the hop count, pinned at unit level (`test_a_path_with_many_hops_is_named_in_one_read_of_at_most_the_batch_cap`, AI-TOOL-16); a run list costs one such read and one driver read per distinct driver, at most 8 at once (`test_the_name_reads_are_few_and_carry_the_callers_own_token`, `test_many_distinct_drivers_are_read_once_each_and_a_few_at_a_time`, AI-TOOL-17), and a conversation's seed one topology read. A windowed generation's upstream calls are bounded instead, at unit level: one inventory read and at most three availability requests per template (`test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, AI-GEN-18). The PDF and tgz readers' concurrency caps (AI-UPLOAD-22) are exercised at unit level only (`test_at_most_the_cap_of_children_run_at_once`, `test_at_most_the_cap_of_tgz_children_run_at_once`); a locust scenario of concurrent uploads against the mock (issue #1408's optional item) was left out |
 | Browser end-to-end | `tests/e2e/test_ai_feature_gate.py`, `test_ai_generate_dialog.py`, `test_ai_generate_window_playwright.py`, `test_ai_commit_outcome_playwright.py`, `test_recipe_panel_gate.py`, `test_purpose_classify_playwright.py`, `test_tier2_playwright.py` (`test_assistant_stream_token_by_token`), `test_ai_chat_multi_turn.py` | On the AI mock stack all of them run (each skips only on a stack with no AI provider): the classify test asserts the mock's category exactly, and the chat and stream tests assert the mock's `DEFAULT_ANSWER` in each assistant bubble. `tests/e2e/test_device_config_apply_playwright.py` also opens the tab, with both assistant routes answered in the page |
@@ -3309,12 +3417,9 @@ integration, browser, and evaluation suites were read, not run. `test_vllm_live.
 
 ### Open defects
 
-- Issue #2470: of two dry runs asked for in one reply that both land, the confirmation
-  dialog opens for the one inventory answered last, which can be the first (AI-TURN-3).
-
-(#1039 is resolved by AI-CONV-13; #1202 by AI-UPLOAD-19 to
+None at present. (#1039 is resolved by AI-CONV-13; #1202 by AI-UPLOAD-19 to
 AI-UPLOAD-25; #1279 by AI-UPLOAD-8; #1280 by AI-TURN-9; #1409 by AI-UPLOAD-26 to
-AI-UPLOAD-28; #1648 by AI-UPLOAD-9 and AI-UPLOAD-18; #1741 by AI-UPLOAD-29.)
+AI-UPLOAD-28; #1648 by AI-UPLOAD-9 and AI-UPLOAD-18; #1741 by AI-UPLOAD-29; #2470 by AI-TURN-3.)
 
 ### Limits by decision
 

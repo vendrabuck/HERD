@@ -2013,8 +2013,8 @@ nos-test-feature:  ## Run the NOS lab via-stack feature suites (needs a running 
 	[ "$$sig" = 0 ]
 
 # Postgres-live suites: every services/*/tests/*_live_pg.py (in auth, common, cabling,
-# execution, reservations, inventory, secrets, integration, notifications, and
-# user-profile), each run from its own service directory. They prove what the
+# execution, reservations, inventory, secrets, integration, notifications,
+# user-profile, and ai-orchestrator), each run from its own service directory. They prove what the
 # SQLite engine every unit suite uses cannot: advisory locks, row locks and SKIP
 # LOCKED, native enum and uuid columns, collation, VARCHAR width. It began (issue #572) as the ADR 0011
 # sync surface, where the advisory-lock SQL and _SyncSlot's cross-replica
@@ -2346,7 +2346,9 @@ _gate-pg-live-tests:
 	(cd services/user-profile && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_request_text_nul_live_pg.py -v -p no:randomly) && \
 	(cd services/user-profile && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_preferences_concurrent_live_pg.py -v -p no:randomly)
+		uv run pytest tests/test_preferences_concurrent_live_pg.py -v -p no:randomly) && \
+	(cd services/ai-orchestrator && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_assistant_turns_of_one_conversation_live_pg.py -v -p no:randomly)
 
 # Gate phase used by master and everything, run after test-e2e (issue #572):
 # proves the STACK, not just the directory, can authenticate against LDAP.

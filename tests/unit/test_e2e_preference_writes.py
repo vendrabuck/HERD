@@ -89,6 +89,14 @@ UI_ACTIONS = {"goto", "fill", "select_option", "click", "type", "press"}
 # no baseline, so their refusal must be in place before the first UI action.
 REFUSING_TESTS = {
     (
+        "test_failed_reads_playwright",
+        "test_a_classified_reservation_reads_as_classified_while_the_list_fails",
+    ): "page",
+    (
+        "test_failed_reads_playwright",
+        "test_the_review_never_says_no_commands_when_they_could_not_be_read",
+    ): "page",
+    (
         "test_device_untyped_field_values_playwright",
         "test_duplicate_leaves_out_values_under_renamed_fields_and_names_them",
     ): "pw_page",

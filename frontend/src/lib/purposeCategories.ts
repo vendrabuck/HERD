@@ -8,7 +8,9 @@
  * carries after it was removed from the list.
  */
 
+import { loadState, type LoadableQuery } from "@/lib/loadState";
 import { ownValue } from "@/lib/ownValue";
+import type { PurposeCategoriesResponse } from "@/types/reservation.types";
 
 // The literal bucket key the reporting endpoint uses for a null category
 // (GET /reservations/reports/utilization). A reservation's own
@@ -40,4 +42,26 @@ export function humanizePurposeCategory(value: string): string {
 export function purposeCategoryLabel(value: string | null | undefined): string {
   if (isUnclassifiedCategory(value)) return "Unclassified";
   return ownValue(DEFAULT_LABELS, value as string) ?? humanizePurposeCategory(value as string);
+}
+
+/** `loadState`'s predicate for the answer of `usePurposeCategories`. */
+export function isCategoryAnswer(answer: PurposeCategoriesResponse): boolean {
+  return Array.isArray(answer?.categories);
+}
+
+/**
+ * The categories a select offers, from the read of the list. A stored category
+ * is always one of them, so the select shows it as what it is while the list is
+ * loading, when it could not be read, and after the category was taken out of it.
+ */
+export function purposeCategoryChoices(
+  list: LoadableQuery<PurposeCategoriesResponse>,
+  stored: string | null = null,
+): string[] {
+  const listed =
+    loadState(list, undefined, isCategoryAnswer) === "loaded"
+      ? (list.data as PurposeCategoriesResponse).categories
+      : [];
+  if (stored === null || isUnclassifiedCategory(stored) || listed.includes(stored)) return listed;
+  return [...listed, stored];
 }

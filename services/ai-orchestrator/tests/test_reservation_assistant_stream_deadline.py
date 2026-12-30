@@ -1,10 +1,9 @@
 """Issue #946: the streaming turn must end with exactly one terminal frame
-however the deadline lands, including while the generator is suspended at a
-yield because the client (or the middleware) is slow to take a frame.
+however the deadline lands, including while the client (or the middleware) is
+slow to take a frame.
 
 The tests drive the app through raw ASGI with a `send` that stalls on a chosen
-message, which holds the response task at the route's yield past the (very
-short) overall deadline.
+message past the (very short) overall deadline.
 """
 
 import asyncio
@@ -19,7 +18,6 @@ from app.services.ai_client import (
     AssistantToken,
     get_ai_client,
 )
-from starlette.responses import StreamingResponse
 
 from tests.test_reservation_assistant import (  # noqa: F401  (autouse fixtures)
     _GAP_DEVICE_ID,
@@ -208,59 +206,3 @@ async def test_stalled_client_with_no_tool_gets_one_timeout_error(monkeypatch, s
         ).scalar_one()
         msgs = (await db.execute(select(func.count()).select_from(AssistantMessage))).scalar_one()
     assert (convs, msgs) == (0, 0)
-
-
-class _ClosingDispatcher(_GatherGapFakeDispatcher):
-    exited = False
-
-    async def __aexit__(self, *_exc):
-        type(self).exited = True
-
-
-async def _capture_stream_iterator(monkeypatch):
-    """Call the endpoint over httpx but keep the route's body iterator so a test
-    can drive it by hand (and close it while it is suspended at a yield)."""
-    from httpx import ASGITransport, AsyncClient
-
-    captured = {}
-
-    class CapturingResponse(StreamingResponse):
-        def __init__(self, content, **kwargs):
-            captured["iterator"] = content
-            super().__init__(iter([b""]), **kwargs)
-
-    monkeypatch.setattr("app.routes.reservation_assistant.StreamingResponse", CapturingResponse)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        resp = await client.post(
-            _stream_url(),
-            json={"question": "apply it"},
-            headers={"Authorization": f"Bearer {_user_token()}"},
-        )
-    assert resp.status_code == 200
-    return captured["iterator"]
-
-
-@pytest.mark.parametrize("how", ["aclose", "cancel"])
-async def test_consumer_leaving_at_a_yield_closes_inner_generator_without_leaks(monkeypatch, how):
-    monkeypatch.setattr(config_module.settings, "assistant_overall_deadline_s", 30)
-    monkeypatch.setattr("app.routes.reservation_assistant.ToolDispatcher", _ClosingDispatcher)
-    _ClosingDispatcher.exited = False
-    _override_seed()
-    stub = _LandedThenStallStreamAI()
-    app.dependency_overrides[get_ai_client] = lambda: stub
-
-    iterator = await _capture_stream_iterator(monkeypatch)
-    tasks_before = asyncio.all_tasks()
-    first = await anext(iterator)
-    assert first.startswith("event: status")
-    assert not stub.closed
-
-    if how == "aclose":
-        await iterator.aclose()
-    else:
-        with pytest.raises(asyncio.CancelledError):
-            await iterator.athrow(asyncio.CancelledError())
-
-    assert stub.closed, "inner generator left un-closed"
-    assert _ClosingDispatcher.exited, "dispatcher context was not exited"
-    assert asyncio.all_tasks() <= tasks_before, "a task leaked"
