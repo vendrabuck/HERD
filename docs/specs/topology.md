@@ -3083,7 +3083,9 @@ creating them in one batch, or one pair at a time.
 - **TOPO-ADMINUI-5.** After a batch, created lines leave the staging list, rejected lines
   stay with the server's reason, and a line with no answer row stays staged. While the
   batch is out, its lines cannot be removed, no line is added, and neither device can be
-  changed, so the answer always lands on the lines that were sent. \
+  changed, so in the dialog that sent it the answer lands on the lines that were sent.
+  Cancel stays enabled: an answer that arrives after it changes nothing in that dialog, and
+  a full success closes a dialog opened since. \
   Enforced in: `frontend/src/components/admin/connections/bulkStaging.ts` (`applyBulkResult`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/components/topology-editor/wiring/PortPicker.tsx` (`ReviewStrip`); `frontend/src/components/admin/connections/DeviceSearchPicker.tsx` (`DeviceSearchPicker`) \
   Pinned by: `frontend/src/test/components/bulkStaging.test.ts` (`keeps only the rejected line, carrying the server reason`, `keeps a line whose index has NO row: an absent row is not evidence of creation`); `frontend/src/test/components/MultiConnectDialog.test.tsx` (`PARTIAL SUCCESS is never reported as success: rejected rows stay staged with their reason`); `frontend/src/test/components/PortPicker.test.tsx` (`while its batch is out the multi-connection dialog keeps its lines and its devices`, `the multi-connection dialog takes no port while its batch is out`, `a drag begun before the batch went out adds no line when it ends`)
 - **TOPO-ADMINUI-6.** The page's device searches (the filter above the table, which
