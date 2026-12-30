@@ -736,6 +736,7 @@
     "DeviceStatusBatchRequest": {
       "properties": {
         "device_ids": "array",
+        "only_from": "anyOf",
         "status": "#/components/schemas/DeviceStatus"
       },
       "required": [

@@ -121,7 +121,9 @@ class Inventory:
         self.fail = fail
         self.on_reserved = on_reserved
 
-    async def __call__(self, ids, status, *, raise_on_failure=False, succeeded=None):
+    async def __call__(
+        self, ids, status, *, only_from=None, raise_on_failure=False, succeeded=None
+    ):
         self.calls.append(([str(i) for i in ids], status))
         if self.fail:
             if raise_on_failure:
@@ -146,7 +148,7 @@ def seams():
         return [_device(d) for d in ids]
 
     async def best_effort(ids):
-        return [_device(d) for d in ids]
+        return [_device(d, status="RESERVED") for d in ids]
 
     with (
         patch(f"{SVC}._fetch_devices", new=fetch),

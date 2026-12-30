@@ -21,7 +21,7 @@ from app.schemas.reservation import ReservationUpdate
 from app.services.reservation_service import cancel_reservation, update_reservation
 from sqlalchemy import select
 
-from tests._harness import TestSessionLocal
+from tests._harness import TestSessionLocal, reads_reserved
 
 USER_ID = uuid.uuid4()
 HELD = uuid.uuid4()
@@ -72,15 +72,12 @@ def spy():
     """Spy on the inventory status write and stub the other HTTP seams."""
     update = AsyncMock(return_value=[])
 
-    async def fetch_best_effort(ids):
-        return [_device(d) for d in ids]
-
     async def fetch(ids, token):
         return [_device(d) for d in ids]
 
     with (
         patch(f"{SVC}._update_device_statuses", new=update),
-        patch(f"{SVC}._fetch_devices_best_effort", new=fetch_best_effort),
+        patch(f"{SVC}._fetch_devices_best_effort", new=reads_reserved),
         patch(f"{SVC}._fetch_devices", new=fetch),
         patch(f"{SVC}._archive_reservation_fork_best_effort", new=AsyncMock()),
         patch(f"{SVC}._prune_removed_devices_from_fork_best_effort", new=AsyncMock()),

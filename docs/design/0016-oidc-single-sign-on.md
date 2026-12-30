@@ -1409,7 +1409,8 @@ included.
   `error=access_denied` and its own flow's state, because the lab skips Dex's
   approval screen and so has no cancel button; the load class cannot wait the hour
   after expiry that pruning needs, so it plants 1000 rows that expired two hours ago
-  and requires every one pruned, plus exactly one new flow row per begin; and the
+  and requires every one pruned, plus one new flow row per begin (a begin that is
+  out when the run ends may have its row or not); and the
   collision user's local account is inserted through Postgres when absent, because
   the stack is unseeded at this phase and OIDC mode refuses registration (the
   accounts the suites provision are deleted the same way, since auth has no API

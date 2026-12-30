@@ -591,13 +591,17 @@ async def set_device_status(
 
 
 async def set_device_statuses(
-    db: AsyncSession, device_ids: list[uuid.UUID], status: DeviceStatus
-) -> list[uuid.UUID]:
+    db: AsyncSession,
+    device_ids: list[uuid.UUID],
+    status: DeviceStatus,
+    only_from: DeviceStatus | None = None,
+) -> tuple[list[uuid.UUID], list[uuid.UUID]]:
     """Set every device in `device_ids` to `status` in one transaction, all or nothing
-    (issue #1351, INV-STATUS-10).
+    (issue #1351, INV-STATUS-10). With `only_from`, a device at any other status keeps it,
+    judged under the row lock, so no other write comes between (INV-STATUS-14).
 
-    Returns the ids no device row has, in request order. When that list is not empty
-    nothing was written; when it is empty every listed device is at `status`.
+    Returns the ids no device row has, in request order, and the ids now at `status`. When
+    the first list is not empty nothing was written and the second is empty.
 
     Two statements whatever the batch size: one SELECT of the listed rows FOR UPDATE,
     in id order, so a concurrent delete or status write of one of them waits for this
@@ -619,8 +623,8 @@ async def set_device_statuses(
     missing = [d for d in device_ids if d not in current]
     if missing:
         await db.rollback()
-        return missing
-    changing = [d for d, was in current.items() if was != status]
+        return missing, []
+    changing = [d for d, was in current.items() if was != status and only_from in (None, was)]
     if changing:
         await db.execute(
             update(Device)
@@ -629,4 +633,4 @@ async def set_device_statuses(
             .execution_options(synchronize_session=False)
         )
     await db.commit()
-    return []
+    return [], [d for d, was in current.items() if d in changing or was == status]
