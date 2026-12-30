@@ -1,5 +1,6 @@
-"""Which VLAN number each join of a wiring pass is driven with, and what is recorded on a
-join that is assigned none (WIRE-VLAN-3)."""
+"""Which VLAN number each join of a wiring pass is driven with, what is recorded on a join
+that is assigned none (WIRE-VLAN-3), and how a retry's join leaves an allocation that no
+longer reaches its switch (WIRE-RETRY-32)."""
 
 from __future__ import annotations
 
@@ -7,11 +8,21 @@ import logging
 import uuid
 from dataclasses import dataclass
 
+from sqlalchemy.exc import IntegrityError
+
 from app.models.l2_port_assignment import L2PortAssignment
 from app.services import l2_membership_service, vlan_service
 from app.services.l1_assignment_service import hold_wiring_state
-from app.services.l2_membership_service import _pending_join_elsewhere, membership_owes_undo
-from app.services.vlan_service import FabricResolver
+from app.services.l2_membership_service import (
+    JOIN_MOVED_PENDING_REMOVAL,
+    _log_moved_join_parked,
+    _park_moved_join,
+    _pending_join_elsewhere,
+    membership_owes_undo,
+)
+from app.services.l2_port_drive import live_rows_of_port
+from app.services.ledger_live_key import insert_live_row, lose_round_on_unique_refusal
+from app.services.vlan_service import FabricResolver, hold_active_allocation
 from app.services.wiring_claim import WiringRowClaims, settle_guard
 
 logger = logging.getLogger(__name__)
@@ -165,6 +176,68 @@ async def record_refused_join(
                 return True
             now = await db.get(L2PortAssignment, read.id, populate_existing=True)
             return now is not None and now.status == "FAILED" and now.intended == "ACTIVE"
+
+
+async def move_pending_join(
+    get_db_session, read: L2PortAssignment, va_id: uuid.UUID, *, claims: WiringRowClaims
+) -> bool:
+    """Move a pending join a retry read, whose ACTIVE allocation no longer reaches the switch,
+    to `va_id`, the allocation it was assigned instead; whether the join may be started there.
+
+    The row read goes to `va_id` as it is, with its attempts and its reason: nothing was driven
+    yet. A row of the port in its place owes the removal from the allocation it left, as when a
+    save's join leaves an ACTIVE one (WIRE-LEDGER-3); both are written in one commit. It is the
+    join that keeps its row, so a save that read the row before finds the join on it, claimed,
+    ACTIVE, or pending, as it does when a retry moves a join off a RELEASED allocation.
+
+    When the port has a pending join on `va_id` already, that one stands for it and is driven
+    as the row it is: the row read owes the removal. Nothing is written when the reservation has
+    ended, when `va_id` was released since, when the row is not as it was read, and when the
+    port is ACTIVE or has a row on `va_id` that owes a removal: a later pass reads what the
+    rows then say."""
+    left = read.vlan_assignment_id
+    async with get_db_session() as db:
+        if await hold_wiring_state(db, read.reservation_id) or not await hold_active_allocation(
+            db, va_id
+        ):
+            await db.rollback()
+            return False
+        # All of the port's rows, in the one order every pass locks them in.
+        rows = await live_rows_of_port(db, read.reservation_id, read.switch_device_id, read.port)
+        async with settle_guard(db, read, claims) as writable:
+            if not writable or any(row.status == "ACTIVE" for row in rows):
+                return False
+            there = next((row for row in rows if row.vlan_assignment_id == va_id), None)
+            if there is not None:
+                if (there.status, there.intended) == ("FAILED", "ACTIVE") and (
+                    await _park_moved_join(db, read.id, left)
+                ):
+                    _log_moved_join_parked(there, left)
+                return False
+            own = next(row for row in rows if row.id == read.id)
+            own.vlan_assignment_id = va_id
+            try:
+                # Before the insert below: a port has one live row on each allocation.
+                await db.flush()
+            except IntegrityError as exc:  # a row this pass did not wait for is on it now
+                await lose_round_on_unique_refusal(db, exc)
+                return False
+            owed = L2PortAssignment(
+                reservation_id=read.reservation_id,
+                vlan_assignment_id=left,
+                switch_device_id=read.switch_device_id,
+                port=read.port,
+                status="FAILED",
+                intended="RELEASED",
+                attempts=0,
+                last_error=JOIN_MOVED_PENDING_REMOVAL,
+            )
+            if not await insert_live_row(
+                db, owed, f"L2 owed removal of switch {own.switch_device_id}"
+            ):
+                return False
+            _log_moved_join_parked(own, left)
+            return True
 
 
 async def drivable_joins(

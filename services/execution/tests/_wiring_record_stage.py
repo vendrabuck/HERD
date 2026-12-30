@@ -327,7 +327,8 @@ async def _seed_two_rows(
 
 
 def _batch_patches(*reservations):
-    """The tick's due selects, real, narrowed to these reservations."""
+    """The tick's due selects, real, narrowed to these reservations, and cabling's answer for
+    the switch: one component, which each allocation that lists the switch reaches."""
 
     def _narrow(real):
         async def _scoped(db, limit, max_attempts, now=None):
@@ -340,6 +341,9 @@ def _batch_patches(*reservations):
         patch("app.services.wiring_retry_service.due_failed_rows", new=_narrow(due_failed_rows)),
         patch(
             "app.services.wiring_retry_service.due_failed_l2_rows", new=_narrow(due_failed_l2_rows)
+        ),
+        patch(
+            "app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=uuid.uuid4())
         ),
     ]
 
