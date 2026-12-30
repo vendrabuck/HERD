@@ -1,6 +1,6 @@
 import { http, HttpResponse } from "msw";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -125,6 +125,20 @@ describe("Save profile on the Settings page", () => {
     expect(nameField()).toHaveValue("Ada L.");
   });
 
+  it("a save made while the browser is offline is not held for later", async () => {
+    render(wrap(<SettingsPage />));
+    await screen.findByRole("button", { name: "Save profile" });
+    onlineManager.setOnline(false);
+    try {
+      answer = () => HttpResponse.error();
+      typeAndSave("Ada L.");
+      await waitFor(() => expect(errors()).toEqual([{ text: LOST, stays: true }]));
+      expect(saveButton()).toBeEnabled();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
   it("a refusal says why", async () => {
     answer = () =>
       HttpResponse.json({ detail: [{ loc: ["body", "full_name"], msg: "too long", type: "x" }] }, { status: 422 });
@@ -136,7 +150,7 @@ describe("Save profile on the Settings page", () => {
 });
 
 describe("the admin's Edit profile dialog", () => {
-  it("a late success for one account closes no dialog opened for another", async () => {
+  it.each([["closed first", true], ["opened in its place", false]])("a late success for one account closes no dialog opened for another, %s", async (_what, closed) => {
     let release!: () => void;
     const held = new Promise<void>((resolve) => (release = resolve));
     answer = async (name) => {
@@ -153,7 +167,7 @@ describe("the admin's Edit profile dialog", () => {
     const { rerender } = render(page(person("u1", "One")));
     typeAndSave("Uno");
     await waitFor(() => expect(sent).toEqual(["Uno"]));
-    rerender(page(null));
+    if (closed) rerender(page(null));
     rerender(page(person("u2", "Two")));
     // The other account's form is its own: nothing of it is out.
     expect(saveButton()).toHaveTextContent("Save profile");

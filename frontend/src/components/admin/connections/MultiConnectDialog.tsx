@@ -173,7 +173,7 @@ export function MultiConnectDialog({
   };
 
   const handleConfirm = () => {
-    if (!deviceA || !deviceB || !canConfirm || check.isUnread) return;
+    if (!deviceA || !deviceB || !canConfirm) return;
     if (lines.length > BULK_CONNECTION_LIMIT) {
       say(`Batches are capped at ${BULK_CONNECTION_LIMIT} connections; remove some lines`);
       return;

@@ -114,9 +114,15 @@ describe("BulkImportExport refused import (issue #1575)", () => {
   function openWithFile(
     onImport: (file: File, format: BulkFormat, dryRun: boolean) => Promise<BulkImportReport>,
     resourceLabel = "devices",
+    onImported?: () => void,
   ) {
     render(
-      <BulkImportExport resourceLabel={resourceLabel} onExport={vi.fn()} onImport={onImport} />,
+      <BulkImportExport
+        resourceLabel={resourceLabel}
+        onExport={vi.fn()}
+        onImport={onImport}
+        onImported={onImported}
+      />,
     );
     fireEvent.click(screen.getByText("Import"));
     const file = new File(["["], `${resourceLabel}.json`, { type: "application/json" });
@@ -191,6 +197,14 @@ describe("BulkImportExport refused import (issue #1575)", () => {
     openWithFile(vi.fn().mockRejectedValue(refusal(403)), "topologies");
     fireEvent.click(screen.getByText("Import now"));
     expect(await alertText()).toBe("Failed to import topologies");
+  });
+
+  it.each([["Import now", 1], ["Dry run", 0]])("after a lost answer to %s the list is read again %i times", async (button, reads) => {
+    const onImported = vi.fn();
+    openWithFile(vi.fn().mockRejectedValue(refusal(502)), "topologies", onImported);
+    fireEvent.click(screen.getByText(button));
+    await alertText();
+    expect(onImported).toHaveBeenCalledTimes(reads);
   });
 
   it("an import with no usable answer says what may have been imported", async () => {

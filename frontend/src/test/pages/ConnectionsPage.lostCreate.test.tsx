@@ -8,6 +8,7 @@ const toastSuccess = vi.hoisted(() => vi.fn());
 const toastError = vi.hoisted(() => vi.fn());
 vi.mock("react-hot-toast", () => ({ default: { success: toastSuccess, error: toastError, dismiss: vi.fn() } }));
 
+import { CABLES_READ_AGAIN_LIMIT_MS } from "@/api/connections";
 import { createQueryClient } from "@/lib/createQueryClient";
 import { ConnectionsPage } from "@/pages/admin/ConnectionsPage";
 import type { ConnectionCreate } from "@/types/connection.types";
@@ -99,6 +100,7 @@ const FORMS = {
 type FormName = keyof typeof FORMS;
 const FORM_NAMES = Object.keys(FORMS) as FormName[];
 
+const never = new Promise<never>(() => {});
 const errors = () => toastError.mock.calls.map(([message, options]) => ({ text: toastText(message), stays: options?.duration === Infinity }));
 const dialog = () => screen.queryByRole("dialog");
 const settled = () => act(async () => { for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0)); });
@@ -244,6 +246,33 @@ describe.each(FORM_NAMES)("the %s form", (name) => {
     expect(screen.getAllByText(name === "batch" ? "stored now" : /a connection between these two ports is stored/)).toHaveLength(form.count);
   });
 
+  it.each([
+    ["is never answered", () => never],
+    ["answers something else", () => HttpResponse.json({ items: [{ id: "c1" }], total: 1, skip: 0, limit: 500 })],
+  ])("a read after a lost answer that %s is not taken as none: the button stays held", async (_what, reply) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    try {
+      answer = (keep) => {
+        keep();
+        return HttpResponse.error();
+      };
+      await openPage(name);
+      server.use(
+        http.get("/api/cabling/connections", ({ request }) =>
+          new URL(request.url).searchParams.has("device_id") ? reply() : undefined,
+        ),
+      );
+      fireEvent.click(form.button());
+      await waitFor(() => expect(errors()).toEqual([{ text: form.lost, stays: true }]));
+      await act(() => vi.advanceTimersByTimeAsync(CABLES_READ_AGAIN_LIMIT_MS));
+      await screen.findByText(form.unread);
+      expect(form.button()).toBeDisabled();
+      expect(screen.queryByText(/The connections were read again/)).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("a double click before the page has drawn the first sends once", async () => {
     answer = (keep, items) => {
       keep();
@@ -340,6 +369,7 @@ describe("the batch form alone", () => {
   it.each([
     ["a row missing", (items: ConnectionCreate[]) => ({ created: items.length, rejected: 0, rows: [{ index: 0, status: "created", error: null }] })],
     ["the same row twice", () => ({ created: 2, rejected: 0, rows: [0, 0].map((index) => ({ index, status: "created", error: null })) })],
+    ["a row too many", () => ({ created: 3, rejected: 0, rows: [0, 1, 2].map((index) => ({ index, status: "created", error: null })) })],
     ["a row with another status", () => ({ created: 2, rejected: 0, rows: [0, 1].map((index) => ({ index, status: "done", error: null })) })],
   ])("a 200 with %s does not say what was created", async (_what, body) => {
     answer = (keep, items) => {
@@ -361,6 +391,22 @@ describe("the batch form alone", () => {
     fireEvent.click(form.button());
     await waitFor(() => expect(screen.getByTestId("submit-summary")).toHaveTextContent("1 of 2 staged connections are stored."));
     expect(screen.getAllByText("stored now")).toHaveLength(1);
+  });
+
+  it.each([["answered", false], ["refused", true]])("another device chosen while the cables are read ends the wait, and the read %s later says nothing", async (_what, fails) => {
+    answer = () => HttpResponse.error();
+    await openPage("batch");
+    let release!: () => void;
+    holdReads = new Promise((resolve) => (release = resolve));
+    fireEvent.click(form.button());
+    await screen.findByText(form.reading);
+    fireEvent.click(screen.getAllByRole("button", { name: "Change" })[0]);
+    expect(screen.queryByText(form.reading)).not.toBeInTheDocument();
+    readFails = fails;
+    release();
+    await settled();
+    expect(screen.queryByTestId("submit-summary")).not.toBeInTheDocument();
+    expect(screen.queryByText(form.unread)).not.toBeInTheDocument();
   });
 
   it("a line that was a duplicate before the batch is said to be stored only when there is one cable more", async () => {
