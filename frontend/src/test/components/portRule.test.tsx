@@ -141,6 +141,7 @@ describe("which pairs may be joined", () => {
     [ONE, "eth1", "eth1", "Cannot connect a port to itself"],
     [ONE, "eth1", "eth2", null],
     [ONE, "eth1", "ETH1", null],
+    [ONE, "eth1", "eth1 ", null],
     [TWO, "eth1", "eth1", null],
   ])("%o %s to %s", (deviceIds, source, target, refusal) => {
     expect(pairRefusal(deviceIds, source, target)).toBe(refusal);

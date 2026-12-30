@@ -313,6 +313,27 @@ describe.each([
     expect(row("tp1")).toHaveAttribute("aria-pressed", "false");
   });
 
+  it("with a line drawn, confirm is disabled while the cabling is not known, and the line stays", () => {
+    open();
+    drag(row("sp1"), row("tp1"));
+    const confirm = () => screen.getByRole("button", { name: /^(Add|Create) 1 connection$/ });
+    expect(confirm()).toBeEnabled();
+    mockUseDeviceConnections.mockReturnValue({ data: undefined, isLoading: true });
+    fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "eth" } });
+    expect(confirm()).toBeDisabled();
+    mockUseDeviceConnections.mockReturnValue({ data: EMPTY_CONNECTIONS, isLoading: false });
+    fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "" } });
+    expect(confirm()).toBeEnabled();
+  });
+
+  it("Connect 1:1 in order never reaches past the left column's filter", () => {
+    open();
+    fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "eth3" } });
+    fireEvent.click(screen.getByRole("button", { name: "Connect 1:1 in order" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review (1)" }));
+    expect(screen.getByRole("button", { name: "Remove eth3 to 0/0/1" })).toBeInTheDocument();
+  });
+
   it("Connect 1:1 in order starts at the first port each filter shows", () => {
     open();
     fireEvent.change(screen.getByLabelText("Filter target ports"), { target: { value: "0/0/3" } });
@@ -781,6 +802,17 @@ describe.each([
       const filter = screen.getByLabelText(`Filter ${side} ports`);
       fireEvent.change(filter, { target: { value: other } });
       expect(drawn()).toHaveAttribute("d", hidden);
+      fireEvent.change(filter, { target: { value: "" } });
+      expect(drawn()).toHaveAttribute("d", curve(54, 82));
+      expect(drawn()).toHaveAttribute("opacity", "1");
+    });
+
+    it("rows that only come, below one that stays, are measured too", () => {
+      open();
+      drag(row("sp1"), row("tp2"));
+      const filter = screen.getByLabelText("Filter target ports");
+      fireEvent.change(filter, { target: { value: "0/0/1" } });
+      expect(drawn()).toHaveAttribute("d", curve(54, 260));
       fireEvent.change(filter, { target: { value: "" } });
       expect(drawn()).toHaveAttribute("d", curve(54, 82));
       expect(drawn()).toHaveAttribute("opacity", "1");
