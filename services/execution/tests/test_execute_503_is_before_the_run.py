@@ -2,18 +2,23 @@
 push answered with one as failed, and one answered with any other 5xx as not known
 (AI-COMMIT-23 in docs/specs/ai-features.md).
 
-A scan of the three modules a call goes through: the functions that raise a 503 are the
-ones named here, and no function called from the write of the run on, directly or through
-other functions of these modules, is one of them. A new 503 fails it until its place is
-judged. It sees an `HTTPException` whose status is written out, as the number or as
-FastAPI's `HTTP_503_SERVICE_UNAVAILABLE`, and calls by a function's own name; a 503 that
-comes from another module, or through a constant of HERD's own or another exception, is not
-seen.
+Two scans. In every module of the service, the functions that write a 503 are the ones
+named here, so a new one fails until its place is judged; a 503 is the number or its name
+in `status` or `HTTPStatus`, anywhere but in a comparison. And in the three modules a push
+goes through, no function used from the write of the run on, directly or through other
+functions of these modules, is one of the named ones; nor is one used by the configure
+lease, which ends after the run.
+
+Not seen: a status that is not written out (one relayed from another service's answer), a
+503 made outside the service's own code (`herd_common`, a library, a proxy), a named
+function used after the run by way of a fourth module, and one used on an earlier line that
+runs again after the run, as in a loop.
 """
 
 import ast
 from pathlib import Path
 
+import pytest
 from app.routers import executions
 from app.services import configure_lease, execution_service
 
@@ -22,88 +27,110 @@ BEFORE_THE_RUN = {
     "_assert_ports_unprotected",
     "_fetch_inventory_internal",
 }
-# Of the other routes: a run retry's and the two wiring retries'.
-OTHER_ROUTES = {"_recover_masked_kwargs", "internal_wiring_retry", "redrive_pinned_release_rows"}
-
-
-def _functions(module) -> dict[str, ast.AST]:
-    tree = ast.parse(Path(module.__file__).read_text())
-    return {
-        node.name: node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-    }
-
+# Of the other routes: a run retry's, the two wiring retries', and the run and health reads'.
+OTHER_ROUTES = {
+    "_recover_masked_kwargs",
+    "internal_wiring_retry",
+    "redrive_pinned_release_rows",
+    "resolve_caller_visibility",
+}
 
 FUNCTIONS = {
-    name: function
+    node.name: node
     for module in (executions, execution_service, configure_lease)
-    for name, function in _functions(module).items()
+    for node in ast.walk(ast.parse(Path(module.__file__).read_text()))
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
 }
 
 
-def _is_503(value: ast.expr) -> bool:
-    written = ast.unparse(value).split(".")[-1]
-    return written in ("503", "HTTP_503_SERVICE_UNAVAILABLE")
+def _name(node: ast.AST) -> str | None:
+    """The last part of a name or an attribute, None for any other node."""
+    return getattr(node, "attr", None) or getattr(node, "id", None)
 
 
-def _raises_503(function: ast.AST) -> bool:
-    return any(
-        isinstance(call, ast.Call)
-        and ast.unparse(call.func) == "HTTPException"
-        and any(
-            _is_503(value)
-            for value in [
-                *call.args[:1],
-                *(k.value for k in call.keywords if k.arg == "status_code"),
-            ]
-        )
-        for call in ast.walk(function)
-    )
+def _writes_503(node: ast.AST) -> bool:
+    if isinstance(node, ast.Compare):
+        return False
+    if isinstance(node, ast.Constant) and node.value == 503:
+        return True
+    if _name(node) in ("HTTP_503_SERVICE_UNAVAILABLE", "SERVICE_UNAVAILABLE"):
+        return True
+    return any(_writes_503(child) for child in ast.iter_child_nodes(node))
 
 
-def _calls(function: ast.AST) -> list[tuple[int, str]]:
-    """Each call in it, in the order of the lines: its line and the function's own name."""
-    return sorted(
-        (call.lineno, ast.unparse(call.func).split(".")[-1])
-        for call in ast.walk(function)
-        if isinstance(call, ast.Call)
-    )
+def _writers_of_503(source: str) -> set[str]:
+    """The top-level functions and classes that write one, and any other statement that does."""
+    return {
+        getattr(statement, "name", None) or ast.unparse(statement)
+        for statement in ast.parse(source).body
+        if _writes_503(statement)
+    }
+
+
+def _used(function: str, first: str | None = None) -> set[str]:
+    """The functions of the three modules `function` names, called or passed on; with
+    `first`, from the line of its one use of `first` on."""
+    names = [
+        (node.lineno, _name(node))
+        for node in ast.walk(FUNCTIONS[function])
+        if _name(node) in FUNCTIONS
+    ]
+    start = 0
+    if first is not None:
+        [start] = [line for line, name in names if name == first]
+    return {name for line, name in names if line >= start}
 
 
 def _reached(names: set[str]) -> set[str]:
-    """`names` and every function of the three modules they call, however far down."""
+    """`names` and every function of the three modules they use, however far down."""
     reached: set[str] = set()
-    waiting = names & FUNCTIONS.keys()
+    waiting = set(names)
     while waiting:
         reached |= waiting
-        waiting = {
-            called for name in waiting for _line, called in _calls(FUNCTIONS[name])
-        } & FUNCTIONS.keys() - reached
+        waiting = {used for name in waiting for used in _used(name)} - reached
     return reached
 
 
-def _called_from(function: str, first: str) -> set[str]:
-    """What `function` calls from its one call of `first` on, that call included."""
-    calls = _calls(FUNCTIONS[function])
-    [start] = [line for line, called in calls if called == first]
-    return {called for line, called in calls if line >= start}
-
-
-def test_the_503s_of_the_modules_a_push_goes_through_are_the_ones_named_here():
-    found = {name for name, function in FUNCTIONS.items() if _raises_503(function)}
+def test_the_functions_of_the_service_that_write_a_503_are_the_ones_named_here():
+    app = Path(executions.__file__).parents[1]
+    found = {name for file in app.rglob("*.py") for name in _writers_of_503(file.read_text())}
     assert found == BEFORE_THE_RUN | OTHER_ROUTES
 
 
 def test_each_503_of_a_push_comes_before_the_run_is_written():
     raising = BEFORE_THE_RUN | OTHER_ROUTES
-    # The route once it has called what runs the action, and that function from the write of
-    # the run on.
+    # The route once it has called what runs the action, that function from the write of the
+    # run on, and the lease it holds around both.
     after = _reached(
-        _called_from("manual_execute", "run_driver_action") - {"run_driver_action"}
-        | _called_from("run_driver_action", "create_execution_run")
+        _used("manual_execute", "run_driver_action") - {"run_driver_action"}
+        | _used("run_driver_action", "create_execution_run")
+        | {"device_lease"}
     )
-    assert {"create_execution_run", "_drive_run", "store_run_result"} <= after
+    assert {"create_execution_run", "_drive_run", "store_run_result", "_release"} <= after
     assert after & raising == set()
     # The scan does reach what a push refuses with, from the route.
     assert _reached({"manual_execute"}) & raising == BEFORE_THE_RUN
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "raise HTTPException(503, 'x')",
+        "raise fastapi.HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE)",
+        "raise HTTPException(HTTPStatus.SERVICE_UNAVAILABLE)",
+        "return JSONResponse({}, status_code=503)",
+        "answer.status_code = 503",
+        "raise HTTPException(503 if late == 1 else 409)",
+    ],
+)
+def test_a_503_is_seen_however_it_is_written(statement):
+    assert _writers_of_503(f"async def f():\n    {statement}\n") == {"f"}
+    assert _writers_of_503("NOT_NOW = 503\n") == {"NOT_NOW = 503"}
+
+
+@pytest.mark.parametrize(
+    "statement",
+    ["raise HTTPException(409)", "return answer.status_code == 503", "'''Answers 503.'''"],
+)
+def test_what_answers_no_503_is_left_alone(statement):
+    assert _writers_of_503(f"async def f():\n    {statement}\n") == set()
