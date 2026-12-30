@@ -86,8 +86,11 @@ async def schema():
 
 @pytest.fixture
 async def sessions(schema):
-    settings = {"search_path": schema, "application_name": schema}
-    engine = create_async_engine(PG_DSN, pool_size=20, connect_args={"server_settings": settings})
+    engine = create_async_engine(
+        PG_DSN,
+        pool_size=20,
+        connect_args={"server_settings": {"search_path": schema, "application_name": schema}},
+    )
     await assert_connected_schema(engine, schema)
     yield async_sessionmaker(engine, expire_on_commit=False)
     await engine.dispose()
@@ -513,6 +516,17 @@ async def test_a_create_waits_for_a_change_of_the_group_under_way(
         await (other.commit() if ends == "committed" else other.rollback())
         assert await asyncio.wait_for(create, 10) == ("created", None)
     assert await _stored(sessions) == {"new": [] if ends == "committed" else ["No Pool"]}
+
+
+@pytest.mark.parametrize("creator", CREATORS)
+async def test_a_create_does_not_wait_for_an_edit_that_keeps_the_groups_name(
+    client, sessions, lab, creator
+):
+    """Another request's open edit of the description holds up no create."""
+    async with sessions() as other:
+        await other.execute(update(DeviceGroup).values(description="edited"))
+        assert await asyncio.wait_for(_create(client, lab, creator), 10) == ("created", None)
+        assert await _stored(sessions) == {"new": ["No Pool"]}
 
 
 @pytest.mark.parametrize("creator", CREATORS)

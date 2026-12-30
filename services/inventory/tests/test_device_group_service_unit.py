@@ -483,17 +483,21 @@ async def test_get_no_pool_group_not_exists():
 
 @pytest.mark.asyncio
 async def test_add_device_to_no_pool_success():
-    """The device joins the group named "No Pool" and no other, however like its name."""
+    """The device joins the group named "No Pool" and no other, however like its name;
+    the memberships that are there, its own and another device's, are neither changed nor
+    taken for this one."""
     async with TestSessionLocal() as db:
-        for name in ("Lab", "No Pool 2", "no pool"):
+        for name in ("No Pool 2", "no pool"):
             await create_device_group(db, name, None)
+        lab = await create_device_group(db, "Lab", None)
         no_pool = await create_device_group(db, "No Pool", "Default")
         dev = await _make_device(db, "NPDev")
         other = await _make_device(db, "Other")
+        there = {(lab.id, dev.id), (no_pool.id, other.id)}
+        await _seed_memberships(db, there)
         await add_device_to_no_pool(db, dev.id)
 
-        assert await _memberships(db) == {(no_pool.id, dev.id)}
-        assert other.id != dev.id
+        assert await _memberships(db) == there | {(no_pool.id, dev.id)}
 
 
 @pytest.mark.asyncio
