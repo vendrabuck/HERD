@@ -796,7 +796,7 @@ export function useAcceptPurposeSuggestion() {
   return useMutation({
     mutationFn: ({ id, purposeCategory }: { id: string; purposeCategory: string | null }) =>
       acceptPurposeSuggestion(id, purposeCategory),
-    onSuccess: () => {
+    onSettled: () => {
       queryClient.invalidateQueries({ queryKey: purposeReviewQueryKey });
       queryClient.invalidateQueries({ queryKey: ["reservations"] });
     },

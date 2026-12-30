@@ -14,6 +14,7 @@ import { useAuthStore } from "@/stores/authStore";
 import { DeviceGroupDetailPage } from "@/pages/admin/DeviceGroupDetailPage";
 import { GroupDetailPage } from "@/pages/admin/GroupDetailPage";
 import { server } from "../mocks/server";
+import { toastText } from "../toastText";
 
 // Issue #2333: an item ticked for an add was deleted by somebody else, so the add is
 // refused. On all three uses of the transfer list, against the real page, the real
@@ -95,6 +96,7 @@ interface Use {
   to: string;
   refusal: { status: number; sentence: string };
   fallback: string;
+  lost: string;
   added: string;
 }
 
@@ -113,6 +115,7 @@ const USES: Use[] = [
     to: "members",
     refusal: { status: 404, sentence: "Users not found: " },
     fallback: "Failed to add members",
+    lost: "No usable answer came back, so the members may have been added. Check the list before trying again.",
     added: "1 member(s) added",
   },
   {
@@ -130,6 +133,7 @@ const USES: Use[] = [
     to: "group devices",
     refusal: { status: 422, sentence: "Devices not found: " },
     fallback: "Failed to add devices",
+    lost: "No usable answer came back, so the devices may have been added. Check the list before trying again.",
     added: "1 device(s) added",
   },
   {
@@ -149,6 +153,7 @@ const USES: Use[] = [
     // this add names one: the sentence is made up in the wording of the other two.
     refusal: { status: 422, sentence: "User groups not found: " },
     fallback: "Failed to assign user groups",
+    lost: "No usable answer came back, so the user groups may have been assigned. Check the list before trying again.",
     added: "1 user group(s) assigned",
   },
 ];
@@ -291,5 +296,30 @@ describe.each(USES.map((use) => [use.name, use] as const))("%s, a refused add (i
     await refusedOnce(() => new HttpResponse(null, { status: 403 }), use.fallback);
     expect(sent).toHaveLength(1);
     expect(toastSuccess).not.toHaveBeenCalled();
+  });
+
+  // Issue #2489: with no usable answer the add may be stored, so it is not called failed.
+  it.each([
+    ["a cut connection", () => HttpResponse.error(), true],
+    ["a 500", () => HttpResponse.json({ detail: "Internal Server Error" }, { status: 500 }), true],
+    ["a gateway's 502", () => new HttpResponse("Bad Gateway", { status: 502 }), true],
+    ["a gateway's 503", () => new HttpResponse("no available server", { status: 503 }), false],
+  ])("%s says that the items may have been added, until dismissed, and shows what is stored", async (_what, reply, kept) => {
+    const list = await show(use, () => {
+      if (kept) stored = [GONE, KEPT];
+      return reply();
+    });
+    list.tick(GONE);
+    list.tick(KEPT);
+    const before = reads.detail;
+    fireEvent.click(list.button());
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    expect(toastText(toastError.mock.calls[0][0])).toBe(use.lost);
+    expect(toastError.mock.calls[0][1]).toMatchObject({ duration: Infinity });
+    await waitFor(() => expect(reads.detail).toBeGreaterThan(before));
+    // An item the group holds now is offered for removal, not for a second add.
+    if (kept) await waitFor(() => expect(list.button()).toBeDisabled());
+    else expect(list.button()).toHaveTextContent("Move 2");
+    expect(sent).toHaveLength(1);
   });
 });

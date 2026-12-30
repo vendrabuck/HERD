@@ -20,7 +20,7 @@ import { forTheAccountSignedIn } from "@/lib/signedInAccount";
 // Query-key factory. Splits the "devices" namespace into list queries (paginated,
 // all-names, all filtered, by ids) and detail queries (per-id). Mutations invalidate
 // lists as a group while patching the detail cache surgically.
-const deviceKeys = {
+export const deviceKeys = {
   all: ["devices"] as const,
   lists: () => [...deviceKeys.all, "list"] as const,
   paginated: (filters: DeviceFilters | undefined, skip: number, limit: number) =>

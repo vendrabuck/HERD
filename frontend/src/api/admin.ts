@@ -24,7 +24,7 @@ async function setUserRole({ userId, role }: { userId: string; role: string }): 
   return resp.data;
 }
 
-async function updateUserProfile({
+export async function updateUserProfile({
   userId,
   profile,
 }: {

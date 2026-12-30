@@ -1,13 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Connection } from "@/types/connection.types";
 
-/** A create with no usable answer, and the cables read again after it. */
-interface LostCreate {
-  /** The device whose cables show whether the create was stored. */
-  deviceId: string;
-  state: "reading" | "failed" | "read";
-  error: unknown;
-}
+/** The read of the cables after a create with no usable answer; `retrying` after a failed one. */
+type ReadAgain =
+  | { state: "reading" | "read" }
+  | { state: "failed"; error: unknown; retrying: boolean };
 
 /**
  * What a form that creates cables does after a create with no usable answer (issue
@@ -18,7 +15,7 @@ interface LostCreate {
  * `readAgain` replaced, or that ends after the form is gone.
  */
 export function useCablesReadAgain(read: (deviceId: string) => Promise<Connection[]>) {
-  const [lost, setLost] = useState<LostCreate | null>(null);
+  const [lost, setLost] = useState<ReadAgain | null>(null);
   const awaited = useRef<object | null>(null);
   const last = useRef<{ deviceId: string; onRead: (cables: Connection[]) => void } | null>(null);
   useEffect(
@@ -33,14 +30,15 @@ export function useCablesReadAgain(read: (deviceId: string) => Promise<Connectio
       const own = {};
       awaited.current = own;
       last.current = { deviceId, onRead };
-      setLost({ deviceId, state: "reading", error: null });
+      // A failed read stays said while it is tried again, so Retry keeps its focus.
+      setLost((now) => (now?.state === "failed" ? { ...now, retrying: true } : { state: "reading" }));
       try {
         const cables = await read(deviceId);
         if (awaited.current !== own) return;
-        setLost({ deviceId, state: "read", error: null });
+        setLost({ state: "read" });
         onRead(cables);
       } catch (error) {
-        if (awaited.current === own) setLost({ deviceId, state: "failed", error });
+        if (awaited.current === own) setLost({ state: "failed", error, retrying: false });
       }
     },
     [read],
@@ -58,8 +56,7 @@ export function useCablesReadAgain(read: (deviceId: string) => Promise<Connectio
     readAgain,
     retry,
     forget,
-    isReading: lost?.state === "reading",
     isUnread: lost !== null && lost.state !== "read",
-    error: lost?.state === "failed" ? lost.error : null,
+    failure: lost?.state === "failed" ? lost : null,
   };
 }

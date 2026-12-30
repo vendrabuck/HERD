@@ -4,7 +4,7 @@ import type { useCablesReadAgain } from "./useCablesReadAgain";
 /** Why a form's button is held after a create with no usable answer, and the way on. */
 export function CablesUnreadNotice({ check }: { check: ReturnType<typeof useCablesReadAgain> }) {
   if (!check.isUnread) return null;
-  if (check.isReading) {
+  if (!check.failure) {
     return (
       <p role="status" className="text-xs text-gray-600">
         Reading the connections again to see what was created...
@@ -13,11 +13,11 @@ export function CablesUnreadNotice({ check }: { check: ReturnType<typeof useCabl
   }
   return (
     <LoadError
-      what="the connections again"
-      error={check.error}
+      what="the stored connections"
+      error={check.failure.error}
       note="Until they are read, it is not known what was created."
       onRetry={check.retry}
-      retrying={false}
+      retrying={check.failure.retrying}
       compact
     />
   );

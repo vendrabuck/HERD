@@ -47,7 +47,7 @@ async function getCurrentUser(): Promise<User> {
   return resp.data;
 }
 
-async function updateMyProfile(profile: ProfileUpdate): Promise<User> {
+export async function updateMyProfile(profile: ProfileUpdate): Promise<User> {
   const resp = await apiClient.patch<User>("/auth/me/profile", profile, {
     limitMs: SETTINGS_SAVE_LIMIT_MS,
   });
