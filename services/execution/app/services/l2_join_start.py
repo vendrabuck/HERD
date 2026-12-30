@@ -34,7 +34,7 @@ from app.services.l2_membership_service import (
     _pending_join_elsewhere,
     record_l2_failed,
 )
-from app.services.l2_port_drive import is_started_join, live_rows_of_port, membership_key
+from app.services.l2_port_drive import another_pass_drives, live_rows_of_port
 from app.services.ledger_live_key import (
     LIVE_ROW_ROUNDS,
     LiveRowWriteRefused,
@@ -45,7 +45,6 @@ from app.services.vlan_service import hold_active_allocation
 from app.services.wiring_claim import (
     ParkHolds,
     WiringRowClaims,
-    claim_is_live,
     join_claim_until,
 )
 
@@ -54,32 +53,22 @@ logger = logging.getLogger(__name__)
 _ROUND_LOST = object()
 
 
-def _may_start(
+async def _may_start(
+    db: AsyncSession,
     rows: list[L2PortAssignment],
-    row: L2PortAssignment | None,
     va: uuid.UUID,
     row_id: uuid.UUID | None,
     claims: WiringRowClaims,
     holds: ParkHolds | None,
 ) -> bool:
-    """Whether this pass may start the join on `row`, the row it would write (None: a new
-    one). Not when the port is ACTIVE, nor when another pass drives the port: it has started
-    a join of it, or holds `row` for its removal. A join started on this allocation is the
-    one this pass wants. Any other drive ends in something else than what a save wants, so
-    the save is applied again (`ParkHolds.opposed`)."""
+    """Whether this pass may start the join of the port whose rows these are: not when the
+    port is ACTIVE, nor while another pass drives it (`another_pass_drives`)."""
     if any(r.status == "ACTIVE" for r in rows):
         return False
-    driven = next((r for r in rows if is_started_join(r)), None)
-    if driven is None and row is not None and claim_is_live(row.claimed_until):
-        driven = row
-    if driven is None:
-        return True
-    if row_id is not None:
+    driven = await another_pass_drives(db, rows, toward="ACTIVE", allocation_id=va, holds=holds)
+    if driven is not None and row_id is not None:
         claims.lost.add(row_id)
-    wanted = driven.intended == "ACTIVE" and driven.vlan_assignment_id == va
-    if holds is not None and not wanted:
-        holds.opposed.add(membership_key(driven))
-    return False
+    return driven is None
 
 
 async def _retried_row(
@@ -123,7 +112,7 @@ async def _start_once(
     else:
         pending = (r for r in rows if r.status == "FAILED" and r.intended == "ACTIVE")
         row = next((r for r in rows if r.vlan_assignment_id == va), None) or next(pending, None)
-    if not _may_start(rows, row, va, row_id, claims, holds):
+    if not await _may_start(db, rows, va, row_id, claims, holds):
         await db.rollback()
         return None
 
@@ -206,7 +195,8 @@ async def start_l2_join(
     The claim ends at `wiring_claim.join_claim_until()` and is held in `claims`, so the outcome
     is recorded by row id under it. It outlives a cancellation of the pass on purpose, in no
     `ParkHolds`: the driver call may still be running on its worker thread. `holds` is the
-    ledger of a save, told of another pass's drive of this port that is not this join."""
+    ledger of a save, told of another pass's drive of this port that is not this join
+    (`l2_port_drive.another_pass_drives`)."""
     res, va, switch = map(as_uuid, (reservation_id, vlan_assignment_id, switch_device_id))
     for _round in range(LIVE_ROW_ROUNDS):
         if await hold_wiring_state(db, res):
@@ -225,6 +215,7 @@ async def start_l2_join(
                 intended="ACTIVE",
                 row_id=row_id,
                 claims=claims,
+                holds=holds,
             )
             return None
         answer = await _start_once(db, res, va, switch, port, row_id, claims, holds)

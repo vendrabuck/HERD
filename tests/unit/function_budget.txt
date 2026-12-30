@@ -68,11 +68,11 @@ services/execution/app/services/l1_assignment_service.py::record_l1_failed 117 1
 
 services/execution/app/services/l2_membership_service.py::_record_l2_failed_for_row 103 17 0cff2042
 
-services/execution/app/services/l2_membership_service.py::_record_l2_membership_active_once 281 40 4cc1dd1d
+services/execution/app/services/l2_membership_service.py::_record_l2_membership_active_once 280 39 1ea094e5
 
 services/execution/app/services/l2_membership_service.py::record_l2_failed 136 36 be2757ef
 
-services/execution/app/services/nats_consumer.py::_apply_l2_memberships 253 59 1922ebe8
+services/execution/app/services/nats_consumer.py::_apply_l2_memberships 245 57 176e3709
 
 services/execution/app/services/nats_consumer.py::_apply_l3_adjacency 339 72 f3808608
 

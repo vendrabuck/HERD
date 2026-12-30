@@ -470,6 +470,11 @@ class ParkHolds:
         if key is not None:
             self.keys[(model, row_id)] = key
 
+    def stamp_of(self, model, key: tuple) -> datetime | None:
+        """The stamp this pass last wrote on the row of `key`; None when it holds no such row."""
+        held = (s for m, row_id, s in self.held if m is model and self.keys.get((m, row_id)) == key)
+        return next(held, None)
+
     def is_lost(self, model, key: tuple) -> bool:
         """True when a renewal found the row of `key` no longer held by this pass."""
         return (model, key) in self.lost
@@ -741,10 +746,10 @@ def direction_guarded_values(model, values: dict, intended: str) -> dict:
     return guarded
 
 
-def _same_instant(stored: datetime | None, stamp: datetime) -> bool:
-    """True when a `claimed_until` read back from the database is `stamp`. SQLite
-    drops the time zone a Postgres `timestamptz` keeps; both are UTC here."""
-    if stored is None:
+def same_instant(stored: datetime | None, stamp: datetime | None) -> bool:
+    """True when a `claimed_until` read back from the database is `stamp`; False when either
+    is None. SQLite drops the time zone a Postgres `timestamptz` keeps; both are UTC here."""
+    if stored is None or stamp is None:
         return False
     if stored.tzinfo is None:
         return stored == stamp.astimezone(timezone.utc).replace(tzinfo=None)
@@ -936,7 +941,7 @@ class WiringRowClaims:
             return False
         # The row was unclaimed (null or a past stamp) and this stamp is in the future,
         # so the returned stamp equals this one exactly when the CASE wrote it.
-        if not _same_instant(found[0], stamp):
+        if not same_instant(found[0], stamp):
             self.refuse_wrong_direction(model, row_id, intended)
             return False
         self.hold(row_id, stamp, intended)
@@ -947,6 +952,21 @@ class WiringRowClaims:
         an L2 join's start (`l2_join_start`), which stamps the row itself."""
         self.held[row_id] = stamp
         self.held_direction[row_id] = intended
+
+    async def give_back(self, db: AsyncSession, model, row_id: uuid.UUID) -> None:
+        """End a claim this pass took and will not drive under, because another pass is driving
+        the port the other way (`l2_port_drive.another_pass_drives`). The row joins `lost`: a
+        later pass drives it."""
+        stamp = self.held.pop(row_id)
+        del self.held_direction[row_id]
+        await db.execute(
+            update(model)
+            .where(model.id == row_id, model.claimed_until == stamp)
+            .values(claimed_until=None)
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+        self.lost.add(row_id)
 
     def refuse_wrong_direction(self, model, row_id: uuid.UUID, intended: str) -> None:
         """Record a claim or a failure write refused for its direction (issue #1496)."""
