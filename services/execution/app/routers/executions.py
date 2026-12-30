@@ -59,7 +59,8 @@ from app.services.l1_assignment_service import (
     all_assignments_for_reservation,
     get_wiring_state,
 )
-from app.services.l2_membership_service import all_memberships_for_reservation, is_started_join
+from app.services.l2_membership_service import all_memberships_for_reservation
+from app.services.l2_port_drive import is_started_join
 from app.services.nats_consumer import WIRING_SYSTEM_USER
 from app.services.route_service import all_route_assignments_for_reservation
 from app.services.unreleased_ports import unreleased_port_holds

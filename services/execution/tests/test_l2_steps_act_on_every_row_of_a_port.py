@@ -382,7 +382,7 @@ async def test_a_landed_add_leaves_the_row_a_save_parked_owing_the_removal(stage
     names = [c.name for c in L2PortAssignment.__table__.c]
     after = dict(zip(names, await stage.columns(row), strict=True))
     changed = {n for n, was in zip(names, before, strict=True) if after[n] != was}
-    assert changed == {"last_error"}
+    assert changed == {"last_error", "revision"}
     lines = [r for r in caplog.records if getattr(r, "action", "") == "l2_join_left_parked_row"]
     assert [r.vlan_assignment_id for r in lines] == [str(stage.n1)]
     stage.refuse = set()

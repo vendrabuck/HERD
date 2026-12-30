@@ -155,7 +155,6 @@ from app.services.l1_assignment_service import (
 )
 from app.services.l2_join_numbers import (
     RETRY_ALLOCATION_REFUSED_ACTION,
-    is_as_read,
     log_refused_join,
     record_refused_join,
 )
@@ -182,7 +181,12 @@ from app.services.wiring.upstream import (
     UpstreamReader,
     open_reader,
 )
-from app.services.wiring_claim import WiringRowClaims, claimable_row_ids, write_guard
+from app.services.wiring_claim import (
+    WiringRowClaims,
+    claimable_row_ids,
+    settle_guard,
+    write_guard,
+)
 from app.services.wiring_due import count_tick_excluded
 from app.services.wiring_lag_sweep import run_wiring_lag_sweep
 
@@ -568,7 +572,7 @@ async def _reattempt_rows(
         for row in rows:
             if row.intended != "RELEASED":
                 continue
-            async with write_guard(db, L1ConnectionAssignment, row.id, claims) as writable:
+            async with settle_guard(db, row, claims) as writable:
                 if writable and await supersede_release_if_reclaimed(db, row):
                     superseded_ids.add(row.id)
 
@@ -630,7 +634,7 @@ async def _reattempt_rows(
             if key not in intended_keys:
                 async with (
                     get_db_session() as db,
-                    write_guard(db, L1ConnectionAssignment, row.id, claims) as writable,
+                    settle_guard(db, row, claims) as writable,
                 ):
                     if writable:
                         await park_stale_l1_build(db, row.id, WIRING_STALE_BUILD_REASON)
@@ -780,9 +784,9 @@ async def _settle_unwanted_join(
 
     async with (
         get_db_session() as db,
-        write_guard(db, L2PortAssignment, row.id, claims) as writable,
+        settle_guard(db, row, claims) as writable,
     ):
-        if not writable or not await is_as_read(db, row):
+        if not writable:
             return
         if has_number:
             await park_stale_l2_build(db, row.id, WIRING_STALE_BUILD_REASON)
@@ -1066,7 +1070,7 @@ async def _reattempt_l2_rows(
             if row.intended != "RELEASED":
                 continue
             # Issue #1479: only on a row nobody holds, as in _reattempt_rows.
-            async with write_guard(db, L2PortAssignment, row.id, claims) as writable:
+            async with settle_guard(db, row, claims) as writable:
                 superseded = writable and await supersede_l2_release_if_reclaimed(db, row)
             if superseded:
                 superseded_ids.add(row.id)
@@ -1406,7 +1410,7 @@ async def _reattempt_l3_rows(
             if switch_id not in intended_adjacency:
                 async with (
                     get_db_session() as db,
-                    write_guard(db, RouteAssignment, row.id, claims) as writable,
+                    settle_guard(db, row, claims) as writable,
                 ):
                     if writable:
                         await park_stale_route_build(db, row.id, WIRING_STALE_BUILD_REASON)
@@ -1498,7 +1502,7 @@ async def _reattempt_l3_rows(
                     # Nothing installed and nothing due: settle the row (WIRE-L3-4).
                     async with (
                         get_db_session() as db,
-                        write_guard(db, RouteAssignment, row.id, claims) as writable,
+                        settle_guard(db, row, claims) as writable,
                     ):
                         if writable:
                             await release_unapplied_route_pin(db, res_str, switch_id, row_id=row.id)
