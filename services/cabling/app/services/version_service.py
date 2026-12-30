@@ -72,7 +72,7 @@ async def _commit_with_new_version(
         snapshot.version_number = max_number + 1
         db.add(snapshot)
         try:
-            await commit_in_time(db, apply_by)
+            await commit_in_time(db, scope_id, apply_by)
             return
         except IntegrityError:
             await db.rollback()

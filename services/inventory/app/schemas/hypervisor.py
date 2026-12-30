@@ -4,24 +4,16 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationInfo, field_validator
 
-from app.schemas.column_bounds import ColumnText, column_string
+from app.schemas.column_bounds import ColumnText, filled_string
 from app.schemas.explicit_null import refuse_explicit_null
 
 # The hypervisors columns' widths (app/models/hypervisor.py).
 HYPERVISOR_NAME_MAX_LENGTH = 255
 HYPERVISOR_ENDPOINT_MAX_LENGTH = 512
 HYPERVISOR_TYPE_MAX_LENGTH = 50
-HypervisorName = column_string(HYPERVISOR_NAME_MAX_LENGTH)
-HypervisorEndpoint = column_string(HYPERVISOR_ENDPOINT_MAX_LENGTH)
-HypervisorType = column_string(HYPERVISOR_TYPE_MAX_LENGTH)
-
-
-def _reject_blank(v: str | None, label: str) -> str | None:
-    if v is None:
-        return v
-    if not v.strip():
-        raise ValueError(f"{label} must not be blank or whitespace")
-    return v
+HypervisorName = filled_string(HYPERVISOR_NAME_MAX_LENGTH)
+HypervisorEndpoint = filled_string(HYPERVISOR_ENDPOINT_MAX_LENGTH)
+HypervisorType = filled_string(HYPERVISOR_TYPE_MAX_LENGTH)
 
 
 class HypervisorCreate(BaseModel):
@@ -32,13 +24,6 @@ class HypervisorCreate(BaseModel):
     secret_id: uuid.UUID
     enabled: bool = True
     device_group_id: uuid.UUID | None = None
-
-    @field_validator("name", "endpoint", "hypervisor_type")
-    @classmethod
-    def _not_blank(cls, v: str, info) -> str:
-        if not v or not v.strip():
-            raise ValueError(f"{info.field_name} must not be blank or whitespace")
-        return v
 
 
 class HypervisorUpdate(BaseModel):
@@ -57,11 +42,6 @@ class HypervisorUpdate(BaseModel):
         # commit and come back as a false name clash. Null still clears the
         # description and the device group.
         return refuse_explicit_null(v, info)
-
-    @field_validator("name", "endpoint", "hypervisor_type")
-    @classmethod
-    def _not_blank(cls, v: str | None, info) -> str | None:
-        return _reject_blank(v, info.field_name)
 
 
 class HypervisorResponse(BaseModel):

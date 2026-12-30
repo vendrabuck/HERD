@@ -4,12 +4,12 @@ from typing import Any
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
-from app.schemas.column_bounds import column_string
+from app.schemas.column_bounds import column_string, filled_string
 from app.schemas.explicit_null import refuse_explicit_null
 
 # Matches the device_groups.name column width (String(100), app/models/device_group.py).
 DEVICE_GROUP_NAME_MAX_LENGTH = 100
-DeviceGroupName = column_string(DEVICE_GROUP_NAME_MAX_LENGTH, min_length=1)
+DeviceGroupName = filled_string(DEVICE_GROUP_NAME_MAX_LENGTH)
 # The description column is Text; 2000 characters is the product's own bound
 # (INV-GRP-2).
 DeviceGroupDescription = column_string(2000)

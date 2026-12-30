@@ -5,7 +5,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Form, Header, HTTPException, Query, UploadFile, status
 from fastapi.responses import Response
-from herd_common.column_text import ColumnText, column_text
+from herd_common.column_text import ColumnText
 from herd_common.device_config import CONFIG_SCHEMAS
 from herd_common.internal_auth import internal_token_matches
 from herd_common.validation_errors import extends_body_limit
@@ -14,8 +14,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.database import get_db
 from app.dependencies.auth import get_current_user_payload, require_admin
-from app.models.driver_package import FILENAME_MAX_LENGTH, NAME_MAX_LENGTH
-from app.schemas.driver_package import DriverPackageInfo, DriverUpdate, PaginatedDriverResponse
+from app.models.driver_package import FILENAME_MAX_LENGTH
+from app.schemas.driver_package import (
+    DriverName,
+    DriverPackageInfo,
+    DriverUpdate,
+    PaginatedDriverResponse,
+)
 from app.services.driver_service import (
     create_driver,
     delete_driver,
@@ -127,7 +132,7 @@ async def get_driver_config_schema_proxy(
 @extends_body_limit(lambda: settings.driver_max_size_bytes)
 async def create_new_driver(
     file: UploadFile,
-    name: Annotated[column_text(NAME_MAX_LENGTH), Form()],
+    name: Annotated[DriverName, Form()],
     description: Annotated[ColumnText | None, Form()] = None,
     connection_type: str = Form(...),
     db: AsyncSession = Depends(get_db),

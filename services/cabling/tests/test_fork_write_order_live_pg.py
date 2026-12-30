@@ -197,11 +197,11 @@ def before_commit(monkeypatch):
     """Stops the next write just before its commit, its row lock and its mark held."""
     gate, real = Gate(), fork_write_order.commit_in_time
 
-    async def held(db, apply_by):
+    async def held(db, fork_id, apply_by):
         if not gate.reached.is_set():
             await db.flush()
             await gate.stop_here()
-        await real(db, apply_by)
+        await real(db, fork_id, apply_by)
 
     for module in (forks, version_service):
         monkeypatch.setattr(module, "commit_in_time", held)
@@ -311,7 +311,7 @@ async def test_a_save_that_tries_again_holds_the_row_before_its_mark(fork, sessi
     real_commit, real_turn = version_service.commit_in_time, fork_save_service.take_turn
     commits, turns, gate = [], [], Gate()
 
-    async def lose_the_first(db, apply_by):
+    async def lose_the_first(db, fork_id, apply_by):
         commits.append(1)
         if len(commits) == 1:
             await db.rollback()
@@ -319,7 +319,7 @@ async def test_a_save_that_tries_again_holds_the_row_before_its_mark(fork, sessi
                 other.add(ForkVersion(fork_id=fork.id, version_number=3))
                 await other.commit()
             raise IntegrityError("version number taken", None, Exception())
-        await real_commit(db, apply_by)
+        await real_commit(db, fork_id, apply_by)
 
     async def turn(*args):
         await real_turn(*args)
@@ -383,10 +383,10 @@ async def test_a_refused_write_leaves_the_forks_row_as_it_was(fork, monkeypatch,
     now = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
     clock, real = {"now": now}, fork_write_order.commit_in_time
 
-    async def late_commit(db, apply_by):
+    async def late_commit(db, fork_id, apply_by):
         await db.flush()
         clock["now"] = now + timedelta(seconds=2)
-        await real(db, apply_by)
+        await real(db, fork_id, apply_by)
 
     assert (await fork.write("save", 6)).status_code == 200
     before = await fork.read(), await fork.marks()

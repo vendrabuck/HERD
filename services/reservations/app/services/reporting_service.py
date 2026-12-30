@@ -44,6 +44,7 @@ from app.schemas.reservation import (
 from app.services.activity_service import (
     ACTIVITY_SCOPE,
     ACTIVITY_STATUSES,
+    HOUR,
     LedgerByReservation,
     activity_figures,
     ceil_hour,
@@ -106,10 +107,17 @@ class TransitGearUnavailable(RuntimeError):
     """
 
 
-def _split_hours_per_day(start: datetime, end: datetime) -> list[tuple[str, float]]:
+def _hours(time_used: timedelta) -> float:
+    """The hours of a figure, to four decimals: the one place time becomes hours. Every
+    total is added up as time, which is exact, so it does not depend on the order it was
+    added in (OPS-REPORT-28)."""
+    return round(time_used / HOUR, 4)
+
+
+def _split_per_day(start: datetime, end: datetime) -> list[tuple[str, timedelta]]:
     """Break [start, end) across UTC midnight boundaries.
 
-    Returns a list of (YYYY-MM-DD, hours) tuples, each labeled with its UTC date.
+    Returns a list of (YYYY-MM-DD, time) tuples, each labeled with its UTC date.
     The caller sums across these. Both bounds are converted to UTC first, so the
     slices are positive, contiguous, split exactly at UTC midnights, and sum to
     ``end - start`` whatever offset either bound carries (issue #1523: reading
@@ -120,7 +128,7 @@ def _split_hours_per_day(start: datetime, end: datetime) -> list[tuple[str, floa
     end = to_utc_instant(end)
     if end <= start:
         return []
-    out: list[tuple[str, float]] = []
+    out: list[tuple[str, timedelta]] = []
     cursor = start
     while cursor < end:
         day = cursor.date()
@@ -135,7 +143,7 @@ def _split_hours_per_day(start: datetime, end: datetime) -> list[tuple[str, floa
             slice_end = min(next_midnight, end)
         # isoformat, not strftime("%Y-%m-%d"): on Python 3.12 strftime does not pad
         # a year before 1000 ("1-01-01"); isoformat always writes four digits.
-        out.append((day.isoformat(), (slice_end - cursor).total_seconds() / 3600.0))
+        out.append((day.isoformat(), slice_end - cursor))
         cursor = slice_end
     return out
 
@@ -334,7 +342,9 @@ async def _load_reservations(
     window_end: datetime,
     statuses: Set[ReservationStatus] | None,
 ) -> Sequence[Reservation]:
-    """The reservations some part of the report may count, each with its devices.
+    """The reservations some part of the report may count, each with its devices, in the
+    order they were booked, then by id: a total order, so what the report takes from the
+    last of several (a user's name, a device's) does not change between two reads.
 
     A reservation that starts after the window's end but inside the same UTC hour
     still has an hour bucket that starts in the window (OPS-REPORT-19), so the query
@@ -347,21 +357,25 @@ async def _load_reservations(
     )
     if statuses is not None:
         stmt = stmt.where(Reservation.status.in_(statuses))
+    stmt = stmt.order_by(Reservation.created_at, Reservation.id)
     return (await db.execute(stmt)).scalars().all()
 
 
 @dataclass(frozen=True)
 class _WindowUse:
-    """What one reservation adds to every hour section: its `hours` between `start` and
+    """What one reservation adds to every hour section: its time between `start` and
     `end` in the window, its reserved devices, and the lab purpose it counts under."""
 
     reservation: Reservation
     start: datetime
     end: datetime
-    hours: float
     device_ids: list[uuid.UUID]
     purpose: str
     purpose_confirmed: bool
+
+    @property
+    def time(self) -> timedelta:
+        return self.end - self.start
 
 
 def _use_in_window(
@@ -376,15 +390,13 @@ def _use_in_window(
     """
     start = max(to_utc_instant(r.start_time), window_start)
     end = min(real_end(r.end_time, r.ended_at), window_end)
-    hours = (end - start).total_seconds() / 3600.0
-    if hours <= 0:
+    if end <= start:
         return None
     purpose, purpose_confirmed = _counted_purpose(r)
     return _WindowUse(
         reservation=r,
         start=start,
         end=end,
-        hours=hours,
         device_ids=_reserved_device_ids(r),
         purpose=purpose,
         purpose_confirmed=purpose_confirmed,
@@ -419,49 +431,43 @@ def _counted_purpose(r: Reservation) -> tuple[str, bool]:
 
 
 class _Tally[Key: Hashable]:
-    """Hours summed and reservations counted per key, in the order the keys came."""
+    """Time summed and reservations counted per key, in the order the keys came."""
 
     def __init__(self) -> None:
-        self.hours: dict[Key, float] = defaultdict(float)
+        self.time: dict[Key, timedelta] = defaultdict(timedelta)
         self.reservations: dict[Key, int] = defaultdict(int)
 
-    def add(self, key: Key, hours: float) -> None:
-        self.hours[key] += hours
+    def add(self, key: Key, time_used: timedelta) -> None:
+        self.time[key] += time_used
         self.reservations[key] += 1
 
-    def add_device_hours(self, key: Key, use: _WindowUse) -> None:
-        """Count one reservation, with its hours once for each device it reserved. The
-        hours are added one device at a time because a product rounds differently."""
-        self.reservations[key] += 1
-        for _ in use.device_ids:
-            self.hours[key] += use.hours
+    def add_device_time(self, key: Key, use: _WindowUse) -> None:
+        """Count one reservation, with its time once for each device it reserved."""
+        self.add(key, use.time * len(use.device_ids))
 
-    def figures(self, key: Key) -> tuple[int, float]:
-        """The key's reservations and hours, both 0 for a key never counted."""
-        return self.reservations.get(key, 0), self.hours.get(key, 0.0)
+    def figures(self, key: Key) -> tuple[int, timedelta]:
+        """The key's reservations and time, both 0 for a key never counted."""
+        return self.reservations.get(key, 0), self.time.get(key, timedelta())
 
 
 class _UserHours:
-    """`by_user`: each user's reservations and their hours, with the first name seen."""
+    """`by_user`: each user's reservations and their hours."""
 
     def __init__(self) -> None:
         self.tally = _Tally[uuid.UUID]()
-        self.names: dict[uuid.UUID, str] = {}
 
     def add(self, use: _WindowUse) -> None:
-        r = use.reservation
-        self.tally.add(r.user_id, use.hours)
-        self.names.setdefault(r.user_id, r.owner_name or "")
+        self.tally.add(use.reservation.user_id, use.time)
 
-    def rows(self) -> list[UserBucket]:
+    def rows(self, user_names: dict[uuid.UUID, str]) -> list[UserBucket]:
         rows = [
             UserBucket(
                 user_id=uid,
-                owner_name=self.names[uid],
+                owner_name=user_names.get(uid, ""),
                 reservation_count=self.tally.reservations[uid],
-                hours=round(hours, 4),
+                hours=_hours(time_used),
             )
-            for uid, hours in self.tally.hours.items()
+            for uid, time_used in self.tally.time.items()
         ]
         return sorted(rows, key=lambda b: (-b.hours, b.user_id))
 
@@ -473,16 +479,16 @@ class _TopologyTypeHours:
         self.tally = _Tally[TopologyType]()
 
     def add(self, use: _WindowUse) -> None:
-        self.tally.add(use.reservation.topology_type, use.hours)
+        self.tally.add(use.reservation.topology_type, use.time)
 
     def rows(self) -> list[TopologyTypeBucket]:
         rows = [
             TopologyTypeBucket(
                 topology_type=topology_type,
                 reservation_count=self.tally.reservations[topology_type],
-                hours=round(hours, 4),
+                hours=_hours(time_used),
             )
-            for topology_type, hours in self.tally.hours.items()
+            for topology_type, time_used in self.tally.time.items()
         ]
         return sorted(rows, key=lambda b: (-b.hours, b.topology_type.value))
 
@@ -495,17 +501,17 @@ class _DayHours:
         self.tally = _Tally[str]()
 
     def add(self, use: _WindowUse) -> None:
-        for day, hours in _split_hours_per_day(use.start, use.end):
-            self.tally.add(day, hours)
+        for day, time_used in _split_per_day(use.start, use.end):
+            self.tally.add(day, time_used)
 
     def rows(self) -> list[DayBucket]:
         return [
             DayBucket(
                 day=day,
                 reservation_count=self.tally.reservations[day],
-                hours=round(self.tally.hours[day], 4),
+                hours=_hours(self.tally.time[day]),
             )
-            for day in sorted(self.tally.hours)
+            for day in sorted(self.tally.time)
         ]
 
 
@@ -520,25 +526,25 @@ class _DeviceHours:
 
     def add(self, use: _WindowUse) -> None:
         for device_id in use.device_ids:
-            self.reserved.add(device_id, use.hours)
+            self.reserved.add(device_id, use.time)
 
     def add_transit(self, use: _WindowUse, transit_ids: set[uuid.UUID]) -> None:
         for device_id in transit_ids:
-            self.transit.add(device_id, use.hours)
+            self.transit.add(device_id, use.time)
 
     def rows(self, device_names: dict[uuid.UUID, str]) -> list[DeviceBucket]:
         rows = []
         # The union, so a device that was only transit gear has a row too.
-        for device_id in set(self.reserved.hours) | set(self.transit.hours):
-            reservations, hours = self.reserved.figures(device_id)
-            transit_reservations, transit_hours = self.transit.figures(device_id)
+        for device_id in set(self.reserved.time) | set(self.transit.time):
+            reservations, reserved = self.reserved.figures(device_id)
+            transit_reservations, transit = self.transit.figures(device_id)
             rows.append(
                 DeviceBucket(
                     device_id=device_id,
                     reservation_count=reservations + transit_reservations,
-                    hours=round(hours + transit_hours, 4),
+                    hours=_hours(reserved + transit),
                     transit_reservations=transit_reservations,
-                    transit_hours=round(transit_hours, 4),
+                    transit_hours=_hours(transit),
                     device_name=device_names.get(device_id, ""),
                 )
             )
@@ -555,7 +561,7 @@ class _PurposeHours:
 
     def add(self, use: _WindowUse) -> None:
         if use.purpose_confirmed is self.confirmed:
-            self.tally.add_device_hours(use.purpose, use)
+            self.tally.add_device_time(use.purpose, use)
 
     def rows(self) -> list[PurposeBucket]:
         # Over the counts: a reservation with no device counts, with no device-hours.
@@ -563,7 +569,7 @@ class _PurposeHours:
             PurposeBucket(
                 purpose_category=purpose,
                 reservations=reservations,
-                device_hours=round(self.tally.hours[purpose], 4),
+                device_hours=_hours(self.tally.time[purpose]),
             )
             for purpose, reservations in self.tally.reservations.items()
         ]
@@ -578,7 +584,7 @@ class _UserPurposeHours:
 
     def add(self, use: _WindowUse) -> None:
         if use.purpose_confirmed:
-            self.tally.add_device_hours((use.reservation.user_id, use.purpose), use)
+            self.tally.add_device_time((use.reservation.user_id, use.purpose), use)
 
     def rows(self, user_names: dict[uuid.UUID, str]) -> list[UserPurposeBucket]:
         rows = [
@@ -586,8 +592,8 @@ class _UserPurposeHours:
                 user_id=uid,
                 purpose_category=purpose,
                 reservations=reservations,
-                device_hours=round(self.tally.hours[(uid, purpose)], 4),
-                owner_name=user_names[uid],
+                device_hours=_hours(self.tally.time[(uid, purpose)]),
+                owner_name=user_names.get(uid, ""),
             )
             for (uid, purpose), reservations in self.tally.reservations.items()
         ]
@@ -605,27 +611,27 @@ class _DevicePurposeHours:
     def add(self, use: _WindowUse) -> None:
         if use.purpose_confirmed:
             for device_id in use.device_ids:
-                self.reserved.add((device_id, use.purpose), use.hours)
+                self.reserved.add((device_id, use.purpose), use.time)
 
     def add_transit(self, use: _WindowUse, transit_ids: set[uuid.UUID]) -> None:
         if use.purpose_confirmed:
             for device_id in transit_ids:
-                self.transit.add((device_id, use.purpose), use.hours)
+                self.transit.add((device_id, use.purpose), use.time)
 
     def rows(self, device_names: dict[uuid.UUID, str]) -> list[DevicePurposeBucket]:
         rows = []
         for key in set(self.reserved.reservations) | set(self.transit.reservations):
             device_id, purpose = key
-            reservations, hours = self.reserved.figures(key)
-            transit_reservations, transit_hours = self.transit.figures(key)
+            reservations, reserved = self.reserved.figures(key)
+            transit_reservations, transit = self.transit.figures(key)
             rows.append(
                 DevicePurposeBucket(
                     device_id=device_id,
                     purpose_category=purpose,
                     reservations=reservations + transit_reservations,
-                    device_hours=round(hours + transit_hours, 4),
+                    device_hours=_hours(reserved + transit),
                     transit_reservations=transit_reservations,
-                    transit_device_hours=round(transit_hours, 4),
+                    transit_device_hours=_hours(transit),
                     device_name=device_names.get(device_id, ""),
                 )
             )
@@ -642,14 +648,14 @@ class _FleetHours:
 
     def add(self, use: _WindowUse) -> None:
         for device_id in use.device_ids:
-            self.tally.add(device_id, use.hours)
+            self.tally.add(device_id, use.time)
 
     def section(self, window_start: datetime, window_end: datetime) -> FleetSection | None:
         if self.fleet_devices is None:
             return None
         return _build_fleet_section(
             self.fleet_devices,
-            self.tally.hours,
+            self.tally.time,
             self.tally.reservations,
             window_start,
             window_end,
@@ -683,7 +689,6 @@ class _ActivitySums:
     since: datetime | None
     ledger: LedgerByReservation
     users: dict[uuid.UUID, list[int]] = field(default_factory=dict)
-    user_names: dict[uuid.UUID, str] = field(default_factory=dict)
     devices: dict[uuid.UUID, list[int]] = field(default_factory=dict)
 
     @classmethod
@@ -727,15 +732,16 @@ class _ActivitySums:
             window_in_report(measured, self.window_start, self.window_end),
             self.ledger.get(r.id, {}),
             self.users,
-            self.user_names,
             self.devices,
         )
 
-    def section(self, device_names: dict[uuid.UUID, str]) -> ActivityReportSection:
+    def section(
+        self, user_names: dict[uuid.UUID, str], device_names: dict[uuid.UUID, str]
+    ) -> ActivityReportSection:
         return ActivityReportSection(
             since=self.since,
             scope=ACTIVITY_SCOPE,
-            by_user=_activity_rows(self.users, self.user_names),
+            by_user=_activity_rows(self.users, user_names),
             by_device=_activity_rows(self.devices, device_names),
         )
 
@@ -775,7 +781,8 @@ async def build_utilization_report(
 
     `device_names` is inventory's current name of each device it holds. Every device row
     of every section takes that name, else the one the counted reservations kept for
-    the device (`_kept_device_names`), else an empty one (OPS-REPORT-25).
+    the device (`_kept_device_names`), else an empty one (OPS-REPORT-25). Every user row
+    of every section takes the one name `_booked_user_names` gives (OPS-REPORT-21).
 
     Raises ValueError (422 at the router) for a window `_checked_window` refuses, and
     TransitGearUnavailable (503) when cabling cannot answer for the transit gear.
@@ -788,6 +795,7 @@ async def build_utilization_report(
         with_fleet=fleet_devices is not None,
     )
     reservations = await _load_reservations(db, window_start, window_end, counted.loaded)
+    user_names = _booked_user_names(reservations)
     device_names = _kept_device_names(reservations) | {
         device_id: name for device_id, name in (device_names or {}).items() if name.strip()
     }
@@ -813,8 +821,7 @@ async def build_utilization_report(
     )
     fleet = _FleetHours(fleet_devices)
     uses: list[_WindowUse] = []
-    # Added up here, not with sum(), whose float result can differ in the last digits.
-    total_hours = 0.0
+    total = timedelta()
 
     for r in reservations:
         activity.add(r)
@@ -823,7 +830,7 @@ async def build_utilization_report(
             continue
         if _is_counted(r.status, counted.hours):
             uses.append(use)
-            total_hours += use.hours
+            total += use.time
             for section in hour_sections:
                 section.add(use)
         if _is_counted(r.status, counted.fleet):
@@ -837,20 +844,27 @@ async def build_utilization_report(
     return UtilizationReport(
         window_start=window_start,
         window_end=window_end,
-        total_hours=round(total_hours, 4),
+        total_hours=_hours(total),
         total_reservations=len(uses),
-        by_user=by_user.rows(),
+        by_user=by_user.rows(user_names),
         by_device=by_device.rows(device_names),
         by_purpose=by_purpose.rows(),
         by_purpose_suggested=by_purpose_suggested.rows(),
-        by_user_purpose=by_user_purpose.rows(by_user.names),
+        by_user_purpose=by_user_purpose.rows(user_names),
         by_device_purpose=by_device_purpose.rows(device_names),
         by_topology_type=by_topology_type.rows(),
         by_day=by_day.rows(),
         fleet=fleet.section(window_start, window_end),
         transit_included=include_transit,
-        activity=activity.section(device_names),
+        activity=activity.section(user_names, device_names),
     )
+
+
+def _booked_user_names(reservations: Iterable[Reservation]) -> dict[uuid.UUID, str]:
+    """The name each user of these reservations shows under, in every section: the one on
+    the reservation the user booked last, of those that have a name (OPS-REPORT-21). The
+    reservations come in the order they were booked (`_load_reservations`)."""
+    return {r.user_id: r.owner_name for r in reservations if r.owner_name}
 
 
 def _kept_device_names(reservations: Iterable[Reservation]) -> dict[uuid.UUID, str]:
@@ -868,7 +882,6 @@ def _add_activity(
     window,
     ledger: dict[uuid.UUID, tuple[int, datetime | None]],
     users: dict[uuid.UUID, list[int]],
-    user_names: dict[uuid.UUID, str],
     devices: dict[uuid.UUID, list[int]],
 ) -> None:
     """Add one reservation's figures over its report hours `window` (None: no hour
@@ -893,7 +906,6 @@ def _add_activity(
         figures.active_device_hours,
         figures.reserved_device_hours,
     )
-    user_names.setdefault(r.user_id, r.owner_name or "")
     for d in figures.devices:
         add(devices.setdefault(d.device_id, [0, 0, 0, 0]), d.active_hours, d.reserved_hours)
 
@@ -952,7 +964,7 @@ def device_names_from_fleet(fleet_devices: list[dict] | None) -> dict[uuid.UUID,
 
 def _build_fleet_section(
     fleet_devices: list[dict],
-    fleet_device_hours: dict[uuid.UUID, float],
+    fleet_device_time: dict[uuid.UUID, timedelta],
     fleet_device_count: dict[uuid.UUID, int],
     window_start: datetime,
     window_end: datetime,
@@ -970,9 +982,9 @@ def _build_fleet_section(
     Devices deleted from inventory but present in reservation history are
     omitted here; they still appear in the by_device section.
     """
-    window_hours = (window_end - window_start).total_seconds() / 3600.0
+    window = window_end - window_start
     buckets: list[FleetDeviceBucket] = []
-    total_reserved = 0.0
+    total_reserved = timedelta()
     idle = 0
     for d in fleet_devices:
         device_id = _fleet_device_id(d)
@@ -983,9 +995,9 @@ def _build_fleet_section(
                 type(d).__name__,
             )
             continue
-        hours = fleet_device_hours.get(device_id, 0.0)
-        total_reserved += hours
-        if hours <= 0:
+        reserved = fleet_device_time.get(device_id, timedelta())
+        total_reserved += reserved
+        if not reserved:
             idle += 1
         buckets.append(
             FleetDeviceBucket(
@@ -993,18 +1005,20 @@ def _build_fleet_section(
                 name=str(d.get("name") or ""),
                 status=str(d.get("status") or ""),
                 reservation_count=fleet_device_count.get(device_id, 0),
-                hours=round(hours, 4),
-                utilization_pct=round(hours / window_hours * 100.0, 2) if window_hours else 0.0,
+                hours=_hours(reserved),
+                utilization_pct=round(reserved / window * 100.0, 2) if window else 0.0,
             )
         )
     buckets.sort(key=lambda b: (-b.utilization_pct, b.name))
-    denominator = len(buckets) * window_hours
+    # Divided by the window first: a fleet's devices times a window of thousands of years is
+    # longer than a timedelta holds.
+    fleet_windows = total_reserved / window if window else 0.0
     return FleetSection(
         device_count=len(buckets),
         idle_device_count=idle,
-        window_hours=round(window_hours, 4),
-        total_reserved_hours=round(total_reserved, 4),
-        utilization_pct=round(total_reserved / denominator * 100.0, 2) if denominator else 0.0,
+        window_hours=_hours(window),
+        total_reserved_hours=_hours(total_reserved),
+        utilization_pct=round(fleet_windows / len(buckets) * 100.0, 2) if buckets else 0.0,
         devices=buckets,
     )
 

@@ -82,7 +82,7 @@ def test_non_dropdown_may_not_have_options():
 
 
 def test_section_name_blank_rejected():
-    with pytest.raises(ValidationError, match="must not be empty"):
+    with pytest.raises(ValidationError, match="must not be blank"):
         SectionDefinition(name="   ", fields=[])
 
 
@@ -108,7 +108,7 @@ def test_template_vendor_whitespace_rejected():
 
 
 def test_template_part_number_whitespace_rejected():
-    with pytest.raises(ValidationError, match="part_number must not be blank"):
+    with pytest.raises(ValidationError, match="must not be blank"):
         TemplateCreate(
             name="T",
             template_type="port",

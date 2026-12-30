@@ -159,8 +159,8 @@ READ_FAILURES = {
     ),
     "redirect": (
         (302, None),
-        502,
-        "Failed to fetch devices: the reason cannot be shown here (HTTP 302)",
+        503,
+        "Failed to fetch devices: inventory answered HTTP 302",
     ),
     "not-json": (
         (200, b"<html>"),

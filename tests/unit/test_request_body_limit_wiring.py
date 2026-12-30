@@ -436,7 +436,7 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     ): ("bounded", (24000, "PATHFIND_BATCH_CHUNK (200) pairs of two device ids")),
     (
         "services/ai-orchestrator/app/services/committer.py",
-        "_apply_configs",
+        "_push_config",
         'post POST f"{settings.execution_service_url.rstrip("/")}/execute"',
     ): ("envelope", [(("execution", "POST", "/execute"), ("ai-orchestrator", "POST", "/commit"))]),
     (

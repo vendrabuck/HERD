@@ -4,7 +4,7 @@
 Issue #839 gated config APPLY behind the driver's contract, but only in
 inventory's two apply routes. Execution itself accepted action="configure"
 against ANY driver connection type, and the AI commit path
-(services/ai-orchestrator/app/services/committer.py's `_apply_configs`) POSTs
+(services/ai-orchestrator/app/services/committer.py's `_push_config`) POSTs
 `configure` straight to execution's `/execute`, bypassing inventory's gate
 entirely. A Layer 3 Switch is exactly the kind of device the AI proposes
 configs for (ADR 0014 stores L3 routing intent as a device config), so this

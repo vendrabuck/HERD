@@ -761,7 +761,7 @@ async def restore_fork_version_internal(
     edge_validation = await validate_canvas_edges(restored_canvas, db)
     fork_id = fork.id
     draft_restored_from_id = fork.draft_restored_from_id
-    await commit_in_time(db, limits.apply_by)
+    await commit_in_time(db, fork_id, limits.apply_by)
 
     return ForkRestoreResponse(
         id=fork_id,
@@ -814,7 +814,7 @@ async def update_fork_canvas_internal(
     fork.canvas_data = stripped_canvas
     edge_validation = await validate_canvas_edges(stripped_canvas, db)
     fork_id = fork.id
-    await commit_in_time(db, body.apply_by)
+    await commit_in_time(db, fork_id, body.apply_by)
 
     return ForkCanvasUpdateResponse(
         id=fork_id,
