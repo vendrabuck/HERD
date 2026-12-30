@@ -10,6 +10,7 @@ const failed = (over: Partial<FailableQuery<string[]>> = {}): FailableQuery<stri
   refetch: vi.fn(),
   errorUpdateCount: 1,
   dataUpdatedAt: 0,
+  fetchStatus: over.isFetching ? "fetching" : "idle",
   ...over,
 });
 /** The same query while a new attempt is out: TanStack Query takes the error back. */

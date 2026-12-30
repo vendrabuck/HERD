@@ -4,7 +4,7 @@ import { QueryClientProvider, type QueryClient } from "@tanstack/react-query";
 import { Route, Routes } from "react-router-dom";
 import type { Node } from "@xyflow/react";
 import type { ReactElement } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Issues #2398, #2399, #2400: a read that failed is never shown as "none" or as a
 // wait. One row per read a screen shows; every row is driven through the real
@@ -477,6 +477,11 @@ beforeEach(() => {
   );
 });
 
+afterEach(() => {
+  // No read, and no Retry, names a thing that is not there.
+  expect(asked.filter((route) => /\/(null|undefined)(\/|$)/.test(route))).toEqual([]);
+});
+
 const FAILURES: Case[] = [
   ["lost", () => HttpResponse.error(), "The server did not answer."],
   ["refused with a 403", refused(403, "not for you"), "not for you"],
@@ -823,5 +828,53 @@ describe("the signed-in account (issue #2400)", () => {
     await waitFor(() => expect(strips("status", "your account")).toHaveLength(1));
     expect(screen.getByRole("button", { name: "Delete everything" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Administration" })).toBeInTheDocument();
+  });
+});
+
+describe("a read that failed and is asked for no more", () => {
+  it("the path check: with the last connection removed, nothing is said to have failed", async () => {
+    const what = "the path check of the connections";
+    instead = { route: "POST /cabling/pathfind/batch", answer: refused(503, "restarting") };
+    mount({ screen: () => EDITOR, path: "/topology/topo-1" } as Row);
+    await waitFor(() => expect(strips("alert", what)).toHaveLength(1));
+    act(() => useTopologyStore.setState({ edges: [] }));
+    await waitFor(() => expect(strips("alert", what)).toEqual([]));
+  });
+
+  it("the path check: while the connections that are left are asked about, the strip stays; their answer ends it", async () => {
+    const what = "the path check of the connections";
+    const PATHS = "POST /cabling/pathfind/batch";
+    instead = { route: PATHS, answer: refused(503, "restarting") };
+    mount({ screen: () => EDITOR, path: "/topology/topo-1" } as Row);
+    await waitFor(() => expect(strips("alert", what)).toHaveLength(1));
+    const strip = strips("alert", what)[0];
+    let answer = nothing;
+    instead = {
+      route: PATHS,
+      answer: () => new Promise((r) => (answer = () => r(HttpResponse.json(ANSWERS[PATHS] as object) as Response))),
+    };
+    asked = [];
+    const [edge] = useTopologyStore.getState().edges;
+    act(() => useTopologyStore.setState({ edges: [{ ...edge, source: edge.target, target: edge.source }] }));
+    await waitFor(() => expect(asked).toContain(PATHS));
+    await act(() => delay(20));
+    expect(strips("alert", what)[0]).toBe(strip);
+    await act(async () => answer());
+    await waitFor(() => expect(strips("alert", what)).toEqual([]));
+  });
+
+  it("the newest saved wiring: once the reservation has ended, it is no failure any more", async () => {
+    const what = "the newest saved wiring";
+    instead = { route: "GET /reservations/res-1/fork", answer: refused(503, "restarting") };
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+    const tab = (status: string) => (
+      <QueryClientProvider client={client}>
+        <ReservationWiringTab reservation={{ ...RESERVATION, status } as Reservation} statusLive />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(tab("ACTIVE"));
+    await waitFor(() => expect(strips("alert", what)).toHaveLength(1));
+    rerender(tab("COMPLETED"));
+    await waitFor(() => expect(strips("alert", what)).toEqual([]));
   });
 });

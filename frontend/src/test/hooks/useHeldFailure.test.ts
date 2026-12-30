@@ -2,7 +2,12 @@ import { renderHook } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { useHeldFailure } from "@/hooks/useHeldFailure";
 
-type Read = { data: string[] | undefined; isError: boolean; error: unknown };
+type Read = {
+  data: string[] | undefined;
+  isError: boolean;
+  error: unknown;
+  fetchStatus?: "fetching" | "paused" | "idle";
+};
 const OUT: Read = { data: undefined, isError: false, error: null };
 const failed = (error: string): Read => ({ data: undefined, isError: true, error });
 const read = (...data: string[]): Read => ({ data, isError: false, error: null });
@@ -47,6 +52,14 @@ describe("useHeldFailure", () => {
     expect(next(OUT, "b")).toEqual(OUT);
     expect(next(failed("of b"), "b")).toEqual(failed("of b"));
     expect(next(OUT, "a")).toEqual(OUT);
+  });
+
+  it("a read that is switched off is no failure any more, also when it is switched on again", () => {
+    const { next } = held(failed("first"));
+    expect(next({ ...OUT, fetchStatus: "fetching" })).toMatchObject({ isError: true, error: "first" });
+    expect(next({ ...OUT, fetchStatus: "paused" })).toMatchObject({ isError: true, error: "first" });
+    expect(next({ ...OUT, fetchStatus: "idle" })).toMatchObject({ isError: false });
+    expect(next({ ...OUT, fetchStatus: "fetching" })).toMatchObject({ isError: false });
   });
 
   it("data that stays beside a later failure is handed on as it is", () => {

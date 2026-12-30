@@ -7,6 +7,7 @@ import { loadState, type LoadableQuery } from "@/lib/loadState";
 export interface FailableQuery<T> extends RefreshableQuery<T> {
   errorUpdateCount: number;
   dataUpdatedAt: number;
+  fetchStatus: "fetching" | "paused" | "idle";
 }
 
 /**
@@ -17,9 +18,9 @@ export interface FailableQuery<T> extends RefreshableQuery<T> {
  * content is one list switches on `loadState` itself.
  *
  * The error stays, with its reason, through every new attempt until the read
- * succeeds (`useHeldFailure`), and its button reads "Retrying..." only for a
- * Retry the person asked for, so a poll neither blinks nor makes a screen reader
- * announce the strip again.
+ * succeeds or is switched off (`useHeldFailure`), and its button reads
+ * "Retrying..." only for a Retry the person asked for, so a poll neither blinks
+ * nor makes a screen reader announce the strip again.
  */
 export function ReadFailure<T>({
   what,
