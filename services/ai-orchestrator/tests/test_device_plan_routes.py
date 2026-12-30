@@ -4,6 +4,7 @@ stored, and what a person reads (ADR 0020, issue #2592)."""
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import get_args
 
 import httpx
 import pytest
@@ -31,6 +32,7 @@ from app.services.llm_provider import (
     AIError,
     AIProviderUnavailableError,
     ProviderResponse,
+    StopReason,
     TextBlock,
     ToolUseBlock,
     Usage,
@@ -316,23 +318,30 @@ async def test_fifty_devices_fit_and_a_reply_cut_at_the_token_limit_is_never_a_s
     assert len(await _stored()) == 1
 
 
-def _reply(*tools: str, stop_reason: str = "tool_use") -> ProviderResponse:
+def _reply(*tools: str, stop_reason: str = "tool_use", text: str = "") -> ProviderResponse:
     """A reply that calls each of `tools`, each with a list of one device of its own."""
     calls = [
         ToolUseBlock(f"t{n}", tool, {"devices": [device(f"leaf-0{n}", ip="10.0.0.1")]})
         for n, tool in enumerate(tools, start=1)
     ]
-    return ProviderResponse(calls, stop_reason, Usage(7, 5), "m")
+    return ProviderResponse(
+        [TextBlock(text), *calls] if text else calls, stop_reason, Usage(7, 5), "m"
+    )
 
 
 @pytest.mark.parametrize(
     ("answer", "code"),
     [
         (_reply("draft_devices", "draft_devices"), "answer_unreadable"),
-        (_reply("draft_devices", stop_reason="other"), "answer_unreadable"),
-        (_reply("import_devices"), "assistant_failed"),
+        (_reply("draft_devices", "draft_devices", "draft_devices"), "answer_unreadable"),
+        # The rows of a call under another name would be left out without a word.
+        (_reply("import_devices", "draft_devices"), "answer_unreadable"),
+        (_reply("draft_devices", "draft_device"), "answer_unreadable"),
+        (_reply("import_devices"), "answer_unreadable"),
+        (_reply("draft_devices", "draft_devices", stop_reason="max_tokens"), "answer_cut"),
+        (_reply(text="Which rack?", stop_reason="end_turn"), "assistant_failed"),
     ],
-    ids=["two-lists", "stopped-for-another-reason", "another-tool"],
+    ids=["two", "three", "another-first", "another-last", "another-alone", "two-cut", "text"],
 )
 async def test_a_reply_that_is_not_one_whole_list_is_never_a_shorter_plan(
     world, monkeypatch, answer, code
@@ -344,10 +353,17 @@ async def test_a_reply_that_is_not_one_whole_list_is_never_a_shorter_plan(
     assert await _booked() == 12
 
 
-async def test_a_call_of_another_tool_beside_the_list_is_not_read(world):
-    world.model.answer = _reply("import_devices", "draft_devices")
-    assert [row["name"] for row in (await world.plan())["rows"]] == ["leaf-02"]
-    assert not world.inventory.writes
+@pytest.mark.parametrize("stop_reason", [*get_args(StopReason), "a reason of tomorrow", None])
+async def test_only_a_reply_that_ended_by_itself_is_a_whole_list(world, stop_reason):
+    """Every stop reason the provider layer has: one that nobody judged refuses the list."""
+    world.model.answer = _reply("draft_devices", stop_reason=stop_reason, text="Here it is.")
+    resp = await world.draft()
+    if stop_reason in ("tool_use", "end_turn"):
+        assert [row["name"] for row in resp.json()["rows"]] == ["leaf-01"]
+    else:
+        code = "answer_cut" if stop_reason == "max_tokens" else "answer_unreadable"
+        assert _refusal(resp) == (502, code)
+        assert not await _stored()
 
 
 @pytest.mark.parametrize(

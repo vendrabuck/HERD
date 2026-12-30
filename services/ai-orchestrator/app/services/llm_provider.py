@@ -51,9 +51,9 @@ class AIReplyCutError(AIError):
 
 
 class AIReplyNotWholeError(AIError):
-    """Raised when a reply does not say that it is one whole answer, where only that can
-    be used: it holds more than one call of the tool, or it stopped for a reason this
-    service does not know. The call read alone could be a shorter answer nobody gave.
+    """Raised when a reply is not one whole call of the tool, where only that can be used:
+    it holds another call, or it did not end by itself. The one call read alone could be a
+    shorter answer nobody gave.
     """
 
 

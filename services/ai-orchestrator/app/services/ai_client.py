@@ -176,6 +176,11 @@ STRUCTURED_CALL_REMINDER = (
     "answer as its input."
 )
 
+# The stop reasons of a reply that ended by itself, `end_turn` with a call too, as the
+# Anthropic provider passes it on (AI-PROV-14). A draft of devices takes no other: a reason
+# added to `StopReason` later is refused until somebody has judged it (AI-PLAN-6).
+_WHOLE_REPLY_STOP_REASONS = frozenset({"tool_use", "end_turn"})
+
 
 @dataclass(frozen=True)
 class TurnSegment:
@@ -1095,8 +1100,9 @@ class AIClient:
         `device_plan.read_answer`, not here. A reply cut at the token limit raises
         AIReplyCutError whatever it holds: the providers hand over the part of a cut call
         that parses, and a list with its end missing must never read as the whole list.
-        For the same reason a reply with more than one call of the tool, or one that
-        stopped for a reason the provider layer does not know, raises AIReplyNotWholeError.
+        For the same reason a reply with a second call, of any tool, or one that did not
+        end by itself (`_WHOLE_REPLY_STOP_REASONS`), raises AIReplyNotWholeError. Text
+        beside the one call is not read.
         """
         from app.services.device_plan import DEVICE_DRAFT_SYSTEM_PROMPT
 
@@ -1114,16 +1120,14 @@ class AIClient:
         )
         if resp.stop_reason == "max_tokens":
             raise AIReplyCutError("AI reply cut at the token limit", usage=usage)
-        calls = [
-            block.input
-            for block in resp.content
-            if isinstance(block, ToolUseBlock) and block.name == tool.name
-        ]
+        calls = [block for block in resp.content if isinstance(block, ToolUseBlock)]
         if not calls:
             raise AIError(f"AI did not return a {tool.name} tool_use block", usage=usage)
-        if len(calls) > 1 or resp.stop_reason == "other":
+        if [call.name for call in calls] != [
+            tool.name
+        ] or resp.stop_reason not in _WHOLE_REPLY_STOP_REASONS:
             raise AIReplyNotWholeError(f"AI reply is not one {tool.name} call", usage=usage)
-        return calls[0], usage
+        return calls[0].input, usage
 
     async def classify_purpose(
         self,
