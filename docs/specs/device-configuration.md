@@ -1575,12 +1575,13 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   status. A 503 of `POST /execute` is always answered before a run is written or a driver
   called (CFG-EXEC-3, CFG-EXEC-4, CFG-EXEC-21), so it says that nothing was run, which the
   AI commit builds on (AI-COMMIT-16 in `ai-features.md`); a 500 does not say so. Two scans
-  hold it: every function of the service that writes a 503 is a named one, and in the route,
-  `execution_service.py`, and `configure_lease.py` none of those is used from the write of
-  the run on, or by the lease that ends after it. They do not see a status that is not written out (one relayed from another
-  service's answer), a 503 made outside the service's own code (`herd_common`, a library, a
-  proxy), a named function used after the run by way of another module, or one on an earlier
-  line that runs again after the run, as in a loop. \
+  hold it: every function of the service that writes a 503 is a named one, and none of those
+  is used from the write of the run on, directly or through other functions of the service,
+  or by the lease that ends after it. They do not see a status that is not written out (one
+  relayed from another service's answer, or worked out), a 503 made outside the service's own
+  code (`herd_common`, a library, a proxy), a 503 or a named function under another name (an
+  import `as`, a value set outside a function, `getattr`), or a use on an earlier line that
+  runs after the run, as in a loop, a lambda, or the end of another context manager. \
   Enforced in: `services/execution/app/routers/executions.py` (`manual_execute`, `internal_execute`) \
   Pinned by: `services/execution/tests/test_api_endpoints.py` (`test_execute_success`, `test_execute_driver_failure`, `test_execute_driver_load_failure`, `test_execute_timeout`); `services/execution/tests/test_execute_503_is_before_the_run.py` (`test_the_functions_of_the_service_that_write_a_503_are_the_ones_named_here`, `test_each_503_of_a_push_comes_before_the_run_is_written`, `test_a_503_is_seen_however_it_is_written`, `test_what_answers_no_503_is_left_alone`)
 - **CFG-EXEC-6.** `POST /execute/internal` needs the internal token (500

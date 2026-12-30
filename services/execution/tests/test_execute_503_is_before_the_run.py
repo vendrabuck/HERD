@@ -4,15 +4,16 @@ push answered with one as failed, and one answered with any other 5xx as not kno
 
 Two scans. In every module of the service, the functions that write a 503 are the ones
 named here, so a new one fails until its place is judged; a 503 is the number or its name
-in `status` or `HTTPStatus`, anywhere but in a comparison. And in the three modules a push
-goes through, no function used from the write of the run on, directly or through other
-functions of these modules, is one of the named ones; nor is one used by the configure
-lease, which ends after the run.
+in `status` or `HTTPStatus`, anywhere but in a comparison. And no function used from the
+write of the run on, directly or through other functions of the service, is one of the
+named ones; nor is one used by the configure lease, which ends after the run. A use is a
+name alone, so a function that only shares a name with one that is used counts too.
 
-Not seen: a status that is not written out (one relayed from another service's answer), a
-503 made outside the service's own code (`herd_common`, a library, a proxy), a named
-function used after the run by way of a fourth module, and one used on an earlier line that
-runs again after the run, as in a loop.
+Not seen: a status that is not written out (one relayed from another service's answer, or
+worked out), a 503 made outside the service's own code (`herd_common`, a library, a proxy),
+a 503 or a named function under another name (an import `as`, a value set outside a
+function, `getattr`), and a use on an earlier line that runs after the run, as in a loop, a
+lambda, or the end of another context manager.
 """
 
 import ast
@@ -20,7 +21,6 @@ from pathlib import Path
 
 import pytest
 from app.routers import executions
-from app.services import configure_lease, execution_service
 
 BEFORE_THE_RUN = {
     "_assert_execute_reservation",
@@ -35,12 +35,11 @@ OTHER_ROUTES = {
     "resolve_caller_visibility",
 }
 
-FUNCTIONS = {
-    node.name: node
-    for module in (executions, execution_service, configure_lease)
-    for node in ast.walk(ast.parse(Path(module.__file__).read_text()))
-    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-}
+SOURCES = [file.read_text() for file in Path(executions.__file__).parents[1].rglob("*.py")]
+FUNCTIONS: dict[str, list[ast.AST]] = {}
+for _node in (node for source in SOURCES for node in ast.walk(ast.parse(source))):
+    if isinstance(_node, ast.FunctionDef | ast.AsyncFunctionDef):
+        FUNCTIONS.setdefault(_node.name, []).append(_node)
 
 
 def _name(node: ast.AST) -> str | None:
@@ -68,11 +67,12 @@ def _writers_of_503(source: str) -> set[str]:
 
 
 def _used(function: str, first: str | None = None) -> set[str]:
-    """The functions of the three modules `function` names, called or passed on; with
-    `first`, from the line of its one use of `first` on."""
+    """The functions of the service `function` names, called or passed on; with `first`,
+    from the line of its one use of `first` on."""
     names = [
         (node.lineno, _name(node))
-        for node in ast.walk(FUNCTIONS[function])
+        for definition in FUNCTIONS[function]
+        for node in ast.walk(definition)
         if _name(node) in FUNCTIONS
     ]
     start = 0
@@ -82,7 +82,7 @@ def _used(function: str, first: str | None = None) -> set[str]:
 
 
 def _reached(names: set[str]) -> set[str]:
-    """`names` and every function of the three modules they use, however far down."""
+    """`names` and every function of the service they use, however far down."""
     reached: set[str] = set()
     waiting = set(names)
     while waiting:
@@ -92,8 +92,7 @@ def _reached(names: set[str]) -> set[str]:
 
 
 def test_the_functions_of_the_service_that_write_a_503_are_the_ones_named_here():
-    app = Path(executions.__file__).parents[1]
-    found = {name for file in app.rglob("*.py") for name in _writers_of_503(file.read_text())}
+    found = {name for source in SOURCES for name in _writers_of_503(source)}
     assert found == BEFORE_THE_RUN | OTHER_ROUTES
 
 
@@ -108,7 +107,8 @@ def test_each_503_of_a_push_comes_before_the_run_is_written():
     )
     assert {"create_execution_run", "_drive_run", "store_run_result", "_release"} <= after
     assert after & raising == set()
-    # The scan does reach what a push refuses with, from the route.
+    # Through the other modules too, and it does reach what a push refuses with.
+    assert {"load_driver", "execute_driver_method"} <= after
     assert _reached({"manual_execute"}) & raising == BEFORE_THE_RUN
 
 
