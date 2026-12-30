@@ -2378,10 +2378,11 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   leaves empty, so
   an omitted driver, vendor, model, exclusive flag, or other field keeps its stored
   value; an empty `sections` list is left out too (INV-BULK-30). HERD's own export, imported back unchanged, therefore writes to each template
-  its own values, whatever characters the names hold. A template stored with a
-  value that a later rule refuses is rejected instead, with the field in the reason: a part
-  number of nothing but white space (INV-COL-8) is one. So is a template stored with an
-  empty name, as a row without a name. \
+  its own values, whatever characters the names hold. A template stored before a rule that
+  would refuse it now may be rejected instead (INV-COL-8): one with a part number of nothing
+  but white space is, with the field in the reason, and one with an empty name is, as a row
+  without a name. One with an empty part number, which is an empty cell, and one with a name
+  of white space are updated. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_templates`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_template_reimport_omitting_vendor_model_preserves_them`, `test_an_export_imported_back_unchanged_changes_nothing_stored`, `test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`, `test_an_export_of_every_kind_of_template_imported_back_changes_nothing_stored`, `test_a_template_import_report_is_exact_and_each_cell_lands`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_templates_omitting_exclusive_preserves_existing`, `test_import_templates_omitting_driver_preserves_existing`); `services/inventory/tests/test_not_blank.py` (`test_what_an_export_of_rows_stored_blank_does_when_it_is_imported_back`)
 - **INV-BULK-30.** A template row is reported `update` only when the template then holds
@@ -3120,8 +3121,9 @@ upload and `DriverUpdate`.
   as it is, and it can be deleted. An update that leaves the field out changes the rest and
   keeps the blank value; one that sends it again is refused, whether or not it is the
   stored value, so a page that sends every field asks for a name first. An import row that
-  matches such a device or template by its name of white space updates it (INV-BULK-8); one
-  with an empty name is rejected as a row without a name. \
+  matches such a device or template by its name of white space updates it (INV-BULK-8); any
+  other row with a blank name is rejected as a row without one, `missing required field:
+  name`. An empty part number in a row is an absent one. \
   A unit check fails when a request string that inventory's classification says is written
   to a `String(n)` column takes a blank value and is not named exempt with its reason, and
   another when a schema module asks by itself whether a stripped text is empty. The first
