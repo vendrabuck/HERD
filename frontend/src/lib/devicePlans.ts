@@ -286,6 +286,16 @@ export function planColumns(plan: DevicePlan, changes: PlanChanges | null = null
   return { shared: columns.filter(isShared), own: columns.filter((column) => !isShared(column)) };
 }
 
+/** Names of a plan that differ only in case, group by group: to inventory each is a device of its own. */
+export function namesByCaseAlone(plan: DevicePlan): string[][] {
+  const groups = new Map<string, Set<string>>();
+  for (const { name } of plan.rows) {
+    const group = groups.get(name.toLowerCase()) ?? new Set();
+    groups.set(name.toLowerCase(), group.add(name));
+  }
+  return [...groups.values()].filter((names) => names.size > 1).map((names) => [...names]);
+}
+
 /** A template inventory lets a device be created from; the service refuses any other. */
 export const canBePlanned = (template: DeviceTemplate) =>
   template.vendor !== "unknown" && template.model !== "unknown";

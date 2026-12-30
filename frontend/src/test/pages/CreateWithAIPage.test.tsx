@@ -249,6 +249,18 @@ describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () =>
     expect(words).toHaveTextContent(markup);
   });
 
+  it("shows the assistant's words to the person who reviews the plan, and to nobody after", async () => {
+    const service = fakeService(plan({ explanation: "I read the table.", mine: false }));
+    const { unmount } = renderCreateWithAI(PLAN_A);
+    await cellsOf(1);
+    expect(screen.queryByText("I read the table.")).toBeNull();
+    unmount();
+    service.stored.set(PLAN_A, done({ explanation: "I read the table." }));
+    renderCreateWithAI(PLAN_A);
+    await cellsOf(1);
+    expect(screen.queryByText("I read the table.")).toBeNull();
+  });
+
   it("shows names and never an id, in the list, on a plan, and in a failed read", async () => {
     const service = fakeService(plan(), done({ id: PLAN_B }));
     const { user, container } = renderCreateWithAI();
@@ -308,6 +320,14 @@ describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
     expect(screen.queryByText(/^Made from the plan of/)).toBeNull();
     await user.type(await passwordBox(), "typed");
     expect(button("Create 3 devices")).toBeEnabled();
+  });
+
+  it("names that differ only in case are pointed at", async () => {
+    fakeService(plan({ rows: [row(1, { name: "Leaf-1" }), row(2, { name: "leaf-1" }), row(3), row(4, { name: "leaf-03" })] }));
+    renderCreateWithAI(PLAN_A);
+    expect(await screen.findByText(/^Names that differ only in case/)).toHaveTextContent(
+      "Names that differ only in case are different devices: Leaf-1, leaf-1.",
+    );
   });
 
   it("a plan of the rest names no created device as gone", async () => {
@@ -667,6 +687,22 @@ describe("Create with AI: a lost, late, or wrong-shaped answer of each request (
     service.answers.confirm = () => HttpResponse.json(done({ id: PLAN_B }));
     await send("confirm", service);
     expect(await screen.findByRole("alert")).toHaveTextContent(/may have been created/);
+  });
+
+  it("a confirm answered while the devices are still being written is read again until it is done", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const service = fakeService(plan());
+    const writing = plan({ state: "confirmed", confirmed_by: "alice", confirmed_at: new Date().toISOString() });
+    service.answers.confirm = () => {
+      service.stored.set(PLAN_A, writing);
+      return HttpResponse.json(writing);
+    };
+    await send("confirm", service);
+    expect(await screen.findByText(/The devices are being created/)).toBeVisible();
+    service.stored.set(PLAN_A, done());
+    await vi.advanceTimersByTimeAsync(4_500);
+    expect(await screen.findByText("2 created.")).toBeVisible();
+    expect(service.bodiesOf("confirm")).toHaveLength(1);
   });
 
   it("a confirm that was answered is shown also when the plan cannot be read after it", async () => {

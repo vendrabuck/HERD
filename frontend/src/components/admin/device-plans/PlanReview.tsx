@@ -29,6 +29,7 @@ import {
   isDevicePlan,
   isSendable,
   missingPasswords,
+  namesByCaseAlone,
   NO_PASSWORDS,
   outcomeSummary,
   planChanges,
@@ -158,7 +159,9 @@ export function PlanReview({
         {plan.state === "done" && `${outcomeSummary(plan)}.`}
       </p>
       <MaskedLines lines={plan.masked_lines} text={isHeld ? heldText.text : null} />
-      {plan.explanation !== "" && (
+      {canChange && <CaseNames groups={namesByCaseAlone(plan)} />}
+      {/* It can repeat what was pasted, so it is for the review of the person who pasted it. */}
+      {canChange && plan.explanation !== "" && (
         <Card>
           <CardHeader title="What the assistant wrote" />
           <p className={cn("p-4 text-sm text-gray-700 whitespace-pre-wrap", BREAK_ANYWHERE_CLASS)}>
@@ -263,6 +266,15 @@ function confirmHint(accepted: number, refused: number, missing: number, isRefin
   if (isRefining) return "Wait for the new plan, or for the refinement to end.";
   if (missing > 0) return missing === 1 ? "Type the missing password first." : "Type the missing passwords first.";
   return refused === 0 ? "" : `${countedDevices(refused)} left out. The list says why.`;
+}
+
+function CaseNames({ groups }: { groups: string[][] }) {
+  if (groups.length === 0) return null;
+  return (
+    <PlanNotice tone="warning">
+      Names that differ only in case are different devices: <bdi>{containedText(groups.flat().join(", "))}</bdi>.
+    </PlanNotice>
+  );
 }
 
 /** Which plan this one was made from, by its time, and which rows are not in it any more. */
