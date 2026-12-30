@@ -2748,8 +2748,8 @@ plain sentences.
   AI is on, there is none either, and a strip under the toolbar says so: `Could not load
   the AI status.` with the reason, `AI features stay hidden until it loads.`, and Retry.
   The same strip stands where the template editor's Suggest with AI would, on the drivers
-  page, and, for the reservation's owner, in the reservation dialog (issue #2399). When it reports `enabled`, the
-  button opens the generate dialog (disabled while the canvas loads, and held with its
+  page, and, for the reservation's owner, in the reservation dialog. When it reports
+  `enabled`, the button opens the generate dialog (disabled while the canvas loads, and held with its
   reason while a restore holds a live edit's canvas, TOPO-UIFORK-6). Otherwise the
   button is shown disabled (`aria-disabled`, so it stays in the tab order, and with no
   click handler) with one reason as its hover text and its accessible description: for
