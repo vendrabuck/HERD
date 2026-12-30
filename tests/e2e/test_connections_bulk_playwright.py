@@ -252,9 +252,9 @@ def _free_port_pairs(dialog, ports_a, ports_b, count):
     expected path. ports_a/ports_b are always the fixture's MIN_PORTS-length
     lists (never empty) on every path that reaches this function.
 
-    MultiConnectDialog gates EVERY row's aria-disabled on one shared
-    `interactionDisabled = connectionsUnknown || submitting` flag (both
-    columns read the same value), and that flag is still true for a moment
+    The port picker gates EVERY row's aria-disabled on one shared flag, the
+    `disabled` of `usePortPicker` (both columns read the same value), and
+    that flag is still true for a moment
     right after the dialog opens and both devices' ports/connections queries
     are freshly kicked off, so a same-tick DOM read can catch every row
     still aria-disabled="true". This is not a case of picking device B

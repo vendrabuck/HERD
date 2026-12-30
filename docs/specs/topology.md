@@ -240,7 +240,7 @@ Every row is guarded by `X-Internal-Token` (TOPO-FORK-1).
 | GET | `/connections/internal/by-port?device_id&port_name` | `X-Internal-Token` | inventory (port delete and rename guard) | `{connection_count, connection_ids}` | TOPO-CONNINT-2 |
 | GET | `/fabric/internal?device_id` | `X-Internal-Token` | execution (VLAN allocation scope) | `{device_id, fabric_id, component_size}` | TOPO-FABRIC-1 |
 | GET | `/internal/protected-ports?device_id&device_id` | `X-Internal-Token` | execution (protected-port check, ADR 0019; not yet called on main) | `{devices: [{device_id, ports}]}` | TOPO-SHARE-10 |
-| POST | `/topologies/{id}/validate/internal?l3` | `X-Internal-Token` | reservations (create, and a device-set PATCH while there is no fork) | `TopologyValidationResponse` | TOPO-VAL-12, TOPO-VAL-14, TOPO-SHAPE-6 |
+| POST | `/topologies/{id}/validate/internal?l3` | `X-Internal-Token` | reservations (create, and a device-set PATCH while there is no fork) | `StoredTopologyValidationResponse` | TOPO-VAL-12, TOPO-VAL-14, TOPO-VAL-16, TOPO-SHAPE-6 |
 | POST | `/internal/forks` | `X-Internal-Token` | reservations (activation, sweep backstop, lazy read) | `{fork_id, version_number}` (201) | TOPO-FSTATE-1, TOPO-FVER-1, TOPO-FORK-2 to TOPO-FORK-8, TOPO-ORDER-3, TOPO-SHAPE-8, TOPO-SHAPE-11, TOPO-PCHOICE-1 to TOPO-PCHOICE-5 |
 | GET | `/internal/forks?skip&limit` | `X-Internal-Token` | reservations (archive reconcile, wiring heal) | `{reservation_ids, forks, total, skip, limit}` | TOPO-LISTF-1 |
 | GET | `/internal/forks/by-device/{device_id}` | `X-Internal-Token` | inventory (device delete guard) | `{reservation_ids, connection_count, connection_ids}` | TOPO-BYDEV-1, TOPO-BYDEV-2 |
@@ -962,7 +962,7 @@ PUT and restore (TOPO-FORK-11, TOPO-FORK-12), and over a fork's wired lines on
   placement of TOPO-VAL-15 entirely: no wiring resolution, no inventory call, and
   `invalid_routes` empty. \
   Enforced in: `services/cabling/app/routes/topologies.py` (`validate_topology_internal`); `services/cabling/app/services/topology_validation.py` (`run_full_topology_validation`) \
-  Pinned by: none
+  Pinned by: `services/cabling/tests/test_validate_says_what_it_judged.py` (`test_l3_0_skips_the_routing_pass_and_the_placement`)
 - **TOPO-VAL-15.** Every judgment through `run_full_topology_validation` (both validate
   routes, the internal one unless `l3=0`, and import) also places the canvas's edges as
   an activation with nothing held would (TOPO-PCHOICE-1, TOPO-PCHOICE-4: in canvas
@@ -977,6 +977,18 @@ PUT and restore (TOPO-FORK-11, TOPO-FORK-12), and over a fork's wired lines on
   request.` The edge pass alone (fork canvas PUT and restore) does not place edges. \
   Enforced in: `services/cabling/app/services/topology_validation.py` (`run_full_topology_validation`, `VALIDATION_DEVICE_TYPES_UNAVAILABLE_DETAIL`); `services/cabling/app/services/fork_save_service.py` (`ForkPathContext`, `resolve_canvas_wiring`, `unwireable_as_invalid_edges`) \
   Pinned by: `services/cabling/tests/test_path_choice.py` (`test_validation_reports_a_link_layer1_leaves_without_a_path`, `test_validation_of_layer1_paths_is_blind_to_claims_and_skipped_with_l3_0`, `test_validation_with_inventory_down_when_pairs_meet_is_503`)
+- **TOPO-VAL-16.** The internal validate also answers which stored state of the topology it
+  judged: `name`, `revision` (TOPO-EDIT-7), and `version_id`, the version with the highest
+  number, null when the topology has none. The three and the canvas are read by one
+  statement, and every writer stores the canvas, the revision, and the version, if it makes one
+  (TOPO-TVER-1), in one transaction, so they are of one moment, whatever is saved before or during the judgment.
+  A restore reads the row again under its lock before it writes, so a save that lands while
+  it asks for the edit lock cannot leave the newest version with another canvas than the row.
+  The physical cables and the device types the judgment reads are of their own moments. The
+  person's validate answers none of the three. Reservations holds a booking to the revision
+  and makes its fork from the version (RES-TOPO-7, RES-TOPO-9 in `reservations.md`). \
+  Enforced in: `services/cabling/app/services/version_service.py` (`read_stored_topology`); `services/cabling/app/routes/topologies.py` (`validate_topology_internal`); `services/cabling/app/routes/versions.py` (`restore_version`); `services/cabling/app/schemas/topology.py` (`StoredTopologyValidationResponse`) \
+  Pinned by: `services/cabling/tests/test_validate_says_what_it_judged.py` (`test_it_names_the_state_each_kind_of_write_leaves`, `test_the_newest_version_is_the_topologys_own`, `test_canvas_and_revision_come_from_one_statement`, `test_a_save_during_the_judgment_changes_nothing_it_answers`, `test_a_save_under_a_restore_leaves_the_newest_version_the_stored_canvas`, `test_a_topology_deleted_under_a_restore_is_a_404`, `test_a_topology_that_is_not_stored_is_a_404_reservations_knows_by_its_detail`, `test_the_answer_only_adds_to_what_an_older_reservations_reads`); `services/cabling/tests/test_topology_save_precondition_live_pg.py` (`test_a_save_beside_a_restore_waits_and_the_newest_version_stays_the_stored_canvas`)
 
 **Out of scope.** What reservations does with the answer is `reservations.md`
 (RES-TOPO-1 to RES-TOPO-6, RES-PATCH-8). The AI commit flow's use of the user-facing
@@ -2350,20 +2362,15 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   another clone. While the account is not read yet the save is offered, and cabling judges
   it. \
   Create reads the topology again before it books: when it no longer gives the booking on
-  screen the form closes and the question is asked, and when it cannot be read, or is
-  gone, nothing is booked, the form stays, and a toast reads `Nothing was reserved,
+  screen the form closes and the question is asked, and when it cannot be read, is
+  gone, or is answered with no topology (`isTopologyAnswer`), nothing is booked, the form stays, and a toast reads `Nothing was reserved,
   because the saved topology could not be read. Try again.` Cancel while that read is out
-  books nothing, and its answer then says and changes nothing. Limit: a booking names no
-  topology revision, so nothing compares the form with a save by another tab or person
-  that lands after that read. The topology is judged as stored when the booking arrives: a
-  saved device the booking leaves out, a line with no path, or an invalid route refuses it
-  (RES-TOPO-2 to RES-TOPO-4), while a device taken off, or a line or route taken off,
-  added, or changed to another valid one, goes through without a word, and so does the
-  topology deleted, whose reservation has an empty drawing (RES-TOPO-5). The drawing and
-  the lines are then copied from the topology as stored when the reservation turns
-  `ACTIVE` (TOPO-FORK-2), which for one that starts later is at its start. \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`allDeviceIds`, `dynamicPrefill`, `heldByVersion`, `canvasIsBookable`, `maySaveTopology`, `handleSaveAndReserve`, `reloadHelps`, `handleCloneToReserve`, `savedTopologyIsBookable`); `frontend/src/lib/bookedCanvas.ts` (`bookingDiffers`, `isReservableAsSaved`); `frontend/src/lib/reserveQuestion.ts` (`SAVE_TO_RESERVE_TEXT`, `CLONE_TO_RESERVE_TEXT`, `RELOAD_TO_RESERVE_TEXT`, `SAVED_TOPOLOGY_UNREAD_TEXT`, `cloneNameOf`, `clonedToReserveText`, `clonedWithoutCanvasText`); `frontend/src/components/topology-editor/ReserveQuestionDialog.tsx` (`ReserveQuestionDialog`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`beforeCreate`) \
-  Pinned by: `frontend/src/test/lib/bookedCanvas.test.ts` (`bookingDiffers: a booking would hold something else (issue #2343)`, `bookingDiffers: a booking would hold the same`, `isReservableAsSaved: the topology, read again, can be reserved with no save (issue #2343)`); `frontend/src/test/lib/canvasLoadComparisons.test.ts` (`a stored canvas and its loaded form read as the same canvas (issue #1653)`); `frontend/src/test/lib/reserveQuestion.test.ts` (`names %s so that cabling takes it`, `says what the clone holds, with the name isolated, and which planned instances it does not`); `frontend/src/test/pages/TopologyEditorReserveAsks.test.tsx` (`Reserve Topology asks before it books a canvas that is not the saved one (issue #2343)`, `Save and reserve stores the canvas, then opens the form, which books what was stored`, `Save and reserve does not wait for the check of the saved routes, which still names a bad one`, `a save that fails (%s) says why, opens no form, and books nothing`, `a save refused because the topology changed opens that dialog, not the form`, `a Save already out when the question opens settles it: no second save is sent`, `planned instances are kept through Save and reserve`, `a stored device still marked as proposed, which the load leaves off the canvas, is asked about`, `Create reads the topology again, books nothing, and asks`, `a save elsewhere that only moved a node does not stop the booking`, `a topology that cannot be read (%s) books nothing, says so, and keeps the form`, `Cancel while the topology is read again books nothing and asks nothing`, `a read that fails after Cancel says nothing`, `a read answered after Cancel does not replace the topology saved from here since`, `is told so and offered Clone, never a save; the clone holds the canvas on screen and opens`, `is asked when only the owner changed the topology, and told how to reserve it as saved`, `is not told to reload when that would not help: the saved topology %s`, `is told to reload when the only line with no path is a proposed one, which the load leaves out`, `the clone opens with a message that names it: with an edit %s`, `a person who left the editor while the clone was being saved is not taken to it`, `reserves an unchanged canvas with no question`, `an %s may save it, and is asked to`, `a clone that fails says why and changes nothing`, `a clone whose save failed is named once, with what it may hold, and the canvas stays: %s`, `a person who left the editor before the clone's save failed is told of the clone, not of a page they left`); `frontend/src/test/components/CreateReservationModal.test.tsx` (`waits for it, asks once for two presses, and then books once`, `books nothing when it answers false, and may be pressed again`, `books nothing when the dialog is gone before it answers`); `tests/e2e/test_reserve_books_the_saved_canvas_playwright.py` (`test_a_device_added_and_not_saved_is_saved_before_it_is_booked`, `test_a_topology_saved_elsewhere_while_the_form_is_open_is_not_booked`, `test_a_person_who_may_not_save_is_offered_a_clone_of_the_canvas_on_screen`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`Reserve in the window asks, and with the restored canvas on screen opens the form and saves nothing`, `Save and reserve in the window opens no form once the restored canvas landed before the save was answered`); `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`Reserve, Save, and Save as Template say why, keep focus, and do nothing until Exit`, `a reservation dialog opened before the version lands books the person's devices and planned instances`); `tests/e2e/test_version_view_writes_playwright.py` (`test_reserve_during_a_preview_books_nothing_and_after_exit_the_persons_canvas`); `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`enables Reserve for a placeholder-only canvas (dynamic-only booking)`, `reserving sends device_ids plus dynamic_requests expanded count-per-template`)
+  books nothing, and its answer then says and changes nothing. The booking names the
+  revision that was read, so a write after the read refuses it (TOPO-UI-43). The drawing
+  and the lines are those of the topology booked when the reservation starts at once, and
+  of the topology as stored at its start when it starts later (RES-TOPO-9). \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`allDeviceIds`, `dynamicPrefill`, `heldByVersion`, `canvasIsBookable`, `maySaveTopology`, `handleSaveAndReserve`, `reloadHelps`, `handleCloneToReserve`, `savedTopologyIsBookable`); `frontend/src/hooks/useSavedTopologyCheck.ts` (`useSavedTopologyCheck`); `frontend/src/lib/bookedCanvas.ts` (`bookingDiffers`, `isReservableAsSaved`); `frontend/src/lib/reserveQuestion.ts` (`SAVE_TO_RESERVE_TEXT`, `CLONE_TO_RESERVE_TEXT`, `RELOAD_TO_RESERVE_TEXT`, `SAVED_TOPOLOGY_UNREAD_TEXT`, `cloneNameOf`, `clonedToReserveText`, `clonedWithoutCanvasText`); `frontend/src/components/topology-editor/ReserveQuestionDialog.tsx` (`ReserveQuestionDialog`); `frontend/src/components/reservations/CreateReservationModal.tsx` (`beforeCreate`) \
+  Pinned by: `frontend/src/test/lib/bookedCanvas.test.ts` (`bookingDiffers: a booking would hold something else (issue #2343)`, `bookingDiffers: a booking would hold the same`, `isReservableAsSaved: the topology, read again, can be reserved with no save (issue #2343)`); `frontend/src/test/lib/canvasLoadComparisons.test.ts` (`a stored canvas and its loaded form read as the same canvas (issue #1653)`); `frontend/src/test/lib/reserveQuestion.test.ts` (`names %s so that cabling takes it`, `says what the clone holds, with the name isolated, and which planned instances it does not`); `frontend/src/test/pages/TopologyEditorReserveAsks.test.tsx` (`Reserve Topology asks before it books a canvas that is not the saved one (issue #2343)`, `Save and reserve stores the canvas, then opens the form, which books what was stored`, `Save and reserve does not wait for the check of the saved routes, which still names a bad one`, `a save that fails (%s) says why, opens no form, and books nothing`, `a save refused because the topology changed opens that dialog, not the form`, `a Save already out when the question opens settles it: no second save is sent`, `planned instances are kept through Save and reserve`, `a stored device still marked as proposed, which the load leaves off the canvas, is asked about`, `Create reads the topology again, books nothing, and asks`, `a save elsewhere that only moved a node does not stop the booking`, `a topology that cannot be read (%s) books nothing, says so, and keeps the form`, `Cancel while the topology is read again books nothing and asks nothing`, `a read that fails after Cancel says nothing`, `a read answered after Cancel does not replace the topology saved from here since`, `is told so and offered Clone, never a save; the clone holds the canvas on screen and opens`, `is asked when only the owner changed the topology, and told how to reserve it as saved`, `is not told to reload when that would not help: the saved topology %s`, `is told to reload when the only line with no path is a proposed one, which the load leaves out`, `the clone opens with a message that names it: with an edit %s`, `a person who left the editor while the clone was being saved is not taken to it`, `reserves an unchanged canvas with no question`, `an %s may save it, and is asked to`, `a clone that fails says why and changes nothing`, `a clone whose save failed is named once, with what it may hold, and the canvas stays: %s`, `a person who left the editor before the clone's save failed is told of the clone, not of a page they left`); `frontend/src/test/components/CreateReservationModal.test.tsx` (`waits for it, asks once for two presses, and then books once`, `books nothing when it answers null, and may be pressed again`, `books nothing when the dialog is gone before it answers`); `tests/e2e/test_reserve_books_the_saved_canvas_playwright.py` (`test_a_device_added_and_not_saved_is_saved_before_it_is_booked`, `test_a_topology_saved_elsewhere_while_the_form_is_open_is_not_booked`, `test_a_person_who_may_not_save_is_offered_a_clone_of_the_canvas_on_screen`); `frontend/src/test/pages/TopologyEditorPage.UnsavedChangesCanvas.test.tsx` (`Reserve in the window asks, and with the restored canvas on screen opens the form and saves nothing`, `Save and reserve in the window opens no form once the restored canvas landed before the save was answered`); `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`Reserve, Save, and Save as Template say why, keep focus, and do nothing until Exit`, `a reservation dialog opened before the version lands books the person's devices and planned instances`); `tests/e2e/test_version_view_writes_playwright.py` (`test_reserve_during_a_preview_books_nothing_and_after_exit_the_persons_canvas`); `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`enables Reserve for a placeholder-only canvas (dynamic-only booking)`, `reserving sends device_ids plus dynamic_requests expanded count-per-template`)
 - **TOPO-UI-10.** Save as Template sends the topology id and name; a failure shows the
   server's detail and keeps the dialog open. \
   Enforced in: `frontend/src/api/topologyTemplates.ts` (`useCreateTemplateFromTopology`) \
@@ -2905,6 +2912,22 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   preview first, so none of its items stays on the canvas kept for Exit. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`persistableCanvas`, `keptPersistableCanvas`, `heldByVersion`, `saveNaming`); `frontend/src/lib/versionOnScreen.ts` (`versionOnScreenText`); `frontend/src/hooks/useReadAfterAction.ts` (`HELD_CONTROL_CLASS`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`Reserve, Save, and Save as Template say why, keep focus, and do nothing until Exit`, `a proposal committed while a version is on screen leaves none of it on the person's canvas`, `a proposal under review when the version lands: the count and an open booking dialog hold no proposed device`, `a refusal %s: the dialog stands over the person's canvas, and Overwrite stores that one`); `frontend/src/test/lib/versionOnScreen.test.ts` (`names the version and both ways on`); `tests/e2e/test_version_view_writes_playwright.py` (`test_reserve_during_a_preview_books_nothing_and_after_exit_the_persons_canvas`)
+- **TOPO-UI-43.** Create in the form sends, as `topology_revision` (RES-TOPO-7), the
+  revision its own read of the topology answered (TOPO-UI-9). When the booking is refused
+  with 409 `topology_changed`, nothing was booked, and the page reads the topology again,
+  the same read and the same comparison as before the first try. When nothing compared has
+  changed, as after a rename, the same booking is sent once more, naming the revision read
+  then, with no word to the person. When something has, the form closes and the question of
+  TOPO-UI-9 is asked, with no toast; when the topology cannot be read, the toast of
+  TOPO-UI-9 says so and the form stays. One press of Create sends at most two bookings: a
+  second refusal of any kind is said in a toast, by the server's `message`, and the form
+  stays, and the next press
+  begins with a read. Every other refusal of the first booking is said and not tried again,
+  `topology_gone` included. Cancel while the first booking is out sends no second one, and a
+  refusal of it as changed says nothing. By decision (issue #2427): the server refuses any
+  difference of the revision, and the page alone judges which ones matter to a booking. \
+  Enforced in: `frontend/src/components/reservations/CreateReservationModal.tsx` (`book`, `readAndSend`); `frontend/src/hooks/useSavedTopologyCheck.ts` (`useSavedTopologyCheck`); `frontend/src/lib/errors.ts` (`topologyChangedDetail`) \
+  Pinned by: `frontend/src/test/components/CreateReservationModal.test.tsx` (`asks again when the topology was changed since, and books once with the revision it reads then`, `sends no second booking when the check then answers null`, `books by itself a second time and never a third, and may be pressed again`, `a booking refused for %s is said and not sent again`, `asks and books nothing more when the dialog is gone before the first booking is refused`, `names no revision for a caller that has no check`); `frontend/src/test/pages/TopologyEditorReserveAsks.test.tsx` (`Create names the revision it read`, `a booking overtaken by %s is not made, and the editor asks`, `a write that changes nothing booked, a rename, is booked over on the second try, once`, `a topology written under every booking is tried twice, and the form stays`, `a topology that cannot be read after the refusal books nothing more and says so`, `Cancel while the booking is out books nothing more and asks nothing`); `tests/e2e/test_reserve_books_the_saved_canvas_playwright.py` (`test_a_topology_saved_while_the_booking_is_on_its_way_is_not_booked`, `test_a_topology_renamed_while_the_booking_is_on_its_way_is_booked_once`)
 
 **Out of scope.** The AI generate and commit dialogs are `ai-features.md`; the reserve
 modal is `reservations.md`.
@@ -2931,7 +2954,7 @@ layer. Many lines between the same two devices draw as one thick line with a cou
   `BREAK_ANYWHERE_CLASS`, and each port option's label, which takes text only, puts the
   port's name through `isolated` while its value stays the port's id and the line it adds
   carries the raw name (CONVENTIONS, Toasts; issue #1854). \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`); `frontend/src/lib/operatorText.ts` (`containedText`, `isolated`, `BREAK_ANYWHERE_CLASS`) \
+  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`TopologyEditorPage`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`); `frontend/src/components/topology-editor/wiring/PortSelect.tsx` (`PortSelect`); `frontend/src/lib/operatorText.ts` (`containedText`, `isolated`, `BREAK_ANYWHERE_CLASS`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorWiring.test.tsx` (`drawing a line opens the full wiring dialog by default (primary post-draw surface)`, `toggling Quick connect opens the compact popover instead, with an escalation link back to the full dialog`); `frontend/src/test/components/QuickConnectPopover.test.tsx` (`holds each device name in its label's <bdi> and each port name isolated in its option, values and the edge raw`, `appends '(no cable)' to ports with no physical connection`, `a port already wired to the counterpart by an existing canvas edge is disabled with '(already connected)' (review item 8)`)
 - **TOPO-WIRE-2.** Confirming N lines adds N edges in one store update, each carrying its
   port ids, port names, layer, and cabled flag; edges are never merged or deduplicated. \
@@ -2942,24 +2965,35 @@ layer. Many lines between the same two devices draw as one thick line with a cou
   title, which is also its accessible description: `Cabled: patched into the lab, so a
   line on this port can be wired` and `No cable: nothing is patched to this port, so a
   line on it cannot be wired`; a
-  port already wired on the canvas, to any device, is unavailable; a port used earlier in
-  the session cannot take a second line. The wiring dialog's title
-  (`Wire <device> to <device>`), its armed-port hint, and its messages for a port used in
-  the session, wired on the canvas, or gone stale hold each name in a `<bdi>` holding
-  `containedText` of it and broken anywhere (`BREAK_ANYWHERE_CLASS`; CONVENTIONS, Toasts);
+  port already wired on the canvas, to any device, is unavailable. That is the port whose
+  name a line holds, which is all that cabling reads and all that a line from a CSV import
+  holds (TOPO-BULK-8), and the port whose id it holds: a port renamed since its line was
+  drawn stays unavailable, and so is another port that has the old name now. A line that
+  names no port, as an AI proposal's between two devices, uses none, and so do the lines of
+  a proposal under review. A port used
+  earlier in the session cannot take a second line. The wiring dialog's title
+  (`Wire <device> to <device>`), its armed-port hint, its messages for a port used in
+  the session, wired on the canvas, or gone from the list, and each row of its review
+  strip hold each name in a `<bdi>` holding
+  `containedText` of it and broken anywhere (`BREAK_ANYWHERE_CLASS`; CONVENTIONS, Toasts),
+  so a name of 255 characters leaves the row's other name and its Remove button in view;
   a line's Delete line and Remove controls keep the raw names in their accessible names
-  (issue #1854). \
-  Enforced in: `frontend/src/components/topology-editor/wiring/usePortAvailability.ts` (`usePortAvailability`); `frontend/src/components/topology-editor/wiring/portAvailability.ts` (`computeCabledNames`); `frontend/src/components/topology-editor/wiring/PortColumn.tsx` (`CABLED_PORT_TITLE`, `UNCABLED_PORT_TITLE`); `frontend/src/pages/TopologyEditorPage.tsx` (`existingWiredPortIds`); `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
-  Pinned by: `frontend/src/test/components/WiringDialog.test.tsx` (`each tag explains itself on hover and to a screen reader: the row's title is its accessible description`, `a cabled port is fully wireable (not blocked): the fabric shape lands portsCabled true`, `existing canvas-wired ports render WIRED and are unavailable, with a distinct tooltip and error (review item 8)`, `clicking a session-wired port a second time shows the session error and does not add another line`, `is contained in the title, the armed hint, and the line-in-session message`, `the line's controls keep the raw name as their accessible name`, `is contained in the already-connected message`, `is contained in the no-longer-available message`); `frontend/src/test/pages/TopologyEditorWiring.test.tsx` (`a port wired to a THIRD device is canvas-wired too, regardless of who the other end is (review round 3 item 5)`)
-- **TOPO-WIRE-4.** While the cabling query loads, ports are inert and confirm is
-  disabled. \
-  Enforced in: `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`) \
-  Pinned by: `frontend/src/test/components/WiringDialog.test.tsx` (`while connections are loading, ports are inert, 1:1 is disabled, and confirm stays disabled`); `frontend/src/test/components/QuickConnectPopover.test.tsx` (`while connections are loading, both selects are disabled and Connect stays disabled`)
+  (issues #1854 and #2484). \
+  Enforced in: `frontend/src/components/topology-editor/wiring/usePortAvailability.ts` (`usePortAvailability`); `frontend/src/components/topology-editor/wiring/portAvailability.ts` (`computeCabledNames`); `frontend/src/components/topology-editor/wiring/PortColumn.tsx` (`CABLED_PORT_TITLE`, `UNCABLED_PORT_TITLE`); `frontend/src/pages/TopologyEditorPage.tsx` (`existingWiredPortIds`); `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/wiring/portRule.tsx` (`wiredPortsOf`, `portVisuals`, `STATUS_WORDS`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/components/topology-editor/wiring/PortPicker.tsx` (`ReviewStrip`); `frontend/src/components/topology-editor/wiring/PortName.tsx` (`PortName`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
+  Pinned by: `frontend/src/test/components/WiringDialog.test.tsx` (`each tag explains itself on hover and to a screen reader: the row's title is its accessible description`, `a cabled port is fully wireable (not blocked): the fabric shape lands portsCabled true`, `existing canvas-wired ports render WIRED and are unavailable, with a distinct tooltip and error (review item 8)`, `clicking a session-wired port a second time shows the session error and does not add another line`, `is contained in the title, the armed hint, and the line-in-session message`, `the line's controls keep the raw name as their accessible name`, `is contained in the already-connected message`, `is contained in the no-longer-available message`); `frontend/src/test/components/PortPicker.test.tsx` (`the review strip holds each port's name as the other sentences do, and its button keeps the raw names`); `tests/e2e/test_port_picker_playwright.py` (`test_a_long_port_name_leaves_the_remove_button_in_view`, `test_a_line_from_a_csv_import_uses_its_ports`); `frontend/src/test/pages/TopologyEditorWiring.test.tsx` (`a port wired to a THIRD device is canvas-wired too, regardless of who the other end is (review round 3 item 5)`, `uses both of its ports in the wiring dialog`, `uses both of its ports in quick connect`, `uses no port when it names none`); `frontend/src/test/components/portRule.test.tsx` (`a port is in use by its id after a rename, and by its name with no id`)
+- **TOPO-WIRE-4.** While the ports or the connections of either device are not known (TOPO-WIRE-11), no
+  port can be picked, `Connect 1:1 in order` and confirm are disabled, and the count of
+  free ports reads `not known`. \
+  Enforced in: `frontend/src/components/topology-editor/wiring/usePortAvailability.ts` (`usePortAvailability`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/components/topology-editor/wiring/PortPicker.tsx` (`PortPicker`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`); `frontend/src/components/topology-editor/ElementAttachDialog.tsx` (`ElementAttachDialog`) \
+  Pinned by: `frontend/src/test/components/WiringDialog.test.tsx` (`while connections are loading, ports are inert, 1:1 is disabled, and confirm stays disabled`); `frontend/src/test/components/QuickConnectPopover.test.tsx` (`while connections are loading, neither side can be picked and Connect stays disabled`); `frontend/src/test/components/PortPickerReads.test.tsx` (`the $read of $id not answered yet: nothing can be picked, and nothing reads as empty`)
 - **TOPO-WIRE-5.** Connect 1:1 in order pairs the free ports each column's filter leaves
   visible, top to bottom, skipping session-wired and canvas-wired ports, and says so when
-  nothing can pair. \
-  Enforced in: `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/components/topology-editor/wiring/filterPorts.ts` (`filterPorts`) \
-  Pinned by: `frontend/src/test/components/WiringDialog.test.tsx` (`connect 1:1 in order pairs free ports top to bottom, skipping session-wired`, `connect 1:1 in order respects each column's active filter (review item 7)`, `connect 1:1 in order shows the blunt error when nothing can pair`, `existing canvas-wired ports are excluded from Connect 1:1 in order`)
+  nothing can pair (`No free ports left to pair`). With one device on both sides it pairs
+  the free ports that both columns show as neighbours, (1, 2), (3, 4), leaves an odd one,
+  and needs two (`Need at least two free ports to pair`). Of two rows with one name it
+  takes the first (TOPO-WIRE-9). \
+  Enforced in: `frontend/src/components/topology-editor/wiring/portRule.tsx` (`pairsInOrder`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/components/topology-editor/wiring/filterPorts.ts` (`filterPorts`) \
+  Pinned by: `frontend/src/test/components/WiringDialog.test.tsx` (`connect 1:1 in order pairs free ports top to bottom, skipping session-wired`, `connect 1:1 in order respects each column's active filter (review item 7)`, `connect 1:1 in order shows the blunt error when nothing can pair`, `existing canvas-wired ports are excluded from Connect 1:1 in order`); `frontend/src/test/components/PortPicker.test.tsx` (`Connect 1:1 in order joins neighbours, leaves an odd port, and then has none to join`, `Connect 1:1 in order never joins two rows with one name`, `Connect 1:1 in order joins only ports that both columns show`); `frontend/src/test/components/portRule.test.tsx` (`in order, %o: %j with %j`)
 - **TOPO-WIRE-6.** Two or more edges between one unordered device pair render as one
   bundled line with a count; the store keeps every edge, and proposal, previewed, and
   diff-overlay edges are never bundled. \
@@ -2982,6 +3016,53 @@ layer. Many lines between the same two devices draw as one thick line with a cou
   CONVENTIONS, Toasts) (issue #1854). \
   Enforced in: `frontend/src/components/topology-editor/ElementAttachDialog.tsx` (`ElementAttachDialog`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleElementAttachConfirm`); `frontend/src/stores/topologyStore.ts` (`normalizeElementDirection`); `frontend/src/lib/operatorText.ts` (`containedText`, `BREAK_ANYWHERE_CLASS`) \
   Pinned by: `frontend/src/test/components/ElementAttachDialog.test.tsx` (`multi-select: clicking multiple ports selects all of them (not an arm-then-pair single selection)`, `a port already wired on the canvas (existingWiredPortIds) is unavailable`, `Confirm emits every selected port as one attach selection in a single onConfirm call`); `frontend/src/test/pages/TopologyEditorPage.ElementAttachAndDrop.test.tsx` (`confirm adds one attachment edge per selected port, device as source, and clears the pending state`); `frontend/src/test/stores/topologyStore.test.ts` (`addEnrichedEdge normalizes an element-first connection so the device becomes source`); `frontend/src/test/components/ElementAttachDialog.test.tsx` (`the title holds a device name and an element label with a stray U+2069, an open isolate, and a separator, each contained in its <bdi>`)
+- **TOPO-WIRE-9.** Which ports take a line, which pairs may be joined, and the words for
+  a refusal are the port picker's, the same for every dialog that picks a port: the
+  wiring dialog, quick connect, the element attach dialog, the admin's multi-line dialog,
+  and its single-pair form. A port is its device and its name, as cabling reads it
+  (TOPO-CONN-3); inventory lets two ports of a device share a name (INV-PORT-9), and two
+  such rows are one port. No line joins a port to itself (`Cannot connect a port to
+  itself`), which only one device on both sides makes possible; two different ports of
+  that device may be joined, and a port in use is in use in both columns. A canvas that
+  holds a line from a port to itself is still stored and validated by cabling, which
+  wires nothing for it; the page refuses to draw one. A drawn line is also refused a
+  backbone port (TOPO-SHARE-16) and a port wired on the canvas (TOPO-WIRE-3); a cable is refused
+  neither, since cabling takes a second cable on a port (TOPO-CONN-4). What cabling alone
+  can judge, a cable that would join a shared chain (TOPO-SHARE-12) or cross device
+  groups, comes back as that line's reason. A port that left the list between two steps of
+  a gesture takes no line: `<port> is no longer available; pick a port again`. In quick
+  connect the port picked on one side is disabled on the other and reads `(already
+  picked)`. The hint names no side: `Drag from one port to another, or click one then the
+  other`, and with a port picked `<port> selected. Click a port on the other side to
+  connect`, whichever column it is in; the picked port's own row in the other column is
+  not highlighted (issues #2479 and #2480). \
+  Enforced in: `frontend/src/components/topology-editor/wiring/portRule.tsx` (`portKey`, `portVisuals`, `portRefusal`, `pairRefusal`, `takenPorts`, `wiredPortsOf`, `pairsInOrder`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`, `hintOf`); `frontend/src/components/topology-editor/wiring/PortPicker.tsx` (`PortPicker`); `frontend/src/components/topology-editor/wiring/PortSelect.tsx` (`PortSelect`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`); `frontend/src/components/topology-editor/ElementAttachDialog.tsx` (`ElementAttachDialog`); `frontend/src/pages/admin/ConnectionsPage.tsx` (`ConnectionsPage`) \
+  Pinned by: `frontend/src/test/components/portRule.test.tsx` (`used $used, backbone $backbone, on the canvas $wired, cabled $cabled`, `a port wired on the canvas is in use under every row of its name`, `%o %s to %s`); `frontend/src/test/components/PortPicker.test.tsx` (`%s from a port to itself is refused in words, either way round`, `two rows with one name are one port, as cabling reads them`, `a port in use is in use in both columns, whichever column its line starts in`, `the picked port's own row in the other column is not shown as a place for the line`, `between a press and its release: no line, no armed port, and the reason`, `between the two clicks: the second says so and drops the first`, `the hint names the picked port and no side, whichever column it is in`); `frontend/src/test/components/QuickConnectPopover.test.tsx` (`the port picked on either side is not offered on the other, and is on its own`, `a picked port that %s before Connect is not connected`); `frontend/src/test/components/ElementAttachDialog.test.tsx` (`two rows of one name are one port: the second is not ticked beside the first`); `frontend/src/test/pages/ConnectionsPage.test.tsx` (`a port to itself is refused in the picker's words and never sent, while another port of the device is`); `frontend/src/test/lint/portPickers.test.ts` (`no file outside the picker has a rule or words of its own`); `tests/e2e/test_port_picker_playwright.py` (`test_one_device_on_both_sides_never_joins_a_port_to_itself`)
+- **TOPO-WIRE-10.** Each message of the port picker about an action that was refused or
+  only partly done, and the multi-line dialog's summary of a batch, is a `role="alert"`
+  element while it is on screen, so it is read out when it appears, and focus stays where
+  it is. The same words said again are a new element, so they are read out again. The
+  hint and the count of free ports, which change with every click, are not announced
+  (issue #2508). \
+  Enforced in: `frontend/src/components/topology-editor/wiring/useAnnouncement.ts` (`useAnnouncement`); `frontend/src/components/topology-editor/wiring/Announcement.tsx` (`Announcement`); `frontend/src/components/topology-editor/wiring/PortPicker.tsx` (`PortPicker`); `frontend/src/components/admin/connections/MultiConnectDialog.tsx` (`MultiConnectDialog`) \
+  Pinned by: `frontend/src/test/components/PortPicker.test.tsx` (`is an alert while it is on screen, and none is there once it is cleared`, `the same refusal again is a new alert, so it is read out again`, `stays the same alert while the dialog renders again for another reason`, `does not move the focus`, `the hint and the count of free ports are not announced`); `frontend/src/test/components/MultiConnectDialog.test.tsx` (`each refused or partly refused batch, and each failed request, is one new alert`, `each refusal of its own is an alert, gone when it is answered`); `tests/e2e/test_port_picker_playwright.py` (`test_a_refusal_from_the_keyboard_is_announced_and_keeps_the_focus`)
+- **TOPO-WIRE-11.** The picker sends two reads for each device, its ports and its
+  connections. A device's column (in quick connect, its list) shows ports only once both
+  are answered; until then, a read that waits for the network included, it reads
+  `Loading ports...`. A read that failed, or whose answer is not a list of ports or of
+  connections, shows the load error with Retry in place of the ports, the ports' failure
+  first; a later read that fails keeps the ports under the notice `Could not refresh this
+  device's ports.` (or `connections.`). No count of ports stands beside a column whose
+  ports are not known. An answer for a device that was changed meanwhile changes nothing
+  on screen. \
+  Enforced in: `frontend/src/components/topology-editor/wiring/usePortAvailability.ts` (`usePortAvailability`, `sideRead`, `useSideFailure`, `usePortSide`); `frontend/src/components/topology-editor/wiring/PortColumn.tsx` (`PortColumn`); `frontend/src/components/topology-editor/wiring/PortSelect.tsx` (`PortSelect`); `frontend/src/components/topology-editor/wiring/RefreshFailedNotice.tsx` (`RefreshFailedNotice`) \
+  Pinned by: `frontend/src/test/components/PortPickerReads.test.tsx` (`the $read of $id $what: says so, offers nothing, and Retry brings the ports`, `the $read of $id not answered yet: nothing can be picked, and nothing reads as empty`, `with no network the reads wait: the ports are loading, never none`, `a later read of the $read of $id that fails keeps the ports, and says they may be old`, `an answer to the %s that comes after another device was picked changes nothing`)
+- **TOPO-WIRE-12.** A drawn line ends at the middle of its port's row, and at the edge of
+  the area, faded, while a filter or a scroll keeps that row off the screen. The ends are
+  measured again whenever a row comes or goes, a column is scrolled, or the area changes
+  size, so clearing a filter puts the end back on its port at once (issue #2481). \
+  Enforced in: `frontend/src/components/topology-editor/wiring/useLineGeometry.ts` (`useLineGeometry`) \
+  Pinned by: `frontend/src/test/components/PortPicker.test.tsx` (`an end of the %s column ends at its port again as soon as a cleared filter brings the row back`, `rows that come and go in one step are measured in a bounded number of rounds`, `an end the filter hides takes an edge`, `follows a scroll of either column`, `is measured again when the area changes size`); `tests/e2e/test_port_picker_playwright.py` (`test_a_cleared_filter_puts_the_line_back_on_its_port`)
 
 **Out of scope.** The admin multi-connect dialog, which shares the port picker but
 creates real cables, is section 8.19.
@@ -3003,7 +3084,8 @@ creating them in one batch, or one pair at a time.
 
 - **TOPO-ADMINUI-1.** The page creates through the multi-line dialog by default, with a
   toggle back to the single-pair form. In the multi-line dialog the armed-port hint, the
-  messages for a port used in the session or gone stale, and a selected line's `<port> to
+  messages for a port used in the session or gone from the list, each row of the review
+  strip, and a selected line's `<port> to
   <port>` hold each port's name in a `<bdi>` holding `containedText` of it and broken
   anywhere (`BREAK_ANYWHERE_CLASS`; CONVENTIONS, Toasts); a line's control names keep the
   raw names (issue #1854). \
@@ -3014,16 +3096,21 @@ creating them in one batch, or one pair at a time.
   Enforced in: `frontend/src/components/admin/connections/MultiConnectDialog.tsx` (`MultiConnectDialog`); `frontend/src/components/admin/connections/bulkStaging.ts` (`existingPairKeys`) \
   Pinned by: `frontend/src/test/components/MultiConnectDialog.test.tsx` (`an already-cabled port is flagged CABLED but stays fully selectable (warn, never block)`, `a pair duplicating an existing connection is flagged, and is still confirmable`)
 - **TOPO-ADMINUI-3.** With the same device on both sides, Connect 1:1 in order pairs
-  adjacent free ports, leaves an odd one unpaired, and needs at least two free ports. \
-  Enforced in: `frontend/src/components/admin/connections/MultiConnectDialog.tsx` (`MultiConnectDialog`) \
+  adjacent free ports, leaves an odd one unpaired, and needs at least two free ports (the picker's own rule,
+  TOPO-WIRE-5). \
+  Enforced in: `frontend/src/components/topology-editor/wiring/portRule.tsx` (`pairsInOrder`) \
   Pinned by: `frontend/src/test/components/MultiConnectDialog.test.tsx` (`Connect 1:1 in order pairs adjacent free ports when the same device is picked on both sides`, `Connect 1:1 in order leaves an odd free port unpaired on a same-device pick`, `Connect 1:1 in order requires at least two free ports on a same-device pick`)
 - **TOPO-ADMINUI-4.** A batch over 200 lines is refused before sending. \
   Enforced in: `frontend/src/components/admin/connections/MultiConnectDialog.tsx` (`BULK_CONNECTION_LIMIT`) \
   Pinned by: `frontend/src/test/components/MultiConnectDialog.test.tsx` (`refuses to submit a batch past the server cap instead of letting the whole batch fail`)
 - **TOPO-ADMINUI-5.** After a batch, created lines leave the staging list, rejected lines
-  stay with the server's reason, and a line with no answer row stays staged. \
-  Enforced in: `frontend/src/components/admin/connections/bulkStaging.ts` (`applyBulkResult`) \
-  Pinned by: `frontend/src/test/components/bulkStaging.test.ts` (`keeps only the rejected line, carrying the server reason`, `keeps a line whose index has NO row: an absent row is not evidence of creation`); `frontend/src/test/components/MultiConnectDialog.test.tsx` (`PARTIAL SUCCESS is never reported as success: rejected rows stay staged with their reason`)
+  stay with the server's reason, and a line with no answer row stays staged. While the
+  batch is out, its lines cannot be removed, no line is added, and neither device can be
+  changed, so in the dialog that sent it the answer lands on the lines that were sent.
+  Cancel stays enabled: an answer that arrives after it changes nothing in that dialog, and
+  a full success closes a dialog opened since. \
+  Enforced in: `frontend/src/components/admin/connections/bulkStaging.ts` (`applyBulkResult`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/components/topology-editor/wiring/PortPicker.tsx` (`ReviewStrip`); `frontend/src/components/admin/connections/DeviceSearchPicker.tsx` (`DeviceSearchPicker`) \
+  Pinned by: `frontend/src/test/components/bulkStaging.test.ts` (`keeps only the rejected line, carrying the server reason`, `keeps a line whose index has NO row: an absent row is not evidence of creation`); `frontend/src/test/components/MultiConnectDialog.test.tsx` (`PARTIAL SUCCESS is never reported as success: rejected rows stay staged with their reason`); `frontend/src/test/components/PortPicker.test.tsx` (`while its batch is out the multi-connection dialog keeps its lines and its devices`, `the multi-connection dialog takes no port while its batch is out`, `a drag begun before the batch went out adds no line when it ends`)
 - **TOPO-ADMINUI-6.** The page's device searches (the filter above the table, which
   searches from one character, and the single-pair form's Device A and Device B, and the
   multi-line dialog's two device pickers, which search from two) ask for the first 20
@@ -3981,7 +4068,7 @@ any other (TOPO-SHARE-3).
   ends on one (a `shared` end is not a claim). Execution keeps the backbone itself
   safe: such a port never joins a reservation's VLAN and a cross-connect on it is not
   driven (WIRE-PROT-3, WIRE-PROT-4 in `provisioning-and-wiring.md`). \
-  Enforced in: `frontend/src/components/topology-editor/wiring/portAvailability.ts` (`computeBackboneNames`); `frontend/src/components/topology-editor/wiring/usePortAvailability.ts` (`usePortAvailability`); `frontend/src/components/topology-editor/wiring/PortColumn.tsx` (`BACKBONE_PORT_TITLE`); `frontend/src/components/topology-editor/WiringDialog.tsx` (`WiringDialog`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`); `frontend/src/components/topology-editor/ElementAttachDialog.tsx` (`ElementAttachDialog`) \
+  Enforced in: `frontend/src/components/topology-editor/wiring/portAvailability.ts` (`computeBackboneNames`); `frontend/src/components/topology-editor/wiring/usePortAvailability.ts` (`usePortAvailability`); `frontend/src/components/topology-editor/wiring/portRule.tsx` (`portVisuals`, `STATUS_WORDS`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/components/topology-editor/QuickConnectPopover.tsx` (`QuickConnectPopover`); `frontend/src/components/topology-editor/ElementAttachDialog.tsx` (`ElementAttachDialog`) \
   Pinned by: `frontend/src/test/components/WiringBackbone.test.tsx` (`names only the ports of this device that end a shared connection, both ends of a loopback`, `the wiring dialog tags a shared port backbone and never pairs it, by click, drag, or 1:1`, `the quick connect lists a shared port as backbone, disabled, and never connects it`, `the element attach dialog tags a shared port backbone and never selects it`)
 - **TOPO-PCHOICE-1.** Fork save and activation choose each link's path among the
   shortest paths the cabling graph allows (the port constraints of TOPO-FORK-17 applied,
@@ -4366,8 +4453,4 @@ None at present.
 ### Rules with no test
 
 - TOPO-CONN-11: deleting a connection that a live fork's wiring uses.
-- TOPO-VAL-14: `l3=0` on the internal validate skipping the routing pass (reservations
-  pins that it sends `l3=0`; nothing in cabling pins the skip of the routing pass, while
-  `test_validation_of_layer1_paths_is_blind_to_claims_and_skipped_with_l3_0` pins the
-  skip of the edge placement).
 - TOPO-TMPL-9: instantiate not checking assigned device ids.

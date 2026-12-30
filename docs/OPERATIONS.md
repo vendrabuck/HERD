@@ -198,7 +198,9 @@ constant default 0, and `make migrate-cabling` revision 0019 adds the empty tabl
 `fork_device_sets`; neither rewrites a row (RES-FORK-28, TOPO-ORDER-3). Upgrade cabling
 before reservations, and stop the old reservations process before the new one starts: only
 the new one raises the number. Until cabling is upgraded, an edit of an active reservation's
-devices answers 503 and changes nothing; saves, creates, and releases go on. Once both are
+devices answers 503 and changes nothing, and so does a booking that names the revision of its
+topology, as every one made from an upgraded topology editor does (issue #2427,
+RES-TOPO-8); saves, other bookings, and releases go on. Once both are
 upgraded, run the housekeeping step below ("Wires of devices a reservation no longer holds").
 `make migrate-reservations` revision 0028 adds the empty table `owed_releases` (issue #2384):
 the devices whose release inventory has not taken yet, which the expiration sweep repeats.
@@ -333,18 +335,36 @@ The manual retry is "Retry failed" in the Wiring tab of an active reservation, o
 ended one. Run it when the switch answers again.
 
 Allocation refuses only when every number from 2 to 4094 in the component is in use or
-held, so a few held numbers do not stop new reservations. When it does refuse, the fork
-save itself is answered as usual, its event is dead-lettered with
-`No free VLAN IDs in fabric ...`, and the Wiring tab's applied fork version stays at the
-earlier save. When it refuses in a retry, only the row that needed the number fails: it
-shows `no free VLAN number in the switch's cabling component`, and every other row is
-driven. Each pass logs one warning with action `wiring_retry_allocation_refused` per row
-it was assigned no number for, also when it then records nothing on the row because
-another pass holds the row or has written it since. Each refusal recorded on the row
-counts one attempt. Below `WIRING_RETRY_MAX_ATTEMPTS` the tick tries the row again, and
-joins the port if a number is free by then. At the cap no tick drives the row again, also
-when a number is freed later: a manual retry, or a fork save that keeps the port, then
-joins it.
+held, so a few held numbers do not stop new reservations. When it does refuse, in a fork
+save or in a retry, only the ports that needed the number fail: each has a `FAILED` row in
+the Wiring tab with `no free VLAN number in the switch's cabling component` and no VLAN
+number, or, when an earlier join of the port failed, the number of that join. Everything else
+of the save is applied, its removals, its ports in other cabling components, and its routes;
+the applied fork version moves to that save, and nothing is dead-lettered. No switch is asked
+for a port when it is refused, so the refusal adds nothing to remove when the reservation
+ends; a port that an earlier join failed on is removed from that join's number then. Each
+pass logs one warning per port it was assigned no number for, with action
+`wiring_save_allocation_refused` in a save and `wiring_retry_allocation_refused` in a retry,
+also when it then records nothing on the row because another pass holds the row or has written
+it since. Each refusal recorded on the row counts one attempt.
+
+A refused port is tried for a limited time: once a minute at the defaults, until the row has
+`WIRING_RETRY_MAX_ATTEMPTS` attempts, about ten minutes after the save. A number freed in that
+time is used by the next tick. After it nothing in HERD tries the port again, also when a
+number is freed later, and the applied fork version already equals the saved one, so the lag
+sweep has nothing to apply either. The row stays `FAILED` with its attempts at the cap; the
+Wiring tab shows the attempts and does not say that the tries have ended. Free a number (end a
+reservation in the component, or settle a held number as the table above says), then press
+"Retry failed" in the reservation's Wiring tab; a fork save that keeps the port joins it too.
+To list the ports that wait for that (use your own cap for 10):
+
+```sql
+SELECT reservation_id, switch_device_id, port, attempts
+FROM execution.l2_port_assignments
+WHERE status = 'FAILED' AND intended = 'ACTIVE' AND attempts >= 10
+  AND last_error = 'no free VLAN number in the switch''s cabling component'
+ORDER BY reservation_id, switch_device_id, port;
+```
 
 After upgrading past this change, numbers released by an earlier release while a row
 still owed a removal from them are held from the first start: the allocation step counts

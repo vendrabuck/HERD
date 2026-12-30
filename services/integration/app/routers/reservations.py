@@ -232,6 +232,7 @@ async def create_reservation(
         "end_time": body.end_time.isoformat(),
         "purpose": body.purpose,
         "topology_id": str(body.topology_id) if body.topology_id else None,
+        "topology_revision": body.topology_revision,
         "purpose_category": body.purpose_category,
     }
     resp = await _forward("POST", "/", token=credentials.credentials, json=upstream_body)

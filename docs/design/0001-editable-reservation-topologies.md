@@ -221,6 +221,11 @@ the shipped lock: an active reservation already blocks parent-version restore
 (`topologies.py:108-131`), so the parent cannot be yanked out from under the fork
 after activation. The only window is create to activation, which this pin closes.
 
+Amended by issue #2427: a create that names the topology revision its caller saw and
+starts at once is its own activation, and sends the version it was judged by, so a save in
+the moment between the judgment and the fork is not in the fork. Every other fork is
+pinned as above (RES-TOPO-9 in `docs/specs/reservations.md`).
+
 ## Reuse of existing machinery
 
 - Fork snapshots reuse the `TopologyVersion` pattern (`topology.py:45-75`); the

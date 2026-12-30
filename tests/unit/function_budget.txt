@@ -64,7 +64,7 @@ services/execution/app/services/l1_assignment_service.py::record_l1_connect 151 
 
 services/execution/app/services/l1_assignment_service.py::record_l1_failed 117 16 f40de71f
 
-services/execution/app/services/l2_membership_service.py::_record_l2_failed_for_row 104 20 d6231116
+services/execution/app/services/l2_membership_service.py::_record_l2_failed_for_row 103 17 0cff2042
 
 services/execution/app/services/l2_membership_service.py::_record_l2_membership_active_once 323 46 bf31678b
 
@@ -76,7 +76,7 @@ services/execution/app/services/nats_consumer.py::_apply_l3_adjacency 339 72 f38
 
 services/execution/app/services/nats_consumer.py::_apply_one_port_action 103 9 739303c6
 
-services/execution/app/services/nats_consumer.py::_apply_one_vlan_action 111 11 b43bebed
+services/execution/app/services/nats_consumer.py::_apply_one_vlan_action 110 11 6b87d935
 
 services/execution/app/services/nats_consumer.py::_apply_wiring_changed 112 20 4924f3eb
 
@@ -84,7 +84,7 @@ services/execution/app/services/nats_consumer.py::_apply_wiring_pairs 312 48 477
 
 services/execution/app/services/nats_consumer.py::_provision_one_instance 242 32 e3ed01d8
 
-services/execution/app/services/nats_consumer.py::_reconcile_l2_memberships 153 30 f299e7f2
+services/execution/app/services/nats_consumer.py::_reconcile_l2_memberships 114 28 99a5afc3
 
 services/execution/app/services/nats_consumer.py::_reconcile_l3_adjacency 157 36 e19de2b9
 
@@ -98,7 +98,7 @@ services/execution/app/services/package_validator.py::_credential_literal_errors
 
 services/execution/app/services/route_service.py::_record_route_active_once 118 16 69aaf778
 
-services/execution/app/services/wiring_retry_service.py::_reattempt_l2_rows 230 64 91207c8a
+services/execution/app/services/wiring_retry_service.py::_reattempt_l2_rows 178 57 8187cd40
 
 services/execution/app/services/wiring_retry_service.py::_reattempt_l3_rows 174 35 2365b839
 
@@ -134,8 +134,8 @@ services/reservations/app/services/reservation_service.py::_record_wiring_refusa
 
 services/reservations/app/services/reservation_service.py::apply_provision_result 122 17 fde37058
 
-services/reservations/app/services/reservation_service.py::create_reservation 172 43 dac78336
+services/reservations/app/services/reservation_service.py::create_reservation 144 30 1b4797f2
 
-services/reservations/app/services/reservation_service.py::update_reservation 168 43 fabb4ba5
+services/reservations/app/services/reservation_service.py::update_reservation 164 42 b96bc0be
 
 services/reservations/app/tasks/expiration.py::_run_expiration_cycle 113 12 fdd994e8

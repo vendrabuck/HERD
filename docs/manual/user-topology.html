@@ -260,7 +260,7 @@
     <ol class="legend">
       <li><b>Port columns.</b> One per device. A port already used, by a line in this dialog or an edge on the canvas, is grayed and tagged <code>WIRED</code>; <code>CABLED</code> and <code>no cable</code> only say whether a physical cable is recorded, and both stay selectable. Hover a port for what its tag means, which a screen reader reads as the port's description: "Cabled: patched into the lab, so a line on this port can be wired" or "No cable: nothing is patched to this port, so a line on it cannot be wired".</li>
       <li><b>New lines.</b> Sets the layer of the lines you draw next; each drawn line gets its own L1, L2, or L3 pill you can change or delete.</li>
-      <li><b>Connect 1:1 in order</b> pairs every remaining free port on both sides, top to bottom, in one click.</li>
+      <li><b>Connect 1:1 in order</b> pairs every remaining free port on both sides, top to bottom, in one click. When both sides are the same device, it joins neighbouring ports instead.</li>
       <li><b>Add N connections.</b> Adds every drawn line to the canvas at once, where HERD checks each one against the cabling graph and colours it.</li>
     </ol>
     <p><b>Layers.</b> L2 and L3 are logical overlays; they still need a real physical path underneath to count. The layer is recorded on the canvas as that line's intended layer; provisioning derives L2 membership and L3 routes from the resolved path itself, not from the pill.</p>

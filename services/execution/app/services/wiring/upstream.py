@@ -63,7 +63,7 @@ class PermanentEventError(RuntimeError):
     """A reservation event failed in a way that retry cannot fix.
 
     Sibling of TransientUpstreamError. Raised for non-retryable conditions
-    (e.g. a fabric's VLAN pool is exhausted: the in-use set is unchanged
+    (e.g. a dynamic recipe's template is missing: the answer is unchanged
     between delivery attempts, so backoff-and-retry only wastes max_deliver
     attempts before DLQ'ing). process_reservation_message routes this straight
     to the DLQ on the FIRST delivery, with a distinct log phrase, rather than
