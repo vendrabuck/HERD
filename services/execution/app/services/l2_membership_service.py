@@ -2256,8 +2256,8 @@ async def park_stale_l2_build_unless_number_held(
     Otherwise the row goes to `park_stale_l2_build` (in the same transaction, which still
     holds the lock), which leaves a row under another pass's live claim as it is and answers
     None. A row that is ACTIVE on another allocation now was joined by a retry that read an
-    older fork: the reconcile's removal names the number it read, so nothing is removed, the
-    port joins `hold.opposed`, and the save is applied again. A None makes `RemovalParks.park`
+    older fork: the reconcile's removal names the allocation it read, so nothing is removed,
+    the port joins `hold.opposed`, and the save is applied again. A None makes `RemovalParks.park`
     decline the key, so the apply drives and writes nothing for it.
     """
     locked = (

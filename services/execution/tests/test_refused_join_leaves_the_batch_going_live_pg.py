@@ -19,6 +19,9 @@ reconcile, and picker, with every number of the component assigned:
     it is applied but the refused joins, one row each;
   - the end of the reservation beside that record: a freeze waits for a record under way,
     and the teardown reads its row; a record that waits for a freeze writes no row;
+  - the end of the reservation beside a tick whose switch refuses the VLAN's definition
+    (WIRE-LEDGER-17): the record of the failure waits for the freeze and leaves the row on
+    the allocation it had, the tick releases the number, and the teardown releases the row;
   - a save's scope of the allocation, uncommitted when the tick comes to widen it and
     committed while the tick is seen waiting on the row lock (WIRE-VLAN-7): the tick adds
     to that scope;
@@ -284,14 +287,15 @@ async def test_a_freeze_waits_for_the_record_of_a_refusal_and_the_teardown_reads
     assert await stage.live_rows() == {} and stage.membership_calls == []
 
 
-async def test_the_record_of_a_refusal_waits_for_a_freeze_and_writes_no_row(stage):
-    await stage.fill(stage.s1)
+async def _freeze_committed_once_waited_on(stage):
+    """A hook that freezes A's wiring and commits once another connection waits for it, and
+    the list its task of that commit is added to."""
     async with stage.sessions() as s:
         s.add(ReservationWiringState(reservation_id=uuid.UUID(stage.a), frozen=False))
         await s.commit()
     commits = []
 
-    async def _uncommitted_freeze(_reservation_id, _refusal):
+    async def _uncommitted_freeze(*_args):
         writer = stage.sessions()
         await writer.execute(
             update(ReservationWiringState)
@@ -305,10 +309,35 @@ async def test_the_record_of_a_refusal_waits_for_a_freeze_and_writes_no_row(stag
 
         commits.append(asyncio.create_task(_once_waited_on(stage, _commit)))
 
-    with after_each_pick(_uncommitted_freeze):
+    return _uncommitted_freeze, commits
+
+
+async def test_the_record_of_a_refusal_waits_for_a_freeze_and_writes_no_row(stage):
+    await stage.fill(stage.s1)
+    uncommitted_freeze, commits = await _freeze_committed_once_waited_on(stage)
+    with after_each_pick(uncommitted_freeze):
         await stage.event((stage.s1, P1))
     (commit,) = commits
     await commit  # raises TimeoutError when the record was never seen waiting
+    assert await stage.live_rows() == {} and stage.membership_calls == []
+
+
+async def test_the_record_of_a_join_never_started_waits_for_a_freeze_and_keeps_its_row(stage):
+    row = await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE", last_error=REASON)
+    stage.refuse = {(stage.s1, "create_vlan")}
+    uncommitted_freeze, commits = await _freeze_committed_once_waited_on(stage)
+    with before_each_failure_write(uncommitted_freeze):
+        await stage.tick((stage.s1, P1))
+    (commit,) = commits
+    await commit  # raises TimeoutError when the record was never seen waiting
+    status, intended, _attempts, last_error, _claim, allocation = await stage.written(row)
+    assert (status, intended, allocation) == ("FAILED", "ACTIVE", NIL) and last_error != REASON
+    async with stage.sessions() as s:
+        taken = await s.scalar(
+            select(VlanAssignment.id).where(VlanAssignment.reservation_id == uuid.UUID(stage.a))
+        )
+    assert await stage.va_status(taken) == "RELEASED"
+    await stage.teardown()
     assert await stage.live_rows() == {} and stage.membership_calls == []
 
 
