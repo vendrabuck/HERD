@@ -125,7 +125,7 @@ in the same order (INV-STATUS-11).
   for any other device, the routes behave normally. Only `docker-compose.override.yml`
   sets the variable. \
   Enforced in: `services/inventory/app/routers/devices.py` (`_fault_injection_enabled`, `_FAULT_STATUS_SENTINEL`, `update_device_status_internal`, `update_device_statuses_batch_internal`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_fault_injection_fails_sentinel_device`, `test_fault_injection_skips_normal_device`, `test_fault_injection_inert_when_env_unset`); `services/inventory/tests/test_device_status_batch.py` (`test_the_fault_seam_refuses_a_batch_holding_a_sentinel_device_whole`, `test_the_fault_seam_needs_both_the_variable_and_the_name`); `tests/integration/test_provisioning_failed.py` (`test_provisioning_failure_lands_failed_and_flips_no_device`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_fault_injection_fails_sentinel_device`, `test_fault_injection_skips_normal_device`, `test_fault_injection_inert_when_env_unset`); `services/inventory/tests/test_device_status_batch.py` (`test_the_fault_seam_refuses_a_batch_holding_a_sentinel_device_whole`, `test_the_fault_seam_needs_both_the_variable_and_the_name`); `tests/integration/test_provisioning_failed.py` (`test_provisioning_failure_lands_failed_and_leaves_no_device_reserved`)
 - **INV-STATUS-7.** Status writes are plain overwrites with no compare-and-swap, so an
   admin write and a reservations hold write racing for one device leave whichever
   committed last. The exceptions are a status batch with `only_from` (INV-STATUS-14) and one
