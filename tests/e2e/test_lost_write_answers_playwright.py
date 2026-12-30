@@ -134,7 +134,7 @@ def test_the_list_settings_notice_does_not_wait_for_another_tabs_refresh(pw_page
         other.close()
         page.get_by_role("button", name="Retry loading your saved list settings").click()
         expect(notice).to_have_count(0, timeout=WAIT_MS)
-        assert pw_api(page, "GET", "/user-profile/preferences").ok
+        assert pw_api(page, "GET", "/user-profile/preferences").status_code == 200
     finally:
         if not other.is_closed():
             other.close()
