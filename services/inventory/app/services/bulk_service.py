@@ -58,7 +58,11 @@ from app.schemas.column_bounds import ColumnText
 from app.schemas.device import DeviceCreate, DeviceUpdate
 from app.schemas.template import TemplateCreate, TemplateType, TemplateUpdate
 from app.services.db_refusal import sqlstate_of
-from app.services.inventory_service import create_device, update_device
+from app.services.inventory_service import (
+    create_device,
+    device_name_taken_detail,
+    update_device,
+)
 from app.services.template_service import create_template, update_template
 
 # Column order for device CSV export/import. field_data is JSON-encoded into a
@@ -142,11 +146,16 @@ NAME_NOT_A_STRING_REASON = "name: must be a string"
 # another's, so the row is refused; the reason names both, as an admin may list every
 # device and template and only an admin runs an import (INV-BULK-1).
 MISSING_NAME_REASON = "missing required field: name"
-NAME_DIFFERS_BY_OUTER_SPACE_REASON = (
+_DIFFERS_BY_OUTER_SPACE = (
     "no {kind} is named {written!r}, but one is named {stored!r}, and the names differ "
-    "only by a space at the start or end; correct the name to update {stored!r}, or give "
-    "a new {kind} another name"
+    "only by a space at the start or end; "
 )
+NAME_DIFFERS_BY_OUTER_SPACE_REASON = (
+    _DIFFERS_BY_OUTER_SPACE
+    + "correct the name to update {stored!r}, or give a new {kind} another name"
+)
+# The same refusal in a create-only import, which updates nothing.
+CREATE_ONLY_NAME_DIFFERS_REASON = _DIFFERS_BY_OUTER_SPACE + "give a new {kind} another name"
 
 # A reference cell (`template_name`, `driver_name`, `hypervisor_name`) that is present,
 # not null, and not a string, in a JSON import; a poll interval cell that is not a
@@ -321,12 +330,17 @@ def _row_shape_reason(raw_row: Any) -> str | None:
 
 
 async def _name_refusal(
-    db: AsyncSession, model: type[Device] | type[DeviceTemplate], kind: str, name: str
+    db: AsyncSession,
+    model: type[Device] | type[DeviceTemplate],
+    kind: str,
+    name: str,
+    differs_reason: str = NAME_DIFFERS_BY_OUTER_SPACE_REASON,
 ) -> str | None:
     """Why the row may not be written under its own `name`, or None when it may: a
     stored row has the name exactly as written, and is the one the row updates, or none
     has it with or without its outer spaces, and the row creates one. Only a name with an
-    outer space costs a query here."""
+    outer space costs a query here. `differs_reason` is the sentence for a name that only
+    its outer spaces keep from a stored one."""
     trimmed = name.strip()
     if name == trimmed:
         return None if name else MISSING_NAME_REASON
@@ -337,8 +351,16 @@ async def _name_refusal(
     if not trimmed:
         return MISSING_NAME_REASON
     if trimmed in stored:
-        return NAME_DIFFERS_BY_OUTER_SPACE_REASON.format(kind=kind, written=name, stored=trimmed)
+        return differs_reason.format(kind=kind, written=name, stored=trimmed)
     return None
+
+
+async def _create_only_refusal(db: AsyncSession, name: str) -> str | None:
+    """Why a create-only import may not create a device under `name`, or None when no
+    stored device has it. A device that takes the name after this read is the insert's
+    to refuse, with the same sentence."""
+    taken = await db.scalar(select(Device.id).where(Device.name == name))
+    return None if taken is None else device_name_taken_detail(name)
 
 
 def _empty_report(dry_run: bool) -> BulkImportReport:
@@ -689,13 +711,16 @@ async def import_devices(
     dry_run: bool,
     actor_id: uuid.UUID | None,
     actor_name: str | None,
+    create_only: bool = False,
 ) -> BulkImportReport:
+    """Import a device file. With `create_only` a row whose name a stored device has is
+    rejected and changes nothing, where it would otherwise update that device."""
     rows = await run_bulk_work(_read_device_import, raw, fmt)
     if dry_run:
         async with rehearsal_session(db) as rehearsal:
-            report = await _import_device_rows(rehearsal, rows, actor_id, actor_name)
+            report = await _import_device_rows(rehearsal, rows, actor_id, actor_name, create_only)
     else:
-        report = await _import_device_rows(db, rows, actor_id, actor_name)
+        report = await _import_device_rows(db, rows, actor_id, actor_name, create_only)
     report.dry_run = dry_run
     return report
 
@@ -742,6 +767,10 @@ def _device_update(raw_row: dict[str, Any], field_data: Any, poll: int | None) -
     return DeviceUpdate(**update_kwargs)
 
 
+async def _device_named(db: AsyncSession, name: str) -> Device | None:
+    return (await db.execute(select(Device).where(Device.name == name))).scalar_one_or_none()
+
+
 async def _import_device_row(
     db: AsyncSession,
     index: int,
@@ -750,13 +779,21 @@ async def _import_device_row(
     template_ids_by_name: Mapping[str, uuid.UUID],
     actor_id: uuid.UUID | None,
     actor_name: str | None,
+    create_only: bool,
 ) -> RowResult:
     """One device row's outcome. A row that fails in the schema, in the create or update
     function, or in the database raises, and the row loop rolls it back and names it."""
     _RowName(name=name)
-    refusal = await _name_refusal(db, Device, "device", name)
+    differs = CREATE_ONLY_NAME_DIFFERS_REASON if create_only else NAME_DIFFERS_BY_OUTER_SPACE_REASON
+    refusal = await _name_refusal(db, Device, "device", name, differs)
     if refusal is not None:
         return _rejected(index, name if name.strip() else None, refusal)
+    if create_only:
+        # Judged before the rest of the row, so a taken name gets one reason whatever
+        # else the row gets wrong.
+        taken = await _create_only_refusal(db, name)
+        if taken is not None:
+            return _rejected(index, name, taken)
 
     template_name = _reference_cell(raw_row, "template_name", template_ids_by_name)
     if not template_name:
@@ -768,7 +805,9 @@ async def _import_device_row(
     field_data = _coerce_json_cell(raw_row.get("field_data"), {})
     poll = _coerce_int(raw_row.get("poll_interval_seconds"))
 
-    existing = (await db.execute(select(Device).where(Device.name == name))).scalar_one_or_none()
+    # A create-only row never looks for a device to update: one that took the name after
+    # the judgment above would be found here, and overwritten.
+    existing = None if create_only else await _device_named(db, name)
 
     if existing is None:
         # A new device needs a topology type (a NOT NULL column with no default); name
@@ -802,6 +841,7 @@ async def _import_device_rows(
     rows: list[dict[str, Any]],
     actor_id: uuid.UUID | None,
     actor_name: str | None,
+    create_only: bool,
 ) -> BulkImportReport:
     """Run every device row through the real create/update path on `db`
     (the request session, or a rehearsal session for a dry run)."""
@@ -824,7 +864,7 @@ async def _import_device_rows(
         name = raw_row.get("name") or ""
         try:
             result = await _import_device_row(
-                db, index, raw_row, name, template_ids_by_name, actor_id, actor_name
+                db, index, raw_row, name, template_ids_by_name, actor_id, actor_name, create_only
             )
         except HTTPException as exc:
             await db.rollback()
