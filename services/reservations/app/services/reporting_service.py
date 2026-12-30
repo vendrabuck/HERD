@@ -1010,13 +1010,15 @@ def _build_fleet_section(
             )
         )
     buckets.sort(key=lambda b: (-b.utilization_pct, b.name))
-    denominator = len(buckets) * window
+    # Divided by the window first: a fleet's devices times a window of thousands of years is
+    # longer than a timedelta holds.
+    fleet_windows = total_reserved / window if window else 0.0
     return FleetSection(
         device_count=len(buckets),
         idle_device_count=idle,
         window_hours=_hours(window),
         total_reserved_hours=_hours(total_reserved),
-        utilization_pct=round(total_reserved / denominator * 100.0, 2) if denominator else 0.0,
+        utilization_pct=round(fleet_windows / len(buckets) * 100.0, 2) if buckets else 0.0,
         devices=buckets,
     )
 

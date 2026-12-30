@@ -1285,3 +1285,14 @@ async def test_a_fleet_walk_under_its_deadline_is_unchanged():
 
     assert result is not None and len(result) == 30 * 500 + 1
     assert len(requests) == 31
+
+
+def test_a_large_fleet_over_every_representable_day_has_its_percentage():
+    """With `UTILIZATION_MAX_SPAN_DAYS` 0 a window may be as long as the calendar; that times
+    300 devices is longer than a timedelta holds."""
+    start = datetime(1, 1, 1, tzinfo=timezone.utc)
+    end = datetime(9999, 12, 31, tzinfo=timezone.utc)
+    devices = [_inventory_device(uuid.UUID(int=n), f"d{n}") for n in range(300)]
+    used = {uuid.UUID(int=n): end - start for n in range(150)}
+    section = _build_fleet_section(devices, used, dict.fromkeys(used, 1), start, end)
+    assert (section.device_count, section.utilization_pct) == (300, 50.0)
