@@ -11,7 +11,9 @@ Proven with the real functions on PostgreSQL 16, a save and a retry on an engine
     lock: the second one reads what the first one wrote, also a claim written since it began;
   - a failure written by key beside a claim taken at the same moment, and beside one that ends
     while the writer waits: the row is the claim's or the failure's, never both;
-  - a save's park of a stale join beside the start of a join on the port's other row.
+  - a save's park of a stale join beside the start of a join on the port's other row;
+  - two passes that lock the port's rows, one of them before a commit that changes the rows'
+    rank and one after it: both get their locks.
 
 Used ledger (issue #819 and docs/specs/TESTING.md): every test runs in a scratch schema of its
 own, whose tables are built from the models and which also holds another reservation's rows (a
@@ -38,6 +40,7 @@ from app.services.l2_membership_service import (
     park_stale_l2_build_unless_number_held,
     record_l2_failed,
 )
+from app.services.l2_port_drive import live_rows_of_port
 from app.services.wiring_claim import ParkHolds, WiringRowClaims
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from sqlalchemy import delete, text, update
@@ -57,6 +60,7 @@ from tests._one_pass_stage import (
 )
 from tests._two_connections import (
     WAIT_SECONDS,
+    Gate,
     engine_on,
     one_after_the_other,
     rows_of_reservation,
@@ -348,3 +352,57 @@ async def test_a_save_and_a_tick_over_many_ports_join_each(makers, stage):
         assert [row[:2] for row in await stage.port_rows(port)] == [("ACTIVE", "ACTIVE")], port
         assert (stage.s1, port, stage.vlan) in stage.members
     assert {call[0] for call in stage.driven} == {SAVE, RETRY}
+
+
+async def test_a_rank_that_changes_while_a_pass_waits_deadlocks_nobody(makers, schema, stage):
+    """The first pass waits for the older row, held by a claim on its way. The younger row is
+    recorded ACTIVE meanwhile, which ranks it first, and a second pass locks the port's rows."""
+    older, younger = sorted((uuid.uuid4(), uuid.uuid4()))
+    await stage.owes(P1, id=older)
+    await stage.owes(P1, await stage.beside_n1(stage.vlan, older=False), id=younger)
+    names = [f"{n}{schema[-12:]}" for n in ("x", "y")]
+    engines = [engine_on(PG_DSN, schema, name) for name in ("holder", *names)]
+    gate = Gate()
+
+    async def locks(engine) -> list[uuid.UUID]:
+        async with async_sessionmaker(engine)() as s:
+            rows = await live_rows_of_port(
+                s, uuid.UUID(stage.a), uuid.UUID(stage.s1), P1, lock=True
+            )
+            return [row.id for row in rows]
+
+    async def waiting(name) -> None:
+        asked = text(
+            "SELECT count(*) FROM pg_stat_activity "
+            "WHERE application_name = :app AND wait_event_type = 'Lock'"
+        )
+        async with asyncio.timeout(WAIT_SECONDS):
+            while True:
+                async with makers[0]() as s:
+                    if await s.scalar(asked, {"app": name}):
+                        return
+                await asyncio.sleep(0.02)
+
+    try:
+        async with gate.sessions(engines[0])() as holder:
+            claim = asyncio.create_task(_claiming(older, WiringRowClaims())(holder))
+            await asyncio.wait_for(gate.inside.wait(), WAIT_SECONDS)
+            first = asyncio.create_task(locks(engines[1]))
+            await waiting(names[0])
+            async with makers[1]() as s:
+                await s.execute(
+                    update(L2PortAssignment)
+                    .where(L2PortAssignment.id == younger)
+                    .values(status="ACTIVE", intended="ACTIVE")
+                )
+                await s.commit()
+            second = asyncio.create_task(locks(engines[2]))
+            await waiting(names[1])
+            gate.proceed.set()
+            await asyncio.wait_for(claim, WAIT_SECONDS)
+            answers = await asyncio.wait_for(asyncio.gather(first, second), WAIT_SECONDS)
+        assert answers == [[younger, older]] * 2
+    finally:
+        gate.proceed.set()
+        for engine in engines:
+            await engine.dispose()

@@ -44,7 +44,8 @@ from app.services.wiring_claim import ParkHolds, claim_is_live, unclaimed
 # status names; rows of one rank oldest first by `created_at`, then by `id`, which is
 # unique, so the same row is taken on every run. A writer that names an allocation puts
 # the port's row on it first (`_allocation_first`).
-ROW_STATUS_RANK = case({"ACTIVE": 0, "FAILED": 1}, value=L2PortAssignment.status, else_=2)
+_RANKED = {"ACTIVE": 0, "FAILED": 1}
+ROW_STATUS_RANK = case(_RANKED, value=L2PortAssignment.status, else_=len(_RANKED))
 KEY_ROW_ORDER = (ROW_STATUS_RANK, L2PortAssignment.created_at.asc(), L2PortAssignment.id.asc())
 
 
@@ -66,7 +67,11 @@ async def live_rows_of_port(
     db: AsyncSession, res, switch, port: str, *, lock: bool = True
 ) -> list[L2PortAssignment]:
     """The reservation's rows of the port that are not RELEASED, in `KEY_ROW_ORDER`, read as
-    they stand and, with `lock`, locked to the transaction's end (nothing on SQLite)."""
+    they stand and, with `lock`, locked to the transaction's end (nothing on SQLite).
+
+    They are locked in id order (PostgreSQL locks above the sort) and ranked after: a commit
+    can change a row's rank while a pass waits, and two passes that lock one port's rows in
+    different orders deadlock."""
     stmt = (
         select(L2PortAssignment)
         .where(
@@ -75,11 +80,11 @@ async def live_rows_of_port(
             L2PortAssignment.port == port,
             L2PortAssignment.status != "RELEASED",
         )
-        .order_by(*KEY_ROW_ORDER)
+        .order_by(L2PortAssignment.id)
         .execution_options(populate_existing=True)
     )
-    rows = await db.execute(stmt.with_for_update() if lock else stmt)
-    return list(rows.scalars().all())
+    rows = (await db.execute(stmt.with_for_update() if lock else stmt)).scalars()
+    return sorted(rows, key=lambda r: (_RANKED.get(r.status, len(_RANKED)), r.created_at, r.id))
 
 
 def membership_key(row: L2PortAssignment) -> tuple[str, str, str]:
