@@ -3311,10 +3311,11 @@ page yet.
   password field's key in any case (`answer_held_a_password`), no device (`no_devices`), or
   more than 50 (`too_many_devices`) makes no plan, and nothing is left out without a word.
   A reply cut at the token limit is refused (`answer_cut`) whatever it holds, since a cut
-  list can read as a shorter one. A value of the wrong kind for its field stays, and the
+  list can read as a shorter one, and so is a reply with more than one call of the tool, or
+  one that stopped for a reason HERD does not know (`answer_unreadable`). A value of the wrong kind for its field stays, and the
   rehearsal refuses its row. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`read_answer`); `services/ai-orchestrator/app/services/ai_client.py` (`draft_devices`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_an_answer_that_is_no_list_of_devices_makes_no_plan`, `test_fifty_devices_fit_and_a_reply_cut_at_the_token_limit_is_never_a_shorter_plan`, `test_an_odd_row_is_shown_whole_with_inventorys_judgment`, `test_no_text_the_model_wrote_or_read_can_cause_a_write`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_long_explanation_is_cut_and_a_value_of_the_wrong_kind_is_kept`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_an_answer_that_is_no_list_of_devices_makes_no_plan`, `test_fifty_devices_fit_and_a_reply_cut_at_the_token_limit_is_never_a_shorter_plan`, `test_a_reply_that_is_not_one_whole_list_is_never_a_shorter_plan`, `test_a_call_of_another_tool_beside_the_list_is_not_read`, `test_an_odd_row_is_shown_whole_with_inventorys_judgment`, `test_no_text_the_model_wrote_or_read_can_cause_a_write`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_long_explanation_is_cut_and_a_value_of_the_wrong_kind_is_kept`)
 - **AI-PLAN-7.** Each row marks a name or value that does not occur in the person's own text
   as it is written, one with a space at an end, and one with characters that do not show; it
   names the fields the template fills, the required ones with no value, and the password

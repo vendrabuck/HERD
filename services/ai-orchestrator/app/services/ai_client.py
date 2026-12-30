@@ -44,6 +44,7 @@ from app.services.llm_provider import (
     AIError,
     AIProviderUnavailableError,
     AIReplyCutError,
+    AIReplyNotWholeError,
     ContentBlock,
     LLMProvider,
     Message,
@@ -86,6 +87,7 @@ __all__ = [
     "AIError",
     "AIProviderUnavailableError",
     "AIReplyCutError",
+    "AIReplyNotWholeError",
     "AssistantTurnResult",
     "INCOMPLETE_AFTER_TOOLS_ANSWER",
     "NO_SUMMARY_FALLBACK_ANSWER",
@@ -1093,6 +1095,8 @@ class AIClient:
         `device_plan.read_answer`, not here. A reply cut at the token limit raises
         AIReplyCutError whatever it holds: the providers hand over the part of a cut call
         that parses, and a list with its end missing must never read as the whole list.
+        For the same reason a reply with more than one call of the tool, or one that
+        stopped for a reason the provider layer does not know, raises AIReplyNotWholeError.
         """
         from app.services.device_plan import DEVICE_DRAFT_SYSTEM_PROMPT
 
@@ -1110,11 +1114,16 @@ class AIClient:
         )
         if resp.stop_reason == "max_tokens":
             raise AIReplyCutError("AI reply cut at the token limit", usage=usage)
-        for block in resp.content:
-            if isinstance(block, ToolUseBlock) and block.name == tool.name:
-                return block.input, usage
-
-        raise AIError(f"AI did not return a {tool.name} tool_use block", usage=usage)
+        calls = [
+            block.input
+            for block in resp.content
+            if isinstance(block, ToolUseBlock) and block.name == tool.name
+        ]
+        if not calls:
+            raise AIError(f"AI did not return a {tool.name} tool_use block", usage=usage)
+        if len(calls) > 1 or resp.stop_reason == "other":
+            raise AIReplyNotWholeError(f"AI reply is not one {tool.name} call", usage=usage)
+        return calls[0], usage
 
     async def classify_purpose(
         self,

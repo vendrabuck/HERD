@@ -32,6 +32,7 @@ from app.services.llm_provider import (
     AIProviderUnavailableError,
     ProviderResponse,
     TextBlock,
+    ToolUseBlock,
     Usage,
 )
 from sqlalchemy import delete, select, update
@@ -313,6 +314,40 @@ async def test_fifty_devices_fit_and_a_reply_cut_at_the_token_limit_is_never_a_s
     assert _refusal(resp) == (502, "answer_cut")
     assert "cut off" in resp.json()["detail"]["message"]
     assert len(await _stored()) == 1
+
+
+def _reply(*tools: str, stop_reason: str = "tool_use") -> ProviderResponse:
+    """A reply that calls each of `tools`, each with a list of one device of its own."""
+    calls = [
+        ToolUseBlock(f"t{n}", tool, {"devices": [device(f"leaf-0{n}", ip="10.0.0.1")]})
+        for n, tool in enumerate(tools, start=1)
+    ]
+    return ProviderResponse(calls, stop_reason, Usage(7, 5), "m")
+
+
+@pytest.mark.parametrize(
+    ("answer", "code"),
+    [
+        (_reply("draft_devices", "draft_devices"), "answer_unreadable"),
+        (_reply("draft_devices", stop_reason="other"), "answer_unreadable"),
+        (_reply("import_devices"), "assistant_failed"),
+    ],
+    ids=["two-lists", "stopped-for-another-reason", "another-tool"],
+)
+async def test_a_reply_that_is_not_one_whole_list_is_never_a_shorter_plan(
+    world, monkeypatch, answer, code
+):
+    monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 10**6)
+    world.model.answer = answer
+    assert _refusal(await world.draft()) == (502, code)
+    assert not world.inventory.imports and not await _stored()
+    assert await _booked() == 12
+
+
+async def test_a_call_of_another_tool_beside_the_list_is_not_read(world):
+    world.model.answer = _reply("import_devices", "draft_devices")
+    assert [row["name"] for row in (await world.plan())["rows"]] == ["leaf-02"]
+    assert not world.inventory.writes
 
 
 @pytest.mark.parametrize(

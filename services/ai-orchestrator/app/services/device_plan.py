@@ -273,7 +273,7 @@ class DraftedDevice:
     values: dict[str, Any]
 
 
-def _unreadable() -> PlanRefused:
+def answer_unreadable() -> PlanRefused:
     return PlanRefused(
         502,
         "answer_unreadable",
@@ -299,10 +299,10 @@ def _is_plain_value(value: Any) -> bool:
 
 def _read_device(item: Any, known: set[str], spells_a_password_field: Any) -> DraftedDevice:
     if not isinstance(item, dict):
-        raise _unreadable()
+        raise answer_unreadable()
     values = item.get("values", {})
     if not isinstance(values, dict):
-        raise _unreadable()
+        raise answer_unreadable()
     others = [key for key in item if key not in ("name", "values")]
     if any(spells_a_password_field(key) for key in (*values, *others)):
         raise PlanRefused(
@@ -313,11 +313,11 @@ def _read_device(item: Any, known: set[str], spells_a_password_field: Any) -> Dr
         )
     name = item.get("name")
     if others or not set(values) <= known or not isinstance(name, str | None):
-        raise _unreadable()
+        raise answer_unreadable()
     # Null and an empty text are what inventory reads as no value.
     given = {key: value for key, value in values.items() if value not in (None, "")}
     if not all(_is_plain_value(value) for value in given.values()):
-        raise _unreadable()
+        raise answer_unreadable()
     return DraftedDevice(name=name or "", values=given)
 
 
@@ -335,7 +335,7 @@ def read_answer(answer: Any, fields: list[PlanField]) -> tuple[list[DraftedDevic
         or nested_deeper_than(answer, _ANSWER_MAX_DEPTH)
         or _holds_unstorable_text(answer)
     ):
-        raise _unreadable()
+        raise answer_unreadable()
     if len(devices) > MAX_DEVICES:
         raise PlanRefused(
             422,
