@@ -22,6 +22,7 @@ from app.services.l2_membership_service import (
     JOIN_UNDO_PENDING_REMOVAL,
     LANDED_JOIN_PENDING_REMOVAL,
     _park_moved_join,
+    park_stale_l2_build_unless_number_held,
     record_l2_failed,
     record_l2_membership_active,
     release_l2_membership,
@@ -547,6 +548,22 @@ async def test_a_join_another_pass_has_started_is_not_parked(stage):
         assert not await _park_moved_join(s, row, stage.n1)
         await s.commit()
     assert (await stage.facts(row))[:2] == JOIN
+
+
+async def test_a_stale_join_beside_an_active_row_of_its_number_is_settled_not_driven(stage):
+    """The park judges the row it was asked for and not the port's first one: a removal in that
+    number would take out the port that the ACTIVE row says is in it."""
+    member = await stage.seed_row(P1)
+    beside = await stage.beside_n1(stage.vlan, older=False)
+    stale = await stage.seed_row(P1, status="FAILED", vlan_assignment_id=beside)
+    before, holds = await stage.facts(member), ParkHolds()
+    async with Sessions() as s:
+        read = await s.get(L2PortAssignment, stale)
+        assert not await park_stale_l2_build_unless_number_held(
+            s, stale, "gone", read_row=read, vlan_id=stage.vlan, hold=holds
+        )
+    assert (await stage.facts(stale))[0] == "RELEASED"
+    assert await stage.facts(member) == before and holds.opposed == set()
 
 
 async def test_a_claim_given_back_is_this_pass_s_alone(stage):
