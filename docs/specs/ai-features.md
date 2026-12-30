@@ -3302,7 +3302,8 @@ page yet.
   stored or typed credential. The mask knows a credential by the keyword before it and hides
   everything from there to the end of the line; the answer's `masked_lines` names the lines
   it cut. It is a heuristic: the passwords in a column of a table separated by commas or
-  tabs are not masked (section 13). The text is neither stored nor logged. \
+  tabs are not masked (section 13). The text is neither stored nor logged, but the
+  explanation, or a value under a plain field, can repeat a part of it that was not masked. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`masked_text`, `model_fields`, `build_draft_tool`, `user_message`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan.py` (`test_the_mask_cuts_from_a_credential_to_the_end_of_its_line`, `test_the_model_never_hears_of_a_password_field_or_of_a_default`, `test_a_field_of_no_known_type_counts_as_a_password`); `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_no_credential_reaches_the_model_a_stored_row_or_a_log_line`, `test_the_lines_the_mask_cut_are_named_and_the_rest_of_them_is_lost`, `test_a_field_that_became_a_password_is_not_sent_to_the_model`)
 - **AI-PLAN-6.** The model has one tool, `draft_devices`, which fills rows and does nothing
@@ -3344,11 +3345,13 @@ page yet.
   the request again. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`_rehearse`); `services/ai-orchestrator/app/services/device_plan_bodies.py` (`rehearsal_items`); `services/ai-orchestrator/app/services/device_plan_results.py` (`read_report`, `is_database_failure`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_draft_is_rehearsed_stored_and_answered_and_creates_nothing`, `test_a_row_the_busy_database_did_not_judge_is_not_said_to_be_refused`, `test_no_plan_is_made_of_a_list_that_was_not_checked`, `test_a_rehearsal_refused_whole_says_so_and_makes_no_plan`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_the_stand_in_is_put_into_a_copy_for_the_rehearsal_only`)
-- **AI-PLAN-9.** What a plan shows is stored once and never changes: a refinement is a new
-  plan that names the one it came from in `from_plan_id`, in the list too. The fingerprint covers everything the review shows
-  and the write sends but the typed passwords, and a confirm computes it again from the
-  stored plan. A confirm that names another is 409 `another_plan`. A plan that was refined
-  since can still be confirmed, and writes itself. \
+- **AI-PLAN-9.** What a plan shows is stored once and never changes, but that its confirm
+  removes the explanation (AI-PLAN-16). A refinement is a new plan that names the one it
+  came from in `from_plan_id`, in the list too. The fingerprint covers everything the review
+  shows and the write sends but the typed passwords and the explanation, which inventory is
+  never sent; so it can be computed again from a confirmed plan too. A confirm computes it
+  from the stored plan, and one that names another is 409 `another_plan`. A plan that was
+  refined since can still be confirmed, and writes itself. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`PlanContent`, `fingerprint`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`, `content_of`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan.py` (`test_the_fingerprint_changes_with_every_part_of_the_content_and_every_part_of_a_row`); `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_refinement_is_a_new_plan_and_the_old_one_stays_as_it_was`, `test_a_plan_that_was_refined_writes_only_itself`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_a_plan_reads_back_exactly_as_it_was_shown`, `test_a_plan_altered_in_the_database_is_not_written`)
 - **AI-PLAN-10.** A route ends its database transaction before it waits for the model or for
@@ -3401,9 +3404,11 @@ page yet.
   again, and only they read it while it is open; every admin reads a confirmed one. Anything
   else is 404 `plan_not_found`. A plan nobody confirmed is gone 24 hours after it was made,
   for every route at once and from the table at the sweeper's next run; a confirmed one is
-  kept, since HERD has no audit log. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_store.py` (`readable`, `own`, `page`, `delete_expired`); `services/ai-orchestrator/app/tasks/conversation_sweeper.py` (`_sweep_plans`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_another_admin_reads_confirmed_plans_and_no_open_one`, `test_an_open_plan_is_gone_after_its_day_and_a_confirmed_one_is_kept`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_failed_sweep_of_plans_is_logged_by_its_class_and_ends_quietly`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_the_list_is_newest_first_and_pages`)
+  kept, since HERD has no audit log. The assistant's explanation is stored with an open plan
+  alone: the update that marks the plan confirmed empties it, before the write is sent, so
+  no other admin reads it in any state and it is not kept. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_store.py` (`readable`, `own`, `page`, `mark_confirmed`, `delete_expired`); `services/ai-orchestrator/app/tasks/conversation_sweeper.py` (`_sweep_plans`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_another_admin_reads_confirmed_plans_and_no_open_one`, `test_the_explanation_is_its_owners_until_the_confirm_and_nobodys_after`, `test_an_open_plan_is_gone_after_its_day_and_a_confirmed_one_is_kept`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_failed_sweep_of_plans_is_logged_by_its_class_and_ends_quietly`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_the_list_is_newest_first_and_pages`)
 - **AI-PLAN-17.** An `update` or `skip` in inventory's report means that the create-only mode
   was not honored. In a rehearsal it makes no plan and answers 502 `create_only_not_honored`,
   naming the devices. After a confirm the row says `changed_existing`, the plan's `problem`

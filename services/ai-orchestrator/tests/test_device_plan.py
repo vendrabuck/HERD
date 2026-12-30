@@ -268,7 +268,6 @@ CONTENT = plans.PlanContent(
     topology_type="PHYSICAL",
     fields=[dataclasses.asdict(field) for field in FIELDS],
     rows=plans.plan_rows([DraftedDevice("a1", {"ip": "i"})], FIELDS, KnownText("a1")),
-    explanation="e",
     masked_lines=[1],
     from_plan_id=None,
 )

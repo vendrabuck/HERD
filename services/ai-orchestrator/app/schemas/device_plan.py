@@ -119,7 +119,9 @@ class PlanResponse(PlanSummary):
     fingerprint: str
     fields: list[PlanFieldResponse]
     rows: list[PlanRowResponse]
-    explanation: str = Field(description="The assistant's own words, shown as its words.")
+    explanation: str = Field(
+        description="The assistant's own words, shown as its words; empty once confirmed."
+    )
     masked_lines: list[int]
     problem: str | None
 

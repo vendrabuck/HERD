@@ -934,6 +934,50 @@ async def test_a_report_under_a_failure_status_is_not_believed(world):
     assert outcomes(done) == [("not_known", LOST_ANSWER_TEXT)] * 2
 
 
+async def _explanations(world, plan) -> dict:
+    """What is stored, and what the owner and another admin read; None for a 404."""
+    [stored] = [row.explanation for row in await _stored() if str(row.id) == plan["id"]]
+    reads = {"stored": stored}
+    for who, person in (("owner", ADMIN), ("other", OTHER_ADMIN)):
+        resp = await world.get(plan, person)
+        assert resp.status_code in (200, 404)
+        reads[who] = resp.json()["explanation"] if resp.status_code == 200 else None
+    return reads
+
+
+async def test_the_explanation_is_its_owners_until_the_confirm_and_nobodys_after(world):
+    pasted = "The table gives leaf-01 the password pasted-7c1."
+    world.model.answer["explanation"] = pasted
+    world.model.answer["devices"].append(device("leaf-03"))
+    open_plan = {"stored": pasted, "owner": pasted, "other": None}
+    gone = {"stored": "", "owner": "", "other": ""}
+    plan = await world.plan()
+    assert plan["explanation"] == pasted and await _explanations(world, plan) == open_plan
+    # A confirm that is refused marks nothing, so the plan is as it was.
+    assert (await world.confirm(plan, passwords={})).status_code == 422
+    assert (await world.confirm(plan, fingerprint="0" * 64)).status_code == 409
+    assert await _explanations(world, plan) == open_plan
+
+    during = []
+
+    async def look(_sent, _honest):
+        during.append(await _explanations(world, plan))
+        return httpx.ConnectError("down")
+
+    # Gone before the write is sent, whatever becomes of the write.
+    world.inventory.on_import = look
+    ended = (await world.confirm(plan)).json()
+    assert ended["outcomes"] == {"not_tried": 3} and ended["explanation"] == ""
+    assert during == [gone] and await _explanations(world, plan) == gone
+    # The fingerprint does not cover it, so a second confirm still finds the same plan.
+    assert (await world.confirm(plan)).json() == ended
+    rest = (await _again(world, plan)).json()
+    assert await _explanations(world, rest) == {"stored": "", "owner": "", "other": None}
+    # A refinement of a confirmed plan is an open plan of its own.
+    assert await _explanations(world, (await _refine(world, plan)).json()) == open_plan
+    assert await _explanations(world, plan) == gone
+
+
 async def test_the_record_names_the_person_before_the_write_is_sent(world):
     plan = await world.plan()
     seen = []

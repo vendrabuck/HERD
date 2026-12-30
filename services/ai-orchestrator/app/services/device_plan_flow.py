@@ -246,7 +246,7 @@ async def _rehearse_and_store(
 
 
 def content_of(plan: DevicePlan) -> PlanContent:
-    """What a plan's review shows, as its fingerprint covers it."""
+    """What the plan is, as its fingerprint covers it."""
     shown = {field.name: getattr(plan, field.name) for field in fields(PlanContent)}
     shown["template_id"] = str(plan.template_id)
     shown["from_plan_id"] = str(plan.from_plan_id) if plan.from_plan_id else None

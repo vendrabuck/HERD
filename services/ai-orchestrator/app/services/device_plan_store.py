@@ -1,7 +1,8 @@
 """The one place that reads and writes stored plans of devices (ADR 0020, issue #2592).
 
 What the review shows is inserted once. After that only two writes exist: the confirm's
-compare-and-swap (`mark_confirmed`) and the results (`store_results`), which only ever add.
+compare-and-swap (`mark_confirmed`), which also removes the assistant's explanation, and the
+results (`store_results`), which only ever add.
 Every function that writes ends its transaction.
 """
 
@@ -90,6 +91,8 @@ async def mark_confirmed(
 ) -> datetime | None:
     """THE compare-and-swap of a confirm: when it was confirmed, or None when another
     confirm was first (or the plan is gone). Committed before the caller sends anything.
+    It removes the assistant's explanation, whose words nobody judged and which can repeat
+    a password the person pasted: from here on every admin reads the plan, and it is kept.
 
     The time is the database's own, the clock inventory's `created_at` comes from.
     """
@@ -103,6 +106,7 @@ async def mark_confirmed(
             confirmed_by=person_id,
             confirmed_by_name=person_name,
             confirmed_at=func.now(),
+            explanation="",
         )
         .returning(DevicePlan.confirmed_at)
         .execution_options(synchronize_session=False)

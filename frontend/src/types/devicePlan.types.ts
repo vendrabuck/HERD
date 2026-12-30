@@ -75,7 +75,7 @@ export interface DevicePlan extends DevicePlanSummary {
   fingerprint: string;
   fields: DevicePlanField[];
   rows: DevicePlanRow[];
-  // The assistant's own words, shown as its words.
+  // The assistant's own words, shown as its words. Empty once the plan is confirmed.
   explanation: string;
   // The lines of the text or remark, from 1, that the credential mask cut.
   masked_lines: number[];

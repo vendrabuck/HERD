@@ -92,7 +92,8 @@ class PlanField:
 
 @dataclass(frozen=True)
 class PlanContent:
-    """Everything the review shows and the write sends, but the typed passwords."""
+    """What a plan is: everything the review shows and the write sends, but the typed
+    passwords and the assistant's explanation, which is not kept (`mark_confirmed`)."""
 
     template_id: str
     template_name: str
@@ -100,7 +101,6 @@ class PlanContent:
     topology_type: str
     fields: list[dict[str, Any]]
     rows: list[dict[str, Any]]
-    explanation: str
     masked_lines: list[int]
     from_plan_id: str | None
 
