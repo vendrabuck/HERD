@@ -738,8 +738,7 @@ def _build_recipe_context(
 async def _run_recipe_step(
     db,
     device_id: uuid.UUID,
-    driver_id: uuid.UUID,
-    driver_sha256: str,
+    template: dict,
     action: str,
     user_id: uuid.UUID,
     redacted: dict,
@@ -761,6 +760,11 @@ async def _run_recipe_step(
     `user_id` given (the event's, the reservation owner) and its initiator is
     `dynamic_instance` (CFG-RUN-10), so it does not read as a run that user started.
 
+    `template` is the dynamic template as the caller read it: its driver is the run's, and
+    its field types decide which returned `field_data` values the stored output holds
+    (``stored_run_output``, DYN-CTX-6). The result returned to the caller is the recipe's
+    own, unchanged.
+
     The row's status follows the physical runs' rule (``driver_result_failed``,
     as in run_driver_action): a call that completed but returned a present,
     falsy ``success`` is FAILED, with the recipe's own error text, so a login
@@ -779,13 +783,17 @@ async def _run_recipe_step(
     from datetime import datetime, timezone
 
     from app.services.driver_sandbox import driver_raised_text
-    from app.services.execution_service import create_execution_run, store_run_result
+    from app.services.execution_service import (
+        create_execution_run,
+        store_run_result,
+        stored_run_output,
+    )
 
     run = await create_execution_run(
         db,
         device_id,
-        driver_id,
-        driver_sha256,
+        uuid.UUID(template["driver_id"]),
+        template.get("driver_sha256") or "unknown",
         action,
         user_id,
         redacted,
@@ -840,7 +848,7 @@ async def _run_recipe_step(
         db,
         run,
         status,
-        output=json.dumps(result["output"], default=str) if result.get("output") else None,
+        output=stored_run_output(result.get("output"), template),
         error=error,
         started_at=started,
         completed_at=datetime.now(timezone.utc),
@@ -1175,8 +1183,7 @@ async def _hold_recipe(
 async def _destroy_orphaned_instance(
     db,
     hypervisor_uuid: uuid.UUID,
-    driver_id: uuid.UUID,
-    driver_sha256: str,
+    template: dict,
     user_uuid: uuid.UUID,
     redacted: dict,
     res_uuid: uuid.UUID,
@@ -1201,8 +1208,7 @@ async def _destroy_orphaned_instance(
     login = await _run_recipe_step(
         db,
         hypervisor_uuid,
-        driver_id,
-        driver_sha256,
+        template,
         "login",
         user_uuid,
         redacted,
@@ -1216,8 +1222,7 @@ async def _destroy_orphaned_instance(
         destroy = await _run_recipe_step(
             db,
             hypervisor_uuid,
-            driver_id,
-            driver_sha256,
+            template,
             "destroy_instance",
             user_uuid,
             redacted,
@@ -1230,8 +1235,7 @@ async def _destroy_orphaned_instance(
         await _run_recipe_step(
             db,
             hypervisor_uuid,
-            driver_id,
-            driver_sha256,
+            template,
             "logout",
             user_uuid,
             redacted,
@@ -1495,8 +1499,7 @@ async def _provision_one_instance(
         login = await _run_recipe_step(
             db,
             hypervisor_uuid,
-            driver_id,
-            driver_sha256,
+            template,
             "login",
             user_uuid,
             redacted,
@@ -1516,8 +1519,7 @@ async def _provision_one_instance(
         create = await _run_recipe_step(
             db,
             hypervisor_uuid,
-            driver_id,
-            driver_sha256,
+            template,
             "create_instance",
             user_uuid,
             redacted,
@@ -1531,8 +1533,7 @@ async def _provision_one_instance(
         await _run_recipe_step(
             db,
             hypervisor_uuid,
-            driver_id,
-            driver_sha256,
+            template,
             "logout",
             user_uuid,
             redacted,
@@ -1558,8 +1559,7 @@ async def _provision_one_instance(
                 await _destroy_orphaned_instance(
                     db,
                     hypervisor_uuid,
-                    driver_id,
-                    driver_sha256,
+                    template,
                     user_uuid,
                     redacted,
                     res_uuid,
@@ -1610,8 +1610,7 @@ async def _provision_one_instance(
             await _destroy_orphaned_instance(
                 db,
                 hypervisor_uuid,
-                driver_id,
-                driver_sha256,
+                template,
                 user_uuid,
                 redacted,
                 res_uuid,
@@ -1678,8 +1677,7 @@ async def _provision_one_instance(
             await _destroy_orphaned_instance(
                 db,
                 hypervisor_uuid,
-                driver_id,
-                driver_sha256,
+                template,
                 user_uuid,
                 redacted,
                 res_uuid,
@@ -1894,8 +1892,7 @@ async def _teardown_attempt(
         login = await _run_recipe_step(
             db,
             hypervisor_uuid,
-            driver_id,
-            driver_sha256,
+            template,
             "login",
             user_uuid,
             redacted,
@@ -1916,8 +1913,7 @@ async def _teardown_attempt(
         destroy = await _run_recipe_step(
             db,
             hypervisor_uuid,
-            driver_id,
-            driver_sha256,
+            template,
             "destroy_instance",
             user_uuid,
             redacted,
@@ -1930,8 +1926,7 @@ async def _teardown_attempt(
         await _run_recipe_step(
             db,
             hypervisor_uuid,
-            driver_id,
-            driver_sha256,
+            template,
             "logout",
             user_uuid,
             redacted,

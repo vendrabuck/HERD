@@ -786,11 +786,14 @@ driver in cleartext so the driver can authenticate with the device. These values
   unlinked in a `finally` block after the subprocess returns (so the file exists for the
   full duration of the driver run, not just until the driver's first read)
 - Redacted as `***REDACTED***` in all execution logs and stored execution run records
-- Not in any run an API answers, unless the driver itself returns one, puts one in an
-  `error`, or passes one to `record_command`: do not. The device itself is another
-  matter: inventory answers an admin the stored value and masks it for every other
-  account, which gets none of the device's field values when the template does not name
-  its fields
+- Not in any run an API answers, as long as the driver returns one only where this guide
+  says, and never puts one in an `error` or passes one to `record_command`. A Hypervisor
+  recipe returns a credential it made in `field_data`, under a key its dynamic template
+  declares as a `password` field, and the run holds `***REDACTED***` for it (see
+  "Credentials in returned field_data"); no other driver returns one. The device itself
+  is another matter: inventory answers an admin the stored value and masks it for every
+  other account, which gets none of the device's field values when the template does not
+  name its fields
 
 A method's keyword arguments (for `configure`, the configuration itself) reach the child
 the same way, through a second temporary file whose path is the only thing on the
@@ -2132,6 +2135,13 @@ either:
 - return it under a key the dynamic template declares as a `password` field, or
 - store it through the secrets service and return no credential at all (at most a
   reference to the stored secret).
+
+The run of a recipe step follows the same types: in its output, `field_data` holds
+`***REDACTED***` for each value a non-admin device read masks, and for every value when the
+template does not name its fields. A `field_data` that is not an object, or a returned value
+that is not one, is `***REDACTED***` whole. This holds for every step and for a failed one,
+and inventory is still sent what the recipe returned. Everything a step returns outside
+`field_data` is stored as returned, so return no credential there.
 
 Never return a credential under an undeclared key. No shipped recipe returns one; the
 checked-in `mock_hypervisor` returns only `mgmt_address` and `image`, neither a credential
