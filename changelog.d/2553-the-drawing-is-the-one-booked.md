@@ -1,0 +1,5 @@
+- Fixed: a reservation that starts at once and names the revision of its topology, as every one made from the topology editor does, has the drawing of that revision whichever step makes it. One that waits for dynamic instances, or whose first tries at the drawing failed, took whatever was saved by then (#2553).
+- Changed: when the topology was deleted while such a reservation was being made, the reservation stays `ACTIVE` with no wiring, its Wiring tab and one notification say that the topology was deleted, and `wiring_refusal` has the new reason `topology_gone`. Before, it got an empty drawing and nothing said why (#2553).
+- Fixed: two requests that make the drawing of one reservation at the same moment no longer record that its ports are held by another booking (#2553).
+- Changed: for a topology that could not be wired as drawn, the Wiring tab says to correct it and book again: a corrected topology does not reach a reservation that was booked from an earlier revision (#2553).
+- Upgrade: reservations revision 0030 adds one nullable column and rewrites no row. Upgrade cabling before reservations (#2553).

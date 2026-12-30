@@ -60,7 +60,7 @@ numbered rules in section 8; section 5 names the caller condition for each route
 | Activity ledger start | One row, id 1, the instant the ledger began: the time migration 0024 ran, or the time `create_all` built the table on a fresh install. Every activity answer gives it as `since` | reservations | `activity_ledger_start` (`ActivityLedgerStart`) |
 | Provision clock | When the row last entered `PENDING_PROVISION`, written in the same statement as each entry (the create path's insert, the sweep's claim) and never cleared; the two provisioning backstops measure their timeout from it. Null on rows that predate migration 0017, which fall back to `updated_at` | reservations | `reservations.provision_started_at` |
 | Real end | When the row entered `COMPLETED`, `CANCELLED`, or `FAILED`, written by the status compare-and-swap that made the transition, with the clock its caller read before it (RES-STATUS-4); earlier than `end_time` for an early release or cancel. Null on every live row. Migration 0023 filled it for rows already ended from `purpose_classify_requested_at` (never earlier than the real end) and left it null on ended rows without that stamp. Returned as `ended_at` in every `ReservationResponse`; the utilization report counts a reservation up to it (`operations-and-observability.md` OPS-REPORT-2) | reservations | `reservations.ended_at` |
-| Wiring refusal | Cabling's last refusal of an `ACTIVE` reservation's fork create: a fixed reason (`port_claimed`, `device_not_in_reservation`, `other`), for a port claim the validated conflicting ports (at most 50, the rest counted), and when that value last changed; never cabling's message or the other booking's id. SQL NULL in both when there is none; cleared when the fork is created or the sweep sees it (RES-FORK-21). Answered as `wiring_refusal` to the owner and admins only | reservations (from cabling's fork-create answer) | `reservations.wiring_refusal`, `reservations.wiring_refused_at` (migration 0025) |
+| Wiring refusal | Cabling's last refusal of an `ACTIVE` reservation's fork create: a fixed reason (`port_claimed`, `device_not_in_reservation`, `topology_gone`, `other`), for a port claim the validated conflicting ports (at most 50, the rest counted), and when that value last changed; never cabling's message or the other booking's id. SQL NULL in both when there is none; cleared when the fork is created or the sweep sees it (RES-FORK-21). Answered as `wiring_refusal` to the owner and admins only | reservations (from cabling's fork-create answer) | `reservations.wiring_refusal`, `reservations.wiring_refused_at` (migration 0025) |
 
 ## 4. State model
 
@@ -958,20 +958,36 @@ on the canvas must be part of the booking, and any routing intent must be valid.
   reservations is upgraded. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_version_at_the_revision_seen`, `CABLING_JUDGED_NO_REVISION`) \
   Pinned by: `services/reservations/tests/test_booked_revision.py` (`test_an_answer_that_names_no_revision_books_only_a_caller_that_names_none`, `test_a_cabling_that_does_not_judge_books_nothing`); `services/cabling/tests/test_validate_says_what_it_judged.py` (`test_the_answer_only_adds_to_what_an_older_reservations_reads`)
-- **RES-TOPO-9.** A booking that names a revision and starts at once has its fork made from
-  the version that was judged: create sends that version's id as `parent_version_id`
-  (TOPO-FORK-2), so a save between the judgment and the fork changes nothing the reservation
-  holds. The limit: a fork made at any other moment is made from the topology as it is
-  stored then, so a write after the judgment, by the topology's owner or an admin (the edit
-  lock stops anyone else, TOPO-EDIT-4), is in the reservation's drawing. That is the fork of
-  a booking that starts later or waits for dynamic instances, one the sweep or a first read
-  makes because the create's own tries failed or had not come yet (RES-FORK-2), and one of a
-  topology that has no version. A topology deleted after the judgment and before the
-  reservation is stored, which no guard refuses since nothing refers to it yet, leaves an
-  empty drawing. What puts it right: before the start, another save of the topology; after
-  it, a live edit of the reservation's drawing. \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`_make_fork_of_started_booking`, `_create_reservation_fork`) \
-  Pinned by: `services/reservations/tests/test_booked_revision.py` (`test_a_booking_that_starts_now_makes_its_fork_from_the_version_judged`, `test_a_scheduled_booking_makes_no_fork_yet`); `services/reservations/tests/test_booked_revision_live_pg.py` (`test_a_save_between_the_judgment_and_the_fork`, `test_a_save_and_a_booking_at_the_same_moment`)
+- **RES-TOPO-9.** A booking that names a revision and starts at once has the drawing of that
+  revision, whichever step makes its fork. The version cabling judged is stored with the
+  booking, in the INSERT that makes the row (`reservations.booked_topology_version_id`,
+  migration 0030), and written by nothing else. Every fork create this service sends takes it
+  from the row and sends it as `parent_version_id` (TOPO-FORK-2): the create request's own, that
+  of a provision result (RES-DYN-4), the sweep's (RES-FORK-14), and that of the first read
+  (RES-FORK-5). No step passes a version of its own, and a try made again sends the same one,
+  whatever cabling answered before. So a save, a rename, or a restore of the topology between
+  the booking and the fork changes nothing the reservation holds. Until the fork is made, a
+  device-set change is judged by that version too (RES-PATCH-8). \
+  A booking stores no version when it names no revision, when it is scheduled, since its
+  drawing is the topology as stored at its start (by decision, issue #2427), and when its
+  topology has no version yet, which is one whose canvas was never saved. Its fork is made
+  from the topology as it is stored at that moment, and so is that of a row from before
+  migration 0030. A write after the judgment, by the topology's owner or an admin (the edit
+  lock stops anyone else, TOPO-EDIT-4), is then in the drawing. What puts it right: before
+  the start, another save of the topology; after it, a live edit of the reservation's
+  drawing. \
+  A stored version can be gone when the fork is made. Only the delete of its topology takes a
+  version away (cabling prunes none), and that delete is refused while a live reservation
+  names the topology (TOPO-DEL-2), so this is a delete that asked before the booking was
+  stored. Cabling then refuses the create, and no fork is made of anything else: the
+  reservation stays `ACTIVE` with no wiring and the refusal `topology_gone` (RES-FORK-21),
+  final (RES-FORK-2), and its owner is told once (RES-FORK-23) and reads on the reservation
+  that the topology was deleted and to book again (RES-FORK-22). By decision (issue #2553):
+  it is what a create that finds the topology gone answers (RES-TOPO-7), as far as it can be
+  said of a reservation that exists already. An empty drawing in its place would show a
+  reservation that looks as booked with nothing on it, and nothing would say why. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_version_to_book`, `_fork_create_body`, `create_reservation`, `_wiring_refusal_record`); `services/reservations/app/services/fork_device_set.py` (`device_set_to_send`, `DeviceSet`); `services/reservations/app/models/reservation.py` (`Reservation`); `services/cabling/app/services/fork_service.py` (`_resolve_parent_canvas`) \
+  Pinned by: `services/reservations/tests/test_booked_revision.py` (`test_the_version_is_stored_by_the_insert_of_the_booking`, `test_a_booking_that_starts_now_makes_its_fork_from_the_version_judged`, `test_a_scheduled_booking_makes_no_fork_yet`, `test_each_step_sends_the_version_stored`, `test_whatever_cabling_answers_every_later_try_names_the_same_version`, `test_a_reservation_cancelled_while_cabling_answers_is_asked_for_no_other_version`, `test_a_version_that_is_gone_leaves_no_fork_and_tells_the_owner_once`, `test_the_version_is_written_once_and_sent_from_one_place`); `services/reservations/tests/test_booked_revision_live_pg.py` (`test_a_save_between_the_judgment_and_the_fork`, `test_a_save_and_a_booking_at_the_same_moment`, `test_a_second_actor_between_the_booking_and_the_step_that_makes_its_fork`, `test_an_older_version_restored_after_the_booking_is_not_its_drawing`, `test_the_steps_race_for_one_reservation_beside_a_save`); `services/reservations/tests/test_booked_version_migration.py` (`test_the_column_is_added_and_dropped_and_no_row_is_touched`); `tests/integration/test_dynamic_resources.py` (`test_a_booking_with_an_instance_keeps_the_drawing_it_named`)
 
 **Out of scope.** What makes an edge or a route valid is cabling's rule (`topology.md`).
 
@@ -1577,7 +1593,8 @@ on removal from an `ACTIVE` row, `herd.reservations.wiring_changed` via the prun
   with the lines in `unreachable_edges` and `wiring_of: "reservation"` beside it, since a
   live edit and not an edit of the topology is what puts the line right. A line the save
   left unwired (TOPO-FORK-18) and a line of a removed device are not judged. A `PENDING` reservation, and an `ACTIVE` one whose fork does not exist yet
-  (cabling's 404 with the detail `Fork not found`, and no other 404), is judged by the topology, which its fork will be copied from: a
+  (cabling's 404 with the detail `Fork not found`, and no other 404), is judged by the topology, which its fork will be copied from, at the version stored with the booking when
+  there is one (RES-TOPO-9; the validate's `version_id`, TOPO-VAL-16; a version that is gone judges nothing, since no fork will be made): a
   removal or an add re-runs cabling's topology validation for connectivity and membership
   with the routing pass skipped (`l3=0`), so a device the topology draws cannot leave (400
   `topology_device_not_member`) and a line of the topology with no path refuses either.
@@ -2702,7 +2719,8 @@ fork reconcile and pending-prune reconcile on the expiration loop.
 - **RES-FORK-21.** A refused fork create (RES-FORK-2), at activation, by the sweep, or
   lazily on read, is stored on the reservation. `wiring_refusal` holds the reason,
   `port_claimed` (RES-FORK-2's port claim), `device_not_in_reservation` (cabling's
-  `fork_device_not_member` 409), or `other` (every other 409 or 422, a body that cannot
+  `fork_device_not_member` 409), `topology_gone` (its `fork_parent_version_gone` 409: the
+  version the reservation was booked from is gone, RES-TOPO-9), or `other` (every other 409 or 422, a body that cannot
   be read, and a conflicts list with any malformed entry), and for a port claim the
   conflicting ports, each a `device_id` in canonical UUID form and a `port` of 1 to 255
   characters, each pair once, sorted, at most 50, with the number past that counted;
@@ -2744,14 +2762,16 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   keeps trying in the background, that when the ports the wiring needs are free HERD
   starts setting it up by itself and the notice goes away, and that the owner has
   nothing to do (no promise of when; issue #2135), or, for a final refusal, that it does
-  not keep trying by itself and how to recover; every other tab shows one line and a
+  not keep trying by itself and how to recover (a corrected topology reaches only a new
+  booking, since a fork create made again asks for the drawing that was booked, RES-TOPO-9;
+  for `topology_gone`, that the topology was deleted and to book again from another); every other tab shows one line and a
   button that opens the Wiring tab. A refusal whose fields it cannot read still says
   wiring was not set up. While `retrying`, the owner's open detail modal polls the
   reservation and the Wiring tab does not read the fork; for a final refusal the tab
   reads the fork once each time it opens, which creates it when the cause was fixed
   (RES-FORK-5). Edit topology is disabled, with the reason, while a refusal shows. \
   Enforced in: `frontend/src/components/reservations/ReservationWiringTab.tsx` (`WiringRefusalNotice`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`WiringRefusalNotice`); `frontend/src/lib/wiringRefusal.ts` (`readWiringRefusal`, `refusalCauseSentences`, `heldPortsSentence`, `refusalNextSentences`, `WIRING_RETRYING_SENTENCES`); `frontend/src/hooks/useDeviceNames.ts` (`useDeviceNames`) \
-  Pinned by: `frontend/src/test/lib/wiringRefusal.test.ts` (`says HERD tries again while it retries, and the recovery when it does not`, `writes the words the lookup gives for a device it cannot name, never the id (issue #2141)`); `frontend/src/test/components/ReservationWiringTab.test.tsx` (`names the held port and says HERD tries again`, `names a held port's device the listing lacks through the batch read, and one it answered without in words, never the id (issue #2141)`, `says the topology uses a device outside the reservation, and the recovery`, `still says wiring was refused, without details, for a refusal it cannot read`, `renders markup in a port name as text`, `reads no fork while the server retries, and reads it once the refusal clears`); `frontend/src/test/components/ReservationDetailModal.test.tsx` (`shows one line on the Details tab whose button opens the Wiring tab`, `disables Edit topology with the reason while wiring is refused`, `re-reads the owner's reservation while the server retries`, `does not re-read it when the server does not retry`, `drops the notice, reads the fork, and shows the rows once the refusal clears`, `recovers a refusal the server does not retry once the Wiring tab's fork read succeeds`, `asks for the fork once per opening of the Wiring tab while a refusal that is not retried holds`)
+  Pinned by: `frontend/src/test/lib/wiringRefusal.test.ts` (`says HERD tries again while it retries, and the recovery when it does not`, `writes the words the lookup gives for a device it cannot name, never the id (issue #2141)`); `frontend/src/test/components/ReservationWiringTab.test.tsx` (`names the held port and says HERD tries again`, `names a held port's device the listing lacks through the batch read, and one it answered without in words, never the id (issue #2141)`, `says the topology uses a device outside the reservation, and the recovery`, `says the topology it was booked from was deleted, and to book from another`, `still says wiring was refused, without details, for a refusal it cannot read`, `renders markup in a port name as text`, `reads no fork while the server retries, and reads it once the refusal clears`); `frontend/src/test/components/ReservationDetailModal.test.tsx` (`shows one line on the Details tab whose button opens the Wiring tab`, `disables Edit topology with the reason while wiring is refused`, `re-reads the owner's reservation while the server retries`, `does not re-read it when the server does not retry`, `drops the notice, reads the fork, and shows the rows once the refusal clears`, `recovers a refusal the server does not retry once the Wiring tab's fork read succeeds`, `asks for the fork once per opening of the Wiring tab while a refusal that is not retried holds`)
 
 - **RES-FORK-23.** The owner is told once per refusal. A refusal record written on a
   reservation (RES-FORK-21) whose reason differs from the one stored (nothing stored, a
@@ -3713,7 +3733,7 @@ the row's other failures unless the row says otherwise.
 | Out | inventory | `GET /devices/{id}/internal` (internal token) | exclusivity on release and scheduled activation; the type of a kept device the caller's batch left out, on a PATCH that adds devices | Fail toward exclusive: an unreadable device, a 200 that cannot be read included, is treated as exclusive, and its release is left to the next try (RES-HOLD-13); a 404 settles its release (RES-HOLD-5). For a kept device's type: 503 and nothing changed, and a 404 leaves it out (RES-PATCH-6) |
 | Out | inventory | `POST /internal/devices/batch` (internal token), every device a live reservation has, 500 a call, once a tick | the held devices shown `AVAILABLE` (RES-HOLD-15) | Nothing is stored for the ones not read, one WARNING, and the next tick reads them; no answer at all ends the tick's status step |
 | Out | inventory | `POST /devices/status/batch` (internal token), one call for every device of a transition that gets the same status (RES-HOLD-10) | set `RESERVED` or `AVAILABLE`, each from the other alone (`only_from`, INV-STATUS-14) and with a number (`write_number`, INV-STATUS-15, RES-HOLD-14) | Create path: three attempts then `FAILED`, the whole batch released, and 503 (RES-CREATE-15, RES-HOLD-11). Scheduled activation: three attempts then back to `PENDING`, the whole batch released. Releases: one attempt, logged, the change stands, and the sweep repeats it, one device a call (RES-HOLD-7, RES-HOLD-13); a 404 naming gone devices drops them and sends the rest (RES-HOLD-6). A PATCH's hold: after the commit, three attempts, logged, edit stands (RES-PATCH-10) |
-| Out | cabling | `POST /topologies/{id}/validate/internal` (internal token) | topology connectivity, membership, routing intent | 404: treated as nothing to validate (RES-TOPO-5), or 409 when the booking names a revision (RES-TOPO-7). Other error, transport, a 200 that cannot be read, or one that names no revision when the booking does: fail closed, 503 (RES-TOPO-6, RES-TOPO-8) |
+| Out | cabling | `POST /topologies/{id}/validate/internal` (internal token) | topology connectivity, membership, routing intent | 404: treated as nothing to validate (RES-TOPO-5, and a stored version that is gone, RES-PATCH-8), or 409 when the booking names a revision (RES-TOPO-7). Other error, transport, a 200 that cannot be read, or one that names no revision when the booking does: fail closed, 503 (RES-TOPO-6, RES-TOPO-8) |
 | Out | cabling | `POST /internal/forks/{id}/validate` (internal token) | whether an `ACTIVE` reservation has a fork, and the fork's lines for its new device set, on a device-set PATCH | 404: no fork, the topology is asked instead. Other error, transport, or a 200 that cannot be read: fail closed, 503 and nothing changed (RES-PATCH-8) |
 | Out | cabling | `POST /internal/forks` (internal token) | fork create at activation, by the sweep, or lazily on read | Activation: three attempts; sweep: one try cancelled after 10 seconds, at most 5 reservations a tick in rotation (RES-FORK-14); both logged, reservation stays `ACTIVE`; a 409 or 422 is not retried within the call and is stored on the reservation, and its owner is told once (RES-FORK-23), and told once again when a later create succeeds (RES-FORK-25); a port claim is asked again by the sweep at its turn, every other 409 or 422 is final, whatever its body; a 2xx that cannot be read is one logged failure, not retried (RES-FORK-2, RES-FORK-21). Lazy read: a 409 or 422 stored the same way, 503 to the caller |
 | Out | cabling | `GET`, `PUT`, `POST` on `/internal/forks/{id}/...` (internal token) | the forwarded fork routes | 4xx relayed with its JSON detail, else `Cabling request failed`; 5xx and transport 503; a 2xx that does not parse or nests past 65 levels 503, any other 2xx relayed (RES-FORK-10) |
