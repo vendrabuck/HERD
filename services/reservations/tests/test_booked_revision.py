@@ -341,6 +341,7 @@ async def test_a_scheduled_booking_makes_no_fork_yet(network, client):
 # --- the version judged is stored with the booking ----------------------------------------------
 
 NOW, TOMORROW = timedelta(0), timedelta(days=1)
+WITHIN_THE_GRACE = timedelta(seconds=settings.reservation_start_grace_seconds / 2)
 TEMPLATE = str(uuid.uuid4())
 AN_INSTANCE = {"dynamic_requests": [{"template_id": TEMPLATE}]}
 
@@ -361,6 +362,7 @@ async def _stored(rid: str) -> Reservation:
     [
         (NOW, {"topology_revision": SEEN}, VERSION, VERSION),
         (NOW, {"topology_revision": SEEN, **AN_INSTANCE}, VERSION, VERSION),
+        (WITHIN_THE_GRACE, {"topology_revision": SEEN}, VERSION, VERSION),
         (NOW, {"topology_revision": SEEN}, None, None),
         (NOW, {}, VERSION, None),
         (NOW, AN_INSTANCE, VERSION, None),
@@ -371,6 +373,7 @@ async def _stored(rid: str) -> Reservation:
     ids=[
         "now, named",
         "now, named, with an instance",
+        "within the grace, named",
         "now, named, a topology with no version",
         "now, not named",
         "now, not named, with an instance",
@@ -383,7 +386,7 @@ async def test_the_version_is_stored_by_the_insert_of_the_booking(
     network, client, one_template, starts_in, fields, version, stored
 ):
     """By the one INSERT: no other statement names the column, so none can be lost."""
-    _cabling_answers(network, body=_judged(version_id=version))
+    asked = _cabling_answers(network, body=_judged(version_id=version))
     network.post(f"{CAB}/internal/forks").respond(201, json={"version_number": 1})
     writes: list[str] = []
 
@@ -400,6 +403,8 @@ async def test_the_version_is_stored_by_the_insert_of_the_booking(
     row = await _stored(resp.json()["id"])
     assert row.booked_topology_version_id == (uuid.UUID(stored) if stored else None)
     assert [w.split(" (")[0] for w in writes] == ["INSERT INTO reservations"]
+    # The whole judgment of what the topology holds now: no routing pass left out, no version.
+    assert [dict(call.request.url.params) for call in asked.calls] == [{}]
 
 
 # --- every step that makes a fork sends the version stored (issue #2553) ------------------------
