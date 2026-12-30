@@ -704,6 +704,20 @@ async def test_a_plan_whose_every_row_was_refused_has_nothing_to_confirm(world):
     assert not world.inventory.writes
 
 
+@pytest.mark.parametrize("action", [["create"], {"create": 1}, None], ids=repr)
+async def test_an_action_that_is_no_text_is_a_report_that_cannot_be_read(world, action):
+    def answer(_sent, honest):
+        body = honest.json()
+        body["rows"][0]["action"] = action
+        return httpx.Response(200, json=body)
+
+    world.inventory.on_rehearsal = answer
+    assert _refusal(await world.draft()) == (502, "list_not_checked")
+    world.inventory.on_rehearsal, world.inventory.on_import = None, answer
+    ended = (await world.confirm(await world.plan())).json()
+    assert (ended["state"], outcomes(ended)) == ("done", [("created", None)] * 2)
+
+
 async def test_a_name_taken_after_the_review_is_a_refused_row_and_that_device_stays(world):
     plan = await world.plan()
     world.inventory.store("leaf-02", OTHER_ADMIN)

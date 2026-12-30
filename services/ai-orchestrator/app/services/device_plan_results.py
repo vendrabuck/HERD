@@ -116,7 +116,8 @@ def read_report(resp: httpx.Response, names: Sequence[str], *, dry_run: bool) ->
         if (
             not isinstance(row, dict)
             or row.get("row") != index
-            or row.get("action") not in _ACTIONS
+            or not isinstance(row.get("action"), str)
+            or row["action"] not in _ACTIONS
             or row.get("identity") not in (name, None)
             or (row["action"] != "reject" and row.get("identity") is None)
         ):
