@@ -114,7 +114,7 @@ function deviceConnections(deviceId: string) {
 export const CABLES_READ_AGAIN_LIMIT_MS = 15_000;
 
 const isCable = (cable: unknown) =>
-  hasFields(cable, { device_a_id: isString, port_a: isString, device_b_id: isString, port_b: isString });
+  hasFields(cable, { id: isString, device_a_id: isString, port_a: isString, device_b_id: isString, port_b: isString });
 
 /**
  * Reads a device's connections now, for the form that sent a create with no usable

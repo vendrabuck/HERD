@@ -249,6 +249,7 @@ describe.each(FORM_NAMES)("the %s form", (name) => {
   it.each([
     ["is never answered", () => never],
     ["answers something else", () => HttpResponse.json({ items: [{ id: "c1" }], total: 1, skip: 0, limit: 500 })],
+    ["answers connections with no id", () => HttpResponse.json({ items: cables.map((cable) => ({ ...cable, id: undefined })), total: cables.length, skip: 0, limit: 500 })],
   ])("a read after a lost answer that %s is not taken as none: the button stays held", async (_what, reply) => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
     try {
