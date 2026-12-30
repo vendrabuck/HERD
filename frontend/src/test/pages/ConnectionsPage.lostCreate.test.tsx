@@ -2,7 +2,7 @@ import { http, HttpResponse } from "msw";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const toastSuccess = vi.hoisted(() => vi.fn());
 const toastError = vi.hoisted(() => vi.fn());
@@ -417,7 +417,7 @@ it("the single form says nothing of a pair whose device was not read", async () 
   expect(screen.queryByText(/The connections were read again/)).not.toBeInTheDocument();
 });
 
-it("the single form says what it read only while the two ports it sent are chosen", async () => {
+it("the single form speaks of a lost create only while the two ports it sent are chosen", async () => {
   answer = (keep) => {
     keep();
     return HttpResponse.error();
@@ -437,6 +437,90 @@ it("the single form says what it read only while the two ports it sent are chose
   await waitFor(() => expect(errors()).toHaveLength(2));
   await settled();
   expect(screen.getByText(stored)).toBeInTheDocument();
+});
+
+describe("the single form after a lost create", () => {
+  afterEach(() => {
+    delete PORTS["device-third"];
+    delete NAMES["device-third"];
+  });
+
+  const form = FORMS.single;
+  const SAYS = "The connections were read again: a connection between these two ports is stored. Create adds a second one.";
+  const NONE =
+    "The connections were read again: no connection between these two ports was there yet. The create may still be running, so wait a moment before you create it again.";
+  const said = () => screen.queryByText(/The connections were read again/)?.textContent ?? null;
+  const choose = (port: string, name: string) => fireEvent.change(screen.getByLabelText(port), { target: { value: name } });
+  async function chooseDevice(side: "Device A" | "Device B", id: string, name: string) {
+    fireEvent.click(within(screen.getByText(side).parentElement!).getByRole("button", { name: "Change" }));
+    fireEvent.change(screen.getByPlaceholderText("Search devices..."), { target: { value: "de" } });
+    fireEvent.click(await screen.findByRole("button", { name: NAMES[id] }));
+    const port = side.replace("Device", "Port");
+    await waitFor(() => expect(screen.getByLabelText(port).querySelectorAll("option").length).toBeGreaterThan(1));
+    choose(port, name);
+  }
+  async function loseOne(stored: boolean) {
+    answer = (keep) => {
+      if (stored) keep();
+      return HttpResponse.error();
+    };
+    const sent = requests.length;
+    fireEvent.click(form.button());
+    await waitFor(() => expect(requests).toHaveLength(sent + 1));
+    await screen.findByText(/The connections were read again/);
+  }
+
+  it("a stored pair is still known after another create was lost", async () => {
+    await openPage("single");
+    await loseOne(true);
+    choose("Port A", "eth3");
+    choose("Port B", "0/0/2");
+    expect(said()).toBeNull();
+    await loseOne(false);
+    choose("Port A", "eth1");
+    choose("Port B", "0/0/1");
+    expect(said()).toBe(SAYS);
+  });
+
+  it("a stored pair is still known after a create from another device was lost", async () => {
+    PORTS["device-third"] = TARGET_PORTS;
+    NAMES["device-third"] = "core-3";
+    await openPage("single");
+    await loseOne(true);
+    await chooseDevice("Device A", "device-third", "0/0/1");
+    await chooseDevice("Device B", "device-third", "0/0/2");
+    await loseOne(false);
+    expect(said()).toBe(NONE);
+    await chooseDevice("Device A", SOURCE_DEVICE, "eth1");
+    await chooseDevice("Device B", TARGET_DEVICE, "0/0/1");
+    expect(said()).toBe(SAYS);
+  });
+
+  it.each([[true, SAYS], [false, NONE]])("the same two ports chosen the other way round are the same pair (stored: %s)", async (stored, says) => {
+    await openPage("single");
+    await loseOne(stored);
+    await chooseDevice("Device A", TARGET_DEVICE, "0/0/1");
+    await chooseDevice("Device B", SOURCE_DEVICE, "eth1");
+    expect(said()).toBe(says);
+  });
+
+  it("a pair that was not sent, but that the read showed joined, is said to be stored", async () => {
+    store([{ device_a_id: TARGET_DEVICE, port_a: "0/0/2", device_b_id: SOURCE_DEVICE, port_b: "eth3", connection_type: "ethernet" }]);
+    await openPage("single");
+    await loseOne(false);
+    choose("Port A", "eth3");
+    expect(said()).toBeNull();
+    choose("Port B", "0/0/2");
+    expect(said()).toBe(SAYS);
+  });
+
+  it("the newest read of a device counts", async () => {
+    await openPage("single");
+    await loseOne(true);
+    cables = [];
+    await loseOne(false);
+    expect(said()).toBe(NONE);
+  });
 });
 
 describe("the batch form alone", () => {

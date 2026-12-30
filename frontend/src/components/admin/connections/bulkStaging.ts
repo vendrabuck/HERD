@@ -36,12 +36,15 @@ export function pairKey(portA: string, portB: string): string {
   return JSON.stringify([portA, portB]);
 }
 
+/** The two ports a connection joins, or would. */
+export type CableEnds = Pick<Connection, "device_a_id" | "port_a" | "device_b_id" | "port_b">;
+
 /**
  * The pairs of ports of the two selected devices that some connection joins, as
  * `pairKey` in (A-side port, B-side port) order.
  */
 export function existingPairKeys(
-  connections: readonly Connection[],
+  connections: readonly CableEnds[],
   deviceAId: string,
   deviceBId: string,
 ): Set<string> {

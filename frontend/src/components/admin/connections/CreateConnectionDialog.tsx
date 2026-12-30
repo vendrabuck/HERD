@@ -11,8 +11,8 @@ import { useOneSend } from "@/hooks/useOneSend";
 import { createAnswerLostText, createConnectionErrorText } from "@/lib/connectionSharing";
 import { loadState, noEntries } from "@/lib/loadState";
 import { REFUSES_WITH_4XX_OR_503, toastWriteFailure } from "@/lib/removalOutcome";
-import type { ConnectionCreate } from "@/types/connection.types";
-import { existingPairKeys, pairKey } from "./bulkStaging";
+import type { Connection, ConnectionCreate } from "@/types/connection.types";
+import { existingPairKeys, pairKey, type CableEnds } from "./bulkStaging";
 import { CablesUnreadNotice } from "./CablesUnreadNotice";
 import { useCablesReadAgain } from "./useCablesReadAgain";
 
@@ -21,9 +21,9 @@ export function CreateConnectionDialog({ onClose }: { onClose: () => void }) {
   const createConnection = useCreateConnection();
   const oneSend = useOneSend();
   const check = useCablesReadAgain(useReadDeviceConnections());
-  // A create with no usable answer, and whether a connection joined its two ports when the
-  // connections were read again (issue #2574). It says nothing of two other ports chosen since.
-  const [lost, setLost] = useState<{ sent: ConnectionCreate; stored: boolean } | null>(null);
+  // The creates with no usable answer, the newest first, each with the connections of its
+  // Device A as they were read again (issue #2574).
+  const [lost, setLost] = useState<{ sent: ConnectionCreate; cables: Connection[] }[]>([]);
 
   const [deviceASearch, setDeviceASearch] = useState("");
   const [deviceAId, setDeviceAId] = useState("");
@@ -48,11 +48,13 @@ export function CreateConnectionDialog({ onClose }: { onClose: () => void }) {
   const portsA = portsStateA === "loaded" ? (portsAQuery.data ?? []) : [];
   const portsB = portsStateB === "loaded" ? (portsBQuery.data ?? []) : [];
 
-  const isTheLostPair =
-    lost?.sent.device_a_id === deviceAId &&
-    lost.sent.port_a === portA &&
-    lost.sent.device_b_id === deviceBId &&
-    lost.sent.port_b === portB;
+  // What was read of the two ports chosen now, whichever of them is Device A's: the newest
+  // read of either device counts, and only a pair that was sent can still be on its way.
+  const joinsThePair = (cables: readonly CableEnds[]) =>
+    existingPairKeys(cables, deviceAId, deviceBId).has(pairKey(portA, portB));
+  const lastRead = lost.find(({ sent }) => [deviceAId, deviceBId].includes(sent.device_a_id));
+  const isStored = lastRead !== undefined && joinsThePair(lastRead.cables);
+  const wasSent = joinsThePair(lost.map(({ sent }) => sent));
 
   const handleCreate = () => {
     if (!deviceAId) {
@@ -92,11 +94,7 @@ export function CreateConnectionDialog({ onClose }: { onClose: () => void }) {
       } catch (err: unknown) {
         toastWriteFailure(err, createAnswerLostText(1), createConnectionErrorText);
         if (REFUSES_WITH_4XX_OR_503(err) && isShown()) {
-          setLost(null);
-          void check.readAgain(deviceAId, (cables) => {
-            const joined = existingPairKeys(cables, deviceAId, deviceBId);
-            setLost({ sent: body, stored: joined.has(pairKey(portA, portB)) });
-          });
+          void check.readAgain(deviceAId, (cables) => setLost((before) => [{ sent: body, cables }, ...before]));
         }
       }
     });
@@ -277,9 +275,9 @@ export function CreateConnectionDialog({ onClose }: { onClose: () => void }) {
         </div>
 
         <CablesUnreadNotice check={check} count={1} />
-        {lost && isTheLostPair && (
+        {!check.isUnread && (isStored || wasSent) && (
           <p role="status" className="text-xs text-amber-700">
-            {lost.stored
+            {isStored
               ? "The connections were read again: a connection between these two ports is stored. Create adds a second one."
               : "The connections were read again: no connection between these two ports was there yet. The create may still be running, so wait a moment before you create it again."}
           </p>
