@@ -2262,6 +2262,8 @@ _gate-pg-live-tests:
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_one_pass_drives_a_port_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_a_row_written_since_a_retry_read_it_live_pg.py -v -p no:randomly) && \
+	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_joins_of_the_run_history_live_pg.py -v -p no:randomly) && \
 	(cd services/execution && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_admin_settles_a_wiring_row_live_pg.py -v -p no:randomly) && \

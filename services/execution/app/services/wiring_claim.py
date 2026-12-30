@@ -1032,9 +1032,11 @@ def claim_write_clauses(
 
 @asynccontextmanager
 async def write_guard(
-    db: AsyncSession, model, row_id: uuid.UUID | None, claims: WiringRowClaims | None
+    db: AsyncSession, model, row_id: uuid.UUID | None, claims: WiringRowClaims | None, *, read=None
 ) -> AsyncIterator[bool]:
     """Lock a row for a retry pass's settle, or refuse it; yields True iff it may write.
+
+    `read` is the row as the pass loaded it, given by `settle_guard`.
 
     With `claims` None (the reconcile) or no row identity this does nothing and yields
     True, so the reconcile's writes are untouched. Otherwise it runs `SELECT id ... WHERE
@@ -1052,7 +1054,7 @@ async def write_guard(
         return
     found = (
         await db.execute(
-            select(model.id)
+            select(model.revision)
             .where(model.id == row_id, *claim_write_clauses(model, row_id, claims))
             .with_for_update()
         )
@@ -1065,9 +1067,32 @@ async def write_guard(
             row_id,
             model.__tablename__,
         )
+    as_read = found is not None and (read is None or found.revision == read.revision)
+    if found is not None and not as_read:
+        logger.info(
+            "wiring retry: row %s of %s was written since this pass read it; it is left for a "
+            "later pass",
+            row_id,
+            model.__tablename__,
+            extra={"action": "wiring_row_written_since_read"},
+        )
     try:
-        yield found is not None
+        yield as_read
     except BaseException:
         await db.rollback()
         raise
     await db.commit()
+
+
+def settle_guard(db: AsyncSession, row, claims: WiringRowClaims):
+    """`write_guard` for a settle that judges `row`, as this pass loaded it, by what the pass
+    read since: a build its fork does not ask for, a refused join, or a release another row
+    supersedes. The three layers settle through this one function.
+
+    The row must be the one loaded still, by its `revision`, which every write raises
+    (WIRE-CLAIM-12, issue #2577). One written since is left as it is, also when it holds the
+    same values again: a save that read a newer fork may have written it, and it is then the
+    only record of what that save wants. Such a row does not join `claims.lost`, since no pass
+    holds it: it reads back by its status, and a later pass judges it with what it reads
+    then."""
+    return write_guard(db, type(row), row.id, claims, read=row)

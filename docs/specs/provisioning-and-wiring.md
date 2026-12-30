@@ -50,7 +50,7 @@ itself. The endpoint matrix is in [ROLES.md](../ROLES.md).
 | L2 membership | One (switch, port) this reservation put into its fabric VLAN | execution | `l2_port_assignments` (`L2PortAssignment`) |
 | VLAN allocation | The VLAN number one reservation uses in one fabric, plus the switches the VLAN must be defined on, has been defined on, and was created on by HERD's own `create_vlan` (as opposed to found already present) | execution | `vlan_assignments` (`VlanAssignment`); `fabric_id` comes from cabling, bare id, and is the component key at creation time only (WIRE-VLAN-2) |
 | L3 route pin | The route list this reservation installed on one L3 switch | execution | `route_assignments` (`RouteAssignment`) |
-| Assignment row fields | `status` (ACTIVE, FAILED, RELEASED), `intended` (ACTIVE or RELEASED: the direction the last write attempted), `attempts`, `last_error`, `claimed_until`, `created_at`, `released_at` | execution | the three ledger tables |
+| Assignment row fields | `status` (ACTIVE, FAILED, RELEASED), `intended` (ACTIVE or RELEASED: the direction the last write attempted), `attempts`, `last_error`, `claimed_until`, `created_at`, `released_at`, `revision` (raised by every `UPDATE`, WIRE-CLAIM-12) | execution | the three ledger tables |
 | Wiring state | Per reservation: the last fork version applied, whether wiring is frozen, and when it was frozen (`frozen_at`, since #1501; NULL on a row frozen before the column existed) | execution | `reservation_wiring_state` (`ReservationWiringState`) |
 | Execution run | The audit row of one driver action | execution | `execution_runs` (`operations-and-observability.md`) |
 | Fabric | The connected component of the cabling graph a switch belongs to, transit included, as cabling computes it on the current graph | cabling | cabling (`GET /fabric/internal`) |
@@ -2955,10 +2955,10 @@ interface in section 8.15.
 - **WIRE-RETRY-6.** Before a build-direction row is driven, the fork's current intended
   set is read once per reservation and the row's key derived the reconcile's way; a row
   whose key is gone is parked stale (WIRE-LEDGER-13) and not driven, and an L2 row with a
-  nil or unknown allocation is instead released directly. An L2 row is settled either way only
-  while it is as the pass read it (`is_as_read`): a save that has written it since read a newer
-  fork, and its row is then the only record that the port is wanted. \
-  Enforced in: `services/execution/app/services/wiring_retry_service.py` (`_reattempt_rows`, `_reattempt_l2_rows`, `_settle_unwanted_join`, `_reattempt_l3_rows`); `services/execution/app/services/l2_join_numbers.py` (`is_as_read`) \
+  nil or unknown allocation is instead released directly. A row is settled either way only
+  while no write was made on it since the pass read it (WIRE-CLAIM-12): a save that has written
+  it since read a newer fork, and the row is then the only record that the link is wanted. \
+  Enforced in: `services/execution/app/services/wiring_retry_service.py` (`_reattempt_rows`, `_reattempt_l2_rows`, `_settle_unwanted_join`, `_reattempt_l3_rows`); `services/execution/app/services/wiring_claim.py` (`settle_guard`) \
   Pinned by: `services/execution/tests/test_wiring_retry_service.py` (`test_retry_build_intent_gone_parks_and_makes_no_build_call`, `test_retry_mixed_intent_builds_present_pair_and_parks_absent_pair`, `test_parked_stale_build_settles_through_release_on_a_later_pass`); `services/execution/tests/test_wiring_retry_l2.py` (`test_l2_build_intent_gone_parks_and_makes_no_driver_call`, `test_l2_nil_allocation_stale_build_flips_released_and_mints_no_allocation`); `services/execution/tests/test_a_refused_number_stops_only_its_own_joins.py` (`test_a_tick_that_read_an_older_fork_leaves_the_refused_port_a_join`, `test_a_tick_that_read_an_older_fork_leaves_a_newer_save_s_failed_join`, `test_a_tick_leaves_an_unwanted_join_another_pass_holds`); `services/execution/tests/test_wiring_retry_l3.py` (`test_l3_build_intent_gone_parks_and_makes_no_driver_call`)
 - **WIRE-RETRY-7.** When that read fails, no build-direction row of that reservation is
   driven or changed in that pass and each reads back `still_failed`; release rows still
@@ -3495,6 +3495,29 @@ transitions are WIRE-CLAIM-1 to WIRE-CLAIM-3.
   L3 has no such rule (section 13). \
   Enforced in: `services/execution/app/services/l1_assignment_service.py` (`hold_l1_build`, `park_stale_l1_build`); `services/execution/app/services/nats_consumer.py` (`_apply_wiring_pairs`, `_apply_wiring_changed`, `WiringPairHeld`); `services/execution/app/services/wiring_claim.py` (`ParkHolds`) \
   Pinned by: `services/execution/tests/test_l1_pass_beside_other_rows.py` (`test_a_wanted_pair_a_retry_is_connecting_is_left_to_it`, `test_a_pair_a_retry_drives_the_other_way_defers_the_version`, `test_a_pair_the_pass_connects_is_held_from_the_retry_channels`, `test_a_hold_is_cleared_when_the_pass_ends_inside_the_connect`); `services/execution/tests/test_wiring_retry_claim_race_live_pg.py` (`test_a_wanted_pair_is_connected_once_by_the_reconcile_or_a_retry`, `test_a_pair_a_retry_drives_the_other_way_is_put_right_by_the_redelivery`)
+- **WIRE-CLAIM-12.** A retry pass writes no judgment on a row that was written since the pass
+  read the row (#2577). Every row of the three ledgers has a `revision`, a count that every
+  `UPDATE` of the service raises by one, an ORM flush and a statement alike (the column's
+  `onupdate`), so no writer names it and none can leave it out. The pass reads its rows first
+  and the fork after them; a save made in between read a newer fork, and the failure it wrote
+  is then the only record that the link is wanted. The status, the attempts, and the reason
+  cannot tell: a build that failed, was dropped, and was put back can hold the very values it
+  had. So each settle that rests on what the pass read since goes through one function,
+  `settle_guard`, which is `write_guard` (WIRE-CLAIM-8) with one condition more, in the same
+  statement: the row has the revision the pass loaded. These settles are the park of a build
+  whose key the fork no longer has, on every layer (WIRE-RETRY-6), the release of an L2 join
+  with no number and of an L3 pin with no route, the record of a refused VLAN number
+  (WIRE-VLAN-3), and the supersession releases of L1 and L2 (WIRE-LEDGER-16). A row written
+  since is left as it is, one line is logged with the action `wiring_row_written_since_read`,
+  and it is neither `lost` nor of the wrong direction: it reads back by its status, and a later
+  pass judges it with what it reads then. A claim that was taken and given back, and one that
+  was refused, raise the number too, which costs such a row one pass. \
+  In both orders of the two writes the save's stands: a settle that came first is written over
+  by the save's failure (WIRE-LEDGER-6). Execution migration 0037 adds the column with 0 on
+  every row; no answer of the service shows it, and the token of a settle by hand leaves it out
+  (WIRE-RETRY-28), since a claim raises it and changes nothing the admin checked. \
+  Enforced in: `services/execution/app/services/wiring_claim.py` (`settle_guard`, `write_guard`); `services/execution/app/models/row_revision.py` (`RowRevision`); `services/execution/app/services/wiring_retry_service.py` (`_reattempt_rows`, `_reattempt_l2_rows`, `_settle_unwanted_join`, `_reattempt_l3_rows`); `services/execution/app/services/l2_join_numbers.py` (`record_refused_join`); `services/execution/migrations/versions/0037_wiring_rows_count_their_writes.py` (`upgrade`) \
+  Pinned by: `services/execution/tests/test_a_row_written_since_a_retry_read_it.py` (`test_a_build_a_newer_save_still_wants_stays_a_build`, `test_a_build_no_newer_save_wrote_is_settled`, `test_a_pin_with_no_routes_a_newer_save_wrote_is_not_released`, `test_a_settle_is_refused_after_any_write`, `test_a_row_another_pass_holds_is_lost_as_before`, `test_no_answer_of_the_service_shows_the_revision`); `services/execution/tests/test_a_row_written_since_a_retry_read_it_live_pg.py` (`test_a_build_a_newer_save_still_wants_stays_a_build`, `test_the_save_s_failure_stands_in_both_orders`, `test_the_migration_adds_the_number_to_rows_that_are_there`); `services/execution/tests/test_a_refused_number_stops_only_its_own_joins.py` (`test_a_tick_that_read_an_older_fork_leaves_the_refused_port_a_join`)
 
 **Out of scope.** The L2 `create_vlan` pre-pass of a retry runs before any row claim (see
 section 13).
@@ -4290,6 +4313,15 @@ for a write on a membership row that asks nobody. No integration test holds a re
 running stack open for a save; the live suite runs the same functions on the same locks. No
 load test applies, since no request or driver call is added, and no browser test, since the
 Wiring tab renders rows and a version it already knows.
+
+A row written since a retry read it (WIRE-CLAIM-12) has the unit suite
+`test_a_row_written_since_a_retry_read_it.py` and the live-Postgres suite
+`test_a_row_written_since_a_retry_read_it_live_pg.py`, on the stage of
+`services/execution/tests/_older_fork_stage.py`: for each layer a retry whose read of the fork
+is followed by newer saves, through the real handler and the real retry, and on PostgreSQL the
+settle and the save's failure in both orders and the migration on tables that hold rows. No
+integration, load, or browser test applies: the window is inside one read of the fork, no
+driver call or request is added, and no answer changes.
 
 ## 13. Known limits and gaps
 

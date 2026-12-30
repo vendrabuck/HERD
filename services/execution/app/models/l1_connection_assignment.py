@@ -7,6 +7,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.config import settings
 from app.database import Base
 from app.models.execution_run import PORT_MAX_LENGTH
+from app.models.row_revision import RowRevision
 
 _schema = settings.db_schema or None
 
@@ -90,7 +91,7 @@ _unreleased_l1_reservation = Index(
 )
 
 
-class L1ConnectionAssignment(Base):
+class L1ConnectionAssignment(RowRevision, Base):
     """The applied L1 cross-connect state for one switch port pair.
 
     This table is the connection-addressable applied state (ADR 0007 Decision 4)
