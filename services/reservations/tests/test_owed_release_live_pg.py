@@ -523,6 +523,23 @@ async def test_a_statement_on_the_counter_leaves_the_session_as_it_was(bench, st
     assert await bench.owed() == set()
 
 
+@pytest.mark.parametrize("statement", ["draw", "catch_up"])
+async def test_a_statement_on_the_counter_waits_for_no_second_connection(bench, statement):
+    """Its caller is in a transaction. It has given that connection back by the time the
+    statement takes one, so callers that fill the pool never wait for each other."""
+    engine, in_use = bench._engines["first"].sync_engine, []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def count(conn, cursor, sql, *_):
+        if "status_write_counter" in sql:
+            in_use.append(engine.pool.checkedout())
+
+    async with bench.sessions() as s:
+        await s.execute(text("SELECT 1"))
+        await (status_number.draw(s) if statement == "draw" else status_number.catch_up(s, 9))
+    assert in_use == [1]
+
+
 async def test_a_create_whose_last_number_is_refused_ends_in_one_transaction(bench, monkeypatch):
     """Inventory took its first write and the answer was lost. The process stops between the
     claim that fails the reservation and the commit: the claim is gone with it, so the backstop
