@@ -1,0 +1,1 @@
+- Fixed: Cabling now logs one warning when a canvas write misses its deadline. It gives the fork ID, how many seconds late the write was and whether it was already late at the row lock or only before commit.
