@@ -3318,13 +3318,21 @@ page yet.
   Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`read_answer`); `services/ai-orchestrator/app/services/ai_client.py` (`draft_devices`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_an_answer_that_is_no_list_of_devices_makes_no_plan`, `test_fifty_devices_fit_and_a_reply_cut_at_the_token_limit_is_never_a_shorter_plan`, `test_a_reply_that_is_not_one_whole_list_is_never_a_shorter_plan`, `test_only_a_reply_that_ended_by_itself_is_a_whole_list`, `test_an_odd_row_is_shown_whole_with_inventorys_judgment`, `test_no_text_the_model_wrote_or_read_can_cause_a_write`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_long_explanation_is_cut_and_a_value_of_the_wrong_kind_is_kept`)
 - **AI-PLAN-7.** Each row marks a name or value that does not occur in the person's own text
-  as it is written, and not as a part of a longer word, number, or address (22 is not in
-  `leaf-22`, `leaf-01` not in `leaf-01-old`), one with a space at an end, and one with characters that do not show; it
+  as it is written, one with a space at an end, and one with characters that do not show; it
   names the fields the template fills, the required ones with no value, and the password
-  fields that wait for the person. A refinement keeps the mark of a value the earlier plan
-  had, since that text is gone, and looks for a new value in the remark. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`plan_rows`, `value_marks`, `KnownText`, `occurs_in`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_value_is_in_the_text_only_as_it_is_written`, `test_an_unchanged_value_keeps_its_mark_and_only_a_new_one_is_looked_for_in_the_remark`, `test_spaces_at_the_ends_and_characters_that_do_not_show_are_marked`, `test_a_row_names_what_the_template_fills_what_is_missing_and_what_waits`)
+  fields that wait for the person. \
+  A value occurs only as whole words, in the same case. White space, `; | = < >`, brackets,
+  quotation marks, commas, colons, and apostrophes end a word; `.`, `!`, and `?` do at its
+  end. A comma does not where digits and commas stand alone (`1,000`), nor a colon between
+  two numbers (`10:22`) or where a word has several (`00:11:22`, `fe80::1`), nor an
+  apostrophe between two letters or digits. Every other character joins: 22 is not in
+  `leaf-22` or `eth1/22`, `leaf-01` not in `leaf-01-old`, and neither end is in
+  `10.0.0.1-10.0.0.9`. The one exception is an address before its prefix length
+  (`10.0.0.1/24`). \
+  A refinement marks a value that is in neither the remark nor, by the earlier plan's marks,
+  the text before it. The mark says nothing of the row or the field the person meant. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`plan_rows`, `value_marks`, `KnownText`, `word_ends`, `occurs_in`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_value_is_in_the_text_only_as_it_is_written`, `test_a_refinement_knows_what_either_text_held`, `test_a_value_the_text_held_anywhere_stays_known`, `test_spaces_at_the_ends_and_characters_that_do_not_show_are_marked`, `test_a_row_names_what_the_template_fills_what_is_missing_and_what_waits`)
 - **AI-PLAN-8.** Every plan is rehearsed before it is stored, by inventory's own dry run of
   its device import with `create_only=true` (INV-BULK-31), carrying a fixed stand-in for each
   password nobody has typed; only the function that builds that body knows the stand-in. A
