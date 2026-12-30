@@ -675,8 +675,9 @@ async def test_l2_success_flip_clears_the_claim(db):
 
 async def test_l2_release_clears_the_claim(db):
     va = await _seed_alloc()
-    row_id = await _seed_l2_failed(va, intended="RELEASED", claimed_until=_future())
-    await release_l2_membership(db, RES_ID, SWITCH_ID, "0/0/1")
+    stamp = _future()
+    row_id = await _seed_l2_failed(va, intended="RELEASED", claimed_until=stamp)
+    await release_l2_membership(db, RES_ID, SWITCH_ID, "0/0/1", own_claim=stamp)
     assert await _claimed_until(L2PortAssignment, row_id) is None
 
 

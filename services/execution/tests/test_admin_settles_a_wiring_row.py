@@ -266,11 +266,12 @@ async def test_a_row_that_changed_since_it_was_read_is_refused(stage, layer, fie
 
 @pytest.mark.parametrize("layer", LAYERS)
 async def test_the_token_covers_every_column_but_the_ones_no_check_depends_on(stage, layer):
-    """A column added to a ledger must be put in the token or named here."""
+    """A column added to a ledger must be put in the token or named here. The revision moves
+    with a claim that changed nothing the admin checked."""
     await stage.end()
     covered = {*wiring_settle._SHARED_FACTS, *wiring_settle._LAYER_FACTS[layer]}
     columns = {c.key for c in SETTLE_MODELS[layer].__table__.c}
-    assert columns - covered == {"created_at", "released_at", "claimed_until"}
+    assert columns - covered == {"created_at", "released_at", "claimed_until", "revision"}
     token = await stage.token(await stage.layer_row(layer))
     assert len(token) == 64 and int(token, 16)
 

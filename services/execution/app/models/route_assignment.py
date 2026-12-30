@@ -6,6 +6,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.config import settings
 from app.database import Base
+from app.models.row_revision import RowRevision
 
 _schema = settings.db_schema or None
 
@@ -46,7 +47,7 @@ _unreleased_route_reservation = Index(
 )
 
 
-class RouteAssignment(Base):
+class RouteAssignment(RowRevision, Base):
     """The provisioned route set for one L3 switch in one reservation.
 
     `routes` stores the exact list of {destination, next_hop, interface} dicts
