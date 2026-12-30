@@ -203,7 +203,7 @@ export function writeEnds(
     if (hasWords(node)) return true;
     if (ts.isCallExpression(node)) {
       const target = functionOf(node.expression);
-      if (target?.body && pathOf(target) !== OWNER && words(target.body, seen)) return true;
+      if (target?.body && words(target.body, seen)) return true;
     }
     return ts.forEachChild(node, (child) => words(child, seen) || undefined) ?? false;
   };
@@ -266,7 +266,6 @@ export function writeEnds(
     if (words(body) && !judges(body, error)) report(node, what, "one sentence for every cause");
   };
   const judgeCallback = (node: ts.Node, callback: ts.Expression, what: string) => {
-    if (isJudge(callback)) return;
     const target = functionOf(callback);
     // A handler handed in from elsewhere is judged where it is written.
     if (target?.body) judgeHandler(node, target.body, symbolsIn(target.parameters[0]?.name), what);

@@ -124,7 +124,7 @@ describe("every write's end is said for what it is", () => {
 
 /** What each snippet is written into: the real types, the real owner, and one send of each kind. */
 const PRELUDE = `
-import { useState, type ReactNode } from "react";
+import { useCallback, useState, type ReactNode } from "react";
 import toast from "react-hot-toast";
 import axios from "axios";
 import { useMutation } from "@tanstack/react-query";
@@ -137,7 +137,7 @@ const send = async (body: string) => (await apiClient.post<{ id: string }>("/thi
 const read = async () => (await apiClient.get<string[]>("/things")).data;
 const useSend = () => useMutation({ mutationFn: send });
 declare function show(value: unknown): null;
-void [useState, axios, read, REFUSES_WITH_4XX_ONLY, REFUSES_WITH_4XX_OR_503, writeFailureText, toastWriteFailure, FAILED, LOST, errorDetail, toast];
+void [useCallback, useState, axios, read, REFUSES_WITH_4XX_ONLY, REFUSES_WITH_4XX_OR_503, writeFailureText, toastWriteFailure, FAILED, LOST, errorDetail, toast];
 export type Node = ReactNode;
 `;
 const WORDED = "one sentence for every cause";
@@ -151,6 +151,7 @@ const REPORTED: [string, string, WriteEnd["problem"][]][] = [
   ["onError of one mutate", "export function C() { const m = useSend(); return () => m.mutate('a', { onError: () => { toast.error('Not stored, try again'); } }); }", [WORDED]],
   ["a handler with a name", "const say = (err: unknown) => { toast.error(errorDetail(err, FAILED)); }; export const useX = () => useMutation({ mutationFn: send, onError: say });", [WORDED]],
   ["a helper that words it, two calls down", "const text = (err: unknown) => errorDetail(err, FAILED); const say = (err: unknown) => toast.error(text(err)); export async function f() { try { await send('a'); } catch (err) { say(err); } }", [WORDED]],
+  ["a handler kept in useCallback", "export function C() { const fail = useCallback(() => { toast.error(FAILED); }, []); return () => send('a').catch(fail); }", [WORDED]],
   ["a .catch on the promise", "export const f = () => send('a').catch(() => toast.error(FAILED));", [WORDED]],
   ["the second callback of a .then", "export const f = () => send('a').then(show, () => toast.error(FAILED));", [WORDED]],
   ["a text kept in state", "export function C() { const [text, setText] = useState(''); const m = useSend(); show(text); return async () => { try { await m.mutateAsync('a'); } catch { setText(FAILED); } }; }", [WORDED]],
