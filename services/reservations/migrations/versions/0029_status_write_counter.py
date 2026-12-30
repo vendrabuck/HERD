@@ -7,8 +7,8 @@ Old code beside new code: a process that predates this revision numbers no write
 inventory judges only numbered ones. Stop it before a new one starts.
 
 Downgrade drops the table. Inventory keeps the numbers it was told, so a later upgrade
-starts below them; the first write inventory leaves out for that moves the counter past
-them.
+starts below them; a write inventory leaves out for that moves the counter up to the number
+it met, and is made again.
 
 Revision ID: 0029
 Revises: 0028

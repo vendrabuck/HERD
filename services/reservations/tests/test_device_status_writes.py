@@ -676,9 +676,8 @@ async def test_catching_up_never_moves_the_counter_back():
     async with Session() as s:
         assert await status_number.draw(s) == 1
         await s.commit()
-        assert await status_number.catch_up(s, 9) is True
-        assert await status_number.catch_up(s, 9) is False
-        assert await status_number.catch_up(s, 3) is False
+        for number in (9, 9, 3):
+            await status_number.catch_up(s, number)
         assert await status_number.draw(s) == 10
 
 

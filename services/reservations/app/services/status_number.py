@@ -30,15 +30,18 @@ async def draw(db: AsyncSession) -> int:
     return drawn.scalar_one()
 
 
-async def catch_up(db: AsyncSession, number: int) -> bool:
-    """Move the counter up to `number`, one inventory has applied, and commit. True when it
-    was behind: no write here had that number, so this database is older than inventory's (it
-    was restored, or made anew), and the write that was left out has to be made again."""
-    moved = await db.execute(
+async def catch_up(db: AsyncSession, number: int) -> None:
+    """Move the counter up to `number`, one inventory has applied, and commit, so that the
+    write it left out for that is made again with a higher one. The counter is behind when this
+    database is older than inventory's: it was restored, or made anew.
+
+    This answers nothing, and the caller makes the write again whether the counter moved or
+    not. A number at or below the counter need not have been drawn here: other writes may have
+    moved the counter past an old one of inventory's while this one was on its way."""
+    await db.execute(
         update(StatusWriteCounter)
         .where(StatusWriteCounter.last_number < number)
         .values(last_number=number)
         .execution_options(synchronize_session=False)
     )
     await db.commit()
-    return moved.rowcount == 1

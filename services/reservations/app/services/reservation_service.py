@@ -3139,6 +3139,9 @@ async def write_device_statuses(db: AsyncSession, device_ids: list[uuid.UUID]) -
     been answered, no write made before it can undo that, however late it is applied, and no
     lock and no connection is held while inventory answers.
 
+    A write inventory has left out for a higher number is always to be made again: that
+    number may be an old one, from before this database was restored (`status_number.catch_up`).
+
     `db` must have nothing uncommitted: this commits it. Raises `DeviceStatusWriteFailed`
     when a write is to be made again, and whatever the database raises.
     """
@@ -3154,17 +3157,13 @@ async def write_device_statuses(db: AsyncSession, device_ids: list[uuid.UUID]) -
     if free:
         writes.append(_update_device_statuses(free, "AVAILABLE", number))
     ended = await asyncio.gather(*writes, return_exceptions=True)
-    unconfirmed = None
-    for failure in (e for e in ended if isinstance(e, BaseException)):
-        if isinstance(failure, StatusWriteUnconfirmed):
-            unconfirmed = failure
-        elif not isinstance(failure, StatusWriteOutrun):
-            raise failure
-        # A higher number handed out here was drawn after this one, so what it wrote is newer.
-        elif await status_number.catch_up(db, failure.newer):
-            raise failure
-    if unconfirmed is not None:
-        raise unconfirmed
+    failed = [e for e in ended if isinstance(e, BaseException)]
+    for failure in failed:
+        if isinstance(failure, StatusWriteOutrun):
+            await status_number.catch_up(db, failure.newer)
+    if failed:
+        # Unconfirmed last: it is the one that says the statuses are written.
+        raise min(failed, key=lambda e: isinstance(e, StatusWriteUnconfirmed))
     return held
 
 

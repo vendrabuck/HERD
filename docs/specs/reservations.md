@@ -1151,7 +1151,7 @@ within one tick as a rule (RES-HOLD-13 has the bound, section 13 the limits).
     admin set as it is (RES-HOLD-13); and when inventory has
     no such device or says that it is not exclusive (RES-HOLD-5, RES-HOLD-6).
   - Kept, whatever else happens: no answer, an error answer, a 200 that does not name the
-    write's number, or a failure of the database.
+    write's number or that names a higher one, or a failure of the database.
   - A device owed again by the same reservation is a new debt in the same row, which a
     release that read the earlier one does not settle. The debts of one reservation are
     written, and locked when they are settled, in the order of their device ids, so the two
@@ -1187,8 +1187,8 @@ within one tick as a rule (RES-HOLD-13 has the bound, section 13 the limits).
     devices at once; every 1,400 more add a tick.
   - A debt ends unsettled after 1,440 of these tries that inventory answered with an error:
     a day at the default interval with one reservations process, half a day with two, since
-    each sweeps. A 200 that does not name the write's number counts as one. It is deleted and
-    logged at ERROR as
+    each sweeps. A 200 that does not name the write's number, or that names a higher one,
+    counts as one. It is deleted and logged at ERROR as
     `owed_release_given_up` with `reservation_id` and `device_id`, and with `device_name`
     when a reservation has one stored (RES-CREATE-24): the one of the newest such row,
     whichever reservation's, read by the statement that counts the try. Without one the
@@ -1218,11 +1218,15 @@ within one tick as a rule (RES-HOLD-13 has the bound, section 13 the limits).
     inventory applies that one. No clock is compared.
   - The lock lasts for one read of the holders. No lock and no connection is held while
     inventory answers.
-  - An answer that names a higher number of this service's own (`newer_number`) is success: a
-    later write came first. One above every number handed out here says that this database is
-    older than inventory's (restored from a backup, or made anew): the counter moves up to it,
-    and the write counts as failed and is made again, by the next of a create's three
-    attempts or by the sweep.
+  - An answer that names a higher number (`newer_number`) says that inventory left a device
+    out. The write counts as failed and is made again with a number of its own: a hold's by
+    the next of its three attempts, a release by the sweep, since it stays owed. As a rule a
+    later write of this service came first, and the repeated one changes nothing.
+  - The higher number can also be an old one, when this database is older than inventory's
+    (restored from a backup, or made anew by a downgrade and an upgrade). Nothing in the
+    number says which: other writes may have moved the counter past the old one by the time
+    the answer comes. So no write that was left out counts as made. When the number is above
+    the counter, the counter moves up to it first, so the repeated write is above it.
   - A 200 that does not name the write's number is from an inventory that does not judge it,
     as one of an earlier release is, or cannot be read. The statuses are written, but a write
     that is late can still land. A create, an activation, or an edit goes on; a release stays
@@ -1232,7 +1236,7 @@ within one tick as a rule (RES-HOLD-13 has the bound, section 13 the limits).
     logs `hold_leaves_admin_status` at WARNING with the device ids. The reservation keeps the
     device. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`write_device_statuses`, `reserve_devices`, `_update_device_statuses`, `_check_status_answer`, `StatusWriteOutrun`, `StatusWriteUnconfirmed`); `services/reservations/app/services/status_number.py` (`draw`, `catch_up`); `services/reservations/app/models/status_write_counter.py` (`StatusWriteCounter`); `services/reservations/migrations/versions/0029_status_write_counter.py` (`upgrade`) \
-  Pinned by: `services/reservations/tests/test_device_status_writes.py` (`test_a_second_actor_between_two_steps_of_a_write`, `test_a_write_applied_after_a_newer_one_changes_nothing`, `test_a_status_write_whose_answer_is_lost_or_wrong`, `test_a_release_is_settled_only_by_an_answer_that_names_its_number`, `test_a_scheduled_start_keeps_the_status_an_admin_has_set_and_so_does_its_end`, `test_an_earlier_inventory_takes_the_writes_and_releases_stay_owed_until_it_is_new`, `test_each_write_has_a_higher_number_and_a_retry_one_of_its_own`, `test_a_counter_behind_inventorys_numbers_moves_past_them`, `test_catching_up_never_moves_the_counter_back`); `services/reservations/tests/test_owed_release_live_pg.py` (`test_a_hold_stands_over_a_release_that_was_sent_before_it`, `test_a_release_stands_over_a_hold_that_was_sent_before_it`, `test_a_writer_waits_until_another_has_read_the_holders_and_for_nothing_else`, `test_numbers_drawn_at_once_are_all_different_and_follow_the_commits`, `test_random_runs_end_with_reserved_exactly_where_a_reservation_holds`); `services/reservations/tests/test_status_write_counter_migration.py` (`test_upgrade_adds_an_empty_table_and_downgrade_drops_it`, `test_offline_sql_on_postgres_is_one_create_and_one_drop`)
+  Pinned by: `services/reservations/tests/test_device_status_writes.py` (`test_a_second_actor_between_two_steps_of_a_write`, `test_a_write_applied_after_a_newer_one_changes_nothing`, `test_a_status_write_whose_answer_is_lost_or_wrong`, `test_a_release_is_settled_only_by_an_answer_that_names_its_number`, `test_a_scheduled_start_keeps_the_status_an_admin_has_set_and_so_does_its_end`, `test_an_earlier_inventory_takes_the_writes_and_releases_stay_owed_until_it_is_new`, `test_each_write_has_a_higher_number_and_a_retry_one_of_its_own`, `test_a_counter_behind_inventorys_numbers_moves_past_them`, `test_catching_up_never_moves_the_counter_back`); `services/reservations/tests/test_owed_release_live_pg.py` (`test_a_hold_stands_over_a_release_that_was_sent_before_it`, `test_a_release_stands_over_a_hold_that_was_sent_before_it`, `test_a_writer_waits_until_another_has_read_the_holders_and_for_nothing_else`, `test_numbers_drawn_at_once_are_all_different_and_follow_the_commits`, `test_releases_beside_a_counter_that_is_behind_are_all_made`, `test_random_runs_end_with_reserved_exactly_where_a_reservation_holds`); `services/reservations/tests/test_status_write_counter_migration.py` (`test_upgrade_adds_an_empty_table_and_downgrade_drops_it`, `test_offline_sql_on_postgres_is_one_create_and_one_drop`)
 - **RES-HOLD-15.** Every tick asks inventory for the status of every device that a reservation
   in `PENDING_PROVISION` or `ACTIVE` has, 500 a call (`POST /internal/devices/batch`), and
   stores each exclusive one shown `AVAILABLE` as owed (RES-HOLD-12), so that the same step

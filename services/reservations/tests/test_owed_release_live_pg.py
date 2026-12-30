@@ -25,6 +25,7 @@ holds strangers' reservations first (issue #2245), compared after.
 
 import asyncio
 import contextlib
+import itertools
 import json
 import random
 import uuid
@@ -285,7 +286,8 @@ HOLDS = pytest.mark.parametrize("hold", [_a_create, _an_edit, _a_scheduled_start
 @pytest.mark.parametrize("late", [True, False])
 async def test_a_hold_stands_over_a_release_that_was_sent_before_it(bench, hold, late):
     """The release looked for holders and found none. It arrives after the hold's write or
-    before it, and the hold waits for it in neither case."""
+    before it, and the hold waits for it in neither case. One that was overtaken stays owed, and
+    the next tick finds the holder."""
     device = bench.device()
     await bench.owe(uuid.uuid4(), device)
     write = bench.hold_back("AVAILABLE")
@@ -298,12 +300,52 @@ async def test_a_hold_stands_over_a_release_that_was_sent_before_it(bench, hold,
         assert bench.inv.status(device) == "RESERVED"
         write.go.set()
         await _done(release)
+        assert (bench.inv.status(device), len(await bench.owed())) == ("RESERVED", 1)
+        await sweep()
     else:
         write.go.set()
         await _done(release)
         await _done(bench.start("second", take))
     assert device in await bench.held()
     assert (bench.inv.status(device), await bench.owed()) == ("RESERVED", set())
+
+
+@pytest.mark.parametrize(
+    "numbers",
+    [
+        # The first answer moves the counter past the number the second write meets.
+        pytest.param([4000] * 2, id="above-every-number-drawn"),
+        # The other writes have moved the counter past it before the first answer.
+        pytest.param([6] * 10, id="below-a-number-drawn-meanwhile"),
+    ],
+)
+async def test_releases_beside_a_counter_that_is_behind_are_all_made(bench, numbers):
+    """This database is older than inventory's, and every number is drawn before a write is
+    answered. A number inventory names tells an old write from a newer one of this database in
+    neither case, so no release it left out is settled."""
+    devices = [bench.device() for _ in numbers]
+    rids = [await bench.insert(ACTIVE, d) for d in devices]
+    bench.inv.newest = dict(zip(devices, numbers, strict=True))
+    all_drawn, sent = asyncio.Event(), []
+
+    async def wait_for_all():
+        sent.append(1)
+        if len(sent) == len(devices):
+            all_drawn.set()
+        await all_drawn.wait()
+
+    bench.inv.on_call = wait_for_all
+    cancels = [
+        bench.start(actor, lambda rid=rid: bench.cancel(rid))
+        for rid, actor in zip(rids, itertools.cycle(("first", "second")))
+    ]
+    for cancel in cancels:
+        await _done(cancel)
+    released = {d for d in devices if bench.inv.status(d) == "AVAILABLE"}
+    assert {device for _, device in await bench.owed()} == set(devices) - released
+    await sweep()
+    assert {bench.inv.status(d) for d in devices} == {"AVAILABLE"}
+    assert await bench.owed() == set()
 
 
 @HOLDS
@@ -361,8 +403,10 @@ async def test_a_writer_waits_until_another_has_read_the_holders_and_for_nothing
     done, _ = await asyncio.wait({first, second}, timeout=LIMIT, return_when="FIRST_COMPLETED")
     assert len(done) == 1
     write.go.set()
-    await _done(first)
-    await _done(second)
+    await asyncio.wait({first, second}, timeout=LIMIT)
+    # The first may have been overtaken; the second has the higher number, so it stands.
+    assert first.exception() is None or isinstance(first.exception(), svc.StatusWriteOutrun)
+    assert second.result() == set()
 
 
 async def _write(bench, device):
@@ -400,6 +444,8 @@ async def test_a_booking_waits_for_nothing_while_inventory_takes_a_release(bench
     assert (booked.status, release.done()) == (ACTIVE, False)
     write.go.set()
     await _done(release)
+    assert bench.inv.status(device) == "RESERVED"
+    await sweep()
     assert (bench.inv.status(device), await bench.owed()) == ("RESERVED", set())
 
 
