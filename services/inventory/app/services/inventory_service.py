@@ -23,6 +23,11 @@ logger = logging.getLogger(__name__)
 DEVICE_CONSTRAINT_DETAIL = "Device violates a database constraint"
 
 
+def device_name_taken_detail(name: str) -> str:
+    """The one sentence for a device name another device has."""
+    return f"Device with name '{name}' already exists"
+
+
 def _device_write_refused(exc: IntegrityError, name: str) -> HTTPException:
     """The answer to an integrity error on a device create or update (INV-DEV-11),
     classified by its SQLSTATE alone (``db_refusal.sqlstate_of``), never its text.
@@ -36,7 +41,7 @@ def _device_write_refused(exc: IntegrityError, name: str) -> HTTPException:
     """
     sqlstate = sqlstate_of(exc)
     if sqlstate == UNIQUE_VIOLATION:
-        return HTTPException(status_code=409, detail=f"Device with name '{name}' already exists")
+        return HTTPException(status_code=409, detail=device_name_taken_detail(name))
     logger.warning("device write refused by the database: sqlstate=%s", sqlstate or "none")
     return HTTPException(status_code=409, detail=DEVICE_CONSTRAINT_DETAIL)
 
@@ -513,7 +518,7 @@ async def create_dynamic_instance_device(
             existing = await _holder_of_request_id(db, request_id)
             if existing is not None:
                 return existing
-            raise HTTPException(status_code=409, detail=f"Device with name '{name}' already exists")
+            raise HTTPException(status_code=409, detail=device_name_taken_detail(name))
     else:
         # Read once, before the loop: a refused insert rolls back, which expires the
         # template row. The prefix is named in the exhaustion detail only; each tried

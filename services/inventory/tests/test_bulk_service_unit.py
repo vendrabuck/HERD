@@ -15,9 +15,11 @@ import weakref
 
 import pytest
 from app.database import Base
+from app.models.device import Device
 from app.models.driver_package import DriverPackage
 from app.models.template import DeviceTemplate
 from app.services.bulk_service import (
+    CREATE_ONLY_NAME_DIFFERS_REASON,
     EXCLUSIVE_NOT_A_BOOLEAN_REASON,
     JSON_CELL_NOT_JSON_REASON,
     NAME_NOT_A_STRING_REASON,
@@ -27,8 +29,10 @@ from app.services.bulk_service import (
     _coerce_bool,
     _coerce_int,
     _coerce_json_cell,
+    _create_only_refusal,
     _decode_json_cells,
     _DecodedCell,
+    _name_refusal,
     _parse_csv,
     _parse_json,
     _row_shape_reason,
@@ -40,6 +44,7 @@ from app.services.bulk_service import (
 )
 from fastapi import HTTPException
 from pydantic import ValidationError
+from sqlalchemy import update
 from sqlalchemy.exc import (
     DBAPIError,
     IntegrityError,
@@ -334,6 +339,76 @@ async def test_import_devices_missing_template_name_rejected(db_setup):
     assert row.action == "reject"
     assert row.identity == "Dev1"
     assert "template_name" in row.reason
+
+
+# --- the create-only mode (issue #2591) -------------------------------------
+
+_DIFFERS = (
+    "no device is named 'X ', but one is named 'X', and the names differ only by a space "
+    "at the start or end; "
+)
+# As long as a name may be, with the character the sentence quotes it in.
+_LONG_NAME = "it's " + "L" * 250
+
+
+async def _seed_devices(db, *names: str) -> None:
+    template = await _seed_template(db, "Tpl")
+    db.add_all(Device(name=n, template_id=template.id, topology_type="PHYSICAL") for n in names)
+    await db.commit()
+
+
+@pytest.mark.parametrize(
+    "name, taken",
+    [
+        ("X", True),
+        ("  ", True),
+        (_LONG_NAME, True),
+        ("instance", True),
+        ("x", False),
+        ("X ", False),
+        ("N", False),
+    ],
+)
+async def test_create_only_refuses_exactly_a_stored_name(db_setup, name, taken):
+    """Whatever the stored device is: one that a reservation's dynamic request created too."""
+    async with TestSessionLocal() as db:
+        await _seed_devices(db, "X", "  ", _LONG_NAME, "instance")
+        await db.execute(
+            update(Device)
+            .where(Device.name == "instance")
+            .values(topology_type="CLOUD", status="RESERVED", request_id=uuid.uuid4())
+        )
+        await db.commit()
+        reason = await _create_only_refusal(db, name)
+    assert reason == (f"Device with name '{name}' already exists" if taken else None)
+
+
+async def test_the_sentence_for_an_outer_space_is_the_callers(db_setup):
+    async with TestSessionLocal() as db:
+        await _seed_devices(db, "X")
+        today = await _name_refusal(db, Device, "device", "X ")
+        mode = await _name_refusal(db, Device, "device", "X ", CREATE_ONLY_NAME_DIFFERS_REASON)
+    assert today == (_DIFFERS + "correct the name to update 'X', or give a new device another name")
+    assert mode == _DIFFERS + "give a new device another name"
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize(
+    "mode, stored_row, repeated_row",
+    [({}, "update", "update"), ({"create_only": True}, "reject", "reject")],
+    ids=["no-mode", "create-only"],
+)
+async def test_create_only_is_asked_for_and_never_the_default(
+    db_setup, mode, stored_row, repeated_row, dry_run
+):
+    rows = [{"name": n, "template_name": "Tpl", "topology_type": "CLOUD"} for n in ("X", "N", "N")]
+    async with TestSessionLocal() as db:
+        await _seed_devices(db, "X")
+        report = await import_devices(
+            db, _json_bytes(rows), "json", dry_run, uuid.uuid4(), "admin", **mode
+        )
+    assert [r.action for r in report.rows] == [stored_row, "create", repeated_row]
+    assert (report.created, report.updated, report.dry_run) == (1, 0 if mode else 2, dry_run)
 
 
 # --- import_templates branches (DB-backed) ----------------------------------
