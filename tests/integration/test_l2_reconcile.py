@@ -50,6 +50,9 @@ reservation.wiring_changed, split from the per-fabric VLAN-number allocation:
 - A pending join beside an ACTIVE row (WIRE-L2-8): a pending join of a joined port, on
   another allocation, is written in the database; the retry settles it without driving
   its add, removes the port from its number, and that allocation is released.
+- A pending join whose allocation does not reach its switch any more (WIRE-RETRY-32), with one
+  reservation on two cabled switches: the cable is removed while one switch refuses the
+  joins, and the retry joins its ports on an allocation of the switch's own component.
 
 Requires a running stack with NATS reachable from the host; without either it skips or
 errors at connect time, which is expected. Live-gated at review.
@@ -1177,6 +1180,104 @@ async def test_l2_pending_join_beside_an_active_row_is_settled_by_the_retry(
         live = [r for r in await _l2_rows(admin_client, rid, "1") if r["status"] != "RELEASED"]
         assert [(r["id"], r["status"]) for r in live] == [(joined["id"], "ACTIVE")], live
         assert len(of_the_second(await _runs(admin_client, rid, "remove_from_vlan"))) == 1
+
+
+# Two pairs on two switches, a cable removed, and two retry polls: past the suite's 30 s
+# default.
+@pytest.mark.timeout(240)
+async def test_l2_pending_join_moves_to_the_allocation_that_reaches_its_switch(
+    base_url, admin_token, admin_client, fresh_devices, l2_switch_template
+):
+    """One reservation, DUTs 1 and 3 on switch A and DUTs 2 and 4 on switch B, a cable between
+    A and B, so one allocation (WIRE-RETRY-32). A refuses the joins, so ports 1 and 3 are
+    pending on it. The cable is removed, and the allocation is written to list B alone, as the
+    unit tests stage it. With the knob cleared the retry joins A's ports on an allocation of
+    A's own component, on the rows they had, and settles the rows that owe the removal from
+    the first one. B's ports stay where they are."""
+    nats_err = await probe_nats()
+    if nats_err:
+        pytest.skip(nats_err)
+    d1, d2, d3, d4 = await fresh_devices(4)
+    sw_a = await _create_switch(
+        admin_client,
+        l2_switch_template["id"],
+        {"model": "test", "mock_fail_actions": "add_to_vlan"},
+    )
+    sw_b = await _create_switch(admin_client, l2_switch_template["id"], {"model": "test"})
+    connections = []
+    rid = None
+    topology_id = None
+    try:
+        for dut, switch, port in (
+            (d1, sw_a, "1"),
+            (d3, sw_a, "3"),
+            (d2, sw_b, "2"),
+            (d4, sw_b, "4"),
+        ):
+            connections.append(await _connect(admin_client, dut["id"], "eth0", switch["id"], port))
+        between = await _connect(admin_client, sw_a["id"], "48", sw_b["id"], "48")
+        connections.append(between)
+        topology_id = await _create_topology(admin_client, {"nodes": [], "edges": []})
+        devices = [d["id"] for d in (d1, d2, d3, d4, sw_a, sw_b)]
+        rid = (await _reserve(admin_client, devices, topology_id))["id"]
+        assert await _poll_active(admin_client, rid), "reservation never activated"
+        saved = await _save_fork(
+            admin_client, rid, _canvas_edges((d1["id"], d3["id"]), (d2["id"], d4["id"]))
+        )
+        assert saved.status_code == 200, saved.text
+        await _poll_applied(admin_client, rid, saved.json()["version_number"])
+
+        pending = {port: (await _l2_rows(admin_client, rid, port))[0] for port in ("1", "3")}
+        (member,) = await _l2_rows(admin_client, rid, "2")
+        first = member["vlan_assignment_id"]
+        assert member["status"] == "ACTIVE", member
+        for row in pending.values():
+            assert (row["status"], row["intended"]) == ("FAILED", "ACTIVE"), row
+            assert row["vlan_assignment_id"] == first, "two allocations in one component"
+
+        listed = f"""'["{sw_b["id"]}"]'"""
+        _written(
+            _psql(
+                f"UPDATE execution.vlan_assignments SET switch_device_ids = {listed}, "
+                f"defined_switch_ids = {listed}, created_switch_ids = {listed} "
+                f"WHERE id = '{first}'"
+            ),
+            "listing switch B alone",
+        )
+        removed = await admin_client.delete(f"/cabling/connections/{between['id']}")
+        assert removed.status_code in (200, 204), removed.text
+        connections.remove(between)
+
+        await _set_refused_actions(admin_client, sw_a["id"], "")
+        for port, row in pending.items():
+            joined = await _poll_retry_l2(
+                admin_client, rid, port, "reconnected", failed_row_id=row["id"]
+            )
+            assert joined is not None and joined["status"] == "ACTIVE", joined
+            # The pass after the one that moved the join settles the removal it left owed.
+            await admin_client.post(f"/reservations/{rid}/wiring/retry")
+            rows = await _poll_l2_rows(
+                admin_client,
+                rid,
+                port,
+                lambda found: sorted(r["status"] for r in found) == ["ACTIVE", "RELEASED"],
+                f"port {port} ACTIVE on one row and its removal settled on another",
+            )
+            (now,) = [r for r in rows if r["status"] == "ACTIVE"]
+            (left,) = [r for r in rows if r["status"] == "RELEASED"]
+            assert now["id"] == row["id"] and now["vlan_assignment_id"] != first, rows
+            assert left["vlan_assignment_id"] == first, rows
+        (still,) = await _l2_rows(admin_client, rid, "2")
+        assert (still["id"], still["status"]) == (member["id"], "ACTIVE"), still
+        assert still["vlan_assignment_id"] == first, still
+    finally:
+        await _end_with_switches_answering(admin_client, [rid] if rid else [], [sw_a, sw_b])
+        if topology_id:
+            await delete_topology_checked(admin_client, topology_id)
+        for conn in connections:
+            await admin_client.delete(f"/cabling/connections/{conn['id']}")
+        await delete_device_checked(admin_client, sw_a["id"])
+        await delete_device_checked(admin_client, sw_b["id"])
 
 
 @contextmanager
