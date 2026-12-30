@@ -13,7 +13,7 @@ import { useTemplates } from "@/api/templates";
 import { useDeviceNames } from "@/hooks/useDeviceNames";
 import { useAIStatus } from "@/api/ai";
 import { useAuthStore } from "@/stores/authStore";
-import { errorDetail, purposeClassifyRefusal } from "@/lib/errors";
+import { purposeClassifyRefusal } from "@/lib/errors";
 import { isAdminRole } from "@/lib/roles";
 import {
   actsOnReservationAs,
@@ -60,6 +60,7 @@ import { LongRunningSection } from "./LongRunningSection";
 import { PurposeCategoryRow } from "./PurposeCategoryRow";
 import type { PendingApply } from "@/types/ai.types";
 import type { DynamicRequestResponse, Reservation } from "@/types/reservation.types";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 
 const STATUS_COLORS: Record<string, string> = {
   ACTIVE: "bg-green-100 text-green-800",
@@ -216,7 +217,11 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
         markClassifyDone(id);
         toast.error(PURPOSE_CLASSIFY_NOT_ELIGIBLE_MESSAGE);
       } else {
-        toast.error(errorDetail(err, "Failed to classify purpose"));
+        toastWriteFailure(
+          err,
+          answerLostText("the purpose may have been classified", "the reservation"),
+          "Failed to classify purpose",
+        );
       }
     }
   };

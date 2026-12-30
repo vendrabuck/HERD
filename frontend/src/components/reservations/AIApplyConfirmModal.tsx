@@ -14,9 +14,8 @@ import { CapturedCommands } from "./CapturedCommands";
 import type { PendingApply } from "@/types/ai.types";
 import { ReadFailure } from "@/components/ui/ReadFailure";
 import { useHeldFailure } from "@/hooks/useHeldFailure";
-import { errorDetail } from "@/lib/errors";
 import { isList, isPlainObject, loadState } from "@/lib/loadState";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 
 /** `loadState`'s predicate for the job: an answer without a status says nothing of it. */
@@ -77,7 +76,11 @@ export function AIApplyConfirmModal({ pendingApply, planText, onClose }: Props) 
       toast.success("Real apply scheduled. Watch the device's apply jobs for the result.");
       onClose();
     } catch (err) {
-      toast.error(errorDetail(err, "Failed to confirm apply"));
+      toastWriteFailure(
+        err,
+        answerLostText("the real apply may have been scheduled", "the device's apply jobs"),
+        "Failed to confirm apply",
+      );
     }
   };
 
@@ -93,7 +96,7 @@ export function AIApplyConfirmModal({ pendingApply, planText, onClose }: Props) 
       toast.success("Dry-run cancelled.");
       onClose();
     } catch (err) {
-      toastRemovalFailure(err, CANCEL_ANSWER_LOST_TEXT, "Failed to cancel dry-run");
+      toastWriteFailure(err, CANCEL_ANSWER_LOST_TEXT, "Failed to cancel dry-run");
     }
   };
 

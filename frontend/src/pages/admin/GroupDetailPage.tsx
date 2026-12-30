@@ -7,9 +7,8 @@ import { useGroup, useCreateGroup, useUpdateGroup, useBulkAddMembers, useBulkRem
 import { useAllUsers } from "@/api/admin";
 import { TransferList } from "@/components/ui/TransferList";
 import type { TransferItem } from "@/components/ui/TransferList";
-import { errorDetail } from "@/lib/errors";
-import { toastRefusedAdd } from "@/lib/refusedAdd";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { toastFailedAdd } from "@/lib/refusedAdd";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
 import { useReadAfterAction } from "@/hooks/useReadAfterAction";
@@ -132,8 +131,11 @@ export function GroupDetailPage() {
         toast.success("User group updated");
       }
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to save group");
-      toast.error(msg);
+      toastWriteFailure(
+        err,
+        answerLostText("the group may have been saved", "the User Groups page"),
+        "Failed to save group",
+      );
     }
   };
 
@@ -144,7 +146,7 @@ export function GroupDetailPage() {
       toast.success(`${result.added} member(s) added${result.skipped ? `, ${result.skipped} skipped` : ""}`);
       return true;
     } catch (err: unknown) {
-      toastRefusedAdd(err, availableItems, "Failed to add members");
+      toastFailedAdd(err, availableItems, answerLostText("the members may have been added"), "Failed to add members");
       return false;
     }
   };
@@ -155,7 +157,7 @@ export function GroupDetailPage() {
       membersRead.succeeded();
       toast.success(`${result.removed} member(s) removed`);
     } catch (err: unknown) {
-      toastRemovalFailure(err, REMOVE_MEMBERS_ANSWER_LOST_TEXT, "Failed to remove members");
+      toastWriteFailure(err, REMOVE_MEMBERS_ANSWER_LOST_TEXT, "Failed to remove members");
     }
   };
 

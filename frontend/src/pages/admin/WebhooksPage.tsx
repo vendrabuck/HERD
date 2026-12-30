@@ -7,10 +7,9 @@ import { WebhookName } from "@/components/admin/WebhookName";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { StatusBadge } from "@/components/ui/StatusBadge";
-import { errorDetail } from "@/lib/errors";
 import { loadState, noEntries } from "@/lib/loadState";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 import { webhookName } from "@/lib/webhooks";
 import type { Webhook } from "@/types/webhook.types";
 
@@ -66,7 +65,11 @@ export function WebhooksPage() {
       listRead.succeeded();
       toast.success(isActive ? "Webhook resumed" : "Webhook paused");
     } catch (err: unknown) {
-      toast.error(errorDetail(err, isActive ? "Failed to resume webhook" : "Failed to pause webhook"));
+      toastWriteFailure(
+        err,
+        answerLostText(`the webhook may have been ${isActive ? "resumed" : "paused"}`),
+        isActive ? "Failed to resume webhook" : "Failed to pause webhook",
+      );
     } finally {
       setChanging((current) => {
         const next = new Set(current);
@@ -89,7 +92,7 @@ export function WebhooksPage() {
       listRead.succeeded();
       toast.success("Webhook deleted");
     } catch (err: unknown) {
-      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete webhook");
+      toastWriteFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete webhook");
     }
     setDeleteTarget(null);
   };

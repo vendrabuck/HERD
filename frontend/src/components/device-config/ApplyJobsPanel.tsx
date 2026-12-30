@@ -15,7 +15,7 @@ import { isAdminRole } from "@/lib/roles";
 import { useAuthStore } from "@/stores/authStore";
 import { loadState, noItems } from "@/lib/loadState";
 import { ownValue } from "@/lib/ownValue";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { toastWriteFailure } from "@/lib/removalOutcome";
 
 /** A cancel with no usable answer (CFG-UI-5): the route may have committed it. */
 const CANCEL_ANSWER_LOST_TEXT =
@@ -71,7 +71,7 @@ export function ApplyJobsPanel({ deviceId }: { deviceId: string }) {
       await cancelJob.mutateAsync(job.id);
       toast.success("Cancelled");
     } catch (err: unknown) {
-      toastRemovalFailure(err, CANCEL_ANSWER_LOST_TEXT, "Cancel failed");
+      toastWriteFailure(err, CANCEL_ANSWER_LOST_TEXT, "Cancel failed");
     }
   };
 

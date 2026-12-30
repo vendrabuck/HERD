@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import toast from "react-hot-toast";
-import { mayHaveBeenCreated } from "@/api/oneTimeSecret";
+import { toastWriteFailure } from "@/lib/removalOutcome";
 import { useCreateSecret } from "@/api/secrets";
 import { Modal } from "@/components/ui/Modal";
 import { OneTimeSecretLeaveGuard } from "@/components/admin/OneTimeSecretLeaveGuard";
@@ -11,7 +11,6 @@ import {
   describedBy,
   useOneLinePasteGuard,
 } from "@/components/admin/secretFieldGuards";
-import { errorDetail } from "@/lib/errors";
 import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
 import {
   DEFAULT_SECRET_TYPE,
@@ -52,7 +51,7 @@ const FIELD_CLASS =
  * reload or a tab close (`OneTimeSecretLeaveGuard`). An answer that lands
  * after the flow unmounted is never reported as a success: a toast that stays
  * until dismissed says the secret was created but this page never confirmed
- * it. A failure that is not a refusal the server wrote (`mayHaveBeenCreated`)
+ * it. A failure that is not a refusal the server wrote (`toastWriteFailure`)
  * says the secret may have been created; a refusal shows the server's text
  * and the form stays as typed.
  */
@@ -129,8 +128,7 @@ function CreateSecretFlow({
       toast.success("Secret created");
       onCreated();
     } catch (err: unknown) {
-      if (mayHaveBeenCreated(err)) toastErrorUntilDismissed(CREATE_ANSWER_LOST_TEXT);
-      else toast.error(errorDetail(err, "Failed to create secret"));
+      toastWriteFailure(err, CREATE_ANSWER_LOST_TEXT, "Failed to create secret");
     }
   };
 

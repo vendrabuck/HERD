@@ -13,7 +13,7 @@ import {
 } from "@/api/ldapSync";
 import { useGroups } from "@/api/groups";
 import { errorDetail } from "@/lib/errors";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState, noItems } from "@/lib/loadState";
@@ -160,7 +160,11 @@ export function LdapSyncPage() {
       }
       closeCreateModal();
     } catch (err: unknown) {
-      toast.error(errorDetail(err, "Failed to create mapping"));
+      toastWriteFailure(
+        err,
+        answerLostText("the mapping may have been created"),
+        "Failed to create mapping",
+      );
     }
   };
 
@@ -176,7 +180,7 @@ export function LdapSyncPage() {
       );
       toast.success("Mapping deleted");
     } catch (err: unknown) {
-      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete mapping");
+      toastWriteFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete mapping");
     }
     setDeleteTarget(null);
   };
@@ -200,7 +204,7 @@ export function LdapSyncPage() {
       } else {
         // Any other 409 (e.g. the auth_method != ldap mode refusal) is a
         // real error, not routine contention.
-        toast.error(detail);
+        toastWriteFailure(err, answerLostText("a sync run may have been started", "the runs"), detail);
       }
     }
   };

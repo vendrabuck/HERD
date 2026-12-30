@@ -26,7 +26,7 @@ import {
   type PortCopyFailure,
 } from "@/lib/deviceCopy";
 import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
-import { errorDetail, loadFailureDetail } from "@/lib/errors";
+import { loadFailureDetail } from "@/lib/errors";
 import { toastErrorUntilDismissed, toastSuccessUntilDismissed } from "@/lib/toastUntilDismissed";
 import { isAdminRole } from "@/lib/roles";
 import { ROW_PRIMARY_CONTROL_CLASS, rowClick } from "@/lib/rowNavigation";
@@ -60,7 +60,11 @@ import { useCheckedFilter } from "@/hooks/useCheckedFilter";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 import { useRestartOnLatePreferences } from "@/hooks/useRestartOnLatePreferences";
 import { applySettled, summarizeBulk } from "@/lib/reservationBulk";
-import { toastBulkOutcome } from "@/lib/removalOutcome";
+import {
+  answerLostText,
+  toastBulkOutcome,
+  toastWriteFailure,
+} from "@/lib/removalOutcome";
 import type { Device, DeviceFilters, DeviceStatus, TopologyType } from "@/types/device.types";
 import type { Port } from "@/types/port.types";
 import type { SectionDefinition } from "@/types/template.types";
@@ -607,7 +611,11 @@ export function InventoryPage() {
         field_data: deviceCopy.fieldData,
       });
     } catch (err) {
-      toast.error(errorDetail(err, "Failed to duplicate device"));
+      toastWriteFailure(
+        err,
+        answerLostText("the copy may have been created"),
+        "Failed to duplicate device",
+      );
       return;
     }
 

@@ -2,6 +2,7 @@ import { useId, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import type { BulkFormat, BulkImportReport } from "@/api/bulk";
 import { importErrorText } from "@/lib/errors";
+import { answerLostText, writeFailureText } from "@/lib/removalOutcome";
 import { useModalDialog } from "@/hooks/useModalDialog";
 
 interface BulkImportExportProps {
@@ -82,9 +83,17 @@ export function BulkImportExport({
       }
     } catch (err) {
       // Issue #1575: a refusal of the file itself (413, 422) names its reason;
-      // every other failure is the fixed sentence. Shown in the dialog, where
+      // every other refusal is the fixed sentence. Shown in the dialog, where
       // the user is fixing the file, not in a toast that fades.
-      setImportError(importErrorText(err, `Failed to import ${resourceLabel}`));
+      const lostText = dryRun
+        ? "No usable answer came back. Nothing was imported: a dry run only checks the file."
+        : answerLostText(`some or all ${resourceLabel} may have been imported`);
+      setImportError(
+        writeFailureText(err, lostText, (refusal) =>
+          importErrorText(refusal, `Failed to import ${resourceLabel}`),
+        ),
+      );
+      if (!dryRun) onImported?.();
     } finally {
       setBusy(false);
     }

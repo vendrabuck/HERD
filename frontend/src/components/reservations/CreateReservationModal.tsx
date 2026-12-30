@@ -16,7 +16,6 @@ import { usePurposeSuggestion } from "@/hooks/usePurposeSuggestion";
 import { Modal } from "@/components/ui/Modal";
 import {
   bookedInWindowText,
-  errorDetail,
   topologyChangedDetail,
   windowConflictDetail,
   type DeviceNameLookup,
@@ -37,6 +36,7 @@ import type { DeviceAvailability, DynamicRequestSpec, Reservation } from "@/type
 import { DynamicInstancesField } from "./DynamicInstancesField";
 import { BusyDeviceList, WindowAvailability } from "./WindowAvailability";
 import type { InvalidRoute } from "@/types/topology.types";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 
 /** A refused device of a window-conflict 409, in the shape the busy list renders. */
 function refusedAsBusy(conflict: WindowConflictDetail): DeviceAvailability[] {
@@ -247,7 +247,11 @@ export function CreateReservationModal({
     // straight to toast.error, which throws inside the Toaster (outside
     // the ErrorBoundary in App.tsx, so it blanked the whole app).
     // errorDetail is the single-sourced guard: only ever a string.
-    toast.error(errorDetail(err, "Failed to create reservation"));
+    toastWriteFailure(
+        err,
+        answerLostText("the reservation may have been created", "the Reservations page"),
+        "Failed to create reservation",
+      );
   };
 
   // The reservation, or null when nothing was sent. The server refuses a booking of a

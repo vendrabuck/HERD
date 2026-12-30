@@ -20,8 +20,7 @@ import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { DeviceInfoPanel } from "@/components/inventory/DeviceInfoPanel";
 import { deviceEditPayload, type DeviceEditFields } from "@/lib/deviceEdit";
 import type { TopologyType, DeviceStatus } from "@/types/device.types";
-import { errorDetail } from "@/lib/errors";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
@@ -121,8 +120,11 @@ export function DevicePage() {
       toast.success("Device updated");
       setEditing(false);
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to update device");
-      toast.error(msg);
+      toastWriteFailure(
+        err,
+        answerLostText("the device may have been updated", "the device's page"),
+        "Failed to update device",
+      );
     }
   };
 
@@ -134,7 +136,7 @@ export function DevicePage() {
       navigate("/inventory");
     } catch (err: unknown) {
       if (deviceCabledCount(err) !== null) setCabledRefusal(deleteDeviceErrorMessage(err));
-      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, deleteDeviceErrorMessage, undefined, {
+      toastWriteFailure(err, DELETE_ANSWER_LOST_TEXT, deleteDeviceErrorMessage, undefined, {
         className: BREAK_ANYWHERE_CLASS,
       });
     }

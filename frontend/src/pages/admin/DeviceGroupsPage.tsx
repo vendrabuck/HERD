@@ -4,7 +4,7 @@ import toast from "react-hot-toast";
 import { usePaginatedDeviceGroups, useDeleteDeviceGroup } from "@/api/deviceGroups";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { toastWriteFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 import { ROW_PRIMARY_CONTROL_CLASS, rowClick } from "@/lib/rowNavigation";
@@ -37,7 +37,7 @@ export function DeviceGroupsPage() {
       listRead.succeeded();
       toast.success("Device group deleted");
     } catch (err: unknown) {
-      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete device group");
+      toastWriteFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete device group");
     }
     setDeleteId(null);
   };

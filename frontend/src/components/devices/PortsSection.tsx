@@ -9,8 +9,8 @@ import { ValuesWithheldBadge } from "@/components/devices/ValuesWithheldBadge";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Modal } from "@/components/ui/Modal";
 import { cableFarEndsByPort } from "@/lib/cableFarEnds";
-import { deletePortErrorText, errorDetail } from "@/lib/errors";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { deletePortErrorText } from "@/lib/errors";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noEntries, type LoadState } from "@/lib/loadState";
@@ -119,8 +119,11 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
       toast.success("Port added");
       resetForm();
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to create port");
-      toast.error(msg);
+      toastWriteFailure(
+        err,
+        answerLostText("the port may have been created"),
+        "Failed to create port",
+      );
     }
   };
 
@@ -156,8 +159,11 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
       toast.success(`${result.length} ports created`);
       resetBulkForm();
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to create ports");
-      toast.error(msg);
+      toastWriteFailure(
+        err,
+        answerLostText("the ports may have been created"),
+        "Failed to create ports",
+      );
     }
   };
 
@@ -168,7 +174,7 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
       listRead.succeeded();
       toast.success("Port deleted");
     } catch (err: unknown) {
-      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, deletePortErrorText);
+      toastWriteFailure(err, DELETE_ANSWER_LOST_TEXT, deletePortErrorText);
     }
     setDeleteTarget(null);
   };

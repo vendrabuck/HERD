@@ -34,6 +34,7 @@ import {
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
 import { UNSAVED_TEMPLATE_TEXT } from "@/lib/unsavedChanges";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 
 const DEFAULT_FIELD: FieldDefinition = {
   key: "",
@@ -332,8 +333,11 @@ export function TemplateEditorPage() {
         }
       }
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to save template");
-      toast.error(msg);
+      toastWriteFailure(
+        err,
+        answerLostText("the template may have been saved", "the Templates page"),
+        "Failed to save template",
+      );
     }
   };
 

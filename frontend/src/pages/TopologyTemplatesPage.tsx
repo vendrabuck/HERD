@@ -14,8 +14,7 @@ import { Modal } from "@/components/ui/Modal";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import toast from "react-hot-toast";
-import { errorDetail } from "@/lib/errors";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 import { ownValue } from "@/lib/ownValue";
@@ -62,7 +61,7 @@ export function TopologyTemplatesPage() {
       await deleteTemplate.mutateAsync(deleteId);
       listRead.succeeded();
     } catch (err: unknown) {
-      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete template");
+      toastWriteFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete template");
     }
     setDeleteId(null);
   };
@@ -247,7 +246,11 @@ function InstantiateTemplateDialog({
       });
       onCreated(topology.id);
     } catch (err: unknown) {
-      toast.error(errorDetail(err, "Instantiate failed"));
+      toastWriteFailure(
+        err,
+        answerLostText("the topology may have been created", "the Topologies page"),
+        "Instantiate failed",
+      );
     }
   };
 
