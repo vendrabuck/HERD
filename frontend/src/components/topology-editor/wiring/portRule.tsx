@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import type { Port } from "@/types/port.types";
-import type { EdgeLayerType } from "@/types/topology.types";
+import type { EdgeLayerType, LayerEdgeData } from "@/types/topology.types";
+import { isAnnotationEdge } from "../edges/groupEdgesForRender";
 import type { LineEnds } from "./useLineGeometry";
 import type { PortSideData } from "./usePortAvailability";
 import type { Side } from "./PortColumn";
@@ -104,7 +105,28 @@ export function takenPorts(lines: PickedLine[], deviceIds: Record<Side, string>)
   );
 }
 
-/** The status of each port of one side. `canvasWired` holds port ids. */
+/** What the rule reads of a line on the canvas. */
+interface CanvasLine {
+  source: string;
+  target: string;
+  data?: LayerEdgeData;
+}
+
+/** The ids of the ports of one canvas node that a line on the canvas uses, whoever is at its other end. */
+export function wiredPortsOf(nodeId: string, lines: readonly CanvasLine[]): ReadonlySet<string> {
+  const wired = new Set<string>();
+  const add = (port: unknown) => {
+    if (typeof port === "string" && port) wired.add(port);
+  };
+  for (const { source, target, data } of lines) {
+    if (!data || isAnnotationEdge(data)) continue;
+    if (source === nodeId) add(data.source_port_id);
+    if (target === nodeId) add(data.target_port_id);
+  }
+  return wired;
+}
+
+/** The status of each port of one side. `canvasWired` holds port ids (`wiredPortsOf`). */
 export function portVisuals(
   side: PortSideData,
   link: LinkKind,
