@@ -29,9 +29,9 @@ export const REFUSES_WITH_4XX_ONLY: WriteOutcomeRule = (err) => {
 /**
  * The shared rule, and the default for every helper here: the route answers its
  * 4xx and its 503 before it changes anything, so either means nothing changed.
- * A 503 counts only when a service wrote it (`wroteDetail`): one from the
- * gateway, or from a proxy before it, promises nothing about a request that may
- * have been passed on.
+ * A 503 counts only when it says why (`wroteDetail`): one from the gateway, or
+ * from a proxy before it, promises nothing about a request that may have been
+ * passed on.
  */
 export const REFUSES_WITH_4XX_OR_503: WriteOutcomeRule = (err) =>
   REFUSES_WITH_4XX_ONLY(err) && !(responseStatus(err) === 503 && wroteDetail(err));

@@ -24,7 +24,11 @@ export const WRITE_LIMIT_MS = 60_000;
  */
 export const SETTINGS_SAVE_LIMIT_MS = 15_000;
 
-/** A write that pushes to a device, or that carries a file. */
+/**
+ * A write that pushes to a device, that carries a file, or that reservations answers after
+ * its requests to inventory and cabling: a create that starts now may honestly take 133 s
+ * (AI-COMMIT-12), and an edit, a cancel, and a release wait on the same services.
+ */
 export const LONG_WRITE_LIMIT_MS = 300_000;
 
 /**

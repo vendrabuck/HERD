@@ -1,13 +1,18 @@
 import { http, HttpResponse } from "msw";
 import axios, { isCancel } from "axios";
+import { renderHook } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { boundWrites, MODEL_LIMIT_MS, SETTINGS_SAVE_LIMIT_MS, WRITE_LIMIT_MS } from "@/api/boundWrites";
+import { boundWrites, LONG_WRITE_LIMIT_MS, MODEL_LIMIT_MS, SETTINGS_SAVE_LIMIT_MS, WRITE_LIMIT_MS } from "@/api/boundWrites";
 import { updateUserProfile } from "@/api/admin";
 import { updateMyProfile } from "@/api/auth";
 import apiClient, { REFRESH_LOCK_NAME } from "@/api/client";
 import { updateNotificationPreferences } from "@/api/notifications";
+import { useCancelReservation, useCreateReservation, useReleaseReservation, useUpdateReservation } from "@/api/reservations";
 import { getPreferences, patchPreferences } from "@/api/userProfile";
+import { createQueryClient } from "@/lib/createQueryClient";
 import { ALICE, ALICE_NEXT, signIn, startSignedOut } from "../fixtures/accountChange";
 import { server } from "../mocks/server";
 
@@ -113,6 +118,31 @@ describe("boundWrites", () => {
     await vi.advanceTimersByTimeAsync(WRITE_LIMIT_MS);
     await settle();
     expect([read.state, write.state]).toEqual(["out", "failed"]);
+  });
+});
+
+// Reservations answers after its own requests to inventory and cabling, each with its own
+// time and tries; the sum for a create is 133 s (AI-COMMIT-12).
+describe("a change of a reservation is given the time reservations may take", () => {
+  type Send = { mutateAsync: (variables: never) => Promise<unknown> };
+  const CHANGES: [string, () => Send, unknown][] = [
+    ["create", useCreateReservation, {}],
+    ["edit", useUpdateReservation, { id: "r", data: {} }],
+    ["cancel", useCancelReservation, "r"],
+    ["release", useReleaseReservation, "r"],
+  ];
+  it.each(CHANGES)("a %s", async (_what, useHook, variables) => {
+    server.use(http.all("/api/reservations/*", never));
+    const client = createQueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client }, children);
+    const { result } = renderHook(useHook, { wrapper });
+    const end = watch(result.current.mutateAsync(variables as never));
+    await vi.advanceTimersByTimeAsync(133_000);
+    await settle();
+    expect(end.state).toBe("out");
+    await vi.advanceTimersByTimeAsync(LONG_WRITE_LIMIT_MS - 133_000);
+    await settle();
+    expect(end.state).toBe("failed");
   });
 });
 

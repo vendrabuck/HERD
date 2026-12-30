@@ -119,16 +119,18 @@ async function fetchReservation(id: string): Promise<Reservation> {
 }
 
 async function createReservation(data: ReservationCreate): Promise<Reservation> {
-  const resp = await apiClient.post<Reservation>("/reservations/", data);
+  const resp = await apiClient.post<Reservation>("/reservations/", data, { limitMs: LONG_WRITE_LIMIT_MS });
   return resp.data;
 }
 
 async function cancelReservation(id: string): Promise<void> {
-  await apiClient.delete(`/reservations/${id}`);
+  await apiClient.delete(`/reservations/${id}`, { limitMs: LONG_WRITE_LIMIT_MS });
 }
 
 async function releaseReservation(id: string): Promise<Reservation> {
-  const resp = await apiClient.put<Reservation>(`/reservations/${id}/release`);
+  const resp = await apiClient.put<Reservation>(`/reservations/${id}/release`, undefined, {
+    limitMs: LONG_WRITE_LIMIT_MS,
+  });
   return resp.data;
 }
 
@@ -493,7 +495,9 @@ export function useReleaseReservation() {
 }
 
 async function updateReservation({ id, data }: { id: string; data: ReservationUpdate }): Promise<Reservation> {
-  const resp = await apiClient.patch<Reservation>(`/reservations/${id}`, data);
+  const resp = await apiClient.patch<Reservation>(`/reservations/${id}`, data, {
+    limitMs: LONG_WRITE_LIMIT_MS,
+  });
   return resp.data;
 }
 

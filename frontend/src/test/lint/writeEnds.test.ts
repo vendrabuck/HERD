@@ -23,6 +23,11 @@ import { writeEnds, type WriteEnd } from "./writeEndScan";
  * What it does not see:
  * - a failure nobody handles or a handler that says nothing: `mutate(x)` with no
  *   `onError`, `catch {}`, an error put in state and worded where the page is drawn;
+ * - a failure worded anywhere but in a handler as defined there: in `finally`, in
+ *   `onSettled`, in `toast.promise`, by a mutation's `status` or its `isError` taken out by
+ *   name, in options built outside the call, or in one word;
+ * - a write behind a name the scan does not follow: a promise kept in a variable, or a send
+ *   taken by name out of what a hook of ours answers;
  * - what a handler that judges says: a wrong sentence, a judgment made for one branch and
  *   a fixed sentence for the rest, the wrong rule for its route. Only a text for a lost
  *   answer that says "fail" is refused, where it is written in the call or a constant;
@@ -31,7 +36,8 @@ import { writeEnds, type WriteEnd } from "./writeEndScan";
  * - whether the page reads again before the same write can be sent again, and whether the
  *   end of a write changes a dialog opened since (`useOneSend`);
  * - a write sent with `fetch` (`requestSenders.test.ts` lists them), a client under a
- *   type without `interceptors`, and a limit that is a number only when it runs.
+ *   type without `interceptors`, a method taken off its client, a config that is not
+ *   written in the call, and a limit that is a number only when it runs.
  */
 const FORK_WRITES = "the live editor judges its own fork writes; one sender for them is issues #2428, #2472, #2511, #2524, and #2525";
 const ASKS_ONLY = "asks a model for a draft and stores nothing, so a second press repeats nothing";
@@ -198,6 +204,13 @@ const NOT_SEEN: [string, string][] = [
   ["a handler that says nothing", "export async function f() { try { await send('a'); } catch { show(null); } }"],
   ["a judgment for one branch and one sentence for the rest", "export async function f() { try { await send('a'); } catch (err) { if (REFUSES_WITH_4XX_ONLY(err) && show(err)) return; toast.error(FAILED); } }"],
   ["Promise.allSettled over writes", "export async function f(all: string[]) { const ends = await Promise.allSettled(all.map(send)); if (ends.some((end) => end.status === 'rejected')) toast.error(FAILED); }"],
+  ["a failure worded in onSettled", "export const useX = () => useMutation({ mutationFn: send, onSettled: (_done: unknown, err: unknown) => { if (err) toast.error(FAILED); } });"],
+  ["a failure worded in finally", "export async function f() { let done = false; try { await send('a'); done = true; } finally { if (!done) toast.error(FAILED); } }"],
+  ["toast.promise", "export const f = () => toast.promise(send('a'), { loading: 'Storing the thing', success: 'It was stored', error: FAILED });"],
+  ["a mutation's isError taken out by name", "export function C() { const { isError } = useSend(); return <p>{isError ? 'Failed to store' : ''}</p>; }"],
+  ["a promise kept in a variable", "export async function f() { const sent = send('a'); try { await sent; } catch { toast.error(FAILED); } }"],
+  ["a send taken by name out of a hook of ours", "const useStore = () => { const m = useSend(); return { store: (b: string) => m.mutateAsync(b) }; }; export function C() { const { store } = useStore(); return async () => { try { await store('a'); } catch { toast.error(FAILED); } }; }"],
+  ["a config that is not written in the call", "const config = { limitMs: null }; export const f = () => apiClient.post('/things', {}, config);"],
   ["an error kept in state and worded where it is drawn", "export function C() { const [error, setError] = useState<unknown>(null); const m = useSend(); show(async () => { try { await m.mutateAsync('a'); } catch (err) { setError(err); } }); return <p>{error ? 'Failed to store' : ''}</p>; }"],
 ];
 
