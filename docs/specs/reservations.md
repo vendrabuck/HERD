@@ -855,7 +855,9 @@ check ahead of a booking (section 8.18).
   ended by a commit, after every write of the request is committed, so it writes
   nothing, and the rows already loaded stay loaded. No path sends a statement on its
   request session after that: Classify now reads the suggestion it answers with in one
-  more session of its own. A PATCH ends its transaction earlier, before anything is
+  more session of its own. A create's status write also ends the transaction before the
+  statement on the counter, which has a connection of its own (RES-HOLD-14), and the create
+  goes on with its request session. A PATCH ends its transaction earlier, before anything is
   written, in three places, so that no connection is held while another service answers:
   one that extends the end time, before inventory is asked about the devices it holds
   (RES-PATCH-4); one that changes the device set of an `ACTIVE` topology-backed reservation, before it
@@ -1224,7 +1226,10 @@ within one tick as a rule (RES-HOLD-13 has the bound, section 13 the limits).
     is owed (RES-HOLD-12).
   - Drawing a number, and moving the counter up, lock its one row for one statement, which the
     database server commits by itself. So a process that stops, or loses its host, holds up no
-    write of another one there. No lock and no connection is held while inventory answers.
+    write of another one there. The statement has a connection of its own, taken once the
+    caller's transaction has ended: the caller holds one at a time, and what it writes next is
+    in a transaction as before, also when the database refused the statement. No lock and no
+    connection is held while inventory answers.
   - An answer that names a higher number (`newer_number`) says that inventory left a device
     out. The write counts as failed and is made again with a number of its own: a hold's by
     the next of its three attempts, a release by the sweep, since it stays owed. As a rule a
@@ -1245,7 +1250,7 @@ within one tick as a rule (RES-HOLD-13 has the bound, section 13 the limits).
     logs `hold_leaves_admin_status` at WARNING with the device ids. The reservation keeps the
     device. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`write_device_statuses`, `reserve_devices`, `_update_device_statuses`, `_check_status_answer`, `StatusWriteOutrun`, `StatusWriteUnconfirmed`); `services/reservations/app/services/status_number.py` (`draw`, `catch_up`); `services/reservations/app/models/status_write_counter.py` (`StatusWriteCounter`); `services/reservations/migrations/versions/0029_status_write_counter.py` (`upgrade`) \
-  Pinned by: `services/reservations/tests/test_device_status_writes.py` (`test_a_second_actor_between_two_steps_of_a_write`, `test_a_write_applied_after_a_newer_one_changes_nothing`, `test_a_status_write_whose_answer_is_lost_or_wrong`, `test_a_release_is_settled_only_by_an_answer_that_names_its_number`, `test_a_scheduled_start_keeps_the_status_an_admin_has_set_and_so_does_its_end`, `test_an_earlier_inventory_takes_the_writes_and_releases_stay_owed_until_it_is_new`, `test_each_write_has_a_higher_number_and_a_retry_one_of_its_own`, `test_a_counter_behind_inventorys_numbers_moves_past_them`, `test_catching_up_never_moves_the_counter_back`, `test_when_both_writes_fail_the_caller_hears_of_the_one_not_taken`); `services/reservations/tests/test_owed_release_live_pg.py` (`test_a_hold_stands_over_a_release_that_was_sent_before_it`, `test_a_release_stands_over_a_hold_that_was_sent_before_it`, `test_a_writer_that_stops_before_it_reads_the_holders_holds_up_no_other`, `test_a_process_that_stops_at_the_counter_holds_up_no_other`, `test_an_older_truth_that_lands_last_is_put_right`, `test_a_statement_on_the_counter_leaves_the_session_as_it_was`, `test_numbers_drawn_at_once_are_all_different_and_follow_the_commits`, `test_releases_beside_a_counter_that_is_behind_are_all_made`, `test_random_runs_end_with_reserved_exactly_where_a_reservation_holds`); `services/reservations/tests/test_status_write_counter_migration.py` (`test_upgrade_adds_an_empty_table_and_downgrade_drops_it`, `test_offline_sql_on_postgres_is_one_create_and_one_drop`)
+  Pinned by: `services/reservations/tests/test_device_status_writes.py` (`test_a_second_actor_between_two_steps_of_a_write`, `test_a_write_applied_after_a_newer_one_changes_nothing`, `test_a_status_write_whose_answer_is_lost_or_wrong`, `test_a_release_is_settled_only_by_an_answer_that_names_its_number`, `test_a_scheduled_start_keeps_the_status_an_admin_has_set_and_so_does_its_end`, `test_an_earlier_inventory_takes_the_writes_and_releases_stay_owed_until_it_is_new`, `test_each_write_has_a_higher_number_and_a_retry_one_of_its_own`, `test_a_counter_behind_inventorys_numbers_moves_past_them`, `test_catching_up_never_moves_the_counter_back`, `test_when_both_writes_fail_the_caller_hears_of_the_one_not_taken`); `services/reservations/tests/test_owed_release_live_pg.py` (`test_a_hold_stands_over_a_release_that_was_sent_before_it`, `test_a_release_stands_over_a_hold_that_was_sent_before_it`, `test_a_writer_that_stops_before_it_reads_the_holders_holds_up_no_other`, `test_a_process_that_stops_at_the_counter_holds_up_no_other`, `test_an_older_truth_that_lands_last_is_put_right`, `test_a_statement_on_the_counter_leaves_the_session_as_it_was`, `test_a_create_whose_last_number_is_refused_ends_in_one_transaction`, `test_numbers_drawn_at_once_are_all_different_and_follow_the_commits`, `test_releases_beside_a_counter_that_is_behind_are_all_made`, `test_random_runs_end_with_reserved_exactly_where_a_reservation_holds`); `services/reservations/tests/test_status_write_counter_migration.py` (`test_upgrade_adds_an_empty_table_and_downgrade_drops_it`, `test_offline_sql_on_postgres_is_one_create_and_one_drop`)
 - **RES-HOLD-15.** Every tick asks inventory for the status of every device that a reservation
   in `PENDING_PROVISION` or `ACTIVE` has, 500 a call (`POST /internal/devices/batch`), and
   stores each exclusive one shown `AVAILABLE` as owed (RES-HOLD-12), so that the same step

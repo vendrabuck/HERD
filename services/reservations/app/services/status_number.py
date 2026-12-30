@@ -19,12 +19,15 @@ from app.models.status_write_counter import StatusWriteCounter
 async def _alone(db: AsyncSession, stmt):
     """Run `stmt`, which locks the counter's row, as a transaction the database server ends
     itself, right after it. Every other status write waits for that row, so a commit sent from
-    here would hold them all up when this process or its host stops before it is sent."""
+    here would hold them all up when this process or its host stops before it is sent.
+
+    `db` is committed first and gives its connection back, so its caller holds one at a time.
+    `stmt` has a connection of its own: `db` never works in the mode that makes the server end
+    it, also not when `stmt` fails and the caller goes on."""
     await db.commit()
-    await db.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
-    done = await db.execute(stmt)
-    await db.commit()  # gives the connection back, and with it the mode
-    return done
+    async with db.bind.connect() as own:
+        await own.execution_options(isolation_level="AUTOCOMMIT")
+        return await own.execute(stmt)
 
 
 async def draw(db: AsyncSession) -> int:

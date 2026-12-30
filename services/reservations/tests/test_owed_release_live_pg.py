@@ -49,6 +49,7 @@ from app.services import reservation_service as svc
 from app.tasks import expiration
 from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import event, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.util import await_only
 
@@ -475,18 +476,76 @@ async def test_an_older_truth_that_lands_last_is_put_right(bench, monkeypatch, c
     assert (bench.inv.status(device), await bench.owed()) == (new, set())
 
 
+@contextlib.contextmanager
+def _at_the_counter(bench, answer, *, at=1):
+    """The `at`-th statement on the counter's row of the actor "first" is refused by the
+    database, or cancelled once it has run."""
+    engine, seen = bench._engines["first"].sync_engine, []
+
+    def before(conn, cursor, sql, parameters, *_):
+        if "status_write_counter" in sql:
+            seen.append(sql)
+            if len(seen) == at and answer == "refused":
+                return "SELECT 1/0", ()
+        return sql, parameters
+
+    def after(conn, cursor, sql, *_):
+        if "status_write_counter" in sql and len(seen) == at and answer == "cancelled":
+            raise asyncio.CancelledError
+
+    event.listen(engine, "before_cursor_execute", before, retval=True)
+    event.listen(engine, "after_cursor_execute", after)
+    try:
+        yield
+    finally:
+        event.remove(engine, "before_cursor_execute", before)
+        event.remove(engine, "after_cursor_execute", after)
+
+
+@pytest.mark.parametrize("answer", ["taken", "refused", "cancelled"])
 @pytest.mark.parametrize("statement", ["draw", "catch_up"])
-async def test_a_statement_on_the_counter_leaves_the_session_as_it_was(bench, statement):
-    """Its transaction ends with it, and so does the mode that made the database end it: the
-    session holds no connection, and what it writes next can be rolled back."""
+async def test_a_statement_on_the_counter_leaves_the_session_as_it_was(bench, statement, answer):
+    """The mode that makes the database end its transaction never reaches the session, whatever
+    comes of the statement: what the session writes next can be rolled back."""
+    ends = {"taken": contextlib.nullcontext(), "refused": pytest.raises(DBAPIError)}
     async with bench.sessions() as s:
-        await status_number.draw(s)
-        if statement == "catch_up":
-            await status_number.catch_up(s, 9)
+        with (
+            _at_the_counter(bench, answer),
+            ends.get(answer) or pytest.raises(asyncio.CancelledError),
+        ):
+            if statement == "draw":
+                await status_number.draw(s)
+            else:
+                await status_number.catch_up(s, 9)
         assert not s.in_transaction()
         await owed_release.owe(s, uuid.uuid4(), [uuid.uuid4()])
         await s.rollback()
     assert await bench.owed() == set()
+
+
+async def test_a_create_whose_last_number_is_refused_ends_in_one_transaction(bench, monkeypatch):
+    """Inventory took its first write and the answer was lost. The process stops between the
+    claim that fails the reservation and the commit: the claim is gone with it, so the backstop
+    still finds the reservation, and the device is free again."""
+    device = bench.device("AVAILABLE")
+    bench.inv.modes = ["lost", "refuse"]
+    real = svc.stamp_purpose_classify_requested
+
+    def stops(reservation):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(svc, "stamp_purpose_classify_requested", stops)
+    with _at_the_counter(bench, "refused", at=3), pytest.raises(asyncio.CancelledError):
+        await bench.create(device)
+    monkeypatch.setattr(svc, "stamp_purpose_classify_requested", real)
+    async with bench.ledger.sessions() as s:
+        row = await s.scalar(select(Reservation).where(Reservation.user_id == OWNER))
+        assert row.status == PROVISION
+        row.provision_started_at = datetime.now(timezone.utc) - timedelta(days=1)
+        await s.commit()
+    assert (bench.inv.status(device), await bench.owed()) == ("RESERVED", set())
+    await expiration._run_expiration_cycle()
+    assert (bench.inv.status(device), await bench.owed()) == ("AVAILABLE", set())
 
 
 async def _write(bench, device):
