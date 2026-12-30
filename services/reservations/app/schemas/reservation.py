@@ -116,6 +116,18 @@ class DynamicRequestSpec(BaseModel):
 class ReservationCreate(BaseModel):
     device_ids: list[uuid.UUID] = Field(max_length=200)
     topology_id: uuid.UUID | None = None
+    topology_revision: int | None = Field(
+        default=None,
+        ge=0,
+        le=2_147_483_647,
+        description=(
+            "The revision of the topology as the caller read it. The booking is made only "
+            "while the stored topology still holds this revision; otherwise 409 "
+            "topology_changed with the current revision, or 409 topology_gone for a "
+            "topology that was deleted, and nothing is booked. Without it the topology is "
+            "booked as it is stored when the booking arrives."
+        ),
+    )
     purpose: ColumnText | None = Field(default=None, max_length=2000)
     start_time: datetime
     end_time: datetime
@@ -172,6 +184,13 @@ class ReservationCreate(BaseModel):
         """
         if not self.device_ids and not self.dynamic_requests:
             raise ValueError("A reservation must include at least one device or dynamic request")
+        return self
+
+    @model_validator(mode="after")
+    def revision_is_of_a_topology(self) -> "ReservationCreate":
+        """A revision with no topology would be compared with nothing (RES-TOPO-7)."""
+        if self.topology_revision is not None and self.topology_id is None:
+            raise ValueError("topology_revision needs the topology_id it is the revision of")
         return self
 
     @model_validator(mode="after")

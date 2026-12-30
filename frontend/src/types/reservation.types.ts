@@ -205,6 +205,9 @@ export interface ReservationCreate {
   // one device or one dynamic request across the two fields.
   device_ids: string[];
   topology_id?: string;
+  // The topology's `revision` as the page read it: the server books only that one, and
+  // answers any other with a 409 `topology_changed` (RES-TOPO-7).
+  topology_revision?: number;
   purpose?: string;
   start_time: string;
   end_time: string;

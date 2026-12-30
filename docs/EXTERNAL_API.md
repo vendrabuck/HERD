@@ -194,6 +194,14 @@ Request fields:
 - `purpose` (string, optional, up to 2000 characters).
 - `topology_id` (UUID, optional). Every device on the topology's canvas must be in
   `device_ids`.
+- `topology_revision` (integer, optional): the `revision` of the topology as you read it,
+  from `GET /api/cabling/topologies/{id}` with the same token. The reservation is then made
+  only while the topology is still at that revision. Otherwise nothing is booked and the
+  answer is `409` with `detail.error` `topology_changed` and the present revision in
+  `detail.current_revision`, or `topology_gone` when the topology was deleted. Every write
+  moves the revision, a rename included: read the topology again, check that it is still
+  what you want, and send the new revision. Without the field, the topology is booked as it
+  is stored when the request arrives. A revision without a `topology_id` is `422`.
 - `purpose_category` (string, optional): a lab purpose classification (issue
   #646 phase 1). Must be one of the server's configured categories, a list not
   currently enumerated by any `/api/v1` endpoint; an unrecognized value is

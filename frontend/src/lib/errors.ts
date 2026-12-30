@@ -630,6 +630,7 @@ export function topologyInUseDetail(err: unknown): TopologyInUseDetail | null {
  * (issue #1813, TOPO-EDIT-7): the topology was written after the canvas was
  * read. `current_revision` is the stored revision a save over it must name.
  * The edit lock's 409 (TOPO-EDIT-4) carries no `error`, so it never matches.
+ * Reservations refuses a booking that names a revision (RES-TOPO-7) by the same shape.
  */
 export interface TopologyChangedDetail {
   error: "topology_changed";
@@ -637,7 +638,7 @@ export interface TopologyChangedDetail {
   current_revision: number;
 }
 
-/** Narrows a topology save error to the precondition's 409; null for any other shape. */
+/** Narrows a refused topology save or booking to that 409; null for any other shape. */
 export function topologyChangedDetail(err: unknown): TopologyChangedDetail | null {
   return structuredDetail<TopologyChangedDetail>(
     err,
