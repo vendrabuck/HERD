@@ -35,22 +35,28 @@ from app.models.vlan_assignment import VlanAssignment
 from app.services.l1_assignment_service import hold_wiring_state
 from app.services.l2_join_numbers import move_pending_join
 from app.services.l2_join_start import start_l2_join
-from app.services.l2_membership_service import JOIN_STARTED, release_l2_membership
+from app.services.l2_membership_service import (
+    JOIN_MOVED_PENDING_REMOVAL,
+    JOIN_STARTED,
+    release_l2_membership,
+)
 from app.services.wiring_claim import WiringRowClaims
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from tests._held_allocation_stage import P1
-from tests._one_pass_stage import RETRY
+from tests._one_pass_stage import LONG_AGO, RETRY
 from tests._reach_stage import (
     ATTEMPTS,
     JOIN,
     MOVED_JOINS,
     NEW,
+    OLD,
     OTHERS,
     OWED,
     REASON,
+    REMOVAL,
     STATES,
     STOPS,
     ReachStage,
@@ -216,3 +222,32 @@ async def test_a_move_that_waits_for_the_release_of_the_port_s_other_join_reads_
     released, moved = await one_after_the_other(PG_DSN, makers[0], schema, _release, _move)
     assert released.id == there and moved is True
     assert await stage.rows() == [OWED, (*JOIN, NEW, ATTEMPTS, REASON)]
+
+
+async def test_a_move_that_waits_for_a_start_that_parks_the_port_s_other_join(
+    makers, schema, stage
+):
+    """The port has a second pending join, older, on a third allocation. A save's start parks
+    that one and inserts its own row on the new allocation while the move waits for the port's
+    rows. The row the move read is as it was, and the new one is not among those it waited for:
+    the database refuses the move, which answers False and leaves the rows as the start did."""
+    row_id = await stage.before(CUT)
+    va = await stage.allocation(NEW, apart=True)
+    third = await stage.allocation(NEW + 1, apart=True)
+    await stage.seed_row(P1, status="FAILED", vlan_assignment_id=third, created_at=LONG_AGO)
+    async with makers[0]() as s:
+        read = await s.get(L2PortAssignment, row_id)
+
+    async def _start(db):
+        return await start_l2_join(db, stage.a, va, stage.s1, P1, claims=WiringRowClaims())
+
+    async def _move(db):
+        return await move_pending_join(_On(db), read, va, claims=WiringRowClaims())
+
+    started, moved = await one_after_the_other(PG_DSN, makers[0], schema, _start, _move)
+    assert started not in (None, row_id) and moved is False
+    assert await stage.rows() == [
+        (*JOIN, OLD, ATTEMPTS, REASON),
+        (*JOIN, NEW, 0, JOIN_STARTED),
+        (*REMOVAL, NEW + 1, 0, JOIN_MOVED_PENDING_REMOVAL),
+    ]

@@ -111,6 +111,18 @@ async def test_only_the_join_that_is_not_reached_moves(stage):
     assert await stage.rows(P3) == [(*MEMBER, NEW + 1, 0, None)]
 
 
+@pytest.mark.parametrize("channel", CHANNELS)
+async def test_every_join_that_is_not_reached_moves(stage, channel):
+    """Two ports of one switch wait on the allocation that does not reach it."""
+    await stage.before(CUT)
+    await stage.seed_row(P3, status="FAILED", attempts=ATTEMPTS, last_error=REASON)
+    stage.wanted = (*stage.wanted, P3)
+    with stage.switches():
+        await stage.drive(channel)
+    for port in (P1, P3):
+        assert await stage.rows(port) == [OWED, (*MEMBER, NEW, ATTEMPTS, None)]
+
+
 async def test_the_cable_goes_and_comes_back_between_two_ticks(stage, caplog):
     """The join moves while the cable is gone and fails, and one line in the log names the
     allocation it left; with the cable back it stays where it is, and the port is out of the
