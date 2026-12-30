@@ -1585,9 +1585,11 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
 - **AI-CONV-9.** Every `ASSISTANT_SWEEPER_INTERVAL_SECONDS` the sweeper deletes every
   conversation, with its messages, whose `last_used_at` is older than
   `ASSISTANT_CONVERSATION_TTL_HOURS`; a failed cycle is logged and the loop continues.
-  The delete re-applies the cutoff, so a conversation used during the cycle survives. \
+  The delete re-applies the cutoff, so a conversation used during the cycle survives. A
+  conversation whose turn is running is passed over, not waited for; if that turn leaves
+  nothing, the conversation is as idle as before for the next cycle. \
   Enforced in: `services/ai-orchestrator/app/services/conversation_repo.py` (`expire_idle`); `services/ai-orchestrator/app/tasks/conversation_sweeper.py` (`conversation_sweeper_loop`) \
-  Pinned by: `services/ai-orchestrator/tests/test_conversation_repo.py` (`test_expire_idle_deletes_old_conversations_and_keeps_recent`, `test_expire_idle_custom_ttl_setting_moves_the_cutoff`); `services/ai-orchestrator/tests/test_conversation_sweeper.py` (`test_run_sweeper_cycle_deletes_idle_conversations`, `test_loop_swallows_cycle_exception_and_keeps_running`); `services/ai-orchestrator/tests/test_transcript_retention.py` (`test_a_conversation_used_during_the_lookups_is_not_deleted`)
+  Pinned by: `services/ai-orchestrator/tests/test_conversation_repo.py` (`test_expire_idle_deletes_old_conversations_and_keeps_recent`, `test_expire_idle_custom_ttl_setting_moves_the_cutoff`); `services/ai-orchestrator/tests/test_conversation_sweeper.py` (`test_run_sweeper_cycle_deletes_idle_conversations`, `test_loop_swallows_cycle_exception_and_keeps_running`); `services/ai-orchestrator/tests/test_transcript_retention.py` (`test_a_conversation_used_during_the_lookups_is_not_deleted`); `services/ai-orchestrator/tests/test_assistant_turns_of_one_conversation_live_pg.py` (`test_the_sweeper_passes_over_an_idle_conversation_whose_turn_runs`)
 - **AI-CONV-13.** While `AI_PURPOSE_CLASSIFICATION_ENABLED` and
   `AI_PURPOSE_INCLUDE_TRANSCRIPTS` are both on, the sweeper keeps an idle conversation
   whose reservation is not terminal, or is terminal with `purpose_classification_pending`
@@ -1625,9 +1627,9 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   between processes of the service too. It is taken by the owner's statement only: a
   caller AI-CONV-4 refuses gets that 404 whether or not a turn runs in the conversation,
   and a turn of one conversation never makes a question in another busy. The sweeper's
-  delete (AI-CONV-9) locks the idle conversations it deletes, and waits for a turn that
-  runs in one of them: until it is done, a question in another of them gets this 429 too,
-  and the 404 after it. No read of a conversation (AI-PURPOSE-6) takes the lock or is
+  delete (AI-CONV-9) locks the idle conversations it deletes, for as long as its own
+  statements take: a question in one of them at that moment gets this 429 too, and the 404
+  after it. No read of a conversation (AI-PURPOSE-6) takes the lock or is
   refused by it. \
   Enforced in: `services/ai-orchestrator/app/services/conversation_repo.py` (`get_or_404`, `ConversationBusyError`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_prepare_turn`, `CONVERSATION_BUSY_DETAIL`) \
   Pinned by: `services/ai-orchestrator/tests/test_assistant_turns_of_one_conversation_live_pg.py` (`test_a_question_sent_while_another_is_answered_is_refused_and_later_sees_the_whole_turn`, `test_a_question_after_a_turn_that_failed_sees_nothing_of_it`, `test_a_conversation_that_is_not_the_askers_is_refused_without_waiting`, `test_turns_of_other_conversations_do_not_wait`, `test_pairs_of_turns_at_the_same_moment_leave_whole_conversations`); `services/ai-orchestrator/tests/test_conversation_repo.py` (`test_only_a_locked_row_is_told_as_a_busy_conversation`); `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_turn_that_cannot_begin_gives_its_place_back`)

@@ -464,8 +464,11 @@ async def expire_idle(
     transcript_retention.reservation_keeps_transcript while this service would
     send transcripts to the classifier, and no check at all otherwise. Each
     reservation is asked once per call, at most LOOKUP_CONCURRENCY at a time,
-    after the read transaction has ended. The delete re-applies the idle
-    cutoff, so a conversation used during the lookups is not deleted.
+    after the read transaction has ended. The rows are locked for the delete
+    under the idle cutoff again, so a conversation used during the lookups is
+    not deleted. One whose turn is running is passed over: waiting for it would
+    hold the others locked, and a question in any of them would be told that an
+    earlier one is still being answered (AI-CONV-14).
     """
     ttl_hours = ttl_hours if ttl_hours is not None else settings.assistant_conversation_ttl_hours
     cutoff = datetime.now(UTC) - timedelta(hours=ttl_hours)
@@ -498,11 +501,16 @@ async def expire_idle(
         ids = [cid for cid, _rid in candidates]
     deleted = 0
     if ids:
-        outcome = await db.execute(
-            delete(AssistantConversation).where(
+        free = await db.scalars(
+            select(AssistantConversation.id)
+            .where(
                 AssistantConversation.id.in_(ids),
                 AssistantConversation.last_used_at < cutoff,
             )
+            .with_for_update(skip_locked=True)
+        )
+        outcome = await db.execute(
+            delete(AssistantConversation).where(AssistantConversation.id.in_(free.all()))
         )
         deleted = outcome.rowcount or 0
     await db.commit()

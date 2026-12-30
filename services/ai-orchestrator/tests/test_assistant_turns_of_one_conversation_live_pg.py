@@ -31,6 +31,7 @@ from app.routes.reservation_assistant import (
     TURNS_PER_PERSON,
     get_reservation_seed_dep,
 )
+from app.services import conversation_repo
 from app.services.llm_provider import ProviderResponse, StreamDone, TextBlock, Usage
 from app.services.reservation_context import ReservationSeed
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
@@ -129,8 +130,10 @@ class _Live:
         self.model.held[question] = asyncio.Event()
         turn = asyncio.create_task(self.ask(question, conversation, path=path))
         assert await asyncio.wait_for(self.model.asked.get(), 10) == question
-        yield turn
-        self.model.held[question].set()
+        try:
+            yield turn
+        finally:
+            self.model.held[question].set()
 
 
 @pytest.fixture
@@ -231,6 +234,33 @@ async def test_turns_of_other_conversations_do_not_wait(live):
     async with live.while_one_runs("one", conversation, STREAMED) as one:
         assert (await asyncio.wait_for(live.ask("two", other), 5))[0] == 200
     assert (await one)[0] == 200
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_the_sweeper_passes_over_an_idle_conversation_whose_turn_runs(live, fails):
+    """It deletes the other idle one and holds no lock after, so a question there gets its
+    404. The turn is stored whole; one that failed leaves the conversation as idle as it
+    was, for the next cycle."""
+    other, conversation = await _begun(live), await _begun(live)
+    async with live.engine.begin() as conn:
+        await conn.execute(
+            text("UPDATE assistant_conversations SET last_used_at = now() - interval '2 days'")
+        )
+
+    async def sweep() -> int:
+        async with live.factory() as session:
+            return await conversation_repo.expire_idle(session, ttl_hours=24)
+
+    if fails:
+        live.model.failing.add("one")
+    async with live.while_one_runs("one", conversation, STREAMED) as one:
+        assert await asyncio.wait_for(sweep(), 5) == 1
+        code, body = await live.ask("two", other)
+        assert (code, body) == (404, {"detail": "Conversation not found"})
+    assert (await one)[0] == (502 if fails else 200)
+    assert await sweep() == int(fails)
+    if not fails:
+        assert _after_the_seed(await live.stored(conversation)) == _whole(2, "one")
 
 
 async def test_pairs_of_turns_at_the_same_moment_leave_whole_conversations(live):
