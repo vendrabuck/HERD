@@ -562,6 +562,47 @@ async def test_the_end_after_the_refusal_settles_the_row_undriven(stage):
     assert await stage.live_rows() == {} and stage.membership_calls == []
 
 
+@pytest.mark.parametrize("reason", ["create_vlan failed: boom", WIRING_UNRESOLVABLE_REASON])
+@pytest.mark.parametrize("names", ["none", "a_released_one"])
+async def test_a_join_never_started_when_its_reservation_ended_keeps_the_allocation_it_had(
+    stage, reason, names
+):
+    """A retry took a number for the join, and a step before the join failed. Its record comes
+    after the teardown read the row and before the teardown settles it."""
+    port = (stage.s1, P1)
+    had = NIL if names == "none" else await released_allocation(stage, stage.s1)
+    row = await stage.failed_row(stage.a, *port, "ACTIVE", had, last_error=REASON)
+    taken = await stage.allocation(stage.a, OLD_NUMBER + 1, stage.s1)
+    await stage.freeze()
+    real, wrote = nats_consumer._vlan_ids_for, []
+
+    async def _failure_after_the_read(*args):
+        if not wrote:
+            async with stage.sessions() as s:
+                await l2_membership_service.record_l2_failed(
+                    s, stage.a, taken, stage.s1, P1, 1, reason,
+                    intended="ACTIVE", row_id=row, claims=WiringRowClaims(),
+                )  # fmt: skip
+            wrote.append(await stage.written(row))
+        return await real(*args)
+
+    with patch.object(nats_consumer, "_vlan_ids_for", _failure_after_the_read):
+        await stage.teardown()
+    assert wrote == [("FAILED", "ACTIVE", 3, reason, None, had)]
+    assert await stage.live_rows() == {} and await numbers_kept(stage) == set()
+
+
+async def test_a_join_never_started_on_a_live_reservation_names_the_number_taken_for_it(stage):
+    row = await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE", last_error=REASON)
+    taken = await stage.allocation(stage.a, OLD_NUMBER, stage.s1)
+    args = (stage.a, taken, stage.s1, P1, 1, "create_vlan failed: boom")
+    async with stage.sessions() as s:
+        await l2_membership_service.record_l2_failed(
+            s, *args, intended="ACTIVE", row_id=row, claims=WiringRowClaims()
+        )
+    assert (await stage.written(row))[-1] == taken and await numbers_kept(stage) == {taken}
+
+
 @pytest.mark.parametrize("pending", [False, True])
 async def test_a_save_whose_reservation_ended_meanwhile_records_no_refusal(stage, pending):
     """The end is complete between the refusal and its record. A row written now is

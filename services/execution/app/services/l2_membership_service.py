@@ -1299,6 +1299,41 @@ async def release_l2_membership(
     return row
 
 
+async def _build_failure_after_the_end(
+    db: AsyncSession,
+    row_id: uuid.UUID,
+    res_uuid: uuid.UUID,
+    vlan_uuid: uuid.UUID | None,
+    attempts,
+    last_error: str,
+    *,
+    held: bool,
+) -> tuple[uuid.UUID | None, dict]:
+    """The allocation a build failure written by row id names, and the values its
+    reservation's end changes in it. The wiring state is held to the write's commit, so what
+    is read here still stands then.
+
+    On a row the pass holds the call was made: once the reservation has ended, the failure is
+    a pending release of the number (WIRE-LEDGER-17). On one it does not hold nothing was
+    driven, so an ended reservation's row is not moved onto the number the pass resolved: the
+    teardown may have read the row already, and settles it on the allocation it read."""
+    from app.services.wiring_retry_service import is_retryable_failure
+
+    if not held:
+        moved = vlan_uuid is not None and not await hold_wiring_state(db, res_uuid)
+        return (vlan_uuid if moved else None), {}
+    if not is_retryable_failure(last_error):
+        return vlan_uuid, {}
+    await hold_wiring_state(db, res_uuid)
+    # A write that names no allocation keeps the row's own, as the key-based path does.
+    own = await db.scalar(
+        select(L2PortAssignment.vlan_assignment_id).where(L2PortAssignment.id == row_id)
+    )
+    if (vlan_uuid or own) in (None, _NIL):
+        return vlan_uuid, {}
+    return vlan_uuid, frozen_build_failure_values(L2PortAssignment, attempts)
+
+
 async def _record_l2_failed_for_row(
     db: AsyncSession,
     row_id: uuid.UUID,
@@ -1332,9 +1367,8 @@ async def _record_l2_failed_for_row(
     `RETURNING intended` tell an admitted write from a refused one; a refused write is
     rolled back, which is what leaves every value as it was, returns None, and adds the
     row to `claims.wrong_direction`. A row this pass holds takes no compare: its claim
-    compared the direction already. Its build failure is recorded as the key-based path
-    records one (WIRE-LEDGER-17): on a frozen reservation as a pending release, read under
-    the wiring state (`hold_wiring_state`). Known gap: with `claims` None a refused write is
+    compared the direction already. What the reservation's end changes in a build failure:
+    `_build_failure_after_the_end`. Known gap: with `claims` None a refused write is
     recorded nowhere and logs nothing (no retry caller passes `row_id` without
     `claims` today).
     """
@@ -1360,6 +1394,12 @@ async def _record_l2_failed_for_row(
             # tick stops selecting a row it cannot drive.
             kept.append((_landed_add_pending_removal(), L2PortAssignment.last_error))
         values["last_error"] = case(*kept, else_=literal(last_error))
+    held = claims is not None and row_id in claims.held
+    ended_values: dict = {}
+    if intended == "ACTIVE":
+        vlan_uuid, ended_values = await _build_failure_after_the_end(
+            db, row_id, res_uuid, vlan_uuid, values["attempts"], last_error, held=held
+        )
     if vlan_uuid is not None:
         # A row that names an ACTIVE allocation keeps it (WIRE-LEDGER-8): a retry moves a
         # row only off the released, unknown, or nil allocation it read it on, so such a
@@ -1368,18 +1408,9 @@ async def _record_l2_failed_for_row(
             (_names_an_active_allocation(), L2PortAssignment.vlan_assignment_id),
             else_=literal(vlan_uuid, type_=L2PortAssignment.vlan_assignment_id.type),
         )
-    held = claims is not None and row_id in claims.held
+    values |= ended_values
     if not held:
         values = direction_guarded_values(L2PortAssignment, values, intended)
-    elif intended == "ACTIVE" and is_retryable_failure(last_error):
-        # Held to this write's commit, so the frozen fact its statement reads stands.
-        await hold_wiring_state(db, res_uuid)
-        # A write that names no allocation keeps the row's own, as the key-based path does.
-        own = await db.scalar(
-            select(L2PortAssignment.vlan_assignment_id).where(L2PortAssignment.id == row_id)
-        )
-        if (vlan_uuid or own) not in (None, _NIL):
-            values |= frozen_build_failure_values(L2PortAssignment, values["attempts"])
     try:
         result = await db.execute(
             update(L2PortAssignment)
