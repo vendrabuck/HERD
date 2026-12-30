@@ -288,7 +288,7 @@ describe.each(USES.map((use) => [use.name, use] as const))("%s, a refused add (i
   });
 
   it("with a failure that names nothing, shows its fallback and still reads again and keeps the rest ticked", async () => {
-    await refusedOnce(() => new HttpResponse(null, { status: 500 }), use.fallback);
+    await refusedOnce(() => new HttpResponse(null, { status: 403 }), use.fallback);
     expect(sent).toHaveLength(1);
     expect(toastSuccess).not.toHaveBeenCalled();
   });

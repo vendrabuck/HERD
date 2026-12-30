@@ -23,7 +23,7 @@ describe("aiCommitFailure", () => {
   it("says that a commit failed only when the server said so, for every status", () => {
     const wrong: string[] = [];
     for (let status = 100; status <= 599; status++) {
-      const refused = (status >= 400 && status <= 499) || status === 503;
+      const refused = status >= 400 && status <= 499;
       const bare = failure(answered(status, "a gateway's page"));
       const said = failure(answered(status, { detail: SENTENCE }));
       const bareText = refused ? "Commit failed" : UNKNOWN.text;

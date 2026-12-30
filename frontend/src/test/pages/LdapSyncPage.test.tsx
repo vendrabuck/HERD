@@ -371,7 +371,7 @@ describe("LdapSyncPage", () => {
 
   it("create mapping surfaces a 409/422/503 detail via toast.error", async () => {
     mockCreateMapping.mutateAsync.mockRejectedValueOnce({
-      response: { data: { detail: "A mapping for this group_dn already exists" } },
+      response: { status: 409, data: { detail: "A mapping for this group_dn already exists" } },
     });
     render(<LdapSyncPage />);
     fillAndSubmitCreateMapping(SAMPLE_MAPPING.group_dn, "g1");
@@ -519,7 +519,7 @@ describe("LdapSyncPage", () => {
 
   it("sync now surfaces a non-409 failure via toast.error", async () => {
     mockStartSyncRun.mutateAsync.mockRejectedValueOnce({
-      response: { status: 500, data: { detail: "boom" } },
+      response: { status: 503, data: { detail: "boom" } },
     });
     render(<LdapSyncPage />);
     fireEvent.click(screen.getByRole("button", { name: "Sync now" }));

@@ -32,6 +32,7 @@ import { server } from "../mocks/server";
 import { CreateReservationModal } from "@/components/reservations/CreateReservationModal";
 import { AVAILABILITY_TIMEOUT_MS } from "@/api/reservations";
 import { AVAILABILITY_SETTLE_MS } from "@/hooks/useSettledAvailabilityRequest";
+import { toastText } from "../toastText";
 
 function renderWithProviders(node: ReactNode) {
   const client = createQueryClient({
@@ -1415,7 +1416,9 @@ describe("CreateReservationModal beforeCreate: the caller's check before a booki
     const check = vi.fn().mockRejectedValueOnce(new Error("no answer")).mockResolvedValue(5);
     const { sent, onClose, create } = openWithCheck(check);
     fireEvent.click(create);
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Failed to create reservation"));
+    await waitFor(() => expect(toastError.mock.calls.map(([m]) => toastText(m))).toContain(
+        "No usable answer came back, so the reservation may have been created. Check the Reservations page before trying again.",
+      ));
     await waitFor(() => expect(create).toBeEnabled());
     expect(sent).toEqual([]);
     fireEvent.click(create);

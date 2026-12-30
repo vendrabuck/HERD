@@ -234,7 +234,7 @@ describe("TemplatesPage copy", () => {
 
   it("surfaces the backend detail on a copy failure", async () => {
     mockCreateTemplate.mutateAsync.mockRejectedValueOnce({
-      response: { data: { detail: "Template with name 'Copy of Ubuntu VM' already exists" } },
+      response: { status: 409, data: { detail: "Template with name 'Copy of Ubuntu VM' already exists" } },
     });
     renderPage();
     fireEvent.click(screen.getAllByTitle("Duplicate template")[1]);

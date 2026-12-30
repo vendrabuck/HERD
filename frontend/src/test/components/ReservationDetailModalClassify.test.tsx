@@ -61,6 +61,7 @@ import {
   PURPOSE_CLASSIFY_OUTCOME_MESSAGES,
 } from "@/lib/purposeClassify";
 import type { PurposeClassification, Reservation } from "@/types/reservation.types";
+import { toastText } from "../toastText";
 
 const ID = "res-9";
 const URL = `/api/reservations/admin/purpose-review/${ID}/classify`;
@@ -243,6 +244,8 @@ describe("ReservationDetailModal Classify now", () => {
     server.use(http.post(URL, () => HttpResponse.json({}, { status: 500 })));
     renderModal();
     fireEvent.click(button());
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Failed to classify purpose"));
+    await waitFor(() => expect(toastError.mock.calls.map(([m]) => toastText(m))).toContain(
+        "No usable answer came back, so the purpose may have been classified. Check the reservation before trying again.",
+      ));
   });
 });

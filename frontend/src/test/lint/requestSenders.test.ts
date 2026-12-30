@@ -48,7 +48,9 @@ const AXIOS_IMPORT = /\bfrom [\x22\x27]axios[\x22\x27]|\bimport\(\s*[\x22\x27]ax
 /** The files that import axios: the two clients, and those that take only its error class or types. */
 const AXIOS_IMPORTERS: readonly string[] = [
   "/src/api/answerGuard.ts",
+  "/src/api/boundWrites.ts",
   "/src/api/client.ts",
+  "/src/api/clientTimeout.ts",
   "/src/api/config.ts",
   "/src/api/reservations.ts",
   "/src/api/sendAsBuilt.ts",

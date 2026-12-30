@@ -20,6 +20,7 @@ import {
   importTopologies,
   type BulkImportReport,
 } from "@/api/bulk";
+import { LONG_WRITE_LIMIT_MS } from "@/api/boundWrites";
 
 const REPORT: BulkImportReport = {
   dry_run: true,
@@ -135,6 +136,7 @@ describe("bulk import", () => {
     expect(opts).toEqual({
       params: { format: "csv", dry_run: true },
       headers: { "Content-Type": "multipart/form-data" },
+      limitMs: LONG_WRITE_LIMIT_MS,
     });
   });
 

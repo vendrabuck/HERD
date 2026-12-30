@@ -77,6 +77,8 @@ import { server } from "../mocks/server";
 import { flushPending } from "../flushPending";
 import { DeviceGroupDetailPage } from "@/pages/admin/DeviceGroupDetailPage";
 import { useAuthStore } from "@/stores/authStore";
+import { toastText } from "../toastText";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 
 function renderWithProviders(node: ReactNode) {
   const client = createQueryClient({
@@ -368,7 +370,9 @@ describe("DeviceGroupDetailPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() =>
-      expect(toast.error).toHaveBeenCalledWith("Failed to save device group"),
+      expect(vi.mocked(toast.error).mock.calls.map(([m]) => toastText(m))).toContain(
+        "No usable answer came back, so the device group may have been saved. Check the Device Groups page before trying again.",
+      ),
     );
   });
 
@@ -508,7 +512,7 @@ describe("DeviceGroupDetailPage bulk device and permission mutations", () => {
     fireEvent.click(screen.getByRole("button", { name: "call-assign" }));
 
     await waitFor(() =>
-      expect(toast.error).toHaveBeenCalledWith("device already claimed"),
+      expect(toast.error).toHaveBeenCalledWith("device already claimed", { className: BREAK_ANYWHERE_CLASS }),
     );
   });
 
@@ -528,7 +532,9 @@ describe("DeviceGroupDetailPage bulk device and permission mutations", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "call-assign" }));
 
-    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Failed to add devices"));
+    await waitFor(() => expect(vi.mocked(toast.error).mock.calls.map(([m]) => toastText(m))).toContain(
+        "No usable answer came back, so the devices may have been added. Check the list before trying again.",
+      ));
   });
 
   it("removes devices through the transfer callback and reports the removed count", async () => {
@@ -632,7 +638,7 @@ describe("DeviceGroupDetailPage bulk device and permission mutations", () => {
     fireEvent.click(screen.getByRole("button", { name: "call-assign" }));
 
     await waitFor(() =>
-      expect(toast.error).toHaveBeenCalledWith("user group already assigned"),
+      expect(toast.error).toHaveBeenCalledWith("user group already assigned", { className: BREAK_ANYWHERE_CLASS }),
     );
   });
 
@@ -653,7 +659,9 @@ describe("DeviceGroupDetailPage bulk device and permission mutations", () => {
     fireEvent.click(screen.getByRole("button", { name: "call-assign" }));
 
     await waitFor(() =>
-      expect(toast.error).toHaveBeenCalledWith("Failed to assign user groups"),
+      expect(vi.mocked(toast.error).mock.calls.map(([m]) => toastText(m))).toContain(
+        "No usable answer came back, so the user groups may have been assigned. Check the list before trying again.",
+      ),
     );
   });
 

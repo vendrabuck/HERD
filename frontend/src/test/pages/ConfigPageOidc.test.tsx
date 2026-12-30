@@ -186,14 +186,14 @@ describe("ConfigPage OIDC settings (ADR 0016 phase 6)", () => {
   it("clears the refusal when the next save fails another way, which a toast reports", async () => {
     const answers = [
       refusedWith(SEVEN),
-      () => HttpResponse.json({ detail: "Internal Server Error" }, { status: 500 }),
+      () => HttpResponse.json({ detail: "Forbidden" }, { status: 403 }),
     ];
     openEditor({ AUTH_METHOD: "oidc" }, () => answers.shift()!());
     const save = await screen.findByRole("button", { name: "Save" });
     fireEvent.click(save);
     await screen.findByRole("alert");
     fireEvent.click(save);
-    await waitFor(() => expect(toastError).toHaveBeenLastCalledWith("Internal Server Error"));
+    await waitFor(() => expect(toastError).toHaveBeenLastCalledWith("Forbidden"));
     expect(refusal()).toBeNull();
   });
 

@@ -111,6 +111,7 @@ vi.mock("@/components/reservations/EditDevicesModal", () => ({
 
 import { ReservationDetailModal } from "@/components/reservations/ReservationDetailModal";
 import type { Reservation } from "@/types/reservation.types";
+import { toastText } from "../toastText";
 
 const BASE: Reservation = {
   id: "11111111-2222-3333-4444-555555555555",
@@ -201,7 +202,7 @@ describe("ReservationDetailModal purpose category", () => {
 
   it("reverts to the previous value and toasts an error when the PATCH fails", async () => {
     setPurposeCategoryMutateAsync.mockRejectedValue({
-      response: { data: { detail: "not allowed" } },
+      response: { status: 409, data: { detail: "not allowed" } },
     });
     renderModal(BASE);
     const select = screen.getByLabelText("Purpose category") as HTMLSelectElement;
@@ -222,7 +223,9 @@ describe("ReservationDetailModal purpose category", () => {
     fireEvent.change(select, { target: { value: "training" } });
 
     await waitFor(() =>
-      expect(toastError).toHaveBeenCalledWith("Failed to update purpose category"),
+      expect(toastError.mock.calls.map(([m]) => toastText(m))).toContain(
+        "No usable answer came back, so the purpose category may have been changed. Check the reservation before trying again.",
+      ),
     );
     expect(select.value).toBe("");
   });

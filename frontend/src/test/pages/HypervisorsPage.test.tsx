@@ -293,7 +293,7 @@ describe("HypervisorsPage", () => {
 
   it("create failure surfaces the server detail message", async () => {
     mockCreateHypervisor.mutateAsync.mockRejectedValueOnce({
-      response: { data: { detail: "This hypervisor already exists" } },
+      response: { status: 409, data: { detail: "This hypervisor already exists" } },
     });
     render(<HypervisorsPage />);
     fireEvent.click(screen.getByRole("button", { name: "Register Hypervisor" }));
@@ -319,6 +319,7 @@ describe("HypervisorsPage", () => {
   it("create failure with a list-shaped detail toasts its readable text (#1314)", async () => {
     mockCreateHypervisor.mutateAsync.mockRejectedValueOnce({
       response: {
+        status: 422,
         data: {
           detail: [{ type: "uuid_parsing", loc: ["body", "secret_id"], msg: "bad uuid" }],
         },
@@ -347,7 +348,7 @@ describe("HypervisorsPage", () => {
 
   it("update failure surfaces the server detail message", async () => {
     mockUpdateHypervisor.mutateAsync.mockRejectedValueOnce({
-      response: { data: { detail: "endpoint is already registered" } },
+      response: { status: 409, data: { detail: "endpoint is already registered" } },
     });
     render(<HypervisorsPage />);
     const editButtons = screen.getAllByText("Edit");

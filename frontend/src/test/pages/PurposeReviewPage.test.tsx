@@ -29,6 +29,7 @@ vi.mock("@/stores/authStore", () => {
 
 import { server } from "../mocks/server";
 import { PurposeReviewPage } from "@/pages/admin/PurposeReviewPage";
+import { toastText } from "../toastText";
 
 function renderWithProviders(node: ReactNode) {
   const client = createQueryClient({
@@ -352,7 +353,9 @@ describe("PurposeReviewPage", () => {
     expect(screen.queryByText("regression suite")).not.toBeInTheDocument();
 
     await waitFor(() => expect(screen.getByText("regression suite")).toBeInTheDocument());
-    expect(toastError).toHaveBeenCalledWith("Failed to dismiss suggestion");
+    expect(toastError.mock.calls.map(([m]) => toastText(m))).toContain(
+        "No usable answer came back, so the suggestion may have been dismissed. Check the list before trying again.",
+      );
   });
 
   it("classifies history and toasts the marked count", async () => {

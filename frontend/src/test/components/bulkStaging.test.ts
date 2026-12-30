@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   applyBulkResult,
   buildBulkItems,
-  existingPairKeys,
+  cablesPerPair,
   pairKey,
   type StagedLine,
 } from "@/components/admin/connections/bulkStaging";
@@ -26,9 +26,9 @@ function line(id: string, sourceName: string, targetName: string): StagedLine {
   };
 }
 
-describe("existingPairKeys", () => {
+describe("cablesPerPair", () => {
   it("keys a connection stored A to B in the staged (A port, B port) order", () => {
-    const keys = existingPairKeys(
+    const keys = cablesPerPair(
       [connectionFixture("c1", DEVICE_A, "eth1", DEVICE_B, "0/0/1")],
       DEVICE_A,
       DEVICE_B,
@@ -39,7 +39,7 @@ describe("existingPairKeys", () => {
   });
 
   it("normalizes a connection stored B to A back onto the staged orientation", () => {
-    const keys = existingPairKeys(
+    const keys = cablesPerPair(
       [connectionFixture("c1", DEVICE_B, "0/0/1", DEVICE_A, "eth1")],
       DEVICE_A,
       DEVICE_B,
@@ -48,7 +48,7 @@ describe("existingPairKeys", () => {
   });
 
   it("ignores connections that do not join the two selected devices", () => {
-    const keys = existingPairKeys(
+    const keys = cablesPerPair(
       [connectionFixture("c1", DEVICE_A, "eth1", "device-other", "x1")],
       DEVICE_A,
       DEVICE_B,
@@ -59,7 +59,7 @@ describe("existingPairKeys", () => {
   it("records BOTH orientations of a loopback row when one device is on both sides", () => {
     // Independent checks, not else-if: with A === B a single row is a
     // duplicate candidate whichever way the admin stages it.
-    const keys = existingPairKeys(
+    const keys = cablesPerPair(
       [connectionFixture("c1", DEVICE_A, "eth1", DEVICE_A, "eth2")],
       DEVICE_A,
       DEVICE_A,

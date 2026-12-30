@@ -43,6 +43,7 @@ import { server } from "../mocks/server";
 import { ReservationStatusTab } from "@/components/reservations/ReservationStatusTab";
 import { AVAILABILITY_SETTLE_MS } from "@/hooks/useSettledAvailabilityRequest";
 import type { Reservation } from "@/types/reservation.types";
+import { toastText } from "../toastText";
 
 const BASE: Reservation = {
   id: "11111111-2222-3333-4444-555555555555",
@@ -217,7 +218,7 @@ describe("ReservationStatusTab", () => {
   it("toasts an error and keeps the editor open when the update fails", async () => {
     server.use(
       http.patch("/api/reservations/:id", () =>
-        HttpResponse.json({ detail: "boom" }, { status: 500 }),
+        HttpResponse.json({ detail: "boom" }, { status: 422 }),
       ),
     );
     const onUpdated = vi.fn();
@@ -268,7 +269,9 @@ describe("ReservationStatusTab", () => {
     });
     fireEvent.click(screen.getByText("Save"));
 
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Update failed"));
+    await waitFor(() => expect(toastError.mock.calls.map(([m]) => toastText(m))).toContain(
+        "No usable answer came back, so the reservation may have been changed. Check it before trying again.",
+      ));
   });
 });
 
