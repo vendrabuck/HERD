@@ -42,6 +42,24 @@ describe("ReadFailure", () => {
     expect(button()).toHaveTextContent(/^Retry$/);
   });
 
+  it("the refresh notice too stays as it is through a poll, and reads Retrying... for its own Retry only", () => {
+    const stale = { data: ["x"], errorUpdateCount: 1 };
+    const query = failed(stale);
+    const { rerender } = render(<ReadFailure what="things" query={query} />);
+    const strip = screen.getByRole("status");
+    const before = strip.outerHTML;
+    // With data the error stays while a new attempt is out.
+    rerender(<ReadFailure what="things" query={failed({ ...stale, isFetching: true })} />);
+    expect(strip.outerHTML).toBe(before);
+    rerender(<ReadFailure what="things" query={query} />);
+    fireEvent.click(button());
+    expect(query.refetch).toHaveBeenCalledTimes(1);
+    rerender(<ReadFailure what="things" query={failed({ ...stale, isFetching: true })} />);
+    expect(button()).toHaveTextContent("Retrying...");
+    rerender(<ReadFailure what="things" query={failed({ ...stale, errorUpdateCount: 2, isFetching: true })} />);
+    expect(button()).toHaveTextContent(/^Retry$/);
+  });
+
   it("an answer of another shape ends the wait of a Retry too", () => {
     const isValid = (data: string[]) => Array.isArray(data);
     const bad = { isError: false, error: null, data: {} as string[] };

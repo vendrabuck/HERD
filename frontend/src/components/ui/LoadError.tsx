@@ -27,6 +27,8 @@ export function LoadErrorNotice<T>({
   query,
   isEmpty,
   isValid,
+  retrying = query.isFetching,
+  onRetry = () => void query.refetch(),
   compact = false,
   className,
 }: {
@@ -35,11 +37,13 @@ export function LoadErrorNotice<T>({
   /** The same predicates the page passes to `loadState`. */
   isEmpty?: (data: T) => boolean;
   isValid?: (data: T) => boolean;
+  /** For a caller that tells a Retry from a poll (`ReadFailure`); by default any attempt counts. */
+  retrying?: boolean;
+  onRetry?: () => void;
   compact?: boolean;
   className?: string;
 }) {
   if (!refreshFailed(query, isEmpty, isValid)) return null;
-  const retrying = query.isFetching;
   return (
     <div
       role="status"
@@ -55,7 +59,7 @@ export function LoadErrorNotice<T>({
       <button
         type="button"
         onClick={() => {
-          if (!retrying) void query.refetch();
+          if (!retrying) onRetry();
         }}
         aria-disabled={retrying || undefined}
         aria-label={retrying ? undefined : "Retry loading " + what}

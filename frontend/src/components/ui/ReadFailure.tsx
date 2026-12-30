@@ -46,12 +46,19 @@ export function ReadFailure<T>({
   // The answers and failures seen when Retry was pressed: one more ends the wait.
   const attempts = `${of ?? ""} ${query.errorUpdateCount} ${query.dataUpdatedAt}`;
   const [askedAt, setAskedAt] = useState<string | null>(null);
+  const retrying = askedAt === attempts && query.isFetching;
+  const onRetry = () => {
+    setAskedAt(attempts);
+    void query.refetch();
+  };
   if (loadState(read, undefined, isValid) !== "error") {
     return (
       <LoadErrorNotice
         what={what}
         query={query}
         isValid={isValid}
+        retrying={retrying}
+        onRetry={onRetry}
         compact={compact}
         className={className}
       />
@@ -62,11 +69,8 @@ export function ReadFailure<T>({
       what={what}
       error={read.error}
       note={note}
-      onRetry={() => {
-        setAskedAt(attempts);
-        void query.refetch();
-      }}
-      retrying={askedAt === attempts && query.isFetching}
+      onRetry={onRetry}
+      retrying={retrying}
       compact={compact}
       className={className}
     />
