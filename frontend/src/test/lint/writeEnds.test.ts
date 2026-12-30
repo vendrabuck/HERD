@@ -24,8 +24,13 @@ import { writeEnds, type WriteEnd } from "./writeEndScan";
  * - a failure nobody handles or a handler that says nothing: `mutate(x)` with no
  *   `onError`, `catch {}`, an error put in state and worded where the page is drawn;
  * - a failure worded anywhere but in a handler as defined there: in `finally`, in
- *   `onSettled`, in `toast.promise`, by a mutation's `status` or its `isError` taken out by
- *   name, in options built outside the call, or in one word;
+ *   `onSettled`, in `toast.promise`, in a `MutationCache`, by a mutation's `status` or
+ *   `failureReason` or its `isError` taken out by name, in options built outside the call,
+ *   or in a call of `useMutation` under another name;
+ * - a handler that is not written there or named: one that a call makes, a condition
+ *   picks, or a ref holds;
+ * - words whose type is not one fixed text of two words or more: one word, a text out of a
+ *   table typed as `string`, joined words, a `let`;
  * - a write behind a name the scan does not follow: a promise kept in a variable, or a send
  *   taken by name out of what a hook of ours answers;
  * - what a handler that judges says: a wrong sentence, a judgment made for one branch and
@@ -36,8 +41,14 @@ import { writeEnds, type WriteEnd } from "./writeEndScan";
  * - whether the page reads again before the same write can be sent again, and whether the
  *   end of a write changes a dialog opened since (`useOneSend`);
  * - a write sent with `fetch` (`requestSenders.test.ts` lists them), a client under a
- *   type without `interceptors`, a method taken off its client, a config that is not
- *   written in the call, and a limit that is a number only when it runs.
+ *   type without `interceptors`, a method taken off its client or named by a text
+ *   (`client["post"]`), a config that is not written in the call, a limit that is a number
+ *   only when it runs, any limit handed to a function called `withClientTimeout`, and a
+ *   write to a route that ends like one of `READS_BY_POST`.
+ *
+ * It refuses some honest code too: a `catch` around a write judged inside it and a read
+ * after it, a refusal known by its status and every other failure thrown on, and a limit
+ * that is one of two good numbers. Write it apart, or allow it by name.
  */
 const FORK_WRITES = "the live editor judges its own fork writes; one sender for them is issues #2428, #2472, #2511, #2524, and #2525";
 const ASKS_ONLY = "asks a model for a draft and stores nothing, so a second press repeats nothing";
@@ -130,11 +141,12 @@ describe("every write's end is said for what it is", () => {
 
 /** What each snippet is written into: the real types, the real owner, and one send of each kind. */
 const PRELUDE = `
-import { useCallback, useState, type ReactNode } from "react";
+import { useCallback, useRef, useState, type ReactNode } from "react";
 import toast from "react-hot-toast";
 import axios from "axios";
 import { useMutation } from "@tanstack/react-query";
 import apiClient from "@/api/client";
+import { useOneSend } from "@/hooks/useOneSend";
 import { errorDetail } from "@/lib/errors";
 import { REFUSES_WITH_4XX_ONLY, REFUSES_WITH_4XX_OR_503, answerLostText, toastWriteFailure, writeFailureText } from "@/lib/removalOutcome";
 const LOST = answerLostText("the thing may have been stored");
@@ -143,7 +155,7 @@ const send = async (body: string) => (await apiClient.post<{ id: string }>("/thi
 const read = async () => (await apiClient.get<string[]>("/things")).data;
 const useSend = () => useMutation({ mutationFn: send });
 declare function show(value: unknown): null;
-void [useCallback, useState, axios, read, REFUSES_WITH_4XX_ONLY, REFUSES_WITH_4XX_OR_503, writeFailureText, toastWriteFailure, FAILED, LOST, errorDetail, toast];
+void [useCallback, useRef, useState, axios, read, REFUSES_WITH_4XX_ONLY, REFUSES_WITH_4XX_OR_503, writeFailureText, toastWriteFailure, FAILED, LOST, errorDetail, toast, useOneSend];
 export type Node = ReactNode;
 `;
 const WORDED = "one sentence for every cause";
@@ -195,6 +207,11 @@ const PASSED: [string, string][] = [
   ["a read sent as a post", "export async function f() { try { await apiClient.post('/reservations/availability', {}); } catch { toast.error('Could not check the window'); } }"],
   ["words in the try, for its own check", "export async function f(name: string) { try { if (!name) { toast.error('A name is needed'); return; } await send(name); } catch (err) { toastWriteFailure(err, LOST, FAILED); } }"],
   ["a write with the limit of its kind", "const LONG = 300_000; export const f = () => apiClient.post('/things', {}, { limitMs: LONG });"],
+  ["a write judged by itself, and a read after it in a try of its own", "export async function f() { try { await send('a'); } catch (err) { toastWriteFailure(err, LOST, FAILED); return; } try { await read(); } catch { toast.error('Could not load the things'); } }"],
+  ["the owner inside one dialog's send", "export function C() { const oneSend = useOneSend(); const m = useSend(); return () => oneSend(async (isShown) => { try { await m.mutateAsync('a'); toast.success('It was stored'); } catch (err) { toastWriteFailure(err, LOST, FAILED); if (isShown()) show(err); } }); }"],
+  ["words about something else in finally", "export async function f() { try { await send('a'); } catch (err) { toastWriteFailure(err, LOST, FAILED); } finally { show('The form is free again'); } }"],
+  ["a mutation's isError that only disables", "export function C() { const m = useSend(); return <button disabled={m.isError}>Store the thing</button>; }"],
+  ["the owner with a text chosen by a count", "export const f = (many: boolean) => send('a').catch((err: unknown) => toastWriteFailure(err, many ? LOST : answerLostText('one thing may have been stored'), FAILED));"],
   ["a write whose config names no limit", "export const f = () => apiClient.post('/things', {}, { params: { dry: true } });"],
 ];
 
@@ -210,6 +227,14 @@ const NOT_SEEN: [string, string][] = [
   ["a mutation's isError taken out by name", "export function C() { const { isError } = useSend(); return <p>{isError ? 'Failed to store' : ''}</p>; }"],
   ["a promise kept in a variable", "export async function f() { const sent = send('a'); try { await sent; } catch { toast.error(FAILED); } }"],
   ["a send taken by name out of a hook of ours", "const useStore = () => { const m = useSend(); return { store: (b: string) => m.mutateAsync(b) }; }; export function C() { const { store } = useStore(); return async () => { try { await store('a'); } catch { toast.error(FAILED); } }; }"],
+  ["a handler a call makes", "const failWith = (text: string) => () => { toast.error(text); }; export const useX = () => useMutation({ mutationFn: send, onError: failWith(FAILED) });"],
+  ["a handler a condition picks", "export const useX = (quiet: boolean) => useMutation({ mutationFn: send, onError: quiet ? undefined : () => { toast.error(FAILED); } });"],
+  ["a handler a ref holds", "export function C() { const fail = useRef(() => { toast.error(FAILED); }); return () => send('a').catch(fail.current); }"],
+  ["useMutation under another name", "const useWrite = useMutation; export const useX = () => useWrite({ mutationFn: send, onError: () => { toast.error(FAILED); } });"],
+  ["a mutation's failureReason", "export function C() { const m = useSend(); return <p>{m.failureReason ? 'Failed to store' : ''}</p>; }"],
+  ["words out of a table of texts", "const TEXTS: Record<string, string> = { a: FAILED }; export async function f() { try { await send('a'); } catch { toast.error(TEXTS.a); } }"],
+  ["a client's method named by a text", "export const f = () => apiClient['post']('/things', {}, { limitMs: null });"],
+  ["a write to a route that ends like a read's", "export async function f() { try { await apiClient.post('/things/validate', {}); } catch { toast.error(FAILED); } }"],
   ["a config that is not written in the call", "const config = { limitMs: null }; export const f = () => apiClient.post('/things', {}, config);"],
   ["an error kept in state and worded where it is drawn", "export function C() { const [error, setError] = useState<unknown>(null); const m = useSend(); show(async () => { try { await m.mutateAsync('a'); } catch (err) { setError(err); } }); return <p>{error ? 'Failed to store' : ''}</p>; }"],
 ];
