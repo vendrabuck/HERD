@@ -1500,7 +1500,11 @@ route `POST /commit` (body `CommitRequest`); the flow in
   nor a success. One service's 5xx is a refusal where that service promises it: a 503 of
   the reservation create (`BOOKING_REFUSES_WITH`, AI-COMMIT-11) and of a configuration push
   (`PUSH_REFUSES_WITH`, CFG-EXEC-5 in `device-configuration.md`). Cabling promises none for
-  the topology create. A push that passed its deadline is judged where the deadline is
+  the topology create. The promise is the service's own, and in HERD's compose files the
+  commit reaches each service with nothing between them; a proxy placed there must not
+  answer 503 for a request it has already passed on (`docs/OPERATIONS.md`, "Scaling and
+  sizing").
+  A push that passed its deadline is judged where the deadline is
   (AI-COMMIT-20). No other function of `committer.py` reads a status class of httpx, calls
   `raise_for_status`, compares a status by order or by membership, divides or matches on
   one, or names an error that means not sent; a scan of the module's functions fails on one

@@ -266,6 +266,12 @@ async def test_a_driver_upload_and_update_refuse_a_blank_name(client):
         [item] = resp.json()["detail"]
         assert (item["type"], item["loc"]) == ("value_error", ["body", "name"])
         assert item["msg"] == REFUSAL
+    # An empty form text is an absent one; an empty name in a body is a blank name.
+    files = {"file": ("d.zip", io.BytesIO(b"PK\x03\x04x"), "application/zip")}
+    unnamed = await client.post("/drivers", data={**data, "name": ""}, files=files)
+    assert [i["msg"] for i in unnamed.json()["detail"]] == ["Field required"]
+    emptied = await client.put(f"/drivers/{driver_id}", json={"name": ""})
+    assert (emptied.status_code, emptied.json()["detail"][0]["msg"]) == (422, REFUSAL)
     assert [d["name"] for d in (await client.get("/drivers")).json()["items"]] == ["Drv"]
 
 
@@ -363,6 +369,28 @@ async def test_an_import_row_with_a_blank_part_number_is_rejected_new_or_stored(
         ("Plain", "create", None),
     ]
     assert (await client.get(f"/templates/{before['id']}")).json() == before
+
+
+@pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_what_an_export_of_rows_stored_blank_does_when_it_is_imported_back(client, fmt):
+    driver = await add_driver(client, "Drv")
+    with before_blank_names_were_refused():
+        for name, part_number in (("Spaces", "  "), ("Empty", ""), (" ", "P1"), ("", "P2")):
+            await add_template(client, name, driver, part_number=part_number)
+    exported = await client.get("/templates/export", params={"format": fmt})
+    resp = await client.post(
+        "/templates/import",
+        params={"format": fmt},
+        files={"file": (f"t.{fmt}", io.BytesIO(exported.content), "text/plain")},
+    )
+    assert resp.status_code == 200, resp.text
+    rows = {r["identity"]: (r["action"], r["reason"]) for r in resp.json()["rows"]}
+    assert rows == {
+        "Spaces": ("reject", f"part_number: {REFUSAL}"),
+        "Empty": ("update", None),
+        " ": ("update", None),
+        None: ("reject", "missing required field: name"),
+    }
 
 
 async def test_the_internal_create_refuses_a_blank_name_and_generates_one_for_none(client):

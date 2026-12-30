@@ -3406,8 +3406,9 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   total depends on the order it was added in. A group's hours are the sum of its users'
   rounded hours, added in the order of the user rows, which OPS-REPORT-27 fixes. The report
   reads its reservations once: a write that lands after that read changes no hour section, no
-  name, and no reserved figure of the activity section, and an activity ledger read after it
-  can only count fewer active hours of a reservation that ended meanwhile. \
+  name, and no reserved figure of the activity section. The activity ledger is read after the
+  reservations, so the active hours are those of that later moment: fewer for a reservation
+  that ended meanwhile, more for one with new activity. \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`_hours`, `_load_reservations`, `_Tally`, `_WindowUse`, `_split_per_day`, `_build_fleet_section`, `build_utilization_report`) \
   Pinned by: `services/reservations/tests/test_report_row_order.py` (`test_a_total_on_a_half_is_one_value_in_every_section_and_order`, `test_any_order_gives_the_same_report_and_each_figure_is_the_exact_one`, `test_the_reservations_come_in_the_order_they_were_booked_then_by_id`, `test_a_device_reserved_by_one_and_crossed_by_another_is_rounded_once`); `services/reservations/tests/test_report_row_order_live_pg.py` (`test_an_update_that_changes_no_value_changes_no_figure_and_no_name`, `test_a_write_between_the_reads_gives_the_report_of_the_first_read`)
 

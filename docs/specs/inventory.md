@@ -407,7 +407,7 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   that does not (INV-COL-8; issue #2494: an update took a blank part number). Null still
   clears the part number. \
   Enforced in: `services/inventory/app/schemas/template.py` (`TemplateString`, `TemplateCreate`, `TemplateUpdate`) \
-  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_device_template_rejects_whitespace_vendor`); `services/inventory/tests/test_template_schema_validators.py` (`test_template_part_number_whitespace_rejected`); `services/inventory/tests/test_not_blank.py` (`test_a_field_and_its_update_refuse_the_same_values`, `test_a_null_and_an_absent_part_number_are_accepted`, `test_a_template_stored_with_a_blank_part_number_keeps_it_until_it_is_changed`, `test_an_import_row_with_a_blank_part_number_is_rejected_new_or_stored`)
+  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_device_template_rejects_whitespace_vendor`); `services/inventory/tests/test_template_schema_validators.py` (`test_template_part_number_whitespace_rejected`); `services/inventory/tests/test_not_blank.py` (`test_a_field_and_its_update_refuse_the_same_values`, `test_a_null_and_an_absent_part_number_are_accepted`, `test_a_template_stored_with_a_blank_part_number_keeps_it_until_it_is_changed`, `test_an_import_row_with_a_blank_part_number_is_rejected_new_or_stored`, `test_what_an_export_of_rows_stored_blank_does_when_it_is_imported_back`)
 - **INV-TPL-11.** A `port` template may not carry a driver, and only a `dynamic` template
   may carry a hypervisor. \
   Enforced in: `services/inventory/app/schemas/template.py` (`validate_sections`) \
@@ -2378,9 +2378,12 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   leaves empty, so
   an omitted driver, vendor, model, exclusive flag, or other field keeps its stored
   value; an empty `sections` list is left out too (INV-BULK-30). HERD's own export, imported back unchanged, therefore writes to each template
-  its own values, whatever characters the names hold. \
+  its own values, whatever characters the names hold. A template stored with a
+  value that a later rule refuses is rejected instead, with the field in the reason: a part
+  number of nothing but white space (INV-COL-8) is one. So is a template stored with an
+  empty name, as a row without a name. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_templates`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_template_reimport_omitting_vendor_model_preserves_them`, `test_an_export_imported_back_unchanged_changes_nothing_stored`, `test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`, `test_an_export_of_every_kind_of_template_imported_back_changes_nothing_stored`, `test_a_template_import_report_is_exact_and_each_cell_lands`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_templates_omitting_exclusive_preserves_existing`, `test_import_templates_omitting_driver_preserves_existing`)
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_template_reimport_omitting_vendor_model_preserves_them`, `test_an_export_imported_back_unchanged_changes_nothing_stored`, `test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`, `test_an_export_of_every_kind_of_template_imported_back_changes_nothing_stored`, `test_a_template_import_report_is_exact_and_each_cell_lands`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_templates_omitting_exclusive_preserves_existing`, `test_import_templates_omitting_driver_preserves_existing`); `services/inventory/tests/test_not_blank.py` (`test_what_an_export_of_rows_stored_blank_does_when_it_is_imported_back`)
 - **INV-BULK-30.** A template row is reported `update` only when the template then holds
   every value the row carries in the import's columns (issue #2397), as INV-BULK-12 says
   of a device row. The value is the cell's as the import reads it, which is not always the
@@ -3109,14 +3112,16 @@ upload and `DriverUpdate`.
   part number; and a hypervisor's endpoint and type. A blank value, an empty one included,
   answers 422 `Value error, must not be blank or whitespace` naming the field (issues #2407
   and #2494: a template could be created with an empty name, and a device, a port, a
-  template, a device group, and a driver with a name of spaces). Any other value is kept as
+  template, a device group, and a driver with a name of spaces); in a driver upload an empty
+  `name` is an absent one, `Field required`. Any other value is kept as
   sent, a space at its start or end included. A null and an omitted field are not judged by
   it. A bulk port prefix may be blank (INV-PORT-5). \
   No migration changes a row stored blank before the rule: it is read, listed, and exported
   as it is, and it can be deleted. An update that leaves the field out changes the rest and
   keeps the blank value; one that sends it again is refused, whether or not it is the
   stored value, so a page that sends every field asks for a name first. An import row that
-  matches such a device or template by its blank name updates it (INV-BULK-8). \
+  matches such a device or template by its name of white space updates it (INV-BULK-8); one
+  with an empty name is rejected as a row without a name. \
   A unit check fails when a request string that inventory's classification says is written
   to a `String(n)` column takes a blank value and is not named exempt with its reason, and
   another when a schema module asks by itself whether a stripped text is empty. The first
