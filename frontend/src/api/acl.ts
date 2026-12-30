@@ -46,7 +46,7 @@ export function useCreateGrant() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createGrant,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["grants"] }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["grants"] }),
   });
 }
 

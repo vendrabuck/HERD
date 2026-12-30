@@ -269,6 +269,10 @@ export function useUpdateDevice() {
       // The cables carry the names of the devices at their ends (TOPO-CONN-15).
       queryClient.invalidateQueries({ queryKey: ["connections"] });
     },
+    onError: (_err, { id }) => {
+      readAgainWithoutWaiting(queryClient, { queryKey: deviceKeys.detail(id) });
+      readAgainWithoutWaiting(queryClient, { queryKey: deviceKeys.lists() });
+    },
   });
 }
 
@@ -439,7 +443,7 @@ export function useCreateDevice() {
     onSuccess: (created) => {
       // Seed the detail cache so an immediate navigate-to-detail is instant.
       queryClient.setQueryData(deviceKeys.detail(created.id), created);
-      queryClient.invalidateQueries({ queryKey: deviceKeys.lists() });
     },
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: deviceKeys.lists() }),
   });
 }

@@ -149,7 +149,7 @@ export function useCreateDeviceGroup() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createDeviceGroup,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["deviceGroups"] }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["deviceGroups"] }),
   });
 }
 
@@ -157,7 +157,7 @@ export function useUpdateDeviceGroup() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: updateDeviceGroup,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["deviceGroups"] }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["deviceGroups"] }),
   });
 }
 

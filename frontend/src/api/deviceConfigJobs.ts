@@ -126,7 +126,7 @@ export function useScheduleApplyJob(deviceId: string | undefined) {
       scheduled_for: string;
       reservation_id?: string;
     }) => scheduleJob(deviceId!, versionId, body),
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["devices", deviceId, "apply-jobs"] }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["devices", deviceId, "apply-jobs"] }),
   });
 }
 
@@ -255,9 +255,9 @@ export function useConfirmDryRunApply() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (jobId: string) => confirmDryRunApply(jobId),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["apply-jobs"] });
-      queryClient.invalidateQueries({ queryKey: ["devices"] });
+    onSettled: () => {
+      readAgainWithoutWaiting(queryClient, { queryKey: ["apply-jobs"] });
+      readAgainWithoutWaiting(queryClient, { queryKey: ["devices"] });
     },
   });
 }

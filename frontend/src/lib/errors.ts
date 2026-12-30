@@ -122,6 +122,16 @@ export function errorDetail(err: unknown, fallback: string): string {
 }
 
 /**
+ * Whether a HERD service wrote the answer of a failed request: its body is JSON
+ * with a `detail`, a text or an object. The gateway's own answers have none.
+ */
+export function wroteDetail(err: unknown): boolean {
+  const detail = responseDetail(err);
+  if (typeof detail === "string") return detail.trim() !== "";
+  return typeof detail === "object" && detail !== null;
+}
+
+/**
  * The HTTP status of a failed request's answer, or null when the failure
  * carries none (no answer arrived, or the client refused the answer).
  */

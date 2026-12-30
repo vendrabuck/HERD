@@ -1,3 +1,4 @@
+import { useCallback } from "react";
 import {
   useQuery,
   useQueries,
@@ -17,7 +18,10 @@ import type {
 } from "@/types/connection.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
 import { readAgainWithoutWaiting } from "./readAgain";
-import apiClient from "./client";
+import { hasFields, isListOf, isString } from "@/lib/errors";
+import { usableAnswer } from "@/lib/removalOutcome";
+import { forTheAccountSignedIn } from "@/lib/signedInAccount";
+import apiClient, { withClientTimeout } from "./client";
 import { fetchAllPages } from "./paging";
 
 async function fetchPaginatedConnections(
@@ -33,16 +37,29 @@ async function fetchPaginatedConnections(
 
 async function createConnection(data: ConnectionCreate): Promise<Connection> {
   const resp = await apiClient.post<Connection>("/cabling/connections", data);
-  return resp.data;
+  return usableAnswer(resp.data, (answer) => hasFields(answer, { id: isString }));
 }
 
 // Server-side cap on items per bulk request; the UI refuses to submit past it
 // rather than letting the whole batch 422 on the boundary.
 export const BULK_CONNECTION_LIMIT = 200;
 
+/** One row per item sent, each created or rejected: with a row missing, what was stored is not known. */
+function answersEachItem(answer: unknown, count: number): boolean {
+  const rows = (answer as Partial<BulkConnectionResult> | null | undefined)?.rows;
+  const isRow = (row: unknown) =>
+    hasFields(row, {
+      index: (value) => Number.isInteger(value),
+      status: (value) => value === "created" || value === "rejected",
+    });
+  if (!isListOf(rows, isRow) || rows.length !== count) return false;
+  const answered = new Set((rows as { index: number }[]).map((row) => row.index));
+  return Array.from({ length: count }, (_, index) => index).every((index) => answered.has(index));
+}
+
 async function createConnectionsBulk(items: ConnectionCreate[]): Promise<BulkConnectionResult> {
   const resp = await apiClient.post<BulkConnectionResult>("/cabling/connections/bulk", { items });
-  return resp.data;
+  return usableAnswer(resp.data, (answer) => answersEachItem(answer, items.length));
 }
 
 async function deleteConnection(id: string): Promise<void> {
@@ -83,38 +100,61 @@ export function usePaginatedConnections(skip = 0, limit = 50, deviceId?: string)
 // Every connection with this device on either side, across all pages (issue
 // #1336): port availability and the cabled-to column must see every cable.
 export function useDeviceConnections(deviceId: string | undefined) {
-  return useQuery({
+  return useQuery({ ...deviceConnections(deviceId ?? ""), enabled: !!deviceId });
+}
+
+function deviceConnections(deviceId: string) {
+  return {
     queryKey: ["connections", "device", deviceId],
-    queryFn: () =>
-      fetchAllPages((skip, limit) => fetchPaginatedConnections(skip, limit, deviceId!)),
-    enabled: !!deviceId,
-  });
+    queryFn: () => fetchAllPages((skip, limit) => fetchPaginatedConnections(skip, limit, deviceId)),
+  };
+}
+
+/** The limit on the read that shows what a create with no usable answer stored. */
+export const CABLES_READ_AGAIN_LIMIT_MS = 15_000;
+
+const isCable = (cable: unknown) =>
+  hasFields(cable, { device_a_id: isString, port_a: isString, device_b_id: isString, port_b: isString });
+
+/**
+ * Reads a device's connections now, for the form that sent a create with no usable
+ * answer (issue #2574). The create's hook has invalidated the list by then, so no
+ * answer from before the create stands in for this one. Fails past its limit.
+ */
+export function useReadDeviceConnections() {
+  const queryClient = useQueryClient();
+  return useCallback(
+    (deviceId: string): Promise<Connection[]> =>
+      withClientTimeout(CABLES_READ_AGAIN_LIMIT_MS, async () => {
+        const cables = await forTheAccountSignedIn(() =>
+          queryClient.fetchQuery({ ...deviceConnections(deviceId), staleTime: 0 }),
+        );
+        return usableAnswer(cables, (answer) => isListOf(answer, isCable));
+      }),
+    [queryClient],
+  );
 }
 
 export function useCreateConnection() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createConnection,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["connections"] });
-    },
+    networkMode: "always",
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["connections"] }),
   });
 }
 
 /**
- * Bulk create, invalidating the same ["connections"] key as useCreateConnection.
- *
- * The invalidation is unconditional on a settled request: a partially rejected
- * batch still returns 200 and still created its accepted rows, so skipping the
- * refetch when `rejected > 0` would leave the connections table stale.
+ * Bulk create. The connections are read again however it ends, as for
+ * useCreateConnection: a partly rejected batch created its accepted rows, and one with
+ * no usable answer may have created them all (issue #2574).
  */
 export function useCreateConnectionsBulk() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createConnectionsBulk,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["connections"] });
-    },
+    networkMode: "always",
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["connections"] }),
   });
 }
 

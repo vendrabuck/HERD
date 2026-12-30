@@ -7,7 +7,9 @@ import type {
   TokenResponse,
   User,
 } from "@/types/auth.types";
+import { SETTINGS_SAVE_LIMIT_MS } from "./boundWrites";
 import apiClient, { LOGIN_TIMEOUT_MS, logoutUnderRefreshLock, withClientTimeout } from "./client";
+import { readAgainWithoutWaiting } from "./readAgain";
 import { useAuthStore } from "@/stores/authStore";
 import { parseLoginOptions, parseOidcExchange, type OidcExchangeResult } from "@/lib/sso";
 
@@ -34,7 +36,9 @@ async function login(data: LoginRequest): Promise<TokenResponse> {
 }
 
 async function register(data: RegisterRequest): Promise<User> {
-  const resp = await apiClient.post<User>("/auth/register", data);
+  const resp = await apiClient.post<User>("/auth/register", data, {
+    limitMs: SETTINGS_SAVE_LIMIT_MS,
+  });
   return resp.data;
 }
 
@@ -44,7 +48,9 @@ async function getCurrentUser(): Promise<User> {
 }
 
 async function updateMyProfile(profile: ProfileUpdate): Promise<User> {
-  const resp = await apiClient.patch<User>("/auth/me/profile", profile);
+  const resp = await apiClient.patch<User>("/auth/me/profile", profile, {
+    limitMs: SETTINGS_SAVE_LIMIT_MS,
+  });
   return resp.data;
 }
 
@@ -157,9 +163,17 @@ export function useUpdateMyProfile() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: updateMyProfile,
+    // Never paused for the network: a paused save would hold the form without end.
+    networkMode: "always",
     onSuccess: (user) => {
       queryClient.setQueryData(["currentUser"], user);
       queryClient.invalidateQueries({ queryKey: ["adminUsers"] });
+    },
+    // With no usable answer the save may be stored: the account is read again, so the
+    // form shows what is.
+    onError: () => {
+      readAgainWithoutWaiting(queryClient, { queryKey: ["currentUser"] });
+      readAgainWithoutWaiting(queryClient, { queryKey: ["adminUsers"] });
     },
   });
 }

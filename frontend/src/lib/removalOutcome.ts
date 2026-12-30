@@ -1,36 +1,65 @@
 import toast, { type ToastOptions } from "react-hot-toast";
-import { mayHaveBeenCreated } from "@/api/oneTimeSecret";
-import { errorDetail, responseStatus } from "@/lib/errors";
+import { errorDetail, responseStatus, wroteDetail } from "@/lib/errors";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 
 /**
- * Whether a failed removal, restore, or bell action may still have taken
- * effect, by its route's outcome rule. Each route's rule is read from the
- * route itself and written down in the removal route table
- * (`src/test/removal/removalRoutes.ts`).
+ * Whether a failed write may still have taken effect, by its route's outcome
+ * rule. The two rules below are the ONE judgment of it in the frontend: no page
+ * reads a status to decide it (`src/test/lint/writeEnds.test.ts`). Each removal
+ * route's rule is read from the route itself and written down in the removal
+ * route table (`src/test/removal/removalRoutes.ts`).
  */
-export type RemovalOutcomeRule = (err: unknown) => boolean;
-
-/**
- * The shared outcome rule (`mayHaveBeenCreated`): the route answers its 4xx
- * and its 503 with nothing changed (it refuses before it acts, and its only
- * 503 is raised before it acts or comes from the gateway), so only another
- * failure (no answer, an unreadable one, a 500, a gateway 502 or 504) may
- * have taken effect. The default for every helper here.
- */
-export const REFUSES_WITH_4XX_OR_503: RemovalOutcomeRule = mayHaveBeenCreated;
+export type WriteOutcomeRule = (err: unknown) => boolean;
 
 /**
  * The rule of a route that may answer 503 after it acted: a proxy that maps
  * the upstream service's 5xx, or a lost upstream answer, to its own 503 (the
- * reservations service's fork version restore, the notifications service's
- * preferences save). Only a 4xx means nothing changed; every other failure, a
- * 503 included, may have taken effect.
+ * reservations service's fork version restore and wiring retry, the
+ * notifications service's preferences save). Only a 4xx means nothing changed.
+ * Every other failure may have taken effect: no answer (a network error, a
+ * timeout, a cancelled request), an answer the client could not read, a 2xx of
+ * the wrong shape (`UnusableAnswerError`), any 5xx, a 503 included, and any
+ * other status that reaches the caller as a failure.
  */
-export const REFUSES_WITH_4XX_ONLY: RemovalOutcomeRule = (err) => {
+export const REFUSES_WITH_4XX_ONLY: WriteOutcomeRule = (err) => {
   const status = responseStatus(err);
   return !(status !== null && status >= 400 && status <= 499);
 };
+
+/**
+ * The shared rule, and the default for every helper here: the route answers its
+ * 4xx and its 503 before it changes anything, so either means nothing changed.
+ * A 503 counts only when a service wrote it (`wroteDetail`): one from the
+ * gateway, or from a proxy before it, promises nothing about a request that may
+ * have been passed on.
+ */
+export const REFUSES_WITH_4XX_OR_503: WriteOutcomeRule = (err) =>
+  REFUSES_WITH_4XX_ONLY(err) && !(responseStatus(err) === 503 && wroteDetail(err));
+
+/**
+ * The error of a 2xx answer its caller cannot use: the write was taken, and what
+ * it did is not known. It carries nothing from the answer.
+ */
+export class UnusableAnswerError extends Error {
+  constructor() {
+    super("The answer did not hold what this request answers");
+    this.name = "UnusableAnswerError";
+  }
+}
+
+/** `answer` where `isUsable` accepts it; any other is an `UnusableAnswerError`. */
+export function usableAnswer<T>(answer: T, isUsable: (answer: unknown) => boolean): T {
+  if (!isUsable(answer)) throw new UnusableAnswerError();
+  return answer;
+}
+
+/**
+ * The text of a write that got no usable answer: `may` says what it may have
+ * done ("the grant may have been created"), `check` where that shows.
+ */
+export function answerLostText(may: string, check = "the list"): string {
+  return `No usable answer came back, so ${may}. Check ${check} before trying again.`;
+}
 
 /**
  * What a refusal says: a fixed fallback shown when the service sent no text
@@ -45,28 +74,26 @@ function refusalText(err: unknown, refusal: RefusalText): string {
 }
 
 /**
- * The text for a failed delete, revoke, restore, or bell action. A refusal
+ * The text for a failed write. A refusal
  * (`rule` says nothing changed) shows the service's text (`refusal`, see
  * `RefusalText`); any other failure (no answer, an unreadable one, a 500, a
  * gateway 502 or 504, and a 503 where `rule` is `REFUSES_WITH_4XX_ONLY`) may
  * have taken effect, and `lostText` says so. The notification bell shows it
- * inline (INTEG-UI-10); `toastRemovalFailure` shows it in a toast.
+ * inline (INTEG-UI-10); `toastWriteFailure` shows it in a toast.
  */
-export function removalFailureText(
+export function writeFailureText(
   err: unknown,
   lostText: string,
   refusal: RefusalText,
-  rule: RemovalOutcomeRule = REFUSES_WITH_4XX_OR_503,
+  rule: WriteOutcomeRule = REFUSES_WITH_4XX_OR_503,
 ): string {
   return rule(err) ? lostText : refusalText(err, refusal);
 }
 
 /**
- * A failed removal or restore on a page (every page in the removal route
- * table that shows its outcome in a toast: the list pages' deletes, the API
- * Tokens page's revoke, the fork version restore), and a failed save of the
- * notification settings (INTEG-UI-5). A refusal shows
- * `removalFailureText`'s refusal text in a toast; a failure that may have
+ * A failed write on a page: a create, an add, a save, a removal, a restore. A
+ * refusal shows
+ * `writeFailureText`'s refusal text in a toast; a failure that may have
  * taken effect shows `lostText` in a toast that stays until dismissed. The
  * caller's hook reads the list again whatever the outcome, and does not make
  * the failure wait for that read, so the message comes first and the list
@@ -74,11 +101,11 @@ export function removalFailureText(
  * refusal that holds operator text (`BREAK_ANYWHERE_CLASS`). `lostToastId` names
  * the toast that stays, for a caller that takes it down itself.
  */
-export function toastRemovalFailure(
+export function toastWriteFailure(
   err: unknown,
   lostText: string,
   refusal: RefusalText,
-  rule: RemovalOutcomeRule = REFUSES_WITH_4XX_OR_503,
+  rule: WriteOutcomeRule = REFUSES_WITH_4XX_OR_503,
   refusalOptions?: ToastOptions,
   lostToastId?: string,
 ): void {

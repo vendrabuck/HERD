@@ -9,6 +9,7 @@ import type {
 import { hasFields, isString, isStringList, responseStatus } from "@/lib/errors";
 import { readAgainWithoutWaiting } from "./readAgain";
 import apiClient from "./client";
+import { REFUSES_WITH_4XX_OR_503 } from "@/lib/removalOutcome";
 import { useOneTimeSecretRequest } from "./oneTimeSecret";
 
 // The integration service's webhook routes (`services/integration/app/routers/webhooks.py`),
@@ -107,7 +108,10 @@ export function useSetWebhookActive() {
   return useMutation({
     mutationFn: setWebhookActive,
     onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: WEBHOOKS_KEY }),
-    onError: (err) => refetchListOnNotFound(queryClient, err),
+    onError: (err) => {
+      if (REFUSES_WITH_4XX_OR_503(err)) readAgainWithoutWaiting(queryClient, { queryKey: WEBHOOKS_KEY });
+      else refetchListOnNotFound(queryClient, err);
+    },
   });
 }
 

@@ -13,7 +13,7 @@ import type {
 } from "@/types/topology.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
 import type { TopologyOwnerFilter, TopologySortField } from "@/lib/topologyFilters";
-import apiClient, { rejectOnAbort, withClientTimeout } from "./client";
+import apiClient, { withClientTimeout } from "./client";
 import { readAgainWithoutWaiting } from "./readAgain";
 import { fetchAllPages, uniqueById } from "./paging";
 import {
@@ -29,7 +29,7 @@ import { AxiosError, type AxiosResponse } from "axios";
 import { UNREADABLE_ANSWER_CODE, UNREADABLE_ANSWER_MESSAGE } from "./answerGuard";
 import { refusedByReservationLabel } from "@/lib/connectionSharing";
 import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
-import { REFUSES_WITH_4XX_ONLY, toastRemovalFailure } from "@/lib/removalOutcome";
+import { answerLostText, REFUSES_WITH_4XX_ONLY, toastWriteFailure } from "@/lib/removalOutcome";
 import { isStoredCanvas } from "@/lib/topologySaveConflict";
 
 // The list controls the Topologies page sends (issue #958). Every field is
@@ -119,12 +119,9 @@ export async function judgeLostTopologyWrite(
   let sent: unknown;
   try {
     [topology, sent] = await withClientTimeout(LOST_WRITE_READ_TIMEOUT_MS, (signal) =>
-      Promise.race([
-        Promise.all([
-          apiClient.get<TopologyDetail>(`/cabling/topologies/${id}`, { signal }).then(usableTopology),
-          sentCanvas(signal),
-        ]),
-        rejectOnAbort(signal),
+      Promise.all([
+        apiClient.get<TopologyDetail>(`/cabling/topologies/${id}`, { signal }).then(usableTopology),
+        sentCanvas(signal),
       ]),
     );
   } catch {
@@ -299,8 +296,12 @@ export function useCreateTopology() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createTopology,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["topologies"] }),
-    onError: (err) => toast.error(errorDetail(err, "Failed to create topology")),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["topologies"] }),
+    onError: (err) => toastWriteFailure(
+        err,
+        answerLostText("the topology may have been created", "the Topologies page"),
+        "Failed to create topology",
+      ),
   });
 }
 
@@ -365,7 +366,7 @@ export function useDeleteTopology() {
     // rule holds (issue #1782). The list is read again whatever the failure,
     // without making the message wait for it.
     onError: (err) => {
-      toastRemovalFailure(err, TOPOLOGY_DELETE_ANSWER_LOST_TEXT, topologyDeleteRefusalText);
+      toastWriteFailure(err, TOPOLOGY_DELETE_ANSWER_LOST_TEXT, topologyDeleteRefusalText);
       readAgainWithoutWaiting(queryClient, { queryKey: ["topologies"] });
     },
   });
@@ -390,10 +391,14 @@ export function useCloneTopology() {
   return useMutation({
     mutationFn: cloneTopology,
     onSuccess: (data) => {
-      queryClient.invalidateQueries({ queryKey: ["topologies"] });
       queryClient.setQueryData(["topologies", data.id], data);
     },
-    onError: (err) => toast.error(errorDetail(err, "Failed to clone topology")),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["topologies"] }),
+    onError: (err) => toastWriteFailure(
+        err,
+        answerLostText("the copy may have been created", "the Topologies page"),
+        "Failed to clone topology",
+      ),
   });
 }
 
