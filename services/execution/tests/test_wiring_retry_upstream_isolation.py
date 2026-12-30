@@ -387,9 +387,9 @@ def _fabric_failing_for(switch_a: uuid.UUID, exc_type):
 async def test_l2_fabric_lookup_failure_skips_only_that_reservation():
     """A's build row has no usable allocation (the nil placeholder), so the retry
     re-resolves it through the fabric lookup, which cabling cannot answer for A's
-    switch. A also holds a release row. The re-resolution failure skips A's apply
-    altogether: neither row is driven or re-parked with the no-allocation reason, no
-    allocation is minted, and B's release on another switch is still driven."""
+    switch. A also holds a release row, which needs no lookup and is driven. The build row
+    is neither driven nor re-parked with the no-allocation reason, no allocation is minted,
+    and B's release on another switch is still driven."""
     switch_a, a_release, a_build, b_id = await _seed_fabric_case()
     before = await _snapshot("l2")
     async with TestSessionLocal() as s:
@@ -400,13 +400,13 @@ async def test_l2_fabric_lookup_failure_skips_only_that_reservation():
 
     after = await _snapshot("l2")
     assert after[b_id][0] == "RELEASED", "the other reservation is driven"
-    assert calls == ["login", "remove_from_vlan", "logout"], "only B's switch was driven"
+    assert calls == ["login", "remove_from_vlan", "logout"] * 2, "the two releases alone"
     assert after[a_build] == before[a_build], "not re-parked with the no-allocation reason"
-    assert after[a_release] == before[a_release], "A's release waits for the next tick too"
+    assert after[a_release][0] == "RELEASED", "A's release asks cabling nothing"
     async with TestSessionLocal() as s:
         allocations_after = len((await s.execute(select(VlanAssignment))).scalars().all())
     assert allocations_after == allocations_before, "nothing is allocated for A"
-    assert (stats["released"], stats["still_failed"], stats["skipped_upstream"]) == (1, 2, 2)
+    assert (stats["released"], stats["still_failed"], stats["skipped_upstream"]) == (2, 1, 1)
 
 
 async def test_l2_fabric_lookup_error_other_than_transient_still_drops_the_layer():

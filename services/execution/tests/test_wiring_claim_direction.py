@@ -601,6 +601,7 @@ def _staged_park(layer: str, parker_rows: list, run_parker, stack: ExitStack, cl
         ("app.services.nats_consumer._wired_ports_by_device", lambda wires: {}),
         ("app.services.driver_loader.load_driver", AsyncMock(side_effect=_load)),
         ("app.services.driver_loader.get_driver_metadata", AsyncMock(return_value={})),
+        ("app.services.vlan_service.fetch_fabric_id", AsyncMock(return_value=uuid.uuid4())),
     ):
         stack.enter_context(patch(target, value))
     return resaved, reader

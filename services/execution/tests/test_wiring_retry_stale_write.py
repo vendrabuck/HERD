@@ -157,6 +157,7 @@ def _patches(driver_side_effect):
             "app.services.nats_consumer._run_driver_with_retry",
             new=AsyncMock(side_effect=driver_side_effect),
         ),
+        patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)),
     ]:
         stack.enter_context(p)
     return stack
