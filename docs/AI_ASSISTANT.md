@@ -61,7 +61,7 @@ With `AI_WRITE_TOOLS_ENABLED=true` the assistant can prepare a configuration cha
 
 1. The model reads the device's configuration schema, then stores a new version. The version stays in the device's configuration history whether or not you apply it.
 2. It schedules a dry run of that version. The dialog **Review AI-proposed change** opens with the plan, the dry run's status, and the commands the driver would send.
-3. **Confirm and apply** is available once the dry run has succeeded, and schedules the real apply. **Cancel dry-run** stops a dry run that has not started. **Close** leaves everything as it is: nothing is applied.
+3. **Confirm and apply** is available once the dry run has succeeded and the dialog has read its commands (or that none were recorded), and schedules the real apply. **Cancel dry-run** stops a dry run that has not started. **Close** leaves everything as it is: nothing is applied.
 
 ## Reference material
 

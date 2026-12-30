@@ -238,7 +238,7 @@ describe("ReservationRoutesTab", () => {
     // With one batch request, a request failure means no routes at all were
     // resolved; the tab surfaces its error state instead of guessing per pair.
     await waitFor(() =>
-      expect(screen.getByText("Failed to load routes.")).toBeInTheDocument(),
+      expect(screen.getByRole("alert")).toHaveTextContent("Could not load routes. boom"),
     );
   });
 });

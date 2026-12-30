@@ -87,6 +87,9 @@ async function addDynamicEntry() {
 beforeEach(() => {
   toastSuccess.mockClear();
   toastError.mockClear();
+  // Both lists answer unless a test says otherwise: one that fails says so in the dialog.
+  mockPurposeCategories();
+  mockDynamicTemplates([]);
 });
 
 describe("CreateReservationModal", () => {

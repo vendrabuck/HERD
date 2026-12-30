@@ -243,7 +243,10 @@ describe("activity through HERD on the Details tab (RES-ACTIVITY-12)", () => {
   it("says when the figure could not be loaded", async () => {
     activityStatus = 503;
     renderModal(BASE);
-    await waitFor(() => expect(group().getByText("Activity could not be loaded")).toBeInTheDocument());
+    await waitFor(() =>
+      expect(group().getByRole("alert")).toHaveTextContent("Could not load activity."),
+    );
+    expect(group().getByRole("button", { name: "Retry loading activity" })).toBeInTheDocument();
   });
 
   it("never calls a reservation idle, inactive, unused, or wasted", async () => {

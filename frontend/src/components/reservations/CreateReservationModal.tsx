@@ -23,20 +23,20 @@ import {
   type WindowConflictDetail,
 } from "@/lib/errors";
 import { isBlockingRouteProblem } from "@/lib/l3";
-import { purposeCategoryLabel } from "@/lib/purposeCategories";
+import {
+  isCategoryAnswer,
+  purposeCategoryChoices,
+  purposeCategoryLabel,
+} from "@/lib/purposeCategories";
+import { ReadFailure } from "@/components/ui/ReadFailure";
+import { loadState } from "@/lib/loadState";
+import { clampCount, MAX_DYNAMIC_REQUESTS, type DynamicEntry } from "@/lib/dynamicEntries";
 import { createAvailabilityRequest } from "@/lib/availability";
 import { defaultWindowInputs } from "@/lib/localDateTimeInput";
 import type { DeviceAvailability, DynamicRequestSpec, Reservation } from "@/types/reservation.types";
+import { DynamicInstancesField } from "./DynamicInstancesField";
 import { BusyDeviceList, WindowAvailability } from "./WindowAvailability";
 import type { InvalidRoute } from "@/types/topology.types";
-
-// Mirrors the backend cap: ReservationCreate.dynamic_requests has max_length=50.
-const MAX_DYNAMIC_REQUESTS = 50;
-
-export interface DynamicEntry {
-  templateId: string;
-  count: number;
-}
 
 /** A refused device of a window-conflict 409, in the shape the busy list renders. */
 function refusedAsBusy(conflict: WindowConflictDetail): DeviceAvailability[] {
@@ -49,12 +49,6 @@ function refusedAsBusy(conflict: WindowConflictDetail): DeviceAvailability[] {
     free_at_is_lower_bound: c.free_at_is_lower_bound ?? false,
     busy: c.busy ?? [],
   }));
-}
-
-function clampCount(raw: number): number {
-  if (Number.isNaN(raw) || raw < 1) return 1;
-  if (raw > MAX_DYNAMIC_REQUESTS) return MAX_DYNAMIC_REQUESTS;
-  return Math.floor(raw);
 }
 
 interface CreateReservationModalProps {
@@ -142,11 +136,12 @@ export function CreateReservationModal({
 
   // Only fetch dynamic templates while the modal is open; this component stays
   // mounted (closed) on pages like the topology editor.
-  const { data: dynamicTemplates } = useTemplates("dynamic", { enabled: open });
+  const dynamicTemplatesQuery = useTemplates("dynamic", { enabled: open });
   // A loading or failed category fetch must never block submission: the
   // select just stays disabled at its "Unclassified" default (issue #646).
   const purposeCategories = usePurposeCategories();
-  const categoryOptions = purposeCategories.data?.categories ?? [];
+  const categoryOptions = purposeCategoryChoices(purposeCategories);
+  const categoriesRead = loadState(purposeCategories, undefined, isCategoryAnswer) === "loaded";
 
   const { data: aiStatus } = useAIStatus();
   const purposeClassificationEnabled = !!aiStatus?.purpose_classification;
@@ -203,21 +198,6 @@ export function CreateReservationModal({
   const creating = checking || create.isPending;
   const hasResources = deviceIds.length > 0 || totalDynamic > 0;
 
-  const addEntry = () => {
-    if (!dynamicTemplates || dynamicTemplates.length === 0) return;
-    setDynamicEntries((entries) => [...entries, { templateId: dynamicTemplates[0].id, count: 1 }]);
-  };
-
-  const updateEntry = (index: number, patch: Partial<DynamicEntry>) => {
-    setDynamicEntries((entries) =>
-      entries.map((entry, i) => (i === index ? { ...entry, ...patch } : entry)),
-    );
-  };
-
-  const removeEntry = (index: number) => {
-    setDynamicEntries((entries) => entries.filter((_, i) => i !== index));
-  };
-
   // A refused booking: named where the person can act on it, else the server's sentence.
   const sayWhyRefused = (err: unknown) => {
     // ADR 0014 phase 2 addendum (issue #34): match on the structured
@@ -252,7 +232,7 @@ export function CreateReservationModal({
     // that cannot be wired, is named here; the server's sentence holds ids.
     const byName =
       refusedByNameText(err, "Reservation refused", names.nameOf, (id) =>
-        usableName(dynamicTemplates?.find((t) => t.id === id)?.name),
+        usableName(dynamicTemplatesQuery.data?.find((t) => t.id === id)?.name),
       ) ??
       topologyKeepsDeviceOnCreateText(
         err,
@@ -361,65 +341,12 @@ export function CreateReservationModal({
           {deviceIds.length} device{deviceIds.length !== 1 ? "s" : ""} selected
         </p>
 
-        <div>
-          <p className="block text-sm font-medium text-gray-700 mb-1">Dynamic instances</p>
-          {dynamicEntries.length === 0 && (
-            <p className="text-xs text-gray-500 mb-2">
-              Book hypervisor-backed instances from a dynamic template.
-            </p>
-          )}
-          <div className="space-y-2">
-            {dynamicEntries.map((entry, i) => (
-              <div key={i} className="flex items-center gap-2">
-                <select
-                  aria-label={`Dynamic template ${i + 1}`}
-                  value={entry.templateId}
-                  onChange={(e) => updateEntry(i, { templateId: e.target.value })}
-                  className="flex-1 border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-                >
-                  {(dynamicTemplates ?? []).map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  aria-label={`Instance count ${i + 1}`}
-                  type="number"
-                  min={1}
-                  max={MAX_DYNAMIC_REQUESTS}
-                  value={entry.count}
-                  onChange={(e) => updateEntry(i, { count: clampCount(e.target.valueAsNumber) })}
-                  className="w-20 border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-                />
-                <button
-                  type="button"
-                  aria-label={`Remove dynamic request ${i + 1}`}
-                  onClick={() => removeEntry(i)}
-                  className="text-xs text-red-600 hover:text-red-800 px-2 py-1 rounded hover:bg-red-50"
-                >
-                  Remove
-                </button>
-              </div>
-            ))}
-          </div>
-          <button
-            type="button"
-            onClick={addEntry}
-            disabled={!dynamicTemplates || dynamicTemplates.length === 0}
-            className="mt-2 text-sm font-medium text-blue-600 hover:text-blue-800 disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            Add dynamic instance
-          </button>
-          {dynamicTemplates && dynamicTemplates.length === 0 && (
-            <p className="text-xs text-gray-400 mt-1">No dynamic templates available</p>
-          )}
-          {overCap && (
-            <p role="alert" className="text-xs text-red-600 mt-1">
-              A reservation can include at most {MAX_DYNAMIC_REQUESTS} dynamic instances
-            </p>
-          )}
-        </div>
+        <DynamicInstancesField
+          entries={dynamicEntries}
+          onChange={setDynamicEntries}
+          templatesQuery={dynamicTemplatesQuery}
+          overCap={overCap}
+        />
 
         <div>
           <label htmlFor="res-start" className="block text-sm font-medium text-gray-700 mb-1">
@@ -490,7 +417,7 @@ export function CreateReservationModal({
           <select
             id="res-purpose-category"
             value={purposeCategory}
-            disabled={purposeCategories.isLoading || purposeCategories.isError}
+            disabled={!categoriesRead}
             onChange={(e) => handlePurposeCategorySelect(e.target.value)}
             className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
           >
@@ -501,6 +428,14 @@ export function CreateReservationModal({
               </option>
             ))}
           </select>
+          <ReadFailure
+            what="the purpose categories"
+            query={purposeCategories}
+            isValid={isCategoryAnswer}
+            note="You can create the reservation without a category."
+            compact
+            className="mt-1"
+          />
           {purposeClassificationEnabled && (
             <div className="mt-1.5">
               {suggestion ? (

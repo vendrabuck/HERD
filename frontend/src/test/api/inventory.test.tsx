@@ -178,6 +178,14 @@ describe("inventory api hooks", () => {
 });
 
 describe("fetchDevicesByIds", () => {
+  it.each([[{}], [{ items: null }], [{ items: {} }], [[]], ["text"]])(
+    "an answer that holds no list (%j) is a failed read, never \"no such device\"",
+    async (answer) => {
+      server.use(http.post("/api/inventory/devices/batch", () => HttpResponse.json(answer)));
+      await expect(fetchDevicesByIds(["dev-1"])).rejects.toThrow();
+    },
+  );
+
   it("chunks past the 500-id server cap into multiple batch requests", async () => {
     const ids = Array.from({ length: 501 }, (_, i) => `dev-${i}`);
     const bodies: string[][] = [];

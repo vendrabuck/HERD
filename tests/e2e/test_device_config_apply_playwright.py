@@ -685,6 +685,8 @@ def test_dry_run_review_shows_the_transcript_and_confirm_queues_the_real_apply(p
         expected_path = f"/api/execution/runs/{fired['run_id']}/commands"
         assert transcript_requests, "the dialog never requested a transcript"
         assert all(url.endswith(expected_path) for url in transcript_requests), transcript_requests
+        # Confirm waits for the commands the person reads (CFG-UI-6).
+        expect(confirm).to_be_enabled()
 
         pw_page.mouse.move(*PW_OFF_TOASTER)
         response = pw_click_for_response(

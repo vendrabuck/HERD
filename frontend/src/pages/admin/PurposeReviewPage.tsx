@@ -15,14 +15,19 @@ import { Pagination } from "@/components/ui/Pagination";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { PurposeCategoryTag } from "@/components/reservations/PurposeCategoryTag";
 import { ValuesWithheldBadge } from "@/components/devices/ValuesWithheldBadge";
-import { purposeCategoryLabel } from "@/lib/purposeCategories";
+import {
+  isCategoryAnswer,
+  purposeCategoryChoices,
+  purposeCategoryLabel,
+} from "@/lib/purposeCategories";
 import { suggestionDistribution, suggestionTopCategory } from "@/lib/purposeClassify";
 import { errorDetail } from "@/lib/errors";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
+import { ReadFailure, UnreadChoicesOption } from "@/components/ui/ReadFailure";
 import { NameOrWords } from "@/components/ui/NameOrWords";
 import { userLabel, type NameLabel } from "@/lib/nameLabels";
-import { loadState } from "@/lib/loadState";
-import type { PurposeReviewItem } from "@/types/reservation.types";
+import { loadState, type LoadableQuery } from "@/lib/loadState";
+import type { PurposeCategoriesResponse, PurposeReviewItem } from "@/types/reservation.types";
 
 // Admin review surface for AI purpose suggestions (issue #646 phase 2, ADR
 // 0013 point 10). Lists reservations that carry a suggestion still awaiting
@@ -39,8 +44,8 @@ export function PurposeReviewPage() {
 
   const reviewQuery = usePurposeReview(skip, PAGE_SIZE, categoryFilter || undefined);
   const { data } = reviewQuery;
-  const { data: categoriesData } = usePurposeCategories();
-  const categories = categoriesData?.categories ?? [];
+  const categoriesQuery = usePurposeCategories();
+  const categories = purposeCategoryChoices(categoriesQuery);
   const usersQuery = useAllUsers();
 
   const accept = useAcceptPurposeSuggestion();
@@ -153,8 +158,15 @@ export function PurposeReviewPage() {
                 {purposeCategoryLabel(c)}
               </option>
             ))}
+            <UnreadChoicesOption query={categoriesQuery} isValid={isCategoryAnswer} />
           </select>
         </div>
+        <ReadFailure
+          what="the purpose categories"
+          query={categoriesQuery}
+          isValid={isCategoryAnswer}
+          note="The Category filter and Accept as... have no categories to choose from until they load."
+        />
 
         <LoadErrorNotice what="the review queue" query={reviewQuery} className="mb-3" />
         {state === "loading" ? (
@@ -190,6 +202,7 @@ export function PurposeReviewPage() {
                       key={item.reservation_id}
                       item={item}
                       categories={categories}
+                      categoriesQuery={categoriesQuery}
                       owner={userLabel(item.user_id, usersQuery)}
                       onAccept={(category) => handleAccept(item.reservation_id, category)}
                       onDismiss={() => handleDismiss(item.reservation_id)}
@@ -213,12 +226,14 @@ const ACCEPT_UNAVAILABLE_REASON = "The suggested category is not shown";
 function PurposeReviewRow({
   item,
   categories,
+  categoriesQuery,
   owner,
   onAccept,
   onDismiss,
 }: {
   item: PurposeReviewItem;
   categories: string[];
+  categoriesQuery: LoadableQuery<PurposeCategoriesResponse>;
   owner: NameLabel;
   onAccept: (category: string | null) => void;
   onDismiss: () => void;
@@ -291,6 +306,7 @@ function PurposeReviewRow({
               {purposeCategoryLabel(c)}
             </option>
           ))}
+          <UnreadChoicesOption query={categoriesQuery} isValid={isCategoryAnswer} />
         </select>
         <button
           type="button"
