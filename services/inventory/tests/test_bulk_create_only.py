@@ -162,6 +162,11 @@ CASES = {
         ("N", {}, "create", None),
         ("N", {}, "update", _taken("N")),
     ],
+    "a name repeated in a row wrong in another way": [
+        ("N", {}, "create", None),
+        ("N", {"template_name": "Nope"}, UNKNOWN_TEMPLATE, _taken("N")),
+        ("N", {"poll_interval_seconds": "abc"}, BAD_POLL, _taken("N")),
+    ],
     "a space at the end": [
         ("X ", {}, _differs_today("X ", "X"), _differs_create_only("X ", "X")),
         ("Y ", {}, "update", _taken("Y ")),
@@ -351,6 +356,23 @@ async def test_of_two_values_the_last_one_counts(client, values, outcome):
     assert [(r["action"], r["reason"]) for r in resp.json()["rows"]] == [(action, outcome)]
 
 
+@pytest.mark.parametrize(
+    "sent",
+    [
+        {"params": {"Create_Only": "true"}},
+        {"params": {"createOnly": "true"}},
+        {"data": {"create_only": "true"}},
+    ],
+    ids=["another-case", "camel-case", "form-field"],
+)
+async def test_the_mode_is_read_from_the_query_under_its_exact_name_only(client, sent):
+    """Sent any other way it is ignored, and the import updates (docs/BULK_IMPORT_EXPORT.md)."""
+    file = {"file": ("d.json", io.BytesIO(_file([{"name": "X", **ROW}], "json")), "text/plain")}
+    resp = await client.post("/devices/import", files=file, **sent)
+    assert resp.status_code == 200, resp.text
+    assert [(r["action"], r["reason"]) for r in resp.json()["rows"]] == [("update", None)]
+
+
 @pytest.mark.parametrize("fmt", ["json", "csv"])
 async def test_the_parameter_on_the_export_changes_nothing(client, fmt):
     plain = await client.get("/devices/export", params={"format": fmt})
@@ -381,22 +403,23 @@ async def test_the_mode_asks_the_database_no_more_than_an_import_without_it(clie
     assert counts[1] == counts[0] > 0
 
 
+@pytest.mark.parametrize("name", ["X", "Y "])
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
 async def test_a_device_that_takes_the_name_after_the_judgment_is_never_updated(
-    client, monkeypatch, dry_run
+    client, monkeypatch, dry_run, name
 ):
     """The judgment says the name is free and a device has it when the row is written:
     the insert refuses it with the same reason, and the device keeps every value."""
 
-    async def judged_free(db, name):
+    async def judged_free(db, _name):
         return None
 
     monkeypatch.setattr(bulk_service, "_create_only_refusal", judged_free)
     before = await _tables()
-    items = [{"name": "X", **ROW}, {"name": "N", **ROW}]
+    items = [{"name": name, **ROW}, {"name": "N", **ROW}]
     resp = await _post(client, _file(items, "json"), "json", dry_run, create_only="true")
     assert resp.status_code == 200, resp.text
-    assert resp.content == _answer([("X", _taken("X")), ("N", "create")], dry_run)
+    assert resp.content == _answer([(name, _taken(name)), ("N", "create")], dry_run)
     after = await _tables()
     assert [row for row in after["devices"] if row["name"] != "N"] == before["devices"]
     async with SessionLocal() as db:

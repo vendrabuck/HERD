@@ -44,6 +44,7 @@ from app.services.bulk_service import (
 )
 from fastapi import HTTPException
 from pydantic import ValidationError
+from sqlalchemy import update
 from sqlalchemy.exc import (
     DBAPIError,
     IntegrityError,
@@ -346,6 +347,8 @@ _DIFFERS = (
     "no device is named 'X ', but one is named 'X', and the names differ only by a space "
     "at the start or end; "
 )
+# As long as a name may be, with the character the sentence quotes it in.
+_LONG_NAME = "it's " + "L" * 250
 
 
 async def _seed_devices(db, *names: str) -> None:
@@ -355,11 +358,27 @@ async def _seed_devices(db, *names: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "name, taken", [("X", True), ("  ", True), ("x", False), ("X ", False), ("N", False)]
+    "name, taken",
+    [
+        ("X", True),
+        ("  ", True),
+        (_LONG_NAME, True),
+        ("instance", True),
+        ("x", False),
+        ("X ", False),
+        ("N", False),
+    ],
 )
 async def test_create_only_refuses_exactly_a_stored_name(db_setup, name, taken):
+    """Whatever the stored device is: one that a reservation's dynamic request created too."""
     async with TestSessionLocal() as db:
-        await _seed_devices(db, "X", "  ")
+        await _seed_devices(db, "X", "  ", _LONG_NAME, "instance")
+        await db.execute(
+            update(Device)
+            .where(Device.name == "instance")
+            .values(topology_type="CLOUD", status="RESERVED", request_id=uuid.uuid4())
+        )
+        await db.commit()
         reason = await _create_only_refusal(db, name)
     assert reason == (f"Device with name '{name}' already exists" if taken else None)
 

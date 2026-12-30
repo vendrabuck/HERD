@@ -877,6 +877,20 @@ async def test_a_name_taken_after_a_create_only_judgment_leaves_its_device_as_it
     assert await stored() == first
 
 
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
+async def test_a_create_only_import_refuses_a_nul_before_it_asks_the_database(
+    client, lab, tag, dry_run
+):
+    """Postgres refuses to look such a name up, so it is judged first (INV-BULK-28)."""
+    base = {"template_name": lab["template"], "topology_type": "CLOUD"}
+    items = [{**base, "name": f"{lab['device']}\0"}, {**base, "name": f"after-{tag}"}]
+    resp = await _import(client, "devices", items, dry_run=dry_run, create_only=True)
+    assert _outcomes(resp) == [
+        (f"{lab['device']}\0", "reject", f"name: {NUL_TEXT_MESSAGE}"),
+        (f"after-{tag}", "create", None),
+    ]
+
+
 # Rounds of each race below, few enough for the gate.
 RACE_ROUNDS = 24
 # Where in the import the rival starts, one round after the other. A rival that starts
