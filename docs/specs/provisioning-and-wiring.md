@@ -444,7 +444,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   allocation moves the row there only while the allocation the row names is not `ACTIVE`,
   read in the same `UPDATE`: the retry re-allocates only a row it read on a released,
   unknown, or nil allocation (WIRE-RETRY-8), so a row found on an `ACTIVE` one was moved
-  there since, and the failure is written on it with its own allocation kept. \
+  there since, and the failure is written on it with its own allocation kept. On an ended
+  reservation a row the pass does not hold is not moved either (WIRE-LEDGER-17). \
   Enforced in: `services/execution/app/services/l1_assignment_service.py` (`_record_l1_failed_for_row`); `services/execution/app/services/l2_membership_service.py` (`_record_l2_failed_for_row`); `services/execution/app/services/route_service.py` (`_record_route_failed_for_row`) \
   Pinned by: `services/execution/tests/test_wiring_retry_stale_write.py` (`test_l1_tick_failure_write_never_resurrects_a_row_released_mid_flight`, `test_l2_tick_failure_write_never_resurrects_rows_released_mid_flight`, `test_l3_tick_failure_write_never_resurrects_a_pin_released_mid_flight`, `test_l2_tick_failure_write_no_ops_when_the_row_went_active`, `test_l1_tick_failure_write_applies_while_the_row_is_still_failed`); `services/execution/tests/test_l1_ledger_predicates.py` (`test_a_failure_by_row_identity_never_writes_a_row_in_another_status`, `test_a_failure_by_row_identity_fills_only_its_own_unset_connection`); `services/execution/tests/test_route_ledger_predicates.py` (`test_a_failure_by_row_identity_writes_only_that_pin`); `services/execution/tests/test_owed_removal_survives_a_moved_join.py` (`test_a_retry_failure_moves_a_row_only_off_an_allocation_that_is_not_active`)
 - **WIRE-LEDGER-9.** A successful removal, or a settlement with no driver call, flips this

@@ -1591,8 +1591,8 @@ async def record_l2_failed(
     allocation, a pinned-reason failure, a release failure, and every write on a
     reservation that is not frozen are unchanged. The row-id path records the same on a row
     the calling pass holds, also when its move onto another allocation is refused and the
-    row keeps its own; on a row it does not hold nothing was driven, and the write is
-    unchanged.
+    row keeps its own. On a row it does not hold nothing was driven: the write is unchanged,
+    but the row keeps the allocation it has (`_build_failure_after_the_end`).
 
     Issue #1413: a row parked for the removal of an add known to have landed on its
     number (JOIN_UNDO_PENDING_REMOVAL, FROZEN_JOIN_PENDING_REMOVAL) keeps naming that
