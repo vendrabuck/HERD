@@ -3345,7 +3345,7 @@ page yet.
   Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`_rehearse`); `services/ai-orchestrator/app/services/device_plan_bodies.py` (`rehearsal_items`); `services/ai-orchestrator/app/services/device_plan_results.py` (`read_report`, `is_database_failure`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_draft_is_rehearsed_stored_and_answered_and_creates_nothing`, `test_a_row_the_busy_database_did_not_judge_is_not_said_to_be_refused`, `test_no_plan_is_made_of_a_list_that_was_not_checked`, `test_a_rehearsal_refused_whole_says_so_and_makes_no_plan`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_the_stand_in_is_put_into_a_copy_for_the_rehearsal_only`)
 - **AI-PLAN-9.** What a plan shows is stored once and never changes: a refinement is a new
-  plan that names the one it came from. The fingerprint covers everything the review shows
+  plan that names the one it came from in `from_plan_id`, in the list too. The fingerprint covers everything the review shows
   and the write sends but the typed passwords, and a confirm computes it again from the
   stored plan. A confirm that names another is 409 `another_plan`. A plan that was refined
   since can still be confirmed, and writes itself. \

@@ -525,6 +525,12 @@ async def test_a_refinement_is_a_new_plan_and_the_old_one_stays_as_it_was(world)
     }
     second = (await _refine(world, first)).json()
     assert second["from_plan_id"] == first["id"] != second["id"]
+    # Both stay open, so the list says which of them came from the other.
+    listed = (await world.client.get("/admin/plans", headers=headers())).json()["items"]
+    assert {item["id"]: item["from_plan_id"] for item in listed} == {
+        first["id"]: None,
+        second["id"]: first["id"],
+    }
     assert second["fingerprint"] != first["fingerprint"]
     # The old address is known from the first text, the new one from the remark; the port
     # is in neither.

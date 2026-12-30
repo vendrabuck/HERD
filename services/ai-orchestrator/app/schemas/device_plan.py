@@ -109,11 +109,14 @@ class PlanSummary(BaseModel):
     confirmed_by: str | None
     confirmed_at: datetime | None
     finished_at: datetime | None
+    from_plan_id: uuid.UUID | None = Field(
+        description="The plan this one was refined or made again from; if open, it can still be "
+        "confirmed. Null for a draft."
+    )
 
 
 class PlanResponse(PlanSummary):
     fingerprint: str
-    from_plan_id: uuid.UUID | None
     fields: list[PlanFieldResponse]
     rows: list[PlanRowResponse]
     explanation: str = Field(description="The assistant's own words, shown as its words.")
@@ -145,6 +148,7 @@ def _summary(plan: DevicePlan, results: Results | None, reader: uuid.UUID) -> di
         "confirmed_by": plan.confirmed_by_name,
         "confirmed_at": plan.confirmed_at and in_utc(plan.confirmed_at),
         "finished_at": plan.finished_at and in_utc(plan.finished_at),
+        "from_plan_id": plan.from_plan_id,
     }
 
 
@@ -166,7 +170,6 @@ def plan_response(plan: DevicePlan, results: Results | None, reader: uuid.UUID) 
     return PlanResponse(
         **_summary(plan, results, reader),
         fingerprint=plan.fingerprint,
-        from_plan_id=plan.from_plan_id,
         fields=plan.fields,
         rows=rows,
         explanation=plan.explanation,
