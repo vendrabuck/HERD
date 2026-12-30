@@ -19,6 +19,7 @@ from app.main import app
 from app.models.device import Device, DeviceStatus, TopologyType
 from app.models.template import DeviceTemplate
 from app.routers.devices import DEVICE_BATCH_MAX_IDS
+from app.services import inventory_service
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -206,6 +207,35 @@ async def test_a_write_that_arrives_after_a_newer_one_changes_nothing(
     assert late.json() == _answer(first, [], number=7, newer=8)
     assert set((await _statuses()).values()) == {DeviceStatus(second)}
     assert await _numbers() == {device: 8, bystander: 0}
+
+
+@pytest.mark.asyncio
+async def test_a_late_write_names_a_device_that_is_at_its_status_already(client):
+    """`device_ids` are the ones now at the status, whoever set it."""
+    (device,) = await _devices("a", status=DeviceStatus.RESERVED)
+    await client.post(URL, json=_numbered([device], 8, "RESERVED", "AVAILABLE"), headers=HEADERS)
+    late = await client.post(
+        URL, json=_numbered([device], 7, "RESERVED", "AVAILABLE"), headers=HEADERS
+    )
+    assert late.json() == _answer("RESERVED", [device], number=7, newer=8)
+
+
+@pytest.mark.asyncio
+async def test_a_failure_before_the_numbers_are_stored_changes_no_status(client, monkeypatch):
+    """The rows that change and the ones that take the number alone are one transaction."""
+    (changing,) = await _devices("a", status=DeviceStatus.AVAILABLE)
+    (other,) = await _devices("b", status=DeviceStatus.OFFLINE)
+
+    async def fails(*args):
+        raise RuntimeError("the database is gone")
+
+    monkeypatch.setattr(inventory_service, "_write_number_alone", fails)
+    with pytest.raises(RuntimeError):
+        await client.post(
+            URL, json=_numbered([changing, other], 8, "RESERVED", "AVAILABLE"), headers=HEADERS
+        )
+    assert (await _statuses())[changing] == DeviceStatus.AVAILABLE
+    assert set((await _numbers()).values()) == {0}
 
 
 @pytest.mark.asyncio
