@@ -1,5 +1,5 @@
-"""Every write on a VLAN membership row asks who holds it, or is listed here with the reason
-it need not (WIRE-L2-10).
+"""Every function seen to write on a VLAN membership row names a question of who holds it, or
+is listed here with the reason it need not (WIRE-L2-10).
 
 No database: this reads the modules under `app/` with `ast`.
 
@@ -12,14 +12,28 @@ itself alone:
   `claimed_until` of anything, by `=`, `|=`, or `setattr` with that name as a string;
 - holds a string that names the table `l2_port_assignments` after `UPDATE` or `DELETE FROM`.
 
-It must name one of `ASKS`, the functions and conditions that say whether another pass holds
-the row, or be in `NEED_NOT_ASK` with its reason; an entry that is no writer any more fails.
-The second test pins who may call the switch for a port.
+It must name one of `ASKS`, the functions, conditions, and guards that say whether another pass
+holds the row, or be in `NEED_NOT_ASK` with its reason; an entry that is no writer any more, or
+names one of `ASKS` now, fails. The second test pins who calls `_drive_vlan_call`, which makes
+the calls for a port; a driver call that goes round it is not seen here
+(test_protected_port_call_sites.py).
 
-Limits. A name is looked for, not what is done with its answer: a writer that asks and ignores
-the answer passes, and the behavior is pinned in test_one_pass_drives_a_port.py. An insert of a
-new row writes over nobody's claim and is not a writer here. A write through another name for
-the model, or through an attribute called `status` alone, is not seen.
+Limits. A name is looked for, not what is done with it: a writer that ignores the answer, asks
+about another port, or asks after its write passes, and the behavior is pinned in
+test_one_pass_drives_a_port.py. An insert of a new row writes over nobody's claim and is not a
+writer here. A write in any other form than the three above is not seen either:
+
+- through another name for the model (an alias, a local, a parameter not called `model`, a
+  keyword argument), its `__table__`, or another call: `query(...).update`,
+  `bulk_update_mappings`, an upsert, `merge`, `delete` of a row;
+- by a statement built outside a function;
+- on a row's attributes in a module that does not name `L2PortAssignment`, through `setattr`
+  with a name that is not a literal or another setter, or on other attributes alone, such as
+  `status`;
+- by SQL whose verb and table are not next to each other in one string, or with another verb.
+
+A row of another ledger in a module that names `L2PortAssignment` is judged as if it were a
+membership row, and so is any class's own `intended` there: list it with its reason.
 """
 
 import ast
@@ -35,7 +49,9 @@ ASKS = {
     "claim_is_live",
     "claim_write_clauses",
     "not_held_by_another",
+    "settle_guard",
     "unclaimed",
+    "write_guard",
 }
 NEED_NOT_ASK = {
     "l2_join_start.py::_start_once": "asks through `_may_start`",
@@ -95,13 +111,14 @@ def _writes(node: ast.AST, names_the_model: bool) -> bool:
     if isinstance(node, ast.Assign | ast.AugAssign | ast.AnnAssign) and names_the_model:
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
         flat = [t for target in targets for t in ast.walk(target)]
-        return any(isinstance(t, ast.Attribute) and t.attr in FIELDS for t in flat)
+        return any(
+            isinstance(t, ast.Attribute) and isinstance(t.ctx, ast.Store) and t.attr in FIELDS
+            for t in flat
+        )
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         words = node.value.replace('"', " ").upper().split()
-        verbs = [w for w, nxt in zip(words, words[1:], strict=False) if TABLE.upper() in nxt]
-        return any(verb in ("UPDATE", "FROM") for verb in verbs) and (
-            "UPDATE" in words or "DELETE" in words
-        )
+        before = [words[max(i - 2, 0) : i] for i, w in enumerate(words) if TABLE.upper() in w]
+        return any(verb[-1:] == ["UPDATE"] or verb == ["DELETE", "FROM"] for verb in before)
     return False
 
 
@@ -180,12 +197,16 @@ def test_a_planted_writer_that_does_not_ask_is_found(body):
         ("    db.execute(update(L2PortAssignment).where(not_held_by_another()))", True),
         ("    if claim_is_live(row.claimed_until):\n        return\n    row.intended = 'x'", True),
         ("    db.execute(update(model).where(*wiring_claim.claim_write_clauses(model, i)))", True),
+        # Under the guard of a retry's settle.
+        ("    with settle_guard(db, row, i) as ok:\n        row.intended = ok or 'x'", True),
         # Reads, inserts, and writes on another table or of another field are no writers.
         ("    return db.execute(select(L2PortAssignment).where(L2PortAssignment.id == i))", None),
         ("    db.add(L2PortAssignment(status='FAILED', intended='ACTIVE'))", None),
         ("    db.execute(update(VlanAssignment).values(status='RELEASED'))", None),
         ("    row.attempts = 0", None),
         ("    logger.info('rows of l2_port_assignments were read')", None),
+        ("    db.execute(text('SELECT id FROM l2_port_assignments FOR UPDATE'))", None),
+        ("    counts[row.intended] = 1", None),
     ],
 )
 def test_an_honest_change_passes(body, expected):
