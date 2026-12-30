@@ -542,6 +542,15 @@ async def test_a_removal_is_recorded_under_the_pass_s_own_hold(stage, writer):
     )
 
 
+@pytest.mark.parametrize("writer", ["a_removal_that_succeeded", "an_undo_that_succeeded"])
+async def test_a_write_under_a_claim_that_ended_leaves_a_later_claim_alone(stage, writer):
+    reason = JOIN_UNDO_PENDING_REMOVAL if writer == "an_undo_that_succeeded" else "boom"
+    row = await stage.owes(P1, claimed_until=_in(60), last_error=reason)
+    before = await stage.facts(row)
+    await _write(stage, writer, own=_in(-1))
+    assert await stage.facts(row) == before
+
+
 async def test_a_join_another_pass_has_started_is_not_parked(stage):
     row = await stage.seed_row(P1, status="FAILED", claimed_until=_in(60))
     async with Sessions() as s:
