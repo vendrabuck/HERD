@@ -22,7 +22,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Text, cast, func, select, update
+from sqlalchemy import Row, Text, cast, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
@@ -131,6 +131,33 @@ async def commit_with_new_version(
         reapply_pending=_reapply,
         scope_label="topology",
     )
+
+
+async def read_stored_topology(db: AsyncSession, topology_id: uuid.UUID) -> Row | None:
+    """One stored state of a topology, or None: its ``name``, ``canvas_data``,
+    ``revision``, and the ``version_id`` of its newest version (None when it has none).
+
+    ONE statement, so the four are of one moment whatever is saved meanwhile: a save
+    writes the canvas, the revision, and the version in one transaction, and a statement
+    sees all of it or none.
+    """
+    newest_version = (
+        select(TopologyVersion.id)
+        .where(TopologyVersion.topology_id == Topology.id)
+        .order_by(TopologyVersion.version_number.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    return (
+        await db.execute(
+            select(
+                Topology.name,
+                Topology.canvas_data,
+                Topology.revision,
+                newest_version.label("version_id"),
+            ).where(Topology.id == topology_id)
+        )
+    ).one_or_none()
 
 
 class TopologySaveRefused(Exception):

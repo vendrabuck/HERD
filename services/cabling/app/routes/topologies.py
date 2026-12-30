@@ -16,6 +16,7 @@ from app.dependencies import get_current_user_payload
 from app.models.topology import Topology, TopologyVersion
 from app.schemas.topology import (
     PaginatedTopologyResponse,
+    StoredTopologyValidationResponse,
     TopologyClone,
     TopologyCreate,
     TopologyDetail,
@@ -34,7 +35,11 @@ from app.services.reservation_guard import (
     find_blocking_reservations,
 )
 from app.services.topology_validation import run_full_topology_validation
-from app.services.version_service import TopologySaveRefused, commit_topology_save
+from app.services.version_service import (
+    TopologySaveRefused,
+    commit_topology_save,
+    read_stored_topology,
+)
 from app.services.visible_devices import resolve_caller_visibility
 
 router = APIRouter(prefix="/topologies", tags=["topologies"])
@@ -418,7 +423,7 @@ async def clone_topology(
     return clone
 
 
-@router.post("/{topology_id}/validate/internal", response_model=TopologyValidationResponse)
+@router.post("/{topology_id}/validate/internal", response_model=StoredTopologyValidationResponse)
 async def validate_topology_internal(
     topology_id: uuid.UUID,
     l3: bool = Query(True),
@@ -439,14 +444,23 @@ async def validate_topology_internal(
     (RES-PATCH-8), passes this, since a device-set edit judges only
     physical connectivity for the revised membership; the topology's routing
     intent was already judged at create time.
+
+    The answer says which stored state it judged: ``revision`` and ``version_id`` are read
+    with the canvas, by one statement (TOPO-VAL-16).
     """
     if not internal_token_matches(x_internal_token, settings.internal_api_token):
         raise HTTPException(status_code=403, detail="Invalid internal token")
-    topology = await db.get(Topology, topology_id)
-    if not topology:
+    stored = await read_stored_topology(db, topology_id)
+    if stored is None:
         raise HTTPException(status_code=404, detail="Topology not found")
-    await require_readable_canvas(topology.canvas_data, kind="topology", row_id=topology.id)
-    return await run_full_topology_validation(topology.canvas_data, db, check_routes=l3)
+    await require_readable_canvas(stored.canvas_data, kind="topology", row_id=topology_id)
+    judged = await run_full_topology_validation(stored.canvas_data, db, check_routes=l3)
+    return StoredTopologyValidationResponse(
+        **dict(judged),
+        name=stored.name,
+        revision=stored.revision,
+        version_id=stored.version_id,
+    )
 
 
 @router.post("/{topology_id}/validate", response_model=TopologyValidationResponse)

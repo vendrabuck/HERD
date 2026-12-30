@@ -22,6 +22,18 @@ class V1ReservationRequest(BaseModel):
     end_time: datetime
     purpose: ColumnText | None = Field(default=None, max_length=2000)
     topology_id: uuid.UUID | None = None
+    # Additive (issue #2427). Judged downstream; its 409 is relayed.
+    topology_revision: int | None = Field(
+        default=None,
+        ge=0,
+        le=2_147_483_647,
+        description=(
+            "The revision of the topology as the caller read it. The booking is made only "
+            "while the stored topology still holds this revision; otherwise 409 "
+            "topology_changed with the current revision, or 409 topology_gone for a "
+            "topology that was deleted, and nothing is booked."
+        ),
+    )
     # Lab purpose classification (issue #646 phase 1), additive. Validated
     # downstream by the reservations service against its configured taxonomy;
     # an unknown value is relayed as the same 422 an interactive create gets.

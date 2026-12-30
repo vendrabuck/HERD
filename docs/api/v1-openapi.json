@@ -103,6 +103,20 @@
               }
             ],
             "title": "Topology Id"
+          },
+          "topology_revision": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The revision of the topology as the caller read it. The booking is made only while the stored topology still holds this revision; otherwise 409 topology_changed with the current revision, or 409 topology_gone for a topology that was deleted, and nothing is booked.",
+            "title": "Topology Revision"
           }
         },
         "required": [

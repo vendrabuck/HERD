@@ -243,6 +243,8 @@ that a path exists between its endpoints. The same validation runs in two places
    availability. Any unreachable edge produces a 422. Bypassing the UI is
    therefore not sufficient to create a reservation against a disconnected
    topology.
+   A booking that names the topology's revision, as the editor's does, is also
+   refused with a 409 when the topology has been written since (issue #2427).
 
 The validator is exposed via two topology endpoints sharing one implementation, and a
 third that judges a reservation's fork:
