@@ -563,6 +563,8 @@ async def test_a_scheduled_start_keeps_the_status_an_admin_has_set_and_so_does_i
     await _cancel(rid)
     assert (inv.status(device), inv.status(other)) == (status, "AVAILABLE")
     assert await _owed() == []
+    # The release leaves the device out as well, and no reservation has it any more.
+    assert _actions(caplog, "hold_leaves_admin_status") == [line]
 
 
 async def test_the_held_devices_are_read_in_calls_of_500_and_nothing_else_is_asked(inv):
@@ -575,6 +577,43 @@ async def test_the_held_devices_are_read_in_calls_of_500_and_nothing_else_is_ask
     assert [len(ids) for ids in inv.held_reads] == [500, 500, 1]
     assert sorted(sum(inv.held_reads, [])) == sorted(map(str, devices))
     assert inv.calls == [([str(wrong)], "RESERVED")]
+
+
+async def test_no_transaction_is_open_while_inventory_reads_the_held_devices(inv):
+    """A slow inventory would keep a pooled connection for as long as it takes."""
+    await _insert(ACTIVE, _add_device(inv, status="RESERVED"))
+    during = []
+    async with Session() as s:
+
+        def note(request):
+            during.append(s.in_transaction())
+            return httpx.Response(200, json=[])
+
+        inv.held_read_answer = note
+        await svc.owe_held_devices_shown_available(s)
+    assert during == [False]
+
+
+async def test_a_scheduled_start_and_an_edit_write_nothing_to_a_shared_device(inv):
+    """RES-HOLD-2, for the two paths that begin a hold beside a create."""
+    kept, shared, later = (_add_device(inv, exclusive=e) for e in (True, False, False))
+    rid = await _insert(PENDING, kept, shared)
+    await expiration._run_expiration_cycle()
+    await _edit(rid, kept, shared, later)
+    assert {i for ids, _ in inv.calls for i in ids} == {str(kept)}
+    assert [inv.status(d) for d in (kept, shared, later)] == ["RESERVED", "AVAILABLE", "AVAILABLE"]
+
+
+async def test_beside_an_earlier_inventory_every_held_device_is_put_right_in_one_tick(inv):
+    """It does not say whether a device is exclusive, and confirms no write: neither keeps the
+    sweep from the next device. A shared one is found out by the read that follows."""
+    inv.earlier = True
+    held = [_add_device(inv) for _ in range(3)]
+    shared = _add_device(inv, exclusive=False)
+    await _insert(ACTIVE, *held, shared)
+    await sweep()
+    assert [inv.status(d) for d in held] == ["RESERVED"] * 3
+    assert inv.status(shared) == "AVAILABLE"
 
 
 async def test_a_device_two_reservations_have_is_owed_once(inv):

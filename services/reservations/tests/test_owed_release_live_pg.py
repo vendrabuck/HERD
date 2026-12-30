@@ -562,6 +562,27 @@ async def test_devices_owed_anew_and_their_release_lock_their_rows_in_one_order(
     await _done(anew)
 
 
+async def test_what_the_sweep_finds_is_stored_in_the_order_a_change_owes_it(bench):
+    """A change that owes the lower device first and then the higher one, beside a sweep that
+    found both and names them the other way round: the sweep waits, holding neither row."""
+    low, high = sorted((bench.device(), bench.device()))
+    rid = uuid.uuid4()
+
+    async def finds():
+        async with bench.sessions() as s:
+            await owed_release.owe_unless_owed(s, [(rid, high), (rid, low)])
+            await s.commit()
+
+    async with bench.ledger.sessions() as s:
+        await owed_release.owe(s, rid, [low])
+        found = bench.start("second", finds)
+        await bench.waits_on("second", found, "transactionid")
+        await owed_release.owe(s, rid, [high])
+        await s.commit()
+    await _done(found)
+    assert await bench.owed() == {(rid, low), (rid, high)}
+
+
 async def test_the_order_is_never_tried_first_then_longest_ago(bench):
     now = datetime.now(timezone.utc)
     devices = [bench.device() for _ in range(4)]
