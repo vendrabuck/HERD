@@ -191,39 +191,39 @@ in the same order (INV-STATUS-11).
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
 | GET | `/devices` | any signed-in user (non-admins: visible DUTs only) | 200 | INV-AUTH-1, INV-LIST-1 to INV-LIST-4, INV-LIST-17, INV-VIS-1 to INV-VIS-5, INV-RED-1 to INV-RED-4, INV-DEV-19, INV-RED-6 |
-| POST | `/devices` | admin | 201 | INV-AUTH-2, INV-DEV-1 to INV-DEV-7, INV-FIELD-1 to INV-FIELD-7, INV-STATUS-1, INV-STATUS-8, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-7 |
+| POST | `/devices` | admin | 201 | INV-AUTH-2, INV-DEV-1 to INV-DEV-7, INV-FIELD-1 to INV-FIELD-7, INV-STATUS-1, INV-STATUS-8, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-7, INV-COL-8 |
 | POST | `/devices/batch` | any signed-in user (non-admins: visible devices only) | 200 | INV-AUTH-1, INV-BATCH-1 to INV-BATCH-5, INV-RED-1, INV-DEV-19, INV-RED-6 |
 | GET | `/devices/{id}` | any signed-in user (non-admins: visible devices only) | 200 | INV-AUTH-1, INV-VIS-6, INV-VIS-7, INV-RED-1, INV-DEV-19, INV-RED-6 |
-| PUT | `/devices/{id}` | admin | 200 | INV-AUTH-2, INV-DEV-8 to INV-DEV-11, INV-DEV-19, INV-STATUS-4, INV-STATUS-9, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-7 |
+| PUT | `/devices/{id}` | admin | 200 | INV-AUTH-2, INV-DEV-8 to INV-DEV-11, INV-DEV-19, INV-STATUS-4, INV-STATUS-9, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-7, INV-COL-8 |
 | DELETE | `/devices/{id}` | admin | 204 | INV-AUTH-2, INV-DEL-1 to INV-DEL-9 |
 | GET | `/devices/{id}/ports` | any signed-in user (non-admins: visible devices only) | 200 | INV-AUTH-1, INV-PORT-1, INV-PORT-2, INV-PORT-12, INV-RED-1, INV-RED-6 |
-| POST | `/devices/{id}/ports` | admin | 201 | INV-AUTH-2, INV-PORT-3, INV-PORT-4, INV-COL-1 to INV-COL-3, INV-COL-7 |
+| POST | `/devices/{id}/ports` | admin | 201 | INV-AUTH-2, INV-PORT-3, INV-PORT-4, INV-COL-1 to INV-COL-3, INV-COL-7, INV-COL-8 |
 | POST | `/devices/{id}/ports/bulk` | admin | 201 | INV-AUTH-2, INV-PORT-3, INV-PORT-5, INV-PORT-6, INV-PORT-9, INV-COL-1 to INV-COL-3, INV-COL-7 |
 | GET | `/ports/{id}` | any signed-in user (non-admins: ports of visible devices only) | 200 | INV-AUTH-1, INV-PORT-2, INV-PORT-12, INV-RED-1, INV-RED-6 |
-| PUT | `/ports/{id}` | admin | 200 | INV-AUTH-2, INV-PORT-7, INV-PORT-10, INV-PORT-12, INV-COL-1 to INV-COL-3, INV-COL-5, INV-COL-7 |
+| PUT | `/ports/{id}` | admin | 200 | INV-AUTH-2, INV-PORT-7, INV-PORT-10, INV-PORT-12, INV-COL-1 to INV-COL-3, INV-COL-5, INV-COL-7, INV-COL-8 |
 | DELETE | `/ports/{id}` | admin | 204 | INV-AUTH-2, INV-PORT-8 |
 | GET | `/templates` | any signed-in user | 200 | INV-AUTH-1, INV-TPL-1, INV-TPL-20, INV-TPL-25, INV-TPL-27, INV-RED-5, INV-TPL-34 |
 | GET | `/templates/{id}` | any signed-in user | 200 | INV-AUTH-1, INV-TPL-1, INV-TPL-20, INV-TPL-25, INV-RED-5, INV-TPL-34 |
-| POST | `/templates` | admin | 201 | INV-AUTH-2, INV-TPL-2 to INV-TPL-14, INV-TPL-32, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3 |
-| PUT | `/templates/{id}` | admin | 200 | INV-AUTH-2, INV-TPL-5, INV-TPL-14 to INV-TPL-18, INV-TPL-24, INV-TPL-31 to INV-TPL-33, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5, INV-TPL-34, INV-TPL-35 |
+| POST | `/templates` | admin | 201 | INV-AUTH-2, INV-TPL-2 to INV-TPL-14, INV-TPL-32, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-8 |
+| PUT | `/templates/{id}` | admin | 200 | INV-AUTH-2, INV-TPL-5, INV-TPL-14 to INV-TPL-18, INV-TPL-24, INV-TPL-31 to INV-TPL-33, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5, INV-TPL-34, INV-TPL-35, INV-COL-8 |
 | DELETE | `/templates/{id}` | admin | 204 | INV-AUTH-2, INV-TPL-19 |
 | GET | `/drivers` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-1 |
 | GET | `/drivers/{id}` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-1 |
 | GET | `/drivers/{id}/download` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-2, INV-DRV-17 |
-| POST | `/drivers` (multipart) | admin | 201 | INV-AUTH-2, INV-DRV-3 to INV-DRV-9, INV-DRV-20, INV-DRV-25 |
-| PUT | `/drivers/{id}` | admin | 200 | INV-AUTH-2, INV-DRV-10, INV-DRV-11, INV-DRV-25, INV-COL-5 |
+| POST | `/drivers` (multipart) | admin | 201 | INV-AUTH-2, INV-DRV-3 to INV-DRV-9, INV-DRV-20, INV-DRV-25, INV-COL-8 |
+| PUT | `/drivers/{id}` | admin | 200 | INV-AUTH-2, INV-DRV-10, INV-DRV-11, INV-DRV-25, INV-COL-5, INV-COL-8 |
 | PUT | `/drivers/{id}/file` (multipart) | admin | 200 | INV-AUTH-2, INV-DRV-3, INV-DRV-4, INV-DRV-12, INV-DRV-18, INV-DRV-20, INV-DRV-25 |
 | DELETE | `/drivers/{id}` | admin | 204 | INV-AUTH-2, INV-DRV-13 |
 | GET | `/drivers/{id}/config-schema` | any signed-in user | 200 | none here; belongs to `device-configuration.md` |
 | GET | `/hypervisors` | admin | 200 | INV-HYP-1, INV-HYP-13 |
 | GET | `/hypervisors/{id}` | admin | 200 | INV-HYP-1 |
-| POST | `/hypervisors` | admin | 201 | INV-HYP-1 to INV-HYP-4, INV-HYP-11, INV-HYP-12, INV-HYP-14, INV-COL-1, INV-COL-2 |
-| PUT | `/hypervisors/{id}` | admin | 200 | INV-HYP-1, INV-HYP-2, INV-HYP-5, INV-HYP-6, INV-HYP-11, INV-HYP-12, INV-HYP-14, INV-COL-1, INV-COL-2, INV-COL-5 |
+| POST | `/hypervisors` | admin | 201 | INV-HYP-1 to INV-HYP-4, INV-HYP-11, INV-HYP-12, INV-HYP-14, INV-COL-1, INV-COL-2, INV-COL-8 |
+| PUT | `/hypervisors/{id}` | admin | 200 | INV-HYP-1, INV-HYP-2, INV-HYP-5, INV-HYP-6, INV-HYP-11, INV-HYP-12, INV-HYP-14, INV-COL-1, INV-COL-2, INV-COL-5, INV-COL-8 |
 | DELETE | `/hypervisors/{id}` | admin | 204 | INV-HYP-1, INV-HYP-7 |
 | GET | `/device-groups` | admin | 200 | INV-AUTH-2, INV-GRP-1 |
-| POST | `/device-groups` | admin | 201 | INV-AUTH-2, INV-GRP-2, INV-GRP-17, INV-COL-1, INV-COL-2 |
+| POST | `/device-groups` | admin | 201 | INV-AUTH-2, INV-GRP-2, INV-GRP-17, INV-COL-1, INV-COL-2, INV-COL-8 |
 | GET | `/device-groups/{id}` | admin | 200 | INV-AUTH-2, INV-GRP-1 |
-| PUT | `/device-groups/{id}` | admin | 200 | INV-AUTH-2, INV-GRP-2, INV-GRP-17, INV-GRP-18, INV-COL-1, INV-COL-2, INV-COL-5 |
+| PUT | `/device-groups/{id}` | admin | 200 | INV-AUTH-2, INV-GRP-2, INV-GRP-17, INV-GRP-18, INV-COL-1, INV-COL-2, INV-COL-5, INV-COL-8 |
 | DELETE | `/device-groups/{id}` | admin | 204 | INV-AUTH-2, INV-GRP-3, INV-GRP-15, INV-GRP-16 |
 | POST | `/device-groups/{id}/devices/bulk` | admin | 200 | INV-AUTH-2, INV-GRP-4 to INV-GRP-7 |
 | POST | `/device-groups/{id}/devices/bulk-remove` | admin | 200 | INV-AUTH-2, INV-GRP-8, INV-GRP-15 |
@@ -232,7 +232,7 @@ in the same order (INV-STATUS-11).
 | GET | `/device-groups/visible-devices?user_id` | the user themself, or any admin | 200 | INV-VIS-8, INV-VIS-9 |
 | GET | `/device-groups/device/{id}` | any signed-in user (non-admins: visible devices only) | 200 | INV-GRP-10 to INV-GRP-13, INV-VIS-6 |
 | GET | `/devices/export`, `/templates/export` | admin | 200 | INV-BULK-1 to INV-BULK-3, INV-BULK-19, INV-BULK-21, INV-BULK-29, INV-CSV-1, INV-CSV-2 |
-| POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-TPL-32, INV-TPL-35, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-BULK-30, INV-CSV-3, INV-COL-1 to INV-COL-3, INV-COL-7 |
+| POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-TPL-32, INV-TPL-35, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-BULK-30, INV-CSV-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-COL-8 |
 | `/devices/{id}/config-versions...`, `/devices/{id}/apply-jobs`, `/apply-jobs/...` | | see `device-configuration.md` | | none here |
 
 `GET /devices` takes `template_id`, `topology_type`, `status`, `dut_only`, `search`,
@@ -270,7 +270,7 @@ Every route here requires `X-Internal-Token` (INV-INT-1).
 | POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation; device types; the names at the ends of the cables it lists; the names a topology export writes), execution (the switch names of the wiring status; whether the device of a health row still exists, and its poll interval) | list of `{id, name, connection_type, status, resolved_poll_interval_seconds}` | INV-INT-1, INV-INT-3, INV-INT-4 |
 | POST | `/devices/resolve-by-name` | `X-Internal-Token` | cabling (topology import) | `{resolved: {name: id}}` | INV-INT-1, INV-INT-5 |
 | GET | `/devices/health-config` | `X-Internal-Token` | execution (health scheduler) | list of `{device_id, resolved_interval_seconds}` | INV-INT-1, INV-POLL-3 |
-| POST | `/devices/internal` | `X-Internal-Token` | execution (dynamic provisioning) | the created or existing device | INV-INT-1, INV-DYN-1 to INV-DYN-6, INV-DYN-9, INV-STATUS-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-DEV-19 |
+| POST | `/devices/internal` | `X-Internal-Token` | execution (dynamic provisioning) | the created or existing device | INV-INT-1, INV-DYN-1 to INV-DYN-6, INV-DYN-9, INV-STATUS-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-DEV-19, INV-COL-8 |
 | DELETE | `/devices/{id}/internal` | `X-Internal-Token` | execution (dynamic teardown) | 204 | INV-INT-1, INV-DYN-7, INV-DYN-8 |
 | GET | `/templates/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the template, password-field defaults in clear | INV-INT-1, INV-TPL-20, INV-RED-5, INV-TPL-34 |
 | GET | `/templates/{template_id}/recipe-hold/{hypervisor_id}/internal` | `X-Internal-Token` | execution (a dynamic instance create's hold read) | `{template_found, driver_id, hypervisor_id, hypervisor_found}` | INV-INT-1, INV-DYN-12 |
@@ -340,9 +340,9 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   Enforced in: `services/inventory/app/services/template_service.py` (`create_template`, `_integrity_http_error`); `services/inventory/app/services/db_refusal.py` (`read_committed`) \
   Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_duplicate_name`); `services/inventory/tests/test_template_integrity_errors.py` (`test_create_duplicate_name_still_409`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_row_deleted_between_its_create_commit_and_its_read_back_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_row_deleted_between_its_create_commit_and_its_read_back_answers_404`)
 - **INV-TPL-4.** A template has at least one section, and every section name is
-  non-blank. \
-  Enforced in: `services/inventory/app/schemas/template.py` (`validate_sections`, `validate_name_not_empty`) \
-  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_empty_sections`, `test_create_template_empty_section_name`)
+  not blank (INV-COL-8). \
+  Enforced in: `services/inventory/app/schemas/template.py` (`validate_sections`, `SectionDefinition`) \
+  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_empty_sections`, `test_create_template_empty_section_name`); `services/inventory/tests/test_not_blank.py` (`test_a_sections_name_is_judged_by_the_same_validator`)
 - **INV-TPL-5.** A field key is non-empty and contains only letters, digits, and
   underscores, matched against the whole key, so a key ending in a newline is refused
   (the old rule's `$` let one final newline through); keys are unique within one
@@ -403,9 +403,11 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   Enforced in: `services/inventory/app/schemas/template.py` (`validate_sections`); `services/inventory/app/services/template_service.py` (`create_template`) \
   Pinned by: `services/inventory/tests/test_templates.py` (`test_device_template_without_driver_returns_422`, `test_create_device_template_requires_vendor_and_model`, `test_create_port_template_without_identity_succeeds`)
 - **INV-TPL-10.** Vendor, model, and part number, when given, must not be blank or
-  whitespace. \
-  Enforced in: `services/inventory/app/schemas/template.py` (`validate_identity_not_whitespace`, `validate_part_number_not_whitespace`) \
-  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_device_template_rejects_whitespace_vendor`); `services/inventory/tests/test_template_schema_validators.py` (`test_template_part_number_whitespace_rejected`)
+  whitespace, on create, on update, and in an import row, for a template that exists and one
+  that does not (INV-COL-8; issue #2494: an update took a blank part number). Null still
+  clears the part number. \
+  Enforced in: `services/inventory/app/schemas/template.py` (`TemplateString`, `TemplateCreate`, `TemplateUpdate`) \
+  Pinned by: `services/inventory/tests/test_templates.py` (`test_create_device_template_rejects_whitespace_vendor`); `services/inventory/tests/test_template_schema_validators.py` (`test_template_part_number_whitespace_rejected`); `services/inventory/tests/test_not_blank.py` (`test_a_field_and_its_update_refuse_the_same_values`, `test_a_null_and_an_absent_part_number_are_accepted`, `test_a_template_stored_with_a_blank_part_number_keeps_it_until_it_is_changed`, `test_an_import_row_with_a_blank_part_number_is_rejected_new_or_stored`, `test_what_an_export_of_rows_stored_blank_does_when_it_is_imported_back`)
 - **INV-TPL-11.** A `port` template may not carry a driver, and only a `dynamic` template
   may carry a hypervisor. \
   Enforced in: `services/inventory/app/schemas/template.py` (`validate_sections`) \
@@ -1483,7 +1485,8 @@ device page; routes under `/devices/{id}/ports` and `/ports/{id}`.
   Enforced in: `services/inventory/app/schemas/port.py` (`PortCreate`) \
   Pinned by: `services/inventory/tests/test_schema_bounds.py` (`test_port_name_empty_rejected`, `test_port_name_over_cap_rejected`)
 - **INV-PORT-5.** Bulk create makes `instances` ports (1 to 200) named
-  `<name_prefix><starting_index + i>`, with a prefix of 1 to 200 characters and a
+  `<name_prefix><starting_index + i>`, with a prefix of 1 to 200 characters (one of only white space
+  included, since the index makes the name not blank) and a
   starting index of at least 0, all sharing one template and one `field_data`. \
   Enforced in: `services/inventory/app/schemas/port.py` (`BulkPortCreate`); `services/inventory/app/services/port_service.py` (`create_ports_bulk`) \
   Pinned by: `services/inventory/tests/test_ports.py` (`test_bulk_create_ports`, `test_bulk_create_ports_instances_exceeds_max`, `test_bulk_create_ports_invalid_instances_zero`, `test_bulk_create_ports_negative_starting_index`, `test_bulk_create_ports_empty_prefix`); `services/inventory/tests/test_port_service_unit.py` (`test_create_ports_bulk_naming`)
@@ -1707,7 +1710,7 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   default group is found by name, so new devices then join no group. \
   Enforced in: `services/inventory/app/services/device_group_service.py` (`get_no_pool_group`, `add_device_to_no_pool`) \
   Pinned by: none
-- **INV-GRP-17.** A group name is 1 to 100 characters. \
+- **INV-GRP-17.** A group name is 1 to 100 characters, and not blank (INV-COL-8). \
   Enforced in: `services/inventory/app/schemas/device_group.py` (`DeviceGroupCreate`, `DeviceGroupUpdate`, `DEVICE_GROUP_NAME_MAX_LENGTH`) \
   Pinned by: `services/inventory/tests/test_column_bounds.py` (`test_a_string_at_its_bound_passes_and_one_past_is_refused`)
 - **INV-GRP-18.** An update changes only the fields its body names: an omitted
@@ -1900,7 +1903,7 @@ download, delete); routes under `/drivers`. The package format is in
   (`varchar(255)`), which PostgreSQL holds to its width (SQLSTATE 22001). A longer
   name answers 422 with one item `{"type": "string_too_long", "loc": ["body", "name"],
   "msg": "String should have at most 255 characters"}`; a name of exactly 255
-  characters is taken. An uploaded file name, on an upload and on a file replacement,
+  characters is taken, and a blank one is refused (INV-COL-8). An uploaded file name, on an upload and on a file replacement,
   has two judges, and the router checks each before the archive is read, so nothing is
   stored, written, or replaced on a refusal. The column: it is written to `filename`
   (`varchar(255)`), and a longer one answers 422 `Invalid file name: at most 255
@@ -2217,9 +2220,9 @@ under `/hypervisors`.
   Enforced in: `frontend/src/pages/admin/HypervisorsPage.tsx` (`HypervisorsPage`); `frontend/src/lib/nameLabels.ts` (`secretLabel`, `deletedSecretText`, `groupLabel`); `frontend/src/lib/operatorText.ts` (`isolated`) \
   Pinned by: `frontend/src/test/pages/HypervisorsPage.test.tsx` (`list labels an orphaned secret reference explicitly, in amber on the words themselves`, `list says Loading name while secrets are still loading, and Unknown secret when they failed`, `says %s for a device group it cannot name, in the list and in the form (issue #2152)`, `edit form selects the orphaned option and warns`, `each secret option names the secret through its isolate, the value its id (issue #1854)`)
 - **INV-HYP-11.** Name, endpoint, and type must not be blank or whitespace, on create
-  and on update. \
-  Enforced in: `services/inventory/app/schemas/hypervisor.py` (`HypervisorCreate`, `HypervisorUpdate`) \
-  Pinned by: none
+  and on update (INV-COL-8). \
+  Enforced in: `services/inventory/app/schemas/hypervisor.py` (`HypervisorName`, `HypervisorEndpoint`, `HypervisorType`) \
+  Pinned by: `services/inventory/tests/test_not_blank.py` (`test_a_blank_value_is_refused_by_name_on_create_and_update`, `test_each_route_answers_the_one_422`)
 - **INV-HYP-12.** A hypervisor's optional `device_group_id` names the device group whose
   user groups may see and book its dynamic templates (INV-TPL-25); null (the default, and
   the value of every hypervisor registered before migration 0022) means admins only. A
@@ -2314,16 +2317,17 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   name to update '<the stored>', or give a new device another name` (`template` for a
   template row); a row the same file created earlier is a stored row here. Any other row
   creates a device or template named as the file writes it. A name of nothing but blanks
-  matches a row stored with exactly that name and is otherwise a missing name
-  (INV-BULK-26). No importer ever reports `skip`. \
+  matches a row stored with exactly that name (one stored before INV-COL-8) and is otherwise
+  a missing name (INV-BULK-26). An update writes no name, the stored one being the row's, so
+  such a row can still be updated by an import. No importer ever reports `skip`. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`, `import_templates`, `_name_refusal`, `NAME_DIFFERS_BY_OUTER_SPACE_REASON`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_import_existing_device_is_update`, `test_template_reexport_reimport_is_noop_update`, `test_a_device_import_report_is_exact_and_each_row_names_its_device`, `test_a_template_import_report_is_exact_and_each_cell_lands`, `test_a_row_finds_the_stored_row_whose_name_it_carries_and_no_other`, `test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`); `services/inventory/tests/test_bulk_round_trip_live_pg.py` (`test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`); `tests/integration/test_bulk_import_export.py` (`test_devices_whose_names_differ_by_an_outer_space_keep_their_values`)
 - **INV-BULK-9.** A device row without a name, without a template name, or naming a
   template that does not exist is rejected with that reason, and so is a new device row
   without a topology type (`missing required field: topology_type`). The template name is
   looked up as written, in its own case, and, when no template has it so, trimmed: the
-  API stores a name's outer spaces, and a name of nothing but spaces, and the export
-  writes them. A new device's
+  API stores a name's outer spaces, and stored a name of nothing but spaces before
+  INV-COL-8, and the export writes them. A new device's
   status is `AVAILABLE` when the row's is absent, null, or empty; any other value that
   is not a status is a schema error, 0 and false included. A schema error
   rejects the row with each failing field and its message (`<field>: <message>`), never
@@ -2374,9 +2378,13 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   leaves empty, so
   an omitted driver, vendor, model, exclusive flag, or other field keeps its stored
   value; an empty `sections` list is left out too (INV-BULK-30). HERD's own export, imported back unchanged, therefore writes to each template
-  its own values, whatever characters the names hold. \
+  its own values, whatever characters the names hold. A template stored before a rule that
+  would refuse it now may be rejected instead (INV-COL-8): one with a part number of nothing
+  but white space is, with the field in the reason, and one with an empty name is, as a row
+  without a name. One with an empty part number, which is an empty cell, and one with a name
+  of white space are updated. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_templates`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_template_reimport_omitting_vendor_model_preserves_them`, `test_an_export_imported_back_unchanged_changes_nothing_stored`, `test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`, `test_an_export_of_every_kind_of_template_imported_back_changes_nothing_stored`, `test_a_template_import_report_is_exact_and_each_cell_lands`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_templates_omitting_exclusive_preserves_existing`, `test_import_templates_omitting_driver_preserves_existing`)
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_template_reimport_omitting_vendor_model_preserves_them`, `test_an_export_imported_back_unchanged_changes_nothing_stored`, `test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`, `test_an_export_of_every_kind_of_template_imported_back_changes_nothing_stored`, `test_a_template_import_report_is_exact_and_each_cell_lands`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_templates_omitting_exclusive_preserves_existing`, `test_import_templates_omitting_driver_preserves_existing`); `services/inventory/tests/test_not_blank.py` (`test_what_an_export_of_rows_stored_blank_does_when_it_is_imported_back`)
 - **INV-BULK-30.** A template row is reported `update` only when the template then holds
   every value the row carries in the import's columns (issue #2397), as INV-BULK-12 says
   of a device row. The value is the cell's as the import reads it, which is not always the
@@ -2968,7 +2976,8 @@ the poller cannot honor.
 **What it does.** Every value an inventory request schema accepts for a device,
 template, port, device group, or hypervisor is one its column stores: a string field
 is bounded to its column's length, a text field refuses a NUL character, and a value
-written to a `json` column refuses a number that is not finite; a JSON object the
+written to a `json` column refuses a number that is not finite; a name, and any other
+text that must say something, refuses a blank value; a JSON object the
 service stores and answers back refuses nesting deeper than it can answer. Each refusal is the
 ordinary 422 item naming the field, with fixed wording and no input value, and an
 import row carrying one is rejected with that item as its reason (INV-BULK-28).
@@ -2978,7 +2987,8 @@ import row carrying one is rejected with that item as its reason (INV-BULK-28).
 `PortCreate`, `BulkPortCreate`, `PortUpdate`, `DeviceGroupCreate`,
 `DeviceGroupUpdate`, `HypervisorCreate`, and `HypervisorUpdate`, on the create and
 update routes of section 5, `POST /devices/internal`, and both importers; for
-INV-COL-6 and INV-COL-7, `DeviceConfigVersionCreate` too.
+INV-COL-6 and INV-COL-7, `DeviceConfigVersionCreate` too, and for INV-COL-8 the driver
+upload and `DriverUpdate`.
 
 **Rules.**
 
@@ -3094,6 +3104,33 @@ INV-COL-6 and INV-COL-7, `DeviceConfigVersionCreate` too.
   carries such a value cannot serialize three times the bound. \
   Enforced in: `services/common/herd_common/json_depth.py` (`refuse_too_deep`, `nested_deeper_than`, `JSON_OBJECT_MAX_DEPTH`, `JSON_TOO_DEEP_TYPE`, `JSON_TOO_DEEP_MESSAGE`, `request_object_fields`); `services/inventory/app/schemas/column_bounds.py` (`JsonObject`); `services/inventory/app/schemas/device_config.py` (`DeviceConfigVersionCreate`) \
   Pinned by: `services/inventory/tests/test_field_data_depth.py` (`test_every_request_object_field_is_guarded_by_the_depth_bound`, `test_an_object_at_the_bound_passes_and_one_level_more_is_refused`, `test_a_deep_branch_inside_a_long_list_is_found`, `test_a_value_far_past_the_recursion_limit_is_refused_by_its_depth`, `test_a_value_too_deep_and_not_finite_keeps_the_non_finite_refusal`, `test_every_response_serializes_an_object_at_the_bound_with_room_to_spare`, `test_the_internal_create_stores_an_object_at_the_bound_and_refuses_one_deeper`, `test_every_admin_field_data_route_refuses_one_level_past_the_bound`, `test_the_importers_reject_a_row_one_level_past_the_bound`, `test_a_config_version_one_level_past_the_bound_is_refused_and_stores_nothing`); `services/common/tests/test_json_depth.py` (`test_a_value_at_the_limit_is_not_deeper_and_one_level_more_is`, `test_the_walk_counts_depth_not_size`, `test_a_value_far_past_the_recursion_limit_is_measured_without_recursion`, `test_the_validator_passes_the_bound_and_refuses_one_level_more`, `test_the_refusal_names_the_bound_and_never_the_value`, `test_the_bound_leaves_three_times_its_depth_under_what_a_dict_field_serializes`, `test_the_walk_puts_no_scalar_on_its_stack`, `test_the_walk_names_every_object_field_and_whether_the_bound_guards_it`, `test_a_field_that_admits_an_object_without_naming_a_dict_fails_closed`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_field_data_at_the_depth_bound_is_stored_and_a_deeper_row_reads_withheld`)
+- **INV-COL-8.** A text that must say something holds at least one character that is not
+  white space, as Python's `str.strip` knows it (spaces, tabs, line breaks, and the no-break
+  and other Unicode spaces; a character that only shows as nothing, such as a zero-width
+  space, is not one). One validator judges it, `refuse_blank`, on create, on update, on the
+  internal create, and in an import row: the name of a device, a port, a template, a device
+  group, a hypervisor, a driver, and a template's section; a template's vendor, model, and
+  part number; and a hypervisor's endpoint and type. A blank value, an empty one included,
+  answers 422 `Value error, must not be blank or whitespace` naming the field (issues #2407
+  and #2494: a template could be created with an empty name, and a device, a port, a
+  template, a device group, and a driver with a name of spaces); in a driver upload an empty
+  `name` is an absent one, `Field required`. Any other value is kept as
+  sent, a space at its start or end included. A null and an omitted field are not judged by
+  it. A bulk port prefix may be blank (INV-PORT-5). \
+  No migration changes a row stored blank before the rule: it is read, listed, and exported
+  as it is, and it can be deleted. An update that leaves the field out changes the rest and
+  keeps the blank value; one that sends it again is refused, whether or not it is the
+  stored value, so a page that sends every field asks for a name first. An import row that
+  matches such a device or template by its name of white space updates it (INV-BULK-8); any
+  other row with a blank name is rejected as a row without one, `missing required field:
+  name`. An empty part number in a row is an absent one. \
+  A unit check fails when a request string that inventory's classification says is written
+  to a `String(n)` column takes a blank value and is not named exempt with its reason, and
+  another when a schema module asks by itself whether a stripped text is empty. The first
+  does not see a text stored in a `json` or `Text` column, such as a section field's label;
+  the second does not see the question asked another way, such as by a pattern. \
+  Enforced in: `services/inventory/app/schemas/column_bounds.py` (`refuse_blank`, `is_blank`, `filled_string`, `FilledText`, `BLANK_MESSAGE`); `services/inventory/app/schemas/device.py` (`DeviceName`); `services/inventory/app/schemas/port.py` (`PortName`); `services/inventory/app/schemas/template.py` (`TemplateString`, `SectionDefinition`); `services/inventory/app/schemas/device_group.py` (`DeviceGroupName`); `services/inventory/app/schemas/hypervisor.py` (`HypervisorName`, `HypervisorEndpoint`, `HypervisorType`); `services/inventory/app/schemas/driver_package.py` (`DriverName`); `services/inventory/app/routers/drivers.py` (`create_new_driver`) \
+  Pinned by: `services/inventory/tests/test_not_blank.py` (`test_the_exemptions_name_leaves_there_are`, `test_a_blank_value_is_refused_by_name_on_create_and_update`, `test_any_other_value_is_kept_as_sent`, `test_a_field_and_its_update_refuse_the_same_values`, `test_a_sections_name_is_judged_by_the_same_validator`, `test_the_generated_schema_says_at_least_one_character`, `test_no_other_schema_module_judges_a_blank_text`, `test_the_scan_finds_a_second_check`, `test_the_scan_leaves_an_honest_line_alone`, `test_each_route_answers_the_one_422`, `test_a_driver_upload_and_update_refuse_a_blank_name`, `test_a_row_stored_blank_is_read_and_updated_and_can_be_named`, `test_the_internal_create_refuses_a_blank_name_and_generates_one_for_none`); `services/inventory/tests/test_bulk.py` (`test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`)
 
 **Out of scope.** Driver packages (section 8.10) and device configurations
 (`device-configuration.md`) keep their own bounds. Query parameters of the read
@@ -3146,7 +3183,7 @@ other error carries `detail` as a string or as the object shown.
 | 409 | `Cannot delete hypervisor: templates still reference it` | hypervisor delete while referenced, a template committed after its count included | INV-HYP-7 |
 | 409 | `Cannot delete hypervisor: execution still tracks an instance on it (one being created, or one whose teardown has not finished)` | a hypervisor delete, no template referencing it, while execution counts a live ledger row naming it | INV-HYP-7 |
 | 409 | `Device group '<name>' already exists` | duplicate group name on create or rename (a unique violation only) | INV-GRP-2 |
-| 422 | validation list | schema violations: name lengths, a string past its column's length, a NUL character in a text field, a number that is not finite in `field_data` or a section default, a `field_data` or a configuration `config` nested deeper than 63 levels, unknown enum values, an explicit null on a NOT NULL field of an update body (INV-DEV-11, INV-COL-5), poll interval below the floor or above 2147483647, template field and section rules, batch over 500 ids, a status batch with no ids or over 500, group bulk over 500 ids, port bulk bounds, blank hypervisor fields, bad export or import `format`, missing internal token header | INV-DEV-1, INV-DEV-6, INV-DEV-11, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5, INV-COL-7, INV-TPL-2, INV-TPL-4 to INV-TPL-12, INV-BATCH-1, INV-STATUS-13, INV-GRP-2, INV-GRP-4, INV-GRP-9, INV-GRP-17, INV-PORT-4, INV-PORT-5, INV-HYP-11, INV-BULK-19, INV-INT-1, INV-INT-3, INV-DRV-25 |
+| 422 | validation list | schema violations: name lengths, a string past its column's length, a NUL character in a text field, a number that is not finite in `field_data` or a section default, a `field_data` or a configuration `config` nested deeper than 63 levels, unknown enum values, an explicit null on a NOT NULL field of an update body (INV-DEV-11, INV-COL-5), poll interval below the floor or above 2147483647, template field and section rules, batch over 500 ids, a status batch with no ids or over 500, group bulk over 500 ids, port bulk bounds, a blank name or other text that must not be (INV-COL-8), bad export or import `format`, missing internal token header | INV-DEV-1, INV-DEV-6, INV-DEV-11, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5, INV-COL-7, INV-TPL-2, INV-TPL-4 to INV-TPL-12, INV-BATCH-1, INV-STATUS-13, INV-GRP-2, INV-GRP-4, INV-GRP-9, INV-GRP-17, INV-PORT-4, INV-PORT-5, INV-HYP-11, INV-BULK-19, INV-INT-1, INV-INT-3, INV-DRV-25 |
 | 422 | `Devices not found: <ids>` | group bulk add naming a device that does not exist, or one another request deleted before the add's rows were written | INV-GRP-7 |
 | 422 | `Template not found`, `Template is not a device template`, `Template is not a port template`, `Template is not a dynamic template` | device, port, or dynamic-instance create from the wrong template | INV-DEV-2, INV-PORT-3, INV-DYN-1 |
 | 422 | `Template '<name>' has unknown hardware identity. ...` | device create from a template whose vendor or model is `unknown` | INV-DEV-3 |
@@ -3286,7 +3323,6 @@ exist); #1025 tracks the corrections.
   refused commit.
 - INV-DRV-17: a user-role download and the download content type.
 - INV-DRV-18: capability flags and uploader on a file replacement.
-- INV-HYP-11: blank hypervisor fields.
 - INV-BULK-3: export content (clear passwords).
 - INV-DEL-8: the guard and the delete are not atomic.
 - INV-DYN-9: the generated-name attempt cap.

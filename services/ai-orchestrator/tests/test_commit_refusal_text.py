@@ -110,8 +110,9 @@ async def test_a_detail_of_no_known_form_is_fixed_words(caplog, step, case):
 
 @pytest.mark.parametrize("step", list(RELAYS))
 async def test_a_proxys_page_reaches_neither_the_person_nor_the_log(caplog, step):
-    # The wiring check answers a 5xx with fixed words of its own, so it gets a 4xx here.
-    status = 404 if step == "validate" else 503
+    # The wiring check and the topology create answer a 5xx with fixed words of their own,
+    # so they get a 4xx here.
+    status = 404 if step in ("create", "validate") else 503
     page = b"<html><body>upstream marker-7731 refused</body></html>"
     with caplog.at_level("DEBUG"):
         shown = await _read(step, status, page)

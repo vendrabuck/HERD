@@ -6,6 +6,9 @@ A value that passes an inventory request schema is one its column accepts
 - a string field written to a `String(n)` column is at most `n` characters, equal to
   the column's length in `app/models`, an equality `test_column_bounds.py` pins
   (`column_string`);
+- a string that must say something, a name above all, holds at least one character
+  that is not white space (`filled_string`, or `FilledText` for one with no column of its
+  own; `is_blank` is the one judgment, INV-COL-8);
 - an integer field written to an `Integer` column is within Postgres's `integer`
   range (`INT32_MAX`);
 - a string field written to a text or varchar column holds no NUL character,
@@ -36,6 +39,7 @@ from pydantic import AfterValidator, Field
 # Postgres `integer` is a signed 32-bit integer.
 INT32_MAX = 2**31 - 1
 
+BLANK_MESSAGE = "must not be blank or whitespace"
 NON_FINITE_NUMBER_MESSAGE = "must not hold a number that is not finite (NaN or Infinity)"
 
 
@@ -71,6 +75,20 @@ JsonObject = Annotated[
 ]
 
 
+def is_blank(text: str) -> bool:
+    """True for a text with nothing in it but white space, as Python's `str.strip` knows
+    it: empty, spaces, tabs, line breaks, and the no-break and other Unicode spaces."""
+    return not text.strip()
+
+
+def refuse_blank(value: str) -> str:
+    """The validator of a string that must not be blank. The value is kept as sent: a
+    space at its start or end is not refused and not removed."""
+    if is_blank(value):
+        raise ValueError(BLANK_MESSAGE)
+    return value
+
+
 def column_string(length: int, *, min_length: int | None = None) -> Any:
     """A string written to a `String(length)` column: the bound sits before the NUL
     refusal, as in `herd_common.column_text.column_text`, so a value too long is
@@ -78,3 +96,16 @@ def column_string(length: int, *, min_length: int | None = None) -> Any:
     return Annotated[
         str, Field(min_length=min_length, max_length=length), AfterValidator(refuse_nul)
     ]
+
+
+# What a string that must not be blank adds to its type: the refusal, of an empty value
+# too, and the generated schema's "at least one character".
+_NOT_BLANK = (AfterValidator(refuse_blank), Field(json_schema_extra={"minLength": 1}))
+
+# A string that must not be blank and has no column of its own (a section's name).
+FilledText = Annotated[str, *_NOT_BLANK]
+
+
+def filled_string(length: int) -> Any:
+    """A `column_string(length)` that must not be blank."""
+    return Annotated[column_string(length), *_NOT_BLANK]

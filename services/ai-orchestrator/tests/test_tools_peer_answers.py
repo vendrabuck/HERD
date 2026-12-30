@@ -787,6 +787,7 @@ def test_every_write_tool_has_its_outcome_words_and_its_cases():
         (500, "HTTP 500"),
         (502, "HTTP 502"),
         (504, "HTTP 504"),
+        (303, "HTTP 303"),
     ],
 )
 async def test_a_write_nobody_confirmed_is_said_to_be_unknown(tool, write, answer, cause):

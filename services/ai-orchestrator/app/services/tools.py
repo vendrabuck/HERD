@@ -62,7 +62,7 @@ from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_js
 
 from app.config import settings
 from app.services import docs_sources, docs_web
-from app.services.committer import PUSH_NOT_SENT_ERRORS
+from app.services.committer import Outcome, outcome_of
 from app.services.docs_sources import DocsLookupError
 from app.services.inventory_client import DEVICE_BATCH_MAX_IDS, fetch_devices_batch
 from app.services.llm_provider import ContentBlock, ToolUseBlock
@@ -2131,6 +2131,10 @@ def _write_outcome_unknown(tool_name: str, cause: str) -> str:
     return WRITE_OUTCOME_UNKNOWN_ERROR.format(tool=tool_name, cause=cause, what=what, where=where)
 
 
+# Inventory answers 503 to a write tool's write only before it stores anything.
+WRITE_REFUSES_WITH = frozenset({503})
+
+
 async def _write_answer(
     client: httpx.AsyncClient,
     request: httpx.Request,
@@ -2142,11 +2146,10 @@ async def _write_answer(
     already built: a payload or a URL no request can be made of raises before this.
 
     A failure that says nothing of whether inventory took the write is the fixed
-    WRITE_OUTCOME_UNKNOWN_ERROR, not a failed write (AI-WRITE-5): a 5xx other than a 503,
-    which is how inventory refuses before it writes, and every exception of any class but
-    PUSH_NOT_SENT_ERRORS, which raise as they do from any other call. The client does not
-    turn every failure into its own error: a broken TLS record of the answer is a raw
-    `ssl.SSLError`.
+    WRITE_OUTCOME_UNKNOWN_ERROR, not a failed write (AI-WRITE-5): what `outcome_of` calls
+    not known. An error of a request that never left raises as it does from any other call.
+    The client does not turn every failure into its own error: a broken TLS record of the
+    answer is a raw `ssl.SSLError`.
 
     The call's `record` is marked from before the request is sent until the outcome is
     known (issue #2265, AI-WRITE-7), so a call whose outcome stays unknown is marked
@@ -2162,17 +2165,18 @@ async def _write_answer(
     record.error = _write_outcome_unknown(record.name, WRITE_CUT_OFF_CAUSE)
     try:
         resp = await client.send(request)
-    except PUSH_NOT_SENT_ERRORS:
-        record.outcome_unknown = False
-        raise
     except Exception as exc:
+        if outcome_of(exc) is Outcome.NOT_SENT:
+            record.outcome_unknown = False
+            raise
         _log_tool_failure(record.name, exc)
         raise ToolError(_write_outcome_unknown(record.name, type(exc).__name__)) from exc
-    if resp.status_code >= 500 and resp.status_code != 503:
+    outcome = outcome_of(resp, refuses_with=WRITE_REFUSES_WITH)
+    if outcome is Outcome.NOT_KNOWN:
         raise ToolError(_write_outcome_unknown(record.name, f"HTTP {resp.status_code}"))
     # Known from here on.
     record.outcome_unknown = False
-    if resp.is_success:
+    if outcome is Outcome.DONE:
         record.side_effect = effect
     return resp
 

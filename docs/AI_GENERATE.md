@@ -158,7 +158,7 @@ Before creating the reservation, the orchestrator calls cabling's own `POST /top
 ### What "Apply device configs" actually does
 
 - The execute endpoint requires either admin or a device `manage` grant. If you are not an admin and lack a `manage` grant on a device, that device comes back with `status: failed` and an error of `Admin access or device manage grant required`. The topology and reservation are still created; only the config step fails.
-- The pushes run one device after another. Each waits for execution's answer up to `EXECUTION_TIMEOUT_SECONDS` plus 30 seconds, since execution answers only when the configure has ended; a push with no answer by then records `status: unknown`, because execution may still be configuring the device, and only a push that never reached execution records `status: failed` for a transport error. An answer that cannot be read records `status: unknown` too. All pushes together end by `AI_COMMIT_CONFIG_DEADLINE_S`; a device not reached by then records `status: skipped` with an `error` saying it was not attempted.
+- The pushes run one device after another. Each waits for execution's answer up to `EXECUTION_TIMEOUT_SECONDS` plus 30 seconds, since execution answers only when the configure has ended; a push with no answer by then records `status: unknown`, because execution may still be configuring the device, and only a push that never reached execution records `status: failed` for a transport error. An answer that cannot be read records `status: unknown` too, and so does a server error, except the 503 execution answers before anything is run. All pushes together end by `AI_COMMIT_CONFIG_DEADLINE_S`; a device not reached by then records `status: skipped` with an `error` saying it was not attempted.
 - Per-device failures are recorded in the response as `config_results` but are not persisted in the UI after you navigate away. If you need to see them later, list the reservation's runs with `GET /api/execution/runs?reservation_id=<id>` (the reservation's owner, or an admin). A push that was refused before it ran, for example for a missing grant, has no run.
 - L1/L2 fabric wiring and L3 static routes are provisioned by the NATS flow automatically on reservation lifecycle events (L3 routes come from the fork's Layer 3 routing intent when the topology carries it, otherwise from the switch's latest config version; see [DRIVERS.md](DRIVERS.md)); `configure` on Management devices is the only thing the `apply_configs` commit step triggers directly.
 
@@ -197,7 +197,7 @@ The commit waits 163 seconds for the booking: 133 seconds, what the time limits 
 
 The commit runs to its end whether or not the page is still waiting. When the page gets no answer it can use (a dropped connection, a proxy that gave up), the dialog says that the outcome is not known and to look on the Reservations and Topologies pages before you commit again (#2321).
 
-If the initial topology creation fails, nothing is rolled back. When cabling gave no answer to it, the 502 says that an empty topology with that name may be left (#2259).
+If the initial topology creation fails, nothing is rolled back. When cabling gave no answer to it, or a server error, the 502 says that an empty topology with that name may be left (#2259, #2430).
 
 ## Prompt tips
 

@@ -2,8 +2,6 @@
 # They may shrink, never grow. After a shrink, run `make function-budget`.
 # How it counts, and how to raise an entry: tests/unit/function_budget.py.
 
-services/ai-orchestrator/app/services/committer.py::_apply_configs 102 9 824525a8
-
 services/ai-orchestrator/app/services/generator.py::_validate_against_inventory 56 22 2dde994a
 
 services/ai-orchestrator/app/services/resolver.py::plan_assignment 69 22 1abf0472
