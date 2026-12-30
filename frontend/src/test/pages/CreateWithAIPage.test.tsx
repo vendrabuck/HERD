@@ -75,6 +75,8 @@ describe("Create with AI: when the page works (AI-PLAN-18)", () => {
     expect(await screen.findByText("2 created.")).toBeVisible();
     await user.click(screen.getByRole("link", { name: "Back to all plans" }));
     expect(await screen.findByText(/AI is not set up/)).toBeVisible();
+    // The template and the text are there, so only the missing provider holds the button.
+    await user.selectOptions(screen.getByLabelText("Template"), await screen.findByRole("option", { name: /Leaf switch/ }));
     await user.type(screen.getByLabelText("Devices"), "leaf-01");
     expect(button("Draft plan")).toBeDisabled();
   });
