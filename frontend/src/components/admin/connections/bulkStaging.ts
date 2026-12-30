@@ -33,11 +33,6 @@ export function pairKey(portA: string, portB: string): string {
   return JSON.stringify([portA, portB]);
 }
 
-/** Composite key so a device selected on BOTH sides shares one used-port set. */
-export function portKey(deviceId: string | undefined, portId: string): string {
-  return `${deviceId ?? ""}::${portId}`;
-}
-
 /**
  * Pair keys for connections that already join the two selected devices,
  * normalized to (A-side port, B-side port) order.

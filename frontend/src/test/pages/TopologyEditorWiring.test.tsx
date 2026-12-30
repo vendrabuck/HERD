@@ -6,6 +6,7 @@ import { Routes, Route } from "react-router-dom";
 import { MemoryDataRouter } from "../dataRouter";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { EdgeChangeset, NodeChangeset, type Edge, type Node } from "@xyflow/react";
+import type { LayerEdgeData } from "@/types/topology.types";
 
 const { toastError, toastSuccess, toastCustom, toastDismiss } = vi.hoisted(() => ({
   toastError: vi.fn(),
@@ -388,6 +389,50 @@ describe("TopologyEditorPage wiring entry point", () => {
     const eth1Option = options.find((o) => o.value === "sp1")!;
     expect(eth1Option.disabled).toBe(true);
     expect(eth1Option.textContent).toBe("\u2068eth1\u2069 (already connected)");
+  });
+});
+
+// A canvas from a CSV import (TOPO-BULK-4) names its ports and holds no port id. Cabling
+// reads the name alone, so such a line uses its port like one drawn here.
+describe("a line on the canvas that names its port and holds no port id", () => {
+  async function openBeside(data: Record<string, unknown>, quick = false) {
+    server.use(...baseHandlers());
+    await renderPageWithCanvas([
+      deviceNode("n-src", SOURCE_DEVICE, "switch-a"),
+      deviceNode("n-tgt", TARGET_DEVICE, "switch-b"),
+    ]);
+    act(() => {
+      useTopologyStore.setState({
+        edges: [{ id: "edge-0", source: "n-src", target: "n-tgt", type: "layerEdge", data } as Edge<LayerEdgeData>],
+      });
+    });
+    if (quick) fireEvent.click(screen.getByRole("button", { name: "Quick connect" }));
+    drawConnection();
+  }
+  const imported = { layer: "L1", source_port_name: "eth1", target_port_name: "0/0/1" };
+
+  it("uses both of its ports in the wiring dialog", async () => {
+    await openBeside(imported);
+    await screen.findByRole("heading", { name: "Wire switch-a to switch-b" });
+    expect(screen.getByTestId("port-row-sp1")).toHaveAttribute("data-status", "canvas-wired");
+    expect(screen.getByTestId("port-row-tp1")).toHaveAttribute("data-status", "canvas-wired");
+    expect(screen.getByTestId("port-row-sp2")).toHaveAttribute("data-status", "free");
+    expect(screen.getByTestId("port-row-tp2")).toHaveAttribute("data-status", "free");
+  });
+
+  it("uses both of its ports in quick connect", async () => {
+    await openBeside(imported, true);
+    await screen.findByText("New connection");
+    const options = screen.getAllByRole("option", { hidden: true }) as HTMLOptionElement[];
+    const disabled = options.filter((o) => o.disabled).map((o) => o.value);
+    expect(disabled).toEqual(["sp1", "tp1"]);
+  });
+
+  it("uses no port when it names none", async () => {
+    await openBeside({ layer: "L1", source_port_name: "", target_port_name: null });
+    await screen.findByRole("heading", { name: "Wire switch-a to switch-b" });
+    expect(screen.getByTestId("port-row-sp1")).toHaveAttribute("data-status", "free");
+    expect(screen.getByTestId("port-row-tp1")).toHaveAttribute("data-status", "free");
   });
 });
 
