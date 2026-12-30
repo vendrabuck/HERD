@@ -12,6 +12,7 @@ import pytest
 from app.database import get_db
 from app.dependencies.auth import get_current_user_payload, require_admin
 from app.main import app
+from app.models.owed_release import OwedRelease
 from app.models.reservation import Reservation, ReservationStatus
 from app.routers.reservations import bearer_scheme
 from app.schemas.reservation import ProvisionResultRequest
@@ -24,8 +25,14 @@ from fastapi.security import HTTPAuthorizationCredentials
 from herd_common.enums import TopologyType
 from herd_common.reservation_names import ReservationNamesRequest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
-from tests._harness import TestSessionLocal, override_bearer, override_get_db
+from tests._harness import (
+    TestSessionLocal,
+    answer_the_read_of_a_release,
+    override_bearer,
+    override_get_db,
+)
 from tests._route_table import otherwise_valid_request, path_segments, routes_where
 
 USER_ID = str(uuid.uuid4())
@@ -33,6 +40,11 @@ OTHER_USER_ID = str(uuid.uuid4())
 DEVICE_A = str(uuid.uuid4())
 DEVICE_B = str(uuid.uuid4())
 DEVICE_CLOUD = str(uuid.uuid4())
+
+
+@pytest.fixture(autouse=True)
+def _inventory_answers_the_release(monkeypatch):
+    answer_the_read_of_a_release(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -2653,9 +2665,9 @@ async def test_cancel_non_exclusive_skips_status_update(client):
 
 
 @pytest.mark.asyncio
-async def test_cancel_fetch_failure_falls_back_to_exclusive(client):
-    """When best-effort fetch returns per-device failures during cancel, those
-    devices are treated as exclusive and their status update still goes out."""
+async def test_cancel_leaves_a_device_it_cannot_read_owed(client):
+    """When best-effort fetch returns per-device failures during cancel, no
+    status is written for them and their release stays owed (RES-HOLD-13)."""
     resp = await _create_test_reservation(client, [DEVICE_A])
     assert resp.status_code == 201
     res_id = resp.json()["id"]
@@ -2673,9 +2685,10 @@ async def test_cancel_fetch_failure_falls_back_to_exclusive(client):
     ):
         cancel_resp = await client.delete(f"/{res_id}")
     assert cancel_resp.status_code == 204
-    mock_update.assert_called_once()
-    called_ids = [str(d) for d in mock_update.call_args[0][0]]
-    assert DEVICE_A in called_ids
+    mock_update.assert_not_called()
+    async with TestSessionLocal() as db:
+        owed = (await db.execute(select(OwedRelease.device_id))).scalars().all()
+    assert [str(d) for d in owed] == [DEVICE_A]
 
 
 @pytest.mark.asyncio
@@ -2722,9 +2735,9 @@ async def test_release_non_exclusive_skips_status_update(client):
 
 
 @pytest.mark.asyncio
-async def test_release_fetch_failure_falls_back_to_exclusive(client):
-    """When best-effort fetch returns per-device failures during release, those
-    devices are treated as exclusive and their status update still goes out."""
+async def test_release_leaves_a_device_it_cannot_read_owed(client):
+    """When best-effort fetch returns per-device failures during release, no
+    status is written for them and their release stays owed (RES-HOLD-13)."""
     resp = await _create_test_reservation(client, [DEVICE_A])
     assert resp.status_code == 201
     res_id = resp.json()["id"]
@@ -2742,9 +2755,10 @@ async def test_release_fetch_failure_falls_back_to_exclusive(client):
     ):
         release_resp = await client.put(f"/{res_id}/release")
     assert release_resp.status_code == 200
-    mock_update.assert_called_once()
-    called_ids = [str(d) for d in mock_update.call_args[0][0]]
-    assert DEVICE_A in called_ids
+    mock_update.assert_not_called()
+    async with TestSessionLocal() as db:
+        owed = (await db.execute(select(OwedRelease.device_id))).scalars().all()
+    assert [str(d) for d in owed] == [DEVICE_A]
 
 
 @pytest.mark.asyncio

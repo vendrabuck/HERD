@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from app.models.owed_release import OwedRelease
 from app.models.reservation import (
     Reservation,
     ReservationStatus,
@@ -826,15 +827,12 @@ async def test_update_reservation_remove_exclusive_device_marks_available():
     """Removing an exclusive device flips it back to AVAILABLE."""
     async with TestSessionLocal() as db:
         res = await _insert_reservation(db, device_ids=[DEVICE_A, DEVICE_B])
-        mock_fetch = AsyncMock(
-            side_effect=[
-                [_make_device(DEVICE_A)],  # new device set validation
-                [_make_device(DEVICE_B)],  # removed device fetch (exclusive)
-            ]
-        )
+        mock_fetch = AsyncMock(return_value=[_make_device(DEVICE_A)])  # the kept device
+        release_read = AsyncMock(return_value=[_make_device(DEVICE_B)])  # the removed one
         update_mock = AsyncMock()
         with (
             patch("app.services.reservation_service._fetch_devices", new=mock_fetch),
+            patch("app.services.reservation_service._fetch_devices_best_effort", new=release_read),
             patch("app.services.reservation_service._update_device_statuses", new=update_mock),
         ):
             result = await update_reservation(
@@ -846,28 +844,26 @@ async def test_update_reservation_remove_exclusive_device_marks_available():
 
 
 @pytest.mark.asyncio
-async def test_update_reservation_remove_device_fetch_failure_assumes_exclusive():
-    """If the removed-device fetch fails, the device is assumed exclusive and
-    released to AVAILABLE anyway."""
+async def test_update_reservation_leaves_a_removed_device_it_cannot_read_owed():
+    """If the removed device cannot be read, nothing is written for it and its release
+    stays owed (RES-HOLD-13)."""
     async with TestSessionLocal() as db:
         res = await _insert_reservation(db, device_ids=[DEVICE_A, DEVICE_B])
-        mock_fetch = AsyncMock(
-            side_effect=[
-                [_make_device(DEVICE_A)],  # new device set validation
-                RuntimeError("inventory down"),  # removed device fetch fails
-            ]
-        )
+        mock_fetch = AsyncMock(return_value=[_make_device(DEVICE_A)])  # the kept device
+        release_read = AsyncMock(return_value=[RuntimeError("inventory down")])
         update_mock = AsyncMock()
         with (
             patch("app.services.reservation_service._fetch_devices", new=mock_fetch),
+            patch("app.services.reservation_service._fetch_devices_best_effort", new=release_read),
             patch("app.services.reservation_service._update_device_statuses", new=update_mock),
         ):
             result = await update_reservation(
                 db, res.id, USER_ID, ReservationUpdate(device_ids=[DEVICE_A]), token="t"
             )
         assert [str(d) for d in result.device_ids] == [str(DEVICE_A)]
-        available_calls = [c for c in update_mock.call_args_list if c[0][1] == "AVAILABLE"]
-        assert available_calls, "fetch failure should still release the removed device"
+        assert [c for c in update_mock.call_args_list if c[0][1] == "AVAILABLE"] == []
+        owed = (await db.execute(select(OwedRelease.device_id))).scalars().all()
+        assert owed == [uuid.UUID(str(DEVICE_B))]
 
 
 @pytest.mark.asyncio

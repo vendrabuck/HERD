@@ -340,7 +340,7 @@ async def test_a_holder_that_ends_while_its_device_is_set_reserved_again_release
 
 async def test_two_sweeps_that_set_one_device_reserved_again_look_for_its_holder_each(bench):
     """Two reservations owe one device that reads AVAILABLE under a holder. The holder ends
-    while the first sweep writes: the second, which read AVAILABLE too, writes nothing."""
+    while the first sweep writes: the second finds no holder and sets nothing RESERVED."""
     device = bench.device(status="AVAILABLE")
     await bench.owe(uuid.uuid4(), device)
     await bench.owe(uuid.uuid4(), device)
@@ -355,14 +355,15 @@ async def test_two_sweeps_that_set_one_device_reserved_again_look_for_its_holder
     await _done(first)
     await _done(second)
     await sweep()
-    assert [status for _, status in bench.inv.calls] == ["RESERVED", "AVAILABLE"]
+    first_write, *later = [status for _, status in bench.inv.calls]
+    assert (first_write, set(later)) == ("RESERVED", {"AVAILABLE"})
     assert (bench.inv.status(device), await bench.owed()) == ("AVAILABLE", set())
 
 
 async def test_a_repeated_release_reads_its_device_after_a_write_that_is_under_way(bench):
     """The process of the holder stopped between its end and its first try, so its debt is a
-    sweep's too. That sweep comes while another sets the device RESERVED for the holder: read
-    before that write, the device would look free already and the debt would be settled."""
+    sweep's too. That sweep comes while another sets the device RESERVED for the holder: it
+    waits for that write, and its own comes last."""
     device = bench.device(status="AVAILABLE")
     await bench.owe(uuid.uuid4(), device)
     holder = await bench.insert(ACTIVE, device)
@@ -377,6 +378,24 @@ async def test_a_repeated_release_reads_its_device_after_a_write_that_is_under_w
     await _done(release)
     assert [status for _, status in bench.inv.calls] == ["RESERVED", "AVAILABLE"]
     assert (bench.inv.status(device), await bench.owed()) == ("AVAILABLE", set())
+
+
+async def test_a_repeated_release_reads_its_device_once_it_has_the_locks(bench):
+    """An earlier try of the debt is applied over the holder's RESERVED while this one waits
+    for the device's lock. Read before the wait, the device would be RESERVED still: the debt
+    would be settled, and nothing would put the holder's status right."""
+    device = bench.device()
+    await bench.owe(uuid.uuid4(), device)
+    await bench.insert(ACTIVE, device)
+    async with bench.ledger.sessions() as s:
+        await svc._acquire_device_locks(s, [device])
+        release = bench.start("first", sweep)
+        await bench.waits_on("first", release, "advisory")
+        bench.inv.devices[device]["status"] = "AVAILABLE"
+        await s.commit()
+    await _done(release)
+    assert bench.inv.calls == [([str(device)], "RESERVED")]
+    assert (bench.inv.status(device), await bench.owed()) == ("RESERVED", set())
 
 
 async def test_an_edit_whose_connections_are_lost_while_it_reserves_still_puts_back(bench):

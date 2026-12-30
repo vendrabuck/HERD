@@ -161,7 +161,9 @@ class Inventory:
         self.flipping = asyncio.Event()
         self.flip_seconds = flip_seconds
 
-    async def __call__(self, ids, status, *, raise_on_failure=False, succeeded=None):
+    async def __call__(
+        self, ids, status, *, only_from=None, raise_on_failure=False, succeeded=None
+    ):
         if status == "RESERVED":
             self.flipping.set()
             await asyncio.sleep(self.flip_seconds)

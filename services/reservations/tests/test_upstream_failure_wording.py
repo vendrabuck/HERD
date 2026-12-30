@@ -470,6 +470,9 @@ async def test_a_create_whose_inventory_flip_fails_answers_fixed_wording(network
     network.post(f"{INV}/devices/batch").mock(
         return_value=httpx.Response(200, json={"items": [_device()]})
     )
+    network.get(f"{INV}/devices/{DEVICE}/internal").mock(
+        return_value=httpx.Response(200, json=_device())
+    )
     flip = network.post(f"{INV}/devices/status/batch").mock(return_value=_error_status(500))
     caplog.set_level(logging.DEBUG)
     async with _client() as ac:
@@ -715,19 +718,23 @@ async def test_a_fork_create_that_cannot_reach_cabling_logs_the_httpx_exception_
 async def test_a_release_whose_device_read_and_status_update_fail_logs_no_error_status_text(
     network, caplog
 ):
-    """The release path's device read and status update both answer 500: each line
+    """One device's read and the other's status update fail with an error status: each line
     names the status, none attaches the error status's traceback, and the final
     error's traceback holds only HERD's text."""
     rid = await _insert(ReservationStatus.FAILED)
+    read_well = uuid.uuid4()
     network.get(f"{INV}/devices/{DEVICE}/internal").mock(return_value=_error_status(500))
+    network.get(f"{INV}/devices/{read_well}/internal").mock(
+        return_value=httpx.Response(200, json={"exclusive": True, "status": "RESERVED"})
+    )
     flip = network.post(f"{INV}/devices/status/batch").mock(return_value=_error_status(502))
     caplog.set_level(logging.DEBUG)
     await _release_exclusive_devices_best_effort(
-        rid, [DEVICE], "release_wording_test", owe_first=True
+        rid, [DEVICE, read_well], "release_wording_test", owe_first=True
     )
     assert flip.call_count == 1
-    (read,) = [r for r in _records(caplog) if "assuming exclusive" in r.getMessage()]
-    assert read.getMessage().endswith("assuming exclusive (HTTP 500)")
+    (read,) = [r for r in _records(caplog) if "Could not fetch device" in r.getMessage()]
+    assert read.getMessage().endswith("leaving its status as it is (HTTP 500)")
     assert read.exc_info is None
     updates = [r for r in _records(caplog) if "status to AVAILABLE (HTTP 502)" in r.getMessage()]
     assert len(updates) == 1 and all(r.exc_info is None for r in updates)
@@ -763,9 +770,9 @@ async def test_an_auto_expire_whose_device_read_fails_logs_no_error_status_text(
     await _run_expiration_cycle()
     async with Session() as s:
         assert (await s.get(Reservation, rid)).status == ReservationStatus.COMPLETED
-    assert flip.call_count == 1
+    assert flip.call_count == 0
     (read,) = [r for r in _records(caplog) if "Could not fetch device" in r.getMessage()]
-    assert read.getMessage().endswith("assuming exclusive (HTTP 503)")
+    assert read.getMessage().endswith("leaving its status as it is (HTTP 503)")
     assert read.exc_info is None
     _assert_absent(caplog, await _stored_text())
 
