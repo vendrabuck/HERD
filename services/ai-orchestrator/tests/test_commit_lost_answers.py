@@ -337,7 +337,7 @@ _NOT_A_JUDGMENT = {"outcome_of", "_refused"}
 
 def _own_judgments(source: str) -> list[str]:
     """`<function>:<line>` for each place in a function outside the owner that reads what an
-    answer says from its status: a comparison of a `status_code` by order or by `in`, a floor
+    answer says from its status: a comparison of a `status_code` by order or by `in`, a
     division or a `match` of one, a status class of httpx or its `raise_for_status`, or the
     name of an error that means not sent."""
     found = []
@@ -351,7 +351,7 @@ def _own_judgments(source: str) -> list[str]:
                 isinstance(op, ast.Lt | ast.LtE | ast.Gt | ast.GtE | ast.In | ast.NotIn)
                 for op in node.ops
             )
-            divided = isinstance(node, ast.BinOp) and isinstance(node.op, ast.FloorDiv)
+            divided = isinstance(node, ast.BinOp) and isinstance(node.op, ast.FloorDiv | ast.Div)
             matched = isinstance(node, ast.Match) and "status_code" in ast.unparse(node.subject)
             named = getattr(node, "attr", None) or getattr(node, "id", None)
             own = (
@@ -380,6 +380,7 @@ def test_no_other_function_of_the_committer_judges_a_status():
         "if resp.status_code in (500, 502, 504): pass",
         "if resp.status_code not in range(200, 300): pass",
         "if resp.status_code // 100 == 5: pass",
+        "if int(resp.status_code / 100) == 5: pass",
         "match resp.status_code:\n        case 500 | 502: pass",
         "try: pass\n    except PUSH_NOT_SENT_ERRORS: pass",
         "try: pass\n    except httpx.ConnectError: pass",
