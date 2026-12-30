@@ -293,9 +293,9 @@ async def _another_reservation_s_removal(stage) -> uuid.UUID:
 
 
 async def test_a_lookup_with_no_answer_leaves_the_next_reservation_s_join_asked(stage):
-    """Two reservations have a pending join on one switch, each on an allocation that does not
-    reach it. The first one's lookup has no answer and its row is left as it is; the second one
-    asks again, is answered, and its join moves."""
+    """A lookup with no answer stops the joins of its own reservation alone (issue #1204), whose
+    row is left as it is. The next reservation of the tick asks for the switch again, is
+    answered, and its join moves."""
     row_id = await stage.before(CUT, created_at=LONG_AGO)
     before = await stage.facts(row_id)
     b, port = reservation_preferring(NEW), "0/0/6"
