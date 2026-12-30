@@ -1,0 +1,1 @@
+- Fixed: The hint of the topology editor's wiring dialog no longer asks for a target port when a target port is already picked. Both wiring dialogs show the port picker's one hint, which names no side, and the message about a port that is gone asks for a port, not for a source port (TOPO-WIRE-9, issue #2480).
