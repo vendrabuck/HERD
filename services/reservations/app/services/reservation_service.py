@@ -21,6 +21,7 @@ from typing import NamedTuple
 
 import httpx
 from herd_common import advisory_lock
+from herd_common.fork_parent import FORK_PARENT_VERSION_GONE_ERROR
 from herd_common.internal_client import InternalTokenAuth, call_service
 from herd_common.outbox import enqueue_event
 from herd_common.pagination import paginate
@@ -62,6 +63,7 @@ from app.models.reservation import (
     WIRING_REFUSAL_OTHER,
     WIRING_REFUSAL_PORT_CLAIMED,
     WIRING_REFUSAL_PORT_MAX_LENGTH,
+    WIRING_REFUSAL_TOPOLOGY_GONE,
     Reservation,
     ReservationDevice,
     ReservationDynamicRequest,
@@ -663,6 +665,7 @@ async def _validate_topology_connectivity(
     *,
     check_routes: bool = True,
     seen_revision: int | None = None,
+    version_id: uuid.UUID | None = None,
 ) -> str | None:
     """Reject the reservation when the referenced topology has unreachable edges,
     or when its canvas names a device outside ``device_ids``.
@@ -693,6 +696,11 @@ async def _validate_topology_connectivity(
     for the fork to be made from. Without it nothing of the stored state is compared, and
     None is returned.
 
+    ``version_id`` names the version cabling judges in place of what the topology holds now:
+    the one a reservation with no fork yet will have its fork made from. When that version is
+    gone no fork will be made (RES-TOPO-9), and as for a topology that is gone there is
+    nothing to judge.
+
     Authenticated as a service-to-service call via X-Internal-Token rather than
     forwarding the booking user's JWT: the booking user does not necessarily
     own the topology they're reserving, so JWT-forward would 403 against the
@@ -705,12 +713,15 @@ async def _validate_topology_connectivity(
     cabling would be cut off here first, misreporting a transport failure
     (RuntimeError) instead of relaying cabling's own 503.
     """
+    params = {} if check_routes else {"l3": "0"}
+    if version_id is not None:
+        params["version_id"] = str(version_id)
     async with httpx.AsyncClient() as client:
         try:
             resp = await client.post(
                 f"{settings.cabling_service_url}/topologies/{topology_id}/validate/internal",
                 headers={"X-Internal-Token": settings.internal_api_token},
-                params=None if check_routes else {"l3": "0"},
+                params=params or None,
                 timeout=_VALIDATE_TOPOLOGY_TIMEOUT_SECONDS,
             )
         except httpx.HTTPError as exc:
@@ -739,14 +750,25 @@ async def _validate_topology_connectivity(
 async def _judge_booked_topology(data: ReservationCreate) -> str | None:
     """Judge the topology a booking references: every line maps to a real path in the
     cabling graph, every canvas device is in the booking (issue #701 phase 2), and it is
-    at the revision the booking names, if it names one. Returns the version to make the
-    fork from (``_validate_topology_connectivity``). A booking without a topology asks
-    nothing."""
+    at the revision the booking names, if it names one. Returns the version that was judged
+    (``_validate_topology_connectivity``), for `_version_to_book`. A booking without a
+    topology asks nothing."""
     if data.topology_id is None:
         return None
     return await _validate_topology_connectivity(
         data.topology_id, data.device_ids, seen_revision=data.topology_revision
     )
+
+
+def _version_to_book(judged_version: str | None, status: ReservationStatus) -> uuid.UUID | None:
+    """THE answer to which topology version a reservation's fork is made from, given once,
+    when the booking is stored (`Reservation.booked_topology_version_id`): the version it was
+    judged by when it names a revision and starts at once, or None, and cabling then takes
+    the topology's newest at the moment the fork is made (RES-TOPO-9). A scheduled booking,
+    stored PENDING, has none: its drawing is the topology as stored at its start."""
+    if judged_version is None or status == ReservationStatus.PENDING:
+        return None
+    return uuid.UUID(judged_version)
 
 
 def _version_at_the_revision_seen(body: dict, seen_revision: int) -> str | None:
@@ -1062,7 +1084,8 @@ def _wiring_refusal_record(status_code: int | None, detail: object) -> dict:
     list of well-formed entries (`_claimed_ports`), keeping at most
     WIRING_REFUSAL_MAX_PORTS ports and counting the rest in `ports_omitted`;
     `device_not_in_reservation` for a 409 whose detail is cabling's
-    `fork_device_not_member` object; `other` for every other refusal, a 422, a body
+    `fork_device_not_member` object; `topology_gone` for a 409 whose detail is cabling's
+    `fork_parent_version_gone` object; `other` for every other refusal, a 422, a body
     that could not be read, and a conflicts list with any malformed entry included.
     """
     if status_code == 409 and isinstance(detail, dict):
@@ -1072,6 +1095,8 @@ def _wiring_refusal_record(status_code: int | None, detail: object) -> dict:
                 "ports": [],
                 "ports_omitted": 0,
             }
+        if detail.get("error") == FORK_PARENT_VERSION_GONE_ERROR:
+            return {"reason": WIRING_REFUSAL_TOPOLOGY_GONE, "ports": [], "ports_omitted": 0}
         ports = _claimed_ports(detail.get("conflicts"))
         if ports is not None:
             kept = ports[:WIRING_REFUSAL_MAX_PORTS]
@@ -1326,20 +1351,40 @@ def prune_fork_membership_refused(current_ids: set[uuid.UUID]) -> None:
 _FORK_CREATE_TIMEOUT_SECONDS = 10.0
 
 
+def _fork_create_body(
+    reservation_id: uuid.UUID,
+    topology_id: uuid.UUID | None,
+    created_by: str | None,
+    devices: DeviceSet,
+) -> dict:
+    """The body of every fork create this service sends cabling, whichever step sends it.
+
+    ``parent_version_id`` is the version stored with the booking (`_version_to_book`), read
+    here and passed on by no step, so none can name another one or forget it. Null when the
+    booking stored none: cabling then pins the parent's newest version itself."""
+    booked = devices.booked_version_id
+    return {
+        "reservation_id": str(reservation_id),
+        "parent_topology_id": str(topology_id) if topology_id else None,
+        "parent_version_id": str(booked) if booked else None,
+        "created_by": created_by,
+        **devices.as_fields(),
+    }
+
+
 async def _create_reservation_fork(
     reservation_id: uuid.UUID,
     topology_id: uuid.UUID | None,
     created_by: str | None = None,
-    parent_version_id: str | None = None,
 ) -> int | None:
     """Create the editable per-reservation fork in cabling at activation (issue #25).
 
     Cabling owns the fork (deep-copies the parent canvas, snapshots its relevant
-    physical wiring, writes fork_versions v1). ``parent_version_id`` is the version a
-    booking was judged by when it named the revision its caller saw (RES-TOPO-9), and the
-    fork is made from it. Without one, cabling pins the parent's current max
-    TopologyVersion itself (Decision 3 Case B): provisioning already runs at activation
-    against current inventory, so the wiring is pinned to the same instant.
+    physical wiring, writes fork_versions v1), from the version stored with the booking
+    when there is one (`_fork_create_body`, RES-TOPO-9). Without one, cabling pins the
+    parent's current max TopologyVersion itself (Decision 3 Case B): provisioning already
+    runs at activation against current inventory, so the wiring is pinned to the same
+    instant.
 
     Authenticated as a service-to-service call via X-Internal-Token: the booking
     user does not necessarily own the parent topology.
@@ -1384,13 +1429,7 @@ async def _create_reservation_fork(
             return await client.post(
                 f"{settings.cabling_service_url}/internal/forks",
                 headers={"X-Internal-Token": settings.internal_api_token},
-                json={
-                    "reservation_id": str(reservation_id),
-                    "parent_topology_id": str(topology_id),
-                    "parent_version_id": parent_version_id,
-                    "created_by": created_by,
-                    **devices.as_fields(),
-                },
+                json=_fork_create_body(reservation_id, topology_id, created_by, devices),
                 timeout=_FORK_CREATE_TIMEOUT_SECONDS,
             )
 
@@ -1469,7 +1508,6 @@ async def _create_reservation_fork_best_effort(
     *,
     attempts: int = 3,
     deadline_seconds: float | None = None,
-    parent_version_id: str | None = None,
 ) -> bool:
     """Create the fork with bounded retry, then stage the initial wiring reconcile.
 
@@ -1550,9 +1588,7 @@ async def _create_reservation_fork_best_effort(
         return True
 
     async def _one_try() -> int | None:
-        create = _create_reservation_fork(
-            reservation_id, topology_id, created_by, parent_version_id=parent_version_id
-        )
+        create = _create_reservation_fork(reservation_id, topology_id, created_by)
         if deadline_seconds is None:
             return await create
         try:
@@ -2287,13 +2323,7 @@ async def _lazy_create_reservation_fork(
         return await _cabling_fork_call(
             "POST",
             "/internal/forks",
-            json_body={
-                "reservation_id": str(reservation_id),
-                "parent_topology_id": str(topology_id) if topology_id else None,
-                "parent_version_id": None,
-                "created_by": created_by,
-                **devices.as_fields(),
-            },
+            json_body=_fork_create_body(reservation_id, topology_id, created_by, devices),
         )
 
     resp, _devices = await for_device_set(reservation_id, send)
@@ -3937,15 +3967,12 @@ async def _fail_create_after_its_flip(
     return True
 
 
-async def _make_fork_of_started_booking(
-    db: AsyncSession, reservation: Reservation, judged_version: str | None
-) -> None:
+async def _make_fork_of_started_booking(db: AsyncSession, reservation: Reservation) -> None:
     """Create the editable per-reservation fork in cabling when the booking is ACTIVE
-    (issue #25), from the version it was judged by when it named a revision (RES-TOPO-9).
-    Best-effort: a fork-create failure must not strand the provisioned reservation, so this
-    never raises. Skipped when there is no parent topology (Case A lazy-create). A
-    dynamic-carrying reservation is still PENDING_PROVISION here; its fork is created by the
-    provision-result callback when it activates."""
+    (issue #25). Best-effort: a fork-create failure must not strand the provisioned
+    reservation, so this never raises. Skipped when there is no parent topology (Case A
+    lazy-create). A dynamic-carrying reservation is still PENDING_PROVISION here; its fork
+    is created by the provision-result callback when it activates."""
     if reservation.status != ReservationStatus.ACTIVE:
         return
     # The fork create stores its outcome in sessions of its own (issue #2013).
@@ -3954,7 +3981,6 @@ async def _make_fork_of_started_booking(
         reservation.id,
         reservation.topology_id,
         created_by=str(reservation.user_id),
-        parent_version_id=judged_version,
     )
 
 
@@ -4054,6 +4080,7 @@ async def create_reservation(
         user_id=user_id,
         owner_name=username,
         topology_id=data.topology_id,
+        booked_topology_version_id=_version_to_book(judged_version, initial_status),
         topology_type=topology_type,
         purpose=data.purpose,
         purpose_category=data.purpose_category,
@@ -4192,7 +4219,7 @@ async def create_reservation(
         await db.refresh(reservation)
 
     # 8. A started booking gets its fork in cabling.
-    await _make_fork_of_started_booking(db, reservation, judged_version)
+    await _make_fork_of_started_booking(db, reservation)
 
     # 9. The last step, after every step this create owes: the devices read as shared
     #    before the lock are read again and a hold over another reservation's on one
@@ -5430,11 +5457,12 @@ async def _judge_device_set_by_its_canvas(
     Once an ACTIVE reservation has its fork, that is the fork (issue #2240): a removed
     device is pruned from it, so the parent topology still drawing it is no reason to
     refuse. Before that, on a PENDING reservation or an ACTIVE one whose fork does not exist
-    yet, activation or the sweep will copy the parent, so the parent judges, and a canvas
-    device outside the new set is refused (issue #701 phase 2). A fork never goes away, so
-    one created between this read and the commit only means the stricter check ran.
-    check_routes=False (R11 review fix, ADR 0014 phase 1, issue #34): a device-set edit
-    judges only physical connectivity; the routing intent was judged at create time.
+    yet, activation or the sweep will copy the parent, so the parent judges, at the version
+    the fork will be made from when the booking stored one, and a canvas device outside the
+    new set is refused (issue #701 phase 2). A fork never goes away, so one created between
+    this read and the commit only means the stricter check ran. check_routes=False (R11
+    review fix, ADR 0014 phase 1, issue #34): a device-set edit judges only physical
+    connectivity; the routing intent was judged at create time.
     """
     if reservation.topology_id is None:
         return
@@ -5444,7 +5472,12 @@ async def _judge_device_set_by_its_canvas(
         await db.commit()
         if await _validate_fork_connectivity(reservation.id, device_ids, adds_devices=adds_devices):
             return
-    await _validate_topology_connectivity(reservation.topology_id, device_ids, check_routes=False)
+    await _validate_topology_connectivity(
+        reservation.topology_id,
+        device_ids,
+        check_routes=False,
+        version_id=reservation.booked_topology_version_id,
+    )
 
 
 async def update_reservation(

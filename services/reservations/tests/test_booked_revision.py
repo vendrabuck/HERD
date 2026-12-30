@@ -1,5 +1,5 @@
-"""A booking that names the revision of the topology its caller saw (issue #2427; RES-TOPO-7,
-RES-TOPO-8, RES-TOPO-9).
+"""A booking that names the revision of the topology its caller saw (issues #2427 and #2553;
+RES-TOPO-7, RES-TOPO-8, RES-TOPO-9).
 
 Through the create route, with nothing patched between it and the network: respx answers for
 inventory and cabling. The two mixed-version tables are here from this service's side: a
@@ -7,9 +7,11 @@ cabling from before the answer names a revision, and this service asked by a cal
 names none.
 """
 
+import ast
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import httpx
 import pytest
@@ -21,12 +23,15 @@ from app.main import app
 from app.models.outbox import OutboxEvent
 from app.models.reservation import Reservation, ReservationStatus
 from app.routers.reservations import bearer_scheme
+from app.services import reservation_service
 from app.services.reservation_service import (
     CABLING_JUDGED_NO_REVISION,
     CABLING_VALIDATION_ANSWER_UNUSABLE,
 )
+from app.tasks import expiration
+from herd_common.fork_parent import FORK_PARENT_VERSION_GONE_ERROR
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from tests._harness import override_bearer
@@ -331,3 +336,331 @@ async def test_a_scheduled_booking_makes_no_fork_yet(network, client):
     resp = await _book(client, topology_revision=SEEN)
     assert (resp.status_code, resp.json()["status"]) == (201, ReservationStatus.PENDING.value)
     assert forks.call_count == 0
+
+
+# --- the version judged is stored with the booking ----------------------------------------------
+
+NOW, TOMORROW = timedelta(0), timedelta(days=1)
+TEMPLATE = str(uuid.uuid4())
+AN_INSTANCE = {"dynamic_requests": [{"template_id": TEMPLATE}]}
+
+
+@pytest.fixture
+def one_template(network):
+    body = {"id": TEMPLATE, "template_type": "dynamic", "name": "vm"}
+    network.get(f"{INV}/templates/{TEMPLATE}").respond(200, json=body)
+
+
+async def _stored(rid: str) -> Reservation:
+    async with Session() as db:
+        return await db.get(Reservation, uuid.UUID(rid))
+
+
+@pytest.mark.parametrize(
+    ("starts_in", "fields", "version", "stored"),
+    [
+        (NOW, {"topology_revision": SEEN}, VERSION, VERSION),
+        (NOW, {"topology_revision": SEEN, **AN_INSTANCE}, VERSION, VERSION),
+        (NOW, {"topology_revision": SEEN}, None, None),
+        (NOW, {}, VERSION, None),
+        (NOW, AN_INSTANCE, VERSION, None),
+        (TOMORROW, {"topology_revision": SEEN}, VERSION, None),
+        (TOMORROW, {"topology_revision": SEEN, **AN_INSTANCE}, VERSION, None),
+        (TOMORROW, {}, VERSION, None),
+    ],
+    ids=[
+        "now, named",
+        "now, named, with an instance",
+        "now, named, a topology with no version",
+        "now, not named",
+        "now, not named, with an instance",
+        "scheduled, named",
+        "scheduled, named, with an instance",
+        "scheduled, not named",
+    ],
+)
+async def test_the_version_is_stored_by_the_insert_of_the_booking(
+    network, client, one_template, starts_in, fields, version, stored
+):
+    """By the one INSERT: no other statement names the column, so none can be lost."""
+    _cabling_answers(network, body=_judged(version_id=version))
+    network.post(f"{CAB}/internal/forks").respond(201, json={"version_number": 1})
+    writes: list[str] = []
+
+    def note(_conn, _cursor, statement, *_rest):
+        if "booked_topology_version_id" in statement and not statement.startswith("SELECT"):
+            writes.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", note)
+    try:
+        resp = await _book(client, starts_in=starts_in, **fields)
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", note)
+    assert resp.status_code == 201, resp.text
+    row = await _stored(resp.json()["id"])
+    assert row.booked_topology_version_id == (uuid.UUID(stored) if stored else None)
+    assert [w.split(" (")[0] for w in writes] == ["INSERT INTO reservations"]
+
+
+# --- every step that makes a fork sends the version stored (issue #2553) ------------------------
+
+
+@pytest.fixture
+def forget_the_sweeps_memory():
+    """What the sweep remembers of a reservation lives in its process."""
+
+    def forget():
+        expiration._fork_backstop_attempts.clear()
+        expiration._fork_backstop_last_asked.clear()
+        reservation_service._fork_membership_refused.clear()
+
+    forget()
+    yield
+    forget()
+
+
+async def _the_provision_result(client, rid):
+    return await client.post(
+        f"/internal/{rid}/provision-result",
+        json={"succeeded": True, "device_ids": []},
+        headers={"X-Internal-Token": settings.internal_api_token},
+    )
+
+
+async def _the_sweep(_client, _rid):
+    await expiration._backstop_missing_forks(set())
+
+
+async def _the_first_read(client, rid):
+    return await client.get(f"/{rid}/fork")
+
+
+STEPS = {
+    "provision result": _the_provision_result,
+    "sweep": _the_sweep,
+    "first read": _the_first_read,
+}
+
+
+async def _booked(step: str, version: str | None) -> str:
+    """A reservation as a create leaves it when `step` is the one that makes its fork."""
+    start = datetime.now(timezone.utc) - timedelta(minutes=1)
+    waits = step == "provision result"
+    async with Session() as db:
+        row = Reservation(
+            user_id=OWNER,
+            topology_id=uuid.UUID(TOPOLOGY),
+            booked_topology_version_id=uuid.UUID(version) if version else None,
+            topology_type="PHYSICAL",
+            start_time=start,
+            end_time=start + timedelta(hours=2),
+            status=ReservationStatus.PENDING_PROVISION if waits else ReservationStatus.ACTIVE,
+        )
+        row.add_devices([uuid.UUID(DEVICE)], {})
+        db.add(row)
+        await db.commit()
+        return str(row.id)
+
+
+@pytest.fixture
+def no_waits(monkeypatch):
+    """The waits between the three tries of an activation, left out."""
+    real = reservation_service.retry_with_backoff
+
+    async def at_once(fn, **kwargs):
+        return await real(fn, **{**kwargs, "initial_delay": 0.0})
+
+    monkeypatch.setattr(reservation_service, "retry_with_backoff", at_once)
+
+
+@pytest.fixture
+def forks(network, forget_the_sweeps_memory, no_waits):
+    """Cabling's fork routes: no reservation has a fork, until a test says otherwise."""
+    network.get(url__regex=rf"{CAB}/internal/forks/[0-9a-f-]+$").respond(
+        404, json={"detail": "Fork not found"}
+    )
+    network.post(url__regex=rf"{CAB}/internal/forks/[0-9a-f-]+/archive$").respond(204)
+    return network.post(f"{CAB}/internal/forks")
+
+
+def _named(forks: respx.Route) -> set[tuple[str, str | None]]:
+    sent = [json.loads(call.request.content) for call in forks.calls]
+    return {(body["parent_topology_id"], body["parent_version_id"]) for body in sent}
+
+
+@pytest.mark.parametrize("version", [VERSION, None], ids=["stored", "a row without one"])
+@pytest.mark.parametrize("step", STEPS)
+async def test_each_step_sends_the_version_stored(forks, client, step, version):
+    forks.respond(201, json={"fork_id": str(uuid.uuid4()), "version_number": 1})
+    await STEPS[step](client, await _booked(step, version))
+    assert forks.call_count == 1
+    assert _named(forks) == {(TOPOLOGY, version)}
+
+
+ANSWERS = {
+    "no answer": httpx.ConnectError("refused"),
+    "late": httpx.ReadTimeout("too late"),
+    "a 500": httpx.Response(500),
+    "a 503": httpx.Response(503, json={"detail": "busy"}),
+    "a 403": httpx.Response(403, json={"detail": "Invalid internal token"}),
+    "a 404": httpx.Response(404, json={"detail": "Not Found"}),
+    "a list": httpx.Response(201, json=[]),
+    "no version number": httpx.Response(201, json={"fork_id": str(uuid.uuid4())}),
+    "not JSON": httpx.Response(201, content=b"<html>"),
+    "a claimed port": httpx.Response(
+        409, json={"detail": {"conflicts": [{"device_id": DEVICE, "port": "p1"}]}}
+    ),
+}
+
+
+@pytest.mark.parametrize("answer", ANSWERS)
+@pytest.mark.parametrize("step", STEPS)
+async def test_whatever_cabling_answers_every_later_try_names_the_same_version(
+    forks, client, step, answer
+):
+    """The step's own tries, then the sweep, then a read: none names another version or
+    leaves it out."""
+    said = ANSWERS[answer]
+    how = {"side_effect": said} if isinstance(said, Exception) else {"return_value": said}
+    forks.mock(**how)
+    rid = await _booked(step, VERSION)
+    await STEPS[step](client, rid)
+    first = forks.call_count
+    assert first >= 1
+    await _the_sweep(client, rid)
+    await _the_first_read(client, rid)
+    assert forks.call_count >= first + 2
+    assert _named(forks) == {(TOPOLOGY, VERSION)}
+
+
+@pytest.mark.parametrize("step", STEPS)
+async def test_a_reservation_cancelled_while_cabling_answers_is_asked_for_no_other_version(
+    forks, client, step
+):
+    async def cancelled_meanwhile(_request):
+        async with Session() as db:
+            await db.execute(
+                update(Reservation).values(
+                    status=ReservationStatus.CANCELLED, ended_at=datetime.now(timezone.utc)
+                )
+            )
+            await db.commit()
+        return httpx.Response(201, json={"version_number": 1})
+
+    forks.mock(side_effect=cancelled_meanwhile)
+    rid = await _booked(step, VERSION)
+    await STEPS[step](client, rid)
+    await _the_sweep(client, rid)
+    await _the_first_read(client, rid)
+    assert forks.call_count == 1
+    assert _named(forks) == {(TOPOLOGY, VERSION)}
+    assert (await _stored(rid)).status == ReservationStatus.CANCELLED
+
+
+# --- the version is gone ------------------------------------------------------------------------
+
+
+async def _told() -> list[tuple[str, bool]]:
+    async with Session() as db:
+        rows = (await db.execute(select(OutboxEvent.payload))).scalars()
+        return [
+            (p["reason"], p["retrying"])
+            for p in rows
+            if p.get("event") == reservation_service.WIRING_REFUSED_EVENT
+        ]
+
+
+@pytest.mark.parametrize("step", [*STEPS, "create"])
+async def test_a_version_that_is_gone_leaves_no_fork_and_tells_the_owner_once(
+    network, forks, client, step
+):
+    """Cabling refuses, so no fork is made of another version. The reservation says why, and
+    the sweep does not ask again."""
+    detail = {"error": FORK_PARENT_VERSION_GONE_ERROR, "message": "gone"}
+    forks.respond(409, json={"detail": detail})
+    if step == "create":
+        _cabling_answers(network, body=_judged())
+        made = await _book(client, starts_in=NOW, topology_revision=SEEN)
+        assert made.status_code == 201, made.text
+        rid = made.json()["id"]
+    else:
+        rid = await _booked(step, VERSION)
+        await STEPS[step](client, rid)
+    if step == "first read":
+        # A read marks nothing in the sweep's memory, so the sweep asks once itself.
+        await _the_sweep(client, rid)
+    asked = forks.call_count
+    await _the_sweep(client, rid)
+    assert forks.call_count == asked
+    shown = (await client.get(f"/{rid}")).json()
+    assert shown["status"] == ReservationStatus.ACTIVE.value
+    refusal = shown["wiring_refusal"]
+    assert (refusal["reason"], refusal["retrying"], refusal["ports"]) == (
+        "topology_gone",
+        False,
+        [],
+    )
+    assert (await _the_first_read(client, rid)).status_code == 503
+    assert await _told() == [("topology_gone", False)]
+    assert _named(forks) == {(TOPOLOGY, VERSION)}
+
+
+# --- before the fork is made, a device-set change is judged by the version it will be of --------
+
+
+@pytest.mark.parametrize("version", [VERSION, None], ids=["stored", "a row without one"])
+async def test_a_device_set_change_without_a_fork_is_judged_by_the_version_stored(
+    network, forks, client, version
+):
+    network.post(url__regex=rf"{CAB}/internal/forks/[0-9a-f-]+/validate$").respond(
+        404, json={"detail": "Fork not found"}
+    )
+    judge = _cabling_answers(network, body=_judged(device_ids=[DEVICE, OTHER], revision=None))
+    rid = await _booked("sweep", version)
+    async with Session() as db:
+        row = await db.get(Reservation, uuid.UUID(rid))
+        row.add_devices([uuid.UUID(OTHER)], {})
+        await db.commit()
+    refused = await client.patch(f"/{rid}", json={"device_ids": [DEVICE]})
+    assert (refused.status_code, refused.json()["detail"]["error"]) == (
+        400,
+        "topology_device_not_member",
+    )
+    (asked,) = judge.calls
+    wanted = {"l3": "0"} if version is None else {"l3": "0", "version_id": version}
+    assert dict(asked.request.url.params) == wanted
+
+
+# --- one place ----------------------------------------------------------------------------------
+
+
+def test_the_version_is_written_once_and_sent_from_one_place():
+    """In the functions of `app/`: `create_reservation` alone gives the column a value, by
+    keyword; none assigns the attribute, keys a dict with it, or spells the column's name;
+    `_fork_create_body` alone spells `parent_version_id` or passes it by keyword. Not seen: a
+    name built at run time, and code outside a function."""
+    app_dir = Path(reservation_service.__file__).resolve().parents[1]
+    column, field = "booked_topology_version_id", "parent_version_id"
+    writes, sends = [], []
+    for path in sorted(app_dir.rglob("*.py")):
+        tree = ast.parse(path.read_text())
+        for function in ast.walk(tree):
+            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for node in ast.walk(function):
+                if isinstance(node, ast.keyword) and node.arg == column:
+                    writes.append(function.name)
+                if isinstance(node, ast.Attribute) and node.attr == column:
+                    if not isinstance(node.ctx, ast.Load):
+                        writes.append(function.name)
+                if isinstance(node, ast.Constant) and node.value == column:
+                    writes.append(function.name)
+                if isinstance(node, ast.Dict):
+                    keys = [k.attr for k in node.keys if isinstance(k, ast.Attribute)]
+                    writes += [function.name] * keys.count(column)
+                if isinstance(node, ast.Constant) and node.value == field:
+                    sends.append(function.name)
+                if isinstance(node, ast.keyword) and node.arg == field:
+                    sends.append(function.name)
+    assert writes == ["create_reservation"]
+    assert sends == ["_fork_create_body"]

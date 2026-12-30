@@ -631,6 +631,67 @@ async def test_dynamic_reservation_materializes_device_and_activates(
         await _cancel_and_drain(admin_client, reservation["id"], device_id)
 
 
+@pytest.fixture
+async def slow_dynamic_template(admin_client, hv_driver, hypervisor):
+    """A dynamic template whose recipe takes 3 s a call, so a booking waits long enough for a
+    test to save its topology meanwhile."""
+    slow = {"key": "mock_sleep_ms", "label": "Mock sleep ms", "type": "string", "default": "3000"}
+    payload = _dynamic_template_payload(hv_driver["id"], hypervisor["id"], [slow])
+    resp = await admin_client.post("/inventory/templates", json=payload)
+    resp.raise_for_status()
+    template = resp.json()
+    yield template
+    await admin_client.delete(f"/inventory/templates/{template['id']}")
+
+
+@pytest.mark.timeout(180)
+async def test_a_booking_with_an_instance_keeps_the_drawing_it_named(
+    admin_client, slow_dynamic_template, fresh_device
+):
+    """Issue #2553, RES-TOPO-9: the topology is saved while the instance is being made. The
+    reservation's drawing is the revision that was booked, not the one stored when the
+    instance is ready."""
+
+    def canvas(label: str) -> dict:
+        data = {"device": {"id": fresh_device["id"]}, "label": label}
+        return {"nodes": [{"id": "n", "data": data, "position": {"x": 0, "y": 0}}], "edges": []}
+
+    made = await admin_client.post(
+        "/cabling/topologies", json={"name": f"int-dyn-booked-{uuid.uuid4().hex[:8]}"}
+    )
+    made.raise_for_status()
+    topology_id = made.json()["id"]
+
+    async def save(revision: int, label: str) -> None:
+        body = {"canvas_data": canvas(label), "expected_revision": revision}
+        saved = await admin_client.put(f"/cabling/topologies/{topology_id}", json=body)
+        assert saved.status_code == 200, saved.text
+
+    reservation = device_id = None
+    try:
+        await save(0, "booked")
+        reservation = await _reserve_dynamic(
+            admin_client,
+            fresh_device["id"],
+            slow_dynamic_template["id"],
+            topology_id=topology_id,
+            topology_revision=1,
+        )
+        await save(1, "saved since")
+        waiting = (await admin_client.get(f"/reservations/{reservation['id']}")).json()
+        assert waiting["status"] == "PENDING_PROVISION", "the save came after the instance"
+        active = await _poll_reservation_status(admin_client, reservation["id"], "ACTIVE")
+        assert active is not None, "reservation never became ACTIVE"
+        device_id = _dynamic_device_id(active, fresh_device["id"])
+        fork = await admin_client.get(f"/reservations/{reservation['id']}/fork")
+        assert fork.status_code == 200, fork.text
+        assert [n["data"]["label"] for n in fork.json()["canvas_data"]["nodes"]] == ["booked"]
+    finally:
+        if reservation is not None:
+            await _cancel_and_drain(admin_client, reservation["id"], device_id)
+        await delete_topology_checked(admin_client, topology_id)
+
+
 @pytest.mark.timeout(180)
 async def test_a_create_run_follows_the_template_field_types(
     admin_client, console_pin_template, fresh_device

@@ -127,7 +127,7 @@ async def _create_test_reservation(client, device_ids=None, **overrides):
         ),
         patch(
             "app.services.reservation_service._validate_topology_connectivity",
-            new=AsyncMock(),
+            new=AsyncMock(return_value=None),
         ),
         patch(
             "app.services.reservation_service._update_device_statuses",
@@ -2263,7 +2263,7 @@ async def test_create_reservation_validation_called_when_topology_present(client
     """The cabling validation is invoked exactly once with the topology id."""
     topo_id = str(uuid.uuid4())
     devices = [make_device_response(DEVICE_A, "PHYSICAL")]
-    validate_mock = AsyncMock()
+    validate_mock = AsyncMock(return_value=None)
     body = {
         "device_ids": [DEVICE_A],
         "topology_id": topo_id,
@@ -2295,7 +2295,7 @@ async def test_create_reservation_validation_called_when_topology_present(client
 async def test_create_reservation_validation_skipped_without_topology(client):
     """Reservations without a topology id never call the cabling validator."""
     devices = [make_device_response(DEVICE_A, "PHYSICAL")]
-    validate_mock = AsyncMock()
+    validate_mock = AsyncMock(return_value=None)
     body = {
         "device_ids": [DEVICE_A],
         "start_time": START,
@@ -3011,7 +3011,7 @@ async def test_update_reservation_device_change_valid_topology_succeeds(client):
     res_id = resp.json()["id"]
 
     new_ids = [DEVICE_A, DEVICE_B]
-    validate_mock = AsyncMock()
+    validate_mock = AsyncMock(return_value=None)
     with (
         patch(
             "app.services.reservation_service._fetch_devices",
@@ -3036,7 +3036,7 @@ async def test_update_reservation_device_change_valid_topology_succeeds(client):
     # check_routes=False (R11 review fix, ADR 0014 phase 1, issue #34): a
     # device-set PATCH judges only physical connectivity, never L3 routing intent.
     validate_mock.assert_awaited_once_with(
-        uuid.UUID(topo_id), [uuid.UUID(d) for d in new_ids], check_routes=False
+        uuid.UUID(topo_id), [uuid.UUID(d) for d in new_ids], check_routes=False, version_id=None
     )
 
 
@@ -3050,7 +3050,7 @@ async def test_update_reservation_device_change_no_topology_skips_validation(cli
     assert resp.json()["topology_id"] is None
 
     new_ids = [DEVICE_A, DEVICE_B]
-    validate_mock = AsyncMock()
+    validate_mock = AsyncMock(return_value=None)
     with (
         patch(
             "app.services.reservation_service._fetch_devices",
@@ -4427,7 +4427,7 @@ def _patch_mocks(*, visible: set[str], validate=None):
         ),
         patch(
             "app.services.reservation_service._validate_topology_connectivity",
-            new=validate if validate is not None else AsyncMock(),
+            new=validate if validate is not None else AsyncMock(return_value=None),
         ),
         patch("app.services.reservation_service._update_device_statuses", new=AsyncMock()),
     )
@@ -4671,7 +4671,10 @@ async def test_patch_topology_membership_break_is_400_with_the_structured_body(s
     assert resp.status_code == 400
     assert resp.json() == {"detail": {"error": "topology_device_not_member", "device_ids": foreign}}
     validate_mock.assert_awaited_once_with(
-        uuid.UUID(topo_id), [uuid.UUID(DEVICE_A), uuid.UUID(DEVICE_B)], check_routes=False
+        uuid.UUID(topo_id),
+        [uuid.UUID(DEVICE_A), uuid.UUID(DEVICE_B)],
+        check_routes=False,
+        version_id=None,
     )
     statuses_mock.assert_not_awaited()
     assert {str(d) for d in (await _stored(rid)).device_ids} == {DEVICE_A}
