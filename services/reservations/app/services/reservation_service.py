@@ -3958,6 +3958,15 @@ async def _make_fork_of_started_booking(
     )
 
 
+def _starts_later(data: ReservationCreate) -> bool:
+    """Whether the booking is scheduled, not started: its start_time is more than the
+    start-grace ahead of now. Within the grace (the same "start now" tolerance the request
+    validator allows for past skew) it is immediate, so a start-now click is not made to
+    wait for the next activation tick."""
+    ahead = data.start_time - datetime.now(timezone.utc)
+    return ahead.total_seconds() > settings.reservation_start_grace_seconds
+
+
 async def create_reservation(
     db: AsyncSession,
     data: ReservationCreate,
@@ -3995,14 +4004,10 @@ async def create_reservation(
 
     exclusive_ids = {str(d["id"]) for d in devices if d.get("exclusive", True)}
 
-    # A booking whose start_time is more than the start-grace ahead is scheduled,
-    # not started: it is created PENDING and provisioned by the expiration task at
-    # start_time (issue #132), so none of the immediate-provisioning steps below
-    # run now. Within the grace (the same "start now" tolerance the request
-    # validator allows for past skew) it is treated as immediate, so a start-now
-    # click is not made to wait for the next activation tick.
-    grace = settings.reservation_start_grace_seconds
-    is_future = (data.start_time - datetime.now(timezone.utc)).total_seconds() > grace
+    # A scheduled booking is created PENDING and provisioned by the expiration task at
+    # start_time (issue #132), so none of the immediate-provisioning steps below run now.
+    # Asked once: a second reading of the clock could answer otherwise.
+    is_future = _starts_later(data)
 
     # 3. Check current availability for an immediate ("start now") booking only:
     #    exclusive devices must be AVAILABLE, non-exclusive accept AVAILABLE/RESERVED.
@@ -4053,9 +4058,7 @@ async def create_reservation(
         purpose=data.purpose,
         purpose_category=data.purpose_category,
         purpose_category_set_by=user_id if data.purpose_category is not None else None,
-        purpose_category_set_at=(
-            datetime.now(timezone.utc) if data.purpose_category is not None else None
-        ),
+        purpose_category_set_at=booked_at if data.purpose_category is not None else None,
         start_time=data.start_time,
         end_time=data.end_time,
         status=initial_status,
@@ -5413,6 +5416,37 @@ async def _commit_reservation_edit(
     await db.refresh(reservation)
 
 
+async def _judge_device_set_by_its_canvas(
+    db: AsyncSession,
+    reservation: Reservation,
+    observed_status: ReservationStatus,
+    device_ids: list[uuid.UUID],
+    *,
+    adds_devices: bool,
+) -> None:
+    """Judge a reservation's new device set against the canvas that decides its wiring
+    (RES-PATCH-8). A reservation without a topology is judged by no canvas.
+
+    Once an ACTIVE reservation has its fork, that is the fork (issue #2240): a removed
+    device is pruned from it, so the parent topology still drawing it is no reason to
+    refuse. Before that, on a PENDING reservation or an ACTIVE one whose fork does not exist
+    yet, activation or the sweep will copy the parent, so the parent judges, and a canvas
+    device outside the new set is refused (issue #701 phase 2). A fork never goes away, so
+    one created between this read and the commit only means the stricter check ran.
+    check_routes=False (R11 review fix, ADR 0014 phase 1, issue #34): a device-set edit
+    judges only physical connectivity; the routing intent was judged at create time.
+    """
+    if reservation.topology_id is None:
+        return
+    if observed_status == ReservationStatus.ACTIVE:
+        # Nothing is written yet, so this commit only ends the reads' transaction: no
+        # pooled connection waits on cabling.
+        await db.commit()
+        if await _validate_fork_connectivity(reservation.id, device_ids, adds_devices=adds_devices):
+            return
+    await _validate_topology_connectivity(reservation.topology_id, device_ids, check_routes=False)
+
+
 async def update_reservation(
     db: AsyncSession,
     reservation_id: uuid.UUID,
@@ -5574,33 +5608,10 @@ async def update_reservation(
             elif user_id == reservation.user_id:
                 names = await _names_for_nameless(reservation, data.device_ids, token)
 
-            # Judge the new device set against the canvas that decides the wiring
-            # (RES-PATCH-8), before any inventory write, so a refusal has nothing to
-            # unwind. A reservation without a topology is judged by neither canvas.
-            #
-            # Once an ACTIVE reservation has its fork, that is the fork (issue #2240):
-            # a removed device is pruned from it, so the parent topology still drawing
-            # it is no reason to refuse. Before that, on a PENDING reservation or an
-            # ACTIVE one whose fork does not exist yet, activation or the sweep will
-            # copy the parent, so the parent judges, and a canvas device outside the
-            # new set is refused (issue #701 phase 2). A fork never goes away, so one
-            # created between this read and the commit only means the stricter check
-            # ran. check_routes=False (R11 review fix, ADR 0014 phase 1, issue #34): a
-            # device-set edit judges only physical connectivity; the routing intent was
-            # judged at create time.
-            if reservation.topology_id is not None:
-                has_fork = False
-                if observed_status == ReservationStatus.ACTIVE:
-                    # Nothing is written yet, so this commit only ends the reads'
-                    # transaction: no pooled connection waits on cabling.
-                    await db.commit()
-                    has_fork = await _validate_fork_connectivity(
-                        reservation.id, data.device_ids, adds_devices=bool(added_ids)
-                    )
-                if not has_fork:
-                    await _validate_topology_connectivity(
-                        reservation.topology_id, data.device_ids, check_routes=False
-                    )
+            # Before any inventory write, so a refusal has nothing to unwind.
+            await _judge_device_set_by_its_canvas(
+                db, reservation, observed_status, data.device_ids, adds_devices=bool(added_ids)
+            )
 
             # Check added exclusive devices are available and have no conflicts
             if added_ids:
