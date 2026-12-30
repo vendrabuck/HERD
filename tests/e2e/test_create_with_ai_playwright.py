@@ -1,0 +1,259 @@
+"""Playwright e2e: devices from a description, on the page Create with AI (ADR 0020, #2592).
+
+In a real browser, against the real services and the scripted AI mock, whose
+`draft_devices` answer is built from the text line by line (`infra/ai-mock/ai_mock.py`):
+
+- a list is drafted, read, refined, given its password, and confirmed once; each row says
+  what became of it, the devices are stored, and the row that was left out is planned and
+  created again; the typed password is nowhere in the page, its storage, or an answer;
+- a draft that makes no plan says why in the service's words, and a value the text did not
+  hold is marked;
+- a confirm whose answer is cut is never called failed: the page shows what was recorded;
+- the page is not there for a regular user, and says that it is off while it is.
+
+Every device, template, and driver carries a mark of its own run and is removed at the
+end, in that order. Plans stay: a confirmed one is a record (AI-PLAN-16).
+"""
+
+import re
+import uuid
+
+import pytest
+from playwright.sync_api import expect
+
+from tests.integration._ai_helpers import AI_MOCK_REQUIRED_REASON, ai_mock_active
+
+from .conftest import HOST_BASE_URL, driver_tarball, pw_api, pw_click_for_response, pw_login
+from .test_admin_guard_redirect_playwright import _register_non_admin
+
+pytestmark = [
+    pytest.mark.timeout(180),
+    pytest.mark.skipif(not ai_mock_active(), reason=AI_MOCK_REQUIRED_REASON),
+    pytest.mark.seeded_skip_ok(
+        "skips only on a stack without the AI mock; the gate, CI, and nightly stacks run it"
+    ),
+]
+
+WAIT_MS = 30_000
+PAGE = f"{HOST_BASE_URL}/admin/create-with-ai"
+STORED_JS = "() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, history.state])"
+
+
+@pytest.fixture
+def lab(pw_page):
+    """The signed-in page, a template of this run, and two names for its devices."""
+    pw_login(pw_page)
+    mark = uuid.uuid4().hex[:8]
+    fields = [
+        {"key": "ip", "label": "IP Address", "type": "string", "required": True},
+        {"key": "port", "label": "Port", "type": "number", "default": 22},
+        {"key": "password", "label": "Password", "type": "password", "required": True},
+    ]
+    driver = pw_api(
+        pw_page,
+        "POST",
+        "/inventory/drivers",
+        files={"file": ("plan-driver.tar.gz", driver_tarball(), "application/gzip")},
+        data={"name": f"e2e-plan-drv-{mark}", "connection_type": "Management", "description": ""},
+    ).json()
+    template = None
+    try:
+        body = {
+            "name": f"e2e-plan-{mark}",
+            "template_type": "device",
+            "driver_id": driver["id"],
+            "vendor": "E2EVendor",
+            "model": "E2EModel",
+            "sections": [{"name": "Login", "fields": fields}],
+        }
+        template = pw_api(pw_page, "POST", "/inventory/templates", json=body).json()
+        yield {"template": template, "names": [f"e2e-{mark}-{number}" for number in (1, 2, 3)]}
+    finally:
+        if template is not None:
+            for device in _devices_of(pw_page, template):
+                pw_api(pw_page, "DELETE", f"/inventory/devices/{device['id']}")
+            pw_api(pw_page, "DELETE", f"/inventory/templates/{template['id']}")
+        pw_api(pw_page, "DELETE", f"/inventory/drivers/{driver['id']}")
+
+
+def _devices_of(page, template: dict) -> list[dict]:
+    params = {"template_id": template["id"], "limit": 500}
+    return pw_api(page, "GET", "/inventory/devices", params=params).json()["items"]
+
+
+def _draft(page, template: dict, text: str):
+    """Describe `text` on the page and press Draft plan."""
+    page.goto(PAGE)
+    picker = page.get_by_label("Template", exact=True)
+    expect(picker.locator(f"option[value='{template['id']}']")).to_have_count(1, timeout=WAIT_MS)
+    picker.select_option(template["id"])
+    page.get_by_label("Devices", exact=True).fill(text)
+    page.get_by_role("button", name="Draft plan", exact=True).click()
+
+
+def _row(page, name: str):
+    header = page.get_by_role("rowheader").filter(has=page.get_by_text(name, exact=True))
+    return page.get_by_role("row").filter(has=header)
+
+
+def _password(page):
+    return page.get_by_label("Password for every device", exact=True)
+
+
+def test_a_list_is_drafted_refined_confirmed_once_and_its_rest_planned_again(pw_page, lab):
+    page, template, (first, second, taken) = pw_page, lab["template"], lab["names"]
+    typed = f"typed-{uuid.uuid4().hex}"
+    confirms = []
+    page.on(
+        "request",
+        lambda r: confirms.append(r.url) if r.url.split("?")[0].endswith("/confirm") else None,
+    )
+    held = pw_api(
+        page,
+        "POST",
+        "/inventory/devices",
+        json={
+            "name": taken,
+            "template_id": template["id"],
+            "topology_type": "PHYSICAL",
+            "field_data": {"ip": "192.0.2.9", "password": "p"},
+        },
+    ).json()
+
+    page.goto(f"{HOST_BASE_URL}/inventory")
+    page.get_by_role("button", name="Administration", exact=True).click()
+    page.get_by_role("link", name="Create with AI", exact=True).click()
+    expect(page.get_by_role("heading", name="Create with AI", exact=True)).to_be_visible()
+
+    _draft(page, template, f"{first} 192.0.2.1\n{second} 192.0.2.2 port=830\n{taken} 192.0.2.3")
+    heading = page.get_by_role(
+        "heading", name=f"Plan of 3 devices from the template {template['name']}", exact=True
+    )
+    expect(heading).to_be_visible(timeout=WAIT_MS)
+    expect(heading).to_be_focused()
+    expect(_row(page, first)).to_contain_text("192.0.2.1")
+    expect(_row(page, first)).to_contain_text("from the template: 22")
+    expect(_row(page, second)).to_contain_text("830")
+    expect(_row(page, taken)).to_contain_text(re.compile(r"Left out.*already exists"))
+    assert [d["name"] for d in _devices_of(page, template)] == [taken], "a draft stores no device"
+    old_address = page.url
+
+    page.get_by_label("What should change", exact=True).fill(f"{second} 192.0.2.22")
+    page.get_by_role("button", name="Refine plan", exact=True).click()
+    expect(_row(page, second)).to_contain_text("192.0.2.22", timeout=WAIT_MS)
+    assert page.url != old_address, "a refinement is a new plan"
+
+    create = page.get_by_role("button", name="Create 2 devices", exact=True)
+    expect(create).to_be_disabled()
+    expect(_password(page)).to_have_attribute("type", "password")
+    expect(_password(page)).to_have_attribute("placeholder", "password")
+    _password(page).fill(typed)
+    _password(page).press("Enter")
+    expect(create).to_be_enabled()
+    assert confirms == [], "Enter in the password box confirms nothing"
+    create.dblclick()
+    expect(page.get_by_text("2 created, 1 not tried.", exact=True)).to_be_visible(timeout=WAIT_MS)
+    assert len(confirms) == 1
+    expect(_row(page, first)).to_contain_text("Created")
+    expect(_row(page, taken)).to_contain_text(re.compile(r"Not tried.*already exists"))
+    stored = {d["name"]: d["field_data"] for d in _devices_of(page, template)}
+    assert set(stored) == {first, second, taken}
+    assert stored[second]["ip"] == "192.0.2.22"
+    assert stored[first]["port"] == 22
+
+    # Booleans only, so a failure never prints the value.
+    plan = page.url.split("?plan=")[1]
+    for read in (f"/ai/admin/plans/{plan}", "/ai/admin/plans"):
+        assert typed not in pw_api(page, "GET", read).text, "the service answers the password"
+    assert typed not in page.content(), "the page holds the password"
+    assert typed not in page.url + page.evaluate(STORED_JS), "the browser stored the password"
+
+    pw_api(page, "DELETE", f"/inventory/devices/{held['id']}")
+    page.get_by_role("button", name="Plan the rest again", exact=True).click()
+    expect(_row(page, taken)).to_contain_text("Ready", timeout=WAIT_MS)
+    _password(page).fill(typed)
+    pw_click_for_response(
+        page,
+        page.get_by_role("button", name="Create 1 device", exact=True),
+        "POST",
+        "/confirm",
+        timeout=WAIT_MS,
+    )
+    expect(page.get_by_text("1 created.", exact=True)).to_be_visible(timeout=WAIT_MS)
+    assert [d["name"] for d in _devices_of(page, template)].count(taken) == 1
+
+    # The address opens the same plan again, and the list holds it.
+    page.reload()
+    expect(page.get_by_text("1 created.", exact=True)).to_be_visible(timeout=WAIT_MS)
+    page.get_by_role("link", name="Back to all plans", exact=True).click()
+    listed = page.get_by_role("row").filter(has_text=template["name"])
+    expect(listed).to_have_count(3, timeout=WAIT_MS)
+
+
+def test_a_draft_that_makes_no_plan_says_why_and_an_invented_value_is_marked(pw_page, lab):
+    page, template, (first, second, _) = pw_page, lab["template"], lab["names"]
+    _draft(page, template, "no device is named here")
+    expect(page.get_by_role("alert")).to_contain_text(
+        "The assistant found no device in the text, so no plan was made.", timeout=WAIT_MS
+    )
+    page.get_by_label("Devices", exact=True).fill(
+        f"{first} 192.0.2.1\nherd-ai-mock:hold-password {first}"
+    )
+    page.get_by_role("button", name="Draft plan", exact=True).click()
+    expect(page.get_by_role("alert")).to_contain_text("filled in a password", timeout=WAIT_MS)
+
+    cut = f"{second} password=hunter2 192.0.2.2"
+    page.get_by_label("Devices", exact=True).fill(
+        f"{first} 192.0.2.1\n{cut}\nherd-ai-mock:invent-value {first}"
+    )
+    page.get_by_role("button", name="Draft plan", exact=True).click()
+    expect(_row(page, first)).to_contain_text("not in the text", timeout=WAIT_MS)
+    # The mask took the address with the password, and the page says which line.
+    expect(_row(page, second)).to_contain_text("missing")
+    expect(page.get_by_text(re.compile(r"line 2 of the text"))).to_be_visible()
+    expect(page.get_by_text(cut)).to_be_visible()
+
+
+def test_a_confirm_whose_answer_is_cut_shows_what_was_recorded(pw_page, lab):
+    page, template, (first, *_) = pw_page, lab["template"], lab["names"]
+    _draft(page, template, f"{first} 192.0.2.1")
+    expect(_row(page, first)).to_contain_text("Ready", timeout=WAIT_MS)
+
+    def write_then_cut(route) -> None:
+        assert route.fetch().ok
+        route.abort("connectionreset")
+
+    page.route("**/api/ai/admin/plans/*/confirm", write_then_cut)
+    _password(page).fill("typed")
+    page.get_by_role("button", name="Create 1 device", exact=True).click()
+    expect(page.get_by_text("1 created.", exact=True)).to_be_visible(timeout=WAIT_MS)
+    expect(page.get_by_text(re.compile("failed", re.IGNORECASE))).to_have_count(0)
+    assert [d["name"] for d in _devices_of(page, template)] == [first]
+
+
+def test_the_page_is_not_there_for_a_user_and_says_that_it_is_off(pw_page, pw_contexts):
+    page = pw_page
+    pw_login(page)
+    page.route(
+        "**/api/ai/status",
+        lambda route: route.fulfill(json={"enabled": True, "admin_assistant": False}),
+    )
+    asked = []
+    page.on("request", lambda r: asked.append(r.url) if "/admin/plans" in r.url else None)
+    page.goto(PAGE)
+    expect(page.get_by_text("The AI assistant for administrators is off.")).to_be_visible(
+        timeout=WAIT_MS
+    )
+    page.get_by_role("button", name="Administration", exact=True).click()
+    expect(page.get_by_role("link", name="Add Device", exact=True)).to_be_visible()
+    expect(page.get_by_role("link", name="Create with AI", exact=True)).to_have_count(0)
+    assert asked == []
+
+    email, password = _register_non_admin()
+    user = pw_contexts.new(ignore_https_errors=True).new_page()
+    pw_login(user, email, password)
+    expect(user.get_by_role("link", name="Reservations", exact=True)).to_be_visible()
+    expect(user.get_by_text("Create with AI")).to_have_count(0)
+    user.goto(PAGE)
+    user.wait_for_url("**/topology**")
+    expect(user.get_by_text("Create with AI")).to_have_count(0)

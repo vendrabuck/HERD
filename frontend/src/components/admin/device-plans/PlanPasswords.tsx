@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { PASSWORD_MANAGER_OPT_OUT } from "@/components/admin/secretFieldGuards";
 import { Button } from "@/components/ui/Button";
 import { Card, CardHeader } from "@/components/ui/Card";
@@ -25,6 +25,7 @@ export function PlanPasswords({
   disabled: boolean;
 }) {
   const [picked, setPicked] = useState("");
+  const chooser = useRef<HTMLSelectElement>(null);
   const fields = waitingFields(plan);
   if (fields.length === 0) return null;
   const rows = acceptedRows(plan);
@@ -65,9 +66,11 @@ export function PlanPasswords({
           return (
             <div key={row.number} className="border-t border-gray-200 pt-4 space-y-2">
               <div className="grid sm:grid-cols-2 gap-4">
-                {fields.map((field) => (
+                {fields.map((field, index) => (
                   <PasswordBox
                     key={field.key}
+                    // Mounted by Add, whose button is off again: the box takes the focus.
+                    autoFocus={index === 0}
                     field={field}
                     whose={row.name}
                     value={values.get(field.key) ?? ""}
@@ -81,14 +84,17 @@ export function PlanPasswords({
                 size="sm"
                 disabled={disabled}
                 aria-label={`Use the shared password for ${row.name}`}
-                onClick={() => setOwn(row.number, null)}
+                onClick={() => {
+                  setOwn(row.number, null);
+                  chooser.current?.focus();
+                }}
               >
                 Use the shared password
               </Button>
             </div>
           );
         })}
-        {rows.length > 1 && others.length > 0 && (
+        {rows.length > 1 && (
           <div className="flex flex-wrap items-end gap-2 border-t border-gray-200 pt-4">
             <div>
               <label htmlFor="plan-own-password" className="block text-sm font-medium text-gray-700 mb-1">
@@ -96,6 +102,7 @@ export function PlanPasswords({
               </label>
               <select
                 id="plan-own-password"
+                ref={chooser}
                 value={picked}
                 disabled={disabled}
                 onChange={(e) => setPicked(e.target.value)}
@@ -131,12 +138,14 @@ function PasswordBox({
   whose,
   value,
   disabled,
+  autoFocus,
   onChange,
 }: {
   field: DevicePlanField;
   whose: string;
   value: string;
   disabled: boolean;
+  autoFocus?: boolean;
   onChange: (value: string) => void;
 }) {
   const id = useId();
@@ -151,6 +160,7 @@ function PasswordBox({
         placeholder="password"
         value={value}
         disabled={disabled}
+        autoFocus={autoFocus}
         onChange={(e) => onChange(e.target.value)}
         {...PASSWORD_MANAGER_OPT_OUT}
         className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100"

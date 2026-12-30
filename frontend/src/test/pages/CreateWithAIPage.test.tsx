@@ -126,6 +126,10 @@ describe("Create with AI: a draft (AI-PLAN-19)", () => {
     await draftWith(user, "leaf-01 10.0.0.1\nleaf-02 password hunter2 10.0.0.2");
     expect(await screen.findByText(/line 2 of the text/)).toBeVisible();
     expect(screen.getByText("leaf-02 password hunter2 10.0.0.2")).toBeVisible();
+    await user.type(await passwordBox(), "typed");
+    await user.click(button("Create 2 devices"));
+    await screen.findByText("2 created.");
+    expect(screen.queryByText(/hunter2/)).toBeNull();
     unmount();
     renderCreateWithAI(PLAN_A);
     expect(await screen.findByText(/line 2 of the text/)).toBeVisible();
@@ -313,6 +317,7 @@ describe("Create with AI: a typed password (AI-PLAN-22)", () => {
     expect(within(chooser).queryByRole("option", { name: /leaf-03/ })).toBeNull();
     await user.selectOptions(chooser, "2");
     await user.click(button("Add"));
+    expect(await passwordBox("leaf-02")).toHaveFocus();
     await user.type(await passwordBox("every other device"), "shared");
     // A device with its own box never falls back to the shared one without a word.
     expect(button("Create 2 devices")).toBeDisabled();
@@ -331,6 +336,7 @@ describe("Create with AI: a typed password (AI-PLAN-22)", () => {
     await user.click(button("Add"));
     await user.type(await passwordBox("leaf-01"), "own");
     await user.click(button("Use the shared password for leaf-01"));
+    expect(screen.getByLabelText("A device with a password of its own")).toHaveFocus();
     await user.type(await passwordBox(), "shared");
     await user.click(button("Create 2 devices"));
     await screen.findByText("2 created.");

@@ -80,6 +80,8 @@ export function PlanReview({
 
   const accepted = acceptedRows(plan).length;
   const missing = missingPasswords(plan, typed);
+  // Such a line holds a credential: it is shown while it can still help, and no longer.
+  const isHeld = heldText?.planId === plan.id && plan.state === "open";
   const isBusy = confirmRequest.isPending || refineRequest.isPending || againRequest.isPending;
   const canChange = plan.mine && plan.state === "open";
   const notCreated = (plan.outcomes.refused ?? 0) + (plan.outcomes.not_tried ?? 0);
@@ -138,7 +140,7 @@ export function PlanReview({
         {plan.state === "confirmed" && "The devices are being created. This page shows each result when it is known."}
         {plan.state === "done" && `${outcomeSummary(plan)}.`}
       </p>
-      <MaskedLines lines={plan.masked_lines} text={heldText?.planId === plan.id ? heldText.text : null} />
+      <MaskedLines lines={plan.masked_lines} text={isHeld ? heldText.text : null} />
       {plan.explanation !== "" && (
         <Card>
           <CardHeader title="What the assistant wrote" />
