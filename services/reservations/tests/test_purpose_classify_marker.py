@@ -30,12 +30,19 @@ from app.tasks.expiration import _run_expiration_cycle
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from tests._harness import answer_the_read_of_a_release
+
 # The expiration cycle opens its own AsyncSessionLocal against the app engine,
 # so this suite must share that engine (mirrors test_expiration.py and
 # test_fork_archive_reconcile.py).
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 USER_ID = uuid.uuid4()
+
+
+@pytest.fixture(autouse=True)
+def _inventory_answers_the_release(monkeypatch):
+    answer_the_read_of_a_release(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -253,7 +260,7 @@ class _FailedFlip:
     def __init__(self):
         self.calls: list[tuple[list[str], str]] = []
 
-    async def __call__(self, ids, status, *, raise_on_failure=False):
+    async def __call__(self, ids, status, *, only_from=None, raise_on_failure=False):
         self.calls.append(([str(i) for i in ids], status))
         if status == "RESERVED":
             raise RuntimeError("inventory down")

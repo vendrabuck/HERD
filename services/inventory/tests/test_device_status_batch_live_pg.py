@@ -17,9 +17,12 @@ table:
   rows stored against id order) both commit, because each locks in id order; and a
   device delete that commits while a batch naming it waits for the row is seen by
   the batch, which writes nothing and names the device, instead of writing the rest
-  and answering 200. Each waits on a row lock another session holds, and the test
-  goes on only once Postgres reports the backend waiting (`pg_stat_activity`), so no
-  step depends on timing.
+  and answering 200;
+- `only_from` (INV-STATUS-14): a status another session has written and not committed is
+  the one the batch judges, once it is committed.
+
+Each test of the last two waits on a row lock another session holds, and goes on only once
+Postgres reports the backend waiting (`pg_stat_activity`), so no step depends on timing.
 
 Env contract identical to the other live suites (HERD_TEST_PG_DSN,
 HERD_TEST_PG_REQUIRED). Used-ledger scoping (docs/specs/TESTING.md, issue #819): every
@@ -47,7 +50,7 @@ from app.models.template import DeviceTemplate
 from app.services.inventory_service import set_device_statuses
 from herd_common.enums import TopologyType
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 _PG = pg_live_target()
@@ -178,10 +181,10 @@ async def _rows(session_factory, ids) -> dict[uuid.UUID, tuple]:
         return {row[0]: tuple(row[1:]) for row in rows}
 
 
-async def _post(client, ids, status="RESERVED") -> httpx.Response:
+async def _post(client, ids, status="RESERVED", **more) -> httpx.Response:
     return await client.post(
         URL,
-        json={"device_ids": [str(i) for i in ids], "status": status},
+        json={"device_ids": [str(i) for i in ids], "status": status, **more},
         headers={"X-Internal-Token": TOKEN},
     )
 
@@ -405,9 +408,28 @@ async def test_overlapping_batches_lock_in_id_order_and_both_commit(
         b = asyncio.create_task(run(by_storage, DeviceStatus.MAINTENANCE, b_pid))
         await _wait_until_blocked(session_factory, await b_pid)
         await holder.rollback()
-    assert await asyncio.gather(a, b) == [[], []]
+    assert await asyncio.gather(a, b) == [([], batch), ([], batch)]
     rows = await _rows(session_factory, batch)
     assert {status for status, _ in rows.values()} == {DeviceStatus.MAINTENANCE}
+
+
+async def _wait_until_it_blocks(session_factory, pid: int) -> None:
+    """Return once some backend waits for a row that backend `pid` has written."""
+    for _ in range(2000):
+        async with session_factory() as s:
+            blocked = (
+                await s.execute(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity"
+                        " WHERE :pid = ANY(pg_blocking_pids(pid))"
+                    ),
+                    {"pid": pid},
+                )
+            ).scalar_one()
+        if blocked:
+            return
+        await asyncio.sleep(0.005)
+    pytest.fail("the batch never waited for the row")
 
 
 async def test_a_delete_committed_while_the_batch_waits_writes_nothing_and_is_named(
@@ -424,24 +446,38 @@ async def test_a_delete_committed_while_the_batch_waits_writes_nothing_and_is_na
         deleter_pid = await _backend_pid(deleter)
         await deleter.execute(delete(Device).where(Device.id == b))
         request = asyncio.create_task(_post(client, [a, b]))
-        for _ in range(2000):
-            async with session_factory() as s:
-                blocked = (
-                    await s.execute(
-                        text(
-                            "SELECT count(*) FROM pg_stat_activity"
-                            " WHERE :pid = ANY(pg_blocking_pids(pid))"
-                        ),
-                        {"pid": deleter_pid},
-                    )
-                ).scalar_one()
-            if blocked:
-                break
-            await asyncio.sleep(0.005)
-        else:
-            pytest.fail("the batch never waited for the deleted row")
+        await _wait_until_it_blocks(session_factory, deleter_pid)
         await deleter.commit()
     resp = await request
     assert resp.status_code == 404, resp.text
     assert resp.json() == {"detail": {"error": "devices_not_found", "device_ids": [str(b)]}}
     assert await _rows(session_factory, [a, b]) == before
+
+
+@pytest.mark.parametrize(
+    ("was", "written", "ends"),
+    [
+        ("RESERVED", "MAINTENANCE", "MAINTENANCE"),
+        ("RESERVED", "OFFLINE", "OFFLINE"),
+        ("AVAILABLE", "RESERVED", "AVAILABLE"),
+    ],
+)
+async def test_only_from_judges_the_status_a_write_under_way_leaves(
+    client, session_factory, lab, was, written, ends
+):
+    """Another session has set the device's status and has not committed. A read shows the
+    status before it; the batch waits and judges the one after it. So an admin's status set
+    at that moment stands, and a RESERVED under way is seen."""
+    device = lab[3] if was == "RESERVED" else lab[0]
+    async with session_factory() as other:
+        pid = await _backend_pid(other)
+        await other.execute(update(Device).where(Device.id == device).values(status=written))
+        assert (await _rows(session_factory, [device]))[device][0] == DeviceStatus(was)
+        request = asyncio.create_task(
+            _post(client, [device], status="AVAILABLE", only_from="RESERVED")
+        )
+        await _wait_until_it_blocks(session_factory, pid)
+        await other.commit()
+    resp = await request
+    assert resp.status_code == 200, resp.text
+    assert (await _rows(session_factory, [device]))[device][0] == DeviceStatus(ends)

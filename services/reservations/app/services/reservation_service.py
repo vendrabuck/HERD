@@ -423,7 +423,7 @@ async def _fetch_devices_best_effort(
             resp.raise_for_status()
             # Issue #1577: a body that is not an object, or whose `exclusive` is not
             # a boolean, raises UpstreamBodyUnusable, which gather collects like any
-            # other failed fetch, so every reader treats the device as exclusive.
+            # other failed fetch, so every reader treats it as a device it could not read.
             body = read_json_body(resp, expect=dict)
             if not isinstance(body.get("exclusive", True), bool):
                 raise UpstreamBodyUnusable(WRONG_FIELD)
@@ -3016,11 +3016,13 @@ async def _update_device_statuses(
     device_ids: list[uuid.UUID],
     status: str,
     *,
+    only_from: str | None = None,
     raise_on_failure: bool = False,
 ) -> None:
     """Set every device in `device_ids` to `status` in inventory with ONE call to
     `POST /devices/status/batch` (issue #1351), which applies the whole list in one
-    transaction or none of it.
+    transaction or none of it. With `only_from`, inventory leaves each device that is at
+    any other status as it is (INV-STATUS-14), which is no failure.
 
     Default behavior is best-effort: a failure is logged and never raised. Pass
     raise_on_failure=True to raise instead: `StatusBatchNotApplied` when the failure
@@ -3045,6 +3047,7 @@ async def _update_device_statuses(
     if not settings.internal_api_token or not device_ids:
         return
     remaining = list(dict.fromkeys(device_ids))
+    condition = {} if only_from is None else {"only_from": only_from}
     try:
         async with httpx.AsyncClient(verify=_TLS) as client:
             # At most one call per distinct id: each 404 that drops ids drops at
@@ -3053,7 +3056,7 @@ async def _update_device_statuses(
             for _ in range(len(remaining)):
                 resp = await client.post(
                     f"{settings.inventory_service_url}/devices/status/batch",
-                    json={"device_ids": [str(d) for d in remaining], "status": status},
+                    json={"device_ids": [str(d) for d in remaining], "status": status, **condition},
                     headers={"X-Internal-Token": settings.internal_api_token},
                     timeout=10.0,
                 )
@@ -3574,22 +3577,19 @@ class _OwedDevices(NamedTuple):
     one of `unread`."""
 
     settled: list[Debt]
-    reserved: list[Debt]
     available: list[Debt]
+    not_available: list[Debt]
     unread: list[Debt]
     answered: bool
 
 
-async def _judge_owed_devices(
-    debts: list[Debt], *, repeated: bool, context_label: str
-) -> _OwedDevices:
+async def _judge_owed_devices(debts: list[Debt], *, context_label: str) -> _OwedDevices:
     """Read each device of `debts` in inventory and sort the debts by the answer.
 
     Settled: a device inventory has no row for (issue #716: execution's teardown deletes a
-    dynamic booking's devices), since it cannot be left RESERVED; one that is not
-    exclusive (RES-HOLD-2); and, when `repeated`, one whose status is neither RESERVED nor
-    AVAILABLE, since somebody has set it after the hold ended. A first try takes such a
-    status for RESERVED. A device that cannot be read is taken for exclusive.
+    dynamic booking's devices), since it cannot be left RESERVED; and one that is not
+    exclusive (RES-HOLD-2). RESERVED and a status an admin has set are not told apart: what
+    is there when a write is applied decides, and inventory judges that (`_writes_owed`).
     """
     records = await _fetch_devices_best_effort([d.device_id for d in debts])
     judged = _OwedDevices(
@@ -3605,7 +3605,7 @@ async def _judge_owed_devices(
             judged.settled.append(debt)
         elif isinstance(record, BaseException):
             logger.warning(
-                "Could not fetch device %s during %s; assuming exclusive (%s)",
+                "Could not fetch device %s during %s; leaving its status as it is (%s)",
                 debt.device_id,
                 context_label,
                 failure_label(record),
@@ -3613,41 +3613,37 @@ async def _judge_owed_devices(
             )
             # Without the internal token no status is written at all, so no next try could
             # do more and the debt ends with this one (RES-HOLD-8).
-            (judged.unread if settings.internal_api_token else judged.reserved).append(debt)
+            (judged.unread if settings.internal_api_token else judged.not_available).append(debt)
         elif not record.get("exclusive", True):
             judged.settled.append(debt)
         elif record.get("status") == "AVAILABLE":
             judged.available.append(debt)
-        elif repeated and record.get("status", "RESERVED") != "RESERVED":
-            judged.settled.append(debt)
         else:
-            judged.reserved.append(debt)
+            judged.not_available.append(debt)
     return judged
 
 
 def _writes_owed(
-    judged: _OwedDevices, owed: list[Debt], held: set[uuid.UUID], *, repeated: bool
+    judged: _OwedDevices, owed: list[Debt], held: set[uuid.UUID]
 ) -> tuple[list[uuid.UUID], list[uuid.UUID], list[Debt]]:
     """What a release does about the debts still `owed`, now that it knows which devices a
-    reservation has (`held`): the devices to set AVAILABLE, those to set RESERVED, and the
-    debts it leaves to the next try. Every other debt is settled.
+    reservation has (`held`): the devices to set from RESERVED to AVAILABLE, those to set
+    from AVAILABLE to RESERVED, and the debts it leaves to the next try. Every other debt is
+    settled. This is the whole table, of a first try and of a repeated one:
 
-    An earlier try inventory did not answer in time may be applied after the RESERVED of a
-    holder that came since. So a held device settles its debt only when it was read and does
-    not read AVAILABLE. One that does is set RESERVED again by a repeated try; a first try
-    makes no second write and leaves it to the sweep.
-
-    A repeated try writes nothing to a device it could not read, held or not: an admin may
-    have set its status since the hold ended, and the next try can read it.
+    - read, and nobody has it: released, whatever it reads. A RESERVED that inventory was
+      writing when it was read may be there by now, and one that is not RESERVED, an admin's
+      MAINTENANCE or OFFLINE too, stays as it is;
+    - reads anything but AVAILABLE and a reservation has it: left to that reservation;
+    - reads AVAILABLE and a reservation has it: set RESERVED again. An earlier try that
+      inventory did not answer in time was applied after that reservation's own write;
+    - not read: nothing, whoever has it. An admin may have set its status, and an earlier
+      try may still be applied over a holder's; the next try can read it.
     """
-    free = [d for d in owed if d.device_id not in held]
-    release = [d.device_id for d in free if d in judged.reserved]
-    overwritten = [d for d in judged.available if d.device_id in held]
-    if repeated:
-        left = [d for d in owed if d in judged.unread]
-        return release, [d.device_id for d in overwritten], left
-    release += [d.device_id for d in free if d in judged.available or d in judged.unread]
-    return release, [], [d for d in judged.unread if d.device_id in held] + overwritten
+    read = [d for d in owed if d not in judged.settled and d not in judged.unread]
+    release = [d.device_id for d in read if d.device_id not in held]
+    reserve = [d.device_id for d in judged.available if d in owed and d.device_id in held]
+    return release, reserve, [d for d in owed if d in judged.unread]
 
 
 async def release_owed_devices(
@@ -3671,14 +3667,18 @@ async def release_owed_devices(
     this write. The same locks cover the RESERVED that puts a holder's status right
     (`_writes_owed`), so the holder's own release waits for it and comes last.
 
-    What a repeated try does depends on the status, so it takes the locks before it reads:
-    a status read while another release of the device is being written would be the one
-    before that write.
+    Each write names the status it changes and inventory judges that under its row lock, so
+    a status an admin sets after the read stands.
+
+    A `repeated` try takes the locks before it reads: an earlier try of the same debt may be
+    applied while it waits for them, over the status of the reservation it then finds. A
+    first try has no earlier one, and a request holds no lock and no connection while it
+    reads.
 
     `db` is a session of this call's own. It holds one connection while inventory takes a
-    write, and in a repeated try while the device is read too. Raises `DeviceStatusWriteFailed` when
-    inventory did not take one or a debt is left to the next try, and whatever the database
-    raises; every debt it did not settle stays.
+    write, and in a repeated try while the device is read too. Raises
+    `DeviceStatusWriteFailed` when inventory did not take one or a debt is left to the next
+    try, and whatever the database raises; every debt it did not settle stays.
     """
     debts = await owed_release.read(db, reservation_id, device_ids)
     await db.commit()
@@ -3686,8 +3686,8 @@ async def release_owed_devices(
         return
     if repeated:
         await _acquire_device_locks(db, [d.device_id for d in debts])
-    judged = await _judge_owed_devices(debts, repeated=repeated, context_label=context_label)
-    undecided = [*judged.reserved, *judged.available, *judged.unread]
+    judged = await _judge_owed_devices(debts, context_label=context_label)
+    undecided = [*judged.available, *judged.not_available, *judged.unread]
     await _acquire_device_locks(db, [d.device_id for d in undecided])
     owed = await owed_release.confirm(db, debts)
     held = await _devices_a_reservation_holds(db, [d.device_id for d in undecided if d in owed])
@@ -3702,11 +3702,15 @@ async def release_owed_devices(
                 "device_id": str(device_id),
             },
         )
-    release, reserve, left = _writes_owed(judged, owed, held, repeated=repeated)
+    release, reserve, left = _writes_owed(judged, owed, held)
     if release:
-        await _update_device_statuses(release, "AVAILABLE", raise_on_failure=True)
+        await _update_device_statuses(
+            release, "AVAILABLE", only_from="RESERVED", raise_on_failure=True
+        )
     if reserve:
-        await _update_device_statuses(reserve, "RESERVED", raise_on_failure=True)
+        await _update_device_statuses(
+            reserve, "RESERVED", only_from="AVAILABLE", raise_on_failure=True
+        )
     await owed_release.settle(db, [d for d in owed if d not in left])
     await db.commit()
     if left:
@@ -3854,10 +3858,10 @@ async def _fail_create_after_its_flip(
     `tried` is what the create may have reserved (RES-HOLD-11): the whole batch when an
     attempt's outcome is unknown (a timeout after inventory committed may have reserved
     every device), nothing when every attempt was refused with a 4xx or never reached
-    inventory. A first try writes whatever the status is, so after a known refusal there is
-    none: it could overwrite a status an admin set. The release is owed all the same, as
-    after every hold: another reservation's release may have been settled because this row
-    had the device, which then still reads RESERVED. The sweep reads the status first.
+    inventory. After a known refusal the request has nothing of its own to take back and
+    tries no release. One is owed all the same, as after every hold: another reservation's
+    release may have been settled because this row had the device, which then still reads
+    RESERVED. The sweep makes it.
     """
     # Compare-and-swap out of PENDING_PROVISION (issue #899): the flip window is seconds
     # long, and a cancel committed inside it owns the row.
