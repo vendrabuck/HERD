@@ -5,6 +5,7 @@ TOPO-ORDER-1 and TOPO-ORDER-2).
 once it holds the fork's row lock. `commit_in_time` is that write's commit.
 """
 
+import logging
 import uuid
 from datetime import datetime, timezone
 
@@ -20,6 +21,8 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.fork import ForkCanvasMark
+
+logger = logging.getLogger(__name__)
 
 # How many page sessions a fork remembers: the ones that wrote last.
 MAX_MARKS_PER_FORK = 32
@@ -40,9 +43,19 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def refuse_expired(apply_by: datetime | None) -> None:
+def refuse_expired(fork_id: uuid.UUID, apply_by: datetime | None, *, stage: str) -> None:
     """Raise the 409 of a write past the moment its commit had to start by."""
-    if apply_by is not None and _utc_now() > apply_by:
+    if apply_by is None:
+        return
+    now = _utc_now()
+    if now > apply_by:
+        logger.warning(
+            "%s fork_id=%s stage=%s seconds_late=%.6f",
+            FORK_WRITE_EXPIRED_ERROR,
+            fork_id,
+            stage,
+            (now - apply_by).total_seconds(),
+        )
         raise HTTPException(status_code=409, detail=FORK_WRITE_EXPIRED_DETAIL)
 
 
@@ -58,7 +71,7 @@ async def take_turn(
     """
     if order is not None:
         await _raise_mark(db, fork_id, order)
-    refuse_expired(apply_by)
+    refuse_expired(fork_id, apply_by, stage="row_lock")
 
 
 async def _raise_mark(db: AsyncSession, fork_id: uuid.UUID, order: WriteOrder) -> None:
@@ -99,10 +112,10 @@ async def forget_marks(db: AsyncSession, fork_id: uuid.UUID) -> None:
     )
 
 
-async def commit_in_time(db: AsyncSession, apply_by: datetime | None) -> None:
+async def commit_in_time(db: AsyncSession, fork_id: uuid.UUID, apply_by: datetime | None) -> None:
     """Commit, unless `apply_by` has passed once everything is written: a write may have
     waited for another transaction since it had the row lock."""
     if apply_by is not None:
         await db.flush()
-        refuse_expired(apply_by)
+        refuse_expired(fork_id, apply_by, stage="before_commit")
     await db.commit()
