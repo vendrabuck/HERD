@@ -2385,8 +2385,10 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   new device another name`. Every other row has the outcome it has without the mode. The
   mode never looks for a device to update, so a device that another request creates under
   the name, or renames into it, after the judgment is met by the insert, which refuses the
-  row with the same reason; of two requests for one name exactly one gets it. `updated` is
-  therefore 0 in every report, and a dry run equals the commit as INV-BULK-18 says.
+  row with the same reason; of two requests for one name exactly one gets it. An import
+  without the mode that comes after the create finds the device and updates it
+  (INV-BULK-8). In the mode `updated` is therefore 0 in every report, and a dry run
+  equals the commit as INV-BULK-18 says.
   Without the parameter, and with `create_only=false`, every answer and every write is the
   one of an import without the mode, and the report has no key for it. A value that is not
   a boolean, an empty one included, answers 422 naming `create_only`, and nothing is

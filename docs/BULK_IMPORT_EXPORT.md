@@ -222,7 +222,8 @@ and the names differ only by a space at the start or end; correct the name to up
 as a space here. A device or template that an earlier row of the same file created counts
 as stored, so a file that holds `led` and then `led ` creates the first and rejects the
 second on an instance that has neither. In a [create-only](#creating-devices-only) device
-import the first row of the table is rejected too, and the sentence ends `give a new
+import the first two rows of the table are both rejected: the first with `Device with name
+'led ' already exists`, the second with the sentence above, which then ends `give a new
 device another name`. A new name with a stray space is kept, and the
 report does not point it out: before you import a file written by hand, read the
 `identity` of the rows a dry run would create (the web dialog only counts them).
@@ -250,6 +251,11 @@ rows and writes nothing:
 curl -sS -X POST "https://<your HERD host>/api/inventory/devices/import?format=json&dry_run=true&create_only=true" \
   -H "Authorization: Bearer $TOKEN" -F "file=@devices.json"
 ```
+
+Send the parameter in the address, spelled exactly `create_only`. Another spelling, or a
+form field of that name beside `file`, is ignored like anything else the route does not
+know, and the import then updates devices as usual. The report does not say whether the
+mode was on.
 
 A value that is not a boolean answers 422 and imports nothing. The import dialog of the
 web UI does not offer the mode, and the template and topology imports do not read the
