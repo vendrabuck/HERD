@@ -11,7 +11,9 @@ import type { Reservation, WiringRefusalPort } from "@/types/reservation.types";
  * reads as "other".
  */
 
-export type WiringRefusalReason = "port_claimed" | "device_not_in_reservation" | "other";
+const KNOWN_REASONS = ["port_claimed", "device_not_in_reservation", "topology_gone", "other"] as const;
+
+export type WiringRefusalReason = (typeof KNOWN_REASONS)[number];
 
 /** The details of a refusal whose every rendered field has its type. */
 export interface WiringRefusalDetails {
@@ -44,7 +46,7 @@ function ownField(record: object, key: string): unknown {
 }
 
 function knownReason(reason: string): WiringRefusalReason {
-  return reason === "port_claimed" || reason === "device_not_in_reservation" ? reason : "other";
+  return KNOWN_REASONS.find((known) => known === reason) ?? "other";
 }
 
 /**
@@ -135,6 +137,9 @@ export function refusalCauseSentences(
   if (details.reason === "device_not_in_reservation") {
     return ["The topology uses a device that is not in this reservation."];
   }
+  if (details.reason === "topology_gone") {
+    return ["The topology this reservation was booked from was deleted."];
+  }
   if (details.reason === "other") {
     return ["The topology could not be wired as drawn."];
   }
@@ -162,12 +167,13 @@ export const WIRING_RETRYING_SENTENCES = [
 /**
  * What happens next. While the server retries it says so. Otherwise the
  * Wiring tab reads the fork once each time it opens, which asks cabling to
- * create it from the reservation's current devices and the topology's current
- * version (a create that succeeds clears the refusal, and the sweep's wiring
- * heal then wires it): so a missing device added with Edit Resources, or a
- * topology corrected and saved, is recovered by opening the tab again. A new
- * booking also works: a booking that starts sets up its wiring again, and one
- * whose topology uses a device it does not include is refused when it is made.
+ * create it from the reservation's current devices (a create that succeeds
+ * clears the refusal, and the sweep's wiring heal then wires it): so a missing
+ * device added with Edit Resources is recovered by opening the tab again. The
+ * drawing it asks for is the one that was booked, so a corrected topology
+ * reaches only a new booking, and one that was deleted reaches none. A new
+ * booking always works: one that starts sets up its wiring again, and one whose
+ * topology uses a device it does not include is refused when it is made.
  */
 export function refusalNextSentences(refusal: ShownWiringRefusal): string[] {
   if (refusal.retrying) return [...WIRING_RETRYING_SENTENCES];
@@ -179,11 +185,10 @@ export function refusalNextSentences(refusal: ShownWiringRefusal): string[] {
           "Or release this reservation and book again with every device the topology uses.",
         ]
       : reason === "other"
-        ? [
-            "To fix it, correct the topology and save it, then open this reservation's Wiring tab again.",
-            "Or release this reservation and book again.",
-          ]
-        : ["To try again, release this reservation and book again."];
+        ? ["To fix it, correct the topology and save it, then release this reservation and book again."]
+        : reason === "topology_gone"
+          ? ["Release this reservation and book again from another topology."]
+          : ["To try again, release this reservation and book again."];
   return ["HERD does not keep trying by itself.", ...recovery];
 }
 
