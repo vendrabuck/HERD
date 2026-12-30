@@ -2,6 +2,7 @@ import { render, screen, fireEvent, within } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   SOURCE_DEVICE,
+  SOURCE_PORTS,
   EMPTY_CONNECTIONS,
   mockStandardPorts,
   connectionFixture,
@@ -111,6 +112,19 @@ describe("ElementAttachDialog", () => {
     expect(screen.getByTestId("port-row-sp1").getAttribute("data-status")).toBe("session-wired");
     clickPort("eth1");
     expect(screen.getByTestId("port-row-sp1").getAttribute("data-status")).toBe("free");
+  });
+
+  it("two rows of one name are one port: the second is not ticked beside the first", () => {
+    const twins = SOURCE_PORTS.map((p, i) => (i === 1 ? { ...p, name: "eth1" } : p));
+    mockUsePorts.mockReturnValue({ data: twins, isLoading: false });
+    render(<ElementAttachDialog {...baseProps()} />);
+    const [first, second] = [screen.getByTestId("port-row-sp1"), screen.getByTestId("port-row-sp2")];
+    fireEvent.mouseDown(first);
+    fireEvent.mouseDown(second);
+    expect(screen.getByText("1 port selected")).toBeInTheDocument();
+    expect(second).toHaveAttribute("data-status", "session-wired");
+    fireEvent.mouseDown(first);
+    expect(screen.getByText("0 ports selected")).toBeInTheDocument();
   });
 
   it("Confirm is disabled with zero ports selected and enabled once one is", () => {

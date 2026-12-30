@@ -104,6 +104,8 @@ connection.
    `(backbone)`, disabled, and the element attach dialog tags it the same way.
 3. **Connect 1:1 in order** pairs every remaining free port on both sides top to bottom in
    one click, for the common case of wiring two same-size switches straight across.
+   When both sides are one device (a line drawn from a device back to itself), it joins
+   neighbouring ports instead, and a port is never joined to itself.
 4. **Review (N)** expands a summary strip listing every line before you commit.
 5. Click **Add N connections** to add every drawn line to the canvas at once. **Cancel**
    or the dialog's close button discards the whole session.

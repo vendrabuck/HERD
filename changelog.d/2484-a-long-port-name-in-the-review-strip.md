@@ -1,0 +1,1 @@
+- Fixed: In the review strips of the two wiring dialogs, a long port name breaks inside its row, so the other name and the Remove button stay in view, and a direction control in a name stays inside it (TOPO-WIRE-3, issue #2484).

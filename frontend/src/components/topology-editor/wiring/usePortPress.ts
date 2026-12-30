@@ -8,11 +8,10 @@ export interface PortSelection {
   port: Port;
 }
 
-/** The port row a drag was released on, as the row's own attributes describe it. */
+/** The port row a drag was released on. */
 export interface DropRow {
   side: Side;
   portId: string;
-  status: string | null;
 }
 
 interface Press extends PortSelection {
@@ -30,7 +29,7 @@ function rowUnder(target: EventTarget | null): DropRow | null {
   const portId = el?.getAttribute("data-port-id");
   const side = el?.getAttribute("data-side") as Side | null | undefined;
   if (!el || !portId || !side) return null;
-  return { side, portId, status: el.getAttribute("data-status") };
+  return { side, portId };
 }
 
 /**
