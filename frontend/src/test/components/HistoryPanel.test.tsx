@@ -147,7 +147,7 @@ describe("HistoryPanel lists every version (issue #1591)", () => {
   it("a failed second page shows the load error, never the first page alone", async () => {
     server.use(history(501, [], 500));
     renderPanel();
-    expect(await screen.findByText("Failed to load versions.")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load versions. cabling is restarting");
     expect(screen.queryByText("v501")).not.toBeInTheDocument();
     expect(screen.queryByRole("checkbox", { name: /^Select version / })).not.toBeInTheDocument();
     expect(screen.queryByText(/^No versions yet\./)).not.toBeInTheDocument();
@@ -167,7 +167,6 @@ describe("HistoryPanel lists every version (issue #1591)", () => {
     );
     expect(rows()).toHaveLength(2);
     expect(screen.getByText("v2")).toBeInTheDocument();
-    expect(screen.queryByText("Failed to load versions.")).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 

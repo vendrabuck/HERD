@@ -1,20 +1,22 @@
 import { Suspense, useEffect, useId, useRef, useState } from "react";
 import { NavLink, Outlet, useNavigate, useLocation } from "react-router-dom";
-import { useCurrentUser, useLogout } from "@/api/auth";
+import { useLogout } from "@/api/auth";
 import { useAuthStore } from "@/stores/authStore";
 import { NotificationBell } from "@/components/NotificationBell";
 import { HeaderHelpLink } from "@/components/layout/HeaderHelpLink";
 import { RouteErrorBoundary } from "@/components/ui/ErrorBoundary";
 import { PageLoading } from "@/components/layout/PageLoading";
+import { AccountNotice } from "@/components/layout/AccountNotice";
 import { PreferencesNotice } from "@/components/layout/PreferencesNotice";
 import { APP_VERSION } from "@/lib/appVersion";
 import { displayName } from "@/lib/profileEdit";
 import { visibleAdminNav, visibleMainNav } from "@/lib/adminNav";
 import { usePreferencesLoad } from "@/hooks/usePreferencesLoad";
+import { useSignedInAccount } from "@/hooks/useSignedInAccount";
 import { useRouteTitle } from "@/hooks/useRouteTitle";
 
 export function AppLayout() {
-  const { data: user } = useCurrentUser();
+  const { user, query: accountQuery } = useSignedInAccount();
   const account = useAuthStore((s) => s.lastSubject);
   const logout = useLogout();
   const navigate = useNavigate();
@@ -44,9 +46,6 @@ export function AppLayout() {
     return () => document.removeEventListener("pointerdown", onPointerDown);
   }, [adminOpen]);
 
-  useEffect(() => {
-    useAuthStore.getState().setUser(user ?? null);
-  }, [user]);
   usePreferencesLoad(location.pathname);
 
   const handleLogout = async () => {
@@ -65,7 +64,7 @@ export function AppLayout() {
   };
 
   // Both lists are filtered by the role GET /me reported; while it is still
-  // loading the role is unknown and every entry with a requirement stays out
+  // loading, or could not be read (the notice below says so), the role is unknown and every entry with a requirement stays out
   // of the DOM (issue #1402), as AdminGuard shows its pages to no unknown role.
   const mainLinks = visibleMainNav(user?.role);
   const adminLinks = visibleAdminNav(user?.role);
@@ -208,6 +207,7 @@ export function AppLayout() {
         </div>
       </header>
 
+      <AccountNotice key={`account ${account}`} query={accountQuery} />
       <PreferencesNotice key={account} />
 
       <main id="main-content" ref={mainRef} tabIndex={-1} className="flex-1 overflow-hidden focus:outline-none">

@@ -703,16 +703,28 @@ describe("AppLayout main navigation by role (issue #1402)", () => {
     ["malformed: wrong case", { role: "Admin" }],
     ["malformed: empty", { role: "" }],
     ["malformed: unrecognized", { role: "auditor" }],
-    ["malformed: not a string", { role: 1 }],
-    ["missing: no role field", { role: undefined }],
   ])("omits Reporting from the DOM for role %s", async (_d, overrides) => {
-    const body: Record<string, unknown> = { ...user(), ...overrides };
-    if (overrides.role === undefined) delete body.role;
-    server.use(http.get("/api/auth/me", () => HttpResponse.json(body)));
+    server.use(http.get("/api/auth/me", () => HttpResponse.json({ ...user(), ...overrides })));
     renderLayoutInDataRouter("/inventory");
     await screen.findByText("alice");
     expect(mainNavLinkLabels()).toEqual(PLAIN_LABELS);
     expectNoAdminOnlyEntries();
+  });
+
+  it.each([
+    ["is not a string", { role: 1 }],
+    ["is missing", { role: undefined }],
+    ["is there and whose id is not", { id: undefined }],
+  ])("an answer whose role %s is an account that could not be read: no admin entry, and it is said", async (_d, overrides) => {
+    server.use(http.get("/api/auth/me", () => HttpResponse.json({ ...user(), ...overrides })));
+    renderLayoutInDataRouter("/inventory");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not load your account. The server's answer could not be read.",
+    );
+    expect(mainNavLinkLabels()).toEqual(PLAIN_LABELS);
+    expectNoAdminOnlyEntries();
+    // No account, not one without rights: AdminGuard sends the second away from its page.
+    expect(useAuthStore.getState().user).toBeNull();
   });
 
   it("omits Reporting while the account is still loading, and shows it once an admin loads", async () => {

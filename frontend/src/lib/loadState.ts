@@ -70,3 +70,13 @@ export function noEntries(list: unknown[]): boolean {
 export function isPlainObject(data: unknown): boolean {
   return typeof data === "object" && data !== null && !Array.isArray(data);
 }
+
+/** `isValid` for a plain list answer. */
+export function isList(data: unknown): boolean {
+  return Array.isArray(data);
+}
+
+/** `isValid` for a paginated answer. */
+export function hasItemList(page: { items: unknown[] }): boolean {
+  return Array.isArray(page?.items);
+}

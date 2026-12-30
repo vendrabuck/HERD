@@ -226,14 +226,14 @@
           </div></div>
         </div>
       </div>
-      <p class="shotcap"><b>The dry-run review.</b> It opens by itself when an answer scheduled a dry run. The assistant proposes; you read the commands the driver simulated; only <b>Confirm and apply</b> makes it real, and only after the dry run succeeds. Drawn, not captured: the dialog opens only from an assistant answer that scheduled a dry run, which needs write tools turned on, and asking stores the conversation and counts against your AI usage, changes the capture that takes the manual's pictures never makes.</p>
+      <p class="shotcap"><b>The dry-run review.</b> It opens by itself when an answer scheduled a dry run. The assistant proposes; you read the commands the driver simulated; only <b>Confirm and apply</b> makes it real, and only after the dry run succeeds and its commands are read. Drawn, not captured: the dialog opens only from an assistant answer that scheduled a dry run, which needs write tools turned on, and asking stores the conversation and counts against your AI usage, changes the capture that takes the manual's pictures never makes.</p>
     </figure>
 
     <ol class="legend">
       <li><b>Plan.</b> The assistant's answer, as it wrote it.</li>
       <li><b>Dry-run status.</b> The dry-run job, when it is due, and how it went: waiting, succeeded, failed, skipped, or cancelled, with any error.</li>
       <li><b>Captured commands.</b> The commands the driver simulated, with its responses, each marked <i>simulated</i>. Drivers that don't declare dry-run support can't be driven this way at all.</li>
-      <li><b>Confirm and apply.</b> Your decision, not the model's. Disabled until the dry run succeeds; then it schedules a real apply of the same config version, due in about ten seconds.</li>
+      <li><b>Confirm and apply.</b> Your decision, not the model's. Disabled until the dry run succeeds and its commands are read, or HERD answers that none were recorded; then it schedules a real apply of the same config version, due in about ten seconds.</li>
     </ol>
     <p><b>Cancel dry-run</b> cancels the job while it is still waiting to run; <b>Close</b> leaves it as it is. The config version the assistant saved stays in the device's history either way. If HERD schedules the dry run but cannot read back its id, no review opens; the job is under <b>Scheduled applies</b> on the device's page.</p>
     <div class="callout warn">

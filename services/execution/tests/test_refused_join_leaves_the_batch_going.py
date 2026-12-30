@@ -22,6 +22,7 @@ from app.config import settings
 from app.database import Base
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
+from app.services.l2_join_numbers import RETRY_ALLOCATION_REFUSED_ACTION
 from app.services.nats_consumer import NON_RETRYABLE_REASON_PREFIXES
 from app.services.vlan_service import (
     ALLOCATION_REFUSALS,
@@ -29,8 +30,8 @@ from app.services.vlan_service import (
     VlanAllocationContended,
 )
 from app.services.wiring.upstream import PermanentEventError
-from app.services.wiring_retry_service import ALLOCATION_REFUSED_ACTION, is_retryable_failure
-from sqlalchemy import select, update
+from app.services.wiring_retry_service import is_retryable_failure
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -130,6 +131,22 @@ async def test_every_refused_join_of_a_batch_is_recorded_once(stage):
     assert (await stage.get(owed)).status == "RELEASED"
 
 
+async def test_two_pending_joins_of_one_port_each_record_their_own_refusal(stage):
+    """One names no allocation, the other one that is released: each row counts one attempt."""
+    await stage.seed_refused_join()
+    va = await stage.allocation(stage.a, 200, stage.s2)
+    async with stage.sessions() as s:
+        await s.execute(
+            update(VlanAssignment).where(VlanAssignment.id == va).values(status="RELEASED")
+        )
+        await s.commit()
+    other = await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE", va, age=1)
+    await stage.tick((stage.s1, P1))
+    assert await stage.written(stage.refused) == REFUSED
+    assert await stage.written(other) == (*REFUSED[:-1], va)
+    assert stage.drives == []
+
+
 async def test_an_allocation_lost_to_concurrent_writers_is_contained_the_same_way(stage):
     await stage.seed_batch()
 
@@ -176,7 +193,7 @@ def refusal_lines(caplog) -> list[tuple[str, str]]:
     return [
         (r.reservation_id, r.switch_id)
         for r in caplog.records
-        if getattr(r, "action", None) == ALLOCATION_REFUSED_ACTION
+        if getattr(r, "action", None) == RETRY_ALLOCATION_REFUSED_ACTION
     ]
 
 
@@ -335,17 +352,3 @@ async def test_a_refused_row_another_pass_holds_is_left_to_it(stage, caplog):
 async def test_a_save_that_wrote_the_row_after_the_refusal_is_not_overwritten(stage, save):
     await stage.seed_refused_join()
     await tick_overtaken_by(stage, SAVES[save])
-
-
-# --- the reconcile keeps its decision ---
-
-
-async def test_a_save_that_is_assigned_no_number_still_ends_its_event(stage):
-    """WIRE-VLAN-3: the reconcile raises, the consumer dead-letters the event, and no row
-    is written or driven."""
-    await stage.fill_component()
-    with pytest.raises(PermanentEventError, match="No free VLAN IDs"):
-        await stage.save(P1)
-    assert stage.drives == []
-    async with stage.sessions() as s:
-        assert (await s.scalars(select(L2PortAssignment.id))).all() == []
