@@ -111,7 +111,16 @@ async def test_the_plans_are_refused_while_the_setting_is_off(admin_client):
 @needs_mock
 async def test_a_user_is_refused_and_inventory_refuses_a_users_token_too(user_client, template):
     body = {"template_id": template["id"], "topology_type": "PHYSICAL", "text": "x1 10.0.0.1"}
-    for resp in (await user_client.post(PLANS, json=body), await user_client.get(PLANS)):
+    imported = await user_client.post(
+        "/inventory/devices/import",
+        params={"format": "json", "dry_run": "true", "create_only": "true"},
+        files={"file": ("devices.json", b"[]", "application/json")},
+    )
+    for resp in (
+        await user_client.post(PLANS, json=body),
+        await user_client.get(PLANS),
+        imported,
+    ):
         assert resp.status_code == 403, resp.text
 
 
