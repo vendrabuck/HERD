@@ -206,6 +206,17 @@ It rewrites nothing. A reservations process that predates it stores none, so a r
 fails there is lost as before. Devices an earlier release left `RESERVED` are found with the
 housekeeping step below ("Devices left RESERVED with no reservation"). To see what is owed at
 the moment: `SELECT * FROM reservations.owed_releases ORDER BY owed_at`.
+`make migrate-inventory` revision 0029 adds `devices.status_write_number` with the constant
+default 0, and `make migrate-reservations` revision 0029 adds the empty table
+`status_write_counter`; neither rewrites a row (issue #2533, INV-STATUS-15, RES-HOLD-14).
+Reservations numbers its writes of a device's status, and inventory changes nothing for one
+that comes after a newer one. Upgrade inventory before reservations, as `make up` does, and
+stop the old reservations process before the new one starts. Beside an inventory that is not
+upgraded yet nothing is refused, but reservations keeps every release owed, writes it again on
+every tick, and logs `device_status_write_unconfirmed` for each write; both end on the first
+tick after inventory is upgraded. If the line goes on, inventory is still the earlier release:
+upgrade it. When one of the two databases is restored from an older backup than the other,
+nothing is to be done: the numbers catch up by themselves (RES-HOLD-14).
 `make migrate-secrets` revision 0003 (issue #1650) adds `secrets.managed_by` and sets it
 to `integration` on every existing secret whose name starts with `webhook-signing-key-`
 (exactly and case sensitively). The secrets service runs it when it starts on the new
@@ -525,9 +536,11 @@ has a name stored for it) when it still shows `RESERVED` and no reservation has 
 
 To take a device out of use while a reservation has it, set it `MAINTENANCE` or `OFFLINE`: no
 release changes that, neither the end of the reservation nor the sweep, so set it `AVAILABLE`
-yourself when the device can be booked again. The next scheduled reservation that starts on
-the device does change it: it sets the device `RESERVED`, so cancel or move the bookings that
-are due meanwhile.
+yourself when the device can be booked again. A scheduled reservation that starts on
+the device meanwhile leaves the status as it is too, but it does start, and is `ACTIVE` with a
+device out of use (`hold_leaves_admin_status` in the reservations log), so cancel or move the
+bookings that are due. When you set the device `AVAILABLE` while a reservation has it, it reads
+`RESERVED` within a tick.
 
 ### Wires of devices a reservation no longer holds
 
