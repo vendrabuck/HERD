@@ -7,14 +7,12 @@ import logging
 import uuid
 from dataclasses import dataclass
 
-from sqlalchemy import select
-
 from app.models.l2_port_assignment import L2PortAssignment
 from app.services import l2_membership_service, vlan_service
 from app.services.l1_assignment_service import hold_wiring_state
 from app.services.l2_membership_service import _pending_join_elsewhere, membership_owes_undo
 from app.services.vlan_service import FabricResolver
-from app.services.wiring_claim import WiringRowClaims, write_guard
+from app.services.wiring_claim import WiringRowClaims, settle_guard
 
 logger = logging.getLogger(__name__)
 
@@ -158,8 +156,8 @@ async def record_refused_join(
             else:
                 await _record(db)
             return True
-        async with write_guard(db, L2PortAssignment, read.id, claims) as writable:
-            if writable and await is_as_read(db, read):
+        async with settle_guard(db, read, claims) as writable:
+            if writable:
                 if await _pending_join_elsewhere(db, read.id, NO_ALLOCATION) is None:
                     await _record(db, row_id=read.id)
                 else:
@@ -167,24 +165,6 @@ async def record_refused_join(
                 return True
             now = await db.get(L2PortAssignment, read.id, populate_existing=True)
             return now is not None and now.status == "FAILED" and now.intended == "ACTIVE"
-
-
-async def is_as_read(db, read: L2PortAssignment) -> bool:
-    """Whether no writer recorded anything on the pending join since the pass read it."""
-    now = await db.execute(
-        select(
-            L2PortAssignment.status,
-            L2PortAssignment.attempts,
-            L2PortAssignment.last_error,
-            L2PortAssignment.vlan_assignment_id,
-        ).where(L2PortAssignment.id == read.id)
-    )
-    return now.first() == (
-        read.status,
-        read.attempts,
-        read.last_error,
-        read.vlan_assignment_id,
-    )
 
 
 async def drivable_joins(

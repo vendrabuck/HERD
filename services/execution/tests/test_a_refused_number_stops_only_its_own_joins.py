@@ -28,7 +28,6 @@ from app.services import (
 )
 from app.services.l2_join_numbers import (
     SAVE_ALLOCATION_REFUSED_ACTION,
-    is_as_read,
     record_refused_join,
 )
 from app.services.l2_membership_service import (
@@ -772,16 +771,6 @@ async def test_a_tick_leaves_an_unwanted_join_another_pass_holds(stage, released
     assert (await stage.written(row))[:2] == ("FAILED", "ACTIVE")
     assert (await stage.get(row)).claimed_until is not None
     assert "released directly with no driver call" not in caplog.text
-
-
-async def test_a_released_row_is_not_as_read_with_no_reason_to_tell_it_by(stage):
-    """A pending join with no reason is released: its attempts and reason stay the same."""
-    row = await stage.failed_row(stage.a, stage.s1, P1, "ACTIVE", last_error=None, attempts=0)
-    read = await stage.get(row)
-    await stage.tick()
-    assert (await stage.written(row))[0] == "RELEASED"
-    async with stage.sessions() as s:
-        assert not await is_as_read(s, read)
 
 
 async def test_a_tick_that_read_an_older_fork_leaves_a_newer_save_s_failed_join(stage):

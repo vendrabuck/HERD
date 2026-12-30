@@ -84,6 +84,12 @@ checked against the merged code or the specification on main, not against this r
   the version unstamped when that pass drives the pair the other way (WIRE-CLAIM-11). So on
   L1 "Checks the claim" in its row of that table is "yes", and the items above that say its
   park clears a retry pass's live build claim hold for L2 and L3 alone.
+- Issues #2528 and #2529 made a claim on L2 hold the port for its VLAN number, and not one row
+  alone (WIRE-L2-10): the reconcile asks before it joins a port, before it parks a stale join,
+  and before it writes a failure by key, and a retry asks before it removes one. A save that
+  meets a drive the other way is applied again. No pass takes a lease and no retry enters the
+  reservation's pass slot, so the designs of this record are as open as before. On L2 "Checks
+  the claim" is "yes" for every write by key; on L3 it is still "no".
 
 Line-number citations in the body are as of `821eed1c`.
 

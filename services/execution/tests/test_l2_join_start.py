@@ -18,11 +18,11 @@ from app.services.l2_membership_service import (
     JOIN_LOST_ALLOCATION_RELEASED,
     JOIN_MOVED_PENDING_REMOVAL,
     JOIN_STARTED,
-    is_started_join,
     park_stale_l2_build_unless_number_held,
     record_l2_failed,
     record_l2_membership_active,
 )
+from app.services.l2_port_drive import is_started_join
 from app.services.ledger_live_key import LiveRowWriteRefused
 from app.services.wiring_claim import ParkHolds, WiringRowClaims
 from sqlalchemy import event, select, update
@@ -125,15 +125,26 @@ async def test_a_re_add_turns_the_owed_removal_on_this_allocation_into_the_join(
 
 
 @pytest.mark.parametrize("claimed", [False, True])
-async def test_an_owed_removal_on_another_allocation_keeps_its_row(stage, claimed):
-    """Also while another pass drives that removal: it names another number."""
+@pytest.mark.parametrize("number", ["another", "the_same"])
+async def test_an_owed_removal_on_another_allocation_keeps_its_row(stage, number, claimed):
+    """While another pass drives that removal, a join in its number waits, and the save is
+    applied again (WIRE-L2-10). A removal from another number touches only that number
+    (docs/DRIVERS.md), so the join starts beside it."""
+    if number == "the_same":
+        stage.other = await stage.allocation(stage.vlan, apart=True)
     owed = await _seed(stage, OWED, "other", claimed_until=_in(60) if claimed else None)
     before = _facts((await _rows(stage))[owed])
-    started = await _start(stage)
+    holds = ParkHolds()
+    started = await _start(stage, holds=holds)
     rows = await _rows(stage)
-    assert set(rows) == {owed, started} and owed != started
     assert _facts(rows[owed]) == before
+    if number == "the_same" and claimed:
+        assert started is None and set(rows) == {owed}
+        assert holds.opposed == {(stage.s1, P1, str(stage.other))}
+        return
+    assert set(rows) == {owed, started} and owed != started
     assert _facts(rows[started]) == (*PENDING, stage.n1, 0, JOIN_STARTED)
+    assert holds.opposed == set()
 
 
 async def test_a_pending_join_on_another_active_allocation_is_parked_in_the_same_commit(
