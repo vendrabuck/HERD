@@ -9,8 +9,10 @@ itself alone:
 - calls `update(...)` or `delete(...)` with `L2PortAssignment`, or with a name spelled `model`,
   which the functions written once for the three ledgers use;
 - in a module that names `L2PortAssignment`, assigns to an attribute called `intended` or
-  `claimed_until` of anything, by `=`, `|=`, or `setattr` with that name as a string;
-- holds a string that names the table `l2_port_assignments` after `UPDATE` or `DELETE FROM`.
+  `claimed_until` of anything, by `=`, an augmented assignment such as `|=`, or `setattr` with
+  that name as a string;
+- holds a string with `UPDATE` or `DELETE FROM`, then at most `ONLY` and a schema, then the table
+  `l2_port_assignments`, quoted or not.
 
 It must name one of `ASKS`, the functions, conditions, and guards that say whether another pass
 holds the row, or be in `NEED_NOT_ASK` with its reason; an entry that is no writer any more, or
@@ -30,19 +32,25 @@ writer here. A write in any other form than the three above is not seen either:
 - on a row's attributes in a module that does not name `L2PortAssignment`, through `setattr`
   with a name that is not a literal or another setter, or on other attributes alone, such as
   `status`;
-- by SQL whose verb and table are not next to each other in one string, or with another verb.
+- by SQL with anything else between the verb and the table (a comment, a schema put in from a
+  variable), with the two in two strings, or with another verb.
 
 A row of another ledger in a module that names `L2PortAssignment` is judged as if it were a
-membership row, and so is any class's own `intended` there: list it with its reason.
+membership row, and so is any class's own `intended` there, and a text that is no SQL but reads
+like it is judged as SQL: list it with its reason.
 """
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
 
 APP = Path(__file__).resolve().parents[1] / "app"
 MODEL, TABLE = "L2PortAssignment", "l2_port_assignments"
+SQL_WRITE = re.compile(
+    rf'\b(UPDATE|DELETE\s+FROM)\s+(ONLY\s+)?("?\w+"?\s*\.\s*)?"?{TABLE}\b', re.IGNORECASE
+)
 FIELDS = {"intended", "claimed_until"}
 ASKS = {
     "another_pass_drives",
@@ -116,9 +124,7 @@ def _writes(node: ast.AST, names_the_model: bool) -> bool:
             for t in flat
         )
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        words = node.value.replace('"', " ").upper().split()
-        before = [words[max(i - 2, 0) : i] for i, w in enumerate(words) if TABLE.upper() in w]
-        return any(verb[-1:] == ["UPDATE"] or verb == ["DELETE", "FROM"] for verb in before)
+        return SQL_WRITE.search(node.value) is not None
     return False
 
 
@@ -182,6 +188,9 @@ HEAD = "from app.models.l2_port_assignment import L2PortAssignment\n"
         "    setattr(row, 'intended', 'RELEASED')",
         "    db.execute(text('UPDATE execution.l2_port_assignments SET attempts = 0'))",
         "    db.execute(text('DELETE FROM l2_port_assignments'))",
+        '    db.execute(text(\'UPDATE "execution"."l2_port_assignments" SET attempts = 0\'))',
+        "    db.execute(text('update only\\n l2_port_assignments set attempts = 0'))",
+        "    db.execute(text('WITH d AS (DELETE FROM l2_port_assignments) DELETE FROM x'))",
         # What a function nested in it asks is not asked by the writer.
         "    def f():\n        return unclaimed(L2PortAssignment, now)\n    row.intended = 'x'",
     ],
@@ -206,6 +215,8 @@ def test_a_planted_writer_that_does_not_ask_is_found(body):
         ("    row.attempts = 0", None),
         ("    logger.info('rows of l2_port_assignments were read')", None),
         ("    db.execute(text('SELECT id FROM l2_port_assignments FOR UPDATE'))", None),
+        ("    db.execute(text('UPDATE x SET a = 1 FROM l2_port_assignments'))", None),
+        ("    db.execute(text('DELETE FROM l2_port_assignments_old'))", None),
         ("    counts[row.intended] = 1", None),
     ],
 )
