@@ -26,8 +26,11 @@ export const SETTINGS_SAVE_LIMIT_MS = 15_000;
 
 /**
  * A write that pushes to a device, that carries a file, or that reservations answers after
- * its requests to inventory and cabling: a create that starts now may honestly take 133 s
- * (AI-COMMIT-12), and an edit, a cancel, and a release wait on the same services.
+ * its requests to inventory and cabling. The limits of those requests, which no setting
+ * changes, add up to 133 s for a create that starts now (AI-COMMIT-12), and to more, but
+ * less than this, for one with dynamic devices and for an edit. Inventory waits
+ * `EXECUTION_TIMEOUT_SECONDS` and 90 s for a push, so 120 s by default; a setting near 200
+ * brings a push that is still running to this limit.
  */
 export const LONG_WRITE_LIMIT_MS = 300_000;
 
