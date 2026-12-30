@@ -336,6 +336,22 @@ describe.each(FORM_NAMES)("the %s form", (name) => {
   });
 });
 
+it("the single form says nothing of an earlier read while a second lost create is read", async () => {
+  const form = FORMS.single;
+  answer = (keep) => {
+    keep();
+    return HttpResponse.error();
+  };
+  await openPage("single");
+  fireEvent.click(form.button());
+  await screen.findByText(/a connection between these two ports is stored/);
+  holdReads = new Promise(() => {});
+  fireEvent.click(form.button());
+  await screen.findByText(form.reading);
+  expect(screen.queryByText(/The connections were read again/)).not.toBeInTheDocument();
+  expect(requests).toHaveLength(2);
+});
+
 describe("the batch form alone", () => {
   const form = FORMS.batch;
 

@@ -80,6 +80,7 @@ export function CreateConnectionDialog({ onClose }: { onClose: () => void }) {
       notes: notes.trim() || undefined,
     };
     void oneSend(async (isShown) => {
+      setCablesAfterLoss(null);
       try {
         await createConnection.mutateAsync(body);
         toast.success("Connection created");
@@ -268,7 +269,7 @@ export function CreateConnectionDialog({ onClose }: { onClose: () => void }) {
         </div>
 
         <CablesUnreadNotice check={check} count={1} />
-        {!check.isUnread && cablesAfterLoss && (
+        {cablesAfterLoss && (
           <p role="status" className="text-xs text-amber-700">
             {storedNow
               ? "The connections were read again: a connection between these two ports is stored. Create adds a second one."
