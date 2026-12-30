@@ -118,6 +118,20 @@ def test_every_value_is_replaced_when_the_template_does_not_name_its_fields(sect
     }
 
 
+def test_every_value_is_replaced_when_the_template_is_an_empty_object():
+    """An empty template is a recipe's that names no field, not the `None` of another driver."""
+    assert _stored({"field_data": {"mgmt_ip": "10.0.0.9"}}, {}) == {"field_data": {"mgmt_ip": MASK}}
+
+
+def test_a_field_that_differs_from_a_password_field_only_in_case_keeps_its_value():
+    """A template stored before INV-TPL-32 may define both: each returned key follows the
+    field that has exactly its key."""
+    fields = [*FIELDS, {"key": "Root_Password", "type": "string"}]
+    returned = {"root_password": VALUE, "Root_Password": "see the vault"}
+    held = _stored({"field_data": returned}, _template([{"name": "Instance", "fields": fields}]))
+    assert held == {"field_data": {"root_password": MASK, "Root_Password": "see the vault"}}
+
+
 @pytest.mark.parametrize("shape", NOT_OBJECTS)
 def test_a_field_data_that_is_not_an_object_is_withheld_whole(shape):
     output = {"success": True, "instance_ref": "vm-1", "field_data": NOT_OBJECTS[shape]}
@@ -332,13 +346,21 @@ async def test_a_create_that_counts_as_failed_follows_the_types_too(drive, admin
 
 
 @pytest.mark.parametrize("connection_type", ["Hypervisor", "Management"])
+@pytest.mark.parametrize(
+    "action, answer, ended",
+    [
+        ("status", {"reachable": True}, "SUCCESS"),
+        ("status", {"success": False}, "FAILED"),
+        ("login", {"success": True}, "SUCCESS"),
+    ],
+)
 async def test_a_run_on_an_instance_device_follows_the_types(
-    admin, tmp_path, monkeypatch, connection_type
+    admin, tmp_path, monkeypatch, connection_type, action, answer, ended
 ):
-    """`status` of a recipe answers `field_data` by the rule; another driver's answer is
-    stored as it is."""
+    """`status` or `login` of a recipe answers `field_data` by the rule, also when it says it
+    failed; another driver's answer is stored as it is."""
     (tmp_path / "driver.py").write_text(
-        RECIPE.format(results={"status": {"reachable": True, "field_data": {"console_pin": 1234}}})
+        RECIPE.format(results={action: {**answer, "field_data": {"console_pin": 1234}}})
     )
     device = {
         "id": harness.DEVICE_ID,
@@ -353,11 +375,11 @@ async def test_a_run_on_an_instance_device_follows_the_types(
         "app.routers.executions.fetch_template", AsyncMock(return_value=_template())
     )
     monkeypatch.setattr(execution_service, "load_driver", AsyncMock(return_value=str(tmp_path)))
-    body = {"device_id": harness.DEVICE_ID, "action": "status", "user_id": harness.USER_ID}
+    body = {"device_id": harness.DEVICE_ID, "action": action, "user_id": harness.USER_ID}
     ran = await admin.post("/execute", json=body)
     assert ran.status_code == 201, ran.text
     held = MASK if connection_type == "Hypervisor" else 1234
     stored = (await admin.get(f"/runs/{ran.json()['id']}")).json()
     for run in (ran.json(), stored):
-        assert run["status"] == "SUCCESS"
-        assert json.loads(run["output"]) == {"reachable": True, "field_data": {"console_pin": held}}
+        assert run["status"] == ended
+        assert json.loads(run["output"]) == {**answer, "field_data": {"console_pin": held}}
