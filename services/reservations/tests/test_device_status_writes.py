@@ -720,6 +720,41 @@ async def test_catching_up_never_moves_the_counter_back():
         assert await status_number.draw(s) == 10
 
 
+_REFUSED = svc.DeviceStatusWriteFailed("refused", answered=True)
+_UNCONFIRMED = svc.StatusWriteUnconfirmed("unconfirmed", answered=True)
+_OVERTAKEN = (svc.StatusWriteOutrun(40), svc.StatusWriteOutrun(50))
+
+
+@pytest.mark.parametrize(
+    "reserved, free, told, counter",
+    [
+        (_REFUSED, _UNCONFIRMED, _REFUSED, 1),
+        (_UNCONFIRMED, _REFUSED, _REFUSED, 1),
+        (_UNCONFIRMED, _OVERTAKEN[0], _OVERTAKEN[0], 40),
+        (*_OVERTAKEN, _OVERTAKEN[0], 50),
+        (*reversed(_OVERTAKEN), _OVERTAKEN[1], 50),
+    ],
+)
+async def test_when_both_writes_fail_the_caller_hears_of_the_one_not_taken(
+    inv, monkeypatch, reserved, free, told, counter
+):
+    """An unconfirmed write is taken, and a hold goes on after it, so it never hides the other.
+    The counter moves past the higher of two numbers."""
+    held, ended = _add_device(inv), _add_device(inv, status="RESERVED")
+    await _insert(ACTIVE, held)
+    failures = {"RESERVED": reserved, "AVAILABLE": free}
+
+    async def fails(device_ids, status, number):
+        raise failures[status]
+
+    monkeypatch.setattr(svc, "_update_device_statuses", fails)
+    async with Session() as s:
+        with pytest.raises(svc.DeviceStatusWriteFailed) as raised:
+            await svc.write_device_statuses(s, [held, ended])
+    assert raised.value is told
+    assert await _counter() == counter
+
+
 async def test_a_number_whose_reader_failed_is_drawn_again_and_nothing_is_sent(inv, monkeypatch):
     """The number and the read of the holders are one transaction."""
     device = _add_device(inv, status="RESERVED")
