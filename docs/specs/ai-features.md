@@ -1511,7 +1511,8 @@ route `POST /commit` (body `CommitRequest`); the flow in
   see a judgment made by equality with one status, such as the booking's 500 (AI-COMMIT-11)
   and the delete's 204 (AI-COMMIT-13), one made through another name or on another value
   worked out from the status, such as its text, one that catches a base class of those
-  errors, or one in another module (`tools.py` has its own for a write tool, AI-WRITE-5). \
+  errors, or one in another module. The answer of a write tool of the assistant is judged by
+  the same function (AI-WRITE-5). \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`outcome_of`, `Outcome`, `BOOKING_REFUSES_WITH`, `PUSH_REFUSES_WITH`, `PUSH_NOT_SENT_ERRORS`) \
   Pinned by: `services/ai-orchestrator/tests/test_commit_lost_answers.py` (`test_only_a_4xx_is_a_refusal_of_its_own`, `test_a_server_error_is_a_refusal_only_where_that_service_promises_it`, `test_an_error_after_the_request_may_have_left_is_not_known`, `test_an_error_before_the_request_left_is_not_sent`, `test_a_refusal_is_told_as_one_with_its_status_and_sentence`, `test_a_booking_answered_with_no_refusal_is_never_told_as_one`, `test_a_read_answered_with_no_refusal_is_a_503_that_names_the_status`, `test_a_save_answered_with_no_success_is_undone`, `test_a_request_with_no_answer_is_failed_only_when_it_never_left`, `test_a_success_in_the_wrong_shape_is_neither_a_success_nor_a_failure`, `test_a_rollback_with_any_end_but_its_success_names_the_topology`, `test_no_other_function_of_the_committer_judges_a_status`, `test_the_scan_finds_a_second_judgment`, `test_the_scan_leaves_an_honest_place_alone`)
 
@@ -2343,15 +2344,16 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   nor a `note`. When the tool cannot know whether inventory took the write, the call is a
   tool error that says exactly that (`WRITE_OUTCOME_UNKNOWN_ERROR`, whose cause is the
   status or the exception's class and never its text), and no side effect is recorded: the
-  call is one of AI-WRITE-7. That is a 5xx other than a 503, which inventory answers before
-  it writes, and any exception the sending of the request raises, the client's own or not
+  call is one of AI-WRITE-7. It is what `outcome_of` calls not known (AI-COMMIT-23): a 5xx
+  other than a 503, which inventory answers before it writes (`WRITE_REFUSES_WITH`), a
+  redirect, and any exception the sending of the request raises, the client's own or not
   (a broken TLS record of the answer is a raw `ssl.SSLError`), except the four classes that
   mean no connection carried it (`PUSH_NOT_SENT_ERRORS`: `ConnectError`, `ConnectTimeout`,
   `PoolTimeout`, `UnsupportedProtocol`). Those four, a request that cannot be built (a
   payload that is not JSON, a URL that is not one), a 503, and a 4xx are plain failures. An
   exception of another class counts as unknown even when nothing went out, a
   `LocalProtocolError` for example. \
-  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_propose_config_change`, `_tool_schedule_config_apply`, `_write_answer`, `_write_outcome_unknown`, `WRITE_SUBJECTS`); `services/ai-orchestrator/app/services/committer.py` (`PUSH_NOT_SENT_ERRORS`) \
+  Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_propose_config_change`, `_tool_schedule_config_apply`, `_write_answer`, `WRITE_REFUSES_WITH`, `_write_outcome_unknown`, `WRITE_SUBJECTS`); `services/ai-orchestrator/app/services/committer.py` (`outcome_of`, `PUSH_NOT_SENT_ERRORS`) \
   Pinned by: `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_stored_version_whose_answer_cannot_be_read_is_reported_as_done`, `test_a_scheduled_dry_run_whose_answer_cannot_be_read_is_reported_as_done`, `test_a_job_whose_id_is_known_keeps_it_whatever_else_cannot_be_used`, `test_the_note_says_the_write_is_done_and_not_to_repeat_it`, `test_every_write_tool_has_its_outcome_words_and_its_cases`, `test_a_write_nobody_confirmed_is_said_to_be_unknown`, `test_a_send_that_fails_with_any_other_exception_is_unknown_too`, `test_a_write_that_did_not_land_keeps_its_plain_failure`, `test_a_request_that_cannot_be_built_was_never_sent`); `services/ai-orchestrator/tests/test_assistant_unreadable_answers_route.py` (`test_a_write_that_landed_is_never_told_as_failed`, `test_a_turn_that_fails_after_an_unread_write_is_kept`, `test_a_job_without_a_usable_status_opens_the_dialog`)
 - **AI-WRITE-6.** The text of a refusal a write tool relays is inventory's words for a
   person, by one rule for both tools (`_refusal_text`, issue #2249): a `detail` that is
