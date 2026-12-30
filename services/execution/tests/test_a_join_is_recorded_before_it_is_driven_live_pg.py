@@ -27,20 +27,17 @@ HERD_TEST_PG_REQUIRED, herd_common.pg_live_suite).
 from __future__ import annotations
 
 import asyncio
-import uuid
 from collections import Counter
 
 import pytest
 from app.database import Base
-from app.models.l2_port_assignment import L2PortAssignment
-from app.models.vlan_assignment import VlanAssignment
 from app.services.l1_assignment_service import freeze_reservation_wiring, hold_wiring_state
 from app.services.l2_join_start import start_l2_join
 from app.services.vlan_service import release_allocation_if_orphaned
 from app.services.wiring_claim import WiringRowClaims
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
-from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from tests._held_allocation_stage import P1
 from tests._join_histories import HistoryStage
@@ -50,6 +47,13 @@ from tests._started_join_stage import (
     PASSES,
     JoinStage,
     interrupted_join_then_a_release,
+)
+from tests._two_connections import (
+    WAIT_SECONDS,
+    engine_on,
+    one_after_the_other,
+    rows_of_reservation,
+    seed_foreign,
 )
 
 _PG = pg_live_target()
@@ -64,22 +68,8 @@ def _fail_when_pg_live_cannot_run():
         pytest.fail(_PG.failure)
 
 
-WAIT_SECONDS = 30
-# The retry tick selects no row with this many attempts, whatever the configured cap.
-ABOVE_THE_CAP = 1_000_000
-
-
-def _engine(schema: str, name: str = ""):
-    return create_async_engine(
-        PG_DSN,
-        connect_args={
-            "server_settings": {
-                "search_path": schema,
-                "lock_timeout": "20s",
-                "application_name": name or schema,
-            }
-        },
-    )
+def _engine(schema: str):
+    return engine_on(PG_DSN, schema)
 
 
 @pytest.fixture
@@ -88,60 +78,17 @@ async def schema():
         yield name
 
 
-async def _seed_foreign(sessions) -> uuid.UUID:
-    foreign = uuid.uuid4()
-    async with sessions() as s:
-        va = VlanAssignment(
-            reservation_id=foreign,
-            fabric_id=uuid.uuid4(),
-            vlan_id=300,
-            switch_device_ids=[],
-            defined_switch_ids=[],
-            created_switch_ids=[],
-            status="ACTIVE",
-        )
-        s.add(va)
-        await s.flush()
-        for port, status, intended in (("9", "ACTIVE", "ACTIVE"), ("8", "FAILED", "RELEASED")):
-            s.add(
-                L2PortAssignment(
-                    reservation_id=foreign,
-                    vlan_assignment_id=va.id,
-                    switch_device_id=uuid.uuid4(),
-                    port=port,
-                    status=status,
-                    intended=intended,
-                    attempts=ABOVE_THE_CAP,
-                )
-            )
-        await s.commit()
-    return foreign
-
-
-async def _rows(sessions, reservation) -> list[tuple]:
-    out: list[tuple] = []
-    async with sessions() as s:
-        for model in (L2PortAssignment, VlanAssignment):
-            rows = await s.execute(
-                select(*model.__table__.c)
-                .where(model.reservation_id == uuid.UUID(str(reservation)))
-                .order_by(model.id)
-            )
-            out.extend(tuple(map(str, row)) for row in rows)
-    return out
-
-
 @pytest.fixture
 async def sessions(schema):
     engine = _engine(schema)
     try:
         await assert_connected_schema(engine, schema)
         maker = async_sessionmaker(engine, expire_on_commit=False)
-        foreign = await _seed_foreign(maker)
-        before = await _rows(maker, foreign)
+        foreign = await seed_foreign(maker)
+        before = await rows_of_reservation(maker, foreign)
         assert len(before) == 3
         yield maker
-        assert await _rows(maker, foreign) == before
+        assert await rows_of_reservation(maker, foreign) == before
     finally:
         await engine.dispose()
 
@@ -170,57 +117,6 @@ async def test_random_histories_keep_every_number_a_port_is_in_and_no_other(sess
 # --- the races of a join's start ---
 
 
-class _Gate:
-    """Stops the first commit of a gated session after its writes were sent, its locks held."""
-
-    def __init__(self) -> None:
-        self.inside, self.proceed = asyncio.Event(), asyncio.Event()
-
-    def sessions(self, engine):
-        gate = self
-
-        class _Gated(AsyncSession):
-            async def commit(self):
-                if not gate.inside.is_set():
-                    await self.flush()
-                    gate.inside.set()
-                    await asyncio.wait_for(gate.proceed.wait(), WAIT_SECONDS)
-                await super().commit()
-
-        return async_sessionmaker(engine, class_=_Gated, expire_on_commit=False)
-
-
-async def _one_after_the_other(sessions, schema, first, second) -> tuple:
-    """`first(session)` is held at its commit until `second(session)`, on an engine of its
-    own, is seen waiting on a lock; the answers of both."""
-    gate, holder, waiter = _Gate(), _engine(schema, "holder"), _engine(schema, f"w{schema[-12:]}")
-    try:
-        async with gate.sessions(holder)() as h, async_sessionmaker(waiter)() as w:
-            one = asyncio.create_task(first(h))
-            await asyncio.wait_for(gate.inside.wait(), WAIT_SECONDS)
-            two = asyncio.create_task(second(w))
-            async with asyncio.timeout(WAIT_SECONDS):
-                while True:
-                    async with sessions() as s:
-                        waits = await s.scalar(
-                            text(
-                                "SELECT count(*) FROM pg_stat_activity "
-                                "WHERE application_name = :app AND wait_event_type = 'Lock'"
-                            ),
-                            {"app": f"w{schema[-12:]}"},
-                        )
-                    if waits:
-                        break
-                    assert not two.done(), "the second party did not wait"
-                    await asyncio.sleep(0.02)
-            gate.proceed.set()
-            return await asyncio.wait_for(asyncio.gather(one, two), WAIT_SECONDS)
-    finally:
-        gate.proceed.set()
-        await holder.dispose()
-        await waiter.dispose()
-
-
 @pytest.fixture
 async def stage(sessions):
     staged = JoinStage(sessions)
@@ -236,7 +132,8 @@ def _starting(stage):
 
 
 async def test_a_release_waits_for_a_start_and_keeps_the_allocation(sessions, schema, stage):
-    started, released = await _one_after_the_other(
+    started, released = await one_after_the_other(
+        PG_DSN,
         sessions,
         schema,
         _starting(stage),
@@ -248,7 +145,8 @@ async def test_a_release_waits_for_a_start_and_keeps_the_allocation(sessions, sc
 
 
 async def test_a_start_waits_for_a_release_and_drives_nothing(sessions, schema, stage):
-    released, started = await _one_after_the_other(
+    released, started = await one_after_the_other(
+        PG_DSN,
         sessions,
         schema,
         lambda db: release_allocation_if_orphaned(db, stage.n1),
@@ -259,8 +157,12 @@ async def test_a_start_waits_for_a_release_and_drives_nothing(sessions, schema, 
 
 
 async def test_a_freeze_waits_for_a_start_and_the_teardown_reads_its_row(sessions, schema, stage):
-    started, _state = await _one_after_the_other(
-        sessions, schema, _starting(stage), lambda db: freeze_reservation_wiring(db, stage.a)
+    started, _state = await one_after_the_other(
+        PG_DSN,
+        sessions,
+        schema,
+        _starting(stage),
+        lambda db: freeze_reservation_wiring(db, stage.a),
     )
     assert started is not None
     assert await stage.teardown() == []
@@ -269,8 +171,12 @@ async def test_a_freeze_waits_for_a_start_and_the_teardown_reads_its_row(session
 
 
 async def test_a_start_waits_for_a_freeze_and_starts_nothing(sessions, schema, stage):
-    _state, started = await _one_after_the_other(
-        sessions, schema, lambda db: freeze_reservation_wiring(db, stage.a), _starting(stage)
+    _state, started = await one_after_the_other(
+        PG_DSN,
+        sessions,
+        schema,
+        lambda db: freeze_reservation_wiring(db, stage.a),
+        _starting(stage),
     )
     assert started is None
     assert await stage.rows_of(P1) == []

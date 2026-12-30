@@ -81,6 +81,13 @@ class TwoPassStage(JoinStage):
         self.both_ways: list[str] = []
         self.unread: str | None = None
         self.no_template = False
+        # The session maker of a pass that has an engine of its own.
+        self.maker_of: dict[str, object] = {}
+
+    def factory(self):
+        """Sessions for the pass this task runs."""
+        maker = self.maker_of.get(_WHO.get(), self.sessions)
+        return lambda: maker()
 
     async def seed(self) -> None:
         """P2 is an ordinary member of N1."""
