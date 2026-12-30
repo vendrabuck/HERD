@@ -3099,7 +3099,7 @@ creating them in one batch, or one pair at a time.
   Pinned by: `frontend/src/test/pages/ConnectionsPage.test.tsx` (`defaults to the multi-connection dialog`, `the Single toggle switches the create button back to the single-pair modal`); `frontend/src/test/components/MultiConnectDialog.test.tsx` (`is contained in the armed hint, the line-in-session message, and the selected line`, `is contained in the no-longer-available message`)
 - **TOPO-ADMINUI-2.** A port that already has a cable is tagged but stays selectable, and
   a line duplicating an existing connection is flagged but can still be created. \
-  Enforced in: `frontend/src/components/admin/connections/MultiConnectDialog.tsx` (`MultiConnectDialog`); `frontend/src/components/admin/connections/bulkStaging.ts` (`cablesPerPair`) \
+  Enforced in: `frontend/src/components/admin/connections/MultiConnectDialog.tsx` (`MultiConnectDialog`); `frontend/src/components/admin/connections/bulkStaging.ts` (`existingPairKeys`) \
   Pinned by: `frontend/src/test/components/MultiConnectDialog.test.tsx` (`an already-cabled port is flagged CABLED but stays fully selectable (warn, never block)`, `a pair duplicating an existing connection is flagged, and is still confirmable`)
 - **TOPO-ADMINUI-3.** With the same device on both sides, Connect 1:1 in order pairs
   adjacent free ports, leaves an odd one unpaired, and needs at least two free ports (the picker's own rule,
@@ -3160,14 +3160,16 @@ creating them in one batch, or one pair at a time.
   have been created, and the connections of Device A are read again. Until they are read
   the create button is disabled; a read that fails, or has no answer within 15 s
   (`CABLES_READ_AGAIN_LIMIT_MS`), says so with Retry and keeps it disabled. Then the
-  multi-line dialog says how many of its lines are stored: a line is stored when more
-  connections join its two ports, in either direction, than before the batch was sent,
-  whoever made them, and is marked `stored now`; a line whose ports any connection joins is
-  a duplicate. The form says whether a connection joins its two ports. Creating it a second
+  multi-line dialog says how many of its lines are stored: a line is stored when its two
+  ports are joined, in either direction, by a connection the dialog did not know when the
+  batch was sent, whoever made it, and is marked `stored now`; a line whose ports any
+  connection joins is a duplicate. The form says whether a connection joins its two ports,
+  as long as the device that was read is the one chosen. A create that is stored after that
+  read is not seen, so both say that it may still be running when they found none. Creating it a second
   time stays possible (TOPO-CONN-4). A 4xx, and cabling's own 503, keep the lines and
   may be sent again at once. A double click sends once. \
-  Enforced in: `frontend/src/components/admin/connections/useBatchCreate.ts` (`useBatchCreate`); `frontend/src/components/admin/connections/CreateConnectionDialog.tsx` (`CreateConnectionDialog`); `frontend/src/components/admin/connections/useCablesReadAgain.ts` (`useCablesReadAgain`); `frontend/src/components/admin/connections/CablesUnreadNotice.tsx` (`CablesUnreadNotice`); `frontend/src/components/admin/connections/bulkStaging.ts` (`cablesPerPair`, `markStored`, `storedText`, `lateRefusalText`); `frontend/src/api/connections.ts` (`answersEachItem`, `useReadDeviceConnections`); `frontend/src/hooks/useOneSend.ts` (`useOneSend`) \
-  Pinned by: `frontend/src/test/pages/ConnectionsPage.lostCreate.test.tsx` (`%s: says that it may have been created, reads again, and shows what is stored before a second press`, `%s: shows why, keeps the form, and may be sent again at once`, `a read after a lost answer that fails holds the button, says so, and Retry reads again`, `a double click before the page has drawn the first sends once`, `a late success, its dialog %s, is told in a toast and changes no dialog`, `another tab's send of the same batch, between the lost send and the read, shows as stored`, `a line that was a duplicate before the batch is said to be stored only when there is one cable more`); `tests/e2e/test_connections_bulk_playwright.py` (`test_a_batch_whose_answer_is_lost_is_read_again_before_a_second_press`)
+  Enforced in: `frontend/src/components/admin/connections/useBatchCreate.ts` (`useBatchCreate`); `frontend/src/components/admin/connections/CreateConnectionDialog.tsx` (`CreateConnectionDialog`); `frontend/src/components/admin/connections/useCablesReadAgain.ts` (`useCablesReadAgain`); `frontend/src/components/admin/connections/CablesUnreadNotice.tsx` (`CablesUnreadNotice`); `frontend/src/components/admin/connections/bulkStaging.ts` (`existingPairKeys`, `markStored`, `storedText`, `lateRefusalText`); `frontend/src/api/connections.ts` (`answersEachItem`, `useReadDeviceConnections`); `frontend/src/hooks/useOneSend.ts` (`useOneSend`) \
+  Pinned by: `frontend/src/test/pages/ConnectionsPage.lostCreate.test.tsx` (`%s: says that it may have been created, reads again, and shows what is stored before a second press`, `%s: shows why, keeps the form, and may be sent again at once`, `a read after a lost answer that fails holds the button, says so, and Retry reads again`, `a double click before the page has drawn the first sends once`, `a late success, its dialog %s, is told in a toast and changes no dialog`, `another tab's send of the same batch, between the lost send and the read, shows as stored`, `a line that was a duplicate before the batch is said to be stored only when there is one cable more`, `a line whose earlier duplicate was deleted meanwhile is said to be stored`, `a line refused by an earlier send and stored by the lost one is not shown as refused`, `the single form says nothing of a pair whose device was not read`, `Retry reads again also after an answer of another shape`); `tests/e2e/test_connections_bulk_playwright.py` (`test_a_batch_whose_answer_is_lost_is_read_again_before_a_second_press`)
 
 **Out of scope.** Inventory's device and port pages.
 

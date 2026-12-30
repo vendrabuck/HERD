@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   applyBulkResult,
   buildBulkItems,
-  cablesPerPair,
+  existingPairKeys,
   lateRefusalText,
   pairKey,
   type StagedLine,
@@ -27,9 +27,9 @@ function line(id: string, sourceName: string, targetName: string): StagedLine {
   };
 }
 
-describe("cablesPerPair", () => {
+describe("existingPairKeys", () => {
   it("keys a connection stored A to B in the staged (A port, B port) order", () => {
-    const keys = cablesPerPair(
+    const keys = existingPairKeys(
       [connectionFixture("c1", DEVICE_A, "eth1", DEVICE_B, "0/0/1")],
       DEVICE_A,
       DEVICE_B,
@@ -40,7 +40,7 @@ describe("cablesPerPair", () => {
   });
 
   it("normalizes a connection stored B to A back onto the staged orientation", () => {
-    const keys = cablesPerPair(
+    const keys = existingPairKeys(
       [connectionFixture("c1", DEVICE_B, "0/0/1", DEVICE_A, "eth1")],
       DEVICE_A,
       DEVICE_B,
@@ -49,7 +49,7 @@ describe("cablesPerPair", () => {
   });
 
   it("ignores connections that do not join the two selected devices", () => {
-    const keys = cablesPerPair(
+    const keys = existingPairKeys(
       [connectionFixture("c1", DEVICE_A, "eth1", "device-other", "x1")],
       DEVICE_A,
       DEVICE_B,
@@ -60,7 +60,7 @@ describe("cablesPerPair", () => {
   it("records BOTH orientations of a loopback row when one device is on both sides", () => {
     // Independent checks, not else-if: with A === B a single row is a
     // duplicate candidate whichever way the admin stages it.
-    const keys = cablesPerPair(
+    const keys = existingPairKeys(
       [connectionFixture("c1", DEVICE_A, "eth1", DEVICE_A, "eth2")],
       DEVICE_A,
       DEVICE_A,

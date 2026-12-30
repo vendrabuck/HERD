@@ -37,51 +37,61 @@ export function pairKey(portA: string, portB: string): string {
 }
 
 /**
- * How many connections join each pair of ports of the two selected devices, by
+ * The pairs of ports of the two selected devices that some connection joins, as
  * `pairKey` in (A-side port, B-side port) order.
  */
-export function cablesPerPair(
-  connections: Connection[],
+export function existingPairKeys(
+  connections: readonly Connection[],
   deviceAId: string,
   deviceBId: string,
-): Map<string, number> {
-  const counts = new Map<string, number>();
-  const add = (key: string) => counts.set(key, (counts.get(key) ?? 0) + 1);
+): Set<string> {
+  const keys = new Set<string>();
   for (const conn of connections) {
     // Independent checks, not else-if: when the SAME device is picked on both
     // sides (a loopback cable patching two ports on one box), a single row is
     // a duplicate candidate in both orientations.
     if (conn.device_a_id === deviceAId && conn.device_b_id === deviceBId) {
-      add(pairKey(conn.port_a, conn.port_b));
+      keys.add(pairKey(conn.port_a, conn.port_b));
     }
     if (conn.device_a_id === deviceBId && conn.device_b_id === deviceAId) {
-      add(pairKey(conn.port_b, conn.port_a));
+      keys.add(pairKey(conn.port_b, conn.port_a));
     }
   }
-  return counts;
+  return keys;
 }
 
 /**
  * The staged lines after a batch with no usable answer, once the connections were read
- * again: a line whose pair has more cables than before the batch was sent is `stored`,
- * whoever stored it, and a line whose pair has any is a duplicate. `storedText` says how
- * many of them that is.
+ * again (`now`): a line is `stored` when its ports are joined by a connection that was
+ * not among those known when the batch was sent (`before`), whoever made it, also when an
+ * earlier one between them was deleted meanwhile. A line whose ports any connection joins
+ * is a duplicate. The reason of an earlier refusal goes: it is not about this batch.
  */
 export function markStored(
   lines: StagedLine[],
-  before: ReadonlyMap<string, number>,
-  now: ReadonlyMap<string, number>,
+  before: readonly Connection[],
+  now: readonly Connection[],
+  deviceAId: string,
+  deviceBId: string,
 ): StagedLine[] {
+  const known = new Set(before.map((conn) => conn.id));
+  const joined = existingPairKeys(now, deviceAId, deviceBId);
+  const added = existingPairKeys(now.filter((conn) => !known.has(conn.id)), deviceAId, deviceBId);
   return lines.map((line) => {
     const key = pairKey(line.sourcePortName, line.targetPortName);
-    const cables = now.get(key) ?? 0;
-    return { ...line, duplicate: cables > 0, stored: cables > (before.get(key) ?? 0) };
+    return { ...line, duplicate: joined.has(key), stored: added.has(key), error: null };
   });
 }
 
+/** How many of the lines sent `markStored` found stored. */
 export function storedText(lines: StagedLine[]): string {
   const stored = lines.filter((line) => line.stored).length;
-  if (stored === 0) return "The connections were read again: none of the staged connections was there.";
+  if (stored === 0) {
+    return (
+      "The connections were read again: none of the staged connections was stored yet. " +
+      "The batch may still be running, so wait a moment before you create them again."
+    );
+  }
   return (
     `The connections were read again: ${stored} of ${lines.length} staged ` +
     `${lines.length === 1 ? "connection is" : "connections are"} stored. ` +

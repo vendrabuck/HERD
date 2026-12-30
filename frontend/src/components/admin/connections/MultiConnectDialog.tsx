@@ -12,7 +12,7 @@ import { PortPicker } from "@/components/topology-editor/wiring/PortPicker";
 import { usePortPicker } from "@/components/topology-editor/wiring/usePortPicker";
 import { CablesUnreadNotice } from "./CablesUnreadNotice";
 import { DeviceSearchPicker, type PickedDevice } from "./DeviceSearchPicker";
-import { cablesPerPair, pairKey, type StagedLine } from "./bulkStaging";
+import { existingPairKeys, pairKey, type StagedLine } from "./bulkStaging";
 import { useBatchCreate } from "./useBatchCreate";
 import { genId } from "@/lib/id";
 import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
@@ -38,9 +38,9 @@ export interface MultiConnectDialogProps {
   onCancel: () => void;
 }
 
-// A stable reference: a fresh Map per render would give the memo below a new value
+// A stable reference: a fresh Set per render would give the memo below a new value
 // on every render.
-const NO_CABLES: ReadonlyMap<string, number> = new Map<string, number>();
+const NO_PAIRS: ReadonlySet<string> = new Set<string>();
 
 // Plain pixel colors, no layer vocabulary: a registered cable carries a
 // connection_type string, not an OSI layer.
@@ -87,8 +87,8 @@ export function MultiConnectDialog({
   const [notes, setNotes] = useState("");
 
   const existing = useMemo(() => {
-    if (!deviceA || !deviceB) return NO_CABLES;
-    return cablesPerPair(source.connections, deviceA.id, deviceB.id);
+    if (!deviceA || !deviceB) return NO_PAIRS;
+    return existingPairKeys(source.connections, deviceA.id, deviceB.id);
   }, [source.connections, deviceA, deviceB]);
 
   const buildLine = useCallback(
@@ -128,7 +128,8 @@ export function MultiConnectDialog({
       say(`Batches are capped at ${BULK_CONNECTION_LIMIT} connections; remove some lines`);
       return;
     }
-    send({ deviceAId: deviceA.id, deviceBId: deviceB.id, lines, before: existing, connectionType, notes });
+    const before = source.connections;
+    send({ deviceAId: deviceA.id, deviceBId: deviceB.id, lines, before, connectionType, notes });
   };
 
   const handleDeviceChange = useCallback(

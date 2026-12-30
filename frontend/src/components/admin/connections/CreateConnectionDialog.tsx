@@ -12,7 +12,7 @@ import { createAnswerLostText, createConnectionErrorText } from "@/lib/connectio
 import { loadState, noEntries } from "@/lib/loadState";
 import { REFUSES_WITH_4XX_OR_503, toastWriteFailure } from "@/lib/removalOutcome";
 import type { Connection, ConnectionCreate } from "@/types/connection.types";
-import { cablesPerPair, pairKey } from "./bulkStaging";
+import { existingPairKeys, pairKey } from "./bulkStaging";
 import { CablesUnreadNotice } from "./CablesUnreadNotice";
 import { useCablesReadAgain } from "./useCablesReadAgain";
 
@@ -21,8 +21,9 @@ export function CreateConnectionDialog({ onClose }: { onClose: () => void }) {
   const createConnection = useCreateConnection();
   const oneSend = useOneSend();
   const check = useCablesReadAgain(useReadDeviceConnections());
-  // Device A's cables as read after a create with no usable answer (issue #2574).
-  const [cablesAfterLoss, setCablesAfterLoss] = useState<Connection[] | null>(null);
+  // A device's cables as read after a create with no usable answer (issue #2574). They say
+  // nothing of another device chosen since.
+  const [cablesAfterLoss, setCablesAfterLoss] = useState<{ deviceId: string; cables: Connection[] } | null>(null);
 
   const [deviceASearch, setDeviceASearch] = useState("");
   const [deviceAId, setDeviceAId] = useState("");
@@ -47,7 +48,10 @@ export function CreateConnectionDialog({ onClose }: { onClose: () => void }) {
   const portsA = portsStateA === "loaded" ? (portsAQuery.data ?? []) : [];
   const portsB = portsStateB === "loaded" ? (portsBQuery.data ?? []) : [];
 
-  const storedNow = cablesPerPair(cablesAfterLoss ?? [], deviceAId, deviceBId).has(pairKey(portA, portB));
+  const readAgain =
+    cablesAfterLoss?.deviceId === deviceAId && portA && portB ? cablesAfterLoss.cables : null;
+  const storedNow =
+    readAgain !== null && existingPairKeys(readAgain, deviceAId, deviceBId).has(pairKey(portA, portB));
 
   const handleCreate = () => {
     if (!deviceAId) {
@@ -88,7 +92,7 @@ export function CreateConnectionDialog({ onClose }: { onClose: () => void }) {
       } catch (err: unknown) {
         toastWriteFailure(err, createAnswerLostText(1), createConnectionErrorText);
         if (REFUSES_WITH_4XX_OR_503(err) && isShown()) {
-          void check.readAgain(deviceAId, setCablesAfterLoss);
+          void check.readAgain(deviceAId, (cables) => setCablesAfterLoss({ deviceId: deviceAId, cables }));
         }
       }
     });
@@ -269,11 +273,11 @@ export function CreateConnectionDialog({ onClose }: { onClose: () => void }) {
         </div>
 
         <CablesUnreadNotice check={check} count={1} />
-        {cablesAfterLoss && (
+        {readAgain && (
           <p role="status" className="text-xs text-amber-700">
             {storedNow
               ? "The connections were read again: a connection between these two ports is stored. Create adds a second one."
-              : "The connections were read again: no connection between these two ports was there."}
+              : "The connections were read again: no connection between these two ports was there yet. The create may still be running, so wait a moment before you create it again."}
           </p>
         )}
 

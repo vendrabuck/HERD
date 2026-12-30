@@ -118,8 +118,8 @@ const isCable = (cable: unknown) =>
 
 /**
  * Reads a device's connections now, for the form that sent a create with no usable
- * answer (issue #2574). The create's hook has invalidated the list by then, so an
- * answer from before the create is stale and never stands in for this one. Fails past
+ * answer (issue #2574). An answer already in the cache never stands in for this one, so
+ * Retry reads again after one of another shape too. Fails past
  * its limit, and on an answer that holds anything but connections.
  */
 export function useReadDeviceConnections() {
@@ -128,7 +128,7 @@ export function useReadDeviceConnections() {
     (deviceId: string): Promise<Connection[]> =>
       withClientTimeout(CABLES_READ_AGAIN_LIMIT_MS, async () => {
         const cables = await forTheAccountSignedIn(() =>
-          queryClient.fetchQuery(deviceConnections(deviceId)),
+          queryClient.fetchQuery({ ...deviceConnections(deviceId), staleTime: 0 }),
         );
         return usableAnswer(cables, (answer) => isListOf(answer, isCable));
       }),

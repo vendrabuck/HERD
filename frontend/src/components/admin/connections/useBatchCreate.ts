@@ -10,7 +10,6 @@ import type { BulkConnectionResult, Connection, ConnectionCreate } from "@/types
 import {
   applyBulkResult,
   buildBulkItems,
-  cablesPerPair,
   lateRefusalText,
   markStored,
   storedText,
@@ -23,8 +22,8 @@ export interface Batch {
   deviceAId: string;
   deviceBId: string;
   lines: StagedLine[];
-  /** The connections of each pair of ports as they were known when it was sent. */
-  before: ReadonlyMap<string, number>;
+  /** The connections of Device A as they were known when it was sent. */
+  before: readonly Connection[];
   connectionType: string;
   notes: string;
 }
@@ -61,9 +60,9 @@ export function useBatchCreate({
   const readWhatWasStored = ({ deviceAId, deviceBId, lines, before }: Batch) => {
     setLostCount(lines.length);
     void check.readAgain(deviceAId, (cables) => {
-      const now = cablesPerPair(cables, deviceAId, deviceBId);
-      setLines((staged) => markStored(staged, before, now));
-      saySummary(storedText(markStored(lines, before, now)));
+      const mark = (staged: StagedLine[]) => markStored(staged, before, cables, deviceAId, deviceBId);
+      setLines(mark);
+      saySummary(storedText(mark(lines)));
       setReviewOpen(true);
     });
   };

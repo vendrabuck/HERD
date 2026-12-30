@@ -106,7 +106,7 @@ const dialog = () => screen.queryByRole("dialog");
 const settled = () => act(async () => { for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0)); });
 
 async function openPage(name: FormName) {
-  const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+  const client = createQueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 } } });
   render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
@@ -200,12 +200,12 @@ describe.each(FORM_NAMES)("the %s form", (name) => {
     if (name === "batch") {
       const says = stored
         ? "2 of 2 staged connections are stored. Remove a stored line, or confirming creates it a second time."
-        : "none of the staged connections was there.";
+        : "none of the staged connections was stored yet.";
       expect(screen.getByTestId("submit-summary")).toHaveTextContent(`The connections were read again: ${says}`);
       expect(screen.queryAllByText("stored now")).toHaveLength(stored ? 2 : 0);
     } else {
       expect(screen.queryAllByText(/a connection between these two ports is stored/)).toHaveLength(stored ? 1 : 0);
-      expect(screen.queryAllByText(/no connection between these two ports was there/)).toHaveLength(stored ? 0 : 1);
+      expect(screen.queryAllByText(/no connection between these two ports was there yet/)).toHaveLength(stored ? 0 : 1);
     }
   });
 
@@ -271,6 +271,28 @@ describe.each(FORM_NAMES)("the %s form", (name) => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("Retry reads again also after an answer of another shape", async () => {
+    answer = (keep) => {
+      keep();
+      return HttpResponse.error();
+    };
+    await openPage(name);
+    let unusable = true;
+    server.use(
+      http.get("/api/cabling/connections", ({ request }) =>
+        unusable && new URL(request.url).searchParams.get("device_id") === SOURCE_DEVICE
+          ? HttpResponse.json({ items: [{ id: "c1" }], total: 1, skip: 0, limit: 500 })
+          : undefined,
+      ),
+    );
+    fireEvent.click(form.button());
+    await screen.findByText(form.unread);
+    unusable = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry loading the stored connections" }));
+    await waitFor(() => expect(form.button()).toBeEnabled());
+    expect(screen.getAllByText(name === "batch" ? "stored now" : /a connection between these two ports is stored/)).toHaveLength(form.count);
   });
 
   it("a double click before the page has drawn the first sends once", async () => {
@@ -352,8 +374,59 @@ it("the single form says nothing of an earlier read while a second lost create i
   expect(requests).toHaveLength(2);
 });
 
+it("the single form says nothing of a pair whose device was not read", async () => {
+  answer = () => HttpResponse.error();
+  await openPage("single");
+  fireEvent.click(FORMS.single.button());
+  const said = /no connection between these two ports was there yet/;
+  await screen.findByText(said);
+  // The other end of Device A's pair is chosen: its connections were never read.
+  fireEvent.click(screen.getAllByRole("button", { name: "Change" })[0]);
+  expect(screen.queryByText(said)).not.toBeInTheDocument();
+  fireEvent.change(screen.getByPlaceholderText("Search devices..."), { target: { value: "de" } });
+  fireEvent.click(await screen.findByRole("button", { name: NAMES[TARGET_DEVICE] }));
+  await waitFor(() => expect(screen.getByLabelText("Port A").querySelectorAll("option").length).toBeGreaterThan(1));
+  fireEvent.change(screen.getByLabelText("Port A"), { target: { value: "0/0/2" } });
+  expect(screen.queryByText(/The connections were read again/)).not.toBeInTheDocument();
+});
+
 describe("the batch form alone", () => {
   const form = FORMS.batch;
+
+  it("a line whose earlier duplicate was deleted meanwhile is said to be stored", async () => {
+    const cable = { device_a_id: SOURCE_DEVICE, port_a: "eth1", device_b_id: TARGET_DEVICE, port_b: "0/0/1", connection_type: "ethernet" };
+    cables = [{ ...cable, id: "earlier" }];
+    answer = (keep) => {
+      cables = [];
+      keep();
+      return HttpResponse.error();
+    };
+    await openPage("batch");
+    fireEvent.click(form.button());
+    await waitFor(() => expect(screen.getByTestId("submit-summary")).toHaveTextContent("2 of 2 staged connections are stored."));
+    expect(screen.getAllByText("stored now")).toHaveLength(2);
+  });
+
+  it("a line refused by an earlier send and stored by the lost one is not shown as refused", async () => {
+    answer = (_keep, items) =>
+      HttpResponse.json({
+        created: 0,
+        rejected: 2,
+        rows: items.map((_, index) => ({ index, status: "rejected", connection_id: null, error: "not in one group" })),
+      });
+    await openPage("batch");
+    fireEvent.click(form.button());
+    expect(await screen.findAllByText("not in one group")).toHaveLength(2);
+    answer = (keep) => {
+      keep();
+      return HttpResponse.error();
+    };
+    await waitFor(() => expect(form.button()).toBeEnabled());
+    fireEvent.click(form.button());
+    await waitFor(() => expect(screen.getAllByText("stored now")).toHaveLength(2));
+    expect(screen.queryByText("not in one group")).not.toBeInTheDocument();
+    expect(screen.queryByText("REJECTED")).not.toBeInTheDocument();
+  });
 
   it("a late answer that refuses a row names the row and why, and stays", async () => {
     let release!: () => void;
@@ -430,7 +503,7 @@ describe("the batch form alone", () => {
     answer = () => HttpResponse.error();
     await openPage("batch");
     fireEvent.click(form.button());
-    await waitFor(() => expect(screen.getByTestId("submit-summary")).toHaveTextContent("none of the staged connections was there."));
+    await waitFor(() => expect(screen.getByTestId("submit-summary")).toHaveTextContent("none of the staged connections was stored yet."));
     expect(screen.queryByText("stored now")).not.toBeInTheDocument();
     expect(screen.getByTestId("duplicate-notice")).toHaveTextContent("1 staged pair duplicates an existing connection");
   });
