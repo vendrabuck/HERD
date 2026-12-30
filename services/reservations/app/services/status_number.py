@@ -1,9 +1,10 @@
 """The numbers of the device status writes (issue #2533, RES-HOLD-14).
 
 Inventory may apply a write long after reservations has stopped waiting for it. It refuses
-one that comes after a write with a higher number, so a higher number has to mean a newer
-truth about who has the device. `draw` gives that: it holds the counter's row until its
-caller commits, so of two callers the one with the higher number also read the holders later.
+one that comes after a write with a higher number, so the write with the highest number has to
+know every change of who has the device. `draw` gives that: a change is committed before the
+write that follows it draws, and a writer reads the holders after it has drawn, so it sees
+every change whose own write has a lower number.
 
 No clock is compared, reservations' and inventory's own included.
 """
@@ -15,17 +16,28 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.status_write_counter import StatusWriteCounter
 
 
+async def _alone(db: AsyncSession, stmt):
+    """Run `stmt`, which locks the counter's row, as a transaction the database server ends
+    itself, right after it. Every other status write waits for that row, so a commit sent from
+    here would hold them all up when this process or its host stops before it is sent."""
+    await db.commit()
+    await db.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
+    done = await db.execute(stmt)
+    await db.commit()  # gives the connection back, and with it the mode
+    return done
+
+
 async def draw(db: AsyncSession) -> int:
-    """The next number. The caller reads who has the devices AFTER this, in the same
-    transaction, and commits before it calls inventory: every other status write waits for
-    that commit."""
+    """The next number, for good when this returns: what `db` had uncommitted is committed
+    too. The caller reads who has the devices AFTER this."""
     dialect = postgresql if db.bind.dialect.name == "postgresql" else sqlite
     stmt = dialect.insert(StatusWriteCounter).values(id=1, last_number=1)
-    drawn = await db.execute(
+    drawn = await _alone(
+        db,
         stmt.on_conflict_do_update(
             index_elements=[StatusWriteCounter.id],
             set_={"last_number": StatusWriteCounter.last_number + 1},
-        ).returning(StatusWriteCounter.last_number)
+        ).returning(StatusWriteCounter.last_number),
     )
     return drawn.scalar_one()
 
@@ -38,10 +50,10 @@ async def catch_up(db: AsyncSession, number: int) -> None:
     This answers nothing, and the caller makes the write again whether the counter moved or
     not. A number at or below the counter need not have been drawn here: other writes may have
     moved the counter past an old one of inventory's while this one was on its way."""
-    await db.execute(
+    await _alone(
+        db,
         update(StatusWriteCounter)
         .where(StatusWriteCounter.last_number < number)
         .values(last_number=number)
-        .execution_options(synchronize_session=False)
+        .execution_options(synchronize_session=False),
     )
-    await db.commit()

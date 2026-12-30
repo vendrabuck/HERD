@@ -10,8 +10,7 @@ back and judges its number as inventory does:
 
 - two writes of one device, whichever inventory applies first, for every pair of a hold and
   a release: the one that read the holders later stands;
-- the number is drawn before the holders are read, so a second writer waits for the first
-  one's read, and for nothing else of it;
+- a writer that stops anywhere, at the counter too, holds up no other;
 - while inventory answers, a booking of the device waits for nothing;
 - a release, and the sweep, another sweep, or the same reservation that comes to owe the
   device anew;
@@ -49,8 +48,9 @@ from app.services import owed_release, status_number
 from app.services import reservation_service as svc
 from app.tasks import expiration
 from herd_common.pg_live_suite import pg_live_target
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.util import await_only
 
 from tests._inventory_stand_in import Inventory, device_record
 from tests._scratch_ledger import scratch_ledger
@@ -375,15 +375,12 @@ async def test_a_release_stands_over_a_hold_that_was_sent_before_it(bench, hold,
     assert (bench.inv.status(device), await bench.owed()) == ("AVAILABLE", set())
 
 
-async def test_a_writer_waits_until_another_has_read_the_holders_and_for_nothing_else(
+async def test_a_writer_that_stops_before_it_reads_the_holders_holds_up_no_other(
     bench, monkeypatch
 ):
-    """Two releases of one device: the second gets its number once the first has read the
-    holders, so its higher number is of a later read. While the first's write is on its way
-    to inventory the second is not held up."""
+    """Its number is lower, so what it writes when it goes on changes nothing, although it reads
+    the holders last."""
     device = bench.device()
-    await bench.owe(uuid.uuid4(), device)
-    await bench.owe(uuid.uuid4(), device)
     reads = _Gate()
     real = svc._devices_a_reservation_holds
 
@@ -395,18 +392,101 @@ async def test_a_writer_waits_until_another_has_read_the_holders_and_for_nothing
     monkeypatch.setattr(svc, "_devices_a_reservation_holds", stops_once)
     first = bench.start("first", lambda: _write(bench, device))
     await asyncio.wait_for(reads.reached.wait(), LIMIT)
-    second = bench.start("second", lambda: _write(bench, device))
-    await bench.waits_on("second", second, "transactionid")
-    write = bench.hold_back("AVAILABLE")
+    assert await _done(bench.start("second", lambda: _write(bench, device))) == set()
+    assert (first.done(), bench.inv.status(device)) == (False, "AVAILABLE")
     reads.go.set()
+    with pytest.raises(svc.StatusWriteOutrun):
+        await _done(first)
+    assert bench.inv.status(device) == "AVAILABLE"
+
+
+@pytest.mark.parametrize("statement", ["draw", "catch_up"])
+async def test_a_process_that_stops_at_the_counter_holds_up_no_other(bench, statement):
+    """The earliest place a process can stop once it has locked the counter's row is where the
+    answer to that statement comes. The row is free by then, so every other write goes on."""
+    device, stopped, go_on = bench.device(), asyncio.Event(), asyncio.Event()
+    await _write(bench, device)  # the row is there
+    kind = {"draw": "INSERT", "catch_up": "UPDATE"}[statement]
+    engine = bench._engines["first"].sync_engine
+
+    def stop(conn, cursor, sql, *_):
+        if sql.startswith(kind) and "status_write_counter" in sql and not stopped.is_set():
+            stopped.set()
+            await_only(go_on.wait())
+
+    event.listen(engine, "after_cursor_execute", stop)
+    if statement == "catch_up":
+        bench.inv.newest[device] = 4000
+    first = bench.start("first", lambda: _write(bench, device))
+    await asyncio.wait_for(stopped.wait(), LIMIT)
+    other = bench.device()
+    assert await _done(bench.start("second", lambda: _write(bench, other))) == set()
+    assert (first.done(), bench.inv.status(other)) == (False, "AVAILABLE")
+    go_on.set()
+    await asyncio.wait({first}, timeout=LIMIT)
+    assert (first.exception() is None) == (statement == "draw")
+
+
+@pytest.mark.parametrize("change", ["taken", "ended", "ended-and-owed-before"])
+async def test_an_older_truth_that_lands_last_is_put_right(bench, monkeypatch, change):
+    """The lower of two numbers reads the holders last. The holder changes between the two
+    reads, in a process that stops before its own write. The release with the lower number
+    writes the new truth and is settled; then the older truth lands, with the higher number.
+    The sweep still knows of the change: the holder is there, or its release is owed, anew
+    when the settled one was of the same reservation."""
+    device = bench.device("RESERVED" if change == "taken" else "AVAILABLE")
+    earlier, other = uuid.uuid4(), uuid.uuid4()
+    if change != "taken":
+        holder = await bench.insert(ACTIVE, device)
+        earlier = holder if change == "ended-and-owed-before" else earlier
+    await bench.owe(earlier, device)
+    await bench.owe(other, device)
+    old, new = ("AVAILABLE", "RESERVED") if change == "taken" else ("RESERVED", "AVAILABLE")
+    reads = _Gate()
+    real = svc._devices_a_reservation_holds
+
+    async def stops_once(db, device_ids):
+        if not reads.reached.is_set():
+            await reads.stop()
+        return await real(db, device_ids)
+
+    async def release(rid):
+        async with bench.sessions() as s:
+            await svc.release_owed_devices(s, rid, [device], context_label="t")
+
+    monkeypatch.setattr(svc, "_devices_a_reservation_holds", stops_once)
+    lower = bench.start("first", lambda: release(earlier))
+    await asyncio.wait_for(reads.reached.wait(), LIMIT)
+    write = bench.hold_back(old)
+    higher = bench.start("second", lambda: release(other))
     await asyncio.wait_for(write.reached.wait(), LIMIT)
-    done, _ = await asyncio.wait({first, second}, timeout=LIMIT, return_when="FIRST_COMPLETED")
-    assert len(done) == 1
+    if change == "taken":
+        await bench.insert(ACTIVE, device)
+    else:
+        await bench.end_and_stop(holder, device)
+    reads.go.set()
+    await _done(lower)
+    assert bench.inv.status(device) == new
     write.go.set()
-    await asyncio.wait({first, second}, timeout=LIMIT)
-    # The first may have been overtaken; the second has the higher number, so it stands.
-    assert first.exception() is None or isinstance(first.exception(), svc.StatusWriteOutrun)
-    assert second.result() == set()
+    await _done(higher)
+    assert bench.inv.status(device) == old
+    assert await bench.owed() == (set() if change == "taken" else {(holder, device)})
+    await sweep()
+    assert (bench.inv.status(device), await bench.owed()) == (new, set())
+
+
+@pytest.mark.parametrize("statement", ["draw", "catch_up"])
+async def test_a_statement_on_the_counter_leaves_the_session_as_it_was(bench, statement):
+    """Its transaction ends with it, and so does the mode that made the database end it: the
+    session holds no connection, and what it writes next can be rolled back."""
+    async with bench.sessions() as s:
+        await status_number.draw(s)
+        if statement == "catch_up":
+            await status_number.catch_up(s, 9)
+        assert not s.in_transaction()
+        await owed_release.owe(s, uuid.uuid4(), [uuid.uuid4()])
+        await s.rollback()
+    assert await bench.owed() == set()
 
 
 async def _write(bench, device):

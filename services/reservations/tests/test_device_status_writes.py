@@ -755,8 +755,10 @@ async def test_when_both_writes_fail_the_caller_hears_of_the_one_not_taken(
     assert await _counter() == counter
 
 
-async def test_a_number_whose_reader_failed_is_drawn_again_and_nothing_is_sent(inv, monkeypatch):
-    """The number and the read of the holders are one transaction."""
+async def test_a_write_whose_read_of_the_holders_failed_sends_nothing_and_is_made_again(
+    inv, monkeypatch
+):
+    """Its number is used up, since that is committed before the read."""
     device = _add_device(inv, status="RESERVED")
     rid = await _insert(ACTIVE, device)
     real = svc._devices_a_reservation_holds
@@ -766,10 +768,10 @@ async def test_a_number_whose_reader_failed_is_drawn_again_and_nothing_is_sent(i
 
     monkeypatch.setattr(svc, "_devices_a_reservation_holds", broken)
     await _cancel(rid)
-    assert (inv.calls, await _owed(), await _counter()) == ([], [device], None)
+    assert (inv.calls, await _owed(), await _counter()) == ([], [device], 1)
     monkeypatch.setattr(svc, "_devices_a_reservation_holds", real)
     await sweep()
-    assert (inv.status(device), await _counter()) == ("AVAILABLE", 1)
+    assert (inv.status(device), await _counter()) == ("AVAILABLE", 2)
 
 
 # --- the wires go first (issue #2282) -----------------------------------------------------------

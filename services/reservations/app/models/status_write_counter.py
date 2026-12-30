@@ -1,8 +1,8 @@
 """The number of the last device status write reservations has handed out: one row
 (issue #2533, RES-HOLD-14). `app/services/status_number.py` is its one reader and writer.
 
-A row and not a database sequence: whoever draws a number holds the row until it has read
-who has the devices, and that is what makes a higher number a newer truth.
+A row and not a database sequence: `catch_up` moves it up under a condition, which `setval`
+does not have.
 """
 
 from sqlalchemy import BigInteger, Integer

@@ -3133,8 +3133,8 @@ async def write_device_statuses(db: AsyncSession, device_ids: list[uuid.UUID]) -
     ACTIVE} has now, AVAILABLE for each other one. Returns those a reservation has.
 
     A caller never says which status it wants. What it knows may be out of date by the time
-    inventory applies the write, so who has the devices is read here, together with a number
-    that is higher the later it was read (`status_number.draw`), and inventory leaves out a
+    inventory applies the write, so who has the devices is read here, after a number has been
+    drawn that is above every one before it (`status_number.draw`), and inventory leaves out a
     write that comes after one with a higher number. So once a write made after a change has
     been answered, no write made before it can undo that, however late it is applied, and no
     lock and no connection is held while inventory answers.
