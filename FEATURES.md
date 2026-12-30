@@ -527,6 +527,16 @@ one per area; all ten areas are written.
   transcripts; nothing runs against real infrastructure and nothing is
   uploaded until the admin explicitly approves. Dark by default behind
   `AI_RECIPE_AUTHORING_ENABLED`. See [docs/AI_RECIPES.md](docs/AI_RECIPES.md).
+- **Devices from a description** (Shipped): on Administration, Create with AI, an admin
+  picks an existing device template and describes or pastes up to 50 devices. The AI
+  fills in the rows, the inventory rehearses them, and the plan shows every value, with
+  a mark on each one the text did not hold and the reason for each row left out. The
+  admin refines it or types the passwords the template asks for and confirms the whole
+  plan once; each row then says created, refused and why, not known, or not tried, and
+  the rows not created can be planned again. It never changes an existing device, and a
+  typed password reaches neither the model nor the stored plan. Off by default behind
+  `AI_ADMIN_ASSISTANT_ENABLED`. See
+  [docs/design/0020-an-assistant-for-administrators.md](docs/design/0020-an-assistant-for-administrators.md).
 - **Pluggable LLM provider** (Shipped): decouple the AI features from a single
   proprietary provider. Set `AI_PROVIDER=openai_compat` and `AI_BASE_URL` to
   point HERD at any OpenAI-compatible chat-completions endpoint (vLLM, Ollama,

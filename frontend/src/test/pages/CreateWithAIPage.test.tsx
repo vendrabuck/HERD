@@ -641,7 +641,8 @@ describe("Create with AI: a lost, late, or wrong-shaped answer of each request (
   ];
   const writes = ["draft", "refine", "again", "confirm"] as const;
 
-  it.each(writes.flatMap((route) => nothing.map(([what, answer]) => [route, what, answer] as const)))(
+  const everyWrite = writes.flatMap((route) => nothing.map(([what, answer]) => [route, what, answer] as const));
+  it.each(everyWrite)(
     "%s with %s is said to be not known, never to have failed, and is not sent again",
     async (route, _what, answer) => {
       const service = fakeService(planFor(route));
@@ -736,7 +737,7 @@ describe("Create with AI: a lost, late, or wrong-shaped answer of each request (
     },
   );
 
-  it.each([
+  const afterLeaving: [Exclude<RouteName, "list" | "read">, string, Answer | undefined, string][] = [
     ["draft", "made", undefined, "The plan of 2 devices is ready. It is in the list under Create with AI."],
     ["refine", "made", undefined, "The plan of 2 devices is ready. It is in the list under Create with AI."],
     ["again", "made", undefined, "The plan of 2 devices is ready. It is in the list under Create with AI."],
@@ -744,7 +745,8 @@ describe("Create with AI: a lost, late, or wrong-shaped answer of each request (
     ["confirm", "that changed a device", () => HttpResponse.json(done({ problem: "The inventory changed devices that existed: leaf-01." })), "Create with AI: The inventory changed devices that existed: leaf-01."],
     ["confirm", "refused", CHANGED, "Create with AI: The template 'Leaf switch' was changed"],
     ["confirm", "lost", () => HttpResponse.error(), "Create with AI: No usable answer came back, so the devices may have been created. Open the plan"],
-  ] as [Exclude<RouteName, "list" | "read">, string, Answer | undefined, string][])(
+  ];
+  it.each(afterLeaving)(
     "%s %s after the person left the page is told in a toast and moves nobody",
     async (route, _end, answer, said) => {
       const service = fakeService(planFor(route));
