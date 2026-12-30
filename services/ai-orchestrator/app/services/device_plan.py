@@ -391,11 +391,17 @@ def text_form(value: Any) -> str:
 
 def occurs_in(text: str, value: str) -> bool:
     """Whether `text` holds `value` as it is written, and not as a part of a longer word,
-    number, or dotted number: `10.0.0.1` is not in `10.0.0.12`, nor 22 in `10.0.22.1`."""
+    number, or dotted number, nor of one joined by `-` or `_`: `10.0.0.1` is not in
+    `10.0.0.12`, nor 22 in `10.0.22.1` or `leaf-22`, nor `leaf-01` in `leaf-01-old`. An
+    address with colons is not in a longer one: `fe80::1` is not in `fe80::1:5`."""
     if not value:
         return False
-    before = r"(?<![A-Za-z0-9])" if value[0].isalnum() else ""
-    after = r"(?![A-Za-z0-9])" if value[-1].isalnum() else ""
+    before = r"(?<![A-Za-z0-9])(?<![A-Za-z0-9][-_])" if value[0].isalnum() else ""
+    after = r"(?![A-Za-z0-9])(?![-_][A-Za-z0-9])" if value[-1].isalnum() else ""
+    if value[0] == ":":
+        before = r"(?<![0-9A-Fa-f:])"
+    if ":" in value:
+        after += r"(?!:[0-9A-Fa-f:])"
     if value[0].isdigit():
         before += r"(?<![0-9]\.)"
     if value[-1].isdigit():

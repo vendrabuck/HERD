@@ -3318,7 +3318,8 @@ page yet.
   Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`read_answer`); `services/ai-orchestrator/app/services/ai_client.py` (`draft_devices`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_an_answer_that_is_no_list_of_devices_makes_no_plan`, `test_fifty_devices_fit_and_a_reply_cut_at_the_token_limit_is_never_a_shorter_plan`, `test_a_reply_that_is_not_one_whole_list_is_never_a_shorter_plan`, `test_only_a_reply_that_ended_by_itself_is_a_whole_list`, `test_an_odd_row_is_shown_whole_with_inventorys_judgment`, `test_no_text_the_model_wrote_or_read_can_cause_a_write`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_long_explanation_is_cut_and_a_value_of_the_wrong_kind_is_kept`)
 - **AI-PLAN-7.** Each row marks a name or value that does not occur in the person's own text
-  as it is written, one with a space at an end, and one with characters that do not show; it
+  as it is written, and not as a part of a longer word, number, or address (22 is not in
+  `leaf-22`, `leaf-01` not in `leaf-01-old`), one with a space at an end, and one with characters that do not show; it
   names the fields the template fills, the required ones with no value, and the password
   fields that wait for the person. A refinement keeps the mark of a value the earlier plan
   had, since that text is gone, and looks for a new value in the remark. \
