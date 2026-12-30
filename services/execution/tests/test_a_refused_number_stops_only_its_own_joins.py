@@ -20,7 +20,12 @@ from app.config import settings
 from app.database import Base
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
-from app.services import l2_join_numbers, nats_consumer, vlan_service
+from app.services import (
+    l2_join_numbers,
+    l2_membership_service,
+    nats_consumer,
+    vlan_service,
+)
 from app.services.l2_join_numbers import (
     SAVE_ALLOCATION_REFUSED_ACTION,
     is_as_read,
@@ -318,6 +323,70 @@ async def test_a_save_without_the_port_is_applied_again_when_a_tick_joins_it_mea
     assert await stage.event(delivery=3) == "ack"
     assert await stage.live_rows() == {} and await numbers_kept(stage) == set()
     assert stage.membership_calls[-1][:3] == ("remove_from_vlan", *port)
+
+
+@pytest.mark.parametrize("tick", ["joined", "is_joining", "failed"])
+async def test_a_save_without_the_port_removes_it_when_a_tick_moved_its_join_to_a_new_number(
+    stage, tick
+):
+    """The row the save read names a RELEASED allocation. A tick that read the fork before
+    that save joins the port on a new one before the save comes to the row."""
+    port = (stage.s1, P1)
+    va = await released_allocation(stage, stage.s1)
+    row = await stage.failed_row(stage.a, *port, "ACTIVE", va, last_error=REASON)
+    real, ran = l2_membership_service.park_stale_l2_build_unless_number_held, []
+
+    async def _joined_before_the_park(*args, **kwargs):
+        if not ran:
+            ran.append(True)
+            stage.refuse = {(stage.s1, "add_to_vlan")} if tick == "failed" else set()
+            await stage.tick(port)
+            stage.refuse = set()
+            if tick == "is_joining":
+                claimed = datetime.now(timezone.utc) + timedelta(minutes=5)
+                started = {"last_error": JOIN_STARTED, "claimed_until": claimed}
+                async with stage.sessions() as s:
+                    held = update(L2PortAssignment).where(L2PortAssignment.id == row)
+                    await s.execute(held.values(status="FAILED", **started))
+                    await s.commit()
+        return await real(*args, **kwargs)
+
+    with patch.object(
+        l2_membership_service, "park_stale_l2_build_unless_number_held", _joined_before_the_park
+    ):
+        answer = await stage.event()
+    assert ran and answer == ("ack" if tick == "failed" else "nak")
+    if tick == "is_joining":
+        async with stage.sessions() as s:
+            held = update(L2PortAssignment).where(L2PortAssignment.id == row)
+            await s.execute(held.values(claimed_until=None))
+            await s.commit()
+    if tick == "failed":  # the row owes the removal from the new number
+        await stage.tick()
+    else:
+        assert await stage.event(delivery=2) == "ack"
+    assert await stage.stamped() == stage.version
+    assert await stage.live_rows() == {} and await numbers_kept(stage) == set()
+    assert stage.membership_calls[-1][:3] == ("remove_from_vlan", *port)
+
+
+async def test_a_save_without_the_port_removes_one_a_tick_joined_on_the_number_it_read(stage):
+    """The removal names the number the port is in, so the save need not be applied again."""
+    port = (stage.s1, P1)
+    va = await stage.allocation(stage.a, OLD_NUMBER, stage.s1)
+    await stage.failed_row(stage.a, *port, "ACTIVE", va)
+    real = l2_membership_service.park_stale_l2_build_unless_number_held
+
+    async def _joined_before_the_park(*args, **kwargs):
+        await stage.tick(port)
+        return await real(*args, **kwargs)
+
+    with patch.object(
+        l2_membership_service, "park_stale_l2_build_unless_number_held", _joined_before_the_park
+    ):
+        assert await stage.event() == "ack"
+    assert [c[0] for c in stage.membership_calls] == ["add_to_vlan", "remove_from_vlan"]
+    assert await stage.live_rows() == {} and await numbers_kept(stage) == set()
 
 
 async def test_at_the_attempts_cap_no_tick_drives_it_and_a_save_does(stage, monkeypatch):

@@ -2224,8 +2224,10 @@ async def park_stale_l2_build_unless_number_held(
 
     Otherwise the row goes to `park_stale_l2_build` (in the same transaction, which still
     holds the lock), which leaves a row under another pass's live claim as it is and answers
-    None. A None makes `RemovalParks.park` decline the key, so the apply drives and writes
-    nothing for it.
+    None. A row that is ACTIVE on another allocation now was joined by a retry that read an
+    older fork: the reconcile's removal names the number it read, so nothing is removed, the
+    port joins `hold.opposed`, and the save is applied again. A None makes `RemovalParks.park`
+    decline the key, so the apply drives and writes nothing for it.
     """
     locked = (
         await db.execute(
@@ -2243,7 +2245,18 @@ async def park_stale_l2_build_unless_number_held(
         # transaction so the row lock is not held through the switch walk.
         await db.commit()
         return None
-    return await park_stale_l2_build(db, assignment_id, reason, hold=hold)
+    parked = await park_stale_l2_build(db, assignment_id, reason, hold=hold)
+    if (
+        parked is not None
+        and parked.status == "ACTIVE"
+        and parked.vlan_assignment_id != read_row.vlan_assignment_id
+    ):
+        if hold is not None:
+            hold.opposed.add(
+                (str(parked.switch_device_id), parked.port, str(parked.vlan_assignment_id))
+            )
+        return None
+    return parked
 
 
 async def active_memberships_for_reservation(
