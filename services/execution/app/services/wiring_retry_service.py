@@ -90,9 +90,10 @@ upstream read that fails inside one reservation's layer apply (a TransientUpstre
 from the switch or template read, for L2 the fabric lookup, for L3 the route apply)
 leaves ONLY that reservation's rows of that layer unchanged for the tick, with no
 attempt counted (the outage posture of WIRE-RETRY-13), and every other reservation's
-rows in the same layer and tick are driven as if that reservation were absent. Each of
+rows in the same layer and tick are driven as if that reservation were absent. A fabric
+lookup that fails leaves only the reservation's joins unchanged: a removal needs none. Each of
 the three `_reattempt_*` functions therefore catches TransientUpstreamError around each
-reservation's apply call (and, for L2, around its allocation re-resolution), logs one
+reservation's apply call (and, for L2, around the lookups for its joins), logs one
 line with the fixed action `wiring_retry_reservation_upstream_failed` (reservation id,
 layer, exception class name only, never upstream text), and moves to the next
 reservation; the tick reports the rows left unchanged as `skipped_upstream`. One more
@@ -775,7 +776,7 @@ async def _number_joins_anew(
     intents: dict[str, list[dict]],
     ctx: UpstreamReader,
     get_db_session,
-    upstream_failed: dict[str, str] | None,
+    unanswered: dict[str, TransientUpstreamError],
 ) -> dict[uuid.UUID, l2_join_numbers.JoinNumbers]:
     """The numbers of the pending joins whose allocation is resolved again
     (`_needs_a_number`), by row id; a join that is driven on the allocation its row names is
@@ -784,8 +785,8 @@ async def _number_joins_anew(
     The question is asked with one resolver for the pass, so a switch is looked up once for
     all the joins on it. A number is assigned with lookups of its own (`_number_joins`).
 
-    A lookup with no answer stops its reservation alone, which `upstream_failed` then names
-    with the exception's class (issue #1204); with None, on the manual channel, it is raised.
+    A lookup with no answer stops the joins of its reservation alone (issue #1204), which
+    `unanswered` then holds with the exception. A removal needs no answer.
     """
     resolver = FabricResolver()
     by_row: dict[uuid.UUID, l2_join_numbers.JoinNumbers] = {}
@@ -797,9 +798,7 @@ async def _number_joins_anew(
             targets = {(str(row.switch_device_id), row.port) for row in unserved}
             numbers = await _number_joins(res_str, targets, intents[res_str], ctx, get_db_session)
         except TransientUpstreamError as exc:
-            if upstream_failed is None:
-                raise
-            upstream_failed[res_str] = type(exc).__name__
+            unanswered[res_str] = exc
             continue
         by_row.update(dict.fromkeys((row.id for row in unserved), numbers))
     return by_row
@@ -903,8 +902,10 @@ async def _apply_l2_reservation(
     ctx: UpstreamReader,
     get_db_session,
     claims: WiringRowClaims,
+    unanswered: TransientUpstreamError | None,
 ) -> Exception | None:
-    """Apply one reservation's L2 retry ops; the Exception that ended it, or None.
+    """Apply one reservation's L2 retry ops; the Exception that ended it, or `unanswered`,
+    the failed lookup that left its joins out of `sets`, or None.
 
     Any Exception is returned, never raised, so the caller decides what it stops (issue
     #2232); a cancellation propagates. The allocations of an ended reservation are checked
@@ -922,7 +923,7 @@ async def _apply_l2_reservation(
     except Exception as exc:  # noqa: BLE001 - one reservation's, for the caller to judge
         error = exc
     release_error = await _release_orphans_if_ended(res_str, ctx, get_db_session)
-    return error or release_error
+    return error or release_error or unanswered
 
 
 async def _release_orphans_if_ended(
@@ -1080,11 +1081,12 @@ async def _reattempt_l2_rows(
 
     Per-reservation upstream isolation (issue #1204), the _reattempt_rows shape: with
     `upstream_skips` set (the tick), a TransientUpstreamError from one reservation's
-    allocation re-resolution (the fail-closed fabric lookup) or from its apply (a switch
-    or template read) stops only that reservation. A re-resolution failure skips the
-    reservation's apply altogether, so none of its rows is written or driven this tick;
-    the other reservations are applied. With
-    `upstream_skips` None (the manual channel) the error propagates (503).
+    fabric lookups (whether its joins' allocations reach their switches, and the
+    re-resolution; fail-closed) or from its apply (a switch or template read) stops only
+    that reservation. A lookup that fails stops the reservation's joins, none of which is
+    written or driven this tick; its removals need no lookup and are driven, and the other
+    reservations are applied. With `upstream_skips` None (the manual channel) the error
+    propagates (503), after the removals.
 
     The reservation-wide allocation check (issue #1497, WIRE-VLAN-4,
     nats_consumer._release_reservation_orphaned_allocations) runs after each
@@ -1230,13 +1232,9 @@ async def _reattempt_l2_rows(
         res_str: [row for row in res_rows if row.id not in blocked_build_ids]
         for res_str, res_rows in build_rows_by_res.items()
     }
+    unanswered: dict[str, TransientUpstreamError] = {}
     numbers_by_row = await _number_joins_anew(
-        joins,
-        allocations,
-        intents,
-        ctx,
-        get_db_session,
-        upstream_failed if upstream_skips is not None else None,
+        joins, allocations, intents, ctx, get_db_session, unanswered
     )
     # Fold the freshly-resolved VLAN numbers into the read-back map so a healed
     # row's outcome reports its real VLAN, not None.
@@ -1250,13 +1248,13 @@ async def _reattempt_l2_rows(
     # op, not per (switch, port), since one port may hold live rows on two allocations
     # (an owed removal beside a join, issue #2132), and an add whose allocation is
     # re-resolved names an allocation its row does not hold yet.
-    by_res: dict[str, dict[str, list[dict]]] = {}
+    by_res: dict[str, dict[str, list[dict]]] = {
+        res_str: {"removes": [], "adds": []} for res_str in unanswered
+    }
     for row in rows:
         if row.id in superseded_ids or row.id in blocked_build_ids or row.id in claims.lost:
             continue
         res_str = str(row.reservation_id)
-        if res_str in upstream_failed:
-            continue
         if row.intended == "RELEASED":
             entry = {
                 "switch_device_id": str(row.switch_device_id),
@@ -1268,12 +1266,16 @@ async def _reattempt_l2_rows(
             by_res.setdefault(res_str, {"removes": [], "adds": []})["removes"].append(entry)
             continue
 
+        if res_str in unanswered:
+            continue
         join = await _join_op(row, numbers_by_row.get(row.id), allocations, claims, get_db_session)
         if join is not None:
             by_res.setdefault(res_str, {"removes": [], "adds": []})["adds"].append(join)
 
     for res_str, sets in by_res.items():
-        apply_error = await _apply_l2_reservation(res_str, sets, ctx, get_db_session, claims)
+        apply_error = await _apply_l2_reservation(
+            res_str, sets, ctx, get_db_session, claims, unanswered.get(res_str)
+        )
         if apply_error is None:
             continue
         if upstream_skips is None:

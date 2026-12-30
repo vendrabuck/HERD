@@ -7,22 +7,26 @@ test_a_retry_asks_whether_its_join_is_reached_live_pg.py. The states and the cab
 - Reached: the port is joined on the row's own allocation, with the same driver calls as ever.
 - Not reached: the row goes to the allocation the reservation is assigned there, with its
   attempts and its reason, and a row in its place owes the removal from the number it left.
-- No answer from cabling, or one of another shape: nothing is driven and nothing is written.
+- No answer from cabling, or one of another shape: no join is driven and nothing is written on
+  its row. A removal needs no answer.
 """
 
 import asyncio
 import functools
 import uuid
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import pytest
 from app.config import settings
 from app.database import Base
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
-from app.services import vlan_service, wiring_retry_service
+from app.services import nats_consumer, vlan_service, wiring_retry_service
 from app.services.l2_join_numbers import move_pending_join
 from app.services.l2_membership_service import JOIN_STARTED
+from app.services.ledger_live_key import LiveRowWriteRefused
+from app.services.wiring.upstream import TransientUpstreamError
 from app.services.wiring_claim import WiringRowClaims
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -276,6 +280,42 @@ async def _another_reservation_s_removal(stage) -> uuid.UUID:
     )
 
 
+async def test_a_lookup_with_no_answer_leaves_the_next_reservation_s_join_asked(stage):
+    """Two reservations have a pending join on one switch, each on an allocation that does not
+    reach it. The first one's lookup has no answer and its row is left as it is; the second one
+    asks again, is answered, and its join moves."""
+    row_id = await stage.before(CUT, created_at=LONG_AGO)
+    before = await stage.facts(row_id)
+    b, port = reservation_preferring(NEW), "0/0/6"
+    async with Sessions() as s:
+        va = VlanAssignment(
+            reservation_id=uuid.UUID(b),
+            fabric_id=uuid.uuid4(),
+            vlan_id=OLD + 20,
+            switch_device_ids=[stage.s2],
+            status="ACTIVE",
+        )
+        s.add(va)
+        await s.commit()
+    second = await stage.seed_row(
+        port, status="FAILED", reservation_id=uuid.UUID(b), vlan_assignment_id=va.id
+    )
+    stage.wanted = (*stage.wanted, port)
+    answers = stage.fabric_id
+
+    async def _the_first_is_lost(switch_id):
+        stage.cabling = LOST_ANSWERS["no_answer"] if not stage.asked else None
+        return await answers(switch_id)
+
+    stage.fabric_id = _the_first_is_lost
+    with stage.switches():
+        await stage.retry()
+    joins = [call[1:] for call in stage.driven if call[1] == "add_to_vlan"]
+    assert joins == [("add_to_vlan", port, NEW)]
+    assert await stage.facts(row_id) == before
+    assert (await stage.row(second))[0] == "ACTIVE"
+
+
 async def test_an_anchor_with_no_answer_is_no_answer(stage):
     """S1 is answered for and S2, which the allocation lists, is not."""
     row_id = await stage.before(CUT)
@@ -290,6 +330,73 @@ async def test_an_anchor_with_no_answer_is_no_answer(stage):
     with stage.switches():
         driven, stats = await stage.drive("tick")
     assert driven == [] and stats["skipped_upstream"] == 1
+    assert await stage.facts(row_id) == before
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+@pytest.mark.parametrize("state", ["reached_by_the_stored_fabric", CUT, "none"])
+async def test_a_removal_is_driven_while_a_join_has_no_answer(stage, state, channel):
+    """One reservation has a pending join, a removal owed on the join's switch, and one owed on
+    an allocation nothing else names. Both removals are driven and that allocation is released;
+    the join's row is left as it is, and the manual retry says that a read failed."""
+    row_id = await stage.before(state)
+    before = await stage.facts(row_id)
+    alone = await stage.allocation(OLD + 5, apart=True)
+    owed = [await stage.owes(P3), await stage.owes("0/0/9", alone)]
+    stage.cabling = LOST_ANSWERS["no_answer"]
+    with stage.switches():
+        if channel == "tick":
+            _driven, stats = await stage.drive("tick")
+            assert (stats["released"], stats["skipped_upstream"]) == (2, 1)
+        else:
+            with pytest.raises(TransientUpstreamError):
+                await stage.by_hand()
+        assert [(await stage.row(r))[0] for r in owed] == ["RELEASED", "RELEASED"]
+        assert await stage.facts(row_id) == before
+        assert "add_to_vlan" not in {call[1] for call in stage.driven}
+        async with Sessions() as s:
+            assert (await s.get(VlanAssignment, alone)).status == "RELEASED"
+        await stage.finish()
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+@pytest.mark.parametrize("state", [CUT, "none"])
+async def test_the_port_s_own_removal_is_driven_while_its_join_has_no_answer(stage, state, channel):
+    """The port of the join owes a removal on the allocation it is assigned. It is out of that
+    number after the first pass, the join waits for as long as cabling does not answer, and then
+    the port is joined, on one row."""
+    row_id = await stage.before(state)
+    before = await stage.facts(row_id)
+    await stage.beside("RELEASED", attempts=1, last_error="boom")
+    stage.members.add((stage.s1, P1, NEW))
+    stage.cabling = LOST_ANSWERS["no_answer"]
+    with stage.switches():
+        for _ in range(3):
+            if channel == "tick":
+                await stage.retry()
+            else:
+                with pytest.raises(TransientUpstreamError):
+                    await stage.by_hand()
+            assert await stage.numbers_of() == set() and await stage.facts(row_id) == before
+        port_calls = [call[1:] for call in stage.driven if call[2]]
+        assert port_calls == [("remove_from_vlan", P1, NEW)]
+        await stage.finish()
+    assert await stage.numbers_of() == {NEW}
+
+
+async def test_what_the_removals_raise_is_answered_before_the_lookup_with_no_answer(stage):
+    """By hand: the join has no answer, and the apply of the removal raises something else."""
+    row_id = await stage.before(CUT)
+    before = await stage.facts(row_id)
+    await stage.owes(P3)
+    stage.cabling = LOST_ANSWERS["no_answer"]
+
+    async def _raises(*_args, **_kwargs):
+        raise LiveRowWriteRefused("every round lost")
+
+    with patch.object(nats_consumer, "_apply_l2_memberships", new=_raises), stage.switches():
+        with pytest.raises(LiveRowWriteRefused):
+            await stage.by_hand()
     assert await stage.facts(row_id) == before
 
 
