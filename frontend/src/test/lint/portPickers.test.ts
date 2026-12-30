@@ -16,17 +16,28 @@ import { GONE_REFUSAL, STATUS_WORDS } from "@/components/topology-editor/wiring/
  *   the file picks ports, and then it must call one of the picker's judgments,
  *   `usePortPicker(`, `portVisuals(`, or `pairRefusal(`; or it says why it picks
  *   none;
+ * - reads the port id of a line on the canvas, as a property (`.source_port_id`,
+ *   `?.target_port_id`) or in brackets (`["source_port_id"]`): a file that does so
+ *   judges by itself which ports the canvas uses, and misses a line that names its
+ *   port and holds no id. `wiredPortsOf` answers that. Writing the key of a new line
+ *   (`source_port_id: port.id`) is no read;
  * - writes one of the statuses that take no line as a string (`"session-wired"`,
  *   `"canvas-wired"`, `"backbone"`, in any quotes);
  * - writes one of the picker's sentences (`WORDS` below) in a string or as text.
  *
  * What it misses: a port list that reaches a file by another way (a prop, a query
  * cache read, a request through `apiClient`), a call under another name (an import
- * renamed with `as`, a call with a type argument), a listed picker that calls a
- * judgment and then does not follow it, a comparison with `"free"`, a sentence in
- * other words or put together from pieces, and a file inside the picker's folder.
+ * renamed with `as`, a call with a type argument), a reader handed on and not called
+ * (`ids.map(fetchPorts)`), an optional call (`fetchPorts?.(id)`), a listed picker that
+ * calls a judgment and then does not follow it, a line's port id taken out by
+ * destructuring, a file that judges a line's ports by their names (other files read
+ * those names to show a line or to compare two canvases), a comparison with `"free"`, a
+ * sentence in other words or put together from pieces, the code from a `/*` inside a
+ * string (`accept="text/*"`) to the end of the next comment, and a file inside the
+ * picker's folder.
  * What it wrongly reports: the words in a string that is not about ports
- * (`"backbone"` as any other value), and a `//` inside a string, which hides the
+ * (`"backbone"` as any other value), an assignment to a line's port id
+ * (`data.source_port_id = id`), and a `//` inside a string, which hides the
  * rest of its line from the scan unless a colon stands before it. The tables in
  * `PortPicker.test.tsx`, `portRule.test.tsx`, and `PortPickerReads.test.tsx` prove
  * the rule itself; this scan only keeps the next dialog from having its own.
@@ -76,6 +87,7 @@ function codeOf(text: string): string {
 }
 
 const readsPorts = (code: string) => /\b(usePorts|fetchPorts|usePortAvailability) ?\(/.test(code);
+const readsALinesPortId = (code: string) => /(\.|[\w)\].]\[ ?\W)(source|target)_port_id\b/.test(code);
 const asksThePicker = (code: string) => /\b(usePortPicker|portVisuals|pairRefusal) ?\(/.test(code);
 
 /** What this file decides or words that is the picker's. */
@@ -87,6 +99,7 @@ function problems(path: string, text: string): string[] {
     if (!(path in PORT_READERS)) found.push("reads ports and is not listed");
     else if (PORT_READERS[path] === PICKS && !asksThePicker(code)) found.push("picks ports by a rule of its own");
   }
+  if (readsALinesPortId(code)) found.push("reads the port id of a line");
   for (const status of STATUSES) {
     if (new RegExp(`(["'\`])${status}\\1`).test(code)) found.push(`writes the status ${status}`);
   }
@@ -131,6 +144,10 @@ describe("the scan itself", () => {
     [NEW, "const a = usePortAvailability (a, b);", "reads ports and is not listed"],
     [NEW, "await fetchPorts(id)", "reads ports and is not listed"],
     [WIRING, "usePortAvailability(a, b); const free = ports.filter(isFree);", "picks ports by a rule of its own"],
+    [NEW, "if (e.source === node && e.data?.source_port_id) ids.add(e.data.source_port_id);", "reads the port id of a line"],
+    [NEW, "const id = e.data?.target_port_id;", "reads the port id of a line"],
+    [NEW, 'const id = data["source_port_id"];', "reads the port id of a line"],
+    [NEW, "const id = edge.data?.['target_port_id'];", "reads the port id of a line"],
     [NEW, "map.set(id, { status: 'canvas-wired' })", "writes the status canvas-wired"],
     [NEW, 'if (status === "backbone") return;', "writes the status backbone"],
     [NEW, 'toast.error("Cannot connect a port to itself")', 'writes "Cannot connect a port to itself"'],
@@ -150,6 +167,10 @@ describe("the scan itself", () => {
     [NEW, "// usePorts(id) was here\n/* a port is never \"backbone\" */"],
     [NEW, "const queryClientPorts = reusePorts(id);"],
     [NEW, "const backbone = port.backbone;"],
+    [NEW, "addEdge({ source_port_id: line.sourcePortId, target_port_id: port.id });"],
+    [NEW, "const label = `${data.source_port_name} to ${data.target_port_name}`;"],
+    [NEW, 'const KEYS = ["source_port_id", "target_port_id"];'],
+    [NEW, "interface LayerEdgeData { source_port_id?: string }"],
     [`${PICKER_FOLDER}portRule.tsx`, 'const s = "backbone"; usePorts(id);'],
   ])("passes, in %s: %s", (path, code) => {
     expect(problems(path, code)).toEqual([]);
@@ -159,6 +180,11 @@ describe("the scan itself", () => {
   it.each([
     ["a renamed import", "import { usePorts as read } from '@/api/ports'; read(id);"],
     ["a call with a type argument", "usePortAvailability<T>(a, b);"],
+    ["a reader handed on", "ids.map(fetchPorts)"],
+    ["an optional call", "fetchPorts?.(id)"],
+    ["code after a comment's start in a string", '<input accept="text/*" />; usePorts(id); /* a comment */'],
+    ["a line's port id taken by destructuring", "const { source_port_id: id } = edge.data;"],
+    ["a line's ports judged by name", "if (e.data?.source_port_name) used.add(e.data.source_port_name);"],
     ["a comparison with free", 'visual.status === "free"'],
     ["a sentence from pieces", '"Cannot connect " + "a port to itself"'],
   ])("does not see %s", (_what, code) => {
