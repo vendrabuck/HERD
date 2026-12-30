@@ -217,8 +217,13 @@ stop the old reservations process before the new one starts. Beside an inventory
 upgraded yet nothing is refused, but reservations keeps every release owed, writes it again on
 every tick, and logs `device_status_write_unconfirmed` for each write; both end on the first
 tick after inventory is upgraded. If the line goes on, inventory is still the earlier release:
-upgrade it. When one of the two databases is restored from an older backup than the other,
-nothing is to be done: the numbers catch up by themselves (RES-HOLD-14).
+upgrade it. When one of the two schemas is restored from an older backup than the other, the
+numbers need no care: a write that meets an older, higher number is made again above it
+(RES-HOLD-14). The statuses need a look. A device that a reservation in `PENDING_PROVISION` or
+`ACTIVE` has and that shows `AVAILABLE` reads `RESERVED` within a tick, but one that shows
+`RESERVED` and that no such reservation has, because the restored schema is from before the
+booking or before its end, stays so. The query of "Devices left RESERVED with no reservation"
+below lists those devices; set each `AVAILABLE` as that step says.
 `make migrate-secrets` revision 0003 (issue #1650) adds `secrets.managed_by` and sets it
 to `integration` on every existing secret whose name starts with `webhook-signing-key-`
 (exactly and case sensitively). The secrets service runs it when it starts on the new
@@ -550,9 +555,10 @@ The query cannot tell such a device from one an admin set `RESERVED` by hand to 
 of use, nor from an instance device that execution is about to delete, so look at each before
 you change it. To free one, set its status to `AVAILABLE` on its page in the web app. Do it
 when no booking of the device is about to start: a status set by hand is not held back by a
-reservation. The same query finds a device whose release was given up
-(`owed_release_given_up` in the reservations log, which names the device when a reservation
-has a name stored for it) when it still shows `RESERVED` and no reservation has it.
+reservation. The same query finds a device that a restore of one schema left `RESERVED`, and
+one whose release was given up (`owed_release_given_up` in the reservations log, which names
+the device when a reservation has a name stored for it) when it still shows `RESERVED` and no
+reservation has it.
 
 To take a device out of use while a reservation has it, set it `MAINTENANCE` or `OFFLINE`: no
 release changes that, neither the end of the reservation nor the sweep, so set it `AVAILABLE`

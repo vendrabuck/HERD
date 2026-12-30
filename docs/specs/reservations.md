@@ -1177,7 +1177,8 @@ within one tick as a rule (RES-HOLD-13 has the bound, section 13 the limits).
   - The step ends when nothing is left; at a call inventory does not answer (no connection,
     or no answer within 10 seconds, to the read of the held devices, to a read, or to a
     write); after 20 tries it answers with an error; and it starts no try after 30 seconds.
-    What it did not reach comes first on the next tick.
+    The read of the held devices comes before these 30 seconds: one call for each 500 of
+    them, up to 10 seconds each. What the step did not reach comes first on the next tick.
   - The bound, once inventory answers again and takes the device, for a debt with S refused
     ones and U unanswered ones ahead of it: it is tried no later than tick
     U + ceil((S + 1) / 20), as long as no new debt goes before it and the tries of a tick
@@ -3868,12 +3869,20 @@ than an integration test's bound.
     one that inventory applies late lands. An `AVAILABLE` is found by the next tick; a
     `RESERVED` with no holder is not. That takes a write under way at the moment the old
     process is replaced. The query of `docs/OPERATIONS.md`, "Devices left RESERVED with no
-    reservation", finds the device.
+    reservation", finds the device;
+  - a write under way when this database is restored from a backup, or the table of the
+    numbers dropped, can have a higher number than the writes after it, so it can land late
+    in the same way, and the same query finds the device;
+  - a device that one of the two schemas, restored from an older backup than the other,
+    shows `RESERVED` for a reservation the other does not have, or has ended. The same query
+    finds it.
 - Beside an inventory of an earlier release, which does not judge the number, a late write can
   still land. Reservations sees that in the answer (`device_status_write_unconfirmed`), keeps
-  every release owed, and writes it again on every tick, so the statuses are right within a
-  tick of the late write, and for good once inventory is upgraded. Those tries count as
-  refused ones: 20 a tick, and 1,440 end a debt, a day at the default interval.
+  every release owed, and writes it again, and the statuses are right for good once inventory
+  is upgraded. Those tries count as refused ones, 20 a tick, so with N releases owed each has
+  its turn every ceil(N / 20) ticks: every tick for up to 20, every 25th for 500. A device a
+  late write left wrong, or whose release inventory did not take, is put right at its turn.
+  1,440 tries end a debt, a day at the default interval with 20 or fewer owed.
 - A scheduled reservation starts on a device that an admin has `MAINTENANCE` or `OFFLINE`, as
   it always has, and is `ACTIVE` with a device out of use; the status now stays the admin's
   (RES-HOLD-14), while a booking that starts now is refused for such a device (RES-CREATE-11).
