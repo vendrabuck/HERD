@@ -44,6 +44,7 @@ TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 HYPERVISOR_ID = uuid.uuid4()
 DRIVER_ID = uuid.uuid4()
+TEMPLATE = {"driver_id": str(DRIVER_ID), "driver_sha256": "sha256-recipe"}
 USER_ID = uuid.uuid4()
 RES_ID = uuid.uuid4()
 # The context the recipe receives, written out. It names the hypervisor as the
@@ -85,8 +86,7 @@ async def test_recipe_step_writes_one_run_matching_its_sandbox_call(monkeypatch,
             result = await _run_recipe_step(
                 db,
                 HYPERVISOR_ID,
-                DRIVER_ID,
-                "sha256-recipe",
+                TEMPLATE,
                 "destroy_instance",
                 USER_ID,
                 redacted(RECIPE_CONTEXT),
@@ -155,8 +155,7 @@ async def _raising_step(db, recorder):
             await _run_recipe_step(
                 db,
                 HYPERVISOR_ID,
-                DRIVER_ID,
-                "sha256-recipe",
+                TEMPLATE,
                 "create_instance",
                 USER_ID,
                 redacted(RECIPE_CONTEXT),

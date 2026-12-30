@@ -196,9 +196,10 @@ async def _poll(lab):
 
 
 async def _recipe_step(lab):
+    template = {"driver_id": str(DRIVER_ID), "driver_sha256": "sha"}
     async with lab.sessions() as db:
         await nats_consumer._run_recipe_step(
-            db, DEVICE_ID, DRIVER_ID, "sha", "create_instance", USER_ID, {}, RES_ID, "/d", {}, set()
+            db, DEVICE_ID, template, "create_instance", USER_ID, {}, RES_ID, "/d", {}, set()
         )
 
 

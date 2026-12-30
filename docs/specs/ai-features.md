@@ -2052,13 +2052,14 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   `method_kwargs` execution stores masked since CFG-EXEC-8, but not on a row written
   before it) and `error` field by field, and its `output`, the JSON text of what the
   driver returned (for `frr_mgmt`, the command list it applied or attempted and the
-  device's echo), masked as a structure by the mask's JSON-in-a-string rule and
+  device's echo; for a Hypervisor recipe, its `field_data` by the template's field types,
+  DYN-CTX-6 in `dynamic-resources.md`), masked as a structure by the mask's JSON-in-a-string rule and
   written back as JSON text, or line by line when it is not JSON or is over 256 KiB.
   The masked rows are then named as AI-TOOL-17 says.
   An answer that is not an object holding a list under `items` cannot be read
   (AI-TOOL-18). \
   Enforced in: `services/ai-orchestrator/app/services/tools.py` (`_tool_list_executions_for_reservation`, `_mask_record`) \
-  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_list_executions_schema_has_no_reservation_id_property`, `test_list_executions_injects_reservation_id_ignoring_model_input`, `test_list_executions_forwards_device_id_and_status_filters`, `test_list_executions_translates_403_to_friendly_tool_error`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_run_list_masks_arguments_output_and_error`, `test_run_output_that_is_not_json_is_masked_line_by_line`, `test_run_list_without_credentials_is_returned_whole_and_marked_false`, `test_run_list_refuses_an_answer_of_an_unexpected_shape`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_read_that_cannot_be_used_is_one_fixed_sentence`)
+  Pinned by: `services/ai-orchestrator/tests/test_tools.py` (`test_list_executions_schema_has_no_reservation_id_property`, `test_list_executions_injects_reservation_id_ignoring_model_input`, `test_list_executions_forwards_device_id_and_status_filters`, `test_list_executions_translates_403_to_friendly_tool_error`); `services/ai-orchestrator/tests/test_tools_credential_masking.py` (`test_run_list_masks_arguments_output_and_error`, `test_run_output_that_is_not_json_is_masked_line_by_line`, `test_run_list_passes_on_a_recipe_runs_output_as_the_run_stores_it`, `test_run_list_without_credentials_is_returned_whole_and_marked_false`, `test_run_list_refuses_an_answer_of_an_unexpected_shape`); `services/ai-orchestrator/tests/test_tools_peer_answers.py` (`test_a_read_that_cannot_be_used_is_one_fixed_sentence`)
 - **AI-TOOL-9.** `find_path` calls cabling `POST /pathfind` and maps a 404 to a tool
   error; each hop of the answer is named as AI-TOOL-16 says. An answer without a boolean
   `reachable`, a whole-number `hop_count`, and `paths` as a list of lists of objects

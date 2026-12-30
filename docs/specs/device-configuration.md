@@ -278,8 +278,9 @@ off one job. Every write of a run's status is a compare-and-swap on `PENDING` or
   Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_dry_run_refused_records_failed`, `test_manual_run_row_is_the_sandbox_answer_and_the_call_is_exact`, `test_dry_run_refused_run_carries_both_timestamps`); `services/execution/tests/test_run_result_write.py` (`test_a_run_that_is_no_longer_there_to_run_starts_no_driver`)
 - **CFG-RUNSTATE-4.** When the child exited cleanly the run is `SUCCESS`, or `FAILED`
   when the driver's own result reports failure (the rule of WIRE-DRIVER-3 in
-  `provisioning-and-wiring.md`), with the output stored either way; when the child did
-  not, the run is `TIMEOUT` if the sandbox error contains `timed out`, else `FAILED`,
+  `provisioning-and-wiring.md`), with the output stored either way (a Hypervisor
+  recipe's `field_data` by its template's field types, DYN-CTX-6 in
+  `dynamic-resources.md`); when the child did not, the run is `TIMEOUT` if the sandbox error contains `timed out`, else `FAILED`,
   with the sandbox's error. Either way the run records `completed_at` and the sandbox's
   `duration_ms`. A `status` answer that says the device is unreachable
   (`{"reachable": false}`, with no falsy `success`) is not a failure by this rule: a
