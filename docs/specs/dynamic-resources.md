@@ -619,10 +619,11 @@ the credentials leaking into the process environment or the run records.
   does not name its fields on every stored recipe run, since a migration reads no template
   of inventory: each `field_data` value is `***REDACTED***`, its keys kept. A recipe run is
   one of action `create_instance` or `destroy_instance`, or one of a driver that has a run
-  of initiator `dynamic_instance` or a successful run of either action. Every other run and
-  every other column is left as it is, and an instance device keeps its `field_data`. The
-  downgrade changes nothing. \
-  Enforced in: `services/execution/migrations/versions/0037_recipe_runs_follow_the_field_types.py` (`upgrade`, `rewrite_outputs`, `output_by_the_rule`) \
+  of initiator `dynamic_instance` or a run on a hypervisor or an instance device of
+  `dynamic_instances`. Every other run and every other column is left as it is, and an
+  instance device keeps its `field_data`. The pass is one transaction. The downgrade
+  changes nothing. \
+  Enforced in: `services/execution/migrations/versions/0037_recipe_runs_follow_the_field_types.py` (`upgrade`, `rewrite_outputs`, `_recipe_drivers`, `output_by_the_rule`) \
   Pinned by: `services/execution/tests/test_recipe_runs_follow_the_field_types.py` (`test_every_shape_of_run`, `test_more_rows_than_one_batch`, `test_the_count_is_logged`, `test_the_form_is_the_one_a_run_gets_when_the_template_names_no_fields`); `services/execution/tests/test_recipe_runs_follow_the_field_types_live_pg.py` (`test_every_shape_of_run`, `test_more_rows_than_one_batch`, `test_runs_are_written_while_the_migration_runs`)
 
 **Out of scope.** How the sandbox writes the context file and applies resource limits

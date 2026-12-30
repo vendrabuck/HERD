@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from app.models.dynamic_instance import DynamicInstance
 from app.models.execution_run import ExecutionRun
 from sqlalchemy import select
 
@@ -20,20 +21,36 @@ migration = load_migration("0037_recipe_runs_follow_the_field_types")
 
 MASK = "***REDACTED***"
 SAME = object()
-# Drivers by what their runs show: a recipe with a `dynamic_instance` run, one known only by a
-# successful create, one no run of which succeeded, and a switch driver an admin once asked
-# for a `create_instance`, which failed as the driver has none.
-RECIPE, OLD_RECIPE, FAILING_RECIPE, SWITCH = (uuid.uuid4() for _ in range(4))
+# Drivers by what their runs show: a recipe with a `dynamic_instance` run, one known only by
+# the ledger's hypervisor its steps ran on, one no create of which succeeded, one a template
+# was pointed at while its instance was there (known only by that instance device), a switch
+# driver an admin once asked for a `create_instance`, which failed as the driver has none, and
+# a Management driver that has a method of that name.
+RECIPE, OLD_RECIPE, FAILING_RECIPE, LATER_RECIPE, SWITCH, MANAGEMENT = (
+    uuid.uuid4() for _ in range(6)
+)
+# The hypervisor and the instance device of the ledger rows every stage holds.
+HYPERVISOR, INSTANCE = uuid.uuid4(), uuid.uuid4()
 NAMES = {"mgmt_ip": "10.0.0.9", "root_password": "gen-7731", "vm": {"disks": [1]}}
 RULED = dict.fromkeys(NAMES, MASK)
 CREATED = {"success": True, "instance_ref": "vm-1", "field_data": NAMES}
 CREATED_RULED = {"success": True, "instance_ref": "vm-1", "field_data": RULED}
 
 
-def _case(driver, action, output, after=SAME, *, status="SUCCESS", initiator="dynamic_instance"):
+def _case(
+    driver,
+    action,
+    output,
+    after=SAME,
+    *,
+    status="SUCCESS",
+    initiator="dynamic_instance",
+    device=None,
+):
     text = output if output is None or isinstance(output, bytes) else json.dumps(output)
     text = text.decode() if isinstance(text, bytes) else text
     return {
+        "device_id": device or uuid.uuid4(),
         "driver_id": driver,
         "action": action,
         "status": status,
@@ -53,7 +70,12 @@ CASES = {
         status="FAILED",
     ),
     "a create with no known initiator": _case(
-        OLD_RECIPE, "create_instance", CREATED, CREATED_RULED, initiator="unknown"
+        OLD_RECIPE,
+        "create_instance",
+        CREATED,
+        CREATED_RULED,
+        initiator="unknown",
+        device=HYPERVISOR,
     ),
     "a failed create of a recipe nothing else names": _case(
         FAILING_RECIPE,
@@ -63,11 +85,35 @@ CASES = {
         status="FAILED",
         initiator="unknown",
     ),
+    "a login of a recipe that made no instance": _case(
+        FAILING_RECIPE,
+        "login",
+        {"success": True, "field_data": NAMES},
+        {"success": True, "field_data": RULED},
+        initiator="unknown",
+        device=HYPERVISOR,
+    ),
+    "status polled on an instance device, of a driver with no recipe step": _case(
+        LATER_RECIPE,
+        "status",
+        {"reachable": True, "field_data": NAMES},
+        {"reachable": True, "field_data": RULED},
+        initiator="health_poll",
+        device=INSTANCE,
+    ),
     "destroy": _case(
         RECIPE,
         "destroy_instance",
         {"success": True, "field_data": NAMES},
         {"success": True, "field_data": RULED},
+    ),
+    "a failed destroy of a recipe nothing else names": _case(
+        uuid.uuid4(),
+        "destroy_instance",
+        {"success": False, "field_data": NAMES},
+        {"success": False, "field_data": RULED},
+        status="FAILED",
+        initiator="unknown",
     ),
     "login": _case(
         RECIPE,
@@ -82,7 +128,7 @@ CASES = {
         {"reachable": True, "field_data": RULED},
         initiator="user",
     ),
-    "status polled, of a recipe known by its create": _case(
+    "status polled, of a recipe known by its hypervisor": _case(
         OLD_RECIPE,
         "status",
         {"reachable": True, "field_data": NAMES},
@@ -128,6 +174,16 @@ CASES = {
     ),
     "a switch's text answer": _case(SWITCH, "configure", "applied", initiator="user"),
     "a switch's wiring": _case(SWITCH, "add_to_vlan", {"success": True}, initiator="wiring"),
+    "a Management driver's own create_instance": _case(
+        MANAGEMENT, "create_instance", {"success": True}, initiator="user"
+    ),
+    "a Management driver's field_data": _case(
+        MANAGEMENT, "status", {"reachable": True, "field_data": NAMES}, initiator="user"
+    ),
+    "a Management driver's text answer": _case(
+        MANAGEMENT, "configure", "applied", initiator="user"
+    ),
+    "a Management driver's list answer": _case(MANAGEMENT, "backup", ["line 1"], initiator="user"),
 }
 
 
@@ -138,12 +194,31 @@ class Stage:
 
     async def seed(self, cases=None) -> None:
         async with self.sessions() as s:
+            s.add(
+                DynamicInstance(
+                    request_id=uuid.uuid4(),
+                    reservation_id=uuid.uuid4(),
+                    template_id=uuid.uuid4(),
+                    hypervisor_id=HYPERVISOR,
+                    device_id=INSTANCE,
+                    status="DESTROYED",
+                )
+            )
+            # A create that made no device: its row names none.
+            s.add(
+                DynamicInstance(
+                    request_id=uuid.uuid4(),
+                    reservation_id=uuid.uuid4(),
+                    template_id=uuid.uuid4(),
+                    hypervisor_id=HYPERVISOR,
+                    status="CREATING",
+                )
+            )
             for i, (label, case) in enumerate((cases or CASES).items()):
                 self.ids[label] = uuid.uuid4()
                 s.add(
                     ExecutionRun(
                         id=self.ids[label],
-                        device_id=uuid.uuid4(),
                         driver_sha256="sha",
                         reservation_id=uuid.uuid4() if i % 2 else None,
                         user_id=uuid.uuid4(),
