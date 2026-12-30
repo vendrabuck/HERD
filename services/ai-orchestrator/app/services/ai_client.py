@@ -5,8 +5,8 @@ AIClient sits above the LLMProvider Protocol (app/services/llm_provider.py)
 and does not import any SDK directly. Provider implementations under
 app/services/providers/ translate to and from their respective SDK shapes.
 
-The four structured calls (propose_topology, suggest_template_identity, draft_recipe,
-classify_purpose) each offer one tool and read its tool_use block; all four make their
+The five structured calls (propose_topology, suggest_template_identity, draft_recipe,
+draft_devices, classify_purpose) each offer one tool and read its tool_use block; all make their
 requests through AIClient._structured_call (AI-PROV-21), which forces that tool and, on
 an endpoint that refuses a forced tool choice, asks for it under a tool choice of auto.
 
@@ -14,7 +14,7 @@ Public methods:
 - propose_topology: single tool_use against a per-request topology tool
   (see build_topology_tool); template_name is enum-constrained to live inventory.
 - suggest_template_identity: single tool_use against IDENTITY_SUGGEST_TOOL.
-- draft_recipe, classify_purpose: single tool_use against their own tools.
+- draft_recipe, draft_devices, classify_purpose: single tool_use against their own tools.
 - answer_reservation_question_with_tools: multi-turn loop dispatching HERD tools via
   ToolDispatcher; the loop logic, tool-result echoing, and iteration cap all live
   here (AIClient._turn_events), not in the provider.
@@ -43,6 +43,7 @@ from app.services.llm_provider import (
     AICallTimeoutError,
     AIError,
     AIProviderUnavailableError,
+    AIReplyCutError,
     ContentBlock,
     LLMProvider,
     Message,
@@ -84,6 +85,7 @@ __all__ = [
     "AIClient",
     "AIError",
     "AIProviderUnavailableError",
+    "AIReplyCutError",
     "AssistantTurnResult",
     "INCOMPLETE_AFTER_TOOLS_ANSWER",
     "NO_SUMMARY_FALLBACK_ANSWER",
@@ -796,8 +798,9 @@ class AIClient:
         """The request, or requests, of one structured call (AI-PROV-21): the reply to
         read the `tool` call from, and the tokens of every answered request.
 
-        THE one place the four structured calls (propose_topology,
-        suggest_template_identity, draft_recipe, classify_purpose) decide how to ask.
+        THE one place the five structured calls (propose_topology,
+        suggest_template_identity, draft_recipe, draft_devices, classify_purpose) decide
+        how to ask.
         The first request forces `tool`, the shape every endpoint that accepts a
         forced choice got before issue #1950, byte for byte, and its reply is returned
         as it comes, whatever it holds. Some Claude models refuse a forced choice with
@@ -1081,6 +1084,37 @@ class AIClient:
                 return dict(block.input), usage
 
         raise AIError("AI did not return a draft_recipe tool_use block", usage=usage)
+
+    async def draft_devices(self, *, message: str, tool: ToolSchema) -> tuple[Any, Usage]:
+        """Ask for the rows of devices a text describes; return the call's input and usage.
+
+        `message` and `tool` are built by `device_plan.user_message` and
+        `device_plan.build_draft_tool`; what the answer holds is judged by
+        `device_plan.read_answer`, not here. A reply cut at the token limit raises
+        AIReplyCutError whatever it holds: the providers hand over the part of a cut call
+        that parses, and a list with its end missing must never read as the whole list.
+        """
+        from app.services.device_plan import DEVICE_DRAFT_SYSTEM_PROMPT
+
+        resp, usage = await self._structured_call(
+            system=DEVICE_DRAFT_SYSTEM_PROMPT, user_content=message, tool=tool
+        )
+        logger.info(
+            "ai_devices_draft",
+            extra={
+                "model": resp.raw_model,
+                "input_tokens": usage.input_tokens,
+                "output_tokens": usage.output_tokens,
+                "stop_reason": resp.stop_reason,
+            },
+        )
+        if resp.stop_reason == "max_tokens":
+            raise AIReplyCutError("AI reply cut at the token limit", usage=usage)
+        for block in resp.content:
+            if isinstance(block, ToolUseBlock) and block.name == tool.name:
+                return block.input, usage
+
+        raise AIError(f"AI did not return a {tool.name} tool_use block", usage=usage)
 
     async def classify_purpose(
         self,

@@ -292,6 +292,10 @@ UNBOUNDED_AT_THE_DEFAULT = {
         "a template's name, description, and field sections, as inventory's template"
         " create takes them (a form's fields)"
     ),
+    ("ai-orchestrator", "POST", "/admin/plans/{plan_id}/confirm"): (
+        "a fingerprint, and the passwords of at most 50 rows for the few password fields"
+        " of one template, each at most 1,024 characters"
+    ),
     ("ai-orchestrator", "POST", "/classify-purpose/preview"): (
         "a 2,000-character purpose, at most 64 category names, 200 device ids, and the"
         " capped dynamic requests"
@@ -459,6 +463,11 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
         " the route, MAX_REQUEST_BODY_BYTES plus LARGE_JSON_BODY_BYTES (canvas_put_limit),"
         " and answers 413 before anything is written",
     ),
+    (
+        "services/ai-orchestrator/app/services/device_plan_inventory.py",
+        "send_import",
+        'post POST _url("/devices/import")',
+    ): ("marked", [("inventory", "POST", "/devices/import")]),
     (
         "services/ai-orchestrator/app/services/providers/anthropic_provider.py",
         "AnthropicProvider.call_stream",

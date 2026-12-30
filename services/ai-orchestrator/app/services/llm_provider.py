@@ -41,6 +41,15 @@ class AIError(Exception):
         self.usage = usage
 
 
+class AIReplyCutError(AIError):
+    """Raised when a reply stopped at the token limit where only a whole answer can be
+    used: what arrived may read as a shorter answer that nobody gave (ADM-2).
+
+    A subclass of AIError, so an `except AIError` still catches it; distinct so a route
+    can say that the answer was too long.
+    """
+
+
 class AIProviderUnavailableError(AIError):
     """Raised when the configured provider endpoint is unreachable at the
     transport layer: connection refused, DNS failure, TLS/CA verification

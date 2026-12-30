@@ -132,6 +132,10 @@ class Settings(HerdBaseSettings):
     # Bounded auto-repair: total drafting attempts (the initial draft plus
     # repair rounds fed the validator's report) one request may spend.
     ai_recipe_max_attempts: int = 3
+    # The AI assistant for administrators (ADR 0020, issue #2592): an admin describes
+    # devices, reads the plan, and confirms it. Default off, refused at the route boundary
+    # like the flag above; its writes carry the admin's own token, never the internal one.
+    ai_admin_assistant_enabled: bool = False
     # The recipe validator is execution's internal endpoint, authenticated
     # with X-Internal-Token; this service historically ran on forwarded user
     # JWTs only, so the token is new here and must match the stack-wide value.
