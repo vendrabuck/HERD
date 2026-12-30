@@ -1,6 +1,10 @@
 import { cn } from "@/lib/cn";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { loadFailureDetail } from "@/lib/errors";
 import { refreshFailed } from "@/lib/loadState";
+
+/** Either strip in a narrow panel or beside one control: stacked, in small text. */
+const COMPACT_CLASS = cn("flex-col items-start gap-2 px-3 py-2 text-xs", BREAK_ANYWHERE_CLASS);
 
 /** The slice of a TanStack Query result `LoadErrorNotice` reads. */
 export interface RefreshableQuery<T = unknown> {
@@ -23,6 +27,9 @@ export function LoadErrorNotice<T>({
   query,
   isEmpty,
   isValid,
+  retrying = query.isFetching,
+  onRetry = () => void query.refetch(),
+  compact = false,
   className,
 }: {
   what: string;
@@ -30,15 +37,19 @@ export function LoadErrorNotice<T>({
   /** The same predicates the page passes to `loadState`. */
   isEmpty?: (data: T) => boolean;
   isValid?: (data: T) => boolean;
+  /** For a caller that tells a Retry from a poll (`ReadFailure`); by default any attempt counts. */
+  retrying?: boolean;
+  onRetry?: () => void;
+  compact?: boolean;
   className?: string;
 }) {
   if (!refreshFailed(query, isEmpty, isValid)) return null;
-  const retrying = query.isFetching;
   return (
     <div
       role="status"
       className={cn(
         "flex items-center justify-between gap-4 px-3 py-2 rounded-lg border border-amber-200 bg-amber-50 text-xs text-amber-800",
+        compact && COMPACT_CLASS,
         className,
       )}
     >
@@ -48,7 +59,7 @@ export function LoadErrorNotice<T>({
       <button
         type="button"
         onClick={() => {
-          if (!retrying) void query.refetch();
+          if (!retrying) onRetry();
         }}
         aria-disabled={retrying || undefined}
         aria-label={retrying ? undefined : "Retry loading " + what}
@@ -80,6 +91,7 @@ export function LoadError({
   note,
   onRetry,
   retrying = false,
+  compact = false,
   className,
 }: {
   action?: "load" | "save";
@@ -90,6 +102,7 @@ export function LoadError({
   note?: string;
   onRetry: () => void;
   retrying?: boolean;
+  compact?: boolean;
   className?: string;
 }) {
   return (
@@ -97,6 +110,7 @@ export function LoadError({
       role="alert"
       className={cn(
         "flex items-center justify-between gap-4 px-4 py-3 rounded-lg border border-red-200 bg-red-50 text-sm text-red-700",
+        compact && COMPACT_CLASS,
         className,
       )}
     >

@@ -991,12 +991,14 @@ Admins author dynamic templates in the template editor.
 
 - **DYN-UI-1.** The dialog's Dynamic instances block adds rows of template and count;
   with no dynamic template the add button is disabled and "No dynamic templates
-  available" is shown. \
-  Enforced in: `frontend/src/components/reservations/CreateReservationModal.tsx` (`CreateReservationModal`) \
-  Pinned by: `frontend/src/test/components/CreateReservationModal.test.tsx` (`disables the add button and shows a hint when no dynamic templates exist`)
+  available" is shown. While the list is out the block says `Loading dynamic templates...`,
+  and a list that could not be read shows `Could not load dynamic templates.` with the
+  reason and Retry (issue #2399). \
+  Enforced in: `frontend/src/components/reservations/CreateReservationModal.tsx` (`CreateReservationModal`); `frontend/src/components/ui/ReadFailure.tsx` (`ReadFailure`); `frontend/src/components/reservations/DynamicInstancesField.tsx` (`DynamicInstancesField`) \
+  Pinned by: `frontend/src/test/components/CreateReservationModal.test.tsx` (`disables the add button and shows a hint when no dynamic templates exist`); `frontend/src/test/components/failedReadTable.test.tsx` (`%s: said with its reason, never as absent, and Retry brings it`)
 - **DYN-UI-2.** A row's count is clamped to whole numbers from 1 to 50, prefilled counts
   included. \
-  Enforced in: `frontend/src/components/reservations/CreateReservationModal.tsx` (`clampCount`, `MAX_DYNAMIC_REQUESTS`) \
+  Enforced in: `frontend/src/lib/dynamicEntries.ts` (`clampCount`, `MAX_DYNAMIC_REQUESTS`) \
   Pinned by: `frontend/src/test/components/CreateReservationModal.test.tsx` (`clamps the instance count to the 1..50 backend bounds`, `clamps an out-of-bounds prefilled count`)
 - **DYN-UI-3.** When the rows total more than 50 instances, an alert reads "A
   reservation can include at most 50 dynamic instances" and Create is disabled. \
@@ -1009,9 +1011,11 @@ Admins author dynamic templates in the template editor.
   `dynamic_requests` is left out of the body when there are none. \
   Enforced in: `frontend/src/components/reservations/CreateReservationModal.tsx` (`handleSubmit`) \
   Pinned by: `frontend/src/test/components/CreateReservationModal.test.tsx` (`submits a dynamic-only booking with empty device_ids and expanded dynamic_requests`, `submits a mixed booking with both device_ids and dynamic_requests`); `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`omits dynamic_requests entirely when the canvas has no placeholders`)
-- **DYN-UI-6.** `initialDynamicEntries` prefills the rows when the dialog mounts. \
-  Enforced in: `frontend/src/components/reservations/CreateReservationModal.tsx` (`CreateReservationModal`) \
-  Pinned by: `frontend/src/test/components/CreateReservationModal.test.tsx` (`prefills dynamic entries from initialDynamicEntries and expands them on submit`)
+- **DYN-UI-6.** `initialDynamicEntries` prefills the rows when the dialog mounts. A row whose
+  template the list does not hold, or whose list is out or failed, shows the words of
+  DYN-UI-7 in place of the name, never another template. \
+  Enforced in: `frontend/src/components/reservations/CreateReservationModal.tsx` (`CreateReservationModal`); `frontend/src/components/reservations/DynamicInstancesField.tsx` (`DynamicInstancesField`) \
+  Pinned by: `frontend/src/test/components/CreateReservationModal.test.tsx` (`prefills dynamic entries from initialDynamicEntries and expands them on submit`); `frontend/src/test/components/failedReadTable.test.tsx` (`is never shown as another one when %s`)
 - **DYN-UI-7.** The reservation detail shows "Dynamic instances (N)" with one line per
   template and its count: the template's name, `Loading name` while the template list is
   out, `Unknown template` when it failed, and, when the list does not hold the template,
@@ -1022,9 +1026,10 @@ Admins author dynamic templates in the template editor.
   Enforced in: `frontend/src/components/reservations/ReservationDetailModal.tsx` (`groupDynamicRequests`, `ReservationDetailModal`); `frontend/src/lib/nameLabels.ts` (`templateLabel`) \
   Pinned by: `frontend/src/test/components/ReservationDetailModal.test.tsx` (`renders dynamic requests grouped by template with resolved names (issue #473), role %s`, `says Loading name for a dynamic template while the list is out, and Unknown template when it fails (issue #2152)`, `renders no dynamic instances section when the field is absent`, `renders no dynamic instances section when the array is empty`)
 - **DYN-UI-8.** The equipment browser lists dynamic templates in their own collapsible
-  section, absent when there are none; dragging one sets the
+  section, absent when there are none (a list that could not be read says so, TOPO-UI-21);
+  dragging one sets the
   `application/herd-dynamic-template` payload `{id, name, icon}`. \
-  Enforced in: `frontend/src/components/equipment-browser/EquipmentBrowser.tsx` (`DynamicTemplateCard`, `EquipmentBrowser`) \
+  Enforced in: `frontend/src/components/equipment-browser/EquipmentBrowser.tsx` (`DynamicTemplateCard`, `DynamicTemplatesSection`) \
   Pinned by: `frontend/src/test/components/EquipmentBrowser.test.tsx` (`renders dynamic templates in their own section as drag sources`, `collapses and re-expands the dynamic templates section`, `omits the dynamic templates section when no dynamic templates exist`)
 - **DYN-UI-9.** Dropping a dynamic template on the canvas adds one placeholder with
   count 1; dropping a template that already has a placeholder does nothing. \

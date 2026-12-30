@@ -79,7 +79,7 @@ def test_wiring_tab_renders_panel(admin_browser, base_url, transient_reservation
     # The error state must NOT be showing.
     assert (
         admin_browser.find_elements(
-            By.XPATH, "//*[contains(normalize-space(.), 'Failed to load wiring status')]"
+            By.XPATH, "//*[contains(normalize-space(.), 'Could not load wiring status')]"
         )
         == []
     )

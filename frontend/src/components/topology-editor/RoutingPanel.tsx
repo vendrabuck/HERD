@@ -4,10 +4,12 @@ import toast from "react-hot-toast";
 
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Button } from "@/components/ui/Button";
+import { ReadFailure } from "@/components/ui/ReadFailure";
 import { useTopologyStore } from "@/stores/topologyStore";
 import { useDeviceConfigVersions, useDeviceConfigVersion } from "@/api/deviceConfig";
 import { errorDetail } from "@/lib/errors";
 import { forTheAccountSignedIn } from "@/lib/signedInAccount";
+import { hasItemList, loadState, noItems, type LoadState } from "@/lib/loadState";
 import { l3IsMalformed, l3RoutesOf } from "@/lib/canvasNodes";
 import { nodeDisplayName } from "@/lib/canvasConnect";
 import {
@@ -35,6 +37,14 @@ export interface RoutingPanelProps {
 const IMPORT_REFUSED_TEXT =
   "The routes were not imported, because the canvas is read-only. Import them again once it is editable.";
 const alwaysTakesEdits = () => true;
+
+/** Why Import is disabled while no config version is known, by what the read of them said. */
+const NO_IMPORT_REASON: Record<LoadState, string | undefined> = {
+  loading: "Checking whether this switch has a config version",
+  error: "HERD could not read this switch's config versions",
+  empty: "This switch has no config version to import routes from",
+  loaded: undefined,
+};
 
 interface DraftRoute {
   destination: string;
@@ -201,7 +211,9 @@ export function RoutingPanel({ node, problems, takesEdits = alwaysTakesEdits }: 
   // actual Import click (see handleImportClick below), so selecting an L3
   // switch never pays for a config-body fetch it may not need.
   const latestVersionsQuery = useDeviceConfigVersions(deviceId, 0, 1);
-  const latestVersionId = latestVersionsQuery.data?.items[0]?.id;
+  const latestVersionsState = loadState(latestVersionsQuery, noItems);
+  const latestVersionId =
+    latestVersionsState === "loaded" ? latestVersionsQuery.data?.items[0]?.id : undefined;
   const hasConfigVersion = latestVersionId !== undefined;
   const latestVersionQuery = useDeviceConfigVersion(deviceId, latestVersionId, { enabled: false });
 
@@ -305,15 +317,20 @@ export function RoutingPanel({ node, problems, takesEdits = alwaysTakesEdits }: 
           size="sm"
           onClick={handleImportClick}
           disabled={!hasConfigVersion || latestVersionQuery.isFetching}
-          title={
-            hasConfigVersion
-              ? undefined
-              : "This switch has no config version to import routes from"
-          }
+          title={hasConfigVersion ? undefined : NO_IMPORT_REASON[latestVersionsState]}
         >
           {latestVersionQuery.isFetching ? "Importing..." : "Import from device config"}
         </Button>
       </div>
+      <ReadFailure
+        what="this switch's config versions"
+        query={latestVersionsQuery}
+        isValid={hasItemList}
+        note="Routes can be imported once they load."
+        of={deviceId}
+        compact
+        className="mb-2"
+      />
 
       {switchLevel.length > 0 && (
         <div className="mb-2 space-y-1">
