@@ -490,11 +490,58 @@ describe("AIApplyConfirmModal cancel (CFG-UI-6, issue #1812)", () => {
     await act(async () => answer());
     expect(await screen.findByText("interface Gig0/3")).toBeInTheDocument();
     expect(confirm).toBeEnabled();
-    commands = () => HttpResponse.json({ detail: "restarting" }, { status: 503 });
-    await act(() => client.refetchQueries({ queryKey: ["execution", "runs", "run-1", "commands"] }));
+    // A refresh takes nothing back while it is out, nor when it fails.
+    commands = () =>
+      new Promise((resolve) => (answer = () => resolve(HttpResponse.json({ detail: "restarting" }, { status: 503 }) as Response)));
+    answer = () => {};
+    const commandsKey = ["execution", "runs", "run-1", "commands"];
+    act(() => void client.refetchQueries({ queryKey: commandsKey }));
+    await waitFor(() => expect(client.isFetching({ queryKey: commandsKey })).toBe(1));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    expect(confirm).toBeEnabled();
+    await act(async () => answer());
     expect(await screen.findByText(/Could not refresh the captured commands\./)).toBeInTheDocument();
     expect(screen.getByText("interface Gig0/3")).toBeInTheDocument();
     expect(confirm).toBeEnabled();
+  });
+
+  it.each([
+    ["late", "in its place"],
+    ["late", "after it closed"],
+    ["in time", "in its place"],
+  ])("the commands of the job before, answered %s, do not enable the review of another job opened %s", async (when, how) => {
+    let late = () => {};
+    server.use(
+      http.get("/api/inventory/apply-jobs/:id", ({ params }) =>
+        HttpResponse.json({ ...job("success"), id: params.id, run_id: params.id === "job-1" ? "run-1" : "run-2" }),
+      ),
+      http.get(COMMANDS_URL, () => new Promise<Response>((resolve) => (late = () => resolve(HttpResponse.json([COMMAND]) as Response)))),
+      http.get("/api/execution/runs/run-2/commands", () => new Promise<Response>(() => {})),
+    );
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+    const review = (jobId: string) => (
+      <QueryClientProvider client={client}>
+        <AIApplyConfirmModal pendingApply={{ ...PENDING, job_id: jobId }} planText="plan" onClose={() => {}} />
+      </QueryClientProvider>
+    );
+    const isOut = (run: string) => client.isFetching({ queryKey: ["execution", "runs", run, "commands"] });
+    const first = render(review("job-1"));
+    await waitFor(() => expect(isOut("run-1")).toBe(1));
+    if (when === "in time") {
+      await act(async () => late());
+      expect(await screen.findByText("interface Gig0/3")).toBeInTheDocument();
+    }
+    if (how === "in its place") first.rerender(review("job-2"));
+    else {
+      first.unmount();
+      render(review("job-2"));
+    }
+    await waitFor(() => expect(isOut("run-2")).toBe(1));
+    if (when === "late") await act(async () => late());
+    await waitFor(() => expect(client.getQueryData(["execution", "runs", "run-1", "commands"])).toEqual([COMMAND]));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    expect(screen.getByRole("button", { name: "Confirm and apply" })).toBeDisabled();
+    expect(document.body).not.toHaveTextContent("interface Gig0/3");
   });
 
   it("a dry-run that succeeded and names no run has no commands to read, so Confirm stays disabled", async () => {
