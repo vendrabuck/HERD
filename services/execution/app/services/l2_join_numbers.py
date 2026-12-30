@@ -8,6 +8,8 @@ import logging
 import uuid
 from dataclasses import dataclass
 
+from sqlalchemy.exc import IntegrityError
+
 from app.models.l2_port_assignment import L2PortAssignment
 from app.services import l2_membership_service, vlan_service
 from app.services.l1_assignment_service import hold_wiring_state
@@ -19,7 +21,7 @@ from app.services.l2_membership_service import (
     membership_owes_undo,
 )
 from app.services.l2_port_drive import live_rows_of_port
-from app.services.ledger_live_key import insert_live_row
+from app.services.ledger_live_key import insert_live_row, lose_round_on_unique_refusal
 from app.services.vlan_service import FabricResolver, hold_active_allocation
 from app.services.wiring_claim import WiringRowClaims, settle_guard
 
@@ -213,8 +215,13 @@ async def move_pending_join(
                     _log_moved_join_parked(there, left)
                 return False
             own = next(row for row in rows if row.id == read.id)
-            # Sent before the insert below: a port has one live row on each allocation.
             own.vlan_assignment_id = va_id
+            try:
+                # Before the insert below: a port has one live row on each allocation.
+                await db.flush()
+            except IntegrityError as exc:  # a row this pass did not wait for is on it now
+                await lose_round_on_unique_refusal(db, exc)
+                return False
             owed = L2PortAssignment(
                 reservation_id=read.reservation_id,
                 vlan_assignment_id=left,
