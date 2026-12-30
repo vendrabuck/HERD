@@ -3731,9 +3731,9 @@ async def end_fork_and_release_devices(
     no port left claimed by the reservation that had it.
 
     Neither raises. A fork that cabling does not archive holds no device back: the release
-    follows at once, and the sweep repeats each by itself. `device_ids` is empty when the
-    reservation held none. The transaction of `db`, a request's session, is ended first
-    (RES-POOL-1).
+    follows at once, and the sweep repeats each by itself. Only what is owed of `device_ids`
+    is released, so nothing for a reservation that held none. The transaction of `db`, a
+    request's session, is ended first (RES-POOL-1).
     """
     if db is not None:
         await _end_read_transaction(db)
@@ -5851,13 +5851,12 @@ async def cancel_reservation(
     ):
         return reservation
     # Compare-and-swap out of the status the row is LEAVING (issue #899). That
-    # status also decides the inventory release: only a PENDING_PROVISION or ACTIVE
+    # status also decides what is owed: only a PENDING_PROVISION or ACTIVE
     # row holds its exclusive devices (issue #897), a PENDING row holds nothing.
     # The expected status is exact so the pre-status is known precisely; if the row
     # moved since it was loaded (e.g. PENDING to PENDING_PROVISION) re-read it and
     # try again, and if it went terminal a concurrent writer already ended it: a
     # clean no-op with no event and no release, like the early return above.
-    held_devices = False
     # The real end (RES-STATUS-4): the request's clock, read once before the first
     # claim, so it is never later than the transition whichever attempt wins.
     cancelled_at = datetime.now(timezone.utc)
@@ -5866,7 +5865,6 @@ async def cancel_reservation(
         if await _claim_status_transition(
             db, reservation.id, (leaving,), ReservationStatus.CANCELLED, ended_at=cancelled_at
         ):
-            held_devices = leaving in _DEVICE_HOLDING_STATUSES
             break
         await db.refresh(reservation)
         if reservation.status in _TERMINAL_STATUSES:
@@ -5929,11 +5927,12 @@ async def cancel_reservation(
     )
 
     # The booking is already CANCELLED at this point, and its transaction stored that the
-    # release of its devices is owed. A release that fails here changes nothing about the
-    # cancel: the expiration sweep repeats it until inventory takes it (RES-HOLD-12).
+    # release of its devices is owed, if it held them. A release that fails here changes
+    # nothing about the cancel: the expiration sweep repeats it until inventory takes it
+    # (RES-HOLD-12).
     await end_fork_and_release_devices(
         reservation.id,
-        list(reservation.device_ids) if held_devices else [],
+        list(reservation.device_ids),
         "reservation_cancel_release_failed",
         context_label="cancel",
         user_id=user_id,

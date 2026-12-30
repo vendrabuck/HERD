@@ -521,14 +521,17 @@ async def test_a_process_that_stops_between_a_hold_and_its_write(inv, holding):
 @pytest.mark.parametrize("status", ["AVAILABLE", "RESERVED", "MAINTENANCE", "OFFLINE"])
 @pytest.mark.parametrize("exclusive", [True, False])
 async def test_only_an_exclusive_held_device_shown_available_is_written(
-    inv, holding, status, exclusive
+    inv, holding, status, exclusive, caplog
 ):
+    """Nor is any other found, which would log it and read it again on every tick."""
     device = _add_device(inv, status=status, exclusive=exclusive)
     await _insert(holding, device)
-    await sweep()
+    with caplog.at_level(logging.WARNING):
+        await sweep()
     wrong = holding in (PROVISION, ACTIVE) and status == "AVAILABLE" and exclusive
     assert inv.calls == ([([str(device)], "RESERVED")] if wrong else [])
     assert inv.status(device) == ("RESERVED" if wrong else status)
+    assert len(_actions(caplog, "held_device_shown_available")) == int(wrong)
     assert await _owed() == []
 
 
@@ -748,6 +751,27 @@ async def test_the_fork_is_archived_before_its_devices_are_released(inv, monkeyp
     order = _note_order(inv, monkeypatch, "_archive_reservation_fork_best_effort")
     await end(inv, device)
     assert order == ["fork", "AVAILABLE"]
+
+
+@pytest.mark.parametrize("path", ["cancel", "release", "failed provision"])
+async def test_a_request_holds_no_transaction_while_its_fork_is_archived(inv, monkeypatch, path):
+    """Cabling may take three times 10 seconds to answer (RES-POOL-1)."""
+    status = PROVISION if path == "failed provision" else ACTIVE
+    rid = await _insert(status, _add_device(inv, status="RESERVED"))
+    seen = []
+    async with Session() as s:
+
+        async def fork(reservation_id):
+            seen.append((reservation_id, s.in_transaction()))
+
+        monkeypatch.setattr(svc, "_archive_reservation_fork_best_effort", fork)
+        if path == "cancel":
+            await svc.cancel_reservation(s, rid, OWNER, "t")
+        elif path == "release":
+            await svc.release_reservation(s, rid, OWNER, "t")
+        else:
+            await svc.apply_provision_result(s, rid, succeeded=False, device_ids=[])
+    assert seen == [(rid, False)]
 
 
 async def test_an_edit_takes_the_wires_out_of_the_fork_before_it_releases_a_device(

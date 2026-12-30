@@ -271,8 +271,8 @@ as confirmed under its lock (RES-PATCH-15).
 - **RES-CANCEL-5.** A winning cancel writes the request's clock, read before its first
   attempt, as `ended_at` (RES-STATUS-4), stages `reservation.cancelled` whose `user_id` is
   the owner (also on an admin cancel), stamps the purpose marker, then requests a fork
-  archive (a no-op for a `PENDING` row, which has no fork), then releases devices
-  only if it left `PENDING_PROVISION` or `ACTIVE` (RES-HOLD-16). \
+  archive (a no-op for a `PENDING` row, which has no fork), then releases the devices it
+  owes, which is none for a row that left `PENDING` (RES-HOLD-12, RES-HOLD-16). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`cancel_reservation`) \
   Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_admin_cancel_any_records_canceller`); `services/reservations/tests/test_purpose_classify_marker.py` (`test_cancel_reservation_stamps_marker`); `services/reservations/tests/test_fork_archive_reconcile.py` (`test_cancel_reservation_archives_fork`); `services/reservations/tests/test_reservation_ended_at.py` (`test_site_cancel_that_loses_its_first_attempt_stores_the_clock_read_before_it`)
 - **RES-RELEASE-3.** Release on any status other than `ACTIVE` answers 200 with the
@@ -848,8 +848,9 @@ check ahead of a booking (section 8.18).
   (RES-FORK-21, and the first wiring event); a PATCH that adds exclusive devices to an
   `ACTIVE` reservation before it reserves them, a write that reads who has them
   (RES-HOLD-14); one that removes devices from such a reservation before the fork prune; every booking writer before the overlap
-  report's read again (RES-CONFLICT-10); every release of devices, which has a session of
-  its own (RES-HOLD-12); `GET /{id}/fork` before it creates a missing
+  report's read again (RES-CONFLICT-10); every path that ends a
+  reservation before it archives the fork (RES-HOLD-16); every release of devices, which has
+  a session of its own (RES-HOLD-12); `GET /{id}/fork` before it creates a missing
   fork; and Classify now before the classifier (RES-PURPOSE-13). The transaction is
   ended by a commit, after every write of the request is committed, so it writes
   nothing, and the rows already loaded stay loaded. No path sends a statement on its
@@ -1210,7 +1211,7 @@ within one tick as a rule (RES-HOLD-13 has the bound, section 13 the limits).
   or the prune (RES-FORK-17) by itself. Until that is done such a booking can still be refused
   its wiring. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`end_fork_and_release_devices`, `cancel_reservation`, `release_reservation`, `apply_provision_result`, `update_reservation`); `services/reservations/app/tasks/expiration.py` (`_run_expiration_cycle`) \
-  Pinned by: `services/reservations/tests/test_device_status_writes.py` (`test_the_fork_is_archived_before_its_devices_are_released`, `test_an_edit_takes_the_wires_out_of_the_fork_before_it_releases_a_device`, `test_a_fork_call_that_fails_holds_no_device_back`)
+  Pinned by: `services/reservations/tests/test_device_status_writes.py` (`test_the_fork_is_archived_before_its_devices_are_released`, `test_a_request_holds_no_transaction_while_its_fork_is_archived`, `test_an_edit_takes_the_wires_out_of_the_fork_before_it_releases_a_device`, `test_a_fork_call_that_fails_holds_no_device_back`)
 
 **Out of scope.** Wiring teardown on the hardware is execution's
 (`provisioning-and-wiring.md`).
