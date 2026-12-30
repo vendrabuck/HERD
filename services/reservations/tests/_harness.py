@@ -53,3 +53,16 @@ async def override_get_db():
 
 def override_bearer() -> HTTPAuthorizationCredentials:
     return HTTPAuthorizationCredentials(scheme="Bearer", credentials="fake-token")
+
+
+async def reads_reserved(device_ids) -> list[dict]:
+    """In place of `_fetch_devices_best_effort`: inventory answers, and every device is
+    exclusive and RESERVED. A release writes nothing for one it cannot read (RES-HOLD-13), so
+    a suite that asserts its writes and mocks no inventory has to answer the read."""
+    return [{"exclusive": True, "status": "RESERVED"} for _ in device_ids]
+
+
+def answer_the_read_of_a_release(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "app.services.reservation_service._fetch_devices_best_effort", reads_reserved
+    )

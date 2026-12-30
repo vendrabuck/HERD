@@ -3,8 +3,10 @@ RES-HOLD-12): inventory is stopped, an active reservation is cancelled, inventor
 started again, and the device is AVAILABLE after a tick of the sweep, so it can be booked
 from now.
 
-The other test runs the query the operations runbook gives for a device an earlier release
-left RESERVED, which no debt names. Self-seeded; inventory is started again whatever fails.
+The second test runs the query the operations runbook gives for a device an earlier release
+left RESERVED, which no debt names. The third sets a reserved device MAINTENANCE or OFFLINE
+as an admin does, and the status outlasts the reservation (issue #2531). Self-seeded;
+inventory is started again whatever fails.
 """
 
 import asyncio
@@ -15,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from ._reservation_teardown import cancel_reservation_checked
 from .conftest import _psql
 from .test_outbox_durability import _compose
 
@@ -115,3 +118,46 @@ async def test_the_runbooks_query_lists_a_reserved_device_nothing_holds(
             assert held not in listed()
     finally:
         await admin_client.delete(f"/reservations/{booked['id']}")
+
+
+@pytest.mark.parametrize("status", ["MAINTENANCE", "OFFLINE"])
+@pytest.mark.parametrize("end", ["cancel", "release", "taken off"])
+async def test_a_status_an_admin_sets_on_a_reserved_device_outlasts_the_reservation(
+    admin_client, fresh_devices, end, status
+):
+    """Set through inventory's own route while the reservation is ACTIVE (issue #2531). The
+    end leaves it, owes nothing, and a booking that starts now is refused."""
+    device, kept = [d["id"] for d in await fresh_devices(2)]
+    booked = await _book(admin_client, device, kept)
+    url, live = f"/reservations/{booked['id']}", True
+    try:
+        assert await _status(admin_client, device) == "RESERVED"
+        put = await admin_client.put(f"/inventory/devices/{device}", json={"status": status})
+        assert put.status_code == 200, put.text
+        if end == "cancel":
+            ended = await admin_client.delete(url)
+        elif end == "release":
+            ended = await admin_client.put(f"{url}/release")
+        else:
+            ended = await admin_client.patch(url, json={"device_ids": [kept]})
+        assert ended.is_success, ended.text
+        live = end == "taken off"
+
+        kept_status = "RESERVED" if end == "taken off" else "AVAILABLE"
+        assert await _status(admin_client, kept) == kept_status
+        assert (await _status(admin_client, device), _owed(booked["id"])) == (status, set())
+        now = datetime.now(timezone.utc)
+        refused = await admin_client.post(
+            "/reservations/",
+            json={
+                "device_ids": [device],
+                "purpose": "owed release",
+                "start_time": now.isoformat(),
+                "end_time": (now + timedelta(hours=1)).isoformat(),
+            },
+        )
+        assert refused.status_code == 422, refused.text
+        assert "not available" in refused.text
+    finally:
+        if live:
+            await cancel_reservation_checked(admin_client, booked["id"])

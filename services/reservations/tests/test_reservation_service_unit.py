@@ -8,6 +8,7 @@ import httpx
 import pytest
 from app.database import Base
 from app.models.outbox import OutboxEvent
+from app.models.owed_release import OwedRelease
 from app.models.reservation import (
     Reservation,
     ReservationDevice,
@@ -40,6 +41,8 @@ from app.services.reservation_service import (
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests._harness import answer_the_read_of_a_release
+
 
 async def _outbox(db, subject=None):
     """Return outbox rows (optionally filtered by subject) for assertions."""
@@ -56,6 +59,11 @@ TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 USER_ID = uuid.uuid4()
 DEVICE_A = uuid.uuid4()
 DEVICE_B = uuid.uuid4()
+
+
+@pytest.fixture(autouse=True)
+def _inventory_answers_the_release(monkeypatch):
+    answer_the_read_of_a_release(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -1048,8 +1056,6 @@ async def test_create_reservation_flip_failure_releases_the_whole_batch():
         mock_client.__aenter__ = AsyncMock(return_value=mock_client)
         mock_client.__aexit__ = AsyncMock(return_value=False)
         mock_client.post = AsyncMock(side_effect=fake_post)
-        # The release reads each device first; one it cannot read counts as exclusive.
-        mock_client.get = AsyncMock(side_effect=Exception("inventory 503"))
 
         with (
             patch(
@@ -1517,7 +1523,7 @@ async def test_release_reservation_tries_once_and_logs_when_inventory_fails(capl
 async def test_cancel_reservation_logs_per_device_fetch_failure_warning(caplog):
     """When the best-effort device fetch raises for one device, cancel logs a
     per-device warning naming that device and the "cancel" context, and the
-    device is still counted exclusive (its release is attempted)."""
+    device's release stays owed with no status written."""
     async with TestSessionLocal() as db:
         res = await _insert_reservation(db, device_ids=[DEVICE_A, DEVICE_B])
         order = [uuid.UUID(str(d)) for d in res.device_ids]
@@ -1537,6 +1543,7 @@ async def test_cancel_reservation_logs_per_device_fetch_failure_warning(caplog):
             caplog.at_level("WARNING", logger="app.services.reservation_service"),
         ):
             cancelled = await cancel_reservation(db, res.id, USER_ID, "token")
+        owed = (await db.execute(select(OwedRelease.device_id))).scalars().all()
 
     assert cancelled.status == ReservationStatus.CANCELLED
     warnings = [
@@ -1546,10 +1553,9 @@ async def test_cancel_reservation_logs_per_device_fetch_failure_warning(caplog):
     ]
     assert warnings, "expected a per-device fetch-failure warning naming the device"
     assert "cancel" in warnings[0].getMessage()
-    # The device whose fetch failed is still counted exclusive, so its release
-    # is attempted.
-    assert update_mock.await_count == 1
-    assert update_mock.call_args[0][0] == [DEVICE_A]
+    # Nothing is written for the device that could not be read, and it stays owed.
+    assert update_mock.await_count == 0
+    assert owed == [uuid.UUID(str(DEVICE_A))]
 
 
 @pytest.mark.asyncio
@@ -1575,6 +1581,7 @@ async def test_release_reservation_logs_per_device_fetch_failure_warning(caplog)
             caplog.at_level("WARNING", logger="app.services.reservation_service"),
         ):
             released = await release_reservation(db, res.id, USER_ID, "token")
+        owed = (await db.execute(select(OwedRelease.device_id))).scalars().all()
 
     assert released.status == ReservationStatus.COMPLETED
     warnings = [
@@ -1584,8 +1591,8 @@ async def test_release_reservation_logs_per_device_fetch_failure_warning(caplog)
     ]
     assert warnings, "expected a per-device fetch-failure warning naming the device"
     assert "release" in warnings[0].getMessage()
-    assert update_mock.await_count == 1
-    assert update_mock.call_args[0][0] == [DEVICE_B]
+    assert update_mock.await_count == 0
+    assert owed == [uuid.UUID(str(DEVICE_B))]
 
 
 @pytest.mark.asyncio
@@ -1672,8 +1679,8 @@ async def test_fetch_devices_best_effort_404_excludes_id():
 @pytest.mark.asyncio
 async def test_release_exclusive_devices_drops_404_fetch_result(caplog):
     """_release_exclusive_devices_best_effort must drop a _DeviceGoneFromInventory
-    result from the release set (logging INFO, not the "assuming exclusive"
-    WARNING) instead of re-POSTing a status update for a device inventory
+    result from the release set (logging INFO, not the "Could not fetch
+    device" WARNING) instead of re-POSTing a status update for a device inventory
     already reports gone, and must still release the other exclusive device."""
     fetch_results = [
         _DeviceGoneFromInventory(f"Device {DEVICE_A} not found in inventory"),

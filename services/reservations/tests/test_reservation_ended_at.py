@@ -305,7 +305,7 @@ def _inventory_seams(*, exclusive: bool, fail_flip: bool):
             for i in ids
         ]
 
-    async def update(ids, status, *, raise_on_failure=False, succeeded=None):
+    async def update(ids, status, *, only_from=None, raise_on_failure=False, succeeded=None):
         calls.append(([str(i) for i in ids], status))
         if status == "RESERVED" and fail_flip:
             raise RuntimeError("inventory down")
