@@ -105,11 +105,11 @@ import {
 import { bookingDiffers, isReservableAsSaved } from "@/lib/bookedCanvas";
 import { canvasHasUnsavedEdits } from "@/lib/forkDiff";
 import {
-  SAVED_TOPOLOGY_UNREAD_TEXT,
   cloneNameOf,
   clonedToReserveText,
   clonedWithoutCanvasText,
 } from "@/lib/reserveQuestion";
+import { useSavedTopologyCheck } from "@/hooks/useSavedTopologyCheck";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
 import { UNSAVED_TOPOLOGY_TEXT } from "@/lib/unsavedChanges";
@@ -1995,27 +1995,9 @@ function TopologyEditorInner() {
     navigate(`/topology/${clone.id}`);
   };
 
-  // Asked by the form right before it books: the topology may have been saved elsewhere
-  // since this page read it, so it is read again, past the cache and any read already
-  // out. A canvas that differs goes back to the question, and an unread one books
-  // nothing. A save that lands between this read and the booking is not seen. The answer
-  // for a form closed meanwhile says and changes nothing: the topology may have been saved
-  // from here since, and an older read must not replace that one in the cache.
-  const savedTopologyIsBookable = async (isAwaited: () => boolean): Promise<boolean> => {
-    if (!id) return true;
-    let saved: TopologyDetail;
-    try {
-      saved = await forTheAccountSignedIn(() => fetchTopology(id));
-    } catch {
-      if (isAwaited()) toast.error(SAVED_TOPOLOGY_UNREAD_TEXT);
-      return false;
-    }
-    if (!isAwaited()) return false;
-    if (!bookingDiffers(saved.canvas_data, persistableCanvas)) return true;
-    queryClient.setQueryData(["topologies", id], saved);
-    setReserveStep("question");
-    return false;
-  };
+  const savedTopologyIsBookable = useSavedTopologyCheck(id!, persistableCanvas, () =>
+    setReserveStep("question"),
+  );
 
   const {
     commit: commitToReservation,
@@ -2936,7 +2918,7 @@ function TopologyEditorInner() {
                 { id: RESERVATION_CREATED_TOAST_ID },
               )
             }
-            beforeCreate={savedTopologyIsBookable}
+            beforeCreate={id ? savedTopologyIsBookable : undefined}
             onClose={() => setReserveStep("closed")}
           />
         )}
