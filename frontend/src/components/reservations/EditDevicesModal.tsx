@@ -6,7 +6,7 @@ import { usePaginatedDevices } from "@/api/inventory";
 import { useDeviceNames } from "@/hooks/useDeviceNames";
 import toast from "react-hot-toast";
 import { TAKE_LINE_OFF_IN_LIVE_EDIT_TEXT } from "@/lib/deviceSetAfterSave";
-import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
+import { toastReservationChangeFailure } from "@/lib/windowConflictToast";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { MoreMatchesNotice } from "@/components/ui/MoreMatchesNotice";
 import { loadState, noItems } from "@/lib/loadState";
@@ -201,7 +201,7 @@ export function EditDevicesModal({ reservation, open, onClose, onUpdated }: Prop
       // again (issue #1939); any other refusal is the server's sentence.
       // A device the name map does not hold reads as words in the toast, never
       // its id (issue #2140, `windowConflictLines`).
-      toastReservationSaveFailure(
+      toastReservationChangeFailure(
         err,
         "Failed to update devices",
         names.nameOf,

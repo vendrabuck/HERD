@@ -3,6 +3,7 @@ import type {
   Connection,
   ConnectionCreate,
 } from "@/types/connection.types";
+import { isolated } from "@/lib/operatorText";
 
 /**
  * Pure staging arithmetic for the admin multi-connect dialog, kept out of the
@@ -24,6 +25,8 @@ export interface StagedLine {
   // counterpart). Also warning-only, and rendered by PortColumn's CABLED tag.
   sourceCabled: boolean;
   targetCabled: boolean;
+  // Found stored when the connections were read again after a batch with no usable answer.
+  stored?: boolean;
   // Set from a rejected bulk row after a partially failed submit.
   error: string | null;
 }
@@ -33,12 +36,15 @@ export function pairKey(portA: string, portB: string): string {
   return JSON.stringify([portA, portB]);
 }
 
+/** The two ports a connection joins, or would. */
+export type CableEnds = Pick<Connection, "device_a_id" | "port_a" | "device_b_id" | "port_b">;
+
 /**
- * Pair keys for connections that already join the two selected devices,
- * normalized to (A-side port, B-side port) order.
+ * The pairs of ports of the two selected devices that some connection joins, as
+ * `pairKey` in (A-side port, B-side port) order.
  */
 export function existingPairKeys(
-  connections: Connection[],
+  connections: readonly CableEnds[],
   deviceAId: string,
   deviceBId: string,
 ): Set<string> {
@@ -55,6 +61,45 @@ export function existingPairKeys(
     }
   }
   return keys;
+}
+
+/**
+ * The staged lines after a batch with no usable answer, once the connections were read
+ * again (`now`): a line is `stored` when its ports are joined by a connection that was
+ * not among those known when the batch was sent (`before`), whoever made it, also when an
+ * earlier one between them was deleted meanwhile. A line whose ports any connection joins
+ * is a duplicate.
+ */
+export function markStored(
+  lines: StagedLine[],
+  before: readonly Connection[],
+  now: readonly Connection[],
+  deviceAId: string,
+  deviceBId: string,
+): StagedLine[] {
+  const known = new Set(before.map((conn) => conn.id));
+  const joined = existingPairKeys(now, deviceAId, deviceBId);
+  const added = existingPairKeys(now.filter((conn) => !known.has(conn.id)), deviceAId, deviceBId);
+  return lines.map((line) => {
+    const key = pairKey(line.sourcePortName, line.targetPortName);
+    return { ...line, duplicate: joined.has(key), stored: added.has(key) };
+  });
+}
+
+/** How many of the lines sent `markStored` found stored. */
+export function storedText(lines: StagedLine[]): string {
+  const stored = lines.filter((line) => line.stored).length;
+  if (stored === 0) {
+    return (
+      "The connections were read again: none of this batch's connections was there yet. " +
+      "The batch may still be running, so wait a moment before you create them again."
+    );
+  }
+  return (
+    `The connections were read again: ${stored} of ${lines.length} staged ` +
+    `${lines.length === 1 ? "connection is" : "connections are"} stored. ` +
+    "Remove a stored line, or confirming creates it a second time."
+  );
 }
 
 /**
@@ -121,3 +166,20 @@ export function applyBulkResult(lines: StagedLine[], result: BulkConnectionResul
       "Fix the flagged lines and retry.",
   };
 }
+
+/**
+ * What a partly refused batch says once its dialog was closed (issue #2574): the counts,
+ * and each refused line with its reason, at most five of them.
+ */
+export function lateRefusalText(outcome: BulkOutcome, sent: number): string {
+  const { remaining } = outcome;
+  const named = remaining
+    .slice(0, REFUSED_LINES_SHOWN)
+    .map((line) => `${isolated(line.sourcePortName)} to ${isolated(line.targetPortName)} (${isolated(line.error ?? "")})`);
+  const more = remaining.length - named.length;
+  return (
+    `Created ${sent - remaining.length} of ${sent} connections. Rejected: ` +
+    `${named.join(", ")}${more > 0 ? `, and ${more} more` : ""}.`
+  );
+}
+const REFUSED_LINES_SHOWN = 5;

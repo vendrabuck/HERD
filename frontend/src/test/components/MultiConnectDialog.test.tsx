@@ -80,6 +80,7 @@ function baseProps(overrides: Partial<React.ComponentProps<typeof MultiConnectDi
   return {
     open: true,
     onSubmit: vi.fn().mockResolvedValue(ALL_CREATED),
+    onReadAgain: vi.fn().mockResolvedValue(EMPTY_CONNECTIONS),
     onSuccess: vi.fn(),
     onCancel: vi.fn(),
     ...overrides,
@@ -627,7 +628,7 @@ describe("MultiConnectDialog", () => {
   it("a request failure surfaces the server detail and keeps every line staged", async () => {
     const onSubmit = vi
       .fn()
-      .mockRejectedValue({ response: { data: { detail: "Admin role required" } } });
+      .mockRejectedValue({ response: { status: 409, data: { detail: "Admin role required" } } });
     const onSuccess = vi.fn();
     render(<MultiConnectDialog {...baseProps({ onSubmit, onSuccess })} />);
     pickBothDevices();
@@ -657,8 +658,8 @@ describe("MultiConnectDialog", () => {
       .mockResolvedValueOnce(refused(1))
       .mockResolvedValueOnce(refused(0))
       .mockResolvedValueOnce(refused(0))
-      .mockRejectedValueOnce({ response: { status: 500, data: { detail: "cabling is down" } } })
-      .mockRejectedValueOnce({ response: { status: 500, data: { detail: "cabling is down" } } });
+      .mockRejectedValueOnce({ response: { status: 503, data: { detail: "cabling is down" } } })
+      .mockRejectedValueOnce({ response: { status: 503, data: { detail: "cabling is down" } } });
     render(<MultiConnectDialog {...baseProps({ onSubmit })} />);
     pickBothDevices();
     connectViaClick("eth1", "0/0/1");

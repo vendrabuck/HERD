@@ -311,7 +311,7 @@ describe("ConfigPage: a save refused until the password is changed", () => {
 
   it.each([
     [403, "Forbidden"],
-    [500, CONFIG_CHANGE_FIRST_DETAIL],
+    [409, CONFIG_CHANGE_FIRST_DETAIL],
     [401, "This session has ended; sign in again"],
     [503, "The config password store is unusable; the config service log names the cause"],
   ])("keeps the editor open for another refusal: %i", async (status, detail) => {

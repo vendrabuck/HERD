@@ -25,6 +25,7 @@ import {
   expectCreditStackedUnderCard,
   tabToAuthorCredit,
 } from "../authorCredit";
+import { toastText } from "../toastText";
 
 function renderWithProviders(node: ReactNode) {
   const client = createQueryClient({
@@ -380,13 +381,23 @@ describe("ConfigPage change password (issue #1452)", () => {
           { status: 422 },
         ),
     ],
-    ["a 500", () => new HttpResponse(null, { status: 500 })],
   ])("keeps the generic toast for %s", async (_name, respond) => {
     capturePosts(respond);
     await openPasswordChange();
     submitNewPassword("a".repeat(8));
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("Failed to change password"));
     expect(toastError).toHaveBeenCalledTimes(1);
+  });
+
+  it("says after a 500 that the password may have been changed, until dismissed", async () => {
+    capturePosts(() => new HttpResponse(null, { status: 500 }));
+    await openPasswordChange();
+    submitNewPassword("a".repeat(8));
+    await waitFor(() =>
+      expect(toastError.mock.calls.map(([m]) => toastText(m))).toEqual([
+        "No usable answer came back, so the config password may have been changed. Check which password signs you in before trying again.",
+      ]),
+    );
   });
 });
 
@@ -598,7 +609,6 @@ describe("ConfigPage Save and Restart outcome (issue #1433)", () => {
       503,
       { detail: "The config password store is unusable; the config service log names the cause" },
     ],
-    ["500", 500, { detail: "Internal Server Error" }],
   ])("fails at once on a refusal from the config service, and clears the earlier panel: %s", async (_name, status, body) => {
     const { calls } = await openOnAnEarlierRun([OLD_DONE], () =>
       HttpResponse.json(body, { status }),
@@ -613,6 +623,20 @@ describe("ConfigPage Save and Restart outcome (issue #1433)", () => {
     } else {
       expect(screen.getByRole("button", { name: "Save and Restart" })).toBeEnabled();
     }
+  });
+
+  it("says that the services may be restarting when the config service answers the apply with a 500", async () => {
+    const { calls } = await openOnAnEarlierRun([OLD_DONE], () =>
+      HttpResponse.json({ detail: "Internal Server Error" }, { status: 500 }),
+    );
+    await clickSaveAndRestart(calls);
+    await waitFor(() =>
+      expect(toastError.mock.calls.map(([m]) => toastText(m))).toEqual([
+        "No usable answer came back, so the services may be restarting. Check service health before trying again.",
+      ]),
+    );
+    expect(calls.last).toBe(2);
+    expect(panel()).toBeNull();
   });
 
   it("fails without an apply when the save is refused, names the settings, and leaves the earlier run's labelled panel", async () => {
@@ -637,16 +661,17 @@ describe("ConfigPage Save and Restart outcome (issue #1433)", () => {
   });
 
   it.each([
-    ["the server's sentence", { detail: "Internal Server Error" }, "Internal Server Error"],
-    ["the generic text when it gave none", {}, "Failed to save or restart"],
-  ])("fails with %s, and no apply, when the save fails without a refusal list", async (_name, body, text) => {
+    ["the server's sentence", 403, { detail: "Forbidden" }, "Forbidden"],
+    ["what may have been saved after a 500", 500, { detail: "Internal Server Error" }, "No usable answer came back, so the configuration may have been saved; nothing was restarted. Check the settings before trying again."],
+    ["the generic text when it gave none", 403, {}, "Failed to save or restart"],
+  ])("fails with %s, and no apply, when the save fails without a refusal list", async (_name, status, body, text) => {
     const opened = stack({
       lasts: [NO_RUN],
       apply: () => HttpResponse.json(GOOD),
-      save: () => HttpResponse.json(body, { status: 500 }),
+      save: () => HttpResponse.json(body, { status }),
     });
     await clickSaveAndRestart(opened.calls);
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith(text));
+    await waitFor(() => expect(toastError.mock.calls.map(([m]) => toastText(m))).toContain(text));
     expect(opened.calls.apply).toBe(0);
   });
 

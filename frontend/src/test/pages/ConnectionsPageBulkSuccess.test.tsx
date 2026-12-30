@@ -35,9 +35,12 @@ vi.mock("@/stores/authStore", () => {
 });
 
 // Minimal stand-in exposing only the two buttons ConnectionsPage's wiring
-// depends on: submit (calls onSubmit then onSuccess, mirroring the real
+// depends on: submit (calls onSubmit, onSuccess, then onCancel, mirroring the real
 // dialog's own success path) and cancel.
 const mockOnSubmit = vi.fn();
+let mockItems: unknown[] = [];
+const createdRows = (count: number) =>
+  Array.from({ length: count }, (_, index) => ({ index, status: "created", connection_id: `c${index}`, error: null }));
 vi.mock("@/components/admin/connections/MultiConnectDialog", () => ({
   MultiConnectDialog: ({
     onSubmit,
@@ -52,8 +55,9 @@ vi.mock("@/components/admin/connections/MultiConnectDialog", () => ({
       <button
         onClick={async () => {
           mockOnSubmit();
-          const result = await onSubmit([{ fake: "item" }]);
+          const result = await onSubmit(mockItems);
           onSuccess(result.created);
+          onCancel();
         }}
       >
         mock-submit
@@ -94,11 +98,12 @@ beforeEach(() => {
 
 describe("ConnectionsPage bulk-create success wiring", () => {
   it("posts the bulk items through createConnectionsBulk and shows a pluralized toast on success", async () => {
+    mockItems = [{ fake: "a" }, { fake: "b" }, { fake: "c" }];
     let captured: unknown = null;
     server.use(
       http.post("/api/cabling/connections/bulk", async ({ request }) => {
         captured = await request.json();
-        return HttpResponse.json({ created: 3, results: [] }, { status: 200 });
+        return HttpResponse.json({ created: 3, rejected: 0, rows: createdRows(3) }, { status: 200 });
       }),
     );
     renderWithProviders(<ConnectionsPage />);
@@ -108,15 +113,16 @@ describe("ConnectionsPage bulk-create success wiring", () => {
     fireEvent.click(await screen.findByText("mock-submit"));
 
     await waitFor(() => expect(toastSuccess).toHaveBeenCalledWith("Created 3 connections"));
-    expect(captured).toEqual({ items: [{ fake: "item" }] });
+    expect(captured).toEqual({ items: mockItems });
     // The dialog closes on success.
     expect(screen.queryByText("mock-submit")).not.toBeInTheDocument();
   });
 
   it("uses the singular form for exactly one created connection", async () => {
+    mockItems = [{ fake: "a" }];
     server.use(
       http.post("/api/cabling/connections/bulk", () =>
-        HttpResponse.json({ created: 1, results: [] }, { status: 200 }),
+        HttpResponse.json({ created: 1, rejected: 0, rows: createdRows(1) }, { status: 200 }),
       ),
     );
     renderWithProviders(<ConnectionsPage />);

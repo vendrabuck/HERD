@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import apiClient, { rejectOnAbort, withClientTimeout } from "./client";
-import { PREFERENCES_TIMEOUT_MS } from "./userProfile";
+import { SETTINGS_SAVE_LIMIT_MS } from "./boundWrites";
+import apiClient from "./client";
 
 export interface Notification {
   id: string;
@@ -99,16 +99,10 @@ export async function fetchNotificationPreferences(): Promise<NotificationPrefer
 export async function updateNotificationPreferences(
   body: NotificationPreferencesUpdate,
 ): Promise<NotificationPreferences> {
-  // Bounded like the list settings save, which writes the same row: the Settings page holds
-  // its switches until this ends. The signal does not reach the wait on a token refresh
-  // after a 401, so that wait is raced against the bound.
-  const resp = await withClientTimeout(PREFERENCES_TIMEOUT_MS, (signal) =>
-    Promise.race([
-      apiClient.put<NotificationPreferences>("/notifications/notifications/preferences", body, {
-        signal,
-      }),
-      rejectOnAbort(signal),
-    ]),
+  const resp = await apiClient.put<NotificationPreferences>(
+    "/notifications/notifications/preferences",
+    body,
+    { limitMs: SETTINGS_SAVE_LIMIT_MS },
   );
   return resp.data;
 }

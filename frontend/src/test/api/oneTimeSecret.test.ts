@@ -3,34 +3,50 @@ import { describe, it, expect } from "vitest";
 
 import { UNREADABLE_ANSWER_CODE } from "@/api/answerGuard";
 import { isUsableApiTokenCreated } from "@/api/apiTokens";
-import { UnusableAnswerError, mayHaveBeenCreated } from "@/api/oneTimeSecret";
 import { isUsableWebhookCreated } from "@/api/webhooks";
+import { REFUSES_WITH_4XX_OR_503, UnusableAnswerError } from "@/lib/removalOutcome";
 
 // The failures of a create request that returns a one-time value, read as
 // "the server refused and created nothing" or "it may have created it"
 // (IAM-APITOK-13, INTEG-UI-8).
 
-function answered(status: number): AxiosError {
+function answered(status: number, data: unknown = {}): AxiosError {
   return new AxiosError("failed", "ERR_BAD_RESPONSE", undefined, undefined, {
     status,
-    data: {},
+    data,
   } as AxiosResponse);
 }
 
-describe("mayHaveBeenCreated", () => {
+describe("REFUSES_WITH_4XX_OR_503", () => {
   // Every 4xx: both routes refuse before they write anything.
   const REFUSALS = Array.from({ length: 100 }, (_, i) => 400 + i);
 
   it.each(REFUSALS)("a %i is a refusal: nothing was created", (status) => {
-    expect(mayHaveBeenCreated(answered(status))).toBe(false);
+    expect(REFUSES_WITH_4XX_OR_503(answered(status))).toBe(false);
   });
 
-  it("a 503 is a refusal: the key store refused, or the gateway did not pass the request on", () => {
-    expect(mayHaveBeenCreated(answered(503))).toBe(false);
+  it.each([
+    ["a sentence", { detail: "The signing key could not be stored" }],
+    ["a structured refusal", { detail: { error: "l3_config_unavailable" } }],
+  ])("a 503 a service wrote, with %s, is a refusal", (_what, data) => {
+    expect(REFUSES_WITH_4XX_OR_503(answered(503, data))).toBe(false);
+  });
+
+  // The gateway's own page, a proxy's, or a body cut short promises nothing.
+  it.each([
+    ["no body", undefined],
+    ["an empty body", ""],
+    ["the gateway's text", "no available server"],
+    ["a page", "<html>Service Unavailable</html>"],
+    ["JSON with no detail", { message: "Service Unavailable" }],
+    ["a blank detail", { detail: "  " }],
+    ["a null detail", { detail: null }],
+  ])("a 503 with %s leaves the outcome unknown", (_what, data) => {
+    expect(REFUSES_WITH_4XX_OR_503(answered(503, data))).toBe(true);
   });
 
   it.each([500, 501, 502, 504, 505, 507, 599])("a %i leaves the outcome unknown", (status) => {
-    expect(mayHaveBeenCreated(answered(status))).toBe(true);
+    expect(REFUSES_WITH_4XX_OR_503(answered(status))).toBe(true);
   });
 
   // Only a 4xx or a 503 is a refusal; a status outside 4xx and 5xx that
@@ -39,7 +55,7 @@ describe("mayHaveBeenCreated", () => {
   it.each([100, 101, 103, 199, 200, 204, 299, 300, 301, 302, 304, 307, 308, 399, 600, 0])(
     "a %i, neither a 4xx nor a 503, leaves the outcome unknown",
     (status) => {
-      expect(mayHaveBeenCreated(answered(status))).toBe(true);
+      expect(REFUSES_WITH_4XX_OR_503(answered(status))).toBe(true);
     },
   );
 
@@ -52,7 +68,7 @@ describe("mayHaveBeenCreated", () => {
     ["an error that is not a request's", new Error("boom")],
     ["nothing at all", undefined],
   ])("%s leaves the outcome unknown", (_case, err) => {
-    expect(mayHaveBeenCreated(err)).toBe(true);
+    expect(REFUSES_WITH_4XX_OR_503(err)).toBe(true);
   });
 });
 

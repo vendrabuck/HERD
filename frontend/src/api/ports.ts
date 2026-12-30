@@ -54,7 +54,7 @@ export function useCreatePort() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createPort,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["ports"] }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["ports"] }),
   });
 }
 
@@ -62,7 +62,7 @@ export function useCreatePortsBulk() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createPortsBulk,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["ports"] }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["ports"] }),
   });
 }
 

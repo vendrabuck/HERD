@@ -331,7 +331,7 @@ describe("AICommitDialog", () => {
       "Commit failed: devices: too many",
     ],
     ["a 503 with a sentence", 503, { detail: "Failed to fetch devices" }, "Commit failed: Failed to fetch devices"],
-    ["a gateway's 503", 503, "no available server", "Commit failed"],
+    ["a 503 with the service's sentence", 503, { detail: "Cabling is unavailable" }, "Commit failed: Cabling is unavailable"],
     [
       "a 500 relayed with the service's sentence",
       500,

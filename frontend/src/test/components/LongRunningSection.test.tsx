@@ -20,6 +20,7 @@ import { ReservationDetailModal } from "@/components/reservations/ReservationDet
 import { longRunningDeclaredText } from "@/lib/longRunning";
 import type { Reservation, ReservationStatus } from "@/types/reservation.types";
 import { server } from "../mocks/server";
+import { toastText } from "../toastText";
 
 // The holder's long-running test declaration on the detail modal's Details tab
 // (issue #1943, RES-LONGRUN-7), driven through the real modal, its real hooks,
@@ -260,7 +261,9 @@ describe("the long-running test on the Details tab (RES-LONGRUN-7)", () => {
     writeAnswer = () => new HttpResponse("Internal Server Error", { status: 500 });
     renderModal(BASE);
     fireEvent.click(section().getByRole("button", { name: "Save long-running test" }));
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Failed to save the long-running test"));
+    await waitFor(() => expect(toastError.mock.calls.map(([m]) => toastText(m))).toContain(
+        "No usable answer came back, so the long-running test may have been saved. Check the reservation before trying again.",
+      ));
   });
 
   it("Save and Clear are disabled while a request is out, so a second click sends nothing", async () => {

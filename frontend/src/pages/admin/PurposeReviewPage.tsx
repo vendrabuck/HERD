@@ -21,13 +21,17 @@ import {
   purposeCategoryLabel,
 } from "@/lib/purposeCategories";
 import { suggestionDistribution, suggestionTopCategory } from "@/lib/purposeClassify";
-import { errorDetail } from "@/lib/errors";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { ReadFailure, UnreadChoicesOption } from "@/components/ui/ReadFailure";
 import { NameOrWords } from "@/components/ui/NameOrWords";
 import { userLabel, type NameLabel } from "@/lib/nameLabels";
 import { loadState, type LoadableQuery } from "@/lib/loadState";
 import type { PurposeCategoriesResponse, PurposeReviewItem } from "@/types/reservation.types";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
+
+const ACCEPT_ANSWER_LOST_TEXT = answerLostText("the suggestion may have been accepted");
+const DISMISS_ANSWER_LOST_TEXT = answerLostText("the suggestion may have been dismissed");
+const BACKFILL_ANSWER_LOST_TEXT = answerLostText("the reservations may have been marked for classification");
 
 // Admin review surface for AI purpose suggestions (issue #646 phase 2, ADR
 // 0013 point 10). Lists reservations that carry a suggestion still awaiting
@@ -95,7 +99,7 @@ export function PurposeReviewPage() {
       toast.success("Accepted");
     } catch (err) {
       restore(id);
-      toast.error(errorDetail(err, "Failed to accept suggestion"));
+      toastWriteFailure(err, ACCEPT_ANSWER_LOST_TEXT, "Failed to accept suggestion");
     }
   };
 
@@ -106,7 +110,7 @@ export function PurposeReviewPage() {
       toast.success("Dismissed");
     } catch (err) {
       restore(id);
-      toast.error(errorDetail(err, "Failed to dismiss suggestion"));
+      toastWriteFailure(err, DISMISS_ANSWER_LOST_TEXT, "Failed to dismiss suggestion");
     }
   };
 
@@ -115,7 +119,7 @@ export function PurposeReviewPage() {
       const result = await backfill.mutateAsync();
       toast.success(`Marked ${result.marked} reservations for classification`);
     } catch (err) {
-      toast.error(errorDetail(err, "Failed to classify history"));
+      toastWriteFailure(err, BACKFILL_ANSWER_LOST_TEXT, "Failed to classify history");
     }
   };
 

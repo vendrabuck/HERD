@@ -2,6 +2,8 @@ import axios from "axios";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useConfigStore } from "@/stores/configStore";
 import { rejectUnreadableAnswer } from "./answerGuard";
+import { RESTART_WAIT_MS } from "@/lib/configRestart";
+import { boundWrites } from "./boundWrites";
 import { sendBodiesAsBuilt } from "./sendAsBuilt";
 
 const configClient = axios.create({
@@ -11,6 +13,9 @@ const configClient = axios.create({
 
 // Every body is sent exactly as the caller built it (`sendAsBuilt.ts`).
 sendBodiesAsBuilt(configClient);
+
+// Every write ends within its limit (`boundWrites.ts`).
+boundWrites(configClient);
 
 // A 2xx the caller cannot read as JSON is an error, never data (issue #1320).
 configClient.interceptors.response.use(rejectUnreadableAnswer);
@@ -149,7 +154,9 @@ export function useSaveConfigSettings() {
 export function useApplyConfig() {
   return useMutation({
     mutationFn: async () => {
-      const { data } = await configClient.post("/apply");
+      const { data } = await configClient.post("/apply", undefined, {
+        limitMs: RESTART_WAIT_MS,
+      });
       return data as RestartResult;
     },
   });

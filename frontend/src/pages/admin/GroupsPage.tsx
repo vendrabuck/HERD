@@ -4,7 +4,7 @@ import toast from "react-hot-toast";
 import { usePaginatedGroups, useDeleteGroup } from "@/api/groups";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { toastWriteFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 import { ROW_PRIMARY_CONTROL_CLASS, rowClick } from "@/lib/rowNavigation";
@@ -37,7 +37,7 @@ export function GroupsPage() {
       listRead.succeeded();
       toast.success("Group deleted");
     } catch (err: unknown) {
-      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete group");
+      toastWriteFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete group");
     }
     setDeleteId(null);
   };

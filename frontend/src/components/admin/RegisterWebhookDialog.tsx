@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import toast from "react-hot-toast";
-import { mayHaveBeenCreated } from "@/api/oneTimeSecret";
+import { toastWriteFailure } from "@/lib/removalOutcome";
 import { useRegisterWebhook } from "@/api/webhooks";
 import { Modal } from "@/components/ui/Modal";
 import { OneTimeSecretPanel } from "@/components/admin/OneTimeSecretPanel";
@@ -8,7 +8,6 @@ import {
   OneTimeSecretLeaveGuard,
   type OneTimeSecretStage,
 } from "@/components/admin/OneTimeSecretLeaveGuard";
-import { errorDetail } from "@/lib/errors";
 import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import { UNSAVED_WEBHOOK_KEY_SHOWN_TEXT, UNSAVED_WEBHOOK_REGISTERING_TEXT } from "@/lib/unsavedChanges";
@@ -42,7 +41,7 @@ const FIELD_CLASS =
  * success: the admin gets an error saying the webhook was registered but its
  * key was not shown, to delete it and register it again (a key cannot be
  * rotated otherwise, INTEG-HOOK-26). A failure that is not a refusal the
- * server wrote (`mayHaveBeenCreated`: no answer, an unreadable or unusable
+ * server wrote (`toastWriteFailure`: no answer, an unreadable or unusable
  * one, a 500, 502, or 504, any status that is neither a 4xx nor a 503) says
  * the webhook may have been registered, and the list is refetched either
  * way. That toast and the late answer's stay until the admin dismisses them.
@@ -147,8 +146,7 @@ function RegisterWebhookFlow({
       // A refusal the server wrote registered nothing; any other failure may
       // have, and the list (refetched whatever the outcome) shows it. That
       // toast asks for an action, so it stays until dismissed.
-      if (mayHaveBeenCreated(err)) toastErrorUntilDismissed(ANSWER_LOST_TEXT);
-      else toast.error(errorDetail(err, "Failed to register webhook"));
+      toastWriteFailure(err, ANSWER_LOST_TEXT, "Failed to register webhook");
     }
   };
 

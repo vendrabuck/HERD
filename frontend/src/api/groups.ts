@@ -98,7 +98,7 @@ export function useCreateGroup() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createGroup,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["groups"] }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["groups"] }),
   });
 }
 
@@ -106,7 +106,7 @@ export function useUpdateGroup() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: updateGroup,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["groups"] }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["groups"] }),
   });
 }
 

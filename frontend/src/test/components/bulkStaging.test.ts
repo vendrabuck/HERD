@@ -3,6 +3,7 @@ import {
   applyBulkResult,
   buildBulkItems,
   existingPairKeys,
+  lateRefusalText,
   pairKey,
   type StagedLine,
 } from "@/components/admin/connections/bulkStaging";
@@ -160,5 +161,21 @@ describe("applyBulkResult", () => {
     expect(outcome.summary).toBe(
       "Created 0 of 1 connection, 1 rejected. Fix the flagged lines and retry.",
     );
+  });
+});
+
+describe("lateRefusalText", () => {
+  const refused = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({ ...line(`l${i}`, `a${i}`, `b${i}`), error: "no" }));
+
+  it("names at most five refused lines and counts the rest", () => {
+    const text = lateRefusalText({ remaining: refused(7), summary: null }, 9);
+    expect(text).toMatch(/^Created 2 of 9 connections\. Rejected: /);
+    expect(text.match(/ to /g)).toHaveLength(5);
+    expect(text).toMatch(/, and 2 more\.$/);
+  });
+
+  it("counts none when five are all", () => {
+    expect(lateRefusalText({ remaining: refused(5), summary: null }, 5)).not.toMatch(/more/);
   });
 });

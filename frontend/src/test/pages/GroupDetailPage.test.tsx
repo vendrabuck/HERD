@@ -49,6 +49,8 @@ vi.mock("@/components/ui/TransferList", () => ({
 import { server } from "../mocks/server";
 import { GroupDetailPage } from "@/pages/admin/GroupDetailPage";
 import { useAuthStore } from "@/stores/authStore";
+import { toastText } from "../toastText";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 
 function renderWithProviders(node: ReactNode) {
   const client = createQueryClient({
@@ -243,7 +245,9 @@ describe("GroupDetailPage", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
-    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Failed to save group"));
+    await waitFor(() => expect(vi.mocked(toast.error).mock.calls.map(([m]) => toastText(m))).toContain(
+        "No usable answer came back, so the group may have been saved. Check the User Groups page before trying again.",
+      ));
   });
 
   it("assigns a member and shows the added-with-skipped count", async () => {
@@ -290,7 +294,7 @@ describe("GroupDetailPage", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "assign-u2" }));
 
-    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("user not found"));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("user not found", { className: BREAK_ANYWHERE_CLASS }));
   });
 
   it("falls back to a generic message when assigning a member fails with no detail", async () => {
@@ -305,7 +309,9 @@ describe("GroupDetailPage", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "assign-u2" }));
 
-    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Failed to add members"));
+    await waitFor(() => expect(vi.mocked(toast.error).mock.calls.map(([m]) => toastText(m))).toContain(
+        "No usable answer came back, so the members may have been added. Check the list before trying again.",
+      ));
   });
 
   it("unassigns a member and shows the removed count", async () => {

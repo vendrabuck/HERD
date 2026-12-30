@@ -9,6 +9,7 @@ import { server } from "../mocks/server";
 import {
   usePaginatedConnections,
   useDeviceConnections,
+  useReadDeviceConnections,
   useCreateConnection,
   useCreateConnectionsBulk,
   useDeleteConnection,
@@ -58,6 +59,42 @@ describe("connections api hooks", () => {
     });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(result.current.data).toEqual([CONN]);
+  });
+
+  it("useReadDeviceConnections replaces the read under way of its device alone, and nobody sees an error", async () => {
+    const cable = { id: "c1", device_a_id: "d1", port_a: "p1", device_b_id: "d2", port_b: "p2" };
+    const asked: (string | null)[] = [];
+    let answerFirst!: () => void;
+    const first = new Promise<void>((resolve) => (answerFirst = resolve));
+    server.use(
+      http.get("/api/cabling/connections", async ({ request }) => {
+        const id = new URL(request.url).searchParams.get("device_id");
+        const isFirst = !asked.includes(id);
+        asked.push(id);
+        if (isFirst) await first;
+        const items = isFirst && id === "d1" ? [] : [cable];
+        return HttpResponse.json({ items, total: items.length, skip: 0, limit: 500 });
+      }),
+    );
+    const seen: string[] = [];
+    const { result } = renderHook(
+      () => {
+        const device = useDeviceConnections("d1");
+        seen.push(device.status);
+        return { device, list: usePaginatedConnections(0, 50), read: useReadDeviceConnections() };
+      },
+      { wrapper },
+    );
+    await waitFor(() => expect(asked).toHaveLength(2));
+    await act(async () => expect(await result.current.read("d1")).toEqual([cable]));
+    await waitFor(() => expect(result.current.device.data).toEqual([cable]));
+    expect(result.current.list.fetchStatus).toBe("fetching");
+    answerFirst();
+    await waitFor(() => expect(result.current.list.data?.items).toEqual([cable]));
+    // The replaced read's own answer, an empty list, is not taken.
+    expect(result.current.device.data).toEqual([cable]);
+    expect(seen).not.toContain("error");
+    expect([...asked].sort()).toEqual(["d1", "d1", null]);
   });
 
   it("useCreateConnection POSTs the body", async () => {

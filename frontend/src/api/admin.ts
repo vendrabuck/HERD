@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import type { ProfileUpdate, User } from "@/types/auth.types";
 import type { PaginatedResponse } from "@/types/pagination.types";
+import { SETTINGS_SAVE_LIMIT_MS } from "./boundWrites";
 import apiClient from "./client";
 import { readAgainWithoutWaiting } from "./readAgain";
 import { fetchAllPages } from "./paging";
@@ -23,14 +24,16 @@ async function setUserRole({ userId, role }: { userId: string; role: string }): 
   return resp.data;
 }
 
-async function updateUserProfile({
+export async function updateUserProfile({
   userId,
   profile,
 }: {
   userId: string;
   profile: ProfileUpdate;
 }): Promise<User> {
-  const resp = await apiClient.patch<User>(`/auth/users/${userId}/profile`, profile);
+  const resp = await apiClient.patch<User>(`/auth/users/${userId}/profile`, profile, {
+    limitMs: SETTINGS_SAVE_LIMIT_MS,
+  });
   return resp.data;
 }
 
@@ -54,7 +57,7 @@ export function useSetUserRole() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: setUserRole,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["adminUsers"] }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["adminUsers"] }),
   });
 }
 
@@ -67,12 +70,13 @@ export function useUpdateUserProfile() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: updateUserProfile,
+    networkMode: "always",
     onSuccess: (user) => {
       const current = queryClient.getQueryData<User>(["currentUser"]);
       if (current && current.id === user.id) {
         queryClient.setQueryData(["currentUser"], user);
       }
-      queryClient.invalidateQueries({ queryKey: ["adminUsers"] });
     },
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["adminUsers"] }),
   });
 }

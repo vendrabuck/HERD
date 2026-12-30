@@ -63,9 +63,7 @@ export function useCreateHypervisor() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createHypervisor,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["hypervisors"] });
-    },
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["hypervisors"] }),
   });
 }
 
@@ -73,9 +71,7 @@ export function useUpdateHypervisor() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: updateHypervisor,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["hypervisors"] });
-    },
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["hypervisors"] }),
   });
 }
 

@@ -59,7 +59,7 @@ const PORT_READERS: Record<string, string> = {
   "/src/components/topology-editor/QuickConnectPopover.tsx": PICKS,
   "/src/components/topology-editor/ElementAttachDialog.tsx": PICKS,
   "/src/components/admin/connections/MultiConnectDialog.tsx": PICKS,
-  "/src/pages/admin/ConnectionsPage.tsx": PICKS,
+  "/src/components/admin/connections/CreateConnectionDialog.tsx": PICKS,
   "/src/api/ports.ts": "defines the two reads",
   "/src/components/devices/PortsSection.tsx": "lists a device's ports to read, add, and delete",
   "/src/components/reservations/ReservationInventoryTab.tsx": "lists a device's ports to read",

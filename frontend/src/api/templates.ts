@@ -86,7 +86,7 @@ export function useCreateTemplate() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createTemplate,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["templates"] }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["templates"] }),
   });
 }
 
@@ -94,6 +94,7 @@ export function useUpdateTemplate() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: updateTemplate,
+    onError: () => readAgainWithoutWaiting(queryClient, { queryKey: ["templates"] }),
     onSuccess: (updated, { id }) => {
       // Issue #1660: the update answers the template as stored, in the shape
       // the detail read answers (both are TemplateResponse, unredacted for the

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import { useAllUsers } from "@/api/admin";
 import { useCreateApiToken } from "@/api/apiTokens";
-import { mayHaveBeenCreated } from "@/api/oneTimeSecret";
+import { toastWriteFailure } from "@/lib/removalOutcome";
 import { Modal } from "@/components/ui/Modal";
 import { LoadError } from "@/components/ui/LoadError";
 import { OneTimeSecretPanel } from "@/components/admin/OneTimeSecretPanel";
@@ -11,7 +11,6 @@ import {
   type OneTimeSecretStage,
 } from "@/components/admin/OneTimeSecretLeaveGuard";
 import { canMintForPrincipal, expiryChoice, mintableRoles } from "@/lib/apiTokens";
-import { errorDetail } from "@/lib/errors";
 import { loadState } from "@/lib/loadState";
 import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
 import { NameOrWords } from "@/components/ui/NameOrWords";
@@ -46,7 +45,7 @@ const FIELD_CLASS =
  * before a reload or a tab close (`OneTimeSecretLeaveGuard`); and an answer
  * that lands after the flow unmounted is never reported as a success: the
  * admin gets an error saying the token was created but not shown, to revoke
- * it. A failure that is not a refusal the server wrote (`mayHaveBeenCreated`:
+ * it. A failure that is not a refusal the server wrote (`toastWriteFailure`:
  * no answer, an unreadable or unusable one, a 500, 502, or 504, any status
  * that is neither a 4xx nor a 503) says the token may have been created, and
  * the list is refetched either way. That toast and the late answer's stay
@@ -206,8 +205,7 @@ function CreateApiTokenFlow({
       // A refusal the server wrote created nothing; any other failure may
       // have, and the list (refetched whatever the outcome) shows it. That
       // toast asks for an action, so it stays until dismissed.
-      if (mayHaveBeenCreated(err)) toastErrorUntilDismissed(ANSWER_LOST_TEXT);
-      else toast.error(errorDetail(err, "Failed to create API token"));
+      toastWriteFailure(err, ANSWER_LOST_TEXT, "Failed to create API token");
     }
   };
 

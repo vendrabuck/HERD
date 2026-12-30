@@ -6,6 +6,7 @@
 // name (template ref by template name), template by name (driver ref by driver
 // name), topology by name (canvas device refs by device name).
 
+import { LONG_WRITE_LIMIT_MS } from "./boundWrites";
 import apiClient from "./client";
 
 export type BulkFormat = "csv" | "json";
@@ -58,6 +59,7 @@ async function importResource(
   const resp = await apiClient.post<BulkImportReport>(`/${resourcePath}/import`, form, {
     params: { format, dry_run: dryRun },
     headers: { "Content-Type": "multipart/form-data" },
+    limitMs: LONG_WRITE_LIMIT_MS,
   });
   return resp.data;
 }
