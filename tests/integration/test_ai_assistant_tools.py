@@ -34,6 +34,7 @@ answer prove that every result made the round trip. No gate runs the `ai_model`
 tests any more; they are the opt-in `make test-integration-ai`.
 """
 
+import asyncio
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -47,6 +48,7 @@ from _ai_helpers import (
     require_ai_mock,
     skip_on_ai_mock,
 )
+from conftest import _psql
 
 pytestmark = pytest.mark.asyncio
 
@@ -692,6 +694,54 @@ async def _ask_on_the_mock_in(base_url, admin_token, reservation_id, question, c
     body = resp.json()
     assert body["stop_reason"] == "end_turn"
     return body
+
+
+def _stored_texts(conversation_id: str) -> list[str]:
+    """The conversation's messages in order, each as its role and its first text."""
+    read = _psql(
+        "SELECT role || ': ' || coalesce(content_blocks -> 0 ->> 'text', "
+        "content_blocks -> 0 ->> 'type') FROM ai_orchestrator.assistant_messages "
+        f"WHERE conversation_id = '{uuid.UUID(conversation_id)}' ORDER BY position",
+        tuples_only=True,
+    )
+    assert read.returncode == 0, read.stderr
+    return read.stdout.splitlines()
+
+
+async def test_turns_whose_reader_leaves_on_the_mock_are_stored_whole(
+    base_url, admin_token, admin_reservation
+):
+    """Issue #2471 (AI-STREAM-8) through the gateway and the real server: each streamed
+    question is left at its first frame, and the connection closed; every turn still runs
+    its tool and is stored with its answer, after the one before it."""
+    require_ai_mock()
+    reservation, device = admin_reservation
+    first = await _ask_on_the_mock(base_url, admin_token, reservation["id"], "hello")
+    conversation = first["conversation_id"]
+    question = f"herd-ai-mock:read {device['id']}"
+
+    async with httpx.AsyncClient(verify=False, timeout=30.0) as client:
+        for turns in range(1, 4):
+            async with client.stream(
+                "POST",
+                f"{base_url}/ai/reservations/{reservation['id']}/assistant/stream",
+                json={"question": question, "conversation_id": conversation},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            ) as resp:
+                assert resp.status_code == 200
+                assert await anext(resp.aiter_lines()) == "event: status"
+            # Until then the next question is refused (AI-CONV-14).
+            async with asyncio.timeout(20):
+                while _stored_texts(conversation).count(f"USER: {question}") < turns:
+                    await asyncio.sleep(0.5)
+
+    turn = [
+        f"USER: {question}",
+        "ASSISTANT: tool_use",
+        "TOOL: tool_result",
+        f"ASSISTANT: herd-ai-mock answer: the device is named {device['name']}",
+    ]
+    assert _stored_texts(conversation)[-12:] == turn * 3
 
 
 async def test_assistant_without_a_directive_on_the_mock_gets_the_default_answer(

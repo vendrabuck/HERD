@@ -380,17 +380,53 @@ async def test_record_failed_usage_disabled_quota_writes_no_row(set_quota):
         assert await usage_repo.get_today_total(db, USER) == 0
 
 
-async def test_record_failed_usage_swallows_a_metering_failure(set_quota, monkeypatch):
-    """The caller is about to surface its own error; a metering failure must
-    not replace it."""
+async def _after_an_answer(db, usage):
+    await usage_repo.record_usage(db, USER, usage, fallback_text="q")
+
+
+async def _after_an_error(db, usage):
+    await usage_repo.record_failed_usage(db, USER, usage)
+
+
+@pytest.mark.parametrize("record", [_after_an_answer, _after_an_error])
+@pytest.mark.parametrize("fails", ["the insert", "the commit", "and the rollback"])
+async def test_tokens_that_cannot_be_booked_are_logged_and_the_session_goes_on(
+    set_quota, monkeypatch, caplog, record, fails
+):
+    """The request's own outcome stands by then, so nothing is raised; the line names
+    what the quota is short of, and never the database's own words (AI-QUOTA-9)."""
     set_quota(1000)
 
-    async def broken_add_tokens(*_args, **_kwargs):
-        raise RuntimeError("db down")
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("db down at 10.0.0.9")
 
-    monkeypatch.setattr(usage_repo, "add_tokens", broken_add_tokens)
     async with TestSessionLocal() as db:
-        await usage_repo.record_failed_usage(db, USER, Usage(input_tokens=5, output_tokens=5))
+        if fails == "the insert":
+            monkeypatch.setattr(usage_repo, "add_tokens", broken)
+        else:
+            monkeypatch.setattr(db, "commit", broken)
+        real_rollback, rolled_back = db.rollback, []
+
+        async def rollback():
+            rolled_back.append(True)
+            await (broken() if fails == "and the rollback" else real_rollback())
+
+        monkeypatch.setattr(db, "rollback", rollback)
+        await record(db, Usage(input_tokens=5, output_tokens=7))
+        assert rolled_back == [True]
+        monkeypatch.undo()
+        # The next statement of the request works, and none of the tokens are there.
+        if fails != "and the rollback":
+            set_quota(1000)
+            assert await usage_repo.get_today_total(db, USER) == 0
+
+    lines = [r for r in caplog.records if r.name == usage_repo.logger.name]
+    names = ["ai_usage_not_recorded", "ai_usage_rollback_failed"]
+    assert [r.getMessage() for r in lines] == names[: 1 + (fails == "and the rollback")]
+    assert {r.levelname for r in lines} == {"ERROR"}
+    assert {r.error_class for r in lines} == {"RuntimeError"}
+    assert (lines[0].user_id, lines[0].input_tokens, lines[0].output_tokens) == (str(USER), 5, 7)
+    assert "10.0.0.9" not in caplog.text
 
 
 def test_usage_of_reads_only_a_real_usage():
