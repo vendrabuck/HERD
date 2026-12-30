@@ -52,6 +52,9 @@ APP_DIR = Path(execution_service.__file__).resolve().parents[1]
 BUILDERS = {"build_context", "_build_recipe_context"}
 FIELD_DATA_READS = {
     ("services/execution_service.py", "build_context"): "the context builder itself",
+    ("services/execution_service.py", "_recipe_output_in_run"): (
+        "stores a recipe's returned field_data by its template's field types (DYN-CTX-6)"
+    ),
     ("services/nats_consumer.py", "_create_dynamic_device"): (
         "sends a recipe's returned field_data to inventory's internal create"
     ),

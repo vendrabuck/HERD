@@ -542,6 +542,23 @@ async def test_run_output_that_is_not_json_is_masked_line_by_line():
     )
 
 
+async def test_run_list_passes_on_a_recipe_runs_output_as_the_run_stores_it():
+    """Execution stores a recipe's `field_data` by the template's field types (DYN-CTX-6),
+    a password field no keyword names (`console_pin`) included; the tool adds its own mask
+    where a key's name asks for it and leaves the rest."""
+    mask = "***REDACTED***"
+    field_data = {"mgmt_ip": "10.0.0.9", "console_pin": mask, "root_password": mask}
+    output = {"success": True, "instance_ref": "vm-1", "field_data": field_data}
+    rows = [
+        _run_row(action="create_instance", output=json.dumps(output)),
+        _run_row(action="create_instance", output=json.dumps(mask)),
+    ]
+    result = await _runs({"items": rows, "total": 2, "skip": 0, "limit": 20})
+    ruled, withheld = (json.loads(row["output"]) for row in json.loads(result["content"])["items"])
+    assert ruled == {**output, "field_data": {**field_data, "root_password": REDACTED_VALUE}}
+    assert withheld == mask
+
+
 async def test_run_list_without_credentials_is_returned_whole_and_marked_false():
     rows = [_run_row(output=json.dumps({"success": True, "applied": ["ip route 0.0.0.0/0 eth1"]}))]
     result = await _runs({"items": rows, "total": 1, "skip": 0, "limit": 20})
