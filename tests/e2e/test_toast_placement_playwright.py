@@ -237,7 +237,9 @@ def test_inventory_list_toasts_cover_no_control_at_the_bottom(pw_page):
 
     def fail_create(route):
         if route.request.method == "POST":
-            route.fulfill(status=500, json={"detail": "injected by the #942 e2e test"})
+            # A refusal: its toast ends by itself. After a 500 the page says that the
+            # write may have been done, and that toast stays until dismissed.
+            route.fulfill(status=409, json={"detail": "injected by the #942 e2e test"})
         else:
             route.continue_()
 
@@ -374,7 +376,9 @@ def test_config_toasts_cover_no_control_at_the_page_end(pw_page):
 
     def fail_save(route):
         if route.request.method == "PUT":
-            route.fulfill(status=500, json={"detail": "injected by the #988 e2e test"})
+            # A refusal: its toast ends by itself. After a 500 the page says that the
+            # write may have been done, and that toast stays until dismissed.
+            route.fulfill(status=409, json={"detail": "injected by the #988 e2e test"})
         else:
             route.continue_()
 
