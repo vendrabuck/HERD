@@ -785,7 +785,7 @@ deleted, and can be booked.
 - **INV-DEV-1.** A device name is 1 to 255 characters and unique; a duplicate answers
   409 `Device with name '<name>' already exists` on create and on rename. \
   Enforced in: `services/inventory/app/schemas/device.py` (`DeviceCreate`, `DEVICE_NAME_MAX_LENGTH`); `services/inventory/app/services/inventory_service.py` (`create_device`, `update_device`, `_device_write_refused`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_create_device_duplicate_name`, `test_update_device_duplicate_name`); `services/inventory/tests/test_schema_bounds.py` (`test_device_create_name_empty_rejected`, `test_device_create_name_over_cap_rejected`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_device_create_whose_name_is_taken_is_a_name_clash`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`)
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_create_device_duplicate_name`, `test_update_device_duplicate_name`); `services/inventory/tests/test_schema_bounds.py` (`test_device_create_name_empty_rejected`, `test_device_create_name_over_cap_rejected`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_device_create_whose_name_is_taken_is_a_name_clash`); `services/inventory/tests/test_device_stored_with_its_group_live_pg.py` (`test_of_two_creates_of_one_name_exactly_one_stores_its_device`); `services/inventory/tests/test_refusal_wording.py` (`test_a_taken_name_answers_409_naming_it`)
 - **INV-DEV-2.** `POST /devices` accepts only a template of type `device`: an unknown
   template answers 422 `Template not found`, a port or dynamic template 422. A device
   another request deleted between the create's commit and its read-back
@@ -798,16 +798,27 @@ deleted, and can be booked.
   Enforced in: `services/inventory/app/services/inventory_service.py` (`create_device`) \
   Pinned by: `services/inventory/tests/test_devices.py` (`test_create_device_blocked_when_template_vendor_unknown`, `test_create_device_succeeds_when_template_identity_known`)
 - **INV-DEV-4.** A new device joins the `No Pool` device group, when that group exists.
-  The membership is committed after the device, so the database can refuse it: a
-  unique violation (SQLSTATE 23505, the device already a member) or a foreign-key
-  refusal (23503: another request deleted the device, or the group, after the device's
-  commit), both through `db_refusal.sqlstate_of`, leaves the membership out; any other
-  refusal propagates, a 500. The create reads its device back after the membership
-  (`db_refusal.read_committed`), since a refused membership's rollback expires the
-  device the session held: a device gone answers 404 `Device not found`, never a 500
-  (issue #1829). \
-  Enforced in: `services/inventory/app/services/inventory_service.py` (`create_device`, `_read_back_created_device`); `services/inventory/app/services/device_group_service.py` (`add_device_to_no_pool`); `services/inventory/app/services/db_refusal.py` (`read_committed`) \
-  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_new_device_auto_assigned_to_no_pool`); `services/inventory/tests/test_device_group_service_unit.py` (`test_add_device_to_no_pool_no_group`, `test_add_device_to_no_pool_duplicate`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_device_deleted_before_its_no_pool_membership_answers_404`, `test_a_device_create_joins_no_pool_and_answers_the_stored_row`, `test_a_refusal_that_is_not_a_unique_violation_is_never_answered_as_one`, `test_a_unique_violation_keeps_its_documented_answer`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_deleted_before_its_no_pool_membership_answers_404`)
+  The device and its membership are stored in one transaction, both or neither, whoever
+  creates the device (`POST /devices`, an import row, the internal dynamic instance
+  create): `_store_new_device` is the one place a device is stored (issue #2599). When the
+  membership cannot be written, or anything else fails before the commit is done, the
+  create fails (a 500, an import row's `reject`) and no device is stored; of a request
+  that is cut off, both are stored or neither. One case is open: a connection lost while
+  the commit itself is under way fails the create, and the database may have finished that
+  commit, of both rows. The membership is one statement that finds the group by its name,
+  holds its row `FOR KEY SHARE`, and inserts. A group that is missing, or that another
+  request deletes or renames before that statement or while it waits for such a change to
+  end, gives the device no membership and is no error (a group deleted and made again in
+  the change it waits for included); neither is a membership that is there already. A
+  delete or a rename of the group after the statement waits for the create, and the delete
+  then removes the membership and leaves the device. After the commit the create reads its
+  device back (`db_refusal.read_committed`): a device another request deleted since then
+  answers 404 `Device not found`, never a 500 (issue #1829), and a read-back that fails
+  answers the device as the create stored it, a 201 or a `create` row, with a warning that
+  names the error's class only, since the device is stored. A create writes no port and no
+  outbox row, and calls no other service. \
+  Enforced in: `services/inventory/app/services/inventory_service.py` (`_store_new_device`, `_read_back_created_device`, `create_device`, `_insert_dynamic_device`); `services/inventory/app/services/device_group_service.py` (`add_device_to_no_pool`); `services/inventory/app/services/db_refusal.py` (`read_committed`) \
+  Pinned by: `services/inventory/tests/test_device_groups.py` (`test_new_device_auto_assigned_to_no_pool`); `services/inventory/tests/test_device_group_service_unit.py` (`test_add_device_to_no_pool_success`, `test_add_device_to_no_pool_commits_nothing`, `test_add_device_to_no_pool_no_group`, `test_add_device_to_no_pool_duplicate`); `services/inventory/tests/test_device_stored_with_its_group.py` (`test_a_create_whose_membership_is_refused_stores_no_device`, `test_the_one_place_a_device_is_stored_rolls_back_before_it_raises`, `test_a_failed_read_back_is_answered_with_the_device_as_stored`, `test_a_create_is_one_transaction_of_five_statements`); `services/inventory/tests/test_device_stored_with_its_group_live_pg.py` (`test_a_membership_that_cannot_be_written_leaves_no_device`, `test_a_commit_that_is_refused_leaves_no_device`, `test_a_read_back_that_fails_after_the_commit_is_not_a_failed_create`, `test_the_answer_without_a_read_back_is_the_one_with_it`, `test_a_group_changed_before_the_membership_never_fails_the_create`, `test_a_create_waits_for_a_change_of_the_group_under_way`, `test_a_group_delete_after_the_membership_waits_for_the_create`, `test_a_create_that_fails_gives_its_name_to_the_one_that_waits`, `test_a_create_cut_off_at_any_step_leaves_both_or_neither`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_device_deleted_once_it_is_stored_in_its_group_answers_404`, `test_a_device_create_joins_no_pool_and_answers_the_stored_row`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_deleted_before_its_create_commits_or_after_it`)
 - **INV-DEV-5.** Create records the caller's id and `username` claim as `created_by`
   and `created_by_name`, and leaves `modified_by` and `modified_by_name` null. \
   Enforced in: `services/inventory/app/routers/devices.py` (`create_new_device`); `services/inventory/app/services/inventory_service.py` (`create_device`) \
@@ -1724,9 +1735,10 @@ to one or more user groups; that grant is what lets a non-admin see a device.
   Enforced in: `services/inventory/app/services/device_group_service.py` (`bulk_remove_devices`, `delete_device_group`) \
   Pinned by: none
 - **INV-GRP-16.** Nothing stops an admin from renaming or deleting `No Pool`; the
-  default group is found by name, so new devices then join no group. \
-  Enforced in: `services/inventory/app/services/device_group_service.py` (`get_no_pool_group`, `add_device_to_no_pool`) \
-  Pinned by: none
+  default group is found by name, so new devices then join no group (INV-DEV-4 says what
+  a create under way at that moment does). \
+  Enforced in: `services/inventory/app/services/device_group_service.py` (`get_no_pool_group`, `add_device_to_no_pool`, `NO_POOL_GROUP_NAME`) \
+  Pinned by: `services/inventory/tests/test_device_stored_with_its_group_live_pg.py` (`test_a_group_changed_before_the_membership_never_fails_the_create`)
 - **INV-GRP-17.** A group name is 1 to 100 characters, and not blank (INV-COL-8). \
   Enforced in: `services/inventory/app/schemas/device_group.py` (`DeviceGroupCreate`, `DeviceGroupUpdate`, `DEVICE_GROUP_NAME_MAX_LENGTH`) \
   Pinned by: `services/inventory/tests/test_column_bounds.py` (`test_a_string_at_its_bound_passes_and_one_past_is_refused`)
@@ -2321,9 +2333,12 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   Pinned by: `services/inventory/tests/test_bulk_service_unit.py` (`test_parse_csv_keeps_only_known_columns`)
 - **INV-BULK-7.** Each row is processed and committed on its own: a rejected row is
   rolled back with a `reason` and the rest still run; the report counts created,
-  updated, skipped, and rejected rows and lists one result per row. \
+  updated, skipped, and rejected rows and lists one result per row. A row that would
+  create a device and is rejected has stored none, not even without its group, but for the
+  one open case INV-DEV-4 names (issue #2599); under the same fault a dry run gives the
+  same report. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`, `import_templates`, `_tally`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_one_bad_row_does_not_abort_batch`, `test_a_device_import_report_is_exact_and_each_row_names_its_device`, `test_a_template_import_report_is_exact_and_each_cell_lands`, `test_a_refused_update_row_leaves_no_trace_once_a_later_row_commits`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_devices_failing_row_before_valid_row_still_creates`, `test_import_templates_failing_row_before_valid_row_still_creates`, `test_a_row_refused_after_a_write_leaves_nothing_once_the_next_row_commits`)
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_one_bad_row_does_not_abort_batch`, `test_a_device_import_report_is_exact_and_each_row_names_its_device`, `test_a_template_import_report_is_exact_and_each_cell_lands`, `test_a_refused_update_row_leaves_no_trace_once_a_later_row_commits`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_devices_failing_row_before_valid_row_still_creates`, `test_import_templates_failing_row_before_valid_row_still_creates`, `test_a_row_refused_after_a_write_leaves_nothing_once_the_next_row_commits`); `services/inventory/tests/test_device_stored_with_its_group.py` (`test_a_rejected_rows_device_is_not_stored_by_the_rows_after_it`); `services/inventory/tests/test_device_stored_with_its_group_live_pg.py` (`test_a_membership_that_cannot_be_written_leaves_no_device`, `test_a_row_whose_membership_is_refused_leaves_the_rows_around_it`, `test_the_rows_after_a_failed_read_back_are_imported`, `test_a_file_beside_single_creates_of_its_names_stores_each_name_once`)
 - **INV-BULK-8.** A row matches the stored device or template whose name is the row's
   name exactly as the file writes it, spaces at its ends and upper and lower case
   included, and updates it in place (in a create-only device import it is refused instead,
@@ -2879,11 +2894,12 @@ instance lifecycle is `dynamic-resources.md`'s.
   name that is taken answers 409 `Device with name '<name>' already exists`. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`) \
   Pinned by: `services/inventory/tests/test_devices_internal.py` (`test_internal_create_omitted_request_id_always_creates`, `test_internal_create_explicit_name_collision_new_request_id_409`)
-- **INV-DYN-6.** A new dynamic-instance device joins `No Pool` like any device, and is
-  read back after it as INV-DEV-4 says: a device another request deleted since its
-  commit answers 404 `Device not found`, never a 500 (issue #1829). \
-  Enforced in: `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`, `_read_back_created_device`) \
-  Pinned by: `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_device_create_joins_no_pool_and_answers_the_stored_row`, `test_a_device_deleted_before_its_no_pool_membership_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_deleted_before_its_no_pool_membership_answers_404`)
+- **INV-DYN-6.** A new dynamic-instance device joins `No Pool` like any device: it is
+  stored with its membership or not at all, and read back, as INV-DEV-4 says, so a device
+  another request deleted since its commit answers 404 `Device not found`, never a 500
+  (issue #1829). \
+  Enforced in: `services/inventory/app/services/inventory_service.py` (`_insert_dynamic_device`, `_store_new_device`, `_read_back_created_device`) \
+  Pinned by: `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_device_create_joins_no_pool_and_answers_the_stored_row`, `test_a_device_deleted_once_it_is_stored_in_its_group_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_deleted_before_its_create_commits_or_after_it`); `services/inventory/tests/test_device_stored_with_its_group_live_pg.py` (`test_a_membership_that_cannot_be_written_leaves_no_device`)
 - **INV-DYN-7.** The internal delete answers 204 for a dynamic-instance device, 404 for
   an unknown id, and 409 `Device is not a dynamic instance` for any other device. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`delete_dynamic_instance_device`); `services/inventory/app/routers/devices.py` (`delete_dynamic_device_internal`) \
@@ -3301,7 +3317,7 @@ The calls other services make to inventory are section 7.
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/inventory/tests/` (`test_*_unit.py`, `test_db_refusal.py`, `test_template_schema_validators.py`, `test_schema_bounds.py`, `test_update_explicit_null.py`, `test_storage.py`, `test_storage_atomic_write.py`, `test_storage_constraints.py`, `test_device_delete_guard.py`); `services/common/tests/test_csv_safety.py`, `services/common/tests/test_csv_import.py`; `tests/unit/test_poll_floor_parity.py`; frontend `frontend/src/test/api/deleteDeviceErrorMessage.test.ts` | SQLite in memory; `test_storage_constraints.py` turns on SQLite foreign keys, no other inventory suite does |
-| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_archive_ceilings.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_bulk_create_only.py`, `test_devices_internal.py`, `test_field_data_depth.py`, `test_device_status_batch.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28), `test_bulk_round_trip_live_pg.py` imports HERD's own export back there (INV-BULK-8), and `test_device_status_batch_live_pg.py` proves the status batch all or nothing there (INV-STATUS-10, INV-STATUS-11) |
+| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_archive_ceilings.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_bulk_create_only.py`, `test_devices_internal.py`, `test_device_stored_with_its_group.py`, `test_field_data_depth.py`, `test_device_status_batch.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28), `test_bulk_round_trip_live_pg.py` imports HERD's own export back there (INV-BULK-8), and `test_device_status_batch_live_pg.py` proves the status batch all or nothing there (INV-STATUS-10, INV-STATUS-11), and `test_device_stored_with_its_group_live_pg.py` proves a device and its group stored together or not at all there (INV-DEV-4) |
 | Integration (running stack) | `tests/integration/test_device_delete_guard.py`, `test_device_group_visibility.py`, `test_device_batch_fetch.py`, `test_bulk_import_export.py`, `test_driver_flow.py`, `test_driver_archive_ceilings.py`, `test_dynamic_resources.py`, `test_provisioning_failed.py`, `test_device_status_batch.py`, `test_template_description_clear.py` | Run by the required CI `integration` job and the gates |
 | Stress and load | `tests/load/locustfile.py` (`InventoryBrowser`, `BulkExporter`; `ReservationUser` writes status batches through its bookings) | Read and export load, and the status batches every booking and release sends, three devices at a time in `create_and_release_several` |
 | Browser end-to-end | `tests/e2e/test_inventory_filters_playwright.py`, `test_inventory_expanded_playwright.py`, `test_inventory_saved_search_late_load_playwright.py`, `test_inventory_effects_playwright.py`, `test_templates_playwright.py`, `test_dynamic_template_authoring_playwright.py`, `test_device_groups.py`, `test_drivers.py`, `test_bulk_import_export.py`, `test_add_device_ui.py` | Nightly and the gates, not per-PR CI |
@@ -3366,7 +3382,6 @@ exist); #1025 tracks the corrections.
 - INV-TPL-24: a template's type cannot change.
 - INV-PORT-9: repeated port names on one device.
 - INV-GRP-15: a device left in no group is not returned to `No Pool`.
-- INV-GRP-16: renaming or deleting `No Pool`.
 - INV-DRV-9: the storage key, the store-before-commit order, and the cleanup on a
   refused commit.
 - INV-DRV-17: a user-role download and the download content type.
