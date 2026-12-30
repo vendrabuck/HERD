@@ -207,7 +207,7 @@ async def _activate_pending_reservation(reservation_id: uuid.UUID) -> bool:
         res = await db.get(Reservation, reservation_id)
         if res is None or res.status != ReservationStatus.PENDING_PROVISION:
             # A cancel won the flip window (issue #899). It gives the devices their
-            # status with a newer write than this call's (RES-HOLD-14).
+            # status, and no write of this call can undo that (RES-HOLD-14).
             return False
         if res.dynamic_requests:
             # Gated activation (ADR 0004): a dynamic-carrying reservation stays

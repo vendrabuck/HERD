@@ -9,7 +9,7 @@ over the fake device table of `tests/_inventory_stand_in.py`, which can hold a s
 back and judges its number as inventory does:
 
 - two writes of one device, whichever inventory applies first, for every pair of a hold and
-  a release: the one that read the holders later stands;
+  a release: the one that drew its number later stands;
 - a writer that stops anywhere, at the counter too, holds up no other;
 - while inventory answers, a booking of the device waits for nothing;
 - a release, and the sweep, another sweep, or the same reservation that comes to owe the
@@ -257,7 +257,7 @@ async def _edit(bench, rid, *devices):
         return await svc.update_reservation(s, rid, OWNER, body, token="t")
 
 
-# --- of two writes the one that read the holders later stands ------------------------------
+# --- of two writes the one that drew its number later stands ------------------------------
 #
 # Each takes the device (RESERVED for an earlier reservation, or free) and returns a call
 # that writes its status, a hold's or a release's.

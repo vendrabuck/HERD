@@ -3142,8 +3142,9 @@ async def write_device_statuses(db: AsyncSession, device_ids: list[uuid.UUID]) -
     A write inventory has left out for a higher number is always to be made again: that
     number may be an old one, from before this database was restored (`status_number.catch_up`).
 
-    `db` must have nothing uncommitted: this commits it. Raises `DeviceStatusWriteFailed`
-    when a write is to be made again, and whatever the database raises.
+    This commits `db` before anything else, so a caller has uncommitted only what stands
+    whatever comes of the write. Raises `DeviceStatusWriteFailed` when a write is to be made
+    again, and whatever the database raises.
     """
     number = await status_number.draw(db)
     held = await _devices_a_reservation_holds(db, device_ids)
@@ -3869,8 +3870,9 @@ async def _lost_activation_race(db: AsyncSession, reservation: Reservation) -> R
     and the row as the winner left it.
 
     Nothing is taken back. The winner stored that its row's devices are owed, and gives each
-    the status that is true after its commit with a newer number than this create's writes
-    have, so none of those lands after it (RES-HOLD-14).
+    the status that is true after its commit. A write of this create with a higher number than
+    the winner's has read that too, and one with a lower number changes nothing after it
+    (RES-HOLD-14).
     """
     logger.warning(
         "Reservation %s left PENDING_PROVISION during the inventory flip; not activating",
@@ -5124,7 +5126,8 @@ async def _hold_added_devices_after_edit(
     race the owner's next edit. The sweep finds the device AVAILABLE and sets it (RES-HOLD-15).
 
     A cancel, an auto-complete, or a later edit that takes one of these devices off meanwhile
-    needs nothing from here: its own write is the newer one (RES-HOLD-14). The transaction of
+    needs nothing from here: a write of this edit with a higher number than its own has read
+    that change, and one with a lower number changes nothing (RES-HOLD-14). The transaction of
     `db`, the request's session, is ended first and the write has a session of its own, so a
     connection the request has lost does not stop it, and none is held while inventory
     answers (RES-POOL-1).
