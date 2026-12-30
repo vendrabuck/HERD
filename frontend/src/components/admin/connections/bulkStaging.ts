@@ -65,7 +65,7 @@ export function existingPairKeys(
  * again (`now`): a line is `stored` when its ports are joined by a connection that was
  * not among those known when the batch was sent (`before`), whoever made it, also when an
  * earlier one between them was deleted meanwhile. A line whose ports any connection joins
- * is a duplicate. The reason of an earlier refusal goes: it is not about this batch.
+ * is a duplicate.
  */
 export function markStored(
   lines: StagedLine[],
@@ -79,7 +79,7 @@ export function markStored(
   const added = existingPairKeys(now.filter((conn) => !known.has(conn.id)), deviceAId, deviceBId);
   return lines.map((line) => {
     const key = pairKey(line.sourcePortName, line.targetPortName);
-    return { ...line, duplicate: joined.has(key), stored: added.has(key), error: null };
+    return { ...line, duplicate: joined.has(key), stored: added.has(key) };
   });
 }
 
@@ -88,7 +88,7 @@ export function storedText(lines: StagedLine[]): string {
   const stored = lines.filter((line) => line.stored).length;
   if (stored === 0) {
     return (
-      "The connections were read again: none of the staged connections was stored yet. " +
+      "The connections were read again: none of this batch's connections was there yet. " +
       "The batch may still be running, so wait a moment before you create them again."
     );
   }

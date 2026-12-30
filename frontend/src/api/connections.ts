@@ -118,17 +118,20 @@ const isCable = (cable: unknown) =>
 
 /**
  * Reads a device's connections now, for the form that sent a create with no usable
- * answer (issue #2574). An answer already in the cache never stands in for this one, so
- * Retry reads again after one of another shape too. Fails past
- * its limit, and on an answer that holds anything but connections.
+ * answer (issue #2574). Neither an answer in the cache nor a read already under way stands
+ * in for this one, so it always asks after the create ended, and Retry asks again also
+ * after an answer of another shape or none at all. Fails past its limit, and on an answer
+ * that holds anything but connections.
  */
 export function useReadDeviceConnections() {
   const queryClient = useQueryClient();
   return useCallback(
     (deviceId: string): Promise<Connection[]> =>
       withClientTimeout(CABLES_READ_AGAIN_LIMIT_MS, async () => {
+        const query = deviceConnections(deviceId);
+        await queryClient.cancelQueries({ queryKey: query.queryKey, exact: true });
         const cables = await forTheAccountSignedIn(() =>
-          queryClient.fetchQuery({ ...deviceConnections(deviceId), staleTime: 0 }),
+          queryClient.fetchQuery({ ...query, staleTime: 0 }),
         );
         return usableAnswer(cables, (answer) => isListOf(answer, isCable));
       }),

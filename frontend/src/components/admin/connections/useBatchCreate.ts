@@ -59,6 +59,8 @@ export function useBatchCreate({
 
   const readWhatWasStored = ({ deviceAId, deviceBId, lines, before }: Batch) => {
     setLostCount(lines.length);
+    // The reason of an earlier refusal is not about this batch.
+    setLines((staged) => staged.map((line) => ({ ...line, error: null })));
     void check.readAgain(deviceAId, (cables) => {
       const mark = (staged: StagedLine[]) => markStored(staged, before, cables, deviceAId, deviceBId);
       setLines(mark);

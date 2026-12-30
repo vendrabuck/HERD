@@ -200,7 +200,7 @@ describe.each(FORM_NAMES)("the %s form", (name) => {
     if (name === "batch") {
       const says = stored
         ? "2 of 2 staged connections are stored. Remove a stored line, or confirming creates it a second time."
-        : "none of the staged connections was stored yet.";
+        : "none of this batch's connections was there yet.";
       expect(screen.getByTestId("submit-summary")).toHaveTextContent(`The connections were read again: ${says}`);
       expect(screen.queryAllByText("stored now")).toHaveLength(stored ? 2 : 0);
     } else {
@@ -293,6 +293,33 @@ describe.each(FORM_NAMES)("the %s form", (name) => {
     fireEvent.click(screen.getByRole("button", { name: "Retry loading the stored connections" }));
     await waitFor(() => expect(form.button()).toBeEnabled());
     expect(screen.getAllByText(name === "batch" ? "stored now" : /a connection between these two ports is stored/)).toHaveLength(form.count);
+  });
+
+  it("Retry reads again also while the read before it is still not answered", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    try {
+      answer = (keep) => {
+        keep();
+        return HttpResponse.error();
+      };
+      await openPage(name);
+      let answers = false;
+      server.use(
+        http.get("/api/cabling/connections", ({ request }) =>
+          !answers && new URL(request.url).searchParams.has("device_id") ? never : undefined,
+        ),
+      );
+      fireEvent.click(form.button());
+      await waitFor(() => expect(errors()).toEqual([{ text: form.lost, stays: true }]));
+      await act(() => vi.advanceTimersByTimeAsync(CABLES_READ_AGAIN_LIMIT_MS));
+      await screen.findByText(form.unread);
+      answers = true;
+      fireEvent.click(screen.getByRole("button", { name: "Retry loading the stored connections" }));
+      await waitFor(() => expect(form.button()).toBeEnabled());
+      expect(screen.getAllByText(name === "batch" ? "stored now" : /a connection between these two ports is stored/)).toHaveLength(form.count);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a double click before the page has drawn the first sends once", async () => {
@@ -390,6 +417,28 @@ it("the single form says nothing of a pair whose device was not read", async () 
   expect(screen.queryByText(/The connections were read again/)).not.toBeInTheDocument();
 });
 
+it("the single form says what it read only while the two ports it sent are chosen", async () => {
+  answer = (keep) => {
+    keep();
+    return HttpResponse.error();
+  };
+  await openPage("single");
+  fireEvent.click(FORMS.single.button());
+  const stored = /a connection between these two ports is stored/;
+  await screen.findByText(stored);
+  // A pair that was never sent: no create of it can still be running.
+  fireEvent.change(screen.getByLabelText("Port A"), { target: { value: "eth3" } });
+  expect(screen.queryByText(/The connections were read again/)).not.toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Port A"), { target: { value: "eth1" } });
+  expect(screen.getByText(stored)).toBeInTheDocument();
+  // A refused second press stored nothing, so what was read still holds.
+  answer = () => HttpResponse.json({ detail: "slow down" }, { status: 429 });
+  fireEvent.click(FORMS.single.button());
+  await waitFor(() => expect(errors()).toHaveLength(2));
+  await settled();
+  expect(screen.getByText(stored)).toBeInTheDocument();
+});
+
 describe("the batch form alone", () => {
   const form = FORMS.batch;
 
@@ -422,9 +471,14 @@ describe("the batch form alone", () => {
       return HttpResponse.error();
     };
     await waitFor(() => expect(form.button()).toBeEnabled());
+    readFails = true;
     fireEvent.click(form.button());
-    await waitFor(() => expect(screen.getAllByText("stored now")).toHaveLength(2));
+    await screen.findByText(form.unread);
     expect(screen.queryByText("not in one group")).not.toBeInTheDocument();
+    expect(screen.queryByText("REJECTED")).not.toBeInTheDocument();
+    readFails = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry loading the stored connections" }));
+    await waitFor(() => expect(screen.getAllByText("stored now")).toHaveLength(2));
     expect(screen.queryByText("REJECTED")).not.toBeInTheDocument();
   });
 
@@ -503,7 +557,7 @@ describe("the batch form alone", () => {
     answer = () => HttpResponse.error();
     await openPage("batch");
     fireEvent.click(form.button());
-    await waitFor(() => expect(screen.getByTestId("submit-summary")).toHaveTextContent("none of the staged connections was stored yet."));
+    await waitFor(() => expect(screen.getByTestId("submit-summary")).toHaveTextContent("none of this batch's connections was there yet."));
     expect(screen.queryByText("stored now")).not.toBeInTheDocument();
     expect(screen.getByTestId("duplicate-notice")).toHaveTextContent("1 staged pair duplicates an existing connection");
   });
