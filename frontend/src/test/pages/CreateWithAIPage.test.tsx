@@ -1,5 +1,5 @@
-import { HttpResponse } from "msw";
-import { screen, waitFor, within } from "@testing-library/react";
+import { http, HttpResponse } from "msw";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const toastCalls = vi.hoisted(() => [] as unknown[][]);
@@ -9,8 +9,11 @@ vi.mock("react-hot-toast", () => {
 });
 
 import { NO_SECRETS_TEXT } from "@/lib/devicePlans";
+import { useAuthStore } from "@/stores/authStore";
 import { flushPending } from "../flushPending";
+import { server } from "../mocks/server";
 import { placesHoldingSecret, startLeakWatch, stopLeakWatch, type LeakWatch } from "../secretLeaks";
+import { toastText } from "../toastText";
 import {
   button,
   cellsOf,
@@ -135,6 +138,39 @@ describe("Create with AI: a draft (AI-PLAN-19)", () => {
     expect(await screen.findByText(/line 2 of the text/)).toBeVisible();
     expect(screen.queryByText(/hunter2/)).toBeNull();
   });
+
+  it("the text of one draft is never shown as another plan's", async () => {
+    const service = fakeService(plan({ id: PLAN_B, masked_lines: [1] }));
+    const { user } = renderCreateWithAI();
+    await draftWith(user, "leaf-01 password hunter2");
+    await user.click(await screen.findByRole("link", { name: "Back to all plans" }));
+    service.stored.delete(PLAN_A);
+    await user.click((await screen.findAllByRole("link", { name: /2 devices from/ })).at(-1) as HTMLElement);
+    expect(await screen.findByText(/line 1 of the text/)).toBeVisible();
+    expect(screen.queryByText(/hunter2/)).toBeNull();
+  });
+
+  it.each([
+    ["ends before a draft may", 60, 1],
+    ["outlasts any draft", 3600, 0],
+  ])("a sign-in that %s is renewed first, once", async (_what, seconds, refreshes) => {
+    const service = fakeService();
+    const jwt = (left: number) => `${btoa("{}")}.${btoa(JSON.stringify({ sub: "alice", exp: Math.floor(Date.now() / 1000) + left }))}.s`;
+    const seen: string[] = [];
+    server.use(
+      http.post("/api/auth/refresh", () => {
+        seen.push("refresh");
+        return HttpResponse.json({ access_token: jwt(7200), refresh_token: "r2" });
+      }),
+    );
+    const { user } = renderCreateWithAI();
+    localStorage.setItem("refresh_token", "r");
+    localStorage.setItem("access_token", jwt(seconds));
+    act(() => useAuthStore.setState({ accessToken: jwt(seconds), refreshToken: "r", lastSubject: "alice" }));
+    await draftWith(user, "leaf-01");
+    await waitFor(() => expect(service.bodiesOf("draft")).toHaveLength(1));
+    expect(seen).toHaveLength(refreshes);
+  });
 });
 
 describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () => {
@@ -151,7 +187,7 @@ describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () =>
       }),
     );
     renderCreateWithAI(PLAN_A);
-    expect(await cellsOf(1)).toEqual(["1", "leaf-01not in the text", "10.0.0.1not in the textstarts or ends with a space", "missing", "Ready"]);
+    expect(await cellsOf(1)).toEqual(["1", "leaf-01not found in the text", "10.0.0.1not found in the textstarts or ends with a space", "missing", "Ready"]);
     expect(await cellsOf(2)).toEqual(["2", " leaf starts or ends with a spaceholds characters that do not show", "missing", long, "Ready"]);
     expect(await cellsOf(3)).toEqual(["3", "no name", "10.0.0.3", "n", "Left outDevice name is required"]);
     const shared = screen.getByText("The same for every device").parentElement as HTMLElement;
@@ -167,7 +203,7 @@ describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () =>
     );
     const { unmount } = renderCreateWithAI(PLAN_A);
     expect((await cellsOf(1))[2]).toBe("10.0.0.1");
-    expect((await cellsOf(2))[2]).toBe("10.0.0.1not in the text");
+    expect((await cellsOf(2))[2]).toBe("10.0.0.1not found in the text");
     unmount();
     service.stored.set(PLAN_A, plan({ rows: [row(1)] }));
     renderCreateWithAI(PLAN_A);
@@ -231,10 +267,62 @@ describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () =>
 
   it("a confirmed plan of another person is read, with who made it, and offers nothing", async () => {
     fakeService(plan({ mine: false, person: "bob", rows: [row(1, { result: "refused", reason: "taken" })] }));
-    renderCreateWithAI(PLAN_A);
+    const { unmount } = renderCreateWithAI(PLAN_A);
     expect(await screen.findByText(/Made by/)).toHaveTextContent("Made by bob");
     expect(await cellsOf(1)).toEqual(["1", "leaf-01", "10.0.0.1", "admin", "Refusedtaken"]);
     expect(screen.queryByRole("button", { name: /Refine|Create|Plan the rest/ })).toBeNull();
+    unmount();
+    fakeService(plan({ mine: false, person: "bob" }));
+    renderCreateWithAI(PLAN_A);
+    await cellsOf(1);
+    expect(screen.queryByRole("button", { name: /Refine|Create|Plan the rest/ })).toBeNull();
+  });
+});
+
+describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
+  const earlier = plan({ rows: [row(1), row(2), row(3)] });
+  const refined = plan({
+    id: PLAN_B,
+    from_plan_id: PLAN_A,
+    rows: [row(1, { values: { ip: "10.0.0.1", login: "ops" } }), row(2, { values: { login: "ops" } }), row(3, { name: "spine-01", values: { ip: "10.0.0.3", login: "ops" } })],
+  });
+
+  it("marks each value and row the plan before had not, names the rows gone, and the plan by its time", async () => {
+    fakeService(earlier, refined);
+    renderCreateWithAI(PLAN_B);
+    expect(await screen.findByText(/^Made from the plan of/)).toHaveTextContent(
+      `Made from the plan of ${new Date(earlier.created_at).toLocaleString()}. What is new or changed since is marked in the list. No longer in the plan: leaf-03.`,
+    );
+    // A value every row holds alike stays in the list when it is a change.
+    expect((await cellsOf(1)).slice(1, 4)).toEqual(["leaf-01", "10.0.0.1", "opschanged, was admin"]);
+    expect((await cellsOf(2)).slice(1, 4)).toEqual(["leaf-02", "not givenchanged, was 10.0.0.2", "opschanged, was admin"]);
+    expect((await cellsOf(3)).slice(1, 4)).toEqual(["spine-01new row", "10.0.0.3", "ops"]);
+  });
+
+  it("says that nothing is marked when the plan before is gone, and the plan can still be confirmed", async () => {
+    fakeService(refined);
+    const { user } = renderCreateWithAI(PLAN_B);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Could not load the plan this one was made from\. There is no such plan\. *What this plan changed in it is not marked\./,
+    );
+    expect(screen.queryByText(/^Made from the plan of/)).toBeNull();
+    await user.type(await passwordBox(), "typed");
+    expect(button("Create 3 devices")).toBeEnabled();
+  });
+
+  it("a plan of the rest names no created device as gone", async () => {
+    const before = plan({ rows: [row(1, { result: "created" }), row(2, { result: "refused", reason: "x" }), row(3, { result: "not_known", reason: "y" })] });
+    fakeService(before, plan({ id: PLAN_B, from_plan_id: PLAN_A, rows: [row(1, { name: "leaf-02", values: { ip: "10.0.0.2", login: "admin" } })] }));
+    renderCreateWithAI(PLAN_B);
+    expect(await screen.findByText(/^Made from the plan of/)).not.toHaveTextContent(/No longer/);
+    expect(await cellsOf(1)).toEqual(["1", "leaf-02", "10.0.0.2", "admin", "Ready"]);
+  });
+
+  it("a whole number the browser rounds is said not to be shown exactly", async () => {
+    const odd = JSON.parse(JSON.stringify(plan({ rows: [row(1, { values: { ip: "AS" as never } })] })).replace('"AS"', "12345678901234567890"));
+    fakeService(odd);
+    renderCreateWithAI(PLAN_A);
+    expect((await cellsOf(1))[2]).toBe("12345678901234567000the browser cannot show this number exactly");
   });
 });
 
@@ -301,7 +389,7 @@ describe("Create with AI: one button writes, once, the plan on screen (AI-PLAN-2
   it("a plan whose every row was refused has no button to create anything", async () => {
     fakeService(plan({ rows: [row(1, { refused: "taken" })] }));
     renderCreateWithAI(PLAN_A);
-    expect(await screen.findByText(/refused every device of this plan/)).toBeVisible();
+    expect(await screen.findByText(/Every device of this plan is left out/)).toBeVisible();
     expect(screen.queryByRole("button", { name: /Create \d/ })).toBeNull();
     expect(screen.queryByPlaceholderText("password")).toBeNull();
   });
@@ -413,7 +501,7 @@ describe("Create with AI: what became of each row (AI-PLAN-23)", () => {
       "Existing device changedIt existed.",
     ]);
     expect(screen.getByRole("alert")).toHaveTextContent("The inventory changed devices that existed already: leaf-05.");
-    expect(screen.getByText("1 created, 1 refused, 1 not tried, 1 not known, 1 existing device changed.")).toBeVisible();
+    expect(screen.getByText("1 existing device changed, 1 created, 1 refused, 1 not tried, 1 not known.")).toBeVisible();
   });
 
   it("Look again reads the plan, which settles what was not known", async () => {
@@ -580,6 +668,17 @@ describe("Create with AI: a lost, late, or wrong-shaped answer of each request (
     expect(await screen.findByRole("alert")).toHaveTextContent(/may have been created/);
   });
 
+  it("a confirm that was answered is shown also when the plan cannot be read after it", async () => {
+    const service = fakeService(plan());
+    service.answers.confirm = () => {
+      service.answers.read = () => HttpResponse.error();
+      return HttpResponse.json(done());
+    };
+    await send("confirm", service);
+    expect(await screen.findByText("2 created.")).toBeVisible();
+    expect(await screen.findByText(/Could not refresh the plan/)).toBeVisible();
+  });
+
   it("a confirm whose answer was lost shows what the service recorded", async () => {
     const service = fakeService(plan());
     service.answers.confirm = () => {
@@ -642,12 +741,12 @@ describe("Create with AI: a lost, late, or wrong-shaped answer of each request (
     ["refine", "made", undefined, "The plan of 2 devices is ready. It is in the list under Create with AI."],
     ["again", "made", undefined, "The plan of 2 devices is ready. It is in the list under Create with AI."],
     ["draft", "refused", coded(422, "no_devices", "No device in the text."), "Create with AI: No device in the text."],
+    ["confirm", "that changed a device", () => HttpResponse.json(done({ problem: "The inventory changed devices that existed: leaf-01." })), "Create with AI: The inventory changed devices that existed: leaf-01."],
     ["confirm", "refused", CHANGED, "Create with AI: The template 'Leaf switch' was changed"],
     ["confirm", "lost", () => HttpResponse.error(), "Create with AI: No usable answer came back, so the devices may have been created. Open the plan"],
   ] as [Exclude<RouteName, "list" | "read">, string, Answer | undefined, string][])(
     "%s %s after the person left the page is told in a toast and moves nobody",
     async (route, _end, answer, said) => {
-      const { toastText } = await import("../toastText");
       const service = fakeService(planFor(route));
       let arrive: () => void = () => undefined;
       const arrived = new Promise<void>((resolve) => (arrive = resolve));
@@ -755,10 +854,6 @@ describe("Create with AI: somebody else acts between two steps (AI-PLAN-21, AI-P
   });
 
   it("the session ended between the review and the confirm: one confirm, one refresh, and what is said is a refusal", async () => {
-    const { http } = await import("msw");
-    const { server } = await import("../mocks/server");
-    const { toastText } = await import("../toastText");
-    const { useAuthStore } = await import("@/stores/authStore");
     const service = fakeService(plan());
     const { user, client } = renderCreateWithAI(PLAN_A);
     localStorage.setItem("access_token", useAuthStore.getState().accessToken ?? "");

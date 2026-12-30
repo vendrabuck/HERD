@@ -10,7 +10,7 @@ import type {
   RefineDevicePlanRequest,
 } from "@/types/devicePlan.types";
 import { LONG_WRITE_LIMIT_MS, MODEL_LIMIT_MS } from "./boundWrites";
-import apiClient from "./client";
+import apiClient, { keepSignedInFor } from "./client";
 import { useOneTimeSecretRequest } from "./oneTimeSecret";
 
 // ai-orchestrator's plans of devices (AI-PLAN-1 to AI-PLAN-17 in docs/specs/ai-features.md).
@@ -57,12 +57,30 @@ export function useDevicePlan(id: string, confirmLostAt: number | null) {
   });
 }
 
+/** The plan another was made from, for what changed; `null` reads nothing. */
+export function useEarlierDevicePlan(id: string | null) {
+  return useQuery({
+    queryKey: devicePlanKey(id ?? "none"),
+    queryFn: () => fetchDevicePlan(id ?? ""),
+    enabled: id !== null,
+  });
+}
+
+/**
+ * How long a draft or a refinement needs its sender's token: the model's 600 s
+ * (`AI_STRUCTURED_DEADLINE_S`), then the template and the rehearsal with the same token.
+ * One that ends sooner costs its tokens and makes no plan (AI-PLAN-8).
+ */
+export const DRAFT_NEEDS_TOKEN_MS = 735_000;
+
 async function draftDevicePlan(body: DraftDevicePlanRequest): Promise<DevicePlan> {
+  await keepSignedInFor(DRAFT_NEEDS_TOKEN_MS);
   const resp = await apiClient.post<DevicePlan>("/ai/admin/plans", body, { limitMs: MODEL_LIMIT_MS });
   return resp.data;
 }
 
 async function refineDevicePlan({ id, body }: { id: string; body: RefineDevicePlanRequest }): Promise<DevicePlan> {
+  await keepSignedInFor(DRAFT_NEEDS_TOKEN_MS);
   const resp = await apiClient.post<DevicePlan>(`${planPath(id)}/refine`, body, { limitMs: MODEL_LIMIT_MS });
   return resp.data;
 }

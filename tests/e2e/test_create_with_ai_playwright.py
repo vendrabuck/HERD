@@ -207,7 +207,7 @@ def test_a_draft_that_makes_no_plan_says_why_and_an_invented_value_is_marked(pw_
         f"{first} 192.0.2.1\n{cut}\nherd-ai-mock:invent-value {first}"
     )
     page.get_by_role("button", name="Draft plan", exact=True).click()
-    expect(_row(page, first)).to_contain_text("not in the text", timeout=WAIT_MS)
+    expect(_row(page, first)).to_contain_text("not found in the text", timeout=WAIT_MS)
     # The mask took the address with the password, and the page says which line.
     expect(_row(page, second)).to_contain_text("missing")
     expect(page.get_by_text(re.compile(r"line 2 of the text"))).to_be_visible()

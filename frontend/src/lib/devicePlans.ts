@@ -40,9 +40,12 @@ export const PLAN_DEVICES_MAX = 50;
 
 export const EMPTY_DRAFT: DraftDevicePlanRequest = { template_id: "", topology_type: "PHYSICAL", text: "" };
 
-/** Beside each box whose text the model reads: the mask of AI-PLAN-5 is a heuristic. */
+/**
+ * Beside each box whose text the model reads: the mask of AI-PLAN-5 is a heuristic, and what
+ * the model repeats in a value or in its own words is stored with the plan (AI-PLAN-16).
+ */
 export const NO_SECRETS_TEXT =
-  "Do not paste passwords, keys, or other secrets: this text goes to the AI model, and HERD cannot recognize every secret to hide it.";
+  "Do not paste passwords, keys, or other secrets: this text goes to the AI model, HERD cannot recognize every secret to hide it, and what the model repeats is stored with the plan, which every administrator can read once it is confirmed.";
 
 /** Characters as the service counts them, not UTF-16 units. */
 export const textLength = (text: string) => Array.from(text).length;
@@ -52,12 +55,13 @@ export const isSendable = (text: string, max: number) => text.trim() !== "" && t
 
 // --- Whether an answer can be shown -------------------------------------------------
 
+/** The order a summary names them in: what must never happen first. */
 const OUTCOME_ORDER: readonly DevicePlanOutcome[] = [
+  "changed_existing",
   "created",
   "refused",
   "not_tried",
   "not_known",
-  "changed_existing",
 ];
 
 const oneOf = (values: readonly string[]): FieldCheck => (value) => isString(value) && values.includes(value as string);
@@ -112,6 +116,7 @@ export function isDevicePlan(answer: unknown): boolean {
   return hasFields(answer, {
     ...SUMMARY_FIELDS,
     fingerprint: isString,
+    from_plan_id: isStringOrNull,
     fields: (fields) => isListOf(fields, isField),
     rows: (rows) => isListOf(rows, isRow),
     explanation: isString,
@@ -163,7 +168,7 @@ export function planFailureText(err: unknown, lostText: string): string {
 // --- What a plan shows ---------------------------------------------------------------
 
 export const MARK_LABELS: Record<DevicePlanMark, string> = {
-  not_in_text: "not in the text",
+  not_in_text: "not found in the text",
   outer_space: "starts or ends with a space",
   hidden_characters: "holds characters that do not show",
 };
@@ -204,7 +209,7 @@ export interface PlanColumn {
 }
 
 export type PlanCell =
-  | { kind: "value"; text: string; marks: DevicePlanMark[] }
+  | { kind: "value"; text: string; marks: DevicePlanMark[]; isExact: boolean }
   | { kind: "template"; text: string | null }
   | { kind: "missing" }
   | { kind: "none" };
@@ -212,18 +217,55 @@ export type PlanCell =
 export function cellOf(row: DevicePlanRow, column: PlanColumn): PlanCell {
   const value = ownValue(row.values, column.key);
   if (value !== undefined) {
-    return { kind: "value", text: String(value), marks: ownValue(row.marks.values, column.key) ?? [] };
+    return {
+      kind: "value",
+      text: String(value),
+      marks: ownValue(row.marks.values, column.key) ?? [],
+      // The browser rounds a larger whole number when it reads the answer; the plan holds it whole.
+      isExact: !Number.isInteger(value) || Number.isSafeInteger(value),
+    };
   }
   if (row.marks.from_template.includes(column.key)) return { kind: "template", text: column.fallback };
   return { kind: row.marks.missing.includes(column.key) ? "missing" : "none" };
 }
 
 /**
- * The plan's fields but its password fields, in the template's order, in two parts: the
- * ones every row holds alike, marks included, which are shown once above the list, and the
- * list's own columns. A plan of one row has no shared part.
+ * What a plan changed in the one it was made from. The model answers the whole list again
+ * and may change a row the remark did not name. Rows are the same by their name, in order.
  */
-export function planColumns(plan: DevicePlan): { shared: PlanColumn[]; own: PlanColumn[] } {
+export interface PlanChanges {
+  /** The row each row was in the earlier plan, by row number; a row not in it is new. */
+  before: ReadonlyMap<number, DevicePlanRow>;
+  /** The names the earlier plan had and this one has not, but for rows it wrote or may have. */
+  removed: string[];
+}
+
+export function planChanges(earlier: DevicePlan, plan: DevicePlan): PlanChanges {
+  const left = [...earlier.rows];
+  const before = new Map<number, DevicePlanRow>();
+  for (const row of plan.rows) {
+    const at = left.findIndex((candidate) => candidate.name === row.name);
+    if (at !== -1) before.set(row.number, left.splice(at, 1)[0]);
+  }
+  const unwritten = left.filter((row) => row.result === null || row.result === "refused" || row.result === "not_tried");
+  return { before, removed: unwritten.map((row) => row.name) };
+}
+
+/** What a row held under `key` in the earlier plan, where that is another value; else null. */
+export function valueBefore(changes: PlanChanges | null, row: DevicePlanRow, key: string): string | null {
+  const earlier = changes?.before.get(row.number);
+  if (earlier === undefined) return null;
+  const was = ownValue(earlier.values, key);
+  if (was === ownValue(row.values, key)) return null;
+  return was === undefined ? "no value" : String(was);
+}
+
+/**
+ * The plan's fields but its password fields, in the template's order, in two parts: the
+ * ones every row holds alike, marks included, and that no row changed, which are shown once
+ * above the list, and the list's own columns. A plan of one row has no shared part.
+ */
+export function planColumns(plan: DevicePlan, changes: PlanChanges | null = null): { shared: PlanColumn[]; own: PlanColumn[] } {
   const columns: PlanColumn[] = plan.fields
     .filter((field) => !isPasswordField(field))
     .map((field) => ({
@@ -238,7 +280,8 @@ export function planColumns(plan: DevicePlan): { shared: PlanColumn[]; own: Plan
   }
   const isShared = (column: PlanColumn) => {
     const cells = plan.rows.map((row) => JSON.stringify(cellOf(row, column)));
-    return cells.length > 1 && cells.every((cell) => cell === cells[0]);
+    const isChanged = plan.rows.some((row) => valueBefore(changes, row, column.key) !== null);
+    return cells.length > 1 && !isChanged && cells.every((cell) => cell === cells[0]);
   };
   return { shared: columns.filter(isShared), own: columns.filter((column) => !isShared(column)) };
 }

@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { cn } from "@/lib/cn";
@@ -8,7 +9,9 @@ import {
   MARK_LABELS,
   OUTCOME_LABELS,
   planColumns,
+  valueBefore,
   type PlanCell,
+  type PlanChanges,
 } from "@/lib/devicePlans";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import type { DevicePlan, DevicePlanField, DevicePlanMark, DevicePlanRow } from "@/types/devicePlan.types";
@@ -16,15 +19,23 @@ import type { DevicePlan, DevicePlanField, DevicePlanMark, DevicePlanRow } from 
 /**
  * Every row and every value of a stored plan, as text and never cut (AI-PLAN-20): the
  * values all rows hold alike once above the list, the rest in it, each with its marks, and
- * for each row what the rehearsal said or, after the confirm, what became of it.
+ * for each row what the rehearsal said or, after the confirm, what became of it. With
+ * `changes`, each value and row that the plan before had not is marked.
  */
-export function PlanRows({ plan }: { plan: DevicePlan }) {
-  const { shared, own } = planColumns(plan);
+export function PlanRows({ plan, changes }: { plan: DevicePlan; changes: PlanChanges | null }) {
+  const { shared, own } = planColumns(plan, changes);
   const passwords = plan.fields.filter(isPasswordField);
   const ended = plan.state === "done";
   return (
     <Card>
       <CardHeader title={countedDevices(plan.devices)} />
+      {plan.state === "open" && (
+        <p className="px-4 py-3 border-b border-gray-200 text-sm text-gray-700">
+          Compare every row with your list: a value given to the wrong device carries no mark. &quot;
+          {MARK_LABELS.not_in_text}&quot; marks what the assistant did not take word for word; a refined plan keeps the
+          marks of the plan before it.
+        </p>
+      )}
       {(shared.length > 0 || passwords.length > 0) && (
         <div className="px-4 py-3 border-b border-gray-200">
           <h4 className="text-xs font-semibold text-gray-600">The same for every device</h4>
@@ -67,7 +78,7 @@ export function PlanRows({ plan }: { plan: DevicePlan }) {
                   <bdi>{containedText(column.label)}</bdi>
                 </th>
               ))}
-              <th scope="col" className="px-4 py-3 uppercase">{ended ? "Result" : "Check"}</th>
+              <th scope="col" className="px-4 py-3 uppercase">{ended ? "Result" : "Inventory"}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-gray-100">
@@ -80,10 +91,12 @@ export function PlanRows({ plan }: { plan: DevicePlan }) {
                   ) : (
                     <Value text={row.name} marks={row.marks.name} />
                   )}
+                  {changes !== null && !changes.before.has(row.number) && <Changed>new row</Changed>}
                 </th>
                 {own.map((column) => (
                   <td key={column.key} className="px-4 py-3 text-gray-900 min-w-32 max-w-md">
                     <Cell cell={cellOf(row, column)} />
+                    <ChangedValue was={valueBefore(changes, row, column.key)} />
                   </td>
                 ))}
                 <td className="px-4 py-3 text-gray-700 min-w-48 max-w-md">
@@ -106,7 +119,14 @@ function passwordText(plan: DevicePlan, field: DevicePlanField): string {
 }
 
 function Cell({ cell }: { cell: PlanCell }) {
-  if (cell.kind === "value") return <Value text={cell.text} marks={cell.marks} />;
+  if (cell.kind === "value") {
+    return (
+      <>
+        <Value text={cell.text} marks={cell.marks} />
+        {!cell.isExact && <Mark>the browser cannot show this number exactly</Mark>}
+      </>
+    );
+  }
   if (cell.kind === "missing") return <span className="text-red-700">missing</span>;
   if (cell.kind === "none") return <span className="text-gray-600">not given</span>;
   return (
@@ -127,14 +147,28 @@ function Value({ text, marks }: { text: string; marks: readonly DevicePlanMark[]
     <>
       <bdi className={cn("whitespace-pre-wrap", BREAK_ANYWHERE_CLASS)}>{text}</bdi>
       {marks.map((mark) => (
-        <span
-          key={mark}
-          className="block w-fit mt-1 text-xs font-normal px-1.5 py-0.5 rounded bg-amber-100 text-amber-800"
-        >
-          {MARK_LABELS[mark]}
-        </span>
+        <Mark key={mark}>{MARK_LABELS[mark]}</Mark>
       ))}
     </>
+  );
+}
+
+const NOTE_CLASS = cn("block w-fit mt-1 text-xs font-normal px-1.5 py-0.5 rounded", BREAK_ANYWHERE_CLASS);
+
+function Mark({ children }: { children: ReactNode }) {
+  return <span className={cn(NOTE_CLASS, "bg-amber-100 text-amber-800")}>{children}</span>;
+}
+
+function Changed({ children }: { children: ReactNode }) {
+  return <span className={cn(NOTE_CLASS, "bg-blue-100 text-blue-800")}>{children}</span>;
+}
+
+function ChangedValue({ was }: { was: string | null }) {
+  if (was === null) return null;
+  return (
+    <Changed>
+      changed, was <bdi className="whitespace-pre-wrap">{was}</bdi>
+    </Changed>
   );
 }
 

@@ -57,8 +57,8 @@ describe("what a plan of devices shows (AI-PLAN-20)", () => {
     const { shared, own } = planColumns(odd);
     expect(shared.map((column) => column.key)).toEqual(["login"]);
     expect(own.map((column) => column.key)).toEqual(["ip", "unnamed"]);
-    expect(cellOf(odd.rows[0], own[1])).toEqual({ kind: "value", text: "0", marks: [] });
-    expect(cellOf(odd.rows[1], own[1])).toEqual({ kind: "value", text: "false", marks: [] });
+    expect(cellOf(odd.rows[0], own[1])).toEqual({ kind: "value", text: "0", marks: [], isExact: true });
+    expect(cellOf(odd.rows[1], own[1])).toEqual({ kind: "value", text: "false", marks: [], isExact: true });
   });
 
   it("names the results in one order, and says nothing before there are any", () => {
@@ -79,7 +79,7 @@ describe("whether an answer is a plan (AI-PLAN-25)", () => {
 
   // Every field the page draws or sends, one at a time, missing and of another type.
   const spoiled = Object.keys(plan())
-    .filter((key) => !["from_plan_id", "finished_at"].includes(key))
+    .filter((key) => !["finished_at"].includes(key))
     .flatMap((key) => [[key, "missing", undefined] as const, [key, "of another type", { an: "object", of: [1] }] as const]);
   it.each(spoiled)("a plan whose %s is %s is not", (key, _how, value) => {
     expect(isDevicePlan({ ...plan(), [key]: value })).toBe(false);

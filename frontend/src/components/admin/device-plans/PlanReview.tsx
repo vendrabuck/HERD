@@ -1,16 +1,24 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import toast from "react-hot-toast";
-import { devicePlanKey, useConfirmDevicePlan, usePlanDevicesAgain, useRefineDevicePlan } from "@/api/devicePlans";
+import {
+  devicePlanKey,
+  useConfirmDevicePlan,
+  useEarlierDevicePlan,
+  usePlanDevicesAgain,
+  useRefineDevicePlan,
+} from "@/api/devicePlans";
 import { PlanPasswords } from "@/components/admin/device-plans/PlanPasswords";
 import { PlanRows } from "@/components/admin/device-plans/PlanRows";
 import { ModelTextBox, PlanNotice } from "@/components/admin/device-plans/PlanText";
 import { Button } from "@/components/ui/Button";
 import { Card, CardHeader } from "@/components/ui/Card";
+import { ReadFailure } from "@/components/ui/ReadFailure";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { TopoBadge } from "@/components/ui/TopoBadge";
 import { useNewPlan } from "@/hooks/useNewPlan";
 import { useOneSend } from "@/hooks/useOneSend";
+import { loadState } from "@/lib/loadState";
 import { cn } from "@/lib/cn";
 import {
   acceptedRows,
@@ -18,11 +26,14 @@ import {
   CONFIRM_LOST_TEXT,
   confirmBody,
   countedDevices,
+  isDevicePlan,
   isSendable,
   missingPasswords,
   NO_PASSWORDS,
   outcomeSummary,
+  planChanges,
   PLAN_REMARK_MAX,
+  type PlanChanges,
   planFailureText,
   STATE_LABELS,
 } from "@/lib/devicePlans";
@@ -84,6 +95,10 @@ export function PlanReview({
   const isHeld = heldText?.planId === plan.id && plan.state === "open";
   const isBusy = confirmRequest.isPending || refineRequest.isPending || againRequest.isPending;
   const canChange = plan.mine && plan.state === "open";
+  const earlierQuery = useEarlierDevicePlan(canChange ? plan.from_plan_id : null);
+  const isEarlierRead = loadState(earlierQuery, undefined, isDevicePlan) === "loaded";
+  const earlier = isEarlierRead ? (earlierQuery.data ?? null) : null;
+  const changes = canChange && earlier !== null ? planChanges(earlier, plan) : null;
   const notCreated = (plan.outcomes.refused ?? 0) + (plan.outcomes.not_tried ?? 0);
 
   // The only place that has devices written: the plan on screen, by its id and
@@ -97,7 +112,9 @@ export function PlanReview({
         queryClient.setQueryData(devicePlanKey(plan.id), done);
         // The button that had the focus is gone; the results are under the heading.
         if (isShown()) heading.current?.focus();
-        else toast.success(`Create with AI: ${outcomeSummary(done) || "the devices are being created"}.`);
+        else if (done.problem !== null) {
+          toastErrorUntilDismissed(`Create with AI: ${done.problem}`, { className: BREAK_ANYWHERE_CLASS });
+        } else toast.success(`Create with AI: ${outcomeSummary(done) || "the devices are being created"}.`);
       } catch (err: unknown) {
         const lost = REFUSES_WITH_A_CODE(err);
         if (!isShown()) {
@@ -150,7 +167,14 @@ export function PlanReview({
         </Card>
       )}
 
-      <PlanRows plan={plan} />
+      <ReadFailure
+        what="the plan this one was made from"
+        query={earlierQuery}
+        isValid={isDevicePlan}
+        note="What this plan changed in it is not marked."
+      />
+      {earlier !== null && changes !== null && <MadeFrom earlier={earlier} changes={changes} />}
+      <PlanRows plan={plan} changes={changes} />
 
       {canChange && (
         <>
@@ -235,10 +259,32 @@ export function PlanReview({
 }
 
 function confirmHint(accepted: number, refused: number, missing: number, isRefining: boolean): string {
-  if (accepted === 0) return "The inventory refused every device of this plan, so there is nothing to create.";
+  if (accepted === 0) return "Every device of this plan is left out, so there is nothing to create.";
   if (isRefining) return "Wait for the new plan, or for the refinement to end.";
   if (missing > 0) return missing === 1 ? "Type the missing password first." : "Type the missing passwords first.";
-  return refused === 0 ? "" : `${countedDevices(refused)} left out: the inventory refused ${refused === 1 ? "it" : "them"}.`;
+  return refused === 0 ? "" : `${countedDevices(refused)} left out. The list says why.`;
+}
+
+/** Which plan this one was made from, by its time, and which rows are not in it any more. */
+function MadeFrom({ earlier, changes }: { earlier: DevicePlan; changes: PlanChanges }) {
+  return (
+    <p className={cn("text-sm text-gray-700", BREAK_ANYWHERE_CLASS)}>
+      Made from the plan of {new Date(earlier.created_at).toLocaleString()}. What is new or changed since is marked in the list.
+      {changes.removed.length > 0 && (
+        <>
+          {" "}
+          No longer in the plan:{" "}
+          {changes.removed.map((name, index) => (
+            <Fragment key={index}>
+              {index > 0 && ", "}
+              <bdi className="font-medium">{name === "" ? "a row with no name" : containedText(name)}</bdi>
+            </Fragment>
+          ))}
+          .
+        </>
+      )}
+    </p>
+  );
 }
 
 /** The lines the credential mask cut, with their text while the page still has it. */
