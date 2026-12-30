@@ -14,8 +14,10 @@ import { droppedFailures, type DroppedFailure } from "./failedReadScan";
  * `failedReadScan.ts` says exactly what a read, a place, and a failure are. It
  * reads every file under `src/` but `src/test/`, with the project's own types.
  * `ALLOWED` names the places that may drop it, each with its reason; a place not
- * in it fails, an entry whose place is gone fails, and the list may only shrink
- * (`ALLOWED_AT_MOST`).
+ * in it fails, a second place under an entry's name fails, and an entry whose place
+ * is gone fails. The list may only shrink (`ALLOWED_AT_MOST`). No test can tell a
+ * change that raises the number together with the list: both are the reviewer's to
+ * watch.
  *
  * What it does not see:
  * - what a place DOES with the failure it takes: `isError` read and then ignored,
@@ -24,7 +26,8 @@ import { droppedFailures, type DroppedFailure } from "./failedReadScan";
  *   checked inside, where it reads its queries, and its callers are not, and a
  *   value a query filled and a store or a prop then carries (the signed-in
  *   account of `authStore`, a map of names) is no read any more;
- * - a read cast to `any`, or to a type without `isError`;
+ * - a read cast to `any`, or to a type without `isError`, or handed whole to a part
+ *   whose type has none, where nothing else is taken from it;
  * - a request sent without a query (an effect, a click, `fetchQuery`), and an
  *   answer taken from the query cache (`getQueryData`);
  * - an answer of the wrong shape that is not judged (`isValid` of `loadState`).
@@ -49,6 +52,9 @@ const ALLOWED: Record<string, string> = {
     "the read usePortAvailability makes too, whose failure closes the dialog's columns and Confirm (connectionsUnknown)",
 };
 const ALLOWED_AT_MOST = 9;
+const SHOW_IT =
+  "a read's failure is dropped: show it with ReadFailure, or loadState with LoadError and LoadErrorNotice (CONVENTIONS, Load failures), or add an entry to ALLOWED with its reason";
+const ONLY_FEWER = "ALLOWED may only shrink: lower ALLOWED_AT_MOST with an entry taken out, and raise it only if a review agrees to the new entry";
 
 // A variable base keeps Vite from rewriting `new URL(..., import.meta.url)`
 // into an asset import (the same trick as apiTypeDrift.test.ts).
@@ -74,16 +80,19 @@ describe("a read's failure is never dropped", () => {
       projectOptions(),
     );
     const found = droppedFailures(program, ROOT, files);
+    const names = found.map(place);
+    // An entry allows one place: a second one of the same name is reported too.
     const unlisted = found
-      .filter((at) => !(place(at) in ALLOWED))
+      .filter((_at, i) => !(names[i] in ALLOWED) || names.indexOf(names[i]) !== i)
       .map((at) => `${at.file}:${at.line} takes ${at.takes.join(", ")} of ${at.read} and not whether it failed`);
-    expect(unlisted).toEqual([]);
-    expect([...new Set(found.map(place))].sort()).toEqual(Object.keys(ALLOWED).sort());
-    expect(found).toHaveLength(Object.keys(ALLOWED).length);
+    expect(unlisted, SHOW_IT).toEqual([]);
+    expect(names.sort(), "an entry of ALLOWED has no such place any more: take it out and lower ALLOWED_AT_MOST").toEqual(
+      Object.keys(ALLOWED).sort(),
+    );
   }, 120_000);
 
   it("the allowed places may only become fewer, and each says why", () => {
-    expect(Object.keys(ALLOWED)).toHaveLength(ALLOWED_AT_MOST);
+    expect(Object.keys(ALLOWED), ONLY_FEWER).toHaveLength(ALLOWED_AT_MOST);
     for (const reason of Object.values(ALLOWED)) expect(reason.trim()).not.toBe("");
   });
 });
@@ -115,8 +124,7 @@ const REPORTED: [string, string, string[]][] = [
   ["a query in a dependency list", "function C() { const q = useList(); useEffect(() => { show(q.data); }, [q]); return null; }", ["q"]],
   ["a query tested for being there", "function C() { const q = useList(); return q ? show(q.data) : null; }", ["q"]],
   ["a whole query logged", "function C() { const q = useList(); console.log(q); return show(q.data); }", ["q"]],
-  ["a query handed to a part that cannot see a failure", "function C() { const q = useList(); return <Blind query={q} />; }", []],
-  ["the same, beside its data", "function C() { const q = useList(); return <><Blind query={q} />{q.data}</>; }", ["q"]],
+  ["a query handed to a part that cannot see a failure, beside its data", "function C() { const q = useList(); return <><Blind query={q} />{q.data}</>; }", ["q"]],
   ["a prop that is a query", "function C({ query }: { query: UseQueryResult<string[]> }) { return show(query.data); }", ["query"]],
   ["a helper's slice of a query", "function f(read: { data?: string[]; isError: boolean }) { return read.data ?? []; } show(f);", ["read"]],
   ["a list of queries mapped to its data", "function C() { const qs = useLists(); return show(qs.map((q) => q.data)); }", ["qs"]],
@@ -154,6 +162,11 @@ const PASSED: [string, string][] = [
   ["a value that is no read", "function f(page: { data: string[] }) { return page.data; } show(f);"],
 ];
 
+/** What the header says the scan does not see. */
+const NOT_SEEN: [string, string][] = [
+  ["a query handed whole to a part that cannot see a failure", "function C() { const q = useList(); return <Blind query={q} />; }"],
+];
+
 describe("the scan", () => {
   let reads: Map<string, string[]>;
   const pathOf = (kind: string, i: number) => `${ROOT}/src/__scan__/${kind}${i}.tsx`;
@@ -162,6 +175,7 @@ describe("the scan", () => {
     const snippets = new Map<string, string>();
     REPORTED.forEach(([, text], i) => snippets.set(pathOf("reported", i), PRELUDE + text));
     PASSED.forEach(([, text], i) => snippets.set(pathOf("passed", i), PRELUDE + text));
+    NOT_SEEN.forEach(([, text], i) => snippets.set(pathOf("notSeen", i), PRELUDE + text));
     const options = { ...projectOptions(), noUnusedLocals: false, noUnusedParameters: false };
     const host = ts.createCompilerHost(options);
     const { getSourceFile, fileExists, readFile } = host;
@@ -195,5 +209,9 @@ describe("the scan", () => {
 
   it.each(PASSED.map(([what], i) => [what, i] as const))("passes %s", (_what, i) => {
     expect(reads.get(pathOf("passed", i))).toEqual([]);
+  });
+
+  it.each(NOT_SEEN.map(([what], i) => [what, i] as const))("does not see %s", (_what, i) => {
+    expect(reads.get(pathOf("notSeen", i))).toEqual([]);
   });
 });
