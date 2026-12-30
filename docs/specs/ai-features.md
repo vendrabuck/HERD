@@ -3452,7 +3452,7 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   nothing. `<n>` leaves out the rows the rehearsal refused, and at 0 there is no button. While
   a refinement or a confirm is out the button is held. A refined plan replaces the old one on
   screen and takes nothing over that was typed for it. \
-  Enforced in: `frontend/src/components/admin/device-plans/PlanReview.tsx` (`PlanReview`); `frontend/src/pages/admin/CreateWithAIPage.tsx` (`DevicePlans`); `frontend/src/hooks/useOneSend.ts` (`useOneSend`) \
+  Enforced in: `frontend/src/hooks/useConfirmPlan.ts` (`useConfirmPlan`); `frontend/src/components/admin/device-plans/PlanActions.tsx` (`ConfirmBar`); `frontend/src/components/admin/device-plans/PlanReview.tsx` (`PlanReview`); `frontend/src/pages/admin/CreateWithAIPage.tsx` (`DevicePlans`); `frontend/src/hooks/useOneSend.ts` (`useOneSend`) \
   Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`sends the plan's id and fingerprint and the typed password, once for a double click`, `no other control of the page sends a confirm`, `while a refinement is out nothing can be confirmed, and then only the plan that replaced the list`, `a plan whose every row was refused has no button to create anything`, `another tab confirmed the plan: this one's confirm shows what became of the first`, `the plan was refined in another tab: this tab still confirms what it shows and nothing else`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_list_is_drafted_refined_confirmed_once_and_its_rest_planned_again`)
 - **AI-PLAN-22.** A typed password lives in the state of the review alone: not in the address,
   browser storage, the query or mutation cache, a log, or a toast. It is cleared when the
@@ -3460,14 +3460,14 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   serves every device; a device can be given boxes of its own, and one of those left empty
   holds the button, since the service would take the common password for it. No box cuts what
   is pasted into it. \
-  Enforced in: `frontend/src/components/admin/device-plans/PlanReview.tsx` (`PlanReview`); `frontend/src/components/admin/device-plans/PlanPasswords.tsx` (`PlanPasswords`); `frontend/src/api/devicePlans.ts` (`useConfirmDevicePlan`); `frontend/src/api/oneTimeSecret.ts` (`useOneTimeSecretRequest`); `frontend/src/lib/devicePlans.ts` (`missingPasswords`, `confirmBody`) \
+  Enforced in: `frontend/src/hooks/useConfirmPlan.ts` (`useConfirmPlan`); `frontend/src/components/admin/device-plans/PlanPasswords.tsx` (`PlanPasswords`); `frontend/src/api/devicePlans.ts` (`useConfirmDevicePlan`); `frontend/src/api/oneTimeSecret.ts` (`useOneTimeSecretRequest`); `frontend/src/lib/devicePlans.ts` (`missingPasswords`, `confirmBody`) \
   Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`is nowhere but in its box, and nowhere at all after the end: %s`, `is forgotten when the page was left before the confirm ended, and the end is told`, `one box serves every row, a row can have its own, and a refused row is asked for none`, `a device gives its own password up again`); `frontend/src/test/lib/devicePlans.test.ts` (`a field keyed like an inherited member is asked for, and sent as its own entry`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_list_is_drafted_refined_confirmed_once_and_its_rest_planned_again`)
 - **AI-PLAN-23.** After a confirm each row says its result with its reason, and the plan's
   `problem` stands above the counts as an error. A plan being written is read again every few
   seconds until it is done. `Look again`, shown to every reader while a row is not known,
   reads the plan (AI-PLAN-14), and `Plan the rest again` asks for AI-PLAN-15 and shows the
   new plan. \
-  Enforced in: `frontend/src/components/admin/device-plans/PlanReview.tsx` (`PlanReview`); `frontend/src/api/devicePlans.ts` (`useDevicePlan`); `frontend/src/lib/devicePlans.ts` (`planInFlightSince`, `outcomeSummary`) \
+  Enforced in: `frontend/src/components/admin/device-plans/PlanReview.tsx` (`PlanReview`); `frontend/src/components/admin/device-plans/PlanActions.tsx` (`EndedPlan`); `frontend/src/api/devicePlans.ts` (`useDevicePlan`); `frontend/src/lib/devicePlans.ts` (`planInFlightSince`, `outcomeSummary`) \
   Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`says each result with its reason, and a changed device loudly on the plan`, `Look again reads the plan, which settles what was not known`, `Plan the rest again shows the new plan of the rows not created; none is offered when nothing is left`, `a confirm answered while the devices are still being written is read again until it is done`, `after a lost confirm the page keeps reading an open plan until the service has marked it`)
 - **AI-PLAN-24.** Each refusal of the plan routes is shown where it was asked for, in the
   service's own words; the quota's 429 as AI-UI-2 words it. A `{code, message}` is a refusal

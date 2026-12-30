@@ -1,46 +1,28 @@
 import { Fragment, useEffect, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import toast from "react-hot-toast";
-import {
-  devicePlanKey,
-  useConfirmDevicePlan,
-  useEarlierDevicePlan,
-  usePlanDevicesAgain,
-  useRefineDevicePlan,
-} from "@/api/devicePlans";
+import { useEarlierDevicePlan, usePlanDevicesAgain, useRefineDevicePlan } from "@/api/devicePlans";
+import { ConfirmBar, EndedPlan, RefineCard } from "@/components/admin/device-plans/PlanActions";
 import { PlanPasswords } from "@/components/admin/device-plans/PlanPasswords";
 import { PlanRows } from "@/components/admin/device-plans/PlanRows";
-import { ModelTextBox, PlanNotice } from "@/components/admin/device-plans/PlanText";
-import { Button } from "@/components/ui/Button";
+import { PlanNotice } from "@/components/admin/device-plans/PlanText";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { ReadFailure } from "@/components/ui/ReadFailure";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { TopoBadge } from "@/components/ui/TopoBadge";
+import { useConfirmPlan } from "@/hooks/useConfirmPlan";
 import { useNewPlan } from "@/hooks/useNewPlan";
-import { useOneSend } from "@/hooks/useOneSend";
-import { loadState } from "@/lib/loadState";
 import { cn } from "@/lib/cn";
 import {
-  acceptedRows,
-  CONFIRM_LOST_ELSEWHERE_TEXT,
   CONFIRM_LOST_TEXT,
-  confirmBody,
   countedDevices,
   isDevicePlan,
-  isSendable,
-  missingPasswords,
   namesByCaseAlone,
-  NO_PASSWORDS,
   outcomeSummary,
   planChanges,
-  PLAN_REMARK_MAX,
-  type PlanChanges,
-  planFailureText,
   STATE_LABELS,
+  type PlanChanges,
 } from "@/lib/devicePlans";
+import { loadState } from "@/lib/loadState";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
-import { REFUSES_WITH_A_CODE } from "@/lib/removalOutcome";
-import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import type { DevicePlan } from "@/types/devicePlan.types";
 
 /** The text or remark a plan was made from, while this page still has it. */
@@ -74,60 +56,24 @@ export function PlanReview({
   onLookAgain: () => void;
   isReading: boolean;
 }) {
-  const queryClient = useQueryClient();
-  const confirmRequest = useConfirmDevicePlan();
   const refineRequest = useRefineDevicePlan();
   const againRequest = usePlanDevicesAgain();
   const [remark, setRemark] = useState("");
-  const [typed, setTyped] = useState(NO_PASSWORDS);
-  const [refusal, setRefusal] = useState<string | null>(null);
-  const oneConfirm = useOneSend();
   const refinement = useNewPlan((made) => onNewPlan(made, remark));
   const rest = useNewPlan((made) => onNewPlan(made, null));
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => heading.current?.focus(), []);
+  // The button that had the focus is gone then; the results are under the heading.
+  const confirming = useConfirmPlan(plan, () => heading.current?.focus(), onConfirmLost);
 
-  // Confirmed elsewhere meanwhile: what was typed here has nowhere to go.
-  if (plan.state !== "open" && typed !== NO_PASSWORDS && !confirmRequest.isPending) setTyped(NO_PASSWORDS);
-
-  const accepted = acceptedRows(plan).length;
-  const missing = missingPasswords(plan, typed);
   // Such a line holds a credential: it is shown while it can still help, and no longer.
   const isHeld = heldText?.planId === plan.id && plan.state === "open";
-  const isBusy = confirmRequest.isPending || refineRequest.isPending || againRequest.isPending;
+  const isBusy = confirming.isPending || refineRequest.isPending || againRequest.isPending;
   const canChange = plan.mine && plan.state === "open";
   const earlierQuery = useEarlierDevicePlan(canChange ? plan.from_plan_id : null);
   const isEarlierRead = loadState(earlierQuery, undefined, isDevicePlan) === "loaded";
   const earlier = isEarlierRead ? (earlierQuery.data ?? null) : null;
   const changes = canChange && earlier !== null ? planChanges(earlier, plan) : null;
-  const notCreated = (plan.outcomes.refused ?? 0) + (plan.outcomes.not_tried ?? 0);
-
-  // The only place that has devices written: the plan on screen, by its id and
-  // fingerprint, with what was typed, which is forgotten however the request ends.
-  const confirm = () =>
-    oneConfirm(async (isShown) => {
-      setRefusal(null);
-      onConfirmLost(false);
-      try {
-        const done = await confirmRequest.request({ id: plan.id, body: confirmBody(plan, typed) });
-        queryClient.setQueryData(devicePlanKey(plan.id), done);
-        // The button that had the focus is gone; the results are under the heading.
-        if (isShown()) heading.current?.focus();
-        else if (done.problem !== null) {
-          toastErrorUntilDismissed(`Create with AI: ${done.problem}`, { className: BREAK_ANYWHERE_CLASS });
-        } else toast.success(`Create with AI: ${outcomeSummary(done) || "the devices are being created"}.`);
-      } catch (err: unknown) {
-        const lost = REFUSES_WITH_A_CODE(err);
-        if (!isShown()) {
-          toastErrorUntilDismissed(`Create with AI: ${planFailureText(err, CONFIRM_LOST_ELSEWHERE_TEXT)}`, {
-            className: BREAK_ANYWHERE_CLASS,
-          });
-        } else if (lost) onConfirmLost(true);
-        else setRefusal(planFailureText(err, CONFIRM_LOST_TEXT));
-      } finally {
-        setTyped(NO_PASSWORDS);
-      }
-    });
 
   return (
     <>
@@ -181,91 +127,39 @@ export function PlanReview({
 
       {canChange && (
         <>
-          <Card>
-            <CardHeader title="Refine the plan" />
-            <div className="p-4 space-y-4">
-              <ModelTextBox
-                id="plan-remark"
-                label="What should change"
-                hint="The assistant makes a new plan, which replaces this one on the page."
-                value={remark}
-                onChange={setRemark}
-                max={PLAN_REMARK_MAX}
-                rows={3}
-                disabled={isBusy}
-              />
-              {refinement.failure && <PlanNotice tone="error">{refinement.failure}</PlanNotice>}
-              {aiOffReason && <p className="text-sm text-gray-600">{aiOffReason}</p>}
-              <Button
-                variant="outline"
-                disabled={isBusy || aiOffReason !== null || !isSendable(remark, PLAN_REMARK_MAX)}
-                aria-busy={refineRequest.isPending}
-                onClick={() =>
-                  void refinement.ask(() => refineRequest.request({ id: plan.id, body: { remark } }))
-                }
-              >
-                {refineRequest.isPending ? "Refining..." : "Refine plan"}
-              </Button>
-            </div>
-          </Card>
-
-          <PlanPasswords plan={plan} typed={typed} onChange={setTyped} disabled={isBusy} />
-
+          <RefineCard
+            remark={remark}
+            onChange={setRemark}
+            onRefine={() => void refinement.ask(() => refineRequest.request({ id: plan.id, body: { remark } }))}
+            failure={refinement.failure}
+            aiOffReason={aiOffReason}
+            isPending={refineRequest.isPending}
+            isBusy={isBusy}
+          />
+          <PlanPasswords
+            plan={plan}
+            typed={confirming.typed}
+            onChange={confirming.setTyped}
+            disabled={isBusy}
+          />
           {confirmLost && <PlanNotice tone="error">{CONFIRM_LOST_TEXT}</PlanNotice>}
-          {refusal && <PlanNotice tone="error">{refusal}</PlanNotice>}
-          <div className="flex flex-wrap items-center gap-3">
-            {accepted > 0 && (
-              <Button
-                onClick={() => void confirm()}
-                disabled={isBusy || missing > 0}
-                aria-busy={confirmRequest.isPending}
-                aria-describedby="plan-confirm-hint"
-              >
-                {confirmRequest.isPending ? "Creating..." : `Create ${countedDevices(accepted)}`}
-              </Button>
-            )}
-            <p id="plan-confirm-hint" className="text-sm text-gray-600">
-              {confirmHint(accepted, plan.refused, missing, refineRequest.isPending)}
-            </p>
-          </div>
+          {confirming.refusal && <PlanNotice tone="error">{confirming.refusal}</PlanNotice>}
+          <ConfirmBar plan={plan} confirming={confirming} isBusy={isBusy} isRefining={refineRequest.isPending} />
         </>
       )}
 
       {plan.state === "done" && (
-        <div className="space-y-4">
-          {rest.failure && <PlanNotice tone="error">{rest.failure}</PlanNotice>}
-          <div className="flex flex-wrap items-center gap-3">
-            {plan.mine && notCreated > 0 && (
-              <Button
-                disabled={isBusy}
-                aria-busy={againRequest.isPending}
-                onClick={() => void rest.ask(() => againRequest.request(plan.id))}
-              >
-                {againRequest.isPending ? "Planning..." : "Plan the rest again"}
-              </Button>
-            )}
-            {(plan.outcomes.not_known ?? 0) > 0 && (
-              <>
-                <Button variant="outline" disabled={isReading} aria-busy={isReading} onClick={onLookAgain}>
-                  {isReading ? "Looking..." : "Look again"}
-                </Button>
-                <p className="text-sm text-gray-600">
-                  Not known is not a failure: HERD looks in the inventory again for these devices.
-                </p>
-              </>
-            )}
-          </div>
-        </div>
+        <EndedPlan
+          plan={plan}
+          onAgain={() => void rest.ask(() => againRequest.request(plan.id))}
+          failure={rest.failure}
+          isPlanning={againRequest.isPending}
+          onLookAgain={onLookAgain}
+          isReading={isReading}
+        />
       )}
     </>
   );
-}
-
-function confirmHint(accepted: number, refused: number, missing: number, isRefining: boolean): string {
-  if (accepted === 0) return "Every device of this plan is left out, so there is nothing to create.";
-  if (isRefining) return "Wait for the new plan, or for the refinement to end.";
-  if (missing > 0) return missing === 1 ? "Type the missing password first." : "Type the missing passwords first.";
-  return refused === 0 ? "" : `${countedDevices(refused)} left out. The list says why.`;
 }
 
 function CaseNames({ groups }: { groups: string[][] }) {

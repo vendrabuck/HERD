@@ -1,0 +1,61 @@
+import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import toast from "react-hot-toast";
+import { devicePlanKey, useConfirmDevicePlan } from "@/api/devicePlans";
+import { useOneSend } from "@/hooks/useOneSend";
+import {
+  CONFIRM_LOST_ELSEWHERE_TEXT,
+  CONFIRM_LOST_TEXT,
+  confirmBody,
+  NO_PASSWORDS,
+  outcomeSummary,
+  planFailureText,
+} from "@/lib/devicePlans";
+import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
+import { REFUSES_WITH_A_CODE } from "@/lib/removalOutcome";
+import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
+import type { DevicePlan } from "@/types/devicePlan.types";
+
+/**
+ * The one confirm of the plan on screen, and the passwords typed for it, which live here
+ * and nowhere else (AI-PLAN-21, AI-PLAN-22). `onDone` runs when it was answered and the plan
+ * is still on screen; `onLost` says whether the last one got no usable answer.
+ */
+export function useConfirmPlan(plan: DevicePlan, onDone: () => void, onLost: (lost: boolean) => void) {
+  const queryClient = useQueryClient();
+  const { request, isPending } = useConfirmDevicePlan();
+  const oneSend = useOneSend();
+  const [typed, setTyped] = useState(NO_PASSWORDS);
+  const [refusal, setRefusal] = useState<string | null>(null);
+
+  // Confirmed elsewhere meanwhile: what was typed here has nowhere to go.
+  if (plan.state !== "open" && typed !== NO_PASSWORDS && !isPending) setTyped(NO_PASSWORDS);
+
+  // The only place that has devices written: the plan on screen, by its id and
+  // fingerprint, with what was typed, which is forgotten however the request ends.
+  const confirm = () =>
+    oneSend(async (isShown) => {
+      setRefusal(null);
+      onLost(false);
+      try {
+        const done = await request({ id: plan.id, body: confirmBody(plan, typed) });
+        queryClient.setQueryData(devicePlanKey(plan.id), done);
+        if (isShown()) onDone();
+        else if (done.problem !== null) {
+          toastErrorUntilDismissed(`Create with AI: ${done.problem}`, { className: BREAK_ANYWHERE_CLASS });
+        } else toast.success(`Create with AI: ${outcomeSummary(done) || "the devices are being created"}.`);
+      } catch (err: unknown) {
+        const lost = REFUSES_WITH_A_CODE(err);
+        if (!isShown()) {
+          toastErrorUntilDismissed(`Create with AI: ${planFailureText(err, CONFIRM_LOST_ELSEWHERE_TEXT)}`, {
+            className: BREAK_ANYWHERE_CLASS,
+          });
+        } else if (lost) onLost(true);
+        else setRefusal(planFailureText(err, CONFIRM_LOST_TEXT));
+      } finally {
+        setTyped(NO_PASSWORDS);
+      }
+    });
+
+  return { confirm, isPending, typed, setTyped, refusal };
+}
