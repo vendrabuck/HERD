@@ -28,6 +28,8 @@ import {
 } from "@/lib/topologyTemplateLinks";
 import { HELD_CONTROL_CLASS, useReadAfterAction, type ReadAfterAction } from "@/hooks/useReadAfterAction";
 
+const CREATE_ANSWER_LOST_TEXT = answerLostText("the topology may have been created", "the Topologies page");
+
 const DELETE_ANSWER_LOST_TEXT =
   "No usable answer came back, so the template may have been deleted. Check the list before trying again.";
 
@@ -246,11 +248,7 @@ function InstantiateTemplateDialog({
       });
       onCreated(topology.id);
     } catch (err: unknown) {
-      toastWriteFailure(
-        err,
-        answerLostText("the topology may have been created", "the Topologies page"),
-        "Instantiate failed",
-      );
+      toastWriteFailure(err, CREATE_ANSWER_LOST_TEXT, "Instantiate failed");
     }
   };
 

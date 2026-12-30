@@ -19,6 +19,19 @@ function inferFormat(name: string): BulkFormat {
   return name.toLowerCase().endsWith(".csv") ? "csv" : "json";
 }
 
+/**
+ * What a failed import says. A refusal of the file itself (413, 422) names its reason
+ * (issue #1575), and every other refusal is the fixed sentence.
+ */
+function importFailureText(err: unknown, resourceLabel: string, dryRun: boolean): string {
+  const lostText = dryRun
+    ? "No usable answer came back. Nothing was imported: a dry run only checks the file."
+    : answerLostText(`some or all ${resourceLabel} may have been imported`);
+  return writeFailureText(err, lostText, (refusal) =>
+    importErrorText(refusal, `Failed to import ${resourceLabel}`),
+  );
+}
+
 export function BulkImportExport({
   resourceLabel,
   onExport,
@@ -82,17 +95,8 @@ export function BulkImportExport({
         onImported?.();
       }
     } catch (err) {
-      // Issue #1575: a refusal of the file itself (413, 422) names its reason;
-      // every other refusal is the fixed sentence. Shown in the dialog, where
-      // the user is fixing the file, not in a toast that fades.
-      const lostText = dryRun
-        ? "No usable answer came back. Nothing was imported: a dry run only checks the file."
-        : answerLostText(`some or all ${resourceLabel} may have been imported`);
-      setImportError(
-        writeFailureText(err, lostText, (refusal) =>
-          importErrorText(refusal, `Failed to import ${resourceLabel}`),
-        ),
-      );
+      // Shown in the dialog, where the user is fixing the file, not in a toast that fades.
+      setImportError(importFailureText(err, resourceLabel, dryRun));
       if (!dryRun) onImported?.();
     } finally {
       setBusy(false);

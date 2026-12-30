@@ -3,6 +3,8 @@ import { usePurposeCategories, useSetPurposeCategory } from "@/api/reservations"
 import type { Reservation } from "@/types/reservation.types";
 import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 
+const CATEGORY_ANSWER_LOST_TEXT = answerLostText("the purpose category may have been changed", "the reservation");
+
 export type PurposeCategoryEdit = ReturnType<typeof usePurposeCategoryEdit>;
 
 /** The category of the reservation a dialog shows, and the change of it. */
@@ -34,11 +36,7 @@ export function usePurposeCategoryEdit(reservation: Reservation | null) {
       await setPurposeCategory.mutateAsync({ id: reservation.id, purposeCategory: next });
     } catch (err) {
       setLocalPurposeCategory(previous);
-      toastWriteFailure(
-        err,
-        answerLostText("the purpose category may have been changed", "the reservation"),
-        "Failed to update purpose category",
-      );
+      toastWriteFailure(err, CATEGORY_ANSWER_LOST_TEXT, "Failed to update purpose category");
     }
   };
   return {

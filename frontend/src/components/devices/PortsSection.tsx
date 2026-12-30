@@ -19,6 +19,9 @@ import type { Port } from "@/types/port.types";
 import type { DeviceTemplate } from "@/types/template.types";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
+const CREATE_PORT_ANSWER_LOST_TEXT = answerLostText("the port may have been created");
+const CREATE_PORTS_ANSWER_LOST_TEXT = answerLostText("the ports may have been created");
+
 interface PortsSectionProps {
   deviceId: string;
   isAdmin?: boolean;
@@ -119,11 +122,7 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
       toast.success("Port added");
       resetForm();
     } catch (err: unknown) {
-      toastWriteFailure(
-        err,
-        answerLostText("the port may have been created"),
-        "Failed to create port",
-      );
+      toastWriteFailure(err, CREATE_PORT_ANSWER_LOST_TEXT, "Failed to create port");
     }
   };
 
@@ -159,11 +158,7 @@ export function PortsSection({ deviceId, isAdmin }: PortsSectionProps) {
       toast.success(`${result.length} ports created`);
       resetBulkForm();
     } catch (err: unknown) {
-      toastWriteFailure(
-        err,
-        answerLostText("the ports may have been created"),
-        "Failed to create ports",
-      );
+      toastWriteFailure(err, CREATE_PORTS_ANSWER_LOST_TEXT, "Failed to create ports");
     }
   };
 

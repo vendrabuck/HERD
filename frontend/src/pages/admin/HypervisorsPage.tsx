@@ -20,6 +20,9 @@ import { deletedSecretText, groupLabel, secretLabel } from "@/lib/nameLabels";
 import { loadState, noItems } from "@/lib/loadState";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
+const REGISTER_ANSWER_LOST_TEXT = answerLostText("the hypervisor may have been registered");
+const UPDATE_ANSWER_LOST_TEXT = answerLostText("the hypervisor may have been updated");
+
 interface FormState {
   name: string;
   description: string;
@@ -131,11 +134,7 @@ export function HypervisorsPage() {
       toast.success("Hypervisor registered");
       closeCreateModal();
     } catch (err: unknown) {
-      toastWriteFailure(
-        err,
-        answerLostText("the hypervisor may have been registered"),
-        "Failed to register hypervisor",
-      );
+      toastWriteFailure(err, REGISTER_ANSWER_LOST_TEXT, "Failed to register hypervisor");
     }
   };
 
@@ -161,11 +160,7 @@ export function HypervisorsPage() {
       toast.success("Hypervisor updated");
       closeEditModal();
     } catch (err: unknown) {
-      toastWriteFailure(
-        err,
-        answerLostText("the hypervisor may have been updated"),
-        "Failed to update hypervisor",
-      );
+      toastWriteFailure(err, UPDATE_ANSWER_LOST_TEXT, "Failed to update hypervisor");
     }
   };
 

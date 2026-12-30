@@ -25,6 +25,10 @@ import { groupLabel, resolvedDeviceLabel } from "@/lib/nameLabels";
 import { isPlainObject, loadState } from "@/lib/loadState";
 import { useReadAfterAction } from "@/hooks/useReadAfterAction";
 
+const SAVE_ANSWER_LOST_TEXT = answerLostText("the device group may have been saved", "the Device Groups page");
+const ADD_DEVICES_ANSWER_LOST_TEXT = answerLostText("the devices may have been added");
+const ASSIGN_USER_GROUPS_ANSWER_LOST_TEXT = answerLostText("the user groups may have been assigned");
+
 const DELETE_ANSWER_LOST_TEXT =
   "No usable answer came back, so the device group may have been deleted. Check the list before trying again.";
 const REMOVE_DEVICES_ANSWER_LOST_TEXT =
@@ -186,11 +190,7 @@ export function DeviceGroupDetailPage() {
         toast.success("Device group updated");
       }
     } catch (err: unknown) {
-      toastWriteFailure(
-        err,
-        answerLostText("the device group may have been saved", "the Device Groups page"),
-        "Failed to save device group",
-      );
+      toastWriteFailure(err, SAVE_ANSWER_LOST_TEXT, "Failed to save device group");
     }
   };
 
@@ -212,7 +212,7 @@ export function DeviceGroupDetailPage() {
       toast.success(`${result.added} device(s) added${result.skipped ? `, ${result.skipped} skipped` : ""}`);
       return true;
     } catch (err: unknown) {
-      toastFailedAdd(err, availableDevices, answerLostText("the devices may have been added"), "Failed to add devices");
+      toastFailedAdd(err, availableDevices, ADD_DEVICES_ANSWER_LOST_TEXT, "Failed to add devices");
       return false;
     }
   };
@@ -234,7 +234,7 @@ export function DeviceGroupDetailPage() {
       toast.success(`${result.added} user group(s) assigned${result.skipped ? `, ${result.skipped} skipped` : ""}`);
       return true;
     } catch (err: unknown) {
-      toastFailedAdd(err, availableUGs, answerLostText("the user groups may have been assigned"), "Failed to assign user groups");
+      toastFailedAdd(err, availableUGs, ASSIGN_USER_GROUPS_ANSWER_LOST_TEXT, "Failed to assign user groups");
       return false;
     }
   };

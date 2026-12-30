@@ -11,6 +11,8 @@ import type { TopologyType, DeviceStatus } from "@/types/device.types";
 import type { DeviceTemplate } from "@/types/template.types";
 import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 
+const CREATE_ANSWER_LOST_TEXT = answerLostText("the device may have been created");
+
 const TOPOLOGY_TYPES: { label: string; value: TopologyType }[] = [
   { label: "Physical", value: "PHYSICAL" },
   { label: "Cloud", value: "CLOUD" },
@@ -87,11 +89,7 @@ export function CreateDeviceForm() {
       toast.success("Device created");
       setForm(INITIAL_FORM);
     } catch (err: unknown) {
-      toastWriteFailure(
-        err,
-        answerLostText("the device may have been created"),
-        "Failed to create device",
-      );
+      toastWriteFailure(err, CREATE_ANSWER_LOST_TEXT, "Failed to create device");
     }
   };
 

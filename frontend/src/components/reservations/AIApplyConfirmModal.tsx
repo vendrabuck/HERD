@@ -18,6 +18,8 @@ import { isList, isPlainObject, loadState } from "@/lib/loadState";
 import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 
+const CONFIRM_ANSWER_LOST_TEXT = answerLostText("the real apply may have been scheduled", "the device's apply jobs");
+
 /** `loadState`'s predicate for the job: an answer without a status says nothing of it. */
 const isJob = (job: ApplyJob) => isPlainObject(job) && typeof job.status === "string";
 
@@ -76,11 +78,7 @@ export function AIApplyConfirmModal({ pendingApply, planText, onClose }: Props) 
       toast.success("Real apply scheduled. Watch the device's apply jobs for the result.");
       onClose();
     } catch (err) {
-      toastWriteFailure(
-        err,
-        answerLostText("the real apply may have been scheduled", "the device's apply jobs"),
-        "Failed to confirm apply",
-      );
+      toastWriteFailure(err, CONFIRM_ANSWER_LOST_TEXT, "Failed to confirm apply");
     }
   };
 

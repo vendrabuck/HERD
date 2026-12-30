@@ -29,6 +29,10 @@ import { loadState, type LoadableQuery } from "@/lib/loadState";
 import type { PurposeCategoriesResponse, PurposeReviewItem } from "@/types/reservation.types";
 import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 
+const ACCEPT_ANSWER_LOST_TEXT = answerLostText("the suggestion may have been accepted");
+const DISMISS_ANSWER_LOST_TEXT = answerLostText("the suggestion may have been dismissed");
+const BACKFILL_ANSWER_LOST_TEXT = answerLostText("the reservations may have been marked for classification");
+
 // Admin review surface for AI purpose suggestions (issue #646 phase 2, ADR
 // 0013 point 10). Lists reservations that carry a suggestion still awaiting
 // accept/dismiss, grouped by top suggested category.
@@ -95,11 +99,7 @@ export function PurposeReviewPage() {
       toast.success("Accepted");
     } catch (err) {
       restore(id);
-      toastWriteFailure(
-        err,
-        answerLostText("the suggestion may have been accepted"),
-        "Failed to accept suggestion",
-      );
+      toastWriteFailure(err, ACCEPT_ANSWER_LOST_TEXT, "Failed to accept suggestion");
     }
   };
 
@@ -110,11 +110,7 @@ export function PurposeReviewPage() {
       toast.success("Dismissed");
     } catch (err) {
       restore(id);
-      toastWriteFailure(
-        err,
-        answerLostText("the suggestion may have been dismissed"),
-        "Failed to dismiss suggestion",
-      );
+      toastWriteFailure(err, DISMISS_ANSWER_LOST_TEXT, "Failed to dismiss suggestion");
     }
   };
 
@@ -123,11 +119,7 @@ export function PurposeReviewPage() {
       const result = await backfill.mutateAsync();
       toast.success(`Marked ${result.marked} reservations for classification`);
     } catch (err) {
-      toastWriteFailure(
-        err,
-        answerLostText("the reservations may have been marked for classification"),
-        "Failed to classify history",
-      );
+      toastWriteFailure(err, BACKFILL_ANSWER_LOST_TEXT, "Failed to classify history");
     }
   };
 

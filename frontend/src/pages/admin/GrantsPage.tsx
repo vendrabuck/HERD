@@ -15,6 +15,8 @@ import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { useGrantResourceNames } from "@/hooks/useGrantResourceNames";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
+const CREATE_ANSWER_LOST_TEXT = answerLostText("the grant may have been created");
+
 const RESOURCE_TYPES: Grant["resource_type"][] = ["device", "topology", "reservation", "secret"];
 const PERMISSIONS: Grant["permission"][] = ["view", "manage"];
 
@@ -102,11 +104,7 @@ export function GrantsPage() {
       toast.success("Grant created");
       closeCreateModal();
     } catch (err: unknown) {
-      toastWriteFailure(
-        err,
-        answerLostText("the grant may have been created"),
-        "Failed to create grant",
-      );
+      toastWriteFailure(err, CREATE_ANSWER_LOST_TEXT, "Failed to create grant");
     }
   };
 

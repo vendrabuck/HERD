@@ -18,6 +18,8 @@ import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
+const UPLOAD_ANSWER_LOST_TEXT = answerLostText("the driver may have been uploaded");
+
 const CONNECTION_TYPES: ConnectionType[] = [
   "Management",
   "Layer 1 Switch",
@@ -93,11 +95,7 @@ export function DriversPage() {
       setUploadConnectionType("");
       setUploadFile(null);
     } catch (err: unknown) {
-      toastWriteFailure(
-        err,
-        answerLostText("the driver may have been uploaded"),
-        "Failed to upload driver",
-      );
+      toastWriteFailure(err, UPLOAD_ANSWER_LOST_TEXT, "Failed to upload driver");
     }
   };
 

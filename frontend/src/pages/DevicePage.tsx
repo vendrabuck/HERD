@@ -32,6 +32,8 @@ import {
   withoutFieldKey,
 } from "@/lib/untypedFieldKeys";
 
+const UPDATE_ANSWER_LOST_TEXT = answerLostText("the device may have been updated", "the device's page");
+
 const STATUS_COLORS: Record<string, string> = {
   AVAILABLE: "bg-green-100 text-green-800",
   RESERVED: "bg-yellow-100 text-yellow-800",
@@ -120,11 +122,7 @@ export function DevicePage() {
       toast.success("Device updated");
       setEditing(false);
     } catch (err: unknown) {
-      toastWriteFailure(
-        err,
-        answerLostText("the device may have been updated", "the device's page"),
-        "Failed to update device",
-      );
+      toastWriteFailure(err, UPDATE_ANSWER_LOST_TEXT, "Failed to update device");
     }
   };
 

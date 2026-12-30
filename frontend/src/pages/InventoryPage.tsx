@@ -69,6 +69,8 @@ import type { Device, DeviceFilters, DeviceStatus, TopologyType } from "@/types/
 import type { Port } from "@/types/port.types";
 import type { SectionDefinition } from "@/types/template.types";
 
+const COPY_ANSWER_LOST_TEXT = answerLostText("the copy may have been created");
+
 const PAGE_SIZE_OPTIONS = [25, 50, 100, 200];
 const NO_SELECTION: ReadonlySet<string> = new Set();
 
@@ -611,11 +613,7 @@ export function InventoryPage() {
         field_data: deviceCopy.fieldData,
       });
     } catch (err) {
-      toastWriteFailure(
-        err,
-        answerLostText("the copy may have been created"),
-        "Failed to duplicate device",
-      );
+      toastWriteFailure(err, COPY_ANSWER_LOST_TEXT, "Failed to duplicate device");
       return;
     }
 

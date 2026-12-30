@@ -19,6 +19,13 @@ const ACTION_CLASS = `text-xs disabled:opacity-50 ${HELD_CONTROL_CLASS}`;
 const DELETE_ANSWER_LOST_TEXT =
   "No usable answer came back, so the webhook may have been deleted. Check the list before trying again.";
 
+const toastActiveFailure = (err: unknown, isActive: boolean) =>
+  toastWriteFailure(
+    err,
+    answerLostText(`the webhook may have been ${isActive ? "resumed" : "paused"}`),
+    isActive ? "Failed to resume webhook" : "Failed to pause webhook",
+  );
+
 /**
  * Administration, Webhooks (issue #1330; INTEG-UI-6 to INTEG-UI-9). Reached
  * only through the AdminGuard route group, so it carries no role check of its
@@ -65,11 +72,7 @@ export function WebhooksPage() {
       listRead.succeeded();
       toast.success(isActive ? "Webhook resumed" : "Webhook paused");
     } catch (err: unknown) {
-      toastWriteFailure(
-        err,
-        answerLostText(`the webhook may have been ${isActive ? "resumed" : "paused"}`),
-        isActive ? "Failed to resume webhook" : "Failed to pause webhook",
-      );
+      toastActiveFailure(err, isActive);
     } finally {
       setChanging((current) => {
         const next = new Set(current);

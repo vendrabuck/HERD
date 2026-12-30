@@ -26,6 +26,9 @@ import { groupLabel } from "@/lib/nameLabels";
 import type { LdapGroupMapping, LdapSyncRun } from "@/types/ldapSync.types";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
+const CREATE_ANSWER_LOST_TEXT = answerLostText("the mapping may have been created");
+const SYNC_ANSWER_LOST_TEXT = answerLostText("a sync run may have been started", "the runs");
+
 function errorStatusCode(err: unknown): number | undefined {
   return (err as { response?: { status?: number } })?.response?.status;
 }
@@ -160,11 +163,7 @@ export function LdapSyncPage() {
       }
       closeCreateModal();
     } catch (err: unknown) {
-      toastWriteFailure(
-        err,
-        answerLostText("the mapping may have been created"),
-        "Failed to create mapping",
-      );
+      toastWriteFailure(err, CREATE_ANSWER_LOST_TEXT, "Failed to create mapping");
     }
   };
 
@@ -204,7 +203,7 @@ export function LdapSyncPage() {
       } else {
         // Any other 409 (e.g. the auth_method != ldap mode refusal) is a
         // real error, not routine contention.
-        toastWriteFailure(err, answerLostText("a sync run may have been started", "the runs"), detail);
+        toastWriteFailure(err, SYNC_ANSWER_LOST_TEXT, detail);
       }
     }
   };

@@ -7,6 +7,8 @@ import type { RecipeDraftResponse, RecipeValidationReport } from "@/types/ai.typ
 import { errorDetail } from "@/lib/errors";
 import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 
+const UPLOAD_ANSWER_LOST_TEXT = answerLostText("the recipe may have been uploaded", "the Drivers page");
+
 export function RecipeDraftPanel({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [prompt, setPrompt] = useState("");
   const [hypervisorType, setHypervisorType] = useState("");
@@ -76,11 +78,7 @@ export function RecipeDraftPanel({ open, onClose }: { open: boolean; onClose: ()
       toast.success("Recipe uploaded as a driver");
       handleClose();
     } catch (err) {
-      toastWriteFailure(
-        err,
-        answerLostText("the recipe may have been uploaded", "the Drivers page"),
-        "Failed to upload recipe",
-      );
+      toastWriteFailure(err, UPLOAD_ANSWER_LOST_TEXT, "Failed to upload recipe");
     }
   };
 

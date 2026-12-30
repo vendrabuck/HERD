@@ -18,6 +18,8 @@ import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
 
+const COPY_ANSWER_LOST_TEXT = answerLostText("the copy may have been created");
+
 function fieldCount(template: DeviceTemplate): number {
   return template.sections.reduce((sum, s) => sum + (s.fields?.length ?? 0), 0);
 }
@@ -92,11 +94,7 @@ export function TemplatesPage() {
       });
       toast.success("Template duplicated");
     } catch (err: unknown) {
-      toastWriteFailure(
-        err,
-        answerLostText("the copy may have been created"),
-        "Failed to duplicate template",
-      );
+      toastWriteFailure(err, COPY_ANSWER_LOST_TEXT, "Failed to duplicate template");
     }
   };
 

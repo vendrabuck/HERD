@@ -22,6 +22,13 @@ import { ApplyJobsPanel } from "./ApplyJobsPanel";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState, noEntries } from "@/lib/loadState";
 
+const SAVE_VERSION_ANSWER_LOST_TEXT = answerLostText("the config version may have been saved", "the versions");
+const SAVE_VERSION_REFUSED_TEXT = "Could not save the config version. Try again.";
+const SCHEDULE_ANSWER_LOST_TEXT = answerLostText("the apply may have been scheduled", "the device's apply jobs");
+const APPLY_ANSWER_LOST_TEXT = answerLostText("the configuration may have been applied", "the device");
+const scheduleRefusalText = (err: unknown) => configApplyErrorText(err, "Schedule failed");
+const applyRefusalText = (err: unknown) => configApplyErrorText(err, "Apply request failed");
+
 export const CONFIG_RESTORE_ANSWER_LOST_TEXT =
   "No usable answer came back, so the version may have been restored. Check the version list before trying again.";
 
@@ -88,13 +95,7 @@ export function DeviceConfigSection({ deviceId }: Props) {
       setCreateDescription("");
       toast.success("Config version created");
     } catch (err: unknown) {
-      setCreateError(
-        writeFailureText(
-          err,
-          answerLostText("the config version may have been saved", "the versions"),
-          "Could not save the config version. Try again.",
-        ),
-      );
+      setCreateError(writeFailureText(err, SAVE_VERSION_ANSWER_LOST_TEXT, SAVE_VERSION_REFUSED_TEXT));
     }
   };
 
@@ -325,11 +326,7 @@ export function DeviceConfigSection({ deviceId }: Props) {
                   });
                   toast.success("Scheduled");
                 } catch (err: unknown) {
-                  toastWriteFailure(
-        err,
-        answerLostText("the apply may have been scheduled", "the device's apply jobs"),
-        (e) => configApplyErrorText(e, "Schedule failed"),
-      );
+                  toastWriteFailure(err, SCHEDULE_ANSWER_LOST_TEXT, scheduleRefusalText);
                   return;
                 }
               } else {
@@ -345,11 +342,7 @@ export function DeviceConfigSection({ deviceId }: Props) {
                     toast.error(`Apply failed: ${result.error ?? "unknown"}`);
                   }
                 } catch (err: unknown) {
-                  toastWriteFailure(
-        err,
-        answerLostText("the configuration may have been applied", "the device"),
-        (e) => configApplyErrorText(e, "Apply request failed"),
-      );
+                  toastWriteFailure(err, APPLY_ANSWER_LOST_TEXT, applyRefusalText);
                   return;
                 }
               }

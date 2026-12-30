@@ -13,6 +13,9 @@ import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
 import { useReadAfterAction } from "@/hooks/useReadAfterAction";
 
+const SAVE_ANSWER_LOST_TEXT = answerLostText("the group may have been saved", "the User Groups page");
+const ADD_MEMBERS_ANSWER_LOST_TEXT = answerLostText("the members may have been added");
+
 const REMOVE_MEMBERS_ANSWER_LOST_TEXT =
   "No usable answer came back, so the members may have been removed from the group. Check the list before trying again.";
 
@@ -131,11 +134,7 @@ export function GroupDetailPage() {
         toast.success("User group updated");
       }
     } catch (err: unknown) {
-      toastWriteFailure(
-        err,
-        answerLostText("the group may have been saved", "the User Groups page"),
-        "Failed to save group",
-      );
+      toastWriteFailure(err, SAVE_ANSWER_LOST_TEXT, "Failed to save group");
     }
   };
 
@@ -146,7 +145,7 @@ export function GroupDetailPage() {
       toast.success(`${result.added} member(s) added${result.skipped ? `, ${result.skipped} skipped` : ""}`);
       return true;
     } catch (err: unknown) {
-      toastFailedAdd(err, availableItems, answerLostText("the members may have been added"), "Failed to add members");
+      toastFailedAdd(err, availableItems, ADD_MEMBERS_ANSWER_LOST_TEXT, "Failed to add members");
       return false;
     }
   };
