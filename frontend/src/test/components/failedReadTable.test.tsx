@@ -878,3 +878,96 @@ describe("a read that failed and is asked for no more", () => {
     await waitFor(() => expect(strips("alert", what)).toEqual([]));
   });
 });
+
+// A screen that stays mounted while the person goes on to another thing: the failure of the
+// one before is not said of the one that is still being read.
+describe("a failure is not carried over to the next thing", () => {
+  const second = { ...RESERVATION, id: "res-2" } as Reservation;
+  const node = (id: string) => ({ ...NODE, id: `n-${id}`, data: { ...NODE.data, device: { ...NODE.data.device, id } } }) as Node<DeviceNodeData>;
+  const cases: [string, string, string, "alert" | "status", ReactElement, ReactElement][] = [
+    [
+      "the activity",
+      "GET /reservations/res-1/activity",
+      "activity",
+      "alert",
+      <ActivitySection reservation={RESERVATION} canView deviceLabel={(id) => id} />,
+      <ActivitySection reservation={second} canView deviceLabel={(id) => id} />,
+    ],
+    [
+      "the newest saved wiring",
+      "GET /reservations/res-1/fork",
+      "the newest saved wiring",
+      "alert",
+      <ReservationWiringTab reservation={RESERVATION} statusLive />,
+      <ReservationWiringTab reservation={second} statusLive />,
+    ],
+    [
+      "the reservation behind the dialog",
+      "GET /reservations/res-1",
+      "this reservation",
+      "status",
+      <ReservationDetailModal reservation={RESERVATION} deviceNames={new Map()} onClose={nothing} />,
+      <ReservationDetailModal reservation={second} deviceNames={new Map()} onClose={nothing} />,
+    ],
+    [
+      "the config versions",
+      `GET /inventory/devices/${DEVICE_A}/config-versions`,
+      "this switch's config versions",
+      "alert",
+      <RoutingPanel node={node(DEVICE_A)} problems={[]} />,
+      <RoutingPanel node={node(DEVICE_B)} problems={[]} />,
+    ],
+  ];
+  it.each(cases)("%s", async (_which, failing, what, role, first, next) => {
+    useAuthStore.setState({ user: { ...ACCOUNT, role: "user" } });
+    const nextRoute = failing.replace("res-1", "res-2").replace(DEVICE_A, DEVICE_B);
+    server.use(
+      http.all("*/api/*", ({ request }) => {
+        const route = routeOf(request);
+        asked.push(route);
+        if (route === failing) return HttpResponse.json({ detail: "restarting" }, { status: 503 });
+        if (route === nextRoute) return new Promise<Response>(() => {});
+        const answer = route.includes("wiring") ? WIRING : ANSWERS[route];
+        return HttpResponse.json((answer ?? {}) as object);
+      }),
+    );
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+    const on = (screen: ReactElement) => (
+      <QueryClientProvider client={client}>
+        <MemoryDataRouter initialEntries={["/"]}>{screen}</MemoryDataRouter>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(on(first));
+    await waitFor(() => expect(strips(role, what)).toHaveLength(1));
+    rerender(on(next));
+    await waitFor(() => expect(asked).toContain(nextRoute));
+    await act(() => delay(20));
+    expect(strips(role, what)).toEqual([]);
+  });
+
+  it("the equipment browser's search", async () => {
+    instead = { route: "GET /inventory/devices", answer: refused(503, "restarting") };
+    mount({ screen: () => <EquipmentBrowser /> } as Row);
+    await waitFor(() => expect(strips("alert", "devices")).toHaveLength(1));
+    instead = { route: "GET /inventory/devices", answer: () => new Promise(() => {}) };
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "leaf" } });
+    expect(await screen.findByText("Loading devices...")).toBeInTheDocument();
+    expect(strips("alert", "devices")).toEqual([]);
+  });
+
+  it("the account of the next person", async () => {
+    instead = { route: "GET /auth/me", answer: refused(503, "restarting") };
+    useAuthStore.setState({ user: null, lastSubject: "me-1" });
+    const client = mount(ROWS.find((row) => row.route === "GET /auth/me") as Row);
+    await waitFor(() => expect(strips("alert", "your account")).toHaveLength(1));
+    instead = { route: "GET /auth/me", answer: () => new Promise(() => {}) };
+    asked = [];
+    act(() => {
+      useAuthStore.setState({ lastSubject: "someone" });
+      void client.resetQueries();
+    });
+    await waitFor(() => expect(asked).toContain("GET /auth/me"));
+    await act(() => delay(20));
+    expect(strips("alert", "your account")).toEqual([]);
+  });
+});

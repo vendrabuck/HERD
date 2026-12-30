@@ -723,6 +723,8 @@ describe("AppLayout main navigation by role (issue #1402)", () => {
     );
     expect(mainNavLinkLabels()).toEqual(PLAIN_LABELS);
     expectNoAdminOnlyEntries();
+    // No account, not one without rights: AdminGuard sends the second away from its page.
+    expect(useAuthStore.getState().user).toBeNull();
   });
 
   it("omits Reporting while the account is still loading, and shows it once an admin loads", async () => {

@@ -372,6 +372,23 @@ describe("AIApplyConfirmModal cancel (CFG-UI-6, issue #1812)", () => {
     }
   });
 
+  it("a job that could not be read has no known status while the next poll is out, never Loading...", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      readAnswer = "server";
+      renderModal();
+      await screen.findByText("Its status is not known.");
+      holdReads();
+      const before = gets;
+      await act(async () => void (await vi.advanceTimersByTimeAsync(2_100)));
+      await waitFor(() => expect(gets).toBe(before + 1));
+      expect(screen.getByText("Its status is not known.")).toBeInTheDocument();
+      expect(screen.queryByText("Loading...")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("a poll that fails after a good one keeps the status read and says it is not new", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
