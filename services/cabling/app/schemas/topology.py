@@ -223,3 +223,16 @@ class TopologyValidationResponse(BaseModel):
     # ADR 0014 phase 1 (issue #34): Layer 3 routing-intent problems, additive
     # alongside invalid_edges. `valid` is False when either list is non-empty.
     invalid_routes: list[InvalidRoute] = Field(default_factory=list)
+
+
+class StoredTopologyValidationResponse(TopologyValidationResponse):
+    """What the internal validate answers: the judgment, and which stored state of the
+    topology it judged, all read by one statement (`read_stored_topology`), so that a
+    booking can be held to the state its caller saw (TOPO-VAL-16)."""
+
+    name: str
+    # The count of writes to the topology (TOPO-EDIT-7).
+    revision: int
+    # The version that holds the canvas judged, for a fork to be made from; null for a
+    # topology that has no version.
+    version_id: OptionalUUIDStr = None

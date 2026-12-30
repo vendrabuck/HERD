@@ -1,0 +1,1 @@
+- Fixed: a version restore that runs beside a save of the same topology no longer leaves the newest version with another canvas than the topology shows, which a reservation then took for its drawing; one of a topology that is deleted before the restore writes answers 404, not 500 (#2427).

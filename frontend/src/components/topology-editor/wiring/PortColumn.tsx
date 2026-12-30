@@ -4,27 +4,14 @@ import { Search } from "lucide-react";
 import { TopoBadge } from "@/components/ui/TopoBadge";
 import { cn } from "@/lib/cn";
 import type { Port } from "@/types/port.types";
-import type { EdgeLayerType } from "@/types/topology.types";
 import type { TopologyType } from "@/types/device.types";
 import { LAYER_STYLES } from "../edges/layerStyles";
+import { STATUS_WORDS, type VisualsById } from "./portRule";
 import { LoadError } from "@/components/ui/LoadError";
+import { RefreshFailedNotice } from "./RefreshFailedNotice";
 import type { PortSideLoadError } from "./usePortAvailability";
 
 export type Side = "source" | "target";
-
-// "cabled" is informational only (issue #517 review item 1): a port with a
-// registered physical connection is still fully selectable, it just carries
-// a small tag. "session-wired" (used earlier in THIS dialog session) and
-// "canvas-wired" (already connected to the counterpart by an existing
-// canvas edge, review item 8) both block interaction and render the same
-// WIRED tag; only the tooltip/error text distinguishes them. "backbone" (ADR
-// 0019 BB-PROT-6) is a port at an end of a shared connection between switches:
-// tagged backbone, for every role, and never chosen in this column as the end
-// of a drawn link.
-export type PortStatus = "free" | "session-wired" | "canvas-wired" | "backbone";
-
-export const BACKBONE_PORT_TITLE =
-  "A backbone port: a shared link between switches uses it, so no drawn link can end on it";
 
 // What the CABLED and no cable tags mean, on hover (the row's title) and to a
 // screen reader (the title is the row's accessible description, its name being
@@ -35,21 +22,17 @@ export const CABLED_PORT_TITLE = "Cabled: patched into the lab, so a line on thi
 export const UNCABLED_PORT_TITLE =
   "No cable: nothing is patched to this port, so a line on it cannot be wired";
 
-export interface PortRowVisual {
-  status: PortStatus;
-  layer?: EdgeLayerType;
-  cabled: boolean;
-}
-
 export const ROW_HEIGHT = 28;
 const LIST_HEIGHT = 260;
 
 interface RowData {
   ports: Port[];
   side: Side;
-  visuals: Map<string, PortRowVisual>;
+  visuals: VisualsById;
   armedPortId: string | null;
   highlightFree: boolean;
+  /** The name of the one free port `highlightFree` leaves out. */
+  highlightSkips?: string;
   interactionDisabled: boolean;
   onPortMouseDown: (port: Port, e: React.MouseEvent) => void;
   onPortActivate: (port: Port) => void;
@@ -64,6 +47,7 @@ function PortRowImpl({
   visuals,
   armedPortId,
   highlightFree,
+  highlightSkips,
   interactionDisabled,
   onPortMouseDown,
   onPortActivate,
@@ -73,7 +57,7 @@ function PortRowImpl({
   const visual = visuals.get(port.id) ?? { status: "free" as const, cabled: false };
   const isArmed = armedPortId === port.id;
   const isFree = visual.status === "free" && !interactionDisabled;
-  const isHighlighted = isFree && highlightFree;
+  const isHighlighted = isFree && highlightFree && port.name !== highlightSkips;
 
   let dotStyle: React.CSSProperties = {
     background: "white",
@@ -132,15 +116,11 @@ function PortRowImpl({
       }}
       onKeyDown={handleKeyDown}
       title={
-        visual.status === "session-wired"
-          ? "Already has a line in this session"
-          : visual.status === "canvas-wired"
-            ? "already connected on the canvas"
-            : visual.status === "backbone"
-              ? BACKBONE_PORT_TITLE
-              : visual.cabled
-                ? CABLED_PORT_TITLE
-                : UNCABLED_PORT_TITLE
+        visual.status !== "free"
+          ? STATUS_WORDS[visual.status].title
+          : visual.cabled
+            ? CABLED_PORT_TITLE
+            : UNCABLED_PORT_TITLE
       }
     >
       <span
@@ -188,12 +168,16 @@ export interface PortColumnProps {
   // Issue #1320: set when this side's ports or connections failed to load;
   // the column then shows the failure with Retry instead of its ports.
   loadError?: PortSideLoadError | null;
-  visuals: Map<string, PortRowVisual>;
+  // Set when the ports or connections shown are an earlier answer's.
+  refreshError?: PortSideLoadError | null;
+  visuals: VisualsById;
   cabledCount: number;
   filter: string;
   onFilterChange: (value: string) => void;
   armedPortId: string | null;
   highlightFree: boolean;
+  /** The name of the one free port `highlightFree` leaves out. */
+  highlightSkips?: string;
   interactionDisabled: boolean;
   onPortMouseDown: (port: Port, e: React.MouseEvent) => void;
   onPortActivate: (port: Port) => void;
@@ -213,12 +197,14 @@ function PortColumnImpl({
   totalCount,
   isLoading,
   loadError = null,
+  refreshError = null,
   visuals,
   cabledCount,
   filter,
   onFilterChange,
   armedPortId,
   highlightFree,
+  highlightSkips,
   interactionDisabled,
   onPortMouseDown,
   onPortActivate,
@@ -234,6 +220,7 @@ function PortColumnImpl({
       visuals,
       armedPortId,
       highlightFree,
+      highlightSkips,
       interactionDisabled,
       onPortMouseDown,
       onPortActivate,
@@ -245,6 +232,7 @@ function PortColumnImpl({
       visuals,
       armedPortId,
       highlightFree,
+      highlightSkips,
       interactionDisabled,
       onPortMouseDown,
       onPortActivate,
@@ -271,9 +259,10 @@ function PortColumnImpl({
           />
         </div>
         <span className="text-[11px] text-gray-500">
-          {totalCount} port{totalCount === 1 ? "" : "s"}, {cabledCount} cabled
+          {!loadError && !isLoading && `${totalCount} port${totalCount === 1 ? "" : "s"}, ${cabledCount} cabled`}
         </span>
       </div>
+      {refreshError && !loadError && <RefreshFailedNotice failure={refreshError} />}
       <div className="flex-1 min-h-0 overflow-hidden">
         {loadError ? (
           <LoadError

@@ -1,0 +1,1 @@
+- Fixed: A screen reader reads out each refusal of the two wiring dialogs, and the summary of a batch that was only partly created, when it appears, also when the same words appear again; the focus stays where it was (TOPO-WIRE-10, issue #2508).

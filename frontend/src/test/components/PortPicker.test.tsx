@@ -284,6 +284,16 @@ describe.each([
     });
   });
 
+  it("the hint names the picked port and no side, whichever column it is in", () => {
+    open();
+    expect(screen.getByText("Drag from one port to another, or click one then the other")).toBeInTheDocument();
+    click(row("sp1"));
+    expect(screen.getByText(wholeText("P", "eth1 selected. Click a port on the other side to connect"))).toBeInTheDocument();
+    click(row("sp1"));
+    click(row("tp1"));
+    expect(screen.getByText(wholeText("P", "0/0/1 selected. Click a port on the other side to connect"))).toBeInTheDocument();
+  });
+
   it.each([
     ["a click", () => {}],
     ["a drag", () => move(50, 50)],
@@ -292,12 +302,36 @@ describe.each([
     click(row("sp1"));
     press(row("tp1"));
     onTheWay();
-    mockUseDeviceConnections.mockReturnValue({ data: EMPTY_CONNECTIONS, isLoading: true });
+    mockUseDeviceConnections.mockReturnValue({ data: undefined, isLoading: true });
     fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "eth" } });
-    expect(row("tp1")).toHaveAttribute("aria-disabled", "true");
-    release(row("tp1"));
+    expect(screen.getAllByText("Loading ports...")).toHaveLength(2);
+    release(document.body);
     expect(lineCount()).toBe(0);
+    mockUseDeviceConnections.mockReturnValue({ data: EMPTY_CONNECTIONS, isLoading: false });
+    fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "" } });
     expect(row("sp1")).toHaveAttribute("aria-pressed", "true");
+    expect(row("tp1")).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("with a line drawn, confirm is disabled while the cabling is not known, and the line stays", () => {
+    open();
+    drag(row("sp1"), row("tp1"));
+    const confirm = () => screen.getByRole("button", { name: /^(Add|Create) 1 connection$/ });
+    expect(confirm()).toBeEnabled();
+    mockUseDeviceConnections.mockReturnValue({ data: undefined, isLoading: true });
+    fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "eth" } });
+    expect(confirm()).toBeDisabled();
+    mockUseDeviceConnections.mockReturnValue({ data: EMPTY_CONNECTIONS, isLoading: false });
+    fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "" } });
+    expect(confirm()).toBeEnabled();
+  });
+
+  it("Connect 1:1 in order never reaches past the left column's filter", () => {
+    open();
+    fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "eth3" } });
+    fireEvent.click(screen.getByRole("button", { name: "Connect 1:1 in order" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review (1)" }));
+    expect(screen.getByRole("button", { name: "Remove eth3 to 0/0/1" })).toBeInTheDocument();
   });
 
   it("Connect 1:1 in order starts at the first port each filter shows", () => {
@@ -352,6 +386,259 @@ describe.each([
     expect(remove).toBeInTheDocument();
     fireEvent.click(control.parentElement!.parentElement!);
     expect(remove).not.toBeInTheDocument();
+  });
+
+  it("the review strip holds each port's name as the other sentences do, and its button keeps the raw names", () => {
+    // The stray U+2069 is dropped, the U+2029 is a space, the open U+2067 is closed.
+    const raw = "et\u2069h\u2029\u2067x";
+    const held = "eth \u2067x\u2069";
+    const named = SOURCE_PORTS.map((p, i) => (i === 0 ? { ...p, name: raw } : p));
+    mockUsePorts.mockImplementation((id: string) => ({
+      data: { [SOURCE_DEVICE]: named, [TARGET_DEVICE]: TARGET_PORTS }[id] ?? EMPTY_PORTS,
+      isLoading: false,
+    }));
+    open();
+    drag(row("sp1"), row("tp1"));
+    fireEvent.click(screen.getByRole("button", { name: "Review (1)" }));
+    const strip = screen.getByTestId("review-strip");
+    const names = Array.from(strip.querySelectorAll("bdi"));
+    expect(names.map((el) => el.textContent)).toEqual([held, "0/0/1"]);
+    for (const el of names) expect(el).toHaveClass("[overflow-wrap:anywhere]", "font-mono");
+    expect(within(strip).getByRole("button")).toHaveAttribute("aria-label", `Remove ${raw} to 0/0/1`);
+  });
+
+  it("the review strip says there is nothing to list", () => {
+    open();
+    fireEvent.click(screen.getByRole("button", { name: "Review (0)" }));
+    expect(within(screen.getByTestId("review-strip")).getByText(/^No connections/)).toBeInTheDocument();
+  });
+
+  // A refusal is in a live region, so a screen reader reads it out (issue #2508).
+  describe("the message", () => {
+    const wired = "eth1 already has a line in this session";
+
+    it("is an alert while it is on screen, and none is there once it is cleared", () => {
+      open();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      drag(row("sp1"), row("tp1"));
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      click(row("sp1"));
+      expect(screen.getByRole("alert")).toHaveTextContent(wired);
+      expect(screen.getByRole("alert").querySelector("bdi")).toHaveTextContent("eth1");
+      click(row("sp2"));
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it("the same refusal again is a new alert, so it is read out again", () => {
+      open();
+      drag(row("sp1"), row("tp1"));
+      const seen = new Set<Element>();
+      for (let i = 0; i < 3; i++) {
+        click(row("sp1"));
+        expect(screen.getByRole("alert")).toHaveTextContent(wired);
+        seen.add(screen.getByRole("alert"));
+      }
+      expect(seen.size).toBe(3);
+    });
+
+    it("stays the same alert while the dialog renders again for another reason", () => {
+      open();
+      drag(row("sp1"), row("tp1"));
+      click(row("sp1"));
+      const alert = screen.getByRole("alert");
+      fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "eth" } });
+      expect(screen.getByRole("alert")).toBe(alert);
+    });
+
+    it("does not move the focus", () => {
+      open();
+      const button = screen.getByRole("button", { name: "Connect 1:1 in order" });
+      button.focus();
+      fireEvent.click(button);
+      fireEvent.click(button);
+      expect(screen.getByRole("alert")).toHaveTextContent("No free ports left to pair");
+      expect(button).toHaveFocus();
+    });
+
+    it("the hint and the count of free ports are not announced", () => {
+      open();
+      click(row("sp1"));
+      for (const text of [/ selected\. /, /^Free ports:/]) {
+        const el = screen.getByText((_c, e) => e?.tagName === "P" && text.test(e.textContent ?? ""));
+        expect(el.closest("[role=alert], [role=status], [aria-live]")).toBeNull();
+      }
+    });
+  });
+
+  it("two devices may join ports of one name, and that row is shown as a place for the line", () => {
+    const twins = TARGET_PORTS.map((p, i) => ({ ...p, name: SOURCE_PORTS[i].name }));
+    mockUsePorts.mockImplementation((id: string) => ({
+      data: { [SOURCE_DEVICE]: SOURCE_PORTS, [TARGET_DEVICE]: twins }[id] ?? EMPTY_PORTS,
+      isLoading: false,
+    }));
+    open();
+    click(row("sp1"));
+    expect(row("tp1")).toHaveClass("bg-[#f0f6ff]");
+    click(row("tp1"));
+    expect(lineCount()).toBe(1);
+    expect(row("sp2")).toHaveAttribute("data-status", "free");
+  });
+
+  // Both devices are one (a loopback): each port is shown twice and is one port.
+  describe("with one device on both sides", () => {
+    const rows = (portId: string) => screen.getAllByTestId(`port-row-${portId}`);
+    const SELF = "Cannot connect a port to itself";
+    const oneToOne = () => fireEvent.click(screen.getByRole("button", { name: "Connect 1:1 in order" }));
+    const removes = () =>
+      screen.queryAllByRole("button", { name: /^Remove / }).map((b) => b.getAttribute("aria-label"));
+
+    function openOneDevice(names = ["eth1", "eth2", "eth3"]) {
+      const ports = names.map((name, i) => ({ ...SOURCE_PORTS[0], id: `sp${i + 1}`, name }));
+      mockUsePorts.mockReturnValue({ data: ports, isLoading: false });
+      open(SOURCE_DEVICE);
+    }
+
+    it.each([
+      ["two clicks", (a: Element, b: Element) => { click(a); click(b); }],
+      ["a drag", drag],
+      ["the keyboard", (a: Element, b: Element) => {
+        fireEvent.keyDown(a, { key: "Enter" });
+        fireEvent.keyDown(b, { key: " " });
+      }],
+    ])("%s from a port to itself is refused in words, either way round", (_gesture, join) => {
+      openOneDevice();
+      for (const [from, to] of [rows("sp1"), [...rows("sp1")].reverse()]) {
+        join(from, to);
+        expect(screen.getByText(SELF)).toBeInTheDocument();
+        expect(lineCount()).toBe(0);
+        expect(from).toHaveAttribute("aria-pressed", "false");
+        click(from);
+        click(from);
+        expect(screen.queryByText(SELF)).not.toBeInTheDocument();
+      }
+    });
+
+    it("two rows with one name are one port, as cabling reads them", () => {
+      openOneDevice(["eth1", "eth1", "eth2"]);
+      click(rows("sp1")[0]);
+      click(rows("sp2")[1]);
+      expect(screen.getByText(SELF)).toBeInTheDocument();
+      expect(lineCount()).toBe(0);
+      drag(rows("sp1")[0], rows("sp3")[1]);
+      expect(rows("sp2").map((r) => r.dataset.status)).toEqual(["session-wired", "session-wired"]);
+    });
+
+    it("a port in use is in use in both columns, whichever column its line starts in", () => {
+      openOneDevice();
+      drag(rows("sp2")[1], rows("sp1")[0]);
+      for (const id of ["sp1", "sp2"]) {
+        expect(rows(id).map((r) => r.dataset.status)).toEqual(["session-wired", "session-wired"]);
+      }
+      drag(rows("sp1")[1], rows("sp3")[0]);
+      expect(lineCount()).toBe(1);
+      expect(screen.getByText(/^Free ports: 1 .*1 /)).toBeInTheDocument();
+    });
+
+    it("the picked port's own row in the other column is not shown as a place for the line", () => {
+      openOneDevice();
+      click(rows("sp1")[0]);
+      expect(rows("sp1")[1]).not.toHaveClass("bg-[#f0f6ff]");
+      expect(rows("sp2")[1]).toHaveClass("bg-[#f0f6ff]");
+      expect(rows("sp2")[0]).not.toHaveClass("bg-[#f0f6ff]");
+    });
+
+    it("Connect 1:1 in order joins neighbours, leaves an odd port, and then has none to join", () => {
+      openOneDevice(["eth1", "eth2", "eth3", "eth4", "eth5"]);
+      oneToOne();
+      fireEvent.click(screen.getByRole("button", { name: "Review (2)" }));
+      expect(removes()).toEqual(["Remove eth1 to eth2", "Remove eth3 to eth4"]);
+      oneToOne();
+      expect(screen.getByText("Need at least two free ports to pair")).toBeInTheDocument();
+      expect(lineCount()).toBe(2);
+    });
+
+    it("Connect 1:1 in order never joins two rows with one name", () => {
+      openOneDevice(["eth1", "eth1", "eth2", "eth2"]);
+      oneToOne();
+      fireEvent.click(screen.getByRole("button", { name: "Review (1)" }));
+      expect(removes()).toEqual(["Remove eth1 to eth2"]);
+    });
+
+    it("Connect 1:1 in order joins only ports that both columns show", () => {
+      openOneDevice();
+      fireEvent.change(screen.getByLabelText("Filter target ports"), { target: { value: "eth3" } });
+      oneToOne();
+      expect(screen.getByText("Need at least two free ports to pair")).toBeInTheDocument();
+      expect(lineCount()).toBe(0);
+    });
+  });
+
+  // The list is read again at any time: between the two ends of a gesture a port
+  // can go, or be taken.
+  describe("a port that left the list during the gesture", () => {
+    const GONE = "0/0/2 is no longer available; pick a port again";
+    /** The next render shows no 0/0/2. */
+    function takeAway() {
+      const fewer = TARGET_PORTS.filter((p) => p.id !== "tp2");
+      mockUsePorts.mockImplementation((id: string) => ({
+        data: { [SOURCE_DEVICE]: SOURCE_PORTS, [TARGET_DEVICE]: fewer }[id] ?? EMPTY_PORTS,
+        isLoading: false,
+      }));
+      fireEvent.change(screen.getByLabelText("Filter source ports"), { target: { value: "eth" } });
+      expect(screen.queryByTestId("port-row-tp2")).not.toBeInTheDocument();
+    }
+
+    it("between a press and its release: no line, no armed port, and the reason", () => {
+      open();
+      click(row("sp1"));
+      press(row("tp2"));
+      takeAway();
+      release(document.body);
+      expect(screen.getByText(wholeText("P", GONE))).toBeInTheDocument();
+      expect(lineCount()).toBe(0);
+      expect(row("sp1")).toHaveAttribute("aria-pressed", "true");
+    });
+
+    it("between the press and the release of the first click: it is not armed", () => {
+      open();
+      press(row("tp2"));
+      takeAway();
+      release(document.body);
+      expect(screen.getByText(wholeText("P", GONE))).toBeInTheDocument();
+      expect(screen.queryByText(/ selected\. /)).not.toBeInTheDocument();
+    });
+
+    it("between the start and the end of a drag: no line", () => {
+      open();
+      press(row("tp2"));
+      move(50, 50);
+      takeAway();
+      release(row("sp1"));
+      expect(lineCount()).toBe(0);
+    });
+
+    it("between the two clicks: the second says so and drops the first", () => {
+      open();
+      click(row("tp2"));
+      takeAway();
+      click(row("sp1"));
+      expect(screen.getByText(wholeText("P", GONE))).toBeInTheDocument();
+      expect(lineCount()).toBe(0);
+    });
+  });
+
+  it("two rows of one name on one side take one line between them", () => {
+    const twins = SOURCE_PORTS.map((p, i) => (i === 1 ? { ...p, name: "eth1" } : p));
+    mockUsePorts.mockImplementation((id: string) => ({
+      data: { [SOURCE_DEVICE]: twins, [TARGET_DEVICE]: TARGET_PORTS }[id] ?? EMPTY_PORTS,
+      isLoading: false,
+    }));
+    open();
+    fireEvent.click(screen.getByRole("button", { name: "Connect 1:1 in order" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review (2)" }));
+    expect(screen.getByRole("button", { name: "Remove eth1 to 0/0/1" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Remove eth3 to 0/0/2" })).toBeInTheDocument();
+    expect(row("sp2")).toHaveAttribute("data-status", "session-wired");
   });
 
   // jsdom lays nothing out: rows 28 pixels high from 100 down, under an area 300
@@ -506,17 +793,41 @@ describe.each([
       expect(resized).toHaveLength(0);
     });
 
-    it("today an end whose row a cleared filter brings back stays at the edge until something is measured again", () => {
+    it.each([
+      ["source", "eth3", curve(260, 82)],
+      ["target", "0/0/3", curve(54, 260)],
+    ] as const)("an end of the %s column ends at its port again as soon as a cleared filter brings the row back", (side, other, hidden) => {
+      open();
+      drag(row("sp1"), row("tp2"));
+      const filter = screen.getByLabelText(`Filter ${side} ports`);
+      fireEvent.change(filter, { target: { value: other } });
+      expect(drawn()).toHaveAttribute("d", hidden);
+      fireEvent.change(filter, { target: { value: "" } });
+      expect(drawn()).toHaveAttribute("d", curve(54, 82));
+      expect(drawn()).toHaveAttribute("opacity", "1");
+    });
+
+    it("rows that only come, below one that stays, are measured too", () => {
       open();
       drag(row("sp1"), row("tp2"));
       const filter = screen.getByLabelText("Filter target ports");
-      fireEvent.change(filter, { target: { value: "0/0/3" } });
-      fireEvent.change(filter, { target: { value: "" } });
-      expect(row("tp2")).toBeInTheDocument();
+      fireEvent.change(filter, { target: { value: "0/0/1" } });
       expect(drawn()).toHaveAttribute("d", curve(54, 260));
-      scroll("target", 0);
+      fireEvent.change(filter, { target: { value: "" } });
       expect(drawn()).toHaveAttribute("d", curve(54, 82));
       expect(drawn()).toHaveAttribute("opacity", "1");
+    });
+
+    it("rows that come and go in one step are measured in a bounded number of rounds", () => {
+      openLong();
+      drag(row("sp1"), row("tp2"));
+      const measure = vi.mocked(HTMLElement.prototype.getBoundingClientRect);
+      measure.mockClear();
+      fireEvent.change(screen.getByLabelText("Filter target ports"), { target: { value: "tp-39" } });
+      fireEvent.change(screen.getByLabelText("Filter target ports"), { target: { value: "" } });
+      const rounds = measure.mock.contexts.filter((el) => !(el as HTMLElement).dataset.portId).length;
+      expect(rounds).toBeGreaterThan(0);
+      expect(rounds).toBeLessThanOrEqual(8);
     });
 
     it("is measured again when the area changes size", () => {
@@ -546,6 +857,19 @@ describe("where the dialogs differ", () => {
     drag(row("sp2"), row("tp2"));
     expect(lineCount()).toBe(1);
     expect(row("sp2")).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("while its batch is out the multi-connection dialog keeps its lines and its devices", () => {
+    openMulti();
+    drag(row("sp1"), row("tp1"));
+    fireEvent.click(screen.getByRole("button", { name: "Review (1)" }));
+    fireEvent.click(screen.getByTestId(/^line-pill-/));
+    fireEvent.click(screen.getByRole("button", { name: "Create 1 connection" }));
+    expect(screen.getByRole("button", { name: "Remove eth1 to 0/0/1" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Delete line eth1 to 0/0/1" })).toBeDisabled();
+    for (const change of screen.getAllByRole("button", { name: "Change" })) expect(change).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Connect 1:1 in order" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Creating..." })).toBeDisabled();
   });
 
   it("a drag begun before the batch went out adds no line when it ends", () => {
@@ -580,53 +904,6 @@ describe("where the dialogs differ", () => {
     for (const side of ["source", "target"]) {
       expect(within(screen.getByTestId(`port-column-${side}`)).getByText("CLOUD")).toBeInTheDocument();
     }
-  });
-
-  it("today the wiring dialog asks for a target port even when a target port is armed", () => {
-    openWiring();
-    click(row("tp1"));
-    expect(screen.getByText(wholeText("P", "0/0/1 selected. Click a target port to connect"))).toBeInTheDocument();
-  });
-
-  it("today the wiring dialog lets a port of one device be wired to itself", () => {
-    openWiring(SOURCE_DEVICE);
-    const [left, right] = screen.getAllByTestId("port-row-sp1");
-    click(left);
-    click(right);
-    expect(screen.getByRole("button", { name: "Add 1 connection" })).toBeEnabled();
-  });
-
-  it("today the wiring dialog's Connect 1:1 wires every port to itself when both sides are one device", () => {
-    openWiring(SOURCE_DEVICE);
-    fireEvent.click(screen.getByRole("button", { name: "Connect 1:1 in order" }));
-    fireEvent.click(screen.getByRole("button", { name: "Review (3)" }));
-    const removes = screen.getAllByRole("button", { name: /^Remove / }).map((b) => b.getAttribute("aria-label"));
-    expect(removes).toEqual(["Remove eth1 to eth1", "Remove eth2 to eth2", "Remove eth3 to eth3"]);
-  });
-
-  it("today the wiring dialog leaves the far row of a used port free when both sides are one device", () => {
-    openWiring(SOURCE_DEVICE);
-    click(screen.getAllByTestId("port-row-sp1")[0]);
-    click(screen.getAllByTestId("port-row-sp2")[1]);
-    expect(screen.getAllByTestId("port-row-sp1").map((r) => r.dataset.status)).toEqual(["session-wired", "free"]);
-  });
-
-  it("the multi-connection dialog marks a used port in both columns when both sides are one device", () => {
-    openMulti(SOURCE_DEVICE);
-    click(screen.getAllByTestId("port-row-sp1")[0]);
-    click(screen.getAllByTestId("port-row-sp2")[1]);
-    expect(screen.getAllByTestId("port-row-sp1").map((r) => r.dataset.status)).toEqual([
-      "session-wired",
-      "session-wired",
-    ]);
-  });
-
-  it("the multi-connection dialog refuses a drag from a port to itself in words", () => {
-    openMulti(SOURCE_DEVICE);
-    const [left, right] = screen.getAllByTestId("port-row-sp1");
-    drag(left, right);
-    expect(screen.getByText("Cannot connect a port to itself")).toBeInTheDocument();
-    expect(lineCount()).toBe(0);
   });
 
   it("a change of device clears that side's filter and the armed port, and keeps the other filter", () => {

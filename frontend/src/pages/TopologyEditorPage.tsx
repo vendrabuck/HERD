@@ -105,11 +105,11 @@ import {
 import { bookingDiffers, isReservableAsSaved } from "@/lib/bookedCanvas";
 import { canvasHasUnsavedEdits } from "@/lib/forkDiff";
 import {
-  SAVED_TOPOLOGY_UNREAD_TEXT,
   cloneNameOf,
   clonedToReserveText,
   clonedWithoutCanvasText,
 } from "@/lib/reserveQuestion";
+import { useSavedTopologyCheck } from "@/hooks/useSavedTopologyCheck";
 import { useUnsavedChangesGuard } from "@/hooks/useUnsavedChangesGuard";
 import { UnsavedChangesDialog } from "@/components/ui/UnsavedChangesDialog";
 import { UNSAVED_TOPOLOGY_TEXT } from "@/lib/unsavedChanges";
@@ -133,6 +133,8 @@ import { FloatingPanel } from "@/components/ui/FloatingPanel";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { CreateReservationModal } from "@/components/reservations/CreateReservationModal";
 import { WiringDialog, type SessionConnection } from "@/components/topology-editor/WiringDialog";
+import { EMPTY_ID_SET } from "@/components/topology-editor/wiring/portAvailability";
+import { wiredPortsOf } from "@/components/topology-editor/wiring/portRule";
 import {
   ElementAttachDialog,
   type ElementAttachSelection,
@@ -891,20 +893,11 @@ function TopologyEditorInner() {
   // counterpart; scoping this to only edges between the exact pending pair
   // (the original implementation) missed that case entirely.
   const existingWiredPortIds = useMemo(() => {
-    const sourcePortIds = new Set<string>();
-    const targetPortIds = new Set<string>();
-    if (!pendingConnection) return { sourcePortIds, targetPortIds };
-    const { source: pendingSourceNode, target: pendingTargetNode } = pendingConnection.connection;
-    for (const e of edges) {
-      if (isAnnotationEdge(e.data)) continue;
-      const srcPortId = e.data?.source_port_id;
-      const tgtPortId = e.data?.target_port_id;
-      if (e.source === pendingSourceNode && srcPortId) sourcePortIds.add(srcPortId);
-      if (e.target === pendingSourceNode && tgtPortId) sourcePortIds.add(tgtPortId);
-      if (e.source === pendingTargetNode && srcPortId) targetPortIds.add(srcPortId);
-      if (e.target === pendingTargetNode && tgtPortId) targetPortIds.add(tgtPortId);
-    }
-    return { sourcePortIds, targetPortIds };
+    const pair = pendingConnection?.connection;
+    return {
+      sourcePortIds: pair?.source ? wiredPortsOf(pair.source, edges) : EMPTY_ID_SET,
+      targetPortIds: pair?.target ? wiredPortsOf(pair.target, edges) : EMPTY_ID_SET,
+    };
   }, [edges, pendingConnection]);
 
   // Same cross-session duplicate-prevention rule for ElementAttachDialog (ADR
@@ -913,19 +906,10 @@ function TopologyEditorInner() {
   // unavailable. Only the pending device's own node id is relevant here;
   // there is no counterpart-device side to also track.
   const existingWiredElementDevicePortIds = useMemo(() => {
-    const portIds = new Set<string>();
-    if (!pendingElementAttach) return portIds;
-    const pendingDeviceNode = pendingElementAttach.connection.source === pendingElementAttach.elementNodeId
-      ? pendingElementAttach.connection.target
-      : pendingElementAttach.connection.source;
-    for (const e of edges) {
-      if (isAnnotationEdge(e.data)) continue;
-      const srcPortId = e.data?.source_port_id;
-      const tgtPortId = e.data?.target_port_id;
-      if (e.source === pendingDeviceNode && srcPortId) portIds.add(srcPortId);
-      if (e.target === pendingDeviceNode && tgtPortId) portIds.add(tgtPortId);
-    }
-    return portIds;
+    if (!pendingElementAttach) return EMPTY_ID_SET;
+    const { connection, elementNodeId } = pendingElementAttach;
+    const deviceNodeId = connection.source === elementNodeId ? connection.target : connection.source;
+    return deviceNodeId ? wiredPortsOf(deviceNodeId, edges) : EMPTY_ID_SET;
   }, [edges, pendingElementAttach]);
 
   const [pendingProposal, setPendingProposal] = useState<AIGenerateResponse | null>(null);
@@ -1995,27 +1979,9 @@ function TopologyEditorInner() {
     navigate(`/topology/${clone.id}`);
   };
 
-  // Asked by the form right before it books: the topology may have been saved elsewhere
-  // since this page read it, so it is read again, past the cache and any read already
-  // out. A canvas that differs goes back to the question, and an unread one books
-  // nothing. A save that lands between this read and the booking is not seen. The answer
-  // for a form closed meanwhile says and changes nothing: the topology may have been saved
-  // from here since, and an older read must not replace that one in the cache.
-  const savedTopologyIsBookable = async (isAwaited: () => boolean): Promise<boolean> => {
-    if (!id) return true;
-    let saved: TopologyDetail;
-    try {
-      saved = await forTheAccountSignedIn(() => fetchTopology(id));
-    } catch {
-      if (isAwaited()) toast.error(SAVED_TOPOLOGY_UNREAD_TEXT);
-      return false;
-    }
-    if (!isAwaited()) return false;
-    if (!bookingDiffers(saved.canvas_data, persistableCanvas)) return true;
-    queryClient.setQueryData(["topologies", id], saved);
-    setReserveStep("question");
-    return false;
-  };
+  const savedTopologyIsBookable = useSavedTopologyCheck(id!, persistableCanvas, () =>
+    setReserveStep("question"),
+  );
 
   const {
     commit: commitToReservation,
@@ -2936,7 +2902,7 @@ function TopologyEditorInner() {
                 { id: RESERVATION_CREATED_TOAST_ID },
               )
             }
-            beforeCreate={savedTopologyIsBookable}
+            beforeCreate={id ? savedTopologyIsBookable : undefined}
             onClose={() => setReserveStep("closed")}
           />
         )}
