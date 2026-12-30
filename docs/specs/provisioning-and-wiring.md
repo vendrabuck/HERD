@@ -2005,8 +2005,11 @@ goes, the port leaves it.
   not log in to the switch, load its driver, define the VLAN, or start the join because its
   allocation was released. The terminal teardown does not ask: no join starts on an ended
   reservation, and one that was started before the end owes a removal of its own when it lands
-  (WIRE-LEDGER-4), so the port is out in either order. The question and the write that follows it are made under the row's
-  lock, so of a join and a removal begun at the same moment at least one waits. \
+  (WIRE-LEDGER-4), so the port is out in either order. The start, the park, and the failure
+  write ask and write under the lock of the rows they read. A retry's
+  removal commits its claim first and asks after, without the lock: a start committed before
+  the claim is then read, and one after it finds the claim. So of a join and a removal begun at
+  the same moment at most one is driven. \
   A save that meets a drive the other way writes nothing for that port, does everything else,
   the failures of the switch's other ports included, and raises `WiringPairHeld` before its
   stamp, so its event is applied again (WIRE-ORDER-10). A failure on another allocation than
@@ -3501,7 +3504,8 @@ transitions are WIRE-CLAIM-1 to WIRE-CLAIM-3.
 - **WIRE-CLAIM-12.** A retry pass writes no judgment on a row that was written since the pass
   read the row (#2577). Every row of the three ledgers has a `revision`, a count that every
   `UPDATE` of the service raises by one, an ORM flush and a statement alike (the column's
-  `onupdate`), so no writer names it and none can leave it out. The pass reads its rows first
+  `onupdate`), so no writer names it. Only raw SQL or an upsert would leave it out, and no
+  writer of the ledgers is either. The pass reads its rows first
   and the fork after them; a save made in between read a newer fork, and the failure it wrote
   is then the only record that the link is wanted. The status, the attempts, and the reason
   cannot tell: a build that failed, was dropped, and was put back can hold the very values it
@@ -4315,7 +4319,8 @@ the records, as one table; each request of both passes lost or answered wrongly;
 key, one by one. `test_one_pass_drives_a_port_live_pg.py` runs the same table with an engine
 for each pass and adds the row locks: both parties at the same moment, and each held at its
 commit while the other waits. `test_every_l2_write_asks_who_holds_the_row.py` reads the source
-for a write on a membership row that asks nobody. No integration test holds a removal of a
+for a function that writes on a membership row and names no question of who holds it; its
+docstring lists the writes it does not see. No integration test holds a removal of a
 running stack open for a save; the live suite runs the same functions on the same locks. No
 load test applies, since no request or driver call is added, and no browser test, since the
 Wiring tab renders rows and a version it already knows.

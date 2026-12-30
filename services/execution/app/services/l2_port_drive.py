@@ -15,9 +15,11 @@ Two rules follow, and this module holds both:
   written by the pass that took the claim. A write by row id has the same condition in
   `wiring_claim.claim_write_clauses`.
 
-Live means that the claim ends later than now, by the clock of the pass that asks. The
-question and the write that follows it are made under the rows' lock, so no claim is taken
-between them. A claim is not renewed, and a pass that died holds its port until its claim ends.
+Live means that the claim ends later than now, by the clock of the pass that asks. A start, a
+park, and a failure ask and write under the rows' lock, so no claim is taken between the two; a
+retry's removal commits its claim and then asks, so a start that came first is seen and a later
+one finds the claim. A claim is not renewed, and a pass that died holds its port until its
+claim ends.
 """
 
 from __future__ import annotations
