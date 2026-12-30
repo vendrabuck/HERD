@@ -24,6 +24,7 @@ HERD_TEST_PG_REQUIRED, herd_common.pg_live_suite).
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
@@ -184,7 +185,8 @@ async def test_a_join_and_a_removal_at_the_same_moment_never_both_go(makers, sta
         assert bool(holds.opposed) == (started is None)
         # Back to the state both began from.
         async with makers[0]() as s:
-            await s.execute(update(L2PortAssignment).values(claimed_until=None))
+            of_a = L2PortAssignment.reservation_id == uuid.UUID(stage.a)
+            await s.execute(update(L2PortAssignment).where(of_a).values(claimed_until=None))
             if pending is None and started:
                 await s.execute(delete(L2PortAssignment).where(L2PortAssignment.id == started))
             await s.commit()
