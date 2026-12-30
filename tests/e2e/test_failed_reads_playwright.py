@@ -9,8 +9,9 @@ stack. Then the route is taken away and Retry reaches the stack too.
 - The purpose categories (RES-PURPOSE-2): the dialog of a classified reservation shows the
   stored category, never `Unclassified`, while the list of categories fails.
 - The commands of a dry-run (CFG-UI-6): the AI change review says that they could not be
-  loaded, never `No commands recorded.`. No device and no model is asked: the browser
-  answers the assistant's turn, the job, and the commands itself.
+  loaded, never `No commands recorded.`, and Confirm and apply waits for them. No device
+  and no model is asked: the browser answers the assistant's turn, the job, and the
+  commands itself.
 """
 
 from __future__ import annotations
@@ -193,10 +194,12 @@ def test_the_review_never_says_no_commands_when_they_could_not_be_read(pw_page, 
     alert = review.get_by_role("alert").filter(has_text="Could not load the captured commands.")
     expect(alert).to_contain_text(DETAIL, timeout=WAIT_MS)
     expect(review.get_by_text("No commands recorded.", exact=False)).to_have_count(0)
-    expect(review.get_by_role("button", name="Confirm and apply", exact=True)).to_be_enabled()
+    confirm = review.get_by_role("button", name="Confirm and apply", exact=True)
+    expect(confirm).to_be_disabled()
 
     page.unroute(commands, _refuse)
     page.route(commands, lambda route: route.fulfill(json=[command]))
     alert.get_by_role("button", name="Retry loading the captured commands", exact=True).click()
     expect(review.get_by_text("vlan 200", exact=True)).to_be_visible(timeout=WAIT_MS)
     expect(alert).to_have_count(0)
+    expect(confirm).to_be_enabled()

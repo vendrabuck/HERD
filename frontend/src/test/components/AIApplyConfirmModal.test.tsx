@@ -162,6 +162,7 @@ describe("AIApplyConfirmModal", () => {
 
     const { onClose } = renderModal();
     await waitFor(() => expect(screen.getByText("Dry-run succeeded.")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("button", { name: /Confirm and apply/i })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: /Confirm and apply/i }));
     await waitFor(() => expect(toastSuccess).toHaveBeenCalled());
     expect(onClose).toHaveBeenCalled();
@@ -225,6 +226,7 @@ describe("AIApplyConfirmModal", () => {
 
     renderModal();
     await waitFor(() => expect(screen.getByText("Dry-run succeeded.")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("button", { name: /Confirm and apply/i })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: /Confirm and apply/i }));
     await waitFor(() => expect(toastError).toHaveBeenCalled());
     expect(toastError.mock.calls[0][0]).toMatch(/not a dry-run/i);
@@ -259,7 +261,7 @@ describe("AIApplyConfirmModal cancel (CFG-UI-6, issue #1812)", () => {
       reservation_id: null,
       dry_run: true,
       status,
-      run_id: null,
+      run_id: run,
       error: null,
       created_by: "u",
       author_name: "ai",
@@ -271,6 +273,7 @@ describe("AIApplyConfirmModal cancel (CFG-UI-6, issue #1812)", () => {
   let deletes = 0;
   let gets = 0;
   let stored = "pending";
+  let run: string | null = null;
   let readAnswer: "job" | "server" = "job";
   let holdReadsAfter = Infinity;
   let releaseReads: () => void = () => {};
@@ -288,6 +291,7 @@ describe("AIApplyConfirmModal cancel (CFG-UI-6, issue #1812)", () => {
     deletes = 0;
     gets = 0;
     stored = "pending";
+    run = null;
     readAnswer = "job";
     holdReadsAfter = Infinity;
     deleteAnswer = () => new HttpResponse(null, { status: 204 });
@@ -429,20 +433,75 @@ describe("AIApplyConfirmModal cancel (CFG-UI-6, issue #1812)", () => {
     expect(await screen.findByText("Waiting for dry-run to complete...")).toBeInTheDocument();
   });
 
-  it.each([
-    ["not read", () => HttpResponse.json({ detail: "execution is restarting" }, { status: 503 }), "Could not load the captured commands."],
-    ["read and empty", () => HttpResponse.json([]), "No commands recorded."],
-  ])("with the commands %s, Confirm stays enabled and the review says which it is", async (_label, commands, said) => {
-    stored = "success";
+  // What the read of the run's commands came to, what the review says, and whether
+  // Confirm and apply can be pressed.
+  const COMMANDS_URL = "/api/execution/runs/run-1/commands";
+  const COMMAND = { id: "c1", run_id: "run-1", seq: 1, command: "interface Gig0/3", response: "", exit_status: "simulated" };
+  const NOT_READ = "Could not load the captured commands.";
+  const UNREAD_TITLE = "Available once the captured commands have been read";
+  const cases: [string, () => Response | Promise<Response>, string, boolean][] = [
+    ["out", () => new Promise<Response>(() => {}), "Loading transcript...", false],
+    ["lost", () => HttpResponse.error(), NOT_READ, false],
+    ["failed", () => HttpResponse.json({ detail: "execution is restarting" }, { status: 503 }), NOT_READ, false],
+    ["answered in the wrong shape", () => HttpResponse.json({ commands: [] }), NOT_READ, false],
+    ["answered with none recorded", () => HttpResponse.json([]), "No commands recorded.", true],
+    ["answered with commands", () => HttpResponse.json([COMMAND]), "interface Gig0/3", true],
+  ];
+  it.each(cases)("with the read of the commands %s, Confirm waits unless they were read", async (_how, commands, said, enabled) => {
+    let asked = 0;
     server.use(
       http.get(JOB_URL, () => HttpResponse.json({ ...job("success"), run_id: "run-1" })),
-      http.get("/api/execution/runs/run-1/commands", commands),
+      http.get(COMMANDS_URL, () => {
+        asked += 1;
+        return commands();
+      }),
     );
     renderModal();
+    await waitFor(() => expect(asked).toBe(1));
     await waitFor(() => expect(document.body).toHaveTextContent(said));
-    const other = said.startsWith("No") ? "Could not load the captured" : "No commands recorded";
-    expect(document.body).not.toHaveTextContent(other);
-    expect(screen.getByRole("button", { name: "Confirm and apply" })).toBeEnabled();
+    for (const other of ["Loading transcript...", NOT_READ, "No commands recorded.", "interface Gig0/3"]) {
+      if (other !== said) expect(document.body).not.toHaveTextContent(other);
+    }
+    const confirm = screen.getByRole("button", { name: "Confirm and apply" });
+    if (enabled) expect(confirm).toBeEnabled();
+    else expect(confirm).toBeDisabled();
+    expect(confirm).toHaveAttribute("title", enabled ? "Schedule a real apply with the same config" : UNREAD_TITLE);
+  });
+
+  it("Confirm waits through a Retry of the commands, can be pressed once it answers, and stays so when a later refresh fails", async () => {
+    let commands: () => Response | Promise<Response> = () => HttpResponse.json({ detail: "restarting" }, { status: 503 });
+    server.use(
+      http.get(JOB_URL, () => HttpResponse.json({ ...job("success"), run_id: "run-1" })),
+      http.get(COMMANDS_URL, () => commands()),
+    );
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <AIApplyConfirmModal pendingApply={PENDING} planText="plan" onClose={() => {}} />
+      </QueryClientProvider>,
+    );
+    const retry = await screen.findByRole("button", { name: "Retry loading the captured commands" });
+    const confirm = screen.getByRole("button", { name: "Confirm and apply" });
+    let answer = () => {};
+    commands = () => new Promise((resolve) => (answer = () => resolve(HttpResponse.json([COMMAND]) as Response)));
+    fireEvent.click(retry);
+    await waitFor(() => expect(retry).toHaveTextContent("Retrying..."));
+    expect(confirm).toBeDisabled();
+    await act(async () => answer());
+    expect(await screen.findByText("interface Gig0/3")).toBeInTheDocument();
+    expect(confirm).toBeEnabled();
+    commands = () => HttpResponse.json({ detail: "restarting" }, { status: 503 });
+    await act(() => client.refetchQueries({ queryKey: ["execution", "runs", "run-1", "commands"] }));
+    expect(await screen.findByText(/Could not refresh the captured commands\./)).toBeInTheDocument();
+    expect(screen.getByText("interface Gig0/3")).toBeInTheDocument();
+    expect(confirm).toBeEnabled();
+  });
+
+  it("a dry-run that succeeded and names no run has no commands to read, so Confirm stays disabled", async () => {
+    stored = "success";
+    renderModal();
+    await screen.findByText("Dry-run succeeded.");
+    expect(screen.getByRole("button", { name: "Confirm and apply" })).toBeDisabled();
   });
 
   it("a double click, its second click before the review has drawn the first as out, sends one cancel", async () => {
@@ -566,8 +625,10 @@ describe("AIApplyConfirmModal cancel (CFG-UI-6, issue #1812)", () => {
     await waitFor(() => expect(deletes).toBe(1));
     // The dry run fired and succeeded while the cancel was out.
     stored = "success";
+    run = "run-1";
     await client.invalidateQueries({ queryKey: ["apply-jobs", "job-1"] });
     await screen.findByText("Dry-run succeeded.");
+    await screen.findByText(/No commands recorded\./);
     expect(screen.getByRole("button", { name: "Confirm and apply" })).toBeDisabled();
     answer();
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("Job is 'success', not cancellable"));

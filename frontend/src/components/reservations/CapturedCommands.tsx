@@ -1,6 +1,6 @@
-import { useCommandLog } from "@/api/executions";
-import { ReadFailure } from "@/components/ui/ReadFailure";
+import { ReadFailure, type FailableQuery } from "@/components/ui/ReadFailure";
 import { isList, loadState, noEntries, type LoadState } from "@/lib/loadState";
+import type { CommandLogEntry } from "@/types/ai.types";
 
 /**
  * The commands a dry-run recorded, in the review of an AI-proposed change
@@ -10,11 +10,12 @@ import { isList, loadState, noEntries, type LoadState } from "@/lib/loadState";
 export function CapturedCommands({
   jobState,
   runId,
+  transcriptQuery,
 }: {
   jobState: LoadState;
   runId: string | null | undefined;
+  transcriptQuery: FailableQuery<CommandLogEntry[]>;
 }) {
-  const transcriptQuery = useCommandLog(runId, !!runId);
   const transcriptState = loadState(transcriptQuery, noEntries);
   return (
     <section>

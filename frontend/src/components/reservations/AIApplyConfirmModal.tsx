@@ -9,12 +9,13 @@ import {
   useConfirmDryRunApply,
   type ApplyJob,
 } from "@/api/deviceConfigJobs";
+import { useCommandLog } from "@/api/executions";
 import { CapturedCommands } from "./CapturedCommands";
 import type { PendingApply } from "@/types/ai.types";
 import { ReadFailure } from "@/components/ui/ReadFailure";
 import { useHeldFailure } from "@/hooks/useHeldFailure";
 import { errorDetail } from "@/lib/errors";
-import { isPlainObject, loadState } from "@/lib/loadState";
+import { isList, isPlainObject, loadState } from "@/lib/loadState";
 import { toastRemovalFailure } from "@/lib/removalOutcome";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 
@@ -24,6 +25,13 @@ const isJob = (job: ApplyJob) => isPlainObject(job) && typeof job.status === "st
 /** A cancel with no usable answer (CFG-UI-6): the route may have committed it. */
 const CANCEL_ANSWER_LOST_TEXT =
   "No usable answer came back, so the dry-run may have been cancelled. Check its status here before trying again.";
+
+/** Why Confirm and apply is disabled, or what it does. */
+function confirmTitle(succeeded: boolean, commandsRead: boolean): string {
+  if (!succeeded) return "Available once the dry-run has succeeded";
+  if (!commandsRead) return "Available once the captured commands have been read";
+  return "Schedule a real apply with the same config";
+}
 
 interface Props {
   pendingApply: PendingApply;
@@ -48,7 +56,10 @@ export function AIApplyConfirmModal({ pendingApply, planText, onClose }: Props) 
   const status = job?.status;
   const terminalSuccess = status === "success";
   const terminalFailure = status === "failed" || status === "skipped" || status === "cancelled";
-  const canConfirm = terminalSuccess && !confirm.isPending && !cancelOut;
+  // An answer that the driver recorded none is a read too.
+  const transcriptQuery = useCommandLog(job?.run_id);
+  const commandsRead = loadState(transcriptQuery, undefined, isList) === "loaded";
+  const canConfirm = terminalSuccess && commandsRead && !confirm.isPending && !cancelOut;
   // The route cancels only a pending job (CFG-JOB-10); every other status,
   // running included, answers 409, so Cancel dry-run is natively disabled on
   // one. With no status read it stays usable, since the route judges the job
@@ -133,7 +144,7 @@ export function AIApplyConfirmModal({ pendingApply, planText, onClose }: Props) 
           )}
         </section>
 
-        <CapturedCommands jobState={jobState} runId={job?.run_id} />
+        <CapturedCommands jobState={jobState} runId={job?.run_id} transcriptQuery={transcriptQuery} />
 
         <div className="flex justify-end gap-2 pt-2 border-t border-gray-100">
           <button
@@ -154,11 +165,7 @@ export function AIApplyConfirmModal({ pendingApply, planText, onClose }: Props) 
             onClick={handleConfirm}
             disabled={!canConfirm}
             className="text-sm px-3 py-1.5 rounded bg-gray-900 text-white hover:bg-gray-800 disabled:opacity-50"
-            title={
-              terminalSuccess
-                ? "Schedule a real apply with the same config"
-                : "Available once the dry-run has succeeded"
-            }
+            title={confirmTitle(terminalSuccess, commandsRead)}
           >
             {confirm.isPending ? "Confirming..." : "Confirm and apply"}
           </button>
