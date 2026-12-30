@@ -104,6 +104,7 @@ const STORED: CanvasData = {
   edges: [line("e-ab", "n-a", "n-b", { source_port_name: "eth1", target_port_name: "eth2" })],
   selectedEdgeLayer: "L1",
 };
+const STORED_ROW = { id: TOPO_ID, name: "Shared lab", canvas_data: STORED };
 const THEIRS: CanvasData = { ...STORED, edges: [] };
 
 interface Put {
@@ -142,6 +143,7 @@ function serve(stored: CanvasData | null = STORED) {
     read: async (): Promise<Response | void> => {},
     clone: async (): Promise<Response | void> => {},
     validate: async (): Promise<Response | void> => {},
+    book: async (): Promise<Response | void> => {},
   };
   server.use(
     http.get("/api/ai/status", () => HttpResponse.json({ enabled: true })),
@@ -189,7 +191,17 @@ function serve(stored: CanvasData | null = STORED) {
       return HttpResponse.json(topologies[CLONE_ID], { status: 201 });
     }),
     http.post("/api/reservations/", async ({ request }) => {
-      sent.bookings.push((await request.json()) as Record<string, unknown>);
+      const body = (await request.json()) as Record<string, unknown>;
+      sent.bookings.push(body);
+      const other = await answer.book();
+      if (other) return other;
+      const now = topologies[body.topology_id as string];
+      if (body.topology_revision !== now.revision) {
+        return HttpResponse.json(
+          { detail: { error: "topology_changed", message: "changed", current_revision: now.revision } },
+          { status: 409 },
+        );
+      }
       return HttpResponse.json({ id: "res-new", device_ids: [], status: "PENDING" });
     }),
   );
@@ -675,6 +687,8 @@ describe("the topology saved elsewhere while the reservation form is open (issue
   it.each([
     ["no answer", () => HttpResponse.error()],
     ["the topology is gone", () => HttpResponse.json({ detail: "Topology not found" }, { status: 404 })],
+    ["an answer that is no topology", () => HttpResponse.json(null)],
+    ["an answer that names no revision", () => HttpResponse.json({ ...STORED_ROW, revision: undefined })],
   ])("a topology that cannot be read (%s) books nothing, says so, and keeps the form", async (_label, respond) => {
     const lab = serve();
     await open();
@@ -752,6 +766,107 @@ describe("the topology saved elsewhere while the reservation form is open (issue
     pressReserve();
     expect(question()).toBeNull();
     expect(form()).toBeInTheDocument();
+  });
+});
+
+describe("the topology saved after Create read it, before the booking is judged (issue #2427)", () => {
+  // Runs `write` while the first booking is on its way, as the server sees it.
+  const writeUnderTheFirstBooking = (lab: ReturnType<typeof serve>, write: () => void) => {
+    lab.answer.book = async () => {
+      lab.answer.book = async () => {};
+      write();
+    };
+  };
+  const revisionsNamed = (lab: ReturnType<typeof serve>) => lab.sent.bookings.map((b) => b.topology_revision);
+
+  it("Create names the revision it read", async () => {
+    const lab = serve();
+    await open();
+    pressReserve();
+    lab.savedElsewhere({ ...STORED });
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(form()).toBeNull());
+    expect(revisionsNamed(lab)).toEqual([2]);
+  });
+
+  it.each([
+    ["a line taken off", THEIRS],
+    ["a device taken off", { ...STORED, nodes: STORED.nodes.slice(0, 1), edges: [] }],
+    ["a device added", { ...STORED, nodes: [...STORED.nodes, deviceNode("n-t", "d-t")] }],
+  ])("a booking overtaken by %s is not made, and the editor asks", async (_label, theirs) => {
+    const lab = serve();
+    await open();
+    pressReserve();
+    writeUnderTheFirstBooking(lab, () => lab.savedElsewhere(theirs));
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(question()).not.toBeNull());
+    expect(form()).toBeNull();
+    expect(revisionsNamed(lab)).toEqual([1]);
+    // The question says it; a toast beside it would say it twice.
+    expect(errors()).toEqual([]);
+    // Compared with what was read after the refusal, not with the page's older read.
+    fireEvent.click(within(question()!).getByRole("button", { name: "Keep editing" }));
+    pressReserve();
+    expect(question()).not.toBeNull();
+  });
+
+  it("a write that changes nothing booked, a rename, is booked over on the second try, once", async () => {
+    const lab = serve();
+    await open();
+    pressReserve();
+    writeUnderTheFirstBooking(lab, () => lab.savedElsewhere({ ...STORED }));
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(form()).toBeNull());
+    expect(revisionsNamed(lab)).toEqual([1, 2]);
+    expect(question()).toBeNull();
+    expect(errors()).toEqual([]);
+    expect(toastSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it("a topology written under every booking is tried twice, and the form stays", async () => {
+    const lab = serve();
+    await open();
+    pressReserve();
+    lab.answer.book = async () => lab.savedElsewhere({ ...STORED });
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(errors()).toHaveLength(1));
+    await waitFor(() => expect(button("Create")).toBeEnabled());
+    expect(revisionsNamed(lab)).toEqual([1, 2]);
+    expect(form()).toBeInTheDocument();
+  });
+
+  it("a topology that cannot be read after the refusal books nothing more and says so", async () => {
+    const lab = serve();
+    await open();
+    pressReserve();
+    writeUnderTheFirstBooking(lab, () => {
+      lab.savedElsewhere({ ...STORED });
+      lab.answer.read = async () => HttpResponse.error();
+    });
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(errors()).toEqual([UNREAD_TEXT]));
+    expect(revisionsNamed(lab)).toEqual([1]);
+    expect(form()).toBeInTheDocument();
+  });
+
+  it("Cancel while the booking is out books nothing more and asks nothing", async () => {
+    const lab = serve();
+    await open();
+    pressReserve();
+    const booking = held();
+    writeUnderTheFirstBooking(lab, () => lab.savedElsewhere(THEIRS));
+    const write = lab.answer.book;
+    lab.answer.book = async () => {
+      await booking.until;
+      return write();
+    };
+    fireEvent.click(button("Create"));
+    await waitFor(() => expect(lab.sent.bookings).toHaveLength(1));
+    fireEvent.click(button("Cancel"));
+    booking.release();
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(lab.sent.bookings).toHaveLength(1);
+    expect([question(), form()]).toEqual([null, null]);
   });
 });
 

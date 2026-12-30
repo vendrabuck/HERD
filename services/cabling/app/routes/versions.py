@@ -166,6 +166,21 @@ async def restore_version(
                 },
             )
 
+    # Another writer may have stored a canvas while reservations was asked. The row is read
+    # again under its lock, so that the restored canvas is compared with what is stored: a
+    # canvas equal to an older read would otherwise not be written, and the new version
+    # would hold another canvas than the topology does (TOPO-VAL-16).
+    topology = (
+        await db.execute(
+            select(Topology)
+            .where(Topology.id == topology_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if topology is None:
+        raise HTTPException(status_code=404, detail="Topology not found")
+
     # version.canvas_data was already stripped when that version was written;
     # strip again anyway (cheap, idempotent) since restoring is a write
     # boundary of its own, copying the version's canvas back onto the live

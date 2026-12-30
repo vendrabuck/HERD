@@ -210,15 +210,18 @@ the web interface's API does.
   Enforced in: `services/integration/app/routers/reservations.py` (`_forward`) \
   Pinned by: `services/integration/tests/test_facade.py` (`test_create_forwards_jwt_and_translated_body`); `tests/integration/test_v1_facade.py` (`test_v1_reserve_status_list_release`, `test_machine_principal_reserves_via_token_exchange`)
 - **INTEG-FACADE-3.** A create sends reservations exactly `device_ids`, `start_time`,
-  `end_time`, `purpose`, `topology_id`, and `purpose_category` (null when omitted), and
-  answers 201 with the v1 view of the created reservation. `start_time` and `end_time`
+  `end_time`, `purpose`, `topology_id`, `topology_revision`, and `purpose_category` (null
+  when omitted), and answers 201 with the v1 view of the created reservation. The 409 of a
+  topology that is not at the revision named (RES-TOPO-7) is relayed like any other
+  (INTEG-FACADE-12). `start_time` and `end_time`
   are forwarded naming the instant the caller wrote, a value with no offset still without
   one, so reservations judges them under its own rule (RES-CREATE-20: no offset means UTC). \
   Enforced in: `services/integration/app/routers/reservations.py` (`create_reservation`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_create_forwards_jwt_and_translated_body`, `test_create_forwards_and_returns_purpose_category`, `test_create_purpose_category_defaults_to_none`, `test_create_forwards_the_instant_the_caller_wrote_in_every_form`, `test_a_create_forwards_the_topology_id_as_given_or_null`); `tests/integration/test_reservation_lifecycle.py` (`test_a_start_now_with_no_offset_is_booked_as_utc`)
+  Pinned by: `services/integration/tests/test_facade.py` (`test_create_forwards_jwt_and_translated_body`, `test_create_forwards_and_returns_purpose_category`, `test_create_purpose_category_defaults_to_none`, `test_create_forwards_the_instant_the_caller_wrote_in_every_form`, `test_a_create_forwards_the_topology_id_as_given_or_null`, `test_a_create_forwards_the_topology_revision_as_given_or_null`, `test_a_topology_not_as_seen_is_relayed_whole`); `tests/integration/test_reservation_lifecycle.py` (`test_a_start_now_with_no_offset_is_booked_as_utc`)
 - **INTEG-FACADE-4.** The facade validates its own request body before any upstream call:
   `device_ids` holds 1 to 200 UUIDs, `start_time` and `end_time` are required datetimes,
-  `purpose` is at most 2000 characters; a failure is 422 with the
+  `purpose` is at most 2000 characters, `topology_revision` is a whole number from 0 to
+  2147483647; a failure is 422 with the
   `{"detail": [{type, loc, msg}]}` envelope, each item exactly those keys (the shared
   handler, OPS-VALID-1 in `operations-and-observability.md`). Until issue #1455 each item
   also carried FastAPI's optional `input` and sometimes `ctx`; removing them within v1
@@ -230,7 +233,7 @@ the web interface's API does.
   facade passed it on, httpx could not encode the forwarded body, and the facade
   answered 500. \
   Enforced in: `services/integration/app/schemas/reservation.py` (`V1ReservationRequest`); `services/common/herd_common/validation_errors.py` (`RefuseLoneSurrogates`) \
-  Pinned by: `services/integration/tests/test_facade.py` (`test_validation_error_envelope_shape`, `test_a_lone_surrogate_in_a_facade_body_is_refused_before_the_upstream`, `test_a_create_on_the_edge_of_its_bounds_is_forwarded`, `test_a_create_one_past_its_bounds_is_refused_before_any_forward`); `tests/integration/test_purpose_category_flow.py` (`test_a_lone_surrogate_in_a_facade_create_is_a_422_not_a_500`)
+  Pinned by: `services/integration/tests/test_facade.py` (`test_validation_error_envelope_shape`, `test_a_lone_surrogate_in_a_facade_body_is_refused_before_the_upstream`, `test_a_create_on_the_edge_of_its_bounds_is_forwarded`, `test_a_create_one_past_its_bounds_is_refused_before_any_forward`, `test_a_topology_revision_no_topology_can_have_is_not_forwarded`); `tests/integration/test_purpose_category_flow.py` (`test_a_lone_surrogate_in_a_facade_create_is_a_422_not_a_500`)
 - **INTEG-FACADE-5.** Every reservation in a facade answer carries exactly `id`, `status`
   (a plain string, not an enumeration), `device_ids`, `topology_id`, `start_time`,
   `end_time`, `created_at`, and `purpose_category`; every other field reservations
