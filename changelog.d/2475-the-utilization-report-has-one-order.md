@@ -1,0 +1,2 @@
+- Fixed: The utilization report shows a user under one name in every section and CSV: the one on the reservation booked last that has one, among those the report read. It was the name of whichever reservation the database returned first (#2475).
+- Fixed: A figure of the utilization report no longer differs by 0.0001 hours between two reads of the same reservations: hours are added up exactly and rounded once (#2539).

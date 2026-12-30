@@ -153,7 +153,7 @@ and are idempotent on redelivery (OPS-TIER-4).
 | PUT | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-2, OPS-PREF-4, OPS-PREF-9, OPS-PREF-10, OPS-PREF-11 |
 | PATCH | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-3, OPS-PREF-4, OPS-PREF-5, OPS-PREF-9, OPS-PREF-10, OPS-PREF-11, OPS-PREF-14, OPS-PREF-17 |
 | DELETE | `/preferences` (user-profile) | any signed-in user, own row | 200 | OPS-PREF-6, OPS-PREF-10, OPS-PREF-11 |
-| GET | `/reports/utilization` (reservations) | admin | 200 | OPS-REPORT-1 to OPS-REPORT-12 |
+| GET | `/reports/utilization` (reservations) | admin | 200 | OPS-REPORT-1 to OPS-REPORT-12, OPS-REPORT-28 |
 | GET | `/reports/utilization.csv` (reservations) | admin | 200 | OPS-REPORT-1, OPS-REPORT-13 to OPS-REPORT-15 |
 
 ## 6. Events
@@ -3103,7 +3103,7 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   the window in UTC (issue #1523). The split also holds on the first and the last
   representable UTC day: a slice on 9999-12-31 runs to the window's end, and a day
   before year 1000 is labeled with four digits (`0001-01-01`). \
-  Enforced in: `services/reservations/app/services/reporting_service.py` (`_split_hours_per_day`, `to_utc_instant`, `_checked_window`, `_DayHours`, `build_utilization_report`); `services/common/herd_common/timeutil.py` (`to_utc_instant`); `services/reservations/app/routers/reservations.py` (`_as_utc`, `get_utilization_report`, `get_utilization_report_csv`) \
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`_split_per_day`, `to_utc_instant`, `_checked_window`, `_DayHours`, `build_utilization_report`); `services/common/herd_common/timeutil.py` (`to_utc_instant`); `services/reservations/app/routers/reservations.py` (`_as_utc`, `get_utilization_report`, `get_utilization_report_csv`) \
   Pinned by: `services/reservations/tests/test_reporting_edges.py` (`test_split_hours_across_midnight`, `test_split_hours_three_days_full_middle`, `test_build_report_day_buckets_count_unique_reservations_per_day`); `services/reservations/tests/test_reporting_service.py` (`test_build_report_aggregates_by_day_across_midnight`); `services/reservations/tests/test_report_utc_days.py` (`test_split_hours_negative_offset_start_late_in_local_day`, `test_split_hours_positive_offset_labels_the_utc_dates`, `test_split_hours_mixed_offsets_crossing_several_utc_midnights`, `test_split_hours_start_exactly_at_utc_midnight_in_an_offset`, `test_split_hours_naive_bounds_are_utc_under_a_minus_eight_host_zone`, `test_split_hours_last_representable_day_has_no_next_midnight`, `test_split_hours_labels_a_year_before_1000_with_four_digits`, `test_split_hours_naive_start_with_an_offset_end`, `test_split_hours_property_any_offsets_any_window`, `test_build_report_by_day_sums_to_total_for_any_offset_window`, `test_build_report_takes_a_naive_and_an_offset_bound_and_echoes_utc`, `test_report_route_by_day_is_split_at_utc_midnight_for_any_offset`, `test_report_route_hands_utc_bounds_downstream`, `test_report_routes_take_a_naive_bound_as_utc_not_the_host_zone`, `test_report_routes_answer_a_window_at_the_edges_of_the_range`); `tests/integration/test_reporting.py` (`test_utilization_report_by_day_sums_to_total_with_an_offset_start`)
 - **OPS-REPORT-5.** The group section rolls each user's hours into every group the user
   belongs to (a user in two groups counts in both) and a user in none into `Ungrouped`;
@@ -3321,11 +3321,14 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_a_users_figure_is_the_sum_of_a_over_the_sum_of_r`, `test_a_user_in_two_groups_counts_in_both_and_a_user_in_none_is_ungrouped`, `test_when_auth_cannot_answer_every_user_is_ungrouped`, `test_the_report_figures_equal_a_brute_force_count_of_the_definition`, `test_the_json_report_answers_the_section_with_names_and_groups`); `tests/integration/test_reservation_activity.py` (`test_the_list_item_and_the_report_rows_carry_an_execute`)
 - **OPS-REPORT-21.** Each list is in display-name order, code point order of `name` then
   of the id (the `Ungrouped` row's null id sorts as empty), never by a figure; no field
-  ranks, compares, or judges a row. A user's name is the reservation's `owner_name`, a
-  group's is auth's, and a device's is OPS-REPORT-25's: inventory's, read from the device
+  ranks, compares, or judges a row. A reservation keeps its owner's name as it was at
+  booking (`owner_name`), so the names a user is stored under can differ. A user shows under
+  one name in every section and every CSV of a report: the one on the reservation booked
+  last (`created_at`, then the higher id) that has one, of those the report read, whichever
+  section counts it; empty when none has one (issue #2475). A group's name is auth's, and a device's is OPS-REPORT-25's: inventory's, read from the device
   list the JSON route already fetches for the fleet section, else the kept one. \
-  Enforced in: `services/reservations/app/services/reporting_service.py` (`_activity_rows`, `device_names_from_fleet`) \
-  Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_rows_come_out_in_name_order_whatever_the_figures`, `test_no_row_field_names_a_ranking_or_a_judgement`, `test_the_json_report_answers_the_section_with_names_and_groups`)
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`_activity_rows`, `device_names_from_fleet`, `_booked_user_names`, `_load_reservations`) \
+  Pinned by: `services/reservations/tests/test_activity_surfaces.py` (`test_rows_come_out_in_name_order_whatever_the_figures`, `test_no_row_field_names_a_ranking_or_a_judgement`, `test_the_json_report_answers_the_section_with_names_and_groups`); `services/reservations/tests/test_report_row_order.py` (`test_a_user_shows_under_one_name_in_every_section`, `test_a_reservation_outside_the_window_or_uncounted_gives_no_name`); `services/reservations/tests/test_reporting_edges.py` (`test_a_user_whose_reservation_has_no_owner_name_has_an_empty_one`)
 - **OPS-REPORT-22.** The CSV `activity` section has the columns `scope` (`user`,
   `group`, `device`), `id` (empty for `Ungrouped`), `name` (neutralized, OPS-REPORT-15),
   `active_device_hours`, `reserved_device_hours`, `declared_long_running_device_hours`,
@@ -3396,6 +3399,18 @@ and `frontend/src/api/reporting.ts`. The purpose categories and suggestions it c
   uses the ID first and the category second. CSV sections keep the report order. \
   Enforced in: `services/reservations/app/services/reporting_service.py` (`_UserHours`, `_DeviceHours`, `rollup_by_group`, `_TopologyTypeHours`, `_PurposeHours`, `_UserPurposeHours`, `_DevicePurposeHours`, `report_to_csv`) \
   Pinned by: `services/reservations/tests/test_reporting_edges.py` (`test_every_section_lists_its_largest_hours_first`, `test_group_hours_sort_before_group_id`, `test_equal_hours_sort_by_id_then_purpose`, `test_equal_hours_sort_topology_types_and_suggestions_by_category`, `test_equal_group_hours_sort_by_id_with_ungrouped_first`, `test_csv_sections_keep_report_order`)
+- **OPS-REPORT-28.** The same reservations and the same window give the same report, whatever
+  order the database returns the rows in (issue #2539). The query orders them by `created_at`
+  and then by id, and every total of hours or device-hours is added up as time, in whole
+  microseconds, and turned into hours once, when it is rounded to four decimals, so no
+  total depends on the order it was added in. A group's hours are the sum of its users'
+  rounded hours, added in the order of the user rows, which OPS-REPORT-27 fixes. The report
+  reads its reservations once: a write that lands after that read changes no hour section, no
+  name, and no reserved figure of the activity section. The activity ledger is read after the
+  reservations, so the active hours are those of that later moment: fewer for a reservation
+  that ended meanwhile, more for one with new activity. \
+  Enforced in: `services/reservations/app/services/reporting_service.py` (`_hours`, `_load_reservations`, `_Tally`, `_WindowUse`, `_split_per_day`, `_build_fleet_section`, `build_utilization_report`) \
+  Pinned by: `services/reservations/tests/test_report_row_order.py` (`test_a_total_on_a_half_is_one_value_in_every_section_and_order`, `test_any_order_gives_the_same_report_and_each_figure_is_the_exact_one`, `test_the_reservations_come_in_the_order_they_were_booked_then_by_id`, `test_a_device_reserved_by_one_and_crossed_by_another_is_rounded_once`); `services/reservations/tests/test_report_row_order_live_pg.py` (`test_an_update_that_changes_no_value_changes_no_figure_and_no_name`, `test_a_write_between_the_reads_gives_the_report_of_the_first_read`)
 
 **Out of scope.** Setting or classifying a purpose (`reservations.md`, `ai-features.md`).
 

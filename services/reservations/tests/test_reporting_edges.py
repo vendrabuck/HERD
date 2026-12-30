@@ -1,12 +1,13 @@
 """Edge-case coverage for reporting_service helpers.
 
 Complements test_reporting_service.py with cases the v0 acceptance tests skip:
-- _split_hours_per_day boundary math (zero-width, exact-midnight, multi-day).
+- _split_per_day boundary math (zero-width, exact-midnight, multi-day).
 - build_utilization_report invariants (empty result set, status filter,
   reservation that lies fully outside the window, malformed device_id strings,
   naive datetime handling).
 - What the report query loads: rows that overlap the window, in a counted status.
-- The order of each section's rows, and which name a user's row takes.
+- The order of each section's rows (which name a user's row takes, and that no figure
+  depends on the order of the rows read, is test_report_row_order.py).
 - fetch_user_groups_map resilience (404 per user, malformed JSON body).
 - report_to_csv shape regressions (header line per section, empty buckets).
 """
@@ -21,8 +22,9 @@ import httpx
 import pytest
 from app.models.reservation import Base, Reservation, ReservationStatus
 from app.schemas.reservation import DeviceBucket, UserBucket, UtilizationReport
+from app.services.activity_service import HOUR
 from app.services.reporting_service import (
-    _split_hours_per_day,
+    _split_per_day,
     build_utilization_report,
     fetch_user_groups_map,
     report_to_csv,
@@ -71,7 +73,12 @@ def _res(
     )
 
 
-# --- _split_hours_per_day ---
+# --- _split_per_day ---
+
+
+def _split_hours_per_day(start, end):
+    """`_split_per_day` with each day's time in hours, as the figures below are written."""
+    return [(day, time_used / HOUR) for day, time_used in _split_per_day(start, end)]
 
 
 def test_split_hours_zero_width_returns_empty():
@@ -631,26 +638,6 @@ async def test_a_user_whose_reservation_has_no_owner_name_has_an_empty_one(db_se
 
     assert [b.owner_name for b in report.by_user] == [""]
     assert [b.owner_name for b in report.by_user_purpose] == [""]
-
-
-async def test_today_a_users_row_takes_the_name_of_the_first_reservation_loaded(db_session):
-    """What the report does today, not a rule: a name that changed, or that the first
-    row lacks, is not looked for in the user's later reservations."""
-    await _seed_in_order(
-        db_session,
-        (USER_A, "old-name", [], 1, "dev"),
-        (USER_A, "new-name", [], 1, "dev"),
-        (USER_B, "", [], 1, "dev"),
-        (USER_B, "bob", [], 1, "dev"),
-    )
-
-    report = await _report(db_session)
-
-    assert {b.user_id: b.owner_name for b in report.by_user} == {USER_A: "old-name", USER_B: ""}
-    assert {b.user_id: b.owner_name for b in report.by_user_purpose} == {
-        USER_A: "old-name",
-        USER_B: "",
-    }
 
 
 @pytest.mark.parametrize("reverse", [False, True])

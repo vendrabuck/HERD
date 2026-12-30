@@ -78,7 +78,7 @@ def _device_kwargs(**overrides) -> dict:
 def test_device_create_name_empty_rejected():
     with pytest.raises(ValidationError) as exc:
         DeviceCreate(**_device_kwargs(name=""))
-    assert "String should have at least 1 character" in str(exc.value)
+    assert "must not be blank or whitespace" in str(exc.value)
 
 
 def test_device_create_name_at_cap_accepted():

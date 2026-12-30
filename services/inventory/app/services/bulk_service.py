@@ -813,8 +813,10 @@ async def _import_device_rows(
                 # left out so update_device's exclude_unset keeps the stored
                 # value. Passing every field explicitly overwrote omitted
                 # field_data with {} (credentials included), cleared the poll
-                # interval, and sent null into NOT NULL columns (issue #1016).
-                update_kwargs: dict[str, Any] = {"name": name}
+                # interval, and sent null into NOT NULL columns (issue #1016). The name
+                # is the stored one, so it is not part of the update: a device whose
+                # stored name is blank can still be updated under it.
+                update_kwargs: dict[str, Any] = {}
                 for field in ("topology_type", "status"):
                     value = raw_row.get(field)
                     if value not in (None, ""):
@@ -907,14 +909,17 @@ def _template_update(
     the stored value: None in its place would overwrite it, and for the NOT NULL columns
     (vendor, model, sections) fail the constraint and reject an otherwise valid update
     (issue #283). An empty `sections` list is "not given" too: an export writes one for a
-    template that has none, and its file imported back unchanged is an update."""
+    template that has none, and its file imported back unchanged is an update.
+
+    The row's name is the stored one, so it is not part of the update: a template whose
+    stored name is blank can still be updated under it."""
     if _given_cell(raw_row, "template_type") is not None:
         named_type = _RowTemplateType(template_type=raw_row["template_type"]).template_type
         if named_type != stored_type:
             raise _RowReasonError(
                 TEMPLATE_OF_ANOTHER_TYPE_REASON.format(stored=stored_type, named=named_type)
             )
-    update_kwargs: dict[str, Any] = {"name": raw_row["name"]}
+    update_kwargs: dict[str, Any] = {}
     if driver_id is not None:
         update_kwargs["driver_id"] = driver_id
     if hypervisor_id is not None:

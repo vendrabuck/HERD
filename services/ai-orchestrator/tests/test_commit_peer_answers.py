@@ -253,21 +253,22 @@ async def test_a_booked_answer_it_cannot_read_keeps_the_booking_and_says_so(capl
     }
 
 
-@pytest.mark.parametrize("step", ["create", "save", "book"])
-async def test_a_redirect_is_neither_a_success_nor_a_status_to_relay(step):
-    """No service answers one. It wrote nothing, so it is a refusal, answered as 502."""
-    resp, called = await commit({step: (307, None)})
+async def test_a_redirect_is_neither_a_success_nor_a_status_to_relay():
+    """No service answers one. Whether the save was stored does not matter: its topology is
+    deleted, and the commit answers 502."""
+    resp, called = await commit({"save": (307, None)})
     assert resp.status_code == 502, resp.text
-    assert resp.json()["detail"].endswith(": the reason cannot be shown here (HTTP 307)")
-    assert ("rollback" in called) is (step != "create")
-    assert "push" not in called
+    assert resp.json() == {
+        "detail": "Failed to save canvas: the reason cannot be shown here (HTTP 307)"
+    }
+    assert called == ["devices", "ports", "create", "save", "rollback"]
 
 
-async def test_a_redirect_of_the_wiring_check_is_an_answer_it_cannot_read():
+async def test_a_redirect_of_the_wiring_check_is_no_answer_to_it():
     resp, called = await commit({"validate": (307, None)})
     assert resp.status_code == 503, resp.text
     assert resp.json() == {
-        "detail": "Failed to validate topology wireability: response body was not JSON"
+        "detail": "Failed to validate topology wireability: cabling answered HTTP 307"
     }
     assert called == ["devices", "ports", "create", "save", "validate", "rollback"]
 
@@ -275,7 +276,8 @@ async def test_a_redirect_of_the_wiring_check_is_an_answer_it_cannot_read():
 # --- A refusal keeps its status whatever its body ----------------------------------
 
 
-# A 5xx of the wiring check is answered with its own fixed words, its body unread.
+# A 5xx of the wiring check is answered with its own fixed words, its body unread, and one
+# of the topology create is no refusal (test_commit_lost_answers.py).
 _REFUSALS = [
     (step, prefix, status)
     for step, prefix in (
@@ -285,7 +287,7 @@ _REFUSALS = [
         ("book", "Failed to create reservation"),
     )
     for status in (409, 422, 503)
-    if (step, status) != ("validate", 503)
+    if status != 503 or step not in ("create", "validate")
 ]
 
 
@@ -355,7 +357,7 @@ async def test_a_push_answer_with_a_status_and_no_run_id_is_its_outcome(run):
 
 
 @pytest.mark.parametrize("case", sorted(AN_OBJECT_IS_NEEDED))
-@pytest.mark.parametrize("status", [404, 409, 500])
+@pytest.mark.parametrize("status", [404, 409, 503])
 async def test_a_refused_push_it_cannot_read_is_a_failed_result(caplog, status, case):
     body, reason = AN_OBJECT_IS_NEEDED[case]
     with caplog.at_level("WARNING"):

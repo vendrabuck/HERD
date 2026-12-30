@@ -5,7 +5,7 @@ from typing import Annotated, Any
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 from app.models.device import DeviceStatus, TopologyType
-from app.schemas.column_bounds import INT32_MAX, JsonObject, column_string
+from app.schemas.column_bounds import INT32_MAX, JsonObject, filled_string
 from app.schemas.explicit_null import refuse_explicit_null
 
 # Minimum opt-in poll cadence. The execution scheduler only claims due rows
@@ -18,7 +18,7 @@ MIN_POLL_INTERVAL_SECONDS = 30
 
 # Matches the devices.name column width (String(255), app/models/device.py).
 DEVICE_NAME_MAX_LENGTH = 255
-DeviceName = column_string(DEVICE_NAME_MAX_LENGTH, min_length=1)
+DeviceName = filled_string(DEVICE_NAME_MAX_LENGTH)
 
 # A poll interval is written to an `Integer` column (devices and device_templates),
 # so it is at most the column's largest value (INV-POLL-5).

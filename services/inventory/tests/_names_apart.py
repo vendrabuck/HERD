@@ -51,6 +51,12 @@ NAMES = (
 _STATUSES = ("AVAILABLE", "OFFLINE", "MAINTENANCE")
 
 
+def before_blank_names_were_refused():
+    """The routes as they were before issue #2407: a device, a template, and a driver could
+    be stored under a name of nothing but blanks, and such a row is still there."""
+    return patch("app.schemas.column_bounds.is_blank", return_value=False)
+
+
 async def _ok(response) -> dict:
     assert response.status_code in (200, 201), response.text
     return response.json()
@@ -59,7 +65,8 @@ async def _ok(response) -> dict:
 async def add_driver(client, name: str, connection_type: str = "Management") -> str:
     files = {"file": ("driver.zip", io.BytesIO(b"PK\x03\x04test"), "application/zip")}
     data = {"name": name, "connection_type": connection_type}
-    return (await _ok(await client.post("/drivers", data=data, files=files)))["id"]
+    with before_blank_names_were_refused():
+        return (await _ok(await client.post("/drivers", data=data, files=files)))["id"]
 
 
 async def add_hypervisor(session_factory, name: str) -> str:
@@ -85,7 +92,8 @@ async def add_template(client, name: str, driver_id: str, mark: str = "1", **mor
         ],
         **more,
     }
-    return await _ok(await client.post("/templates", json=body))
+    with before_blank_names_were_refused():
+        return await _ok(await client.post("/templates", json=body))
 
 
 async def add_device(client, name: str, template_id: str, n: int = 0) -> dict:
@@ -97,7 +105,8 @@ async def add_device(client, name: str, template_id: str, n: int = 0) -> dict:
         "field_data": {"k": f"value {n}"},
         "poll_interval_seconds": 60 + n,
     }
-    return await _ok(await client.post("/devices", json=body))
+    with before_blank_names_were_refused():
+        return await _ok(await client.post("/devices", json=body))
 
 
 async def seed_every_name(client, session_factory) -> None:
