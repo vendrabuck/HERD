@@ -80,6 +80,9 @@ class HealthConfigEntry(BaseModel):
 # before deduplication, so the bound is deterministic for callers.
 DEVICE_BATCH_MAX_IDS = 500
 
+# The highest number a status write may carry: the column is a BIGINT.
+MAX_WRITE_NUMBER = 2**63 - 1
+
 
 class DeviceBatchRequest(BaseModel):
     device_ids: list[uuid.UUID] = Field(max_length=DEVICE_BATCH_MAX_IDS)
@@ -119,14 +122,22 @@ class DeviceStatusBatchRequest(BaseModel):
     status: DeviceStatus
     # Change only the devices that are at this status, and leave each other one as it is.
     only_from: DeviceStatus | None = None
+    # Leave each device a write with a higher number has come to first as it is.
+    write_number: int | None = Field(default=None, ge=1, le=MAX_WRITE_NUMBER)
 
 
 class DeviceStatusBatchResponse(BaseModel):
-    """The distinct ids now at `status`, sorted. With `only_from` in the request, a listed
-    device that is not among them was at neither status and was left as it is."""
+    """The distinct ids now at `status`, sorted. A listed device that is not among them was
+    left as it is: with `only_from` in the request it was at neither status, and with
+    `write_number` a write with a higher number may have come first. `write_number` is the
+    request's, null without one, by which a caller tells an inventory that judges it from one
+    that predates it. `newer_number` is the highest number above it that a listed device had,
+    null when none had one."""
 
     status: DeviceStatus
     device_ids: list[uuid.UUID]
+    write_number: int | None
+    newer_number: int | None
 
 
 class InternalDeviceBatchEntry(BaseModel):
@@ -143,6 +154,7 @@ class InternalDeviceBatchEntry(BaseModel):
     name: str
     connection_type: str | None = None
     status: DeviceStatus
+    exclusive: bool
     resolved_poll_interval_seconds: int | None
 
 
@@ -483,6 +495,7 @@ async def get_devices_batch_internal(
                 d.template.driver.connection_type if d.template and d.template.driver else None
             ),
             status=d.status,
+            exclusive=d.template.exclusive if d.template else True,
             resolved_poll_interval_seconds=resolved_poll_interval(d),
         )
         for d in devices
@@ -652,6 +665,10 @@ async def update_device_statuses_batch_internal(
 
     With `only_from`, only the listed devices at that status are changed, so a status
     somebody else has set stands, whenever they set it. One left as it is refuses nothing.
+
+    With `write_number`, a write that arrives after one with a higher number changes nothing
+    on the devices that one listed (INV-STATUS-15): its sender may have stopped waiting for
+    it long ago, and what it says of them is out of date.
     """
     if not internal_token_matches(x_internal_token, settings.internal_api_token):
         raise HTTPException(status_code=403, detail="Invalid internal token")
@@ -666,10 +683,18 @@ async def update_device_statuses_batch_internal(
                 status_code=503,
                 detail="fault injection: simulated inventory status-update failure",
             )
-    missing, now_at_status = await set_device_statuses(db, ids, body.status, body.only_from)
-    if missing:
+    done = await set_device_statuses(db, ids, body.status, body.only_from, body.write_number)
+    if done.missing:
         raise HTTPException(
             status_code=404,
-            detail={"error": "devices_not_found", "device_ids": sorted(str(d) for d in missing)},
+            detail={
+                "error": "devices_not_found",
+                "device_ids": sorted(str(d) for d in done.missing),
+            },
         )
-    return DeviceStatusBatchResponse(status=body.status, device_ids=sorted(now_at_status, key=str))
+    return DeviceStatusBatchResponse(
+        status=body.status,
+        device_ids=sorted(done.at_status, key=str),
+        write_number=body.write_number,
+        newer_number=done.newer_number,
+    )

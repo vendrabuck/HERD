@@ -1063,7 +1063,7 @@ def _patch_expiration_inventory(update_mock=None):
             new=AsyncMock(return_value=[device]),
         ),
         patch(
-            "app.tasks.expiration._update_device_statuses",
+            "app.services.reservation_service._update_device_statuses",
             new=update_mock if update_mock is not None else AsyncMock(),
         ),
         patch(

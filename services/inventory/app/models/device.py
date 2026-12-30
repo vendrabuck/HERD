@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime
 
 from herd_common.enums import TopologyType
-from sqlalchemy import JSON, DateTime, Enum, ForeignKey, Integer, String, Uuid, func
+from sqlalchemy import JSON, BigInteger, DateTime, Enum, ForeignKey, Integer, String, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.config import settings
@@ -42,6 +42,11 @@ class Device(Base):
         Enum(DeviceStatus, schema=_schema),
         nullable=False,
         default=DeviceStatus.AVAILABLE,
+    )
+    # The newest numbered status write applied to the device (INV-STATUS-15): an older one
+    # that arrives after it changes nothing. No other write of the status touches it.
+    status_write_number: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
     )
     field_data: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     # Idempotency key for the internal dynamic-instance create (issue #275). When

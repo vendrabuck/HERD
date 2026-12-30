@@ -1,10 +1,12 @@
-"""What is owed: the devices whose status in inventory is still to be set back to
-AVAILABLE (issue #2384, RES-HOLD-12).
+"""What is owed: the devices whose status in inventory is still to be put right
+(issue #2384, RES-HOLD-12). Mostly a release, set AVAILABLE once its hold has ended; and a
+device a reservation has that the sweep found AVAILABLE (issue #2532, RES-HOLD-15).
 
 This module owns the rows of `owed_releases` and nothing else does: `owe` writes them in
-the transaction that ends a hold, `read` and `confirm` find them, `settle` deletes them,
-and `take_next` and `count_refusal` are the sweep's. Whether a device may be released,
-and the release itself, are `release_owed_devices` in `reservation_service.py`.
+the transaction that ends a hold, `owe_unless_owed` those the sweep found, `read` and
+`confirm` find them, `settle` deletes them, and `take_next` and `count_refusal` are the
+sweep's. A row does not say which status is owed: `release_owed_devices` in
+`reservation_service.py` writes the one that is true when it tries.
 """
 
 import uuid
@@ -82,6 +84,20 @@ async def owe(
     )
 
 
+async def owe_unless_owed(db: AsyncSession, owed: list[tuple[uuid.UUID, uuid.UUID]]) -> None:
+    """Write each (reservation, device) of `owed` that has no row yet. One that has keeps its
+    count and its place. The caller commits."""
+    if not owed:
+        return
+    owed_at = datetime.now(timezone.utc)
+    rows = [
+        {"reservation_id": r, "device_id": d, "owed_at": owed_at, "refusals": 0}
+        for r, d in sorted(owed)
+    ]
+    dialect = postgresql if db.bind.dialect.name == "postgresql" else sqlite
+    await db.execute(dialect.insert(OwedRelease).values(rows).on_conflict_do_nothing())
+
+
 async def read(
     db: AsyncSession, reservation_id: uuid.UUID, device_ids: Iterable[uuid.UUID]
 ) -> list[Debt]:
@@ -119,9 +135,11 @@ async def confirm(db: AsyncSession, debts: list[Debt]) -> list[Debt]:
 
 
 async def settle(db: AsyncSession, debts: list[Debt]) -> None:
-    """Delete `debts`. One the reservation has come to owe anew since it was read stays."""
-    if debts:
-        await db.execute(delete(OwedRelease).where(_is_one_of(debts)))
+    """Delete `debts`. One the reservation has come to owe anew since it was read stays.
+    Their rows are locked first, in the order `owe` writes them."""
+    still_owed = await confirm(db, debts)
+    if still_owed:
+        await db.execute(delete(OwedRelease).where(_is_one_of(still_owed)))
 
 
 async def take_next(db: AsyncSession, tick: datetime) -> Debt | None:
@@ -129,8 +147,8 @@ async def take_next(db: AsyncSession, tick: datetime) -> Debt | None:
     longest ago, never-tried ones first, or None when this tick has had every one.
 
     It is stamped and committed before it is tried, so a try that raises has still sent it
-    to the back. A row another transaction holds is being released there and is passed by,
-    so two sweeps never take one debt.
+    to the back. A row another transaction holds is being taken or settled there and is
+    passed by, so two sweeps that began together never take one debt.
     """
     row = (
         await db.execute(

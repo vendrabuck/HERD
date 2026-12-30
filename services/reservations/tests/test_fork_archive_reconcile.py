@@ -148,8 +148,8 @@ async def test_expiry_autocomplete_archives_fork():
     archive = AsyncMock()
     with (
         patch("app.tasks.expiration._fetch_devices_best_effort", AsyncMock(return_value=[])),
-        patch("app.tasks.expiration._update_device_statuses", AsyncMock()),
-        patch("app.tasks.expiration._archive_reservation_fork_best_effort", archive),
+        patch("app.services.reservation_service._update_device_statuses", AsyncMock()),
+        patch("app.services.reservation_service._archive_reservation_fork_best_effort", archive),
     ):
         await _run_expiration_cycle()
     archive.assert_awaited_once_with(rid)
@@ -165,7 +165,7 @@ async def test_timeout_backstop_failed_archives_fork():
     archive = AsyncMock()
     with (
         patch("app.tasks.expiration._release_exclusive_devices_best_effort", AsyncMock()),
-        patch("app.tasks.expiration._archive_reservation_fork_best_effort", archive),
+        patch("app.services.reservation_service._archive_reservation_fork_best_effort", archive),
     ):
         await _run_expiration_cycle()
     # The stuck dynamic reservation was failed by the backstop, so its fork archives.

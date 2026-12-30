@@ -26,10 +26,14 @@ class Inventory:
     `refused` answers 503 and writes nothing, and one that lists a device in `silent` gets
     no answer, whatever the mode. `down` takes the whole service away, its reads included.
     `unread` lists devices whose internal read gives no answer ("no answer") or one that
-    cannot be used ("error"). `before_read` runs before each internal read is judged, and
-    `on_read` (awaited) after it, before the caller has its answer. `calls` has every status
+    cannot be used ("error"), and `read_answer`, when set, answers every such read, as
+    `held_read_answer` does the batch read of the held devices. `before_read` runs before
+    each internal read is judged, and `on_read` (awaited) after it, before the caller has
+    its answer. `calls` has every status
     batch as (ids, status) and `conditions` the `only_from` of each, which is applied as
-    inventory does.
+    inventory does, and so is the `write_number`: `newest` has each device's. With `earlier`,
+    it is an inventory of an earlier release, which ignores the number and answers without
+    it.
     """
 
     def __init__(self, router, devices: dict[uuid.UUID, dict]):
@@ -45,7 +49,14 @@ class Inventory:
         self.unread: dict[uuid.UUID, str] = {}
         self.calls: list[tuple[list[str], str]] = []
         self.conditions: list[str | None] = []
+        self.newest: dict[uuid.UUID, int] = {}
+        self.earlier = False
+        # The devices of each read of the held ones, in order.
+        self.held_reads: list[list[str]] = []
+        self.held_read_answer = None
+        self.read_answer = None
         router.post(f"{INV}/devices/batch").mock(side_effect=self._read_batch)
+        router.post(f"{INV}/internal/devices/batch").mock(side_effect=self._read_held)
         router.get(url__regex=rf"^{INV}/devices/[^/]+/internal$").mock(side_effect=self._read)
         self.route = router.post(STATUS_URL).mock(side_effect=self._status_batch)
         # Every other call goes to cabling, which answers this.
@@ -74,8 +85,20 @@ class Inventory:
         items = [self.devices[uuid.UUID(i)] for i in ids if uuid.UUID(i) in self.devices]
         return httpx.Response(200, json={"items": items})
 
+    def _read_held(self, request):
+        self._reached(request)
+        ids = json.loads(request.content)["device_ids"]
+        self.held_reads.append(ids)
+        if self.held_read_answer is not None:
+            return self.held_read_answer(request)
+        known = [self.devices[uuid.UUID(i)] for i in ids if uuid.UUID(i) in self.devices]
+        fields = ("id", "name", "status") if self.earlier else ("id", "name", "status", "exclusive")
+        return httpx.Response(200, json=[{f: d[f] for f in fields} for d in known])
+
     async def _read(self, request):
         self._reached(request)
+        if self.read_answer is not None:
+            return self.read_answer(request)
         device_id = uuid.UUID(request.url.path.split("/")[-2])
         if self.unread.get(device_id) == "no answer":
             raise httpx.ReadTimeout("no answer", request=request)
@@ -115,13 +138,28 @@ class Inventory:
             return httpx.Response(
                 404, json={"detail": {"error": "devices_not_found", "device_ids": missing}}
             )
-        for i in ids:
-            if only_from in (None, self.status(i)):
-                self.devices[i]["status"] = body["status"]
+        answer = self.apply(ids, body["status"], only_from, body.get("write_number"))
         if mode == "lost":
             raise httpx.ReadTimeout("answer lost", request=request)
-        now = sorted({str(i) for i in ids if self.status(i) == body["status"]})
-        return httpx.Response(200, json={"status": body["status"], "device_ids": now})
+        return httpx.Response(200, json=answer)
+
+    def apply(self, ids, status: str, only_from: str | None, number: int | None) -> dict:
+        """What inventory does with one status batch, and its answer."""
+        number = None if self.earlier else number
+        newer = {i: self.newest.get(i, 0) for i in ids if self.newest.get(i, 0) > (number or 0)}
+        if number is None:
+            newer = {}
+        for i in set(ids) - newer.keys():
+            if only_from in (None, self.status(i)):
+                self.devices[i]["status"] = status
+            if number is not None:
+                self.newest[i] = number
+        now = sorted({str(i) for i in ids if self.status(i) == status})
+        answer = {"status": status, "device_ids": now}
+        if self.earlier:
+            return answer
+        highest = max(newer.values(), default=None)
+        return answer | {"write_number": number, "newer_number": highest}
 
 
 def device_record(device_id: uuid.UUID, *, status="AVAILABLE", exclusive=True, topology="PHYSICAL"):

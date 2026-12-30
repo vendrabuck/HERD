@@ -101,7 +101,7 @@ async def test_expiration_activates_pending():
     """PENDING with past start_time becomes ACTIVE."""
     res_id = await _insert_reservation(ReservationStatus.PENDING, PAST, FUTURE)
     with patch(
-        "app.tasks.expiration._update_device_statuses",
+        "app.services.reservation_service._update_device_statuses",
         new=AsyncMock(),
     ):
         await _run_expiration_cycle()
@@ -114,7 +114,7 @@ async def test_expiration_completes_expired_active():
     """ACTIVE with past end_time becomes COMPLETED."""
     res_id = await _insert_reservation(ReservationStatus.ACTIVE, PAST - timedelta(hours=2), PAST)
     with patch(
-        "app.tasks.expiration._update_device_statuses",
+        "app.services.reservation_service._update_device_statuses",
         new=AsyncMock(),
     ):
         await _run_expiration_cycle()
@@ -136,7 +136,7 @@ async def test_expiration_releases_devices_on_completion():
     ):
         await _run_expiration_cycle()
     mock_update.assert_called_once()
-    called_ids, called_status = mock_update.call_args[0]
+    called_ids, called_status, _number = mock_update.call_args[0]
     assert set(str(d) for d in called_ids) == set(device_ids)
     assert called_status == "AVAILABLE"
 
@@ -146,7 +146,7 @@ async def test_expiration_ignores_cancelled():
     """CANCELLED stays CANCELLED."""
     res_id = await _insert_reservation(ReservationStatus.CANCELLED, PAST, PAST)
     with patch(
-        "app.tasks.expiration._update_device_statuses",
+        "app.services.reservation_service._update_device_statuses",
         new=AsyncMock(),
     ):
         await _run_expiration_cycle()
@@ -159,7 +159,7 @@ async def test_expiration_ignores_future_pending():
     """PENDING with future start_time stays PENDING."""
     res_id = await _insert_reservation(ReservationStatus.PENDING, FUTURE, FAR_FUTURE)
     with patch(
-        "app.tasks.expiration._update_device_statuses",
+        "app.services.reservation_service._update_device_statuses",
         new=AsyncMock(),
     ):
         await _run_expiration_cycle()
@@ -172,7 +172,7 @@ async def test_expiration_ignores_completed():
     """COMPLETED stays COMPLETED."""
     res_id = await _insert_reservation(ReservationStatus.COMPLETED, PAST, PAST)
     with patch(
-        "app.tasks.expiration._update_device_statuses",
+        "app.services.reservation_service._update_device_statuses",
         new=AsyncMock(),
     ):
         await _run_expiration_cycle()
@@ -186,7 +186,7 @@ async def test_expiration_activates_and_completes_in_sequence():
     # Start in the past, end in the future: first cycle activates only
     res_id = await _insert_reservation(ReservationStatus.PENDING, PAST, FUTURE)
     with patch(
-        "app.tasks.expiration._update_device_statuses",
+        "app.services.reservation_service._update_device_statuses",
         new=AsyncMock(),
     ):
         await _run_expiration_cycle()
@@ -201,7 +201,7 @@ async def test_expiration_activates_and_completes_in_sequence():
         )
         await session.commit()
     with patch(
-        "app.tasks.expiration._update_device_statuses",
+        "app.services.reservation_service._update_device_statuses",
         new=AsyncMock(),
     ):
         await _run_expiration_cycle()
@@ -214,7 +214,7 @@ async def test_expiration_does_not_complete_future_active():
     """ACTIVE with future end stays ACTIVE."""
     res_id = await _insert_reservation(ReservationStatus.ACTIVE, PAST, FUTURE)
     with patch(
-        "app.tasks.expiration._update_device_statuses",
+        "app.services.reservation_service._update_device_statuses",
         new=AsyncMock(),
     ):
         await _run_expiration_cycle()
@@ -226,7 +226,7 @@ async def test_expiration_does_not_complete_future_active():
 async def test_expiration_empty_database():
     """No reservations, no errors."""
     with patch(
-        "app.tasks.expiration._update_device_statuses",
+        "app.services.reservation_service._update_device_statuses",
         new=AsyncMock(),
     ):
         await _run_expiration_cycle()
@@ -239,7 +239,7 @@ async def test_expiration_handles_multiple():
     pending_id = await _insert_reservation(ReservationStatus.PENDING, PAST, FUTURE)
     active_id = await _insert_reservation(ReservationStatus.ACTIVE, PAST - timedelta(hours=2), PAST)
     with patch(
-        "app.tasks.expiration._update_device_statuses",
+        "app.services.reservation_service._update_device_statuses",
         new=AsyncMock(),
     ):
         await _run_expiration_cycle()
@@ -283,7 +283,7 @@ async def test_expiration_stages_completed_event():
     )
     res = await _get_reservation(res_id)
     user_id = str(res.user_id)
-    with patch("app.tasks.expiration._update_device_statuses", new=AsyncMock()):
+    with patch("app.services.reservation_service._update_device_statuses", new=AsyncMock()):
         await _run_expiration_cycle()
     rows = await _outbox_rows("herd.reservations.completed")
     assert len(rows) == 1
@@ -304,7 +304,7 @@ async def test_expiration_stages_one_completed_event_per_reservation():
     """One reservation.completed outbox row per auto-completed reservation."""
     await _insert_reservation(ReservationStatus.ACTIVE, PAST - timedelta(hours=2), PAST)
     await _insert_reservation(ReservationStatus.ACTIVE, PAST - timedelta(hours=2), PAST)
-    with patch("app.tasks.expiration._update_device_statuses", new=AsyncMock()):
+    with patch("app.services.reservation_service._update_device_statuses", new=AsyncMock()):
         await _run_expiration_cycle()
     rows = await _outbox_rows("herd.reservations.completed")
     assert len(rows) == 2
@@ -323,7 +323,7 @@ async def test_activation_emits_created_not_completed():
             "app.tasks.expiration._fetch_devices_best_effort",
             new=AsyncMock(return_value=[{"exclusive": True}]),
         ),
-        patch("app.tasks.expiration._update_device_statuses", new=AsyncMock()),
+        patch("app.services.reservation_service._update_device_statuses", new=AsyncMock()),
         patch(
             "app.tasks.expiration._create_reservation_fork_best_effort", new=AsyncMock()
         ) as fork_mock,
@@ -361,7 +361,7 @@ async def test_activation_threads_booking_user_into_fork():
             "app.tasks.expiration._fetch_devices_best_effort",
             new=AsyncMock(return_value=[{"exclusive": True}]),
         ),
-        patch("app.tasks.expiration._update_device_statuses", new=AsyncMock()),
+        patch("app.services.reservation_service._update_device_statuses", new=AsyncMock()),
         patch(
             "app.tasks.expiration._create_reservation_fork_best_effort", new=AsyncMock()
         ) as fork_mock,
@@ -385,7 +385,7 @@ async def test_activation_inventory_failure_stays_pending():
             new=AsyncMock(return_value=[{"exclusive": True}]),
         ),
         patch(
-            "app.tasks.expiration._update_device_statuses",
+            "app.services.reservation_service._update_device_statuses",
             new=AsyncMock(side_effect=RuntimeError("inventory down")),
         ),
         patch("app.tasks.expiration._create_reservation_fork_best_effort", new=AsyncMock()),
@@ -409,7 +409,7 @@ async def test_activation_reserves_devices_does_not_release():
             "app.tasks.expiration._fetch_devices_best_effort",
             new=AsyncMock(return_value=[{"exclusive": True}]),
         ),
-        patch("app.tasks.expiration._update_device_statuses", new=mock_update),
+        patch("app.services.reservation_service._update_device_statuses", new=mock_update),
         patch("app.tasks.expiration._create_reservation_fork_best_effort", new=AsyncMock()),
     ):
         await _run_expiration_cycle()

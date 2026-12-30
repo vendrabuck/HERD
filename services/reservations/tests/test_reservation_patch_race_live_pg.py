@@ -6,7 +6,7 @@ with no status check, so a cancel that committed during the PATCH still got the
 added device set RESERVED (a device held by nobody) and a `reservation.updated`
 staged on a terminal row. The edit now commits under a self-transition status
 compare-and-swap and writes inventory only after the commit; a cancel that commits
-after the edit gets the added hold reverted.
+after the edit writes the newer status of the added device.
 
 test_reservation_patch_hold.py pins each path deterministically on SQLite, which
 never contends for a row and shares one connection between sessions. This file runs
@@ -151,25 +151,25 @@ class Inventory:
 
     A call is recorded when its simulated write LANDS, after the RESERVED sleep,
     not when it starts (issue #1136). A cancel that releases the row's devices
-    while the flip sleeps is therefore recorded BEFORE the RESERVED write, so the
-    added device's last write is AVAILABLE only when the PATCH's own re-read and
-    revert put it back.
+    while the flip sleeps therefore lands BEFORE the RESERVED write. As inventory
+    does (RES-HOLD-14), a write leaves out each device one with a higher number has
+    listed, so the added device's last write is AVAILABLE only when the cancel's
+    number is the higher one.
     """
 
     def __init__(self, flip_seconds=0.0):
         self.calls: list[tuple[list[str], str]] = []
         self.flipping = asyncio.Event()
         self.flip_seconds = flip_seconds
+        self.newest: dict = {}
 
-    async def __call__(
-        self, ids, status, *, only_from=None, raise_on_failure=False, succeeded=None
-    ):
+    async def __call__(self, ids, status, number):
         if status == "RESERVED":
             self.flipping.set()
             await asyncio.sleep(self.flip_seconds)
-        self.calls.append(([str(i) for i in ids], status))
-        if succeeded is not None:
-            succeeded.update(ids)
+        taken = [i for i in ids if self.newest.get(i, 0) <= number]
+        self.newest.update(dict.fromkeys(taken, number))
+        self.calls.append(([str(i) for i in taken], status))
         return list(ids)
 
     def last_write_for(self, device_id):
@@ -297,8 +297,8 @@ async def test_cancel_during_the_post_commit_flip_leaves_the_added_device_releas
     assert await _status_of(session_factory, rid) == CANCELLED
     assert len(await _events_for(sc, rid, "herd.reservations.updated")) == 1
     assert len(await _events_for(sc, rid, "herd.reservations.cancelled")) == 1
-    # The flip landed, after the cancel's release, and only the revert follows it.
-    assert ([str(added)], "RESERVED") in inv.calls
+    # The flip landed after the cancel's release, and left the device out as the older write.
+    assert inv.calls[-1] == ([], "RESERVED")
     assert inv.last_write_for(added) == "AVAILABLE"
     assert inv.last_write_for(held) == "AVAILABLE"
     assert await sc.foreign_snapshot() == foreign_before
