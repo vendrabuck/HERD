@@ -159,8 +159,9 @@ async def _on_demand(db, action, **kwargs):
 
 
 async def _recipe_step(db):
+    template = {"driver_id": str(DRIVER_ID), "driver_sha256": "sha"}
     return await nats_consumer._run_recipe_step(
-        db, DEVICE_ID, DRIVER_ID, "sha", "status", USER_ID, {}, RES_ID, "/tmp/driver", {}, set()
+        db, DEVICE_ID, template, "status", USER_ID, {}, RES_ID, "/tmp/driver", {}, set()
     )
 
 

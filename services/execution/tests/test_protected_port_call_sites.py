@@ -217,7 +217,7 @@ async def run_driver_action(db, device_data, action, port_a, port_b, method_kwar
 def test_the_paths_that_bypass_both_chokes_run_only_fixed_non_port_actions():
     recipe_actions = set()
     for _module, _fn, call in _calls("_run_recipe_step"):
-        action = _literal(_argument(call, 4, "action"))
+        action = _literal(_argument(call, 3, "action"))
         assert isinstance(action, str), "a recipe step's action is a literal at the call"
         recipe_actions.add(action)
     assert recipe_actions and not recipe_actions & PORT_ACTIONS

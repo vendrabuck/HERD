@@ -514,6 +514,10 @@ def build_context(
     return DriverContext(context, written=metadata)
 
 
+# What a run record holds in place of a value the password rule covers.
+REDACTED_IN_RUN = "***REDACTED***"
+
+
 def redact_context_for_logging(context: dict, password_keys: set[str]) -> dict:
     """Return a copy of context with password fields redacted.
 
@@ -527,7 +531,7 @@ def redact_context_for_logging(context: dict, password_keys: set[str]) -> dict:
     redacted = {}
     for key, value in context.items():
         if key in withheld:
-            redacted[key] = "***REDACTED***"
+            redacted[key] = REDACTED_IN_RUN
         else:
             redacted[key] = value
     return redacted
@@ -565,6 +569,45 @@ def extract_password_keys(template_data: dict, context: dict) -> PasswordKeys:
     if treated is FIELDS_UNKNOWN:
         return PasswordKeys(any_case, entries.values())
     return PasswordKeys(any_case, (entries[key] for key in treated))
+
+
+def stored_run_output(output, recipe_template: dict | None) -> str | None:
+    """The text a run stores for what a driver call returned, None for a falsy answer.
+
+    `recipe_template` is the instance's template when the driver is a Hypervisor recipe,
+    else None, and the answer of any other driver is stored as it is. A recipe step's is
+    stored as `_recipe_output_in_run` says (DYN-CTX-6). `output` itself is never changed:
+    the caller goes on with what the recipe returned.
+    """
+    if not output:
+        return None
+    if recipe_template is not None:
+        output = _recipe_output_in_run(output, recipe_template)
+    return json.dumps(output, default=str)
+
+
+def _recipe_output_in_run(output, template: dict):
+    """A copy of a recipe step's answer whose `field_data` follows the template's types.
+
+    `REDACTED_IN_RUN` stands for the value of each `field_data` key that
+    `herd_common.field_masking.keys_treated_as_password` names, the keys inventory masks
+    for an account that may not see passwords, and for every value when the template does
+    not name its fields (`FIELDS_UNKNOWN`). It stands for the whole `field_data` when that
+    is not an object, and for the whole answer when that is not one: neither has keys to
+    judge. Every other key of the answer is kept.
+    """
+    if not isinstance(output, dict):
+        return REDACTED_IN_RUN
+    if "field_data" not in output:
+        return output
+    field_data = output["field_data"]
+    if not isinstance(field_data, dict):
+        return {**output, "field_data": REDACTED_IN_RUN}
+    treated = keys_treated_as_password(
+        template.get("sections"), template.get("template_type"), field_data
+    )
+    keys = PasswordKeys(exact=field_data if treated is FIELDS_UNKNOWN else treated)
+    return {**output, "field_data": redact_context_for_logging(field_data, keys)}
 
 
 def _inventory_failure_text(exc: Exception) -> str:
@@ -1041,6 +1084,7 @@ async def run_driver_action(
                 port_b=port_b,
                 method_kwargs=method_kwargs,
                 dry_run=dry_run,
+                recipe_template=template_data if connection_type == "Hypervisor" else None,
             )
         except HTTPException:
             raise
@@ -1125,6 +1169,7 @@ async def _drive_run(
     port_b: str | None,
     method_kwargs: dict | None,
     dry_run: bool,
+    recipe_template: dict | None,
 ) -> ExecutionRun:
     """Load the driver, run the action in the sandbox, and record the result on an
     already-written run row (the body of run_driver_action after the row exists)."""
@@ -1153,8 +1198,7 @@ async def _drive_run(
             e,
             extra={"run_id": str(run.id)},
         )
-        run = await update_execution_run(db, run, status="FAILED", error=sanitized_error)
-        return run
+        return await update_execution_run(db, run, status="FAILED", error=sanitized_error)
 
     # Method-kwargs allowlist: for `configure`, the kwargs ARE the device config
     # and must satisfy the same validation the inventory write path enforces on
@@ -1281,7 +1325,7 @@ async def _drive_run(
             db,
             run,
             status="FAILED" if result_failed else "SUCCESS",
-            output=json.dumps(result["output"], default=str) if result["output"] else None,
+            output=stored_run_output(result["output"], recipe_template),
             error=result_error if result_failed else result.get("error"),
             completed_at=completed_at,
             duration_ms=result["duration_ms"],

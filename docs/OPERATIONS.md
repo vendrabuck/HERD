@@ -250,6 +250,16 @@ idempotent (a rerun, or a database this revision has already touched, is a
 no-op), and `downgrade` is a no-op by design: the stripped data is not
 recoverable.
 
+`make migrate-execution` revision 0037 is a one-time data pass over the `execution_runs` of
+Hypervisor recipes: in the `output` of each, every value under `field_data` reads
+`***REDACTED***`, the form a run has when its template does not name its fields (DYN-CTX-7
+of `docs/specs/dynamic-resources.md`). It needs no step, takes no table lock, and writes no
+other run. It is one transaction, and a service that migrates when it starts answers its first
+request after it: 100,000 such runs beside 1,000,000 others took about ten seconds on one host.
+Its log line has the action `recipe_run_outputs_follow_the_rule` and the number of rows
+written. An instance's address and other attributes are on its device in inventory while the
+instance exists. The downgrade is a no-op.
+
 ### L2 memberships left by an earlier release
 
 A VLAN join is recorded in a membership row before the switch is asked for it (WIRE-L2-9 of
