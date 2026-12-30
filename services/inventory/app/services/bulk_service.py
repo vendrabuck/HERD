@@ -58,7 +58,11 @@ from app.schemas.column_bounds import ColumnText
 from app.schemas.device import DeviceCreate, DeviceUpdate
 from app.schemas.template import TemplateCreate, TemplateType, TemplateUpdate
 from app.services.db_refusal import sqlstate_of
-from app.services.inventory_service import create_device, update_device
+from app.services.inventory_service import (
+    create_device,
+    device_name_taken_detail,
+    update_device,
+)
 from app.services.template_service import create_template, update_template
 
 # Column order for device CSV export/import. field_data is JSON-encoded into a
@@ -142,11 +146,16 @@ NAME_NOT_A_STRING_REASON = "name: must be a string"
 # another's, so the row is refused; the reason names both, as an admin may list every
 # device and template and only an admin runs an import (INV-BULK-1).
 MISSING_NAME_REASON = "missing required field: name"
-NAME_DIFFERS_BY_OUTER_SPACE_REASON = (
+_DIFFERS_BY_OUTER_SPACE = (
     "no {kind} is named {written!r}, but one is named {stored!r}, and the names differ "
-    "only by a space at the start or end; correct the name to update {stored!r}, or give "
-    "a new {kind} another name"
+    "only by a space at the start or end; "
 )
+NAME_DIFFERS_BY_OUTER_SPACE_REASON = (
+    _DIFFERS_BY_OUTER_SPACE
+    + "correct the name to update {stored!r}, or give a new {kind} another name"
+)
+# The same refusal in a create-only import, which updates nothing.
+CREATE_ONLY_NAME_DIFFERS_REASON = _DIFFERS_BY_OUTER_SPACE + "give a new {kind} another name"
 
 # A reference cell (`template_name`, `driver_name`, `hypervisor_name`) that is present,
 # not null, and not a string, in a JSON import; a poll interval cell that is not a
@@ -321,12 +330,17 @@ def _row_shape_reason(raw_row: Any) -> str | None:
 
 
 async def _name_refusal(
-    db: AsyncSession, model: type[Device] | type[DeviceTemplate], kind: str, name: str
+    db: AsyncSession,
+    model: type[Device] | type[DeviceTemplate],
+    kind: str,
+    name: str,
+    differs_reason: str = NAME_DIFFERS_BY_OUTER_SPACE_REASON,
 ) -> str | None:
     """Why the row may not be written under its own `name`, or None when it may: a
     stored row has the name exactly as written, and is the one the row updates, or none
     has it with or without its outer spaces, and the row creates one. Only a name with an
-    outer space costs a query here."""
+    outer space costs a query here. `differs_reason` is the sentence for a name that only
+    its outer spaces keep from a stored one."""
     trimmed = name.strip()
     if name == trimmed:
         return None if name else MISSING_NAME_REASON
@@ -337,8 +351,16 @@ async def _name_refusal(
     if not trimmed:
         return MISSING_NAME_REASON
     if trimmed in stored:
-        return NAME_DIFFERS_BY_OUTER_SPACE_REASON.format(kind=kind, written=name, stored=trimmed)
+        return differs_reason.format(kind=kind, written=name, stored=trimmed)
     return None
+
+
+async def _create_only_refusal(db: AsyncSession, name: str) -> str | None:
+    """Why a create-only import may not create a device under `name`, or None when no
+    stored device has it. A device that takes the name after this read is the insert's
+    to refuse, with the same sentence."""
+    taken = await db.scalar(select(Device.id).where(Device.name == name))
+    return None if taken is None else device_name_taken_detail(name)
 
 
 def _empty_report(dry_run: bool) -> BulkImportReport:
@@ -689,15 +711,129 @@ async def import_devices(
     dry_run: bool,
     actor_id: uuid.UUID | None,
     actor_name: str | None,
+    create_only: bool = False,
 ) -> BulkImportReport:
+    """Import a device file. With `create_only` a row whose name a stored device has is
+    rejected and changes nothing, where it would otherwise update that device."""
     rows = await run_bulk_work(_read_device_import, raw, fmt)
     if dry_run:
         async with rehearsal_session(db) as rehearsal:
-            report = await _import_device_rows(rehearsal, rows, actor_id, actor_name)
+            report = await _import_device_rows(rehearsal, rows, actor_id, actor_name, create_only)
     else:
-        report = await _import_device_rows(db, rows, actor_id, actor_name)
+        report = await _import_device_rows(db, rows, actor_id, actor_name, create_only)
     report.dry_run = dry_run
     return report
+
+
+def _rejected(index: int, identity: str | None, reason: str) -> RowResult:
+    return RowResult(row=index, action="reject", identity=identity, reason=reason)
+
+
+def _device_create(
+    raw_row: dict[str, Any], name: str, template_id: uuid.UUID, field_data: Any, poll: int | None
+) -> DeviceCreate:
+    """The device a row creates. Only an absent, null, or empty status is the default: any
+    other value that is not a status, 0 and false included, is the schema's to refuse."""
+    status = raw_row.get("status")
+    return DeviceCreate(
+        name=name,
+        template_id=template_id,
+        topology_type=raw_row.get("topology_type"),
+        status="AVAILABLE" if status in (None, "") else status,
+        field_data=field_data,
+        poll_interval_seconds=poll,
+    )
+
+
+def _device_update(raw_row: dict[str, Any], field_data: Any, poll: int | None) -> DeviceUpdate:
+    """The update a row makes of the device it matched.
+
+    A column the row omits, or leaves empty, is left out, as the template importer does
+    (issue #283), so update_device's exclude_unset keeps the stored value. Passing every
+    field explicitly overwrote omitted field_data with {} (credentials included), cleared
+    the poll interval, and sent null into NOT NULL columns (issue #1016).
+
+    The name is the stored one, so it is not part of the update: a device whose stored
+    name is blank can still be updated under it."""
+    update_kwargs: dict[str, Any] = {}
+    for field in ("topology_type", "status"):
+        value = raw_row.get(field)
+        if value not in (None, ""):
+            update_kwargs[field] = value
+    if raw_row.get("field_data") not in (None, ""):
+        update_kwargs["field_data"] = field_data
+    if poll is not None:
+        update_kwargs["poll_interval_seconds"] = poll
+    return DeviceUpdate(**update_kwargs)
+
+
+async def _device_named(db: AsyncSession, name: str) -> Device | None:
+    return (await db.execute(select(Device).where(Device.name == name))).scalar_one_or_none()
+
+
+async def _import_device_row(
+    db: AsyncSession,
+    index: int,
+    raw_row: dict[str, Any],
+    name: str,
+    template_ids_by_name: Mapping[str, uuid.UUID],
+    actor_id: uuid.UUID | None,
+    actor_name: str | None,
+    create_only: bool,
+) -> RowResult:
+    """One device row's outcome. A row that fails in the schema, in the create or update
+    function, or in the database raises, and the row loop rolls it back and names it."""
+    _RowName(name=name)
+    differs = CREATE_ONLY_NAME_DIFFERS_REASON if create_only else NAME_DIFFERS_BY_OUTER_SPACE_REASON
+    refusal = await _name_refusal(db, Device, "device", name, differs)
+    if refusal is not None:
+        return _rejected(index, name if name.strip() else None, refusal)
+    if create_only:
+        # Judged before the rest of the row, so a taken name gets one reason whatever
+        # else the row gets wrong.
+        taken = await _create_only_refusal(db, name)
+        if taken is not None:
+            return _rejected(index, name, taken)
+
+    template_name = _reference_cell(raw_row, "template_name", template_ids_by_name)
+    if not template_name:
+        return _rejected(index, name, "missing required field: template_name")
+    template_id = template_ids_by_name.get(template_name)
+    if template_id is None:
+        return _rejected(index, name, f"template not found by name: {template_name!r}")
+
+    field_data = _coerce_json_cell(raw_row.get("field_data"), {})
+    poll = _coerce_int(raw_row.get("poll_interval_seconds"))
+
+    # A create-only row never looks for a device to update: one that took the name after
+    # the judgment above would be found here, and overwritten.
+    existing = None if create_only else await _device_named(db, name)
+
+    if existing is None:
+        # A new device needs a topology type (a NOT NULL column with no default); name
+        # the missing column rather than let the schema report an enum mismatch on None
+        # (issue #1016).
+        if raw_row.get("topology_type") in (None, ""):
+            return _rejected(index, name, "missing required field: topology_type")
+        create = _device_create(raw_row, name, template_id, field_data, poll)
+        await create_device(db, create, created_by=actor_id, created_by_name=actor_name)
+        return RowResult(row=index, action="create", identity=name)
+
+    if existing.template_id != template_id:
+        reason = DEVICE_ON_ANOTHER_TEMPLATE_REASON.format(
+            stored=existing.template.name, named=template_name
+        )
+        return _rejected(index, name, reason)
+
+    update = _device_update(raw_row, field_data, poll)
+    updated = await update_device(
+        db, existing.id, update, modified_by=actor_id, modified_by_name=actor_name
+    )
+    if updated is None:
+        # Another request deleted the device after the lookup above: the row is refused
+        # with the create path's detail for the same case.
+        raise HTTPException(status_code=404, detail="Device not found")
+    return RowResult(row=index, action="update", identity=name)
 
 
 async def _import_device_rows(
@@ -705,6 +841,7 @@ async def _import_device_rows(
     rows: list[dict[str, Any]],
     actor_id: uuid.UUID | None,
     actor_name: str | None,
+    create_only: bool,
 ) -> BulkImportReport:
     """Run every device row through the real create/update path on `db`
     (the request session, or a rehearsal session for a dry run)."""
@@ -722,145 +859,23 @@ async def _import_device_rows(
     for index, raw_row in enumerate(rows):
         shape_reason = _row_shape_reason(raw_row)
         if shape_reason is not None:
-            report.rows.append(RowResult(row=index, action="reject", reason=shape_reason))
+            report.rows.append(_rejected(index, None, shape_reason))
             continue
         name = raw_row.get("name") or ""
         try:
-            _RowName(name=name)
-            refusal = await _name_refusal(db, Device, "device", name)
-            if refusal is not None:
-                report.rows.append(
-                    RowResult(
-                        row=index,
-                        action="reject",
-                        identity=name if name.strip() else None,
-                        reason=refusal,
-                    )
-                )
-                continue
-
-            template_name = _reference_cell(raw_row, "template_name", template_ids_by_name)
-            if not template_name:
-                report.rows.append(
-                    RowResult(
-                        row=index,
-                        action="reject",
-                        identity=name,
-                        reason="missing required field: template_name",
-                    )
-                )
-                continue
-            template_id = template_ids_by_name.get(template_name)
-            if template_id is None:
-                report.rows.append(
-                    RowResult(
-                        row=index,
-                        action="reject",
-                        identity=name,
-                        reason=f"template not found by name: {template_name!r}",
-                    )
-                )
-                continue
-
-            field_data = _coerce_json_cell(raw_row.get("field_data"), {})
-            poll = _coerce_int(raw_row.get("poll_interval_seconds"))
-
-            existing = (
-                await db.execute(select(Device).where(Device.name == name))
-            ).scalar_one_or_none()
-
-            if existing is None:
-                # A new device needs a topology type (a NOT NULL column with no
-                # default); name the missing column rather than let the schema
-                # report an enum mismatch on None (issue #1016).
-                if raw_row.get("topology_type") in (None, ""):
-                    report.rows.append(
-                        RowResult(
-                            row=index,
-                            action="reject",
-                            identity=name,
-                            reason="missing required field: topology_type",
-                        )
-                    )
-                    continue
-                # Only an absent, null, or empty status is the default: any other value
-                # that is not a status, 0 and false included, is the schema's to refuse.
-                status = raw_row.get("status")
-                create = DeviceCreate(
-                    name=name,
-                    template_id=template_id,
-                    topology_type=raw_row.get("topology_type"),
-                    status="AVAILABLE" if status in (None, "") else status,
-                    field_data=field_data,
-                    poll_interval_seconds=poll,
-                )
-                await create_device(db, create, created_by=actor_id, created_by_name=actor_name)
-                report.rows.append(RowResult(row=index, action="create", identity=name))
-            elif existing.template_id != template_id:
-                report.rows.append(
-                    RowResult(
-                        row=index,
-                        action="reject",
-                        identity=name,
-                        reason=DEVICE_ON_ANOTHER_TEMPLATE_REASON.format(
-                            stored=existing.template.name, named=template_name
-                        ),
-                    )
-                )
-            else:
-                # Build the update kwargs conditionally, as the template importer
-                # does (issue #283): a column the row omits, or leaves empty, is
-                # left out so update_device's exclude_unset keeps the stored
-                # value. Passing every field explicitly overwrote omitted
-                # field_data with {} (credentials included), cleared the poll
-                # interval, and sent null into NOT NULL columns (issue #1016). The name
-                # is the stored one, so it is not part of the update: a device whose
-                # stored name is blank can still be updated under it.
-                update_kwargs: dict[str, Any] = {}
-                for field in ("topology_type", "status"):
-                    value = raw_row.get(field)
-                    if value not in (None, ""):
-                        update_kwargs[field] = value
-                if raw_row.get("field_data") not in (None, ""):
-                    update_kwargs["field_data"] = field_data
-                if poll is not None:
-                    update_kwargs["poll_interval_seconds"] = poll
-                update = DeviceUpdate(**update_kwargs)
-                updated = await update_device(
-                    db, existing.id, update, modified_by=actor_id, modified_by_name=actor_name
-                )
-                if updated is None:
-                    # Another request deleted the device after the lookup above: the row
-                    # is refused with the create path's detail for the same case.
-                    raise HTTPException(status_code=404, detail="Device not found")
-                report.rows.append(RowResult(row=index, action="update", identity=name))
+            result = await _import_device_row(
+                db, index, raw_row, name, template_ids_by_name, actor_id, actor_name, create_only
+            )
         except HTTPException as exc:
             await db.rollback()
-            report.rows.append(
-                RowResult(
-                    row=index, action="reject", identity=name or None, reason=_http_reason(exc)
-                )
-            )
+            result = _rejected(index, name or None, _http_reason(exc))
         except ValidationError as exc:
             await db.rollback()
-            report.rows.append(
-                RowResult(
-                    row=index,
-                    action="reject",
-                    identity=name or None,
-                    reason=_validation_reason(exc),
-                )
-            )
+            result = _rejected(index, name or None, _validation_reason(exc))
         except Exception as exc:
             await db.rollback()
-            report.rows.append(
-                RowResult(
-                    row=index,
-                    action="reject",
-                    identity=name or None,
-                    reason=_row_failure_reason(exc),
-                )
-            )
+            result = _rejected(index, name or None, _row_failure_reason(exc))
+        report.rows.append(result)
 
     return _tally(report)
 

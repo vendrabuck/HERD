@@ -260,6 +260,71 @@ async def test_devices_whose_names_differ_by_an_outer_space_keep_their_values(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_a_create_only_import_leaves_a_stored_device_as_it_was(
+    admin_client, fresh_device, dut_template, fmt
+):
+    """INV-BULK-31 through the gateway: a file with a stored device's row, a new one, and
+    the new one again, a dry run first. The stored device keeps every value the API
+    answers, and only the new row creates. A value that is no boolean is refused before
+    anything is written."""
+    new = f"int-bulk-only-{uuid.uuid4().hex[:8]}"
+    columns = {
+        "template_name": dut_template["name"],
+        "topology_type": "CLOUD",
+        "status": "MAINTENANCE",
+        "field_data": {"model": "from the file"},
+    }
+    items = [{"name": name, **columns} for name in (fresh_device["name"], new, new)]
+    if fmt == "json":
+        body = json.dumps(items).encode()
+    else:
+        out = io.StringIO()
+        writer = csv.DictWriter(out, fieldnames=["name", *columns])
+        writer.writeheader()
+        writer.writerows({**i, "field_data": json.dumps(i["field_data"])} for i in items)
+        body = out.getvalue().encode()
+
+    async def send(dry_run: str, create_only: str) -> httpx.Response:
+        return await admin_client.post(
+            "/inventory/devices/import",
+            params={"format": fmt, "dry_run": dry_run, "create_only": create_only},
+            files={"file": (f"d.{fmt}", io.BytesIO(body), "text/plain")},
+        )
+
+    async def stored(name: str) -> list[dict]:
+        resp = await admin_client.get("/inventory/devices", params={"search": name, "limit": 500})
+        assert resp.status_code == 200, resp.text
+        return [d for d in resp.json()["items"] if d["name"] == name]
+
+    def refused(name: str) -> tuple:
+        return (name, "reject", f"Device with name '{name}' already exists")
+
+    path = f"/inventory/devices/{fresh_device['id']}"
+    before = (await admin_client.get(path)).json()
+    assert before["topology_type"] != "CLOUD" and before["status"] != "MAINTENANCE"
+    try:
+        resp = await send("false", "maybe")
+        assert resp.status_code == 422, resp.text
+        assert await stored(new) == []
+        for dry_run in ("true", "false"):
+            resp = await send(dry_run, "true")
+            assert resp.status_code == 200, resp.text
+            report = resp.json()
+            assert [(r["identity"], r["action"], r["reason"]) for r in report["rows"]] == [
+                refused(fresh_device["name"]),
+                (new, "create", None),
+                refused(new),
+            ]
+            assert (report["created"], report["updated"], report["rejected"]) == (1, 0, 2)
+            assert (await admin_client.get(path)).json() == before
+            assert len(await stored(new)) == (0 if dry_run == "true" else 1)
+    finally:
+        for device in await stored(new):
+            await delete_device_checked(admin_client, device["id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
 async def test_template_rows_update_only_what_they_then_hold(admin_client, mgmt_driver, fmt):
     """Issue #2397 through the gateway: a shared device template with a poll interval and
     a port template, both exported and imported back, a dry run first, are updates that
