@@ -107,6 +107,7 @@ export function MultiConnectDialog({
   const oneSend = useOneSend();
   const check = useCablesReadAgain(onReadAgain);
   const { readAgain, forget } = check;
+  const [lostCount, setLostCount] = useState(0);
 
   const buildLine = useCallback(
     (src: Port, tgt: Port): StagedLine => ({
@@ -131,6 +132,7 @@ export function MultiConnectDialog({
   // The batch may be stored: its lines wait until the connections were read again.
   const readWhatWasStored = (a: PickedDevice, b: PickedDevice, sent: StagedLine[]) => {
     const before = existing;
+    setLostCount(sent.length);
     void readAgain(a.id, (cables) => {
       const now = cablesPerPair(cables, a.id, b.id);
       setLines((staged) => markStored(staged, before, now));
@@ -359,7 +361,7 @@ export function MultiConnectDialog({
                 </p>
               )}
               <Announcement said={summary} testId="submit-summary" />
-              <CablesUnreadNotice check={check} />
+              <CablesUnreadNotice check={check} count={lostCount} />
             </>
           }
           actions={

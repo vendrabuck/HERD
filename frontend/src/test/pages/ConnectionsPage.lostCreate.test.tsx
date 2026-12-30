@@ -44,6 +44,8 @@ const FORMS = {
   batch: {
     title: "Create multiple connections",
     failed: "Failed to create connections",
+    reading: "No usable answer came back, so the 2 connections may have been created. Reading the connections again...",
+    unread: "No usable answer came back, so the 2 connections may have been created. Nothing can be sent until they are read.",
     lost: "No usable answer came back, so the 2 connections may have been created. Check the list before trying again.",
     count: 2,
     success: "Created 2 connections",
@@ -72,6 +74,8 @@ const FORMS = {
   single: {
     title: "Create Connection",
     failed: "Failed to create connection",
+    reading: "No usable answer came back, so the connection may have been created. Reading the connections again...",
+    unread: "No usable answer came back, so the connection may have been created. Nothing can be sent until they are read.",
     lost: "No usable answer came back, so the connection may have been created. Check the list before trying again.",
     count: 1,
     success: "Connection created",
@@ -184,7 +188,7 @@ describe.each(FORM_NAMES)("the %s form", (name) => {
     await waitFor(() => expect(errors()).toEqual([{ text: form.lost, stays: true }]));
     expect(toastSuccess).not.toHaveBeenCalled();
     // While the cables are being read nothing can be sent again.
-    expect(await screen.findByText("Reading the connections again to see what was created...")).toBeInTheDocument();
+    expect(await screen.findByText(form.reading)).toBeInTheDocument();
     expect(form.button()).toBeDisabled();
     fireEvent.click(form.button());
     release();
@@ -199,6 +203,7 @@ describe.each(FORM_NAMES)("the %s form", (name) => {
       expect(screen.queryAllByText("stored now")).toHaveLength(stored ? 2 : 0);
     } else {
       expect(screen.queryAllByText(/a connection between these two ports is stored/)).toHaveLength(stored ? 1 : 0);
+      expect(screen.queryAllByText(/no connection between these two ports was there/)).toHaveLength(stored ? 0 : 1);
     }
   });
 
@@ -221,7 +226,7 @@ describe.each(FORM_NAMES)("the %s form", (name) => {
     await openPage(name);
     readFails = true;
     fireEvent.click(form.button());
-    const notice = await screen.findByText(/Until they are read, it is not known what was created/);
+    const notice = await screen.findByText(form.unread);
     expect(form.button()).toBeDisabled();
     readFails = false;
     const alert = notice.closest<HTMLElement>("[role=alert]")!;
@@ -282,7 +287,7 @@ describe.each(FORM_NAMES)("the %s form", (name) => {
       expect(form.button()).toBeEnabled();
       expect(form.button()).toHaveTextContent(name === "batch" ? "Create 2 connections" : "Create");
       expect(screen.queryByTestId("submit-summary")).not.toBeInTheDocument();
-      expect(screen.queryByText(/read again|to see what was created/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/read again|Reading the connections/)).not.toBeInTheDocument();
     } else expect(dialog()).toBeNull();
   }
 

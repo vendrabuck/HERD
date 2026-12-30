@@ -22,7 +22,7 @@ export function CreateConnectionDialog({ onClose }: { onClose: () => void }) {
   const oneSend = useOneSend();
   const check = useCablesReadAgain(useReadDeviceConnections());
   // Device A's cables as read after a create with no usable answer (issue #2574).
-  const [cablesAfterLoss, setCablesAfterLoss] = useState<Connection[]>([]);
+  const [cablesAfterLoss, setCablesAfterLoss] = useState<Connection[] | null>(null);
 
   const [deviceASearch, setDeviceASearch] = useState("");
   const [deviceAId, setDeviceAId] = useState("");
@@ -47,8 +47,7 @@ export function CreateConnectionDialog({ onClose }: { onClose: () => void }) {
   const portsA = portsStateA === "loaded" ? (portsAQuery.data ?? []) : [];
   const portsB = portsStateB === "loaded" ? (portsBQuery.data ?? []) : [];
 
-  const storedNow =
-    cablesPerPair(cablesAfterLoss, deviceAId, deviceBId).get(pairKey(portA, portB)) ?? 0;
+  const storedNow = cablesPerPair(cablesAfterLoss ?? [], deviceAId, deviceBId).has(pairKey(portA, portB));
 
   const handleCreate = () => {
     if (!deviceAId) {
@@ -268,11 +267,12 @@ export function CreateConnectionDialog({ onClose }: { onClose: () => void }) {
           />
         </div>
 
-        <CablesUnreadNotice check={check} />
-        {!check.isUnread && storedNow > 0 && (
+        <CablesUnreadNotice check={check} count={1} />
+        {!check.isUnread && cablesAfterLoss && (
           <p role="status" className="text-xs text-amber-700">
-            The connections were read again: a connection between these two ports is stored. Create
-            adds a second one.
+            {storedNow
+              ? "The connections were read again: a connection between these two ports is stored. Create adds a second one."
+              : "The connections were read again: no connection between these two ports was there."}
           </p>
         )}
 

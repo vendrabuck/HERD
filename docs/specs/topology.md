@@ -2019,7 +2019,7 @@ sortable headings, clone, and delete, singly or for several selected rows at onc
 - **TOPO-UILIST-6.** Bulk delete sends one DELETE per eligible row and folds each row by
   the delete route's rule (TOPO-UILIST-8): a refused row (a 4xx, a 503) stays selected
   with the server's reason, the in-use refusal worded from its reservation ids; a row
-  with no usable answer (no answer, an unreadable one, a 500, a gateway 502 or 504)
+  with no usable answer (no answer, an unreadable one, a 500, a gateway 502, 503, or 504)
   stays selected, counted apart. The summary quotes one shared reason or else gives
   counts only (`Deleted 2, failed 1: reason`), and, for rows with no usable answer,
   adds `No usable answer came back for 1 topology, so it may have been deleted. Check
@@ -2413,7 +2413,7 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   preview, keeps the canvas kept for Exit, and says `Restored vN, which has no canvas; the
   canvas on screen was not changed`. A restore with no usable answer (no answer, an
   unreadable one, a JSON answer that is not a topology: no string `id`, no whole-number
-  `revision`, or a `canvas_data` missing or neither an object nor null; a 5xx, a gateway 502 or 504; the
+  `revision`, or a `canvas_data` missing or neither an object nor null; a 5xx, a gateway 502, 503, or 504; the
   route refuses only with a 4xx before it writes) may have been stored, so the editor
   reads the topology and the restored version again, the dialog reading `Restoring...`
   until both reads are done, and the version list is read again too (issue #1813). The
@@ -2582,10 +2582,10 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   promise `ConfirmDialog` waits on always fulfils. A refusal (a 4xx that reaches the page,
   or a 503) shows the server's text through `errorDetail` in a toast (`Failed to delete
   template` when it has none, a 422 list as `field: message`); any other failure (no
-  answer, an unreadable one, a 500, a gateway 502 or 504) says, in a toast that stays
+  answer, an unreadable one, a 500, a gateway 502, 503, or 504) says, in a toast that stays
   until dismissed, `No usable answer came back, so the template may have been deleted.
-  Check the list before trying again.` (`toastRemovalFailure`: the route answers its 401,
-  403, 404, and 422 before the delete, and a 503 comes only from the gateway). A delete
+  Check the list before trying again.` (`toastWriteFailure`: the route answers its 401,
+  403, 404, and 422 before the delete, and answers no 503 of its own). A delete
   the server takes shows no toast. While the request is out the confirmation stays open
   with both buttons disabled; it closes once the answer is in, whatever the outcome, as
   on the device templates page. The list is refetched whatever the outcome, so a refused
@@ -2597,7 +2597,7 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   before that success, the page left and opened again meanwhile included, so a deleted
   template is never deleted again from the old list; before a success, and after that
   read, no read of the list holds it (`useReadAfterAction`, issue #1799). \
-  Enforced in: `frontend/src/pages/TopologyTemplatesPage.tsx` (`handleDelete`, `DELETE_ANSWER_LOST_TEXT`); `frontend/src/api/topologyTemplates.ts` (`useDeleteTopologyTemplate`); `frontend/src/lib/removalOutcome.ts` (`toastRemovalFailure`); `frontend/src/components/ui/ConfirmDialog.tsx` (`ConfirmDialog`); `frontend/src/pages/TopologyTemplatesPage.tsx` (`listRead`) \
+  Enforced in: `frontend/src/pages/TopologyTemplatesPage.tsx` (`handleDelete`, `DELETE_ANSWER_LOST_TEXT`); `frontend/src/api/topologyTemplates.ts` (`useDeleteTopologyTemplate`); `frontend/src/lib/removalOutcome.ts` (`toastWriteFailure`); `frontend/src/components/ui/ConfirmDialog.tsx` (`ConfirmDialog`); `frontend/src/pages/TopologyTemplatesPage.tsx` (`listRead`) \
   Pinned by: `frontend/src/test/pages/TopologyTemplatesPage.delete.test.tsx` (`a delete the server takes removes the row, shows no error, and leaves no unhandled rejection`, `the confirmation stays open, its buttons waiting, until the server answers, and closes after`, `a delete refused with %s shows the server's text, closes the confirmation, keeps the row, and leaves no unhandled rejection`, `a refusal with no text of its own (%s) shows the fallback and keeps the row`, `a 404 (another tab deleted it) shows the server's text and refetches the list, so the stale row goes`, `a refused delete refetches the list too`, `a delete with no usable answer (%s) says it may have happened, until dismissed, refetches the list, and leaves no unhandled rejection`); `frontend/src/test/removal/removalPages.test.tsx` (`after a success, the same clicks send nothing while the read it starts is held, and the read then shows what is stored`); `frontend/src/test/hooks/useReadAfterAction.test.tsx` (`an unmount and remount while the read is out still holds the old rows, until the read lands`, `the page left while the action was out (no query active at the success): the old rows are held when shown again, until the next read lands`, `a key change before the read lands holds the new key until its data is newer; after the read lands a key change holds nothing`, `the read after a success fails: nothing is held, and a later read that lands replaces the rows, holding nothing`, `before any success, a read (a refetch, another component's invalidation) holds nothing`)
 - **TOPO-UI-24.** The plain editor counts its canvas as unsaved exactly when Save would
   store something the user changed in it: `canvasHasUnsavedEdits` finds the canvas a save
@@ -3099,7 +3099,7 @@ creating them in one batch, or one pair at a time.
   Pinned by: `frontend/src/test/pages/ConnectionsPage.test.tsx` (`defaults to the multi-connection dialog`, `the Single toggle switches the create button back to the single-pair modal`); `frontend/src/test/components/MultiConnectDialog.test.tsx` (`is contained in the armed hint, the line-in-session message, and the selected line`, `is contained in the no-longer-available message`)
 - **TOPO-ADMINUI-2.** A port that already has a cable is tagged but stays selectable, and
   a line duplicating an existing connection is flagged but can still be created. \
-  Enforced in: `frontend/src/components/admin/connections/MultiConnectDialog.tsx` (`MultiConnectDialog`); `frontend/src/components/admin/connections/bulkStaging.ts` (`existingPairKeys`) \
+  Enforced in: `frontend/src/components/admin/connections/MultiConnectDialog.tsx` (`MultiConnectDialog`); `frontend/src/components/admin/connections/bulkStaging.ts` (`cablesPerPair`) \
   Pinned by: `frontend/src/test/components/MultiConnectDialog.test.tsx` (`an already-cabled port is flagged CABLED but stays fully selectable (warn, never block)`, `a pair duplicating an existing connection is flagged, and is still confirmable`)
 - **TOPO-ADMINUI-3.** With the same device on both sides, Connect 1:1 in order pairs
   adjacent free ports, leaves an odd one unpaired, and needs at least two free ports (the picker's own rule,
@@ -3113,8 +3113,8 @@ creating them in one batch, or one pair at a time.
   stay with the server's reason, and a line with no answer row stays staged. While the
   batch is out, its lines cannot be removed, no line is added, and neither device can be
   changed, so in the dialog that sent it the answer lands on the lines that were sent.
-  Cancel stays enabled: an answer that arrives after it changes nothing in that dialog, and
-  a full success closes a dialog opened since. \
+  Cancel stays enabled: an answer that arrives after it is told in a toast, a refused line
+  with its ports and its reason, and leaves a dialog opened since as it is (issue #2574). \
   Enforced in: `frontend/src/components/admin/connections/bulkStaging.ts` (`applyBulkResult`); `frontend/src/components/topology-editor/wiring/usePortPicker.tsx` (`usePortPicker`); `frontend/src/components/topology-editor/wiring/PortPicker.tsx` (`ReviewStrip`); `frontend/src/components/admin/connections/DeviceSearchPicker.tsx` (`DeviceSearchPicker`) \
   Pinned by: `frontend/src/test/components/bulkStaging.test.ts` (`keeps only the rejected line, carrying the server reason`, `keeps a line whose index has NO row: an absent row is not evidence of creation`); `frontend/src/test/components/MultiConnectDialog.test.tsx` (`PARTIAL SUCCESS is never reported as success: rejected rows stay staged with their reason`); `frontend/src/test/components/PortPicker.test.tsx` (`while its batch is out the multi-connection dialog keeps its lines and its devices`, `the multi-connection dialog takes no port while its batch is out`, `a drag begun before the batch went out adds no line when it ends`)
 - **TOPO-ADMINUI-6.** The page's device searches (the filter above the table, which
@@ -3153,6 +3153,21 @@ creating them in one batch, or one pair at a time.
   never any part of the id, which in the table is the words' tooltip (issue #2152). \
   Enforced in: `frontend/src/pages/admin/ConnectionsPage.tsx` (`ConnectionsPage`); `frontend/src/lib/nameLabels.ts` (`listedDeviceLabel`) \
   Pinned by: `frontend/src/test/pages/adminPagesNameThings.test.tsx` (`shows words %s, the id only in their tooltip`, `shows the name the list holds`); `frontend/src/test/lib/nameLabels.test.ts` (`a device from an admin's whole listing`)
+- **TOPO-ADMINUI-9.** A create that may have been stored is never called failed, in the
+  multi-line dialog and in the single-pair form (issue #2574). With no usable answer (none
+  within `WRITE_LIMIT_MS`, a 5xx but cabling's own 503, or a 200 that does not answer every
+  line sent) the dialog and a toast that stays until dismissed say that the connections may
+  have been created, and the connections of Device A are read again. Until they are read
+  the create button is disabled; a read that fails, or has no answer within 15 s
+  (`CABLES_READ_AGAIN_LIMIT_MS`), says so with Retry and keeps it disabled. Then the
+  multi-line dialog says how many of its lines are stored: a line is stored when more
+  connections join its two ports, in either direction, than before the batch was sent,
+  whoever made them, and is marked `stored now`; a line whose ports any connection joins is
+  a duplicate. The form says whether a connection joins its two ports. Creating it a second
+  time stays possible (TOPO-CONN-4). A 4xx, and cabling's own 503, keep the lines and
+  may be sent again at once. A double click sends once. \
+  Enforced in: `frontend/src/components/admin/connections/MultiConnectDialog.tsx` (`sendBatch`, `readWhatWasStored`); `frontend/src/components/admin/connections/CreateConnectionDialog.tsx` (`CreateConnectionDialog`); `frontend/src/components/admin/connections/useCablesReadAgain.ts` (`useCablesReadAgain`); `frontend/src/components/admin/connections/CablesUnreadNotice.tsx` (`CablesUnreadNotice`); `frontend/src/components/admin/connections/bulkStaging.ts` (`cablesPerPair`, `markStored`, `storedText`, `lateRefusalText`); `frontend/src/api/connections.ts` (`answersEachItem`, `useReadDeviceConnections`); `frontend/src/hooks/useOneSend.ts` (`useOneSend`) \
+  Pinned by: `frontend/src/test/pages/ConnectionsPage.lostCreate.test.tsx` (`%s: says that it may have been created, reads again, and shows what is stored before a second press`, `%s: shows why, keeps the form, and may be sent again at once`, `a read after a lost answer that fails holds the button, says so, and Retry reads again`, `a double click before the page has drawn the first sends once`, `a late success, its dialog %s, is told in a toast and changes no dialog`, `another tab's send of the same batch, between the lost send and the read, shows as stored`, `a line that was a duplicate before the batch is said to be stored only when there is one cable more`); `tests/e2e/test_connections_bulk_playwright.py` (`test_a_batch_whose_answer_is_lost_is_read_again_before_a_second_press`)
 
 **Out of scope.** Inventory's device and port pages.
 
@@ -4060,7 +4075,7 @@ any other (TOPO-SHARE-3).
   sharing change that arrives after its confirmation was closed is shown in a toast
   with the same sentence, and a success then closes no confirmation opened since. \
   Enforced in: `frontend/src/lib/connectionSharing.ts` (`readSharingRefusal`, `sharingRefusalText`, `sharingChangeErrorText`, `deleteConnectionRefusalText`, `createConnectionErrorText`, `reservationLabel`, `listText`, `refusalReservationIds`); `frontend/src/api/reservations.ts` (`useAdminReservationsByIds`, `readAdminReservationsByIds`); `frontend/src/components/admin/connections/SharingDialog.tsx` (`SharingDialog`) \
-  Pinned by: `frontend/src/test/pages/ConnectionsPageSharing.test.tsx` (`422 for a chain that may not be shared, by device name`, `409 for unreleased wiring names the device, port, layer, and reservation`, `409 for active reservations that wire it lists them, by a short id when one cannot be read`, `names the reservations when more than one uses the shared chain`, `409 for a chain that changed since it was shown reads it again`, `409 for a chain that changed under the lock reads the same`, `503 shows the server's sentence, or says HERD could not check`, `looks up only the reservations it shows, each by its own id`, `a refusal that comes after the dialog was closed is told in a toast`, `is told in a toast and leaves a dialog opened since open`, `503 with no sentence says HERD could not check`, `404 says the connection is gone`, `a 500 says the change may have been made`, `no answer at all says the change may have been made`, `a chain read HERD cannot answer shows the sentence and Retry, no confirm`, `names a Layer 1 switch end`, `says a chain past 100 cables is too long`, `a shared cable of a longer chain is refused in words`, `a delete whose cable's sharing changed meanwhile is refused in words`, `names the create refusal for a cable that would join a shared chain`); `frontend/src/test/lib/connectionSharing.test.ts` (`reads each refusal and nothing else`, `joins one, two, and several, and counts past five`, `names a reservation by purpose and owner, and a missing one by a short id`, `names only the reservations of the rows or ids the sentence shows`)
+  Pinned by: `frontend/src/test/pages/ConnectionsPageSharing.test.tsx` (`422 for a chain that may not be shared, by device name`, `409 for unreleased wiring names the device, port, layer, and reservation`, `409 for active reservations that wire it lists them, by a short id when one cannot be read`, `names the reservations when more than one uses the shared chain`, `409 for a chain that changed since it was shown reads it again`, `409 for a chain that changed under the lock reads the same`, `503 shows the server's sentence, or says HERD could not check`, `looks up only the reservations it shows, each by its own id`, `a refusal that comes after the dialog was closed is told in a toast`, `is told in a toast and leaves a dialog opened since open`, `503 with no sentence, the gateway's own, says the change may have been made`, `404 says the connection is gone`, `a 500 says the change may have been made`, `no answer at all says the change may have been made`, `a chain read HERD cannot answer shows the sentence and Retry, no confirm`, `names a Layer 1 switch end`, `says a chain past 100 cables is too long`, `a shared cable of a longer chain is refused in words`, `a delete whose cable's sharing changed meanwhile is refused in words`, `names the create refusal for a cable that would join a shared chain`); `frontend/src/test/lib/connectionSharing.test.ts` (`reads each refusal and nothing else`, `joins one, two, and several, and counts past five`, `names a reservation by purpose and owner, and a missing one by a short id`, `names only the reservations of the rows or ids the sentence shows`)
 - **TOPO-SHARE-16.** In the topology editor's wiring dialog, quick connect, and element
   attach dialog, a port at an end of a `shared` connection is shown as `backbone` and
   cannot be chosen there as an end of a drawn link (BB-PROT-6): in the wiring dialog
