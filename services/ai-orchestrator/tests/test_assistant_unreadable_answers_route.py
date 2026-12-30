@@ -17,7 +17,7 @@ from app.config import settings
 from app.database import Base, engine
 from app.main import app
 from app.models.conversation import MessageRole
-from app.routes.reservation_assistant import _pending_apply_from_side_effects
+from app.routes.reservation_assistant import _pending_apply
 from app.services import tools
 from app.services.ai_client import INCOMPLETE_AFTER_TOOLS_ANSWER
 from app.services.llm_provider import (
@@ -29,7 +29,7 @@ from app.services.llm_provider import (
     ToolUseBlock,
     Usage,
 )
-from app.services.tools import ToolDispatcher
+from app.services.tools import ToolCallRecord, ToolDispatcher
 
 from tests.test_assistant_deep_tool_input_route import (
     RESERVATION_ID,
@@ -238,17 +238,17 @@ async def test_a_read_that_cannot_be_used_reaches_the_model_as_fixed_text(turn, 
 
 def test_the_dialog_names_the_most_recent_job_or_none():
     """An earlier job of the turn never stands in for the last one, whose id is unknown."""
-    dispatcher = ToolDispatcher(token="t", reservation_id=uuid.uuid4())
     read = {
-        "kind": "scheduled_apply",
         "job_id": JOB,
         "version_id": VERSION,
         "device_id": VERSION,
         "dry_run": True,
         "scheduled_for": "2027-01-01T00:00:00+00:00",
     }
+
+    def calls(*effects):
+        return [ToolCallRecord("schedule_config_apply", "", 1, side_effect=e) for e in effects]
+
     unread = {**read, "job_id": None}
-    dispatcher.side_effects = [read, unread]
-    assert _pending_apply_from_side_effects(dispatcher) is None
-    dispatcher.side_effects = [unread, read]
-    assert str(_pending_apply_from_side_effects(dispatcher).job_id) == JOB
+    assert _pending_apply(calls(read, unread)) is None
+    assert str(_pending_apply(calls(unread, read)).job_id) == JOB

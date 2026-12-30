@@ -561,6 +561,11 @@ describe("AIAssistantTab (streaming chat)", () => {
       },
       { status: 404, body: { detail: "Reservation not found" }, text: "Reservation not found" },
       { status: 429, body: { detail: "Daily AI token quota reached" }, text: "Daily AI token quota reached" },
+      {
+        status: 429,
+        body: { detail: { error: "conversation_busy", message: "Wait until it has finished, then ask again." } },
+        text: "Wait until it has finished, then ask again.",
+      },
       { status: 429, body: {}, text: "Daily AI limit reached" },
       { status: 429, body: "", text: "Daily AI limit reached" },
       { status: 429, body: "<html><h1>429 Too Many Requests</h1></html>", text: "Daily AI limit reached" },

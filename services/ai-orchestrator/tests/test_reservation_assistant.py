@@ -29,7 +29,7 @@ from app.services.reservation_context import (
     ReservationNotFoundError,
     ReservationSeed,
 )
-from app.services.tools import ToolCallRecord
+from app.services.tools import ToolCallRecord, ToolDispatcher
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -126,7 +126,6 @@ def _override_ai(
     input_tokens: int = 42,
     output_tokens: int = 17,
     pre_raise_tool_calls: list[ToolCallRecord] | None = None,
-    pre_raise_side_effects: list[dict] | None = None,
     pre_raise_segments: list[TurnSegment] | None = None,
 ):
     """`pre_raise_*` (issue #871) simulate whatever the real loop would have
@@ -150,7 +149,6 @@ def _override_ai(
         ):
             if raises is not None:
                 dispatcher.call_log.extend(pre_raise_tool_calls or [])
-                dispatcher.side_effects.extend(pre_raise_side_effects or [])
                 if segments is not None:
                     segments.extend(pre_raise_segments or [])
                 raise raises
@@ -618,7 +616,6 @@ def _override_streaming_ai(
     *,
     raises: Exception | None = None,
     pre_raise_tool_calls: list[ToolCallRecord] | None = None,
-    pre_raise_side_effects: list[dict] | None = None,
     pre_raise_segments: list[TurnSegment] | None = None,
 ):
     """Override get_ai_client with a stub whose streaming method yields `events`.
@@ -642,7 +639,6 @@ def _override_streaming_ai(
         ):
             if raises is not None:
                 dispatcher.call_log.extend(pre_raise_tool_calls or [])
-                dispatcher.side_effects.extend(pre_raise_side_effects or [])
                 if segments is not None:
                     segments.extend(pre_raise_segments or [])
                 raise raises
@@ -1220,17 +1216,14 @@ async def test_buffered_no_text_after_tool_dispatch_surfaces_pending_apply(async
                     arguments_summary="device_id=... dry_run=True",
                     duration_ms=12,
                     error=None,
+                    side_effect={
+                        "job_id": str(job_id),
+                        "version_id": str(version_id),
+                        "device_id": str(device_id),
+                        "dry_run": True,
+                        "scheduled_for": "2026-05-19T10:00:00+00:00",
+                    },
                 )
-            )
-            dispatcher.side_effects.append(
-                {
-                    "kind": "scheduled_apply",
-                    "job_id": str(job_id),
-                    "version_id": str(version_id),
-                    "device_id": str(device_id),
-                    "dry_run": True,
-                    "scheduled_for": "2026-05-19T10:00:00+00:00",
-                }
             )
             return AssistantTurnResult(
                 answer=NO_SUMMARY_FALLBACK_ANSWER,
@@ -1331,10 +1324,10 @@ async def test_stream_no_answer_leaves_no_orphan(async_client):
 #
 # #848 fixed the case where the model itself ends a turn with no text after a
 # tool ran. At least three other exits rolled a turn back the same way even
-# though a write tool's side effect (dispatcher.side_effects) was already
+# though a write tool's side effect (on its call's record) was already
 # real: a per-call timeout, an unreachable provider, and any other AIError
 # including the tool-iteration budget being exhausted. The fix lives in the
-# route (not ai_client.py): when dispatcher.side_effects is non-empty at the
+# route (not ai_client.py): when a call's record holds one at the
 # moment one of these exceptions surfaces, the turn is persisted and the
 # route returns 200 with the real tool_calls/pending_apply, a fixed answer
 # (INCOMPLETE_AFTER_TOOLS_ANSWER), and `incomplete` set to a reason code,
@@ -1374,7 +1367,7 @@ def _pre_raise_write_tool_state(job_id: uuid.UUID, version_id: uuid.UUID, device
     recorded a successful schedule_config_apply call and its side effect, and
     the loop recorded the matching completed TurnSegment, exactly as the real
     loop would have on an earlier iteration before a LATER provider call
-    raises. Returns (tool_calls, side_effects, segments) for
+    raises. Returns (tool_calls, segments) for
     `_override_ai`/`_override_streaming_ai`'s `pre_raise_*` kwargs.
     """
     tool_calls = [
@@ -1383,17 +1376,14 @@ def _pre_raise_write_tool_state(job_id: uuid.UUID, version_id: uuid.UUID, device
             arguments_summary=f"device_id={device_id} dry_run=True",
             duration_ms=15,
             error=None,
+            side_effect={
+                "job_id": str(job_id),
+                "version_id": str(version_id),
+                "device_id": str(device_id),
+                "dry_run": True,
+                "scheduled_for": "2026-05-19T10:00:00+00:00",
+            },
         )
-    ]
-    side_effects = [
-        {
-            "kind": "scheduled_apply",
-            "job_id": str(job_id),
-            "version_id": str(version_id),
-            "device_id": str(device_id),
-            "dry_run": True,
-            "scheduled_for": "2026-05-19T10:00:00+00:00",
-        }
     ]
     segments = [
         TurnSegment(
@@ -1407,7 +1397,7 @@ def _pre_raise_write_tool_state(job_id: uuid.UUID, version_id: uuid.UUID, device
             ],
         )
     ]
-    return tool_calls, side_effects, segments
+    return tool_calls, segments
 
 
 @pytest.mark.parametrize("exc, reason", _INCOMPLETE_CASES)
@@ -1415,12 +1405,11 @@ async def test_buffered_incomplete_turn_with_side_effect_persists_and_returns_20
     async_client, exc, reason
 ):
     job_id, version_id, device_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
-    tool_calls, side_effects, segments = _pre_raise_write_tool_state(job_id, version_id, device_id)
+    tool_calls, segments = _pre_raise_write_tool_state(job_id, version_id, device_id)
     _override_seed()
     _override_ai(
         raises=exc,
         pre_raise_tool_calls=tool_calls,
-        pre_raise_side_effects=side_effects,
         pre_raise_segments=segments,
     )
     headers = {"Authorization": f"Bearer {_user_token()}"}
@@ -1452,13 +1441,12 @@ async def test_stream_incomplete_turn_with_side_effect_returns_done_event(
     async_client, exc, reason
 ):
     job_id, version_id, device_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
-    tool_calls, side_effects, segments = _pre_raise_write_tool_state(job_id, version_id, device_id)
+    tool_calls, segments = _pre_raise_write_tool_state(job_id, version_id, device_id)
     _override_seed()
     _override_streaming_ai(
         [],
         raises=exc,
         pre_raise_tool_calls=tool_calls,
-        pre_raise_side_effects=side_effects,
         pre_raise_segments=segments,
     )
     headers = {"Authorization": f"Bearer {_user_token()}"}
@@ -1490,14 +1478,13 @@ async def test_buffered_incomplete_turn_next_turn_replays_without_error(async_cl
     the persisted history (ending on a real TextBlock) replays cleanly.
     """
     job_id, version_id, device_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
-    tool_calls, side_effects, segments = _pre_raise_write_tool_state(job_id, version_id, device_id)
+    tool_calls, segments = _pre_raise_write_tool_state(job_id, version_id, device_id)
     _override_seed()
     headers = {"Authorization": f"Bearer {_user_token()}"}
     async with async_client as client:
         _override_ai(
             raises=AIProviderUnavailableError("connection refused"),
             pre_raise_tool_calls=tool_calls,
-            pre_raise_side_effects=side_effects,
             pre_raise_segments=segments,
         )
         incomplete = await client.post(_url(), json={"question": "apply it"}, headers=headers)
@@ -1528,7 +1515,7 @@ async def test_buffered_incomplete_turn_next_turn_replays_without_error(async_cl
 async def test_buffered_incomplete_turn_with_no_side_effect_still_rolls_back(async_client):
     """Sanity check on the discriminator itself: the SAME exception type that
     triggers the incomplete-turn path above must fall through to today's
-    rollback-and-502 behavior when dispatcher.side_effects is empty (no
+    rollback-and-502 behavior when no call recorded a side effect (no
     pre_raise_* given). Duplicates test_ai_error_returns_502's assertion from
     the issue #871 matrix's other axis so both halves of the matrix are
     visible together.
@@ -1564,7 +1551,7 @@ async def test_buffered_incomplete_turn_with_no_side_effect_still_rolls_back(asy
 # BEFORE a concurrent sibling completes: that whole iteration then never
 # reaches segments.append (see ToolDispatcher.dispatch's docstring), so the
 # response is still correct (tool_calls/pending_apply read straight off
-# dispatcher.call_log/side_effects, not off segments), but the persisted
+# dispatcher.call_log, not off segments), but the persisted
 # closing message must name what actually landed instead of silently
 # referring to nothing. These tests reproduce the real race (a genuine
 # asyncio.gather cancelled mid-flight, not a hand-built stub of the outcome)
@@ -1577,29 +1564,17 @@ _GAP_VERSION_ID = uuid.uuid4()
 _GAP_DEVICE_ID = uuid.uuid4()
 
 
-class _GatherGapFakeDispatcher:
+class _GatherGapFakeDispatcher(ToolDispatcher):
     """Route-level test double standing in for the real ToolDispatcher
     (monkeypatched into app.routes.reservation_assistant.ToolDispatcher for
-    these tests only, matching its constructor keywords and the async
-    context manager + dispatch() interface the route and AIClient use):
+    these tests only), with a dispatch() of its own:
     dispatch("schedule_config_apply", ...) completes immediately and records
-    a side effect plus a call_log entry exactly like the real
+    a call_log entry with its side effect exactly like the real
     _tool_schedule_config_apply handler; dispatch("slow_tool", ...) never
     returns within the test's short overall deadline, so a concurrent
     asyncio.gather over both is still awaiting the slow one when the
     deadline cancels it.
     """
-
-    def __init__(self, *, token, reservation_id, char_cap=8000, **_kwargs):
-        self.call_log: list[ToolCallRecord] = []
-        self.side_effects: list[dict] = []
-        self.unknown_writes: list[str] = []
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *_exc):
-        return None
 
     async def dispatch(self, tool_name, tool_input):
         if tool_name == "schedule_config_apply":
@@ -1609,18 +1584,14 @@ class _GatherGapFakeDispatcher:
                     arguments_summary=str(tool_input)[:50],
                     duration_ms=1,
                     error=None,
+                    side_effect={
+                        "job_id": str(_GAP_JOB_ID),
+                        "version_id": str(_GAP_VERSION_ID),
+                        "device_id": str(_GAP_DEVICE_ID),
+                        "dry_run": True,
+                        "scheduled_for": "2026-05-19T10:00:00+00:00",
+                    },
                 )
-            )
-            self.side_effects.append(
-                {
-                    "kind": "scheduled_apply",
-                    "tool": "schedule_config_apply",
-                    "job_id": str(_GAP_JOB_ID),
-                    "version_id": str(_GAP_VERSION_ID),
-                    "device_id": str(_GAP_DEVICE_ID),
-                    "dry_run": True,
-                    "scheduled_for": "2026-05-19T10:00:00+00:00",
-                }
             )
             return {"content": '{"job_id": "scheduled"}', "is_error": False}
         # slow_tool: has no internal await that finishes before the overall
@@ -1779,23 +1750,19 @@ async def test_stream_mid_dispatch_gap_names_landed_tool_in_closing_message(
 
 def _propose_side_effect_state(version_id: uuid.UUID, device_id: uuid.UUID):
     """Like _pre_raise_write_tool_state but for propose_config_change: a
-    config_version_created side effect (issue #903) with its completed segment."""
+    stored version (issue #903) with its completed segment."""
     tool_calls = [
         ToolCallRecord(
             name="propose_config_change",
             arguments_summary=f"device_id={device_id}",
             duration_ms=9,
             error=None,
+            side_effect={
+                "device_id": str(device_id),
+                "version_id": str(version_id),
+                "version_number": 3,
+            },
         )
-    ]
-    side_effects = [
-        {
-            "kind": "config_version_created",
-            "tool": "propose_config_change",
-            "device_id": str(device_id),
-            "version_id": str(version_id),
-            "version_number": 3,
-        }
     ]
     segments = [
         TurnSegment(
@@ -1805,16 +1772,15 @@ def _propose_side_effect_state(version_id: uuid.UUID, device_id: uuid.UUID):
             ],
         )
     ]
-    return tool_calls, side_effects, segments
+    return tool_calls, segments
 
 
 async def test_buffered_timeout_after_propose_persists_turn_without_pending_apply(async_client):
-    tool_calls, side_effects, segments = _propose_side_effect_state(uuid.uuid4(), uuid.uuid4())
+    tool_calls, segments = _propose_side_effect_state(uuid.uuid4(), uuid.uuid4())
     _override_seed()
     _override_ai(
         raises=TimeoutError("overall deadline"),
         pre_raise_tool_calls=tool_calls,
-        pre_raise_side_effects=side_effects,
         pre_raise_segments=segments,
     )
     headers = {"Authorization": f"Bearer {_user_token()}"}
@@ -1831,13 +1797,12 @@ async def test_buffered_timeout_after_propose_persists_turn_without_pending_appl
 
 
 async def test_stream_timeout_after_propose_emits_done_without_pending_apply(async_client):
-    tool_calls, side_effects, segments = _propose_side_effect_state(uuid.uuid4(), uuid.uuid4())
+    tool_calls, segments = _propose_side_effect_state(uuid.uuid4(), uuid.uuid4())
     _override_seed()
     _override_streaming_ai(
         [],
         raises=TimeoutError("overall deadline"),
         pre_raise_tool_calls=tool_calls,
-        pre_raise_side_effects=side_effects,
         pre_raise_segments=segments,
     )
     headers = {"Authorization": f"Bearer {_user_token()}"}
@@ -1853,18 +1818,18 @@ async def test_stream_timeout_after_propose_emits_done_without_pending_apply(asy
 
 
 def _slow_persist(monkeypatch, delay_s: float = 0.3):
-    """Wrap the real _persist_turn so it outlasts the overall deadline (#904)."""
+    """Wrap the real _store_turn so it outlasts the overall deadline (#904)."""
     from app.routes import reservation_assistant as route_module
 
-    real = route_module._persist_turn
+    real = route_module._store_turn
     calls = {"n": 0}
 
-    async def slow(**kwargs):
+    async def slow(*args):
         calls["n"] += 1
         await asyncio.sleep(delay_s)
-        return await real(**kwargs)
+        return await real(*args)
 
-    monkeypatch.setattr(route_module, "_persist_turn", slow)
+    monkeypatch.setattr(route_module, "_store_turn", slow)
     return calls
 
 
@@ -1895,16 +1860,15 @@ async def test_buffered_deadline_during_persist_with_side_effect_persists_once(
     monkeypatch.setattr(config_module.settings, "assistant_overall_deadline_s", 0.1)
     _slow_persist(monkeypatch)
     _override_seed()
-    tool_calls, side_effects, segments = _pre_raise_write_tool_state(
+    tool_calls, done_segments = _pre_raise_write_tool_state(
         uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     )
 
     class OkAI:
         async def answer_reservation_question_with_tools(self, *, dispatcher, segments, **kw):
             dispatcher.call_log.extend(tool_calls)
-            dispatcher.side_effects.extend(side_effects)
             done = TurnSegment(assistant_blocks=[TextBlock(text="all set")])
-            segments.extend(_pre_raise_write_tool_state(*[uuid.uuid4()] * 3)[2])
+            segments.extend(done_segments)
             segments.append(done)
             return AssistantTurnResult(
                 answer="all set",
@@ -1957,62 +1921,66 @@ async def test_stream_deadline_during_persist_emits_done_not_error(async_client,
     assert [r for r, _ in rows] == ["USER", "ASSISTANT"]
 
 
-def test_closing_text_names_landed_call_when_earlier_same_tool_call_errored():
-    """Issue #906.1: a refused first schedule_config_apply (error result, no
-    side effect) must not make the landed second call look recorded."""
-    from app.routes.reservation_assistant import (
-        INCOMPLETE_AFTER_TOOLS_ANSWER,
-        INCOMPLETE_LANDED_ACTIONS_HEADER,
-        _closing_incomplete_text,
-    )
-
-    segments = [
-        TurnSegment(
-            assistant_blocks=[ToolUseBlock(id="toolu_a", name="schedule_config_apply", input={})],
-            tool_result_blocks=[
-                ToolResultBlock(tool_use_id="toolu_a", content="refused", is_error=True)
-            ],
-        )
-    ]
-    dispatcher = SimpleNamespace(
-        side_effects=[{"kind": "scheduled_apply", "tool": "schedule_config_apply"}],
-        unknown_writes=[],
-    )
-    text = _closing_incomplete_text(segments=segments, dispatcher=dispatcher)
-    assert text == (
-        f"{INCOMPLETE_AFTER_TOOLS_ANSWER}\n\n{INCOMPLETE_LANDED_ACTIONS_HEADER}\n"
-        "- schedule_config_apply"
-    )
+def _dispatcher_after(*calls: ToolCallRecord) -> ToolDispatcher:
+    dispatcher = ToolDispatcher(token="t", reservation_id=RESERVATION_ID)
+    dispatcher.call_log.extend(calls)
+    return dispatcher
 
 
-def test_closing_text_omits_call_recorded_by_successful_tool_use():
-    from app.routes.reservation_assistant import (
-        INCOMPLETE_AFTER_TOOLS_ANSWER,
-        _closing_incomplete_text,
-    )
+_WRITES = ("propose_config_change", "schedule_config_apply")
 
-    segments = [
-        TurnSegment(
-            assistant_blocks=[ToolUseBlock(id="toolu_a", name="schedule_config_apply", input={})],
-            tool_result_blocks=[ToolResultBlock(tool_use_id="toolu_a", content="{}")],
-        )
-    ]
-    dispatcher = SimpleNamespace(
-        side_effects=[{"kind": "scheduled_apply", "tool": "schedule_config_apply"}],
-        unknown_writes=[],
-    )
-    assert _closing_incomplete_text(segments=segments, dispatcher=dispatcher) == (
-        INCOMPLETE_AFTER_TOOLS_ANSWER
+
+def _landed(tool: str) -> ToolCallRecord:
+    return ToolCallRecord(tool, "", 1, side_effect={"version_id": None})
+
+
+def _unknown(tool: str) -> ToolCallRecord:
+    return ToolCallRecord(tool, "", 1, error="not known", outcome_unknown=True)
+
+
+def _nothing(tool: str, error: str | None = None) -> ToolCallRecord:
+    return ToolCallRecord(tool, "", 1, error=error)
+
+
+def _iteration(*calls: ToolCallRecord) -> TurnSegment:
+    """The stored iteration that ran `calls`."""
+    return TurnSegment(
+        assistant_blocks=[
+            ToolUseBlock(id=f"toolu_{n}", name=call.name, input={}) for n, call in enumerate(calls)
+        ],
+        tool_result_blocks=[
+            ToolResultBlock(tool_use_id=f"toolu_{n}", content="{}", is_error=call.error is not None)
+            for n, call in enumerate(calls)
+        ],
     )
 
 
-def test_closing_text_uses_kind_fallback_name_for_config_version_created():
+@pytest.mark.parametrize("tool", _WRITES)
+@pytest.mark.parametrize(
+    "stored",
+    [
+        pytest.param([], id="nothing"),
+        pytest.param([("refused", "refused")], id="a-refused-one"),
+        pytest.param([("soft", None)], id="one-refused-with-a-422"),
+        pytest.param([("landed", None)], id="a-landed-one"),
+        pytest.param([("soft", None), ("landed", None), ("refused", "no")], id="all-three"),
+    ],
+)
+@pytest.mark.parametrize("cut", [0, 1, 2])
+def test_closing_text_names_each_landed_call_of_a_cut_iteration_and_no_other(tool, stored, cut):
+    """Issues #906 and #2469 (AI-TURN-7): an earlier call of the same tool, whatever
+    became of it, stands neither for a later one that landed nor against it."""
     from app.routes.reservation_assistant import _closing_incomplete_text
 
-    dispatcher = SimpleNamespace(
-        side_effects=[{"kind": "config_version_created"}], unknown_writes=[]
+    before = [_landed(tool) if kind == "landed" else _nothing(tool, e) for kind, e in stored]
+    after = [_nothing("get_device", "cut off"), *[_landed(tool)] * cut, _nothing(tool, "cut off")]
+    text = _closing_incomplete_text(
+        segments=[_iteration(call) for call in before],
+        dispatcher=_dispatcher_after(*before, *after),
     )
-    assert "- propose_config_change" in _closing_incomplete_text(segments=[], dispatcher=dispatcher)
+    lines = ["Actions that landed before the failure:", *[f"- {tool}"] * cut]
+    listed = ["\n".join(lines)] if cut else []
+    assert text.split("\n\n") == [INCOMPLETE_AFTER_TOOLS_ANSWER, *listed]
 
 
 _CREATE_UNKNOWN_LINE = (
@@ -2067,9 +2035,7 @@ def test_closing_text_lists_landed_and_unknown_actions_apart(landed, unknown, li
     """Issue #2265 (AI-TURN-10): one list for each kind, the landed ones first."""
     from app.routes.reservation_assistant import _closing_incomplete_text
 
-    dispatcher = SimpleNamespace(
-        side_effects=[{"kind": "write", "tool": tool} for tool in landed], unknown_writes=unknown
-    )
+    dispatcher = _dispatcher_after(*map(_landed, landed), *map(_unknown, unknown))
     text = _closing_incomplete_text(segments=[], dispatcher=dispatcher)
     assert text.split("\n\n") == [INCOMPLETE_AFTER_TOOLS_ANSWER, *lists]
 
@@ -2079,22 +2045,8 @@ def test_closing_text_names_an_unknown_action_whose_iteration_is_stored():
     stored call that succeeded is the landed one, so only the unknown one is listed."""
     from app.routes.reservation_assistant import _closing_incomplete_text
 
-    name = "propose_config_change"
-    segments = [
-        TurnSegment(
-            assistant_blocks=[
-                ToolUseBlock(id="toolu_a", name=name, input={}),
-                ToolUseBlock(id="toolu_b", name=name, input={}),
-            ],
-            tool_result_blocks=[
-                ToolResultBlock(tool_use_id="toolu_a", content="not known", is_error=True),
-                ToolResultBlock(tool_use_id="toolu_b", content="{}"),
-            ],
-        )
-    ]
-    dispatcher = SimpleNamespace(
-        side_effects=[{"kind": "config_version_created", "tool": name}], unknown_writes=[name]
-    )
+    calls = [_unknown("propose_config_change"), _landed("propose_config_change")]
+    segments, dispatcher = [_iteration(*calls)], _dispatcher_after(*calls)
     assert _closing_incomplete_text(segments=segments, dispatcher=dispatcher) == (
         f"{INCOMPLETE_AFTER_TOOLS_ANSWER}\n\n"
         f"Actions whose outcome is not known:\n{_CREATE_UNKNOWN_LINE}"
@@ -2105,12 +2057,11 @@ async def test_incomplete_log_carries_reason_as_its_own_key(async_client, caplog
     """Issue #906.2: `reason` is a queryable field, not text in the message."""
     from herd_common.logging import JSONFormatter
 
-    tool_calls, side_effects, segments = _propose_side_effect_state(uuid.uuid4(), uuid.uuid4())
+    tool_calls, segments = _propose_side_effect_state(uuid.uuid4(), uuid.uuid4())
     _override_seed()
     _override_ai(
         raises=TimeoutError("overall deadline"),
         pre_raise_tool_calls=tool_calls,
-        pre_raise_side_effects=side_effects,
         pre_raise_segments=segments,
     )
     headers = {"Authorization": f"Bearer {_user_token()}"}
@@ -2301,12 +2252,11 @@ async def test_buffered_unnamed_exception_rolls_back_and_answers_502(caplog):
 
 async def test_buffered_unnamed_exception_after_a_landed_write_keeps_the_turn(caplog):
     job_id, version_id, device_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
-    tool_calls, side_effects, segments = _pre_raise_write_tool_state(job_id, version_id, device_id)
+    tool_calls, segments = _pre_raise_write_tool_state(job_id, version_id, device_id)
     _override_seed()
     _override_ai(
         raises=RuntimeError(_UNNAMED_EXCEPTION_TEXT),
         pre_raise_tool_calls=tool_calls,
-        pre_raise_side_effects=side_effects,
         pre_raise_segments=segments,
     )
     headers = {"Authorization": f"Bearer {_user_token()}"}

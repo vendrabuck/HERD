@@ -69,6 +69,7 @@ from app.services.providers.openai_provider import OpenAICompatProvider
 from app.services.tools import (
     docs_tools_enabled,
     get_active_tool_definitions,
+    unknown_writes_text,
     withhold_deep_tool_inputs,
     without_unanswered_tool_calls,
 )
@@ -86,6 +87,7 @@ __all__ = [
     "AssistantTurnResult",
     "INCOMPLETE_AFTER_TOOLS_ANSWER",
     "NO_SUMMARY_FALLBACK_ANSWER",
+    "NO_SUMMARY_UNKNOWN_WRITES_ANSWER",
     "TurnSegment",
     "ai_is_configured",
     "get_ai_client",
@@ -114,17 +116,22 @@ NO_SUMMARY_FALLBACK_ANSWER = (
     "I ran the steps above but did not produce a summary. Check the tool "
     "results for what was done, or ask me again."
 )
+# The same turn when the outcome of one of its writes is not known (issue #2468): it does
+# not invite the person to ask again, which could make the write a second time, and the
+# list of those writes (`unknown_writes_text`) follows it.
+NO_SUMMARY_UNKNOWN_WRITES_ANSWER = (
+    "I ran the steps above but did not produce a summary. Check the tool results for what was done."
+)
 
 # Issue #871: NO_SUMMARY_FALLBACK_ANSWER's sibling for a LATER failure in the
 # same turn (a per-call timeout, an unreachable provider, or the tool-iteration
 # budget being exhausted after at least one tool already dispatched). Those
 # failures propagate out of the tool loop below as raised exceptions,
 # so this fix does not live here: the route persists the turn itself once it
-# sees that a write landed, or may have (dispatcher.side_effects and
-# unknown_writes), and starts the closing assistant message with this string.
-# Kept beside NO_SUMMARY_FALLBACK_ANSWER because both stand in for a missing
-# model summary when tool writes already ran; unlike that constant, this one is
-# never chosen by this module.
+# sees that a write landed, or may have (the dispatcher's call_log), and starts the
+# closing assistant message with this string. Kept beside NO_SUMMARY_FALLBACK_ANSWER
+# because both stand in for a missing model summary when tool writes already ran;
+# unlike that constant, this one is never chosen by this module.
 INCOMPLETE_AFTER_TOOLS_ANSWER = (
     "The steps above ran, but the assistant could not finish this reply. "
     "Review the results before continuing."
@@ -758,12 +765,10 @@ class AIClient:
         iteration: int,
         max_iterations: int,
         last_stop_reason: str,
-        live: bool,
     ) -> ProviderResponse:
         """The reply a turn that reached its iteration cap ends with, which holds text:
         AIError when the closing call brought none. A reply without a stop reason takes
-        the loop's last one. Only a buffered turn writes the log line (`live` as in
-        `_turn_events`).
+        the loop's last one.
 
         The call is buffered in a streamed turn too, so no token is yielded before it has
         settled on the reply it keeps: nothing from an attempt it refused or discarded.
@@ -772,16 +777,15 @@ class AIClient:
             messages=messages, tools=tools, usage=usage, per_call_timeout_s=per_call_timeout_s
         )
         final = replace(final, stop_reason=final.stop_reason or last_stop_reason)
-        if not live:
-            logger.info(
-                "ai_assistant_iteration_cap",
-                extra={
-                    "iteration": iteration,
-                    "max_iterations": max_iterations,
-                    "closing_requests": closing_requests,
-                    "final_stop_reason": final.stop_reason,
-                },
-            )
+        logger.info(
+            "ai_assistant_iteration_cap",
+            extra={
+                "iteration": iteration,
+                "max_iterations": max_iterations,
+                "closing_requests": closing_requests,
+                "final_stop_reason": final.stop_reason,
+            },
+        )
         if not _extract_text(final.content):
             raise AIError(f"AI exhausted {max_iterations} tool iterations and returned no text")
         return final
@@ -1242,9 +1246,8 @@ class AIClient:
 
         `live` says where a reply comes from: the provider's `call_stream`, whose text
         is yielded as it arrives, or its buffered `call`. The only other thing it
-        decides is the log: a reply's line differs (`_log_loop_reply`), and only a
-        buffered turn writes one at the iteration cap. The buffered caller reads
-        nothing but the last event.
+        decides is the name of a reply's log line (`_log_loop_reply`). The buffered
+        caller reads nothing but the last event.
 
         No `yield` here may sit inside a cancel scope (issue #946).
         """
@@ -1254,11 +1257,6 @@ class AIClient:
         aggregated = usage if usage is not None else Usage()
         final_stop_reason = ""
         iteration = 0
-        # Names of every tool dispatched so far THIS call (issue #848): local,
-        # per-turn state, not the dispatcher's own call_log, so the fallback
-        # decision below never depends on whether the dispatcher happens to be
-        # reused across turns.
-        dispatched_tool_names: list[str] = []
         neutral_tools = [_tool_definition_to_schema(t) for t in get_active_tool_definitions()]
         ask = self._provider.call_stream if live else self._whole_reply
 
@@ -1305,7 +1303,7 @@ class AIClient:
                     kept = without_unanswered_tool_calls(resp.content)
                     segments.append(TurnSegment(assistant_blocks=kept))
                 else:
-                    answer = _no_summary_answer(iteration, dispatched_tool_names)
+                    answer = _no_summary_answer(iteration, dispatcher)
                     segments.append(TurnSegment(assistant_blocks=[TextBlock(text=answer)]))
                     # No live tokens were streamed for this turn (there was no
                     # text to stream), so the client must still receive the
@@ -1315,7 +1313,6 @@ class AIClient:
                 return
 
             names = [block.name for block in tool_use_blocks]
-            dispatched_tool_names.extend(names)
             # Tool turn: any tokens streamed this iteration were pre-tool
             # narration. Tell the client to discard them (interim=True) and show
             # which tools are running.
@@ -1334,7 +1331,6 @@ class AIClient:
             iteration=iteration,
             max_iterations=max_iterations,
             last_stop_reason=final_stop_reason,
-            live=live,
         )
         for text in _texts(final.content):
             yield AssistantToken(text=text)
@@ -1347,20 +1343,10 @@ class AIClient:
 
 
 def _log_loop_reply(resp: ProviderResponse, *, live: bool, iteration: int, tool_calls: int) -> None:
-    """The log line of one reply of the assistant's loop. A streamed reply's line has a
-    name of its own and no token counts."""
-    if live:
-        logger.info(
-            "ai_assistant_stream_iteration",
-            extra={
-                "iteration": iteration,
-                "stop_reason": resp.stop_reason,
-                "tool_call_count": tool_calls,
-            },
-        )
-        return
+    """The log line of one reply of the assistant's loop, the same facts for a streamed
+    reply under a name of its own (issue #2515)."""
     logger.info(
-        "ai_assistant_iteration",
+        "ai_assistant_stream_iteration" if live else "ai_assistant_iteration",
         extra={
             "iteration": iteration,
             "stop_reason": resp.stop_reason,
@@ -1371,18 +1357,21 @@ def _log_loop_reply(resp: ProviderResponse, *, live: bool, iteration: int, tool_
     )
 
 
-def _no_summary_answer(iteration: int, dispatched_tool_names: list[str]) -> str:
+def _no_summary_answer(iteration: int, dispatcher: "ToolDispatcher") -> str:
     """The answer of a turn whose last reply holds no text: AIError when no tool ran.
     A tool that already ran has real side effects, and the fallback answer (instead of
     an error) is what keeps the route from rolling back a turn whose writes landed
-    (issue #848)."""
-    if not dispatched_tool_names:
+    (issue #848). It is read from the calls' own records: one dispatcher serves one turn."""
+    if not dispatcher.call_log:
         raise AIError("AI returned no text content")
     logger.warning(
         "ai_assistant_no_text_after_tools",
-        extra={"iteration": iteration, "tool_names": dispatched_tool_names},
+        extra={"iteration": iteration, "tool_names": [c.name for c in dispatcher.call_log]},
     )
-    return NO_SUMMARY_FALLBACK_ANSWER
+    if not dispatcher.unknown_writes:
+        return NO_SUMMARY_FALLBACK_ANSWER
+    unknown = unknown_writes_text(dispatcher.unknown_writes)
+    return f"{NO_SUMMARY_UNKNOWN_WRITES_ANSWER}\n\n{unknown}"
 
 
 async def _dispatch_calls(

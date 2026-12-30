@@ -1123,6 +1123,11 @@ services:
     # is handed to PID 1, and without an init PID 1 is the service, which never reaps
     # it, so it would stay defunct for the container's life.
     init: true
+    # The service's own shutdown, in order: 10 s for the requests in flight (the
+    # Dockerfile's --timeout-graceful-shutdown), then at most 5 s for the assistant turns
+    # it cancelled to be recorded (AI-TURN-12), then at most 5 s for the capped children
+    # (AI-UPLOAD-29). tests/unit/test_ai_orchestrator_stop_grace.py holds the sum below this.
+    stop_grace_period: 30s
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
