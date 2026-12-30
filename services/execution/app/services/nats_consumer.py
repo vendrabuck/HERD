@@ -4476,8 +4476,8 @@ async def _record_vlan_removal(
     A row that owed a lost join's undo there becomes a pending join again
     (`settle_undone_join`, issue #1413); every other one is released. A row now on another
     allocation, moved there after the removal was planned, is left as it is, and so is one
-    another pass holds: a save, whose own hold had then ended (`holds`), is told when that
-    pass is joining the port (WIRE-L2-10)."""
+    another pass holds (WIRE-L2-10): `own_claim` is a retry's stamp on the row, and `holds` the
+    ledger that has a save's or a teardown's."""
     from app.services.l2_membership_service import release_l2_membership, settle_undone_join
 
     if holds is not None:
@@ -4492,7 +4492,7 @@ async def _record_vlan_removal(
         own_claim=own_claim,
     ):
         return
-    released = await release_l2_membership(
+    await release_l2_membership(
         db,
         res_uuid,
         switch_uuid,
@@ -4500,11 +4500,6 @@ async def _record_vlan_removal(
         expected_vlan_assignment_id=vlan_assignment_id,
         own_claim=own_claim,
     )
-    if released is None and holds is not None:
-        rows = await live_rows_of_port(db, res_uuid, switch_uuid, port, lock=False)
-        await another_pass_drives(
-            db, rows, toward="RELEASED", allocation_id=vlan_assignment_id, holds=holds
-        )
 
 
 async def _apply_one_vlan_action(

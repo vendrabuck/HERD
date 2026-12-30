@@ -9,6 +9,7 @@ answers, and what the fork asks for is so.
 """
 
 import asyncio
+import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ from app.services import nats_consumer
 from app.services.l2_membership_service import (
     JOIN_UNDO_PENDING_REMOVAL,
     LANDED_JOIN_PENDING_REMOVAL,
+    _park_moved_join,
     record_l2_failed,
     record_l2_membership_active,
     release_l2_membership,
@@ -231,7 +233,7 @@ async def test_the_end_of_the_reservation_takes_the_port_out_beside_a_join(stage
         await nats_consumer._teardown_from_ledgers(stage.a, stage._reader(), stage.factory())
         assert (RETRY, "remove_from_vlan", P1, stage.vlan) not in stage.driven
         join.let_it_go()
-        await save
+        assert await save == APPLIED  # the end is no other pass's drive to wait for
         await stage.end_claims()
         for _ in range(2):
             await stage.retry()
@@ -428,6 +430,21 @@ async def test_a_drive_the_other_way_is_found_beside_other_rows(stage):
     assert found.vlan_assignment_id == twin
 
 
+async def test_two_allocations_with_no_number_are_not_one_number(stage):
+    """A removal owed on an allocation that no longer exists is in the way of nothing."""
+    await stage.seed_row(
+        P1,
+        status="FAILED",
+        intended="RELEASED",
+        vlan_assignment_id=uuid.uuid4(),
+        claimed_until=_in(60),
+    )
+    async with Sessions() as s:
+        assert (
+            await another_pass_drives(s, await _rows(), toward="ACTIVE", allocation_id=NIL) is None
+        )
+
+
 async def test_asking_costs_nothing_when_no_other_pass_drives_the_port(stage):
     """No statement: the callers have the port's rows, and the numbers are read only when a row
     of another allocation is being driven the other way."""
@@ -522,6 +539,14 @@ async def test_a_removal_is_recorded_under_the_pass_s_own_hold(stage, writer):
             "an_undo_that_succeeded": JOIN,
         }[writer]
     )
+
+
+async def test_a_join_another_pass_has_started_is_not_parked(stage):
+    row = await stage.seed_row(P1, status="FAILED", claimed_until=_in(60))
+    async with Sessions() as s:
+        assert not await _park_moved_join(s, row, stage.n1)
+        await s.commit()
+    assert (await stage.facts(row))[:2] == JOIN
 
 
 async def test_a_claim_given_back_is_this_pass_s_alone(stage):

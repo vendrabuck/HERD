@@ -8,9 +8,11 @@ hold the very values it had. So the pass compares the row's revision.
 
 import uuid
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from app.database import Base
+from app.services import wiring_retry_service
 from app.services.wiring_claim import WiringRowClaims, settle_guard
 from app.services.wiring_settle import SETTLE_MODELS
 from sqlalchemy import update
@@ -18,6 +20,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from tests._older_fork_stage import BUILD, LAYERS, LayerStage
+from tests._one_pass_stage import RETRY
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -119,6 +122,50 @@ async def test_a_pin_with_no_routes_a_newer_save_wrote_is_not_released():
                 await stage.retry()
                 stage._reader = real
                 assert (await stage.read(pin.id)).status == ("FAILED" if written else "RELEASED")
+    finally:
+        async with test_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+
+
+@pytest.mark.parametrize("written", [True, False])
+@pytest.mark.parametrize("layer", ["l1", "l2"])
+async def test_a_removal_written_since_is_not_judged_superseded(layer, written):
+    """The rule of WIRE-LEDGER-16 is asked only of a row that is as the pass loaded it."""
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    stage = LayerStage(Sessions, layer)
+    model, judge, reattempt = {
+        "l1": (SETTLE_MODELS["l1"], "supersede_release_if_reclaimed", "_reattempt_rows"),
+        "l2": (SETTLE_MODELS["l2"], "supersede_l2_release_if_reclaimed", "_reattempt_l2_rows"),
+    }[layer]
+    where = {
+        "l1": {"port_a": "p1", "port_b": "p2"},
+        "l2": {"port": "p1", "vlan_assignment_id": uuid.uuid4()},
+    }[layer]
+    try:
+        async with Sessions() as s:
+            row = model(
+                reservation_id=uuid.UUID(stage.a),
+                switch_device_id=uuid.UUID(stage.s1),
+                status="FAILED",
+                intended="RELEASED",
+                attempts=1,
+                last_error="refused",
+                **where,
+            )
+            s.add(row)
+            await s.commit()
+        if written:
+            async with Sessions() as s:
+                await s.execute(update(model).values(last_error="refused"))
+                await s.commit()
+        asked = AsyncMock(return_value=False)
+        stage.answers = {(RETRY, "login"): "refused"}
+        with stage.switches(), patch.object(wiring_retry_service, judge, new=asked):
+            await getattr(wiring_retry_service, reattempt)(
+                [row], stage.factory(), ctx=stage._reader()
+            )
+        assert asked.await_count == (0 if written else 1)
     finally:
         async with test_engine.begin() as conn:
             await conn.run_sync(Base.metadata.drop_all)
