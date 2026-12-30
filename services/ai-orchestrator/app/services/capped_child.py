@@ -50,6 +50,8 @@ import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from app.services.uncancellable import uncancellable
+
 logger = logging.getLogger(__name__)
 
 # What the parent keeps of a child's stderr: the status line is short; an honest child
@@ -340,19 +342,6 @@ def _reap_after_cancelled_start(spawn: asyncio.Future) -> None:
     task.add_done_callback(_BACKGROUND.discard)
 
 
-async def _uncancellable(awaitable: asyncio.Future) -> None:
-    """Await `awaitable` to its end whatever cancellations arrive meanwhile, then
-    raise CancelledError if any did."""
-    cancelled = False
-    while not awaitable.done():
-        try:
-            await asyncio.shield(awaitable)
-        except asyncio.CancelledError:
-            cancelled = True
-    if cancelled:
-        raise asyncio.CancelledError
-
-
 async def run_capped_child(
     script: str,
     args: list[str],
@@ -449,7 +438,7 @@ async def run_capped_child(
         # Every path: deadline, cancellation, an error in this function, success. The
         # cleanup runs to its end even if the caller is cancelled again meanwhile, so
         # the child is reaped and every pipe task finished before this returns.
-        await _uncancellable(asyncio.ensure_future(cleanup()))
+        await uncancellable(asyncio.ensure_future(cleanup()))
 
 
 async def drain(timeout: float) -> None:

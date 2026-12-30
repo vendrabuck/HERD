@@ -9,6 +9,7 @@ from app.models.conversation import AssistantConversation, AssistantMessage, Mes
 from app.services import conversation_repo
 from app.services.llm_provider import TextBlock, ToolResultBlock, ToolUseBlock
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
@@ -372,3 +373,26 @@ async def test_expire_idle_custom_ttl_setting_moves_the_cutoff(monkeypatch):
     async with TestSessionLocal() as db:
         remaining = (await db.execute(select(AssistantConversation))).scalars().all()
     assert {r.id for r in remaining} == {new.id}
+
+
+async def test_only_a_locked_row_is_told_as_a_busy_conversation():
+    """AI-CONV-14: another refusal of the database is raised as it is."""
+
+    class Refused(Exception):
+        def __init__(self, sqlstate: str) -> None:
+            self.sqlstate = sqlstate
+
+    class Db:
+        def __init__(self, sqlstate: str) -> None:
+            self.error = DBAPIError("SELECT", {}, Refused(sqlstate))
+
+        async def execute(self, _statement):
+            raise self.error
+
+    key = {k: uuid.uuid4() for k in ("user_id", "reservation_id", "conversation_id")}
+    with pytest.raises(conversation_repo.ConversationBusyError):
+        await conversation_repo.get_or_404(Db("55P03"), **key)
+    broken = Db("57014")
+    with pytest.raises(DBAPIError) as raised:
+        await conversation_repo.get_or_404(broken, **key)
+    assert raised.value is broken.error

@@ -262,6 +262,29 @@ async def test_usage_recorded_and_quota_enforced(async_client, monkeypatch):
     assert second.status_code == 429
 
 
+async def test_a_draft_whose_tokens_cannot_be_booked_is_still_answered(async_client, monkeypatch):
+    """The booking that fails rolls the session back, which expires the draft's row, so
+    the answer is read from it first (AI-QUOTA-9)."""
+    from app.services import usage_repo
+
+    monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 1000)
+    _stub_ai()
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(usage_repo, "add_tokens", broken)
+    headers = _headers("admin")
+    with _patch_validator():
+        async with async_client as client:
+            drafted = await client.post("/recipes/draft", json=BODY, headers=headers)
+            assert drafted.status_code == 200, drafted.text
+            url = f"/recipes/draft/{drafted.json()['draft_id']}"
+            refined = await client.post(f"{url}/refine", json={"feedback": "x"}, headers=headers)
+            assert refined.status_code == 200, refined.text
+            assert (await client.get(url, headers=headers)).json() == refined.json()
+
+
 # --- status ---
 
 

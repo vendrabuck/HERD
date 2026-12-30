@@ -92,9 +92,10 @@ _ALLOCATION_LOCK_KEY = advisory_lock.advisory_key_from_string("herd-execution-vl
 class NoFreeVlanNumber(PermanentEventError):
     """Every number of the component is in use or held (WIRE-VLAN-3).
 
-    A PermanentEventError, so a reconcile's event is dead-lettered on its first
-    delivery. A retry pass records `row_reason` on the pending joins that needed the
-    number and goes on (WIRE-RETRY-8, issue #2190). The reason is fixed text, and it is
+    Every pass, a save's and a retry's, records `row_reason` on the joins that needed the
+    number and goes on (l2_join_numbers.record_refused_join), so none lets it out. It is a
+    PermanentEventError for a caller that would: a redelivery finds the same numbers in use.
+    The reason is fixed text, and it is
     retryable (outside nats_consumer.NON_RETRYABLE_REASON_PREFIXES): a number may be
     freed before a later tick.
     """
@@ -410,6 +411,24 @@ async def hold_active_allocation(db: AsyncSession, allocation_id: uuid.UUID) -> 
     return found.first() is not None
 
 
+async def widen_definition_scope(
+    db: AsyncSession, allocation_id: uuid.UUID, switch_ids: set[str]
+) -> None:
+    """Add switches to an ACTIVE allocation's definition scope (`switch_device_ids`). Under
+    the row's lock, so a scope another pass committed meanwhile is added to and not lost."""
+    row = (
+        await db.execute(
+            select(VlanAssignment)
+            .where(VlanAssignment.id == allocation_id, VlanAssignment.status == "ACTIVE")
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if row is not None:
+        row.switch_device_ids = sorted({str(s) for s in row.switch_device_ids or []} | switch_ids)
+    await db.commit()
+
+
 async def record_allocation_defined(
     db: AsyncSession, allocation_id: uuid.UUID, switch_id: str, *, created: bool
 ) -> bool:
@@ -652,10 +671,6 @@ async def find_or_assign_allocation(
                     break
             if vlan_id is None:
                 await db.rollback()
-                # Pool exhausted: the in-use set is fixed for this component, so a
-                # NATS redelivery would recompute the identical empty free set.
-                # Raise a permanent error so the consumer DLQs on first delivery
-                # instead of burning the full max_deliver backoff schedule.
                 raise NoFreeVlanNumber(
                     f"No free VLAN IDs in fabric {fabric_id} (all {VLAN_MAX - VLAN_MIN + 1} in use)"
                 )
