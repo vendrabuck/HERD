@@ -1135,7 +1135,8 @@ within one tick as a rule (RES-HOLD-13 has the bound, section 13 the limits).
   raised. One that lost its row, or one of its devices, to somebody else (a create or a
   scheduled activation to a cancel, RES-CREATE-16; an edit's added devices to a cancel, an
   auto-complete, or a later edit, RES-PATCH-10) writes nothing more: whoever ended the hold
-  owes the release, and that write is newer than every one of this path's (RES-HOLD-14). \
+  owes the release, and a write of this path that has a higher number than that one has read
+  that the hold is over (RES-HOLD-14). \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`reserve_devices`, `write_device_statuses`, `_lost_activation_race`, `_fail_create_after_its_flip`, `create_reservation`, `_hold_added_devices_after_edit`); `services/reservations/app/tasks/expiration.py` (`_activate_pending_reservation`) \
   Pinned by: `services/reservations/tests/test_device_status_batch_client.py` (`test_a_path_that_holds_nothing_leaves_its_devices_free`, `test_a_status_an_admin_sets_while_the_write_is_on_its_way_stands`, `test_a_lost_write_never_frees_a_device_another_booking_then_holds`, `test_a_failed_flip_leaves_zero_devices_reserved`, `test_a_scheduled_activation_whose_flip_fails_releases_every_device`, `test_a_failed_hold_on_a_row_still_active_releases_nothing`, `test_a_failed_release_is_logged_with_the_paths_action`); `services/reservations/tests/test_reservation_service_unit.py` (`test_create_reservation_flip_failure_releases_the_whole_batch`); `services/reservations/tests/test_expiration_hold_invariant.py` (`test_failed_flip_revert_still_releases_when_a_cancel_won_meanwhile`)
 - **RES-HOLD-12.** A release is owed from the moment its hold ends until it is settled
@@ -1232,7 +1233,9 @@ within one tick as a rule (RES-HOLD-13 has the bound, section 13 the limits).
     (restored from a backup, or made anew by a downgrade and an upgrade). Nothing in the
     number says which: other writes may have moved the counter past the old one by the time
     the answer comes. So no write that was left out counts as made. When the number is above
-    the counter, the counter moves up to it first, so the repeated write is above it.
+    the counter, the counter moves up to it first, so the repeated write is above it. So a
+    device meets an old number once, and with N releases owed that each meet one, and nothing
+    else owed, all are made by tick ceil(N / 20) + 1.
   - A 200 that does not name the write's number is from an inventory that does not judge it,
     as one of an earlier release is, or cannot be read. The statuses are written, but a write
     that is late can still land. A create, an activation, or an edit goes on; a release stays

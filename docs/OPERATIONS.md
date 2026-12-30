@@ -214,9 +214,9 @@ default 0, and `make migrate-reservations` revision 0029 adds the empty table
 Reservations numbers its writes of a device's status, and inventory changes nothing for one
 that comes after a newer one. Upgrade inventory before reservations, as `make up` does, and
 stop the old reservations process before the new one starts. Beside an inventory that is not
-upgraded yet nothing is refused, but reservations keeps every release owed, writes it again on
-every tick, and logs `device_status_write_unconfirmed` for each write; both end on the first
-tick after inventory is upgraded. If the line goes on, inventory is still the earlier release:
+upgraded yet nothing is refused, but reservations keeps every release owed, writes up to 20 of
+them again on a tick, and logs `device_status_write_unconfirmed` for each write; both end on
+the first tick after inventory is upgraded. If the line goes on, inventory is still the earlier release:
 upgrade it. When one of the two schemas is restored from an older backup than the other, the
 numbers need no care: a write that meets an older, higher number is made again above it
 (RES-HOLD-14). The statuses need a look. A device that a reservation in `PENDING_PROVISION` or
