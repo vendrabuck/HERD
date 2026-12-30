@@ -42,10 +42,10 @@ export const EMPTY_DRAFT: DraftDevicePlanRequest = { template_id: "", topology_t
 
 /**
  * Beside each box whose text the model reads: the mask of AI-PLAN-5 is a heuristic, and what
- * the model repeats in a value or in its own words is stored with the plan (AI-PLAN-16).
+ * the model repeats in a value stays with a confirmed plan (AI-PLAN-16).
  */
 export const NO_SECRETS_TEXT =
-  "Do not paste passwords, keys, or other secrets: this text goes to the AI model, HERD cannot recognize every secret to hide it, and what the model repeats is stored with the plan, which every administrator can read once it is confirmed.";
+  "Do not paste passwords, keys, or other secrets: this text goes to the AI model, HERD cannot recognize every secret to hide it, and each value taken from it is stored with the plan, which every administrator can read once it is confirmed.";
 
 /** Characters as the service counts them, not UTF-16 units. */
 export const textLength = (text: string) => Array.from(text).length;
@@ -103,6 +103,7 @@ const SUMMARY_FIELDS: Record<string, FieldCheck> = {
   person: isString,
   template_name: isString,
   topology_type: isString,
+  from_plan_id: isStringOrNull,
   devices: isNumber,
   refused: isNumber,
   outcomes: isRecordOf(isNumber),
@@ -116,7 +117,6 @@ export function isDevicePlan(answer: unknown): boolean {
   return hasFields(answer, {
     ...SUMMARY_FIELDS,
     fingerprint: isString,
-    from_plan_id: isStringOrNull,
     fields: (fields) => isListOf(fields, isField),
     rows: (rows) => isListOf(rows, isRow),
     explanation: isString,

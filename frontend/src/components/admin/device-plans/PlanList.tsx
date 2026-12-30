@@ -20,6 +20,9 @@ export function PlanList() {
   const [skip, setSkip] = useState(0);
   const query = useDevicePlans(skip, PAGE_SIZE);
   const state = loadState(useHeldFailure(query, isDevicePlanPage), noItems, isDevicePlanPage);
+  const items = state === "loaded" ? (query.data?.items ?? []) : [];
+  // An open plan that a newer one came from looks like it and can still be confirmed.
+  const replaced = new Set(items.map((plan) => plan.from_plan_id));
   return (
     <Card>
       <CardHeader title="Plans" />
@@ -29,7 +32,7 @@ export function PlanList() {
       <ReadFailure what="the plans" query={query} isValid={isDevicePlanPage} className="m-4" />
       {state === "loading" && <EmptyState>Loading plans...</EmptyState>}
       {state === "empty" && <EmptyState>No plans yet</EmptyState>}
-      {state === "loaded" && query.data && (
+      {state === "loaded" && (
         <div className="overflow-x-auto mt-3">
           <table className="w-full min-w-[800px] text-sm text-left">
             <thead className="bg-gray-50 text-gray-600 uppercase text-xs">
@@ -43,8 +46,8 @@ export function PlanList() {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {query.data.items.map((plan) => (
-                <PlanListRow key={plan.id} plan={plan} />
+              {items.map((plan) => (
+                <PlanListRow key={plan.id} plan={plan} isReplaced={replaced.has(plan.id)} />
               ))}
             </tbody>
           </table>
@@ -57,7 +60,7 @@ export function PlanList() {
   );
 }
 
-function PlanListRow({ plan }: { plan: DevicePlanSummary }) {
+function PlanListRow({ plan, isReplaced }: { plan: DevicePlanSummary; isReplaced: boolean }) {
   return (
     <tr className="hover:bg-gray-50">
       <td className={`px-4 py-3 ${BREAK_ANYWHERE_CLASS}`}>
@@ -73,6 +76,9 @@ function PlanListRow({ plan }: { plan: DevicePlanSummary }) {
       </td>
       <td className="px-4 py-3">
         <StatusBadge status={`PLAN_${plan.state}`} label={STATE_LABELS[plan.state]} />
+        {plan.state === "open" && isReplaced && (
+          <span className="block mt-1 text-xs text-gray-600">replaced by a later plan</span>
+        )}
       </td>
       <td className="px-4 py-3 text-gray-600">
         {outcomeSummary(plan) || (plan.refused > 0 ? `${plan.refused} left out` : "")}

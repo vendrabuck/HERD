@@ -32,8 +32,7 @@ export function PlanRows({ plan, changes }: { plan: DevicePlan; changes: PlanCha
       {plan.state === "open" && (
         <p className="px-4 py-3 border-b border-gray-200 text-sm text-gray-700">
           Compare every row with your list: a value given to the wrong device carries no mark. &quot;
-          {MARK_LABELS.not_in_text}&quot; marks what the assistant did not take word for word; a refined plan keeps the
-          marks of the plan before it.
+          {MARK_LABELS.not_in_text}&quot; marks what does not stand word for word in what you wrote.
         </p>
       )}
       {(shared.length > 0 || passwords.length > 0) && (

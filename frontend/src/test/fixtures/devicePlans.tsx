@@ -74,8 +74,8 @@ export const done = (over: Partial<DevicePlan> = {}) =>
   plan({ rows: [row(1, { result: "created" }), row(2, { result: "created" })], ...over });
 
 const summaryOf = (whole: DevicePlan): DevicePlanSummary => {
-  const { fingerprint, from_plan_id, fields, rows, explanation, masked_lines, problem, ...summary } = whole;
-  void [fingerprint, from_plan_id, fields, rows, explanation, masked_lines, problem];
+  const { fingerprint, fields, rows, explanation, masked_lines, problem, ...summary } = whole;
+  void [fingerprint, fields, rows, explanation, masked_lines, problem];
   return summary;
 };
 

@@ -330,6 +330,15 @@ describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
     );
   });
 
+  it("the list tells an open plan from the one that replaced it, and calls no confirmed one replaced", async () => {
+    const third = "dddddddd-4444-4444-8444-444444444444";
+    fakeService(done(), plan({ id: PLAN_B, from_plan_id: PLAN_A }), plan({ id: third, from_plan_id: PLAN_B }));
+    renderCreateWithAI();
+    const listed = (await screen.findAllByRole("link", { name: /2 devices from/ })).map((link) => link.closest("tr"));
+    const states = listed.map((line) => within(line as HTMLElement).getAllByRole("cell")[2].textContent);
+    expect(states).toEqual(["Not confirmed", "Not confirmedreplaced by a later plan", "Done"]);
+  });
+
   it("a plan of the rest names no created device as gone", async () => {
     const before = plan({ rows: [row(1, { result: "created" }), row(2, { result: "refused", reason: "x" }), row(3, { result: "not_known", reason: "y" })] });
     fakeService(before, plan({ id: PLAN_B, from_plan_id: PLAN_A, rows: [row(1, { name: "leaf-02", values: { ip: "10.0.0.2", login: "admin" } })] }));
