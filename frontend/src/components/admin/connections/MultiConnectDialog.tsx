@@ -11,23 +11,9 @@ import { useAnnouncement } from "@/components/topology-editor/wiring/useAnnounce
 import { PortPicker } from "@/components/topology-editor/wiring/PortPicker";
 import { usePortPicker } from "@/components/topology-editor/wiring/usePortPicker";
 import { CablesUnreadNotice } from "./CablesUnreadNotice";
-import { useCablesReadAgain } from "./useCablesReadAgain";
 import { DeviceSearchPicker, type PickedDevice } from "./DeviceSearchPicker";
-import {
-  applyBulkResult,
-  buildBulkItems,
-  cablesPerPair,
-  lateRefusalText,
-  markStored,
-  pairKey,
-  storedText,
-  type StagedLine,
-} from "./bulkStaging";
-import { createAnswerLostText } from "@/lib/connectionSharing";
-import { REFUSES_WITH_4XX_OR_503, toastWriteFailure } from "@/lib/removalOutcome";
-import { errorDetail } from "@/lib/errors";
-import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
-import { useOneSend } from "@/hooks/useOneSend";
+import { cablesPerPair, pairKey, type StagedLine } from "./bulkStaging";
+import { useBatchCreate } from "./useBatchCreate";
 import { genId } from "@/lib/id";
 import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import type {
@@ -104,10 +90,6 @@ export function MultiConnectDialog({
     if (!deviceA || !deviceB) return NO_CABLES;
     return cablesPerPair(source.connections, deviceA.id, deviceB.id);
   }, [source.connections, deviceA, deviceB]);
-  const oneSend = useOneSend();
-  const check = useCablesReadAgain(onReadAgain);
-  const { readAgain, forget } = check;
-  const [lostCount, setLostCount] = useState(0);
 
   const buildLine = useCallback(
     (src: Port, tgt: Port): StagedLine => ({
@@ -125,52 +107,20 @@ export function MultiConnectDialog({
   );
 
   const picker = usePortPicker({ availability, link: "cable", busy: submitting, newLine: buildLine });
-  const { lines, setLines, selectLine, setReviewOpen, canConfirm } = picker;
+  const { lines, setLines, selectLine, canConfirm } = picker;
   const { say, disarm, onFilterChange } = picker;
   const duplicateCount = useMemo(() => lines.filter((l) => l.duplicate).length, [lines]);
 
-  // The batch may be stored: its lines wait until the connections were read again.
-  const readWhatWasStored = (a: PickedDevice, b: PickedDevice, sent: StagedLine[]) => {
-    const before = existing;
-    setLostCount(sent.length);
-    void readAgain(a.id, (cables) => {
-      const now = cablesPerPair(cables, a.id, b.id);
-      setLines((staged) => markStored(staged, before, now));
-      saySummary(storedText(markStored(sent, before, now)));
-      setReviewOpen(true);
-    });
-  };
-
-  const sendBatch = async (a: PickedDevice, b: PickedDevice, isShown: () => boolean) => {
-    try {
-      const result = await onSubmit(buildBulkItems(lines, a.id, b.id, connectionType, notes));
-      const outcome = applyBulkResult(lines, result);
-      if (outcome.remaining.length === 0) {
-        onSuccess(result.created);
-        if (!isShown()) return;
-        setLines([]);
-        onCancel();
-      } else if (isShown()) {
-        // The created rows drop out of staging (sending them again would duplicate real
-        // cabling, which the backend permits), and the rejected ones stay with their
-        // reason, so a retry sends only failures.
-        setLines(outcome.remaining);
-        saySummary(outcome.summary);
-        selectLine(null);
-        setReviewOpen(true);
-      } else {
-        toastErrorUntilDismissed(lateRefusalText(outcome, lines.length), {
-          className: BREAK_ANYWHERE_CLASS,
-        });
-      }
-    } catch (err: unknown) {
-      const lost = REFUSES_WITH_4XX_OR_503(err);
-      if (lost || !isShown()) {
-        toastWriteFailure(err, createAnswerLostText(lines.length), "Failed to create connections");
-      } else say(errorDetail(err, "Failed to create connections"));
-      if (lost && isShown()) readWhatWasStored(a, b, lines);
-    }
-  };
+  const { send, check, lostCount } = useBatchCreate({
+    picker,
+    saySummary,
+    setSubmitting,
+    onSubmit,
+    onReadAgain,
+    onSuccess,
+    onClose: onCancel,
+  });
+  const { forget } = check;
 
   const handleConfirm = () => {
     if (!deviceA || !deviceB || !canConfirm) return;
@@ -178,13 +128,7 @@ export function MultiConnectDialog({
       say(`Batches are capped at ${BULK_CONNECTION_LIMIT} connections; remove some lines`);
       return;
     }
-    void oneSend(async (isShown) => {
-      setSubmitting(true);
-      say(null);
-      saySummary(null);
-      await sendBatch(deviceA, deviceB, isShown);
-      setSubmitting(false);
-    });
+    send({ deviceAId: deviceA.id, deviceBId: deviceB.id, lines, before: existing, connectionType, notes });
   };
 
   const handleDeviceChange = useCallback(
