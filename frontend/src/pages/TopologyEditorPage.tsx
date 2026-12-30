@@ -135,6 +135,8 @@ import { FloatingPanel } from "@/components/ui/FloatingPanel";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { CreateReservationModal } from "@/components/reservations/CreateReservationModal";
 import { WiringDialog, type SessionConnection } from "@/components/topology-editor/WiringDialog";
+import { EMPTY_ID_SET } from "@/components/topology-editor/wiring/portAvailability";
+import { wiredPortsOf } from "@/components/topology-editor/wiring/portRule";
 import {
   ElementAttachDialog,
   type ElementAttachSelection,
@@ -893,20 +895,11 @@ function TopologyEditorInner() {
   // counterpart; scoping this to only edges between the exact pending pair
   // (the original implementation) missed that case entirely.
   const existingWiredPortIds = useMemo(() => {
-    const sourcePortIds = new Set<string>();
-    const targetPortIds = new Set<string>();
-    if (!pendingConnection) return { sourcePortIds, targetPortIds };
-    const { source: pendingSourceNode, target: pendingTargetNode } = pendingConnection.connection;
-    for (const e of edges) {
-      if (isAnnotationEdge(e.data)) continue;
-      const srcPortId = e.data?.source_port_id;
-      const tgtPortId = e.data?.target_port_id;
-      if (e.source === pendingSourceNode && srcPortId) sourcePortIds.add(srcPortId);
-      if (e.target === pendingSourceNode && tgtPortId) sourcePortIds.add(tgtPortId);
-      if (e.source === pendingTargetNode && srcPortId) targetPortIds.add(srcPortId);
-      if (e.target === pendingTargetNode && tgtPortId) targetPortIds.add(tgtPortId);
-    }
-    return { sourcePortIds, targetPortIds };
+    const pair = pendingConnection?.connection;
+    return {
+      sourcePortIds: pair?.source ? wiredPortsOf(pair.source, edges) : EMPTY_ID_SET,
+      targetPortIds: pair?.target ? wiredPortsOf(pair.target, edges) : EMPTY_ID_SET,
+    };
   }, [edges, pendingConnection]);
 
   // Same cross-session duplicate-prevention rule for ElementAttachDialog (ADR
@@ -915,19 +908,10 @@ function TopologyEditorInner() {
   // unavailable. Only the pending device's own node id is relevant here;
   // there is no counterpart-device side to also track.
   const existingWiredElementDevicePortIds = useMemo(() => {
-    const portIds = new Set<string>();
-    if (!pendingElementAttach) return portIds;
-    const pendingDeviceNode = pendingElementAttach.connection.source === pendingElementAttach.elementNodeId
-      ? pendingElementAttach.connection.target
-      : pendingElementAttach.connection.source;
-    for (const e of edges) {
-      if (isAnnotationEdge(e.data)) continue;
-      const srcPortId = e.data?.source_port_id;
-      const tgtPortId = e.data?.target_port_id;
-      if (e.source === pendingDeviceNode && srcPortId) portIds.add(srcPortId);
-      if (e.target === pendingDeviceNode && tgtPortId) portIds.add(tgtPortId);
-    }
-    return portIds;
+    if (!pendingElementAttach) return EMPTY_ID_SET;
+    const { connection, elementNodeId } = pendingElementAttach;
+    const deviceNodeId = connection.source === elementNodeId ? connection.target : connection.source;
+    return deviceNodeId ? wiredPortsOf(deviceNodeId, edges) : EMPTY_ID_SET;
   }, [edges, pendingElementAttach]);
 
   const [pendingProposal, setPendingProposal] = useState<AIGenerateResponse | null>(null);

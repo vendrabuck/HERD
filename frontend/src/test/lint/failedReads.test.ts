@@ -48,10 +48,8 @@ const ALLOWED: Record<string, string> = {
     "handed to the reservation dialog, whose useDeviceNames asks for each name the map lacks and says when it cannot be had",
   "/src/components/admin/connections/SharingDialog.tsx: reservationQueries":
     "a reservation that could not be read is named by its short id, by decision (TOPO-SHARE-15)",
-  "/src/components/admin/connections/MultiConnectDialog.tsx: useDeviceConnections(deviceA?.id)":
-    "the read usePortAvailability makes too, whose failure closes the dialog's columns and Confirm (connectionsUnknown)",
 };
-const ALLOWED_AT_MOST = 9;
+const ALLOWED_AT_MOST = 8;
 const SHOW_IT =
   "a read's failure is dropped: show it with ReadFailure, or loadState with LoadError and LoadErrorNotice (CONVENTIONS, Load failures), or add an entry to ALLOWED with its reason";
 const ONLY_FEWER = "ALLOWED may only shrink: lower ALLOWED_AT_MOST with an entry taken out, and raise it only if a review agrees to the new entry";

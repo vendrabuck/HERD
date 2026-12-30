@@ -356,6 +356,7 @@ describe("TopologyEditorPage handleElementAttachConfirm/Cancel", () => {
 
     const wired = elementAttachProps.current?.existingWiredPortIds as ReadonlySet<string>;
     expect(wired.has("p-already-wired")).toBe(true);
+    expect(wired.has("eth0")).toBe(true);
   });
 });
 
