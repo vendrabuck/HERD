@@ -19,7 +19,10 @@ so the consumer NAKs and retries (the posture of the intended-wires fetch); noth
 is allocated against a guessed fabric.
 
 Limit by decision: the check runs when an allocation is made. A cable added later
-that joins two components already holding the same number is not re-checked.
+that joins two components already holding the same number is not re-checked. Whether an
+allocation still reaches a switch is asked before each join, a save's
+(find_or_assign_allocation) and a retry's (wiring_retry_service), and of a port that is
+joined, or on its way, never again.
 
 The release-side supersession guard (find_superseding_allocation, issue #1065) uses
 the same reachability rule: a freed number's delete_vlan is skipped when another live
@@ -288,7 +291,9 @@ def named_by_an_unreleased_membership():
 
     A pending join whose port leaves the fork, whose reservation ends, or whose port joins on
     another allocation becomes a row owing a removal first (WIRE-STALE-2, WIRE-TEARDOWN-6,
-    WIRE-LEDGER-3). No writer moves a FAILED row off an ACTIVE allocation.
+    WIRE-LEDGER-3). A FAILED row leaves an ACTIVE allocation in one way, a retry's join that
+    the allocation no longer reaches (`l2_join_numbers.move_pending_join`), which puts a row
+    owing the removal in its place in the same commit.
 
     The retry tick drives no row at the attempts cap (but for a started join whose claim has
     ended) or with a pinned reason, so such a row keeps its allocation until something else
