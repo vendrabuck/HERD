@@ -51,6 +51,11 @@ export interface AIStatusResponse {
   // Conditional-UI signal for the recipe drafting panel (issue #28); the
   // panel is usable only when this AND enabled are both true.
   recipe_authoring?: boolean;
+  // The administrators' assistant is on (ADR 0020, issue #2592): the setting as it is.
+  // Drafting a plan of devices also needs enabled; reading and confirming one do not.
+  // Optional so responses from before the field existed still type-check; a missing value
+  // is off.
+  admin_assistant?: boolean;
   // True when settings look configured but provider construction still
   // failed (issue #606), e.g. a bad ai_ca_cert path or an SDK/http-client
   // mismatch. enabled is already false in this case, so existing enabled

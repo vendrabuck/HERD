@@ -132,6 +132,7 @@ def test_a_long_explanation_is_cut_and_a_value_of_the_wrong_kind_is_kept():
         ("at 10.0.0.1.", "10.0.0.1", True),
         ("leaf-01 10.0.0.1", "10.0.0", False),
         ("leaf-01 10.0.22.1", 22, False),
+        ("leaf-01 10.0.22.1", "22.1", False),
         ("port 22, please", 22, True),
         ("port 22, please", 22.0, True),
         ("port 22.5", 22.5, True),

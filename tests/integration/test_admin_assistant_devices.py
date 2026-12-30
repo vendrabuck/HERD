@@ -7,8 +7,11 @@ from the scripted `draft_devices` answer, so every value is known. The tests mar
 gate runs them. On a stack whose setting is off, only the refusal is tested.
 """
 
+import asyncio
+import contextlib
 import uuid
 
+import httpx
 import pytest
 
 from ._ai_helpers import (
@@ -229,6 +232,27 @@ async def test_fifty_devices_are_planned_and_written_and_fifty_one_are_refused(
     plan = await _drafted(admin_client, template, "\n".join(lines[:50]))
     assert (plan["devices"], plan["refused"]) == (50, 0)
     assert (await _confirmed(admin_client, plan))["outcomes"] == {"created": 50}
+
+
+@needs_mock
+async def test_a_browser_that_leaves_during_the_confirm_finds_the_whole_result_later(
+    admin_client, template, names
+):
+    """The confirm goes on without its caller: the record is finished all the same."""
+    lines = [f"{names[0]}-{n:02} 192.0.2.{n}" for n in range(1, 51)]
+    plan = await _drafted(admin_client, template, "\n".join(lines))
+    body = {"fingerprint": plan["fingerprint"], "passwords": {"password": TYPED}}
+    path = f"{PLANS}/{plan['id']}"
+    with contextlib.suppress(httpx.TimeoutException):
+        # Long enough to be sent, too short for fifty devices to be written.
+        await admin_client.post(f"{path}/confirm", json=body, timeout=httpx.Timeout(5, read=0.05))
+    for _ in range(100):
+        read = (await admin_client.get(path)).json()
+        if read["state"] == "done":
+            break
+        await asyncio.sleep(0.2)
+    # Were the confirm lost with its caller, the plan would still be open or confirmed.
+    assert (read["state"], read["outcomes"]) == ("done", {"created": 50})
 
 
 # --- A real model's own choices: opt-in, `make test-integration-ai` ---------------------

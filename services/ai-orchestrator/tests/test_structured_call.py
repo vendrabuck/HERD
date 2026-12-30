@@ -1,9 +1,9 @@
 """Issue #1950, unit: how the five structured calls ask for their tool (AI-PROV-21).
 
 propose_topology, suggest_template_identity, draft_recipe, draft_devices, and
-classify_purpose each offer one tool and read its call. AIClient._structured_call is the one place that
-decides how they ask: a forced choice of that tool first, exactly the request every
-endpoint that accepts one got before; when the endpoint refuses it as a bad request
+classify_purpose each offer one tool and read its call. AIClient._structured_call is the
+one place that decides how they ask: a forced choice of that tool first, exactly the request
+every endpoint that accepts one got before; when the endpoint refuses it as a bad request
 (the SDKs' 400 and 422 classes, PROVIDER_REFUSED_ERRORS), the same tool under a choice
 of auto with an instruction appended to the user message, and one retry with a reminder
 when that reply holds no call of the tool. Each method then reads the last reply

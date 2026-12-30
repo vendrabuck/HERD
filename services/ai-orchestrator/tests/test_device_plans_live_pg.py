@@ -31,7 +31,7 @@ from app.services.device_plan_results import (
     NOT_LOOKED_UP_TEXT,
 )
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
-from sqlalchemy import update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._plan_world import ADMIN, OTHER_ADMIN, TYPED, device, headers, make_world, outcomes
@@ -142,7 +142,12 @@ async def test_no_connection_is_held_while_the_model_or_inventory_is_waited_for(
     world, monkeypatch, quota
 ):
     monkeypatch.setattr(settings, "ai_daily_token_quota", quota)
-    held: dict[str, set[int]] = {"model": set(), "check": set(), "write": set(), "search": set()}
+    held: dict[str, set[int]] = {
+        what: set() for what in ("template", "model", "check", "write", "search")
+    }
+
+    async def before():
+        held["template"].add(world.held())
 
     async def during():
         held["model"].add(world.held())
@@ -150,22 +155,29 @@ async def test_no_connection_is_held_while_the_model_or_inventory_is_waited_for(
     def seen(what, answer=None):
         def look(_sent, honest):
             held[what].add(world.held())
+            world.inventory.devices.clear()
             return answer or honest
 
         return look
 
+    world.inventory.before_template = before
     world.model.during = during
     world.inventory.on_rehearsal = seen("check")
     world.inventory.on_import = seen("write", httpx.ReadTimeout("slow"))
     world.inventory.on_search = seen("search")
+    # The third row is refused by the rehearsal, so there is a rest to plan again.
+    world.model.answer["devices"].append(device("leaf-03"))
     plan = await world.plan()
     refined = await world.client.post(
         f"/admin/plans/{plan['id']}/refine", json={"remark": "x"}, headers=headers()
     )
     assert refined.status_code == 201
-    world.inventory.devices.clear()
-    assert (await world.confirm(plan)).status_code == 200
-    assert held == {"model": {0}, "check": {0}, "write": {0}, "search": {0}}
+    assert (await world.confirm(plan)).json()["outcomes"] == {"not_known": 2, "not_tried": 1}
+    held["search"].clear()
+    assert (await world.get(plan)).json()["outcomes"] == {"not_known": 2, "not_tried": 1}
+    again = await world.client.post(f"/admin/plans/{plan['id']}/again", headers=headers())
+    assert again.status_code == 201
+    assert held == {what: {0} for what in held}
 
 
 async def test_many_drafts_at_once_leave_the_pool_to_others(world, monkeypatch):
@@ -283,6 +295,30 @@ async def test_inventorys_reason_for_an_unknown_row_outlives_a_reader_that_knows
     world.inventory.on_search = None
     read = (await world.get(plan)).json()
     assert outcomes(read) == [CREATED, ("refused", DATABASE_UNAVAILABLE_REASON)]
+
+
+async def test_two_writers_of_one_plans_results_take_turns(world):
+    """The second waits for the first on the row, and then adds to what the first wrote."""
+    plan = await world.plan()
+    key = uuid.UUID(plan["id"])
+    created = store.RowResult(store.RowOutcome.CREATED)
+    lost = store.RowResult(store.RowOutcome.NOT_KNOWN, LOST_ANSWER_TEXT)
+    refused = store.RowResult(store.RowOutcome.REFUSED, "taken")
+    async with world.factory() as first, world.factory() as second, world.factory() as other:
+        holds = select(DevicePlan).where(DevicePlan.id == key).with_for_update()
+        held = (await first.execute(holds)).scalar_one()
+        held.results = {"1": created.stored(), "2": lost.stored()}
+        await first.flush()
+        writing = asyncio.create_task(store.store_results(second, key, {1: lost, 2: refused}))
+        waiting = text(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+            "AND query LIKE '%device_plans%' AND datname = current_database()"
+        )
+        async with asyncio.timeout(10):
+            while not await other.scalar(waiting):
+                await asyncio.sleep(0.01)
+        await first.commit()
+        assert store.results_now(await writing) == {1: created, 2: refused}
 
 
 async def test_the_list_is_newest_first_and_pages(world):
