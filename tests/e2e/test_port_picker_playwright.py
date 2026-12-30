@@ -30,8 +30,9 @@ MARK_AND_TELL = "el => !el.dataset.seen && !!(el.dataset.seen = 'yes')"
 @pytest.fixture
 def lab(pw_page):
     """Two devices with ``PORTS`` ports each, the first one also with a port named
-    ``LONG_NAME``, and a topology that holds both. Everything is removed afterwards, in
-    reverse order: the topology, the devices, the templates, the driver."""
+    ``LONG_NAME``, and a topology that holds both. ``create`` makes one thing more for a
+    test. Everything is removed afterwards, in reverse order: what the test made, the
+    topology, the devices, the templates, the driver."""
     pw_login(pw_page)
     suffix = uuid.uuid4().hex[:10]
     created: list[tuple[str, str]] = []
@@ -124,7 +125,7 @@ def lab(pw_page):
             f"/cabling/topologies/{topology['id']}",
             json={"canvas_data": {"nodes": nodes, "edges": []}},
         )
-        yield {"a": devices[0], "b": devices[1], "topology": topology}
+        yield {"a": devices[0], "b": devices[1], "topology": topology, "create": create}
     finally:
         for kind, path in reversed(created):
             resp = pw_api(pw_page, "DELETE", path, allow_errors=True)
@@ -155,8 +156,8 @@ def _ready(page):
     """The open dialog, once both columns hold ports that can be picked."""
     dialog = page.locator("dialog[open]")
     for side in ("source", "target"):
-        row = _column(dialog, side).locator("[data-port-id]").first
-        expect(row).to_have_attribute("aria-disabled", "false")
+        free = _column(dialog, side).locator('[data-port-id][aria-disabled="false"]')
+        expect(free.first).to_be_visible()
     return dialog
 
 
@@ -302,3 +303,56 @@ def test_the_quick_connect_offers_a_port_on_one_side_only(pw_page, lab):
     target.select_option(other)
     dialog.get_by_role("button", name="Connect", exact=True).click()
     expect(page.locator("dialog[open]")).to_have_count(0)
+
+
+def test_a_line_from_a_csv_import_uses_its_ports(pw_page, lab):
+    page, a, b, topology = pw_page, lab["a"]["name"], lab["b"]["name"], lab["topology"]
+    # The import takes only a line whose two ports a cable joins.
+    ports = {
+        "device_a_id": lab["a"]["id"],
+        "port_a": "a-1",
+        "device_b_id": lab["b"]["id"],
+        "port_b": "b-1",
+    }
+    lab["create"]("cable", "/cabling/connections", "/cabling/connections", json=ports)
+    text = (
+        "topology_name,source_device,source_port,target_device,target_port,layer,topology_id\n"
+        f"{topology['name']},{a},a-1,{b},b-1,L1,{topology['id']}\n"
+    )
+    report = pw_api(
+        page,
+        "POST",
+        "/cabling/topologies/import?format=csv&dry_run=false",
+        files={"file": ("line.csv", text, "text/csv")},
+    )
+    assert report.json()["updated"] == 1, report.text
+    path = f"/cabling/topologies/{topology['id']}"
+    imported = pw_api(page, "GET", path).json()
+    canvas = imported["canvas_data"]
+    assert "source_port_id" not in canvas["edges"][0]["data"]
+    # An import puts every device at one place; the line stays as it was imported.
+    for node in canvas["nodes"]:
+        node["position"] = {"x": 100 if node["id"] == f"node-{a}" else 500, "y": 150}
+    body = {"canvas_data": canvas, "expected_revision": imported["revision"]}
+    pw_api(page, "PUT", path, json=body)
+
+    ends = {"source": (f"node-{a}", "right"), "target": (f"node-{b}", "left")}
+    dialog = _open_wiring(page, lab, **ends)
+    for side, used, free in (("source", "a-1", "a-10"), ("target", "b-1", "b-10")):
+        _filter(dialog, side, used)
+        expect(_row(dialog, side, free)).to_have_attribute("aria-disabled", "false")
+        expect(_row(dialog, side, used)).to_have_attribute("aria-disabled", "true")
+        _row(dialog, side, used).click(force=True)
+        expect(dialog.get_by_role("alert")).to_have_text(
+            f"{used} is already connected on the canvas"
+        )
+    dialog.get_by_role("button", name="Cancel").click()
+
+    page.get_by_role("button", name="Quick connect").click()
+    pointer_drag(page, _handle(page, *ends["source"]), _handle(page, *ends["target"]))
+    for side, used in (("Source", "a-1"), ("Target", "b-1")):
+        options = page.locator("dialog[open]").get_by_label(f"{side} port").locator("option")
+        in_use = options.filter(has_text="(already connected)")
+        expect(in_use).to_have_count(1)
+        expect(in_use).to_contain_text(used)
+        expect(in_use).to_be_disabled()

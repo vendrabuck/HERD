@@ -22,7 +22,7 @@ import { usePortPress, type DropRow, type PortSelection } from "./usePortPress";
 export interface PortPickerOptions<Line extends PickedLine> {
   availability: PortAvailabilityResult;
   link: LinkKind;
-  /** The ids of each side's ports that a line on the canvas uses. */
+  /** What the lines on the canvas use of each side's ports (`wiredPortsOf`). */
   canvasWired?: Record<Side, ReadonlySet<string>>;
   /** While true, the lines are out for an answer: none is added, and none may be removed. */
   busy?: boolean;

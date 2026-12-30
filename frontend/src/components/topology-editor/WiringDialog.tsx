@@ -40,10 +40,9 @@ export interface WiringDialogProps {
   targetDeviceName: string;
   targetTopologyType: TopologyType;
   defaultLayer: EdgeLayerType;
-  // Ports already wired to the counterpart device by an EXISTING canvas
-  // edge (issue #517 review item 8): render WIRED/unavailable exactly like
-  // a port used earlier in this session, so the same port pair cannot be
-  // drawn twice across dialog sessions or after a reload.
+  // What the lines already on the canvas use of each device's ports, by id and by
+  // name (`wiredPortsOf`, issue #517 review item 8): such a port is unavailable, so it
+  // takes no second line across dialog sessions or after a reload.
   existingWiredSourcePortIds?: ReadonlySet<string>;
   existingWiredTargetPortIds?: ReadonlySet<string>;
   onConfirm: (connections: SessionConnection[]) => void;

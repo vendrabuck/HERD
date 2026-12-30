@@ -7,6 +7,7 @@ import {
   portRefusal,
   portVisuals,
   takenPorts,
+  wiredPortsOf,
   type LinkKind,
   type PortStatus,
 } from "@/components/topology-editor/wiring/portRule";
@@ -90,6 +91,30 @@ describe("which ports take a line", () => {
     expect(taken.get(portKey("d1", "eth1"))).toBe("L3");
     expect(taken.get(portKey("d2", "x"))).toBe("L3");
     expect(taken.has(portKey("d2", "eth1"))).toBe(false);
+  });
+});
+
+describe("the ports a canvas node's lines use", () => {
+  const edge = (source: string, target: string, data?: Record<string, unknown>) => ({ source, target, data });
+  const both = { source_port_id: "s1", source_port_name: "eth1", target_port_id: "t1", target_port_name: "xe1" };
+
+  it.each([
+    ["a line from the node", [edge("n", "m", both)], ["s1", "eth1"]],
+    ["a line to the node", [edge("m", "n", both)], ["t1", "xe1"]],
+    ["a line from the node to itself", [edge("n", "n", both)], ["s1", "eth1", "t1", "xe1"]],
+    ["a line that holds names alone", [edge("n", "m", { source_port_name: "eth1", target_port_name: "xe1" })], ["eth1"]],
+    ["a line between two others", [edge("m", "k", both)], []],
+    ["a proposed line", [edge("n", "m", { ...both, isProposal: true })], []],
+    ["a line that names no port", [edge("n", "m", { source_port_name: "", source_port_id: null }), edge("n", "m")], []],
+    ["a stored name that is no text", [edge("n", "m", { source_port_name: { x: 1 } })], []],
+  ])("%s", (_what, lines, ports) => {
+    expect([...wiredPortsOf("n", lines as Parameters<typeof wiredPortsOf>[1])]).toEqual(ports);
+  });
+
+  it("a port is in use by its id after a rename, and by its name with no id", () => {
+    const side = sideOf(["renamed", "eth2", "eth3"]);
+    const visuals = portVisuals(side, "line", new Map(), new Set(["renamed#0", "eth1", "eth2"]));
+    expect(Array.from(visuals.values(), (v) => v.status)).toEqual(["canvas-wired", "canvas-wired", "free"]);
   });
 });
 

@@ -112,7 +112,11 @@ interface CanvasLine {
   data?: LayerEdgeData;
 }
 
-/** The ids of the ports of one canvas node that a line on the canvas uses, whoever is at its other end. */
+/**
+ * The ports of one canvas node that a line on the canvas uses, whoever is at its other
+ * end: the port's name, which is all a line from a CSV import holds and all that cabling
+ * reads, and its id, which finds a port renamed since its line was drawn.
+ */
 export function wiredPortsOf(nodeId: string, lines: readonly CanvasLine[]): ReadonlySet<string> {
   const wired = new Set<string>();
   const add = (port: unknown) => {
@@ -120,20 +124,21 @@ export function wiredPortsOf(nodeId: string, lines: readonly CanvasLine[]): Read
   };
   for (const { source, target, data } of lines) {
     if (!data || isAnnotationEdge(data)) continue;
-    if (source === nodeId) add(data.source_port_id);
-    if (target === nodeId) add(data.target_port_id);
+    if (source === nodeId) [data.source_port_id, data.source_port_name].forEach(add);
+    if (target === nodeId) [data.target_port_id, data.target_port_name].forEach(add);
   }
   return wired;
 }
 
-/** The status of each port of one side. `canvasWired` holds port ids (`wiredPortsOf`). */
+/** The status of each port of one side. `canvasWired` holds ids and names (`wiredPortsOf`). */
 export function portVisuals(
   side: PortSideData,
   link: LinkKind,
   taken: TakenPorts,
   canvasWired: ReadonlySet<string>,
 ): VisualsById {
-  const wiredNames = new Set(side.ports.filter((p) => canvasWired.has(p.id)).map((p) => p.name));
+  const isWired = (port: Port) => canvasWired.has(port.id) || canvasWired.has(port.name);
+  const wiredNames = new Set(side.ports.filter(isWired).map((p) => p.name));
   const statusOf = (name: string): PortStatus => {
     if (taken.has(portKey(side.deviceId, name))) return "session-wired";
     if (link === "cable") return "free";
