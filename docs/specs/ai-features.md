@@ -3034,8 +3034,9 @@ plain sentences.
   `<n> device config(s) could not be confirmed and may have been applied, so check it
   (them)` for `unknown`, and `<n> device config(s) was (were) not attempted before the
   time limit` for a `skipped` result with an error (AI-COMMIT-16, AI-COMMIT-17, AI-COMMIT-20; issues
-  #2042, #2066). Only a `failed` result is called failed: a push with no answer, or with
-  one that could not be read, may have been applied, and a device left unattempted was not. Then one line per result of those
+  #2042, #2066). Only a `failed` result is called failed: a push with no answer, with
+  one that could not be read, or with an error that does not say what was done (AI-COMMIT-23)
+  may have been applied, and a device left unattempted was not. Then one line per result of those
   kinds, in the same order, `<role>: <reason>`, the proposal role and the result's
   `error`, or `no reason given` when the error is missing or blank, each through
   `isolated`, at most five lines and then `and <n> more`; the toast takes
