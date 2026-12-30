@@ -76,9 +76,7 @@ services/execution/app/services/nats_consumer.py::_apply_l3_adjacency 339 72 f38
 
 services/execution/app/services/nats_consumer.py::_apply_one_port_action 103 9 739303c6
 
-services/execution/app/services/nats_consumer.py::_apply_wiring_changed 112 20 4924f3eb
-
-services/execution/app/services/nats_consumer.py::_apply_wiring_pairs 312 48 4771b979
+services/execution/app/services/nats_consumer.py::_apply_wiring_pairs 300 47 5686435e
 
 services/execution/app/services/nats_consumer.py::_provision_one_instance 236 32 44379d61
 
@@ -106,7 +104,7 @@ services/execution/app/services/wiring_retry_service.py::reattempt_reservation 7
 
 services/execution/app/services/wiring_retry_service.py::redrive_pinned_releases 52 32 f76caeb8
 
-services/execution/app/services/wiring_retry_service.py::run_wiring_retry_tick 149 36 0fa80e83
+services/execution/app/services/wiring_retry_service.py::run_wiring_retry_tick 122 30 a4f26a2b
 
 services/integration/app/services/delivery.py::deliver_one 129 7 176448d7
 

@@ -2441,6 +2441,30 @@ async def _run_driver_with_retry(
     return False, attempt, last_error, last_result
 
 
+async def _record_unpaired_hops(
+    reservation_id: uuid.UUID, unresolvable: list[tuple[dict, str]], get_db_session
+) -> None:
+    """Park each hop that could not be paired FAILED with its pinned reason, keyed on the
+    hop's own recorded endpoints (Decision 5): a recorded endpoint is gone, or the hop set is
+    not a simple chain. A verbatim apply cannot proceed, and re-routing or guessing is
+    forbidden."""
+    from app.services.l1_assignment_service import record_l1_failed
+
+    for wire, reason in unresolvable:
+        async with get_db_session() as db:
+            await record_l1_failed(
+                db,
+                reservation_id,
+                str(wire.get("device_a_id")),
+                str(wire.get("port_a")),
+                str(wire.get("port_b")),
+                attempts=0,
+                last_error=reason,
+                physical_connection_id=wire.get("physical_connection_id"),
+                intended="ACTIVE",
+            )
+
+
 async def _apply_wiring_pairs(
     reservation_id: str,
     release_by_switch: dict[str, list[tuple[str, str, str | None]]],
@@ -2614,23 +2638,7 @@ async def _apply_wiring_pairs(
                     claims=claims,
                 )
 
-    # Unresolvable hops (Decision 5): a recorded endpoint is gone, or the hop set is
-    # not a simple chain so its pairing is unrecoverable. A verbatim apply cannot
-    # proceed and re-routing/guessing is forbidden. Park each hop FAILED with its
-    # pinned reason, keyed on the hop's own recorded endpoints.
-    for wire, reason in unresolvable:
-        async with get_db_session() as db:
-            await record_l1_failed(
-                db,
-                res_uuid,
-                str(wire.get("device_a_id")),
-                str(wire.get("port_a")),
-                str(wire.get("port_b")),
-                attempts=0,
-                last_error=reason,
-                physical_connection_id=wire.get("physical_connection_id"),
-                intended="ACTIVE",
-            )
+    await _record_unpaired_hops(res_uuid, unresolvable, get_db_session)
 
     switch_ids = list({*release_by_switch.keys(), *build_by_switch.keys()})
     for index, switch_id in enumerate(switch_ids):
@@ -6362,6 +6370,40 @@ async def handle_wiring_changed(
         )
 
 
+async def _l1_rows_by_pair(
+    reservation_id: str, get_db_session
+) -> tuple[set[tuple[str, str, str]], dict[tuple[str, str, str], object]]:
+    """What the L1 reconcile diffs the fork's pairs against, by (switch, port, port): the
+    pairs that are ACTIVE, and the FAILED builds that may have reached a switch.
+
+    The second joins the RELEASE diff (issue #491), so a build that failed and then lost its
+    intent (a fork re-save removed the wiring) is settled instead of surviving as a row the
+    retry channel rebuilds forever. A pinned-reason row is left out: it never reached a
+    driver, or its switch cannot be driven, and its documented recovery is a re-save."""
+    from app.services.l1_assignment_service import (
+        active_assignments_for_reservation,
+        canonical_port_pair,
+        failed_assignments_for_reservation,
+    )
+
+    async with get_db_session() as db:
+        # FAILED first, then ACTIVE: a retry's connect recorded between the two reads
+        # is then in the second list, or in both.
+        failed_rows = await failed_assignments_for_reservation(db, reservation_id)
+        active_rows = await active_assignments_for_reservation(db, reservation_id)
+
+    def _key(row) -> tuple[str, str, str]:
+        return (str(row.switch_device_id), *canonical_port_pair(row.port_a, row.port_b))
+
+    failed_builds = {
+        _key(row): row
+        for row in failed_rows
+        if row.intended == "ACTIVE"
+        and not (row.last_error or "").startswith(NON_RETRYABLE_REASON_PREFIXES)
+    }
+    return {_key(row) for row in active_rows}, failed_builds
+
+
 async def _apply_wiring_changed(
     reservation_id, fork_version, get_db_session, reader, *, slot
 ) -> str:
@@ -6369,7 +6411,12 @@ async def _apply_wiring_changed(
     the WiringPassSlot it runs in: the pass asks `slot.ensure_held` before each layer
     (L1, L2, L3) and right before its stamp, and stops with WiringPassLockLost there
     when its lock was lost (issue #2115)."""
-    from app.services.l1_assignment_service import get_wiring_state, stamp_last_applied
+    from app.services.l1_assignment_service import (
+        canonical_port_pair,
+        get_wiring_state,
+        park_stale_l1_build,
+        stamp_last_applied,
+    )
 
     # Frozen guard (Decision 7): a wiring_changed for an ended reservation is a no-op
     # before any driver call. Read once, up front.
@@ -6416,42 +6463,11 @@ async def _apply_wiring_changed(
 
         # Convergent reconcile against the current ACTIVE rows: release ACTIVE pairs
         # not desired, build desired pairs not yet ACTIVE.
-        async with get_db_session() as db:
-            from app.services.l1_assignment_service import (
-                active_assignments_for_reservation,
-                failed_assignments_for_reservation,
-            )
-            from app.services.l1_assignment_service import (
-                canonical_port_pair as _canon,
-            )
-
-            # FAILED first, then ACTIVE: a retry's connect recorded between the two reads
-            # is then in the second list, or in both.
-            failed_rows = await failed_assignments_for_reservation(db, reservation_id)
-            active_rows = await active_assignments_for_reservation(db, reservation_id)
-        current: dict[tuple[str, str, str], None] = {}
-        for row in active_rows:
-            ca, cb = _canon(row.port_a, row.port_b)
-            current[(str(row.switch_device_id), ca, cb)] = None
-        # Stale-build widening (issue #491): FAILED intended-ACTIVE rows join the
-        # RELEASE diff so a build that failed and then lost its intent (a fork
-        # re-save removed the wiring) is settled instead of surviving as a row the
-        # retry channel rebuilds forever. Scoped to hardware-retryable failures:
-        # a pinned-reason row (unresolvable / not-a-simple-chain) never reached a
-        # driver, is keyed on raw hop endpoints rather than a switch pair, and its
-        # documented recovery is a re-save, so it is not a release candidate.
-        failed_intended_active: dict[tuple[str, str, str], object] = {}
-        for row in failed_rows:
-            if row.intended != "ACTIVE":
-                continue
-            if (row.last_error or "").startswith(NON_RETRYABLE_REASON_PREFIXES):
-                continue
-            ca, cb = _canon(row.port_a, row.port_b)
-            failed_intended_active[(str(row.switch_device_id), ca, cb)] = row
+        current, failed_intended_active = await _l1_rows_by_pair(reservation_id, get_db_session)
         desired: dict[tuple[str, str, str], tuple[str, str, str | None]] = {}
         for switch_id, pairs in desired_by_switch.items():
             for port_a, port_b, phys in pairs:
-                ca, cb = _canon(port_a, port_b)
+                ca, cb = canonical_port_pair(port_a, port_b)
                 desired[(switch_id, ca, cb)] = (port_a, port_b, phys)
 
         # The asymmetry is load-bearing (issue #491): releases diff against
@@ -6470,12 +6486,10 @@ async def _apply_wiring_changed(
         }
         release_by_switch: dict[str, list[tuple[str, str, str | None]]] = {}
         build_by_switch: dict[str, list[tuple[str, str, str | None]]] = {}
-        for key in current.keys() - desired.keys():
+        for key in current - desired.keys():
             switch_id, ca, cb = key
             release_by_switch.setdefault(switch_id, []).append((ca, cb, None))
-        stale_keys = failed_intended_active.keys() - desired.keys() - current.keys()
-        from app.services.l1_assignment_service import park_stale_l1_build
-
+        stale_keys = failed_intended_active.keys() - desired.keys() - current
         l1_parks = RemovalParks(park_stale_l1_build, WIRING_STALE_BUILD_REASON, holds)
         for key in stale_keys:
             switch_id, ca, cb = key
@@ -6488,7 +6502,7 @@ async def _apply_wiring_changed(
             # retry channels, clearing the hold.
             l1_parks.plan(key, stale_row.id)
             release_by_switch.setdefault(switch_id, []).append((ca, cb, None))
-        for key in desired.keys() - current.keys() - past_cap:
+        for key in desired.keys() - current - past_cap:
             switch_id, ca, cb = key
             build_by_switch.setdefault(switch_id, []).append(desired[key])
 
