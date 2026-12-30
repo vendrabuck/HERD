@@ -233,7 +233,7 @@
       <li><b>Plan.</b> The assistant's answer, as it wrote it.</li>
       <li><b>Dry-run status.</b> The dry-run job, when it is due, and how it went: waiting, succeeded, failed, skipped, or cancelled, with any error.</li>
       <li><b>Captured commands.</b> The commands the driver simulated, with its responses, each marked <i>simulated</i>. Drivers that don't declare dry-run support can't be driven this way at all.</li>
-      <li><b>Confirm and apply.</b> Your decision, not the model's. Disabled until the dry run succeeds and its commands are read, or the driver answers that it recorded none; then it schedules a real apply of the same config version, due in about ten seconds.</li>
+      <li><b>Confirm and apply.</b> Your decision, not the model's. Disabled until the dry run succeeds and its commands are read, or HERD answers that none were recorded; then it schedules a real apply of the same config version, due in about ten seconds.</li>
     </ol>
     <p><b>Cancel dry-run</b> cancels the job while it is still waiting to run; <b>Close</b> leaves it as it is. The config version the assistant saved stays in the device's history either way. If HERD schedules the dry run but cannot read back its id, no review opens; the job is under <b>Scheduled applies</b> on the device's page.</p>
     <div class="callout warn">
