@@ -3,10 +3,12 @@ push answered with one as failed, and one answered with any other 5xx as not kno
 (AI-COMMIT-23 in docs/specs/ai-features.md).
 
 A scan of the three modules a call goes through: the functions that raise a 503 are the
-ones named here, and each is called before the run is written. A new 503 fails it until its
-place is judged. It sees `HTTPException(503, ...)` and `HTTPException(status_code=503, ...)`
-with the number written out, and calls by a function's own name; a 503 that comes from
-another module, or through a constant or another exception, is not seen.
+ones named here, and no function called from the write of the run on, directly or through
+other functions of these modules, is one of them. A new 503 fails it until its place is
+judged. It sees an `HTTPException` whose status is written out, as the number or as
+FastAPI's `HTTP_503_SERVICE_UNAVAILABLE`, and calls by a function's own name; a 503 that
+comes from another module, or through a constant of HERD's own or another exception, is not
+seen.
 """
 
 import ast
@@ -33,12 +35,24 @@ def _functions(module) -> dict[str, ast.AST]:
     }
 
 
+FUNCTIONS = {
+    name: function
+    for module in (executions, execution_service, configure_lease)
+    for name, function in _functions(module).items()
+}
+
+
+def _is_503(value: ast.expr) -> bool:
+    written = ast.unparse(value).split(".")[-1]
+    return written in ("503", "HTTP_503_SERVICE_UNAVAILABLE")
+
+
 def _raises_503(function: ast.AST) -> bool:
     return any(
         isinstance(call, ast.Call)
         and ast.unparse(call.func) == "HTTPException"
         and any(
-            isinstance(value, ast.Constant) and value.value == 503
+            _is_503(value)
             for value in [
                 *call.args[:1],
                 *(k.value for k in call.keywords if k.arg == "status_code"),
@@ -48,38 +62,48 @@ def _raises_503(function: ast.AST) -> bool:
     )
 
 
-def _calls(function: ast.AST, name: str) -> list[int]:
-    return [
-        call.lineno
+def _calls(function: ast.AST) -> list[tuple[int, str]]:
+    """Each call in it, in the order of the lines: its line and the function's own name."""
+    return sorted(
+        (call.lineno, ast.unparse(call.func).split(".")[-1])
         for call in ast.walk(function)
-        if isinstance(call, ast.Call) and ast.unparse(call.func).split(".")[-1] == name
-    ]
+        if isinstance(call, ast.Call)
+    )
+
+
+def _reached(names: set[str]) -> set[str]:
+    """`names` and every function of the three modules they call, however far down."""
+    reached: set[str] = set()
+    waiting = names & FUNCTIONS.keys()
+    while waiting:
+        reached |= waiting
+        waiting = {
+            called for name in waiting for _line, called in _calls(FUNCTIONS[name])
+        } & FUNCTIONS.keys() - reached
+    return reached
+
+
+def _called_from(function: str, first: str) -> set[str]:
+    """What `function` calls from its one call of `first` on, that call included."""
+    calls = _calls(FUNCTIONS[function])
+    [start] = [line for line, called in calls if called == first]
+    return {called for line, called in calls if line >= start}
 
 
 def test_the_503s_of_the_modules_a_push_goes_through_are_the_ones_named_here():
-    found = {
-        name
-        for module in (executions, execution_service, configure_lease)
-        for name, function in _functions(module).items()
-        if _raises_503(function)
-    }
+    found = {name for name, function in FUNCTIONS.items() if _raises_503(function)}
     assert found == BEFORE_THE_RUN | OTHER_ROUTES
 
 
 def test_each_503_of_a_push_comes_before_the_run_is_written():
-    route = _functions(executions)["manual_execute"]
-    service = _functions(execution_service)
-    [run_starts] = _calls(route, "run_driver_action")
-    for name in ("_assert_execute_reservation", "fetch_device", "fetch_template"):
-        [called] = _calls(route, name)
-        assert called < run_starts
-    [row_written] = _calls(service["run_driver_action"], "create_execution_run")
-    [ports_checked] = _calls(service["run_driver_action"], "_assert_ports_unprotected")
-    assert ports_checked < row_written
-    # What runs once the row exists calls none of them.
-    for name in ("_drive_run", "_fail_run_unexpected", "store_run_result", "_store_transcript"):
-        for refusing in ("_assert_ports_unprotected", "fetch_device", "fetch_template"):
-            assert _calls(service[name], refusing) == []
-    for function in (route, *service.values()):
-        for other in OTHER_ROUTES:
-            assert _calls(function, other) == []
+    raising = BEFORE_THE_RUN | OTHER_ROUTES
+    # The route once it has called what runs the action, and that function from the write of
+    # the run on.
+    after = _reached(
+        _called_from("manual_execute", "run_driver_action") - {"run_driver_action"}
+        | _called_from("run_driver_action", "create_execution_run")
+    )
+    assert {"create_execution_run", "_drive_run", "store_run_result"} <= after
+    assert after & raising == set()
+    # The scan does reach what a push refuses with, from the route.
+    assert _reached({"manual_execute"}) & raising == BEFORE_THE_RUN
