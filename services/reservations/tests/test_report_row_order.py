@@ -202,6 +202,19 @@ async def test_any_order_gives_the_same_report_and_each_figure_is_the_exact_one(
         its = [row for row in rows if row["purpose_category"] == bucket.purpose_category]
         devices_of = exact(its, times=lambda row: len(row["device_ids"]))
         assert abs(Fraction(bucket.device_hours) - devices_of) <= near
+    assert len(report.by_day) >= 9
+    for bucket in report.by_day:
+        day = datetime.fromisoformat(f"{bucket.day}T00:00:00+00:00")
+        in_day = [
+            {
+                "lasts": min(row["start"] + row["lasts"], day + timedelta(days=1))
+                - max(row["start"], day)
+            }
+            for row in rows
+        ]
+        in_day = [part for part in in_day if part["lasts"] > timedelta(0)]
+        assert abs(Fraction(bucket.hours) - exact(in_day)) <= near
+        assert bucket.reservation_count == len(in_day)
 
 
 async def test_the_reservations_come_in_the_order_they_were_booked_then_by_id():
