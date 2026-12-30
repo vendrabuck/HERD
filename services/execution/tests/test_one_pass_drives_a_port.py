@@ -19,6 +19,7 @@ from app.models.l2_port_assignment import L2PortAssignment
 from app.services import nats_consumer
 from app.services.l2_membership_service import (
     JOIN_UNDO_PENDING_REMOVAL,
+    LANDED_JOIN_PENDING_REMOVAL,
     record_l2_failed,
     record_l2_membership_active,
     release_l2_membership,
@@ -207,6 +208,35 @@ async def test_no_join_starts_while_a_save_removes_an_active_port(stage):
         await save
         assert await stage.left_out() == []
         await stage.settle()
+
+
+@pytest.mark.parametrize("answers", ["it_joins", "refused", "acted_then_refused"])
+@pytest.mark.parametrize("joins", ["before_the_removal", "after_the_removal"])
+async def test_the_end_of_the_reservation_takes_the_port_out_beside_a_join(stage, joins, answers):
+    """The teardown asks nobody: it removes the port from the number on the owed row while a
+    save's join of it, started before the end, is still out. In both orders of the switch's two
+    acts the port is out of its VLAN when all is recorded, and nothing is left."""
+    va = await stage.beside_n1(stage.vlan, older=False)
+    await stage.owes(P1, va, last_error=LANDED_JOIN_PENDING_REMOVAL)
+    if answers != "it_joins":
+        stage.answers = {(SAVE, "add_to_vlan"): answers}
+    with stage.switches():
+        join = stage.on(SAVE, "add_to_vlan", P1)
+        save = asyncio.create_task(stage.commit(P1, P2))
+        await join.until_sent()
+        await stage.freeze()
+        if joins == "before_the_removal":
+            await join.let_it_act()
+        stage.wanted = ()
+        await nats_consumer._teardown_from_ledgers(stage.a, stage._reader(), stage.factory())
+        assert (RETRY, "remove_from_vlan", P1, stage.vlan) not in stage.driven
+        join.let_it_go()
+        await save
+        await stage.end_claims()
+        for _ in range(2):
+            await stage.retry()
+    assert stage.members == set()
+    assert await stage.port_rows(P1) == await stage.port_rows(P2) == []
 
 
 # --- each request of either pass lost, or answered late or in a wrong shape ---

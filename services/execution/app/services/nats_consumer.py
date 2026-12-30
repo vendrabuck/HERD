@@ -4427,16 +4427,18 @@ async def _undo_lost_join(
 
 async def _vlan_removal_is_due(
     db,
+    port_key: tuple[uuid.UUID, uuid.UUID, str],
     row_id: uuid.UUID | None,
     vlan_assignment_id,
     vlan_id: int,
     claims: "WiringRowClaims | None",
 ) -> bool:
-    """The three checks before one removal's driver call in `_apply_one_vlan_action`: the
-    retry's claim on the row, then, under it, that no other pass is joining the port in the
-    same number (WIRE-L2-10: the claim is given back, and a later pass drives the removal),
-    and the own-number rule. True when the call is due. A save and a teardown (no `claims`)
-    make their own checks at the row's park."""
+    """The three checks before one removal's driver call in `_apply_one_vlan_action`, for the
+    port `port_key` names, (reservation, switch, port): the retry's claim on the row, then,
+    under it, that no other pass is joining the port in the same number (WIRE-L2-10: the claim
+    is given back, and a later pass drives the removal), and the own-number rule. True when the
+    call is due. A save (no `claims`) makes these checks at the row's park, and a teardown all
+    but the second, since a join that lands after its removal is owed as one more."""
     from app.services.l2_membership_service import settle_removal_if_number_held
 
     if claims is None or row_id is None:
@@ -4445,10 +4447,7 @@ async def _vlan_removal_is_due(
         return False
     # Read after the claim's commit: a start that was under way has committed, since both
     # write under the lock of this row, and a later one finds the claim.
-    own = await db.get(L2PortAssignment, row_id, populate_existing=True)
-    rows = await live_rows_of_port(
-        db, own.reservation_id, own.switch_device_id, own.port, lock=False
-    )
+    rows = await live_rows_of_port(db, *port_key, lock=False)
     beside = [row for row in rows if row.id != row_id]
     if await another_pass_drives(db, beside, toward="RELEASED", allocation_id=vlan_assignment_id):
         await claims.give_back(db, L2PortAssignment, row_id)
@@ -4584,7 +4583,9 @@ async def _apply_one_vlan_action(
         )
         if retry_row_id is None:
             return
-    elif not await _vlan_removal_is_due(db, retry_row_id, vlan_assignment_id, vlan_id, claims):
+    elif not await _vlan_removal_is_due(
+        db, (res_uuid, switch_uuid, port), retry_row_id, vlan_assignment_id, vlan_id, claims
+    ):
         return
 
     method_kwargs = (

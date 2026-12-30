@@ -144,9 +144,9 @@ def _starting(stage, holds=None, row_id=None):
 
 def _removing(stage, owed, va, claims=None):
     async def _remove(db):
-        return await nats_consumer._vlan_removal_is_due(
-            db, owed, va, stage.vlan, claims if claims is not None else WiringRowClaims()
-        )
+        port_key = (uuid.UUID(stage.a), uuid.UUID(stage.s1), P1)
+        taken = claims if claims is not None else WiringRowClaims()
+        return await nats_consumer._vlan_removal_is_due(db, port_key, owed, va, stage.vlan, taken)
 
     return _remove
 
