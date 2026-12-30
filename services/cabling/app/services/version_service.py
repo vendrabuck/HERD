@@ -22,7 +22,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Row, Text, cast, func, select, update
+from sqlalchemy import Row, Text, cast, func, null, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
@@ -131,6 +131,24 @@ async def commit_with_new_version(
         reapply_pending=_reapply,
         scope_label="topology",
     )
+
+
+async def read_topology_version(
+    db: AsyncSession, topology_id: uuid.UUID, version_id: uuid.UUID
+) -> Row | None:
+    """One version of a topology in the shape of `read_stored_topology`, or None when the
+    topology has no such version. Its ``revision`` is None: it counts the topology's writes,
+    and a version does not keep the count it was made at."""
+    return (
+        await db.execute(
+            select(
+                TopologyVersion.name,
+                TopologyVersion.canvas_data,
+                null().label("revision"),
+                TopologyVersion.id.label("version_id"),
+            ).where(TopologyVersion.id == version_id, TopologyVersion.topology_id == topology_id)
+        )
+    ).one_or_none()
 
 
 async def read_stored_topology(db: AsyncSession, topology_id: uuid.UUID) -> Row | None:

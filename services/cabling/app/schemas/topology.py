@@ -231,8 +231,9 @@ class StoredTopologyValidationResponse(TopologyValidationResponse):
     booking can be held to the state its caller saw (TOPO-VAL-16)."""
 
     name: str
-    # The count of writes to the topology (TOPO-EDIT-7).
-    revision: int
+    # The count of writes to the topology (TOPO-EDIT-7); null when the caller named the
+    # version to judge, which keeps no count.
+    revision: int | None
     # The version that holds the canvas judged, for a fork to be made from; null for a
     # topology that has no version.
     version_id: OptionalUUIDStr = None
