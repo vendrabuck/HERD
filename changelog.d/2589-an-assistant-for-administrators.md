@@ -1,0 +1,1 @@
+- Docs: ADR 0020 decides an AI assistant for administrators: it creates lab objects only, devices first, from a stored plan the administrator reads and confirms once, with their own token, on its own Administration page. Nothing is built yet; `PLANNED_FEATURES.md` lists it and issue #2589 tracks its slices.
