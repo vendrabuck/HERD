@@ -81,14 +81,14 @@ administrator's text, or of their remark. Each line whose first word (up to a sp
 comma, or a semicolon) holds a digit is a device of that name. Its values are the
 `key=value` words after the name whose key is a field the tool offers, read as the field's
 type, and a bare IPv4 address, which fills the first offered field, in the tool's order,
-whose key holds `ip`, `host`, or `address`. For a remark the rows start as the current rows: a line that names one
-of them changes its values, and another name adds a row. No other line makes or changes a
-row. Directives, each on a line of its own: `herd-ai-mock:without-values <name>` leaves the
-row without a value, `herd-ai-mock:hold-password <name>` adds a value under `password`,
-which the product must refuse, `herd-ai-mock:invent-value <name>` puts INVENTED_VALUE in its
-first offered text field, `herd-ai-mock:drop <name>` leaves the row out, and
-`herd-ai-mock:slow <seconds>` waits before the answer, at most MAX_SLOW_SECONDS. The
-explanation counts the rows.
+whose key holds `ip`, `host`, or `address`. For a remark the rows start as the current
+rows: a line that names one of them changes its values, and another name adds a row. No
+other line makes or changes a row. Directives, each on a line of its own:
+`herd-ai-mock:without-values <name>` leaves the row without a value,
+`herd-ai-mock:hold-password <name>` adds a value under `password`, which the product must
+refuse, `herd-ai-mock:invent-value <name>` puts INVENTED_VALUE in its first offered text
+field, `herd-ai-mock:drop <name>` leaves the row out, and `herd-ai-mock:slow <seconds>`
+waits before the answer, at most MAX_SLOW_SECONDS. The explanation counts the rows.
 
 Before any script, the history must pair every tool call with its result as the
 real API of its wire format requires (issue #1929): Anthropic, every tool_use block

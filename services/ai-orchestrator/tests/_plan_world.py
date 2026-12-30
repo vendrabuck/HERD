@@ -155,6 +155,8 @@ class Inventory:
     devices: dict[str, dict[str, Any]] = field(default_factory=dict)
     imports: list[Import] = field(default_factory=list)
     requests: list[httpx.Request] = field(default_factory=list)
+    # Awaited before the template is answered.
+    before_template: Callable[[], Any] | None = None
     # A function in the place of an answer: it gets the import and the honest answer.
     on_rehearsal: Callable[[Import, httpx.Response], Any] | None = None
     on_import: Callable[[Import, httpx.Response], Any] | None = None
@@ -172,8 +174,10 @@ class Inventory:
             "created_at": (at or datetime.now(UTC) + timedelta(seconds=1)).isoformat(),
         }
 
-    def _get_template(self, request: httpx.Request) -> Any:
+    async def _get_template(self, request: httpx.Request) -> Any:
         self.requests.append(request)
+        if self.before_template:
+            await self.before_template()
         if isinstance(self.template, (httpx.Response, Exception)):
             return self._end(self.template)
         return httpx.Response(200, json=self.template)

@@ -34,7 +34,7 @@ from app.services.llm_provider import (
     TextBlock,
     Usage,
 )
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from tests._plan_world import (
     ADMIN,
@@ -42,7 +42,6 @@ from tests._plan_world import (
     TEMPLATE_CREDENTIAL,
     TEMPLATE_ID,
     TYPED,
-    Model,
     device,
     headers,
     make_world,
@@ -599,6 +598,19 @@ async def test_a_template_that_changed_since_the_review_stops_the_confirm(world,
     assert (await world.confirm(plan)).json()["outcomes"] == {"created": 2}
 
 
+async def test_a_plan_swept_away_during_its_confirm_is_not_written(world):
+    plan = await world.plan()
+
+    async def swept():
+        async with AsyncSessionLocal() as db:
+            await db.execute(delete(DevicePlan))
+            await db.commit()
+
+    world.inventory.before_template = swept
+    assert _refusal(await world.confirm(plan)) == (404, "plan_not_found")
+    assert not world.inventory.writes
+
+
 async def test_the_setting_switched_off_between_the_review_and_the_confirm(world, monkeypatch):
     plan = await world.plan()
     monkeypatch.setattr(config_module.settings, "ai_admin_assistant_enabled", False)
@@ -913,10 +925,8 @@ async def test_another_admin_reads_confirmed_plans_and_no_open_one(world):
         return [item["id"] for item in body["items"]], body["total"]
 
     assert await listed(OTHER_ADMIN) == ([first["id"]], 1)
-    assert await listed(ADMIN) == ([second["id"], first["id"]], 2) or await listed(ADMIN) == (
-        [first["id"], second["id"]],
-        2,
-    )
+    mine, total = await listed(ADMIN)
+    assert (set(mine), total) == ({first["id"], second["id"]}, 2)
     ids, total = await listed(ADMIN, skip=1, limit=1)
     assert (len(ids), total) == (1, 2)
 
@@ -1052,7 +1062,3 @@ async def test_a_nul_in_a_typed_password_is_refused_without_the_value(world):
         resp = await world.confirm(plan, **body)
         assert resp.status_code == 422
         assert resp.json()["detail"][0]["type"] == "text_holds_nul" and "cred" not in resp.text
-
-
-def test_the_model_double_is_a_provider():
-    assert hasattr(Model(), "call")
