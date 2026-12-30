@@ -10,8 +10,8 @@ Every row starts at 0, whatever its history: only two reads of one row are ever 
 The column has a constant default, so PostgreSQL adds it without rewriting the table. The
 downgrade drops it.
 
-Revision ID: 0037
-Revises: 0036
+Revision ID: 0038
+Revises: 0037
 Create Date: 2026-12-30 00:00:00.000000
 """
 
@@ -20,8 +20,8 @@ import os
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0037"
-down_revision = "0036"
+revision = "0038"
+down_revision = "0037"
 branch_labels = None
 depends_on = None
 

@@ -7,7 +7,7 @@ Proven with the real functions on PostgreSQL 16, the retry and the saves on an e
     the row with the very values it had: it stays a build, and is built once the switch answers;
   - the settle and the save's failure in both orders, the second party seen waiting on the row's
     lock: the row ends as the save's build whichever was first;
-  - migration 0037 on tables that hold rows: each starts at 0, the first write raises it, and
+  - migration 0038 on tables that hold rows: each starts at 0, the first write raises it, and
     the downgrade takes the column away.
 
 Used ledger (issue #819 and docs/specs/TESTING.md): every test runs in a scratch schema of its
@@ -149,7 +149,7 @@ async def test_the_save_s_failure_stands_in_both_orders(makers, schema, stage, f
 
 
 async def test_the_migration_adds_the_number_to_rows_that_are_there(makers):
-    migration = load_migration("0037_wiring_rows_count_their_writes")
+    migration = load_migration("0038_wiring_rows_count_their_writes")
 
     async def _run(step):
         async with makers[0]() as s:
