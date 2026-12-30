@@ -1,0 +1,161 @@
+import { Card, CardHeader } from "@/components/ui/Card";
+import { StatusBadge } from "@/components/ui/StatusBadge";
+import { cn } from "@/lib/cn";
+import {
+  cellOf,
+  countedDevices,
+  isPasswordField,
+  MARK_LABELS,
+  OUTCOME_LABELS,
+  planColumns,
+  type PlanCell,
+} from "@/lib/devicePlans";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
+import type { DevicePlan, DevicePlanField, DevicePlanMark, DevicePlanRow } from "@/types/devicePlan.types";
+
+/**
+ * Every row and every value of a stored plan, as text and never cut (AI-PLAN-20): the
+ * values all rows hold alike once above the list, the rest in it, each with its marks, and
+ * for each row what the rehearsal said or, after the confirm, what became of it.
+ */
+export function PlanRows({ plan }: { plan: DevicePlan }) {
+  const { shared, own } = planColumns(plan);
+  const passwords = plan.fields.filter(isPasswordField);
+  const ended = plan.state === "done";
+  return (
+    <Card>
+      <CardHeader title={countedDevices(plan.devices)} />
+      {(shared.length > 0 || passwords.length > 0) && (
+        <div className="px-4 py-3 border-b border-gray-200">
+          <h4 className="text-xs font-semibold text-gray-600">The same for every device</h4>
+          <dl className="mt-1 grid sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-2 text-sm">
+            {shared.map((column) => (
+              <div key={column.key}>
+                <dt className={cn("text-gray-600", BREAK_ANYWHERE_CLASS)}>
+                  <bdi>{containedText(column.label)}</bdi>
+                </dt>
+                <dd className="text-gray-900">
+                  <Cell cell={cellOf(plan.rows[0], column)} />
+                </dd>
+              </div>
+            ))}
+            {passwords.map((field) => (
+              <div key={field.key}>
+                <dt className={cn("text-gray-600", BREAK_ANYWHERE_CLASS)}>
+                  <bdi>{containedText(field.label)}</bdi>
+                </dt>
+                <dd className="text-gray-600">{passwordText(plan, field)}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      )}
+      {/* A focusable region, so a wide list scrolls sideways from the keyboard too. */}
+      <div
+        role="region"
+        aria-label="Devices of this plan"
+        tabIndex={0}
+        className="overflow-x-auto focus:outline-none focus:ring-2 focus:ring-inset focus:ring-blue-500"
+      >
+        <table className="w-full text-sm text-left">
+          <thead className="bg-gray-50 text-gray-600 text-xs">
+            <tr>
+              <th scope="col" className="px-4 py-3 uppercase">Row</th>
+              <th scope="col" className="px-4 py-3 uppercase">Name</th>
+              {own.map((column) => (
+                <th key={column.key} scope="col" className={cn("px-4 py-3", BREAK_ANYWHERE_CLASS)}>
+                  <bdi>{containedText(column.label)}</bdi>
+                </th>
+              ))}
+              <th scope="col" className="px-4 py-3 uppercase">{ended ? "Result" : "Check"}</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-gray-100">
+            {plan.rows.map((row) => (
+              <tr key={row.number} className="align-top">
+                <td className="px-4 py-3 text-gray-600">{row.number}</td>
+                <th scope="row" className="px-4 py-3 font-medium text-gray-900 min-w-32 max-w-md">
+                  {row.name === "" ? (
+                    <span className="font-normal text-red-700">no name</span>
+                  ) : (
+                    <Value text={row.name} marks={row.marks.name} />
+                  )}
+                </th>
+                {own.map((column) => (
+                  <td key={column.key} className="px-4 py-3 text-gray-900 min-w-32 max-w-md">
+                    <Cell cell={cellOf(row, column)} />
+                  </td>
+                ))}
+                <td className="px-4 py-3 text-gray-700 min-w-48 max-w-md">
+                  <RowEnd row={row} isWriting={plan.state === "confirmed"} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Card>
+  );
+}
+
+function passwordText(plan: DevicePlan, field: DevicePlanField): string {
+  if (!plan.rows.some((row) => row.waits_for.includes(field.key))) {
+    return field.has_default ? "from the template" : "not set";
+  }
+  return plan.state === "open" ? "you type it below" : "typed at the confirm";
+}
+
+function Cell({ cell }: { cell: PlanCell }) {
+  if (cell.kind === "value") return <Value text={cell.text} marks={cell.marks} />;
+  if (cell.kind === "missing") return <span className="text-red-700">missing</span>;
+  if (cell.kind === "none") return <span className="text-gray-600">not given</span>;
+  return (
+    <span className="text-gray-600">
+      from the template
+      {cell.text !== null && (
+        <>
+          : <Value text={cell.text} marks={[]} />
+        </>
+      )}
+    </span>
+  );
+}
+
+/** A name or a value exactly as it is stored: its spaces kept, wrapped, never shortened. */
+function Value({ text, marks }: { text: string; marks: readonly DevicePlanMark[] }) {
+  return (
+    <>
+      <bdi className={cn("whitespace-pre-wrap", BREAK_ANYWHERE_CLASS)}>{text}</bdi>
+      {marks.map((mark) => (
+        <span
+          key={mark}
+          className="block w-fit mt-1 text-xs font-normal px-1.5 py-0.5 rounded bg-amber-100 text-amber-800"
+        >
+          {MARK_LABELS[mark]}
+        </span>
+      ))}
+    </>
+  );
+}
+
+function RowEnd({ row, isWriting }: { row: DevicePlanRow; isWriting: boolean }) {
+  const reason = row.result === null ? row.refused : row.reason;
+  const label =
+    row.result !== null
+      ? OUTCOME_LABELS[row.result]
+      : row.refused !== null
+        ? "Left out"
+        : isWriting
+          ? "Being created"
+          : "Ready";
+  return (
+    <>
+      <StatusBadge status={`PLAN_ROW_${row.result ?? (row.refused !== null ? "refused" : "waiting")}`} label={label} />
+      {reason !== null && (
+        <p className={cn("mt-1", BREAK_ANYWHERE_CLASS)}>
+          <bdi>{containedText(reason)}</bdi>
+        </p>
+      )}
+    </>
+  );
+}

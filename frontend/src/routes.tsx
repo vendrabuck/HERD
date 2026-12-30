@@ -38,6 +38,7 @@ const ReservationsPage = lazyPage("ReservationsPage", () => import("@/pages/Rese
 const SettingsPage = lazyPage("SettingsPage", () => import("@/pages/SettingsPage"));
 const ReportingPage = lazyPage("ReportingPage", () => import("@/pages/ReportingPage"));
 const AddDevicePage = lazyPage("AddDevicePage", () => import("@/pages/admin/AddDevicePage"));
+const CreateWithAIPage = lazyPage("CreateWithAIPage", () => import("@/pages/admin/CreateWithAIPage"));
 const UsersPage = lazyPage("UsersPage", () => import("@/pages/admin/UsersPage"));
 const GroupsPage = lazyPage("GroupsPage", () => import("@/pages/admin/GroupsPage"));
 const GroupDetailPage = lazyPage("GroupDetailPage", () => import("@/pages/admin/GroupDetailPage"));
@@ -113,6 +114,7 @@ export const appRouteElements = (
       >
         <Route path="/reporting" element={<ReportingPage />} />
         <Route path="/admin/add-device" element={<AddDevicePage />} />
+        <Route path="/admin/create-with-ai" element={<CreateWithAIPage />} />
         <Route path="/admin/users" element={<UsersPage />} />
         <Route path="/admin/groups" element={<GroupsPage />} />
         <Route path="/admin/groups/new" element={<GroupDetailPage />} />

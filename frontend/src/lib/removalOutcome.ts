@@ -1,10 +1,10 @@
 import toast, { type ToastOptions } from "react-hot-toast";
-import { errorDetail, responseStatus, wroteDetail } from "@/lib/errors";
+import { errorDetail, hasFields, isString, responseDetail, responseStatus, wroteDetail } from "@/lib/errors";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 
 /**
  * Whether a failed write may still have taken effect, by its route's outcome
- * rule. The two rules below are the ONE judgment of it in the frontend: no page
+ * rule. The rules below are the ONE judgment of it in the frontend: no page
  * reads a status to decide it (`src/test/lint/writeEnds.test.ts`). Each removal
  * route's rule is read from the route itself and written down in the removal
  * route table (`src/test/removal/removalRoutes.ts`).
@@ -35,6 +35,15 @@ export const REFUSES_WITH_4XX_ONLY: WriteOutcomeRule = (err) => {
  */
 export const REFUSES_WITH_4XX_OR_503: WriteOutcomeRule = (err) =>
   REFUSES_WITH_4XX_ONLY(err) && !(responseStatus(err) === 503 && wroteDetail(err));
+
+/**
+ * The rule of a route that writes `{code, message}` as the detail of every refusal of its
+ * own, a 502 included, and only when it changed nothing: the plans of devices of
+ * ai-orchestrator (AI-PLAN-6, AI-PLAN-8, AI-PLAN-11). A 502 with no such detail is the
+ * gateway's, and promises nothing.
+ */
+export const REFUSES_WITH_A_CODE: WriteOutcomeRule = (err) =>
+  REFUSES_WITH_4XX_OR_503(err) && !hasFields(responseDetail(err), { code: isString, message: isString });
 
 /**
  * The error of a 2xx answer its caller cannot use: the write was taken, and what

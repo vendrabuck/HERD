@@ -49,10 +49,11 @@ async function fetchAIStatus(): Promise<AIStatusResponse> {
   return resp.data;
 }
 
-export function useAIStatus() {
+export function useAIStatus(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: ["ai", "status"],
     queryFn: fetchAIStatus,
+    enabled: options?.enabled ?? true,
     staleTime: 5 * 60 * 1000,
   });
 }

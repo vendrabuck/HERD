@@ -58,6 +58,18 @@ const STATUS_COLORS: Record<string, string> = {
   // service stores it and rendered verbatim; `failed` is the entry above.
   delivered: "bg-green-100 text-green-800",
   dead: "bg-red-100 text-red-800",
+
+  // A plan of devices and its rows (AI-PLAN-20), from their state and result, so the keys
+  // carry a prefix and the page passes a label.
+  PLAN_open: "bg-yellow-100 text-yellow-800",
+  PLAN_confirmed: "bg-amber-100 text-amber-800",
+  PLAN_done: "bg-gray-100 text-gray-600",
+  PLAN_ROW_waiting: "bg-gray-100 text-gray-600",
+  PLAN_ROW_created: "bg-green-100 text-green-800",
+  PLAN_ROW_refused: "bg-red-100 text-red-700",
+  PLAN_ROW_not_tried: "bg-gray-100 text-gray-600",
+  PLAN_ROW_not_known: "bg-amber-100 text-amber-800",
+  PLAN_ROW_changed_existing: "bg-red-200 text-red-900",
 };
 
 const FALLBACK = "bg-gray-100 text-gray-600";
