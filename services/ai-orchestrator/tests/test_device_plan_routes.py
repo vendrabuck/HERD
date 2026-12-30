@@ -711,7 +711,7 @@ async def test_a_plan_whose_every_row_was_refused_has_nothing_to_confirm(world):
 
 
 WRONG_FIELDS = {
-    "row": [None, "0", 0.5, False, [0], {}],
+    "row": [None, "0", 0.5, False, 1, [0], {}],
     "identity": [None, "", 7, True, ["leaf-01"], {}],
     "action": [None, "", 7, True, ["create"], {"create": 1}],
     "reason": [7, True, ["taken"], {}],

@@ -2809,7 +2809,7 @@ and `GET /usage`.
   provider-reported tokens its calls spent: a generation that fails after its attempts, an
   assistant turn that is not stored (on either route, one that could not be saved included), a recipe run whose validator is
   unreachable or whose model call fails, a classification with no usable answer, a
-  device plan whose answer was cut, and an
+  device plan whose answer was cut or was not one whole call, and an
   identity or other single call whose answer had no usable tool call. Unlike AI-QUOTA-3
   there is no characters estimate: nothing known spent books nothing (an unreachable
   provider, for example). A failure to record them is AI-QUOTA-9. \
@@ -3789,8 +3789,9 @@ written.
 
 - What an administrator pastes into a device plan's box is masked by a heuristic, not by a
   guarantee (AI-PLAN-5): a password with no keyword before it on its line, as in a column of
-  a table separated by commas or tabs, reaches the model, and could come back in a value or
-  in the explanation, which are stored. A value under a password field's key never does.
+  a table separated by commas or tabs, reaches the model, and could come back in a value,
+  which is stored and which every admin reads once the plan is confirmed, or in the
+  explanation, which is stored until then. A value under a password field's key never does.
 - Nothing in an import's report says that inventory honored `create_only`: one that ignored
   it is seen only when a name was taken, by an `update` in the report (AI-PLAN-17).
 - A template changed between a confirm's read of it and the import is not seen
