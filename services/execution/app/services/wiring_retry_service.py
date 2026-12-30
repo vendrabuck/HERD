@@ -157,6 +157,7 @@ from app.services.l1_assignment_service import (
 from app.services.l2_join_numbers import (
     RETRY_ALLOCATION_REFUSED_ACTION,
     log_refused_join,
+    move_pending_join,
     record_refused_join,
 )
 from app.services.l2_membership_service import (
@@ -174,6 +175,7 @@ from app.services.route_service import (
 from app.services.vlan_service import (
     ALLOCATION_REFUSALS,
     FabricResolver,
+    allocation_reaches,
     widen_definition_scope,
 )
 from app.services.wiring.upstream import (
@@ -751,13 +753,20 @@ async def _number_joins(
     return numbers
 
 
-def _needs_a_number(row: L2PortAssignment, allocations: dict[uuid.UUID, VlanAssignment]) -> bool:
+async def _needs_a_number(
+    row: L2PortAssignment, allocations: dict[uuid.UUID, VlanAssignment], resolver: FabricResolver
+) -> bool:
     """Whether the allocation of a pending join is resolved again before the join is driven:
-    the row names none, or one that is not ACTIVE (issue #1413: a join that lost to a release,
-    or any failed join whose allocation was released since). `allocations` are those the rows
-    name, as the pass read them."""
+    the row names none, one that is not ACTIVE (issue #1413: a join that lost to a release,
+    or any failed join whose allocation was released since), or one that does not reach the
+    row's switch on the current cabling graph. The last is the question a save's join asks of
+    the reservation's own allocations (`vlan_service.allocation_reaches`). `allocations` are
+    those the rows name, as the pass read them."""
     allocation = allocations.get(row.vlan_assignment_id)
-    return allocation is None or allocation.status != "ACTIVE"
+    if allocation is None or allocation.status != "ACTIVE":
+        return True
+    fabric_id = await resolver.fabric_of(row.switch_device_id)
+    return not await allocation_reaches(allocation, fabric_id, resolver)
 
 
 async def _number_joins_anew(
@@ -772,13 +781,17 @@ async def _number_joins_anew(
     (`_needs_a_number`), by row id; a join that is driven on the allocation its row names is
     not in the answer. `joins` are the wanted ones, by reservation.
 
+    The question is asked with one resolver for the pass, so a switch is looked up once for
+    all the joins on it. A number is assigned with lookups of its own (`_number_joins`).
+
     A lookup with no answer stops its reservation alone, which `upstream_failed` then names
     with the exception's class (issue #1204); with None, on the manual channel, it is raised.
     """
+    resolver = FabricResolver()
     by_row: dict[uuid.UUID, l2_join_numbers.JoinNumbers] = {}
     for res_str, rows in joins.items():
         try:
-            unserved = [row for row in rows if _needs_a_number(row, allocations)]
+            unserved = [row for row in rows if await _needs_a_number(row, allocations, resolver)]
             if not unserved:
                 continue
             targets = {(str(row.switch_device_id), row.port) for row in unserved}
@@ -800,17 +813,21 @@ async def _join_op(
     get_db_session,
 ) -> dict | None:
     """The op that drives a pending join: on the number `numbers` holds for its switch, or,
-    with None, on the allocation the row names. None when the switch was assigned no number:
-    the refusal is then recorded on the row."""
+    with None, on the allocation the row names. None when the join is not driven in this pass:
+    its switch was assigned no number, which is then recorded on the row, or the row could not
+    leave the ACTIVE allocation it names (`l2_join_numbers.move_pending_join`)."""
     switch_id = str(row.switch_device_id)
+    named = allocations.get(row.vlan_assignment_id)
     if numbers is None:
-        va_id = row.vlan_assignment_id
-        vlan_id = allocations[va_id].vlan_id
+        va_id, vlan_id = named.id, named.vlan_id
     elif (reason := numbers.refused.get(switch_id)) is not None:
         await _record_refusal(row, reason, claims, get_db_session)
         return None
     else:
         va_id, vlan_id = numbers.allocations[switch_id]
+        leaves = named is not None and named.status == "ACTIVE" and named.id != va_id
+        if leaves and not await move_pending_join(get_db_session, row, va_id, claims=claims):
+            return None
     return {
         "switch_device_id": switch_id,
         "port": row.port,
@@ -1020,13 +1037,16 @@ async def _reattempt_l2_rows(
 
     A build-direction row whose stored allocation is the nil-UUID placeholder (a row the
     legacy device-set path parked when its allocation readback failed), points at a
-    vlan_assignment that no longer exists, or (issue #1413) points at one that is not
+    vlan_assignment that no longer exists, (issue #1413) points at one that is not
     ACTIVE when this pass reads the rows (a join that lost to a release, or any failed
-    join whose allocation was released since) is re-resolved through
+    join whose allocation was released since), or points at one that does not reach the
+    row's switch on the current cabling graph (`_needs_a_number`) is re-resolved through
     resolve_add_allocations before the op is built, so the retry drives add_to_vlan
     with the REAL fabric VLAN of an allocation resolved as ACTIVE (not 0, and never the
     number of an allocation this pass read as not ACTIVE) and
-    record_l2_membership_active heals the row's allocation on success. The read is made
+    record_l2_membership_active heals the row's allocation on success. A row that
+    leaves an ACTIVE allocation is moved before the drive, and a row of its own then owes the
+    removal from the number it left (move_pending_join). The read is made
     in a session closed before the driver call: an allocation released after it is
     still driven with its number, and the join then loses at its guard and is undone or
     left owing the removal (record_l2_membership_active). A row that owes that removal

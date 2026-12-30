@@ -363,6 +363,11 @@ def _stack(ledger, execute_fn):
     stack.enter_context(
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn)
     )
+    stack.enter_context(
+        patch(
+            "app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=ledger.fabric)
+        )
+    )
     stack.enter_context(no_retry_backoff())
     stack.reader = StubUpstreamReader(
         devices=_device,
