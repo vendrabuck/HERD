@@ -257,8 +257,8 @@ async def _present_dynamic_create(client):
 
 
 async def _patch(client):
-    """Adds D and an exclusive device and removes E from an ACTIVE row, so the edit reads
-    what the row holds after it reserved the exclusive one, and owes a prune too."""
+    """Adds D and an exclusive device and removes E from an ACTIVE row, so the edit reserves
+    the exclusive one, and owes a prune and a release."""
     keep, added = uuid.uuid4(), uuid.uuid4()
     mine = await _insert([E, keep], NOW, NOW + 3 * H, status=ReservationStatus.ACTIVE)
     await _insert([D], NOW + 2 * H, NOW + 3 * H)

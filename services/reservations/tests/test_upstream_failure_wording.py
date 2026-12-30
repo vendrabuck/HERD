@@ -60,6 +60,7 @@ from app.models.reservation import (
     TopologyType,
 )
 from app.routers.reservations import bearer_scheme
+from app.services import owed_release
 from app.services.reporting_service import (
     fetch_execution_run_count,
     fetch_fleet_devices,
@@ -729,9 +730,10 @@ async def test_a_release_whose_device_read_and_status_update_fail_logs_no_error_
     )
     flip = network.post(f"{INV}/devices/status/batch").mock(return_value=_error_status(502))
     caplog.set_level(logging.DEBUG)
-    await _release_exclusive_devices_best_effort(
-        rid, [DEVICE, read_well], "release_wording_test", owe_first=True
-    )
+    async with Session() as s:
+        await owed_release.owe(s, rid, [DEVICE, read_well])
+        await s.commit()
+    await _release_exclusive_devices_best_effort(rid, [DEVICE, read_well], "release_wording_test")
     assert flip.call_count == 1
     (read,) = [r for r in _records(caplog) if "Could not fetch device" in r.getMessage()]
     assert read.getMessage().endswith("leaving its status as it is (HTTP 500)")

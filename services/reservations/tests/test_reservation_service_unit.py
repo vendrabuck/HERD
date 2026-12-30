@@ -16,6 +16,7 @@ from app.models.reservation import (
     TopologyType,
 )
 from app.schemas.reservation import ReservationCreate, ReservationUpdate
+from app.services import owed_release
 from app.services.fork_device_set import DeviceSet
 from app.services.reservation_service import (
     ForkMembershipRefused,
@@ -619,44 +620,33 @@ async def test_create_reservation_exclusive_enqueues_created_event_in_txn():
 async def test_update_device_statuses_no_token():
     with patch("app.services.reservation_service.settings") as mock_settings:
         mock_settings.internal_api_token = ""
-        await _update_device_statuses([DEVICE_A], "RESERVED")
+        await _update_device_statuses([DEVICE_A], "RESERVED", 1)
         # Should return immediately, no httpx calls
 
 
 @pytest.mark.asyncio
-async def test_update_device_statuses_success():
-    """One POST to the status batch carries every device (issue #1351)."""
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.raise_for_status = MagicMock(return_value=None)
-
-    mock_client = AsyncMock()
-    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_client.__aexit__ = AsyncMock(return_value=False)
-    mock_client.post = AsyncMock(return_value=mock_resp)
-
+@pytest.mark.parametrize(
+    ("status", "only_from"), [("RESERVED", "AVAILABLE"), ("AVAILABLE", "RESERVED")]
+)
+async def test_update_device_statuses_success(status, only_from):
+    """One POST to the status batch carries every device (issue #1351), the one status it
+    changes, and its number."""
+    mock_client = _batch_client(_applied(status, 7, DEVICE_A, DEVICE_B))
     with patch("app.services.reservation_service.httpx.AsyncClient", return_value=mock_client):
-        await _update_device_statuses([DEVICE_A, DEVICE_B], "RESERVED")
+        await _update_device_statuses([DEVICE_A, DEVICE_B], status, 7)
     mock_client.post.assert_awaited_once()
     (url,), kwargs = mock_client.post.call_args
     assert url.endswith("/devices/status/batch")
-    assert kwargs["json"] == {"device_ids": [str(DEVICE_A), str(DEVICE_B)], "status": "RESERVED"}
+    assert kwargs["json"] == {
+        "device_ids": [str(DEVICE_A), str(DEVICE_B)],
+        "status": status,
+        "only_from": only_from,
+        "write_number": 7,
+    }
 
 
 @pytest.mark.asyncio
-async def test_update_device_statuses_failure_logged():
-    mock_client = AsyncMock()
-    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_client.__aexit__ = AsyncMock(return_value=False)
-    mock_client.post.side_effect = Exception("Connection refused")
-
-    with patch("app.services.reservation_service.httpx.AsyncClient", return_value=mock_client):
-        # Default behavior: best-effort, does not raise.
-        await _update_device_statuses([DEVICE_A], "RESERVED")
-
-
-@pytest.mark.asyncio
-async def test_update_device_statuses_raises_when_requested():
+async def test_update_device_statuses_failure_is_logged_and_raised(caplog):
     mock_client = AsyncMock()
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=False)
@@ -664,7 +654,23 @@ async def test_update_device_statuses_raises_when_requested():
 
     with patch("app.services.reservation_service.httpx.AsyncClient", return_value=mock_client):
         with pytest.raises(RuntimeError, match="inventory status update failed"):
-            await _update_device_statuses([DEVICE_A], "RESERVED", raise_on_failure=True)
+            await _update_device_statuses([DEVICE_A], "RESERVED", 1)
+    [line] = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert line.action == "device_status_batch_failed"
+
+
+def _applied(status, number, *device_ids) -> httpx.Response:
+    """Inventory's answer to a status batch it took."""
+    return httpx.Response(
+        200,
+        json={
+            "status": status,
+            "device_ids": sorted(str(d) for d in device_ids),
+            "write_number": number,
+            "newer_number": None,
+        },
+        request=httpx.Request("POST", "http://inventory/devices/status/batch"),
+    )
 
 
 def _gone(*device_ids) -> httpx.Response:
@@ -700,7 +706,7 @@ async def test_update_device_statuses_404_on_release_is_success(caplog):
         patch("app.services.reservation_service.httpx.AsyncClient", return_value=mock_client),
         caplog.at_level("INFO", logger="app.services.reservation_service"),
     ):
-        await _update_device_statuses([DEVICE_A], "AVAILABLE", raise_on_failure=True)
+        await _update_device_statuses([DEVICE_A], "AVAILABLE", 1)
 
     assert mock_client.post.call_count == 1
     assert not [rec for rec in caplog.records if rec.levelname == "ERROR"]
@@ -721,7 +727,7 @@ async def test_update_device_statuses_404_on_reserved_still_raises():
 
     with patch("app.services.reservation_service.httpx.AsyncClient", return_value=mock_client):
         with pytest.raises(RuntimeError, match="inventory status update failed"):
-            await _update_device_statuses([DEVICE_A], "RESERVED", raise_on_failure=True)
+            await _update_device_statuses([DEVICE_A], "RESERVED", 1)
 
 
 @pytest.mark.asyncio
@@ -729,14 +735,9 @@ async def test_update_device_statuses_mixed_batch_404_flips_others_once():
     """A release batch naming one device inventory no longer has: inventory refuses
     the whole batch naming it, and the rest is sent once more without it; the 404
     triggers no retry of the whole call."""
-    ok = httpx.Response(
-        200,
-        json={"status": "AVAILABLE", "device_ids": [str(DEVICE_B)]},
-        request=httpx.Request("POST", "http://inventory/devices/status/batch"),
-    )
-    mock_client = _batch_client(_gone(DEVICE_A), ok)
+    mock_client = _batch_client(_gone(DEVICE_A), _applied("AVAILABLE", 1, DEVICE_B))
     with patch("app.services.reservation_service.httpx.AsyncClient", return_value=mock_client):
-        await _update_device_statuses([DEVICE_A, DEVICE_B], "AVAILABLE", raise_on_failure=True)
+        await _update_device_statuses([DEVICE_A, DEVICE_B], "AVAILABLE", 1)
 
     sent = [call.kwargs["json"]["device_ids"] for call in mock_client.post.call_args_list]
     assert sent == [[str(DEVICE_A), str(DEVICE_B)], [str(DEVICE_B)]]
@@ -1682,6 +1683,7 @@ async def test_release_exclusive_devices_drops_404_fetch_result(caplog):
     result from the release set (logging INFO, not the "Could not fetch
     device" WARNING) instead of re-POSTing a status update for a device inventory
     already reports gone, and must still release the other exclusive device."""
+    reservation_id = uuid.uuid4()
     fetch_results = [
         _DeviceGoneFromInventory(f"Device {DEVICE_A} not found in inventory"),
         _make_device(DEVICE_B, exclusive=True),
@@ -1696,12 +1698,11 @@ async def test_release_exclusive_devices_drops_404_fetch_result(caplog):
         patch("app.services.reservation_service.AsyncSessionLocal", TestSessionLocal),
         caplog.at_level("INFO", logger="app.services.reservation_service"),
     ):
+        async with TestSessionLocal() as db:
+            await owed_release.owe(db, reservation_id, [DEVICE_A, DEVICE_B])
+            await db.commit()
         await _release_exclusive_devices_best_effort(
-            uuid.uuid4(),
-            [DEVICE_A, DEVICE_B],
-            "test_release",
-            context_label="release",
-            owe_first=True,
+            reservation_id, [DEVICE_A, DEVICE_B], "test_release", context_label="release"
         )
 
     update_mock.assert_awaited_once()
@@ -1737,7 +1738,7 @@ async def test_expiration_cycle_activates_pending():
 
     with (
         patch("app.tasks.expiration.AsyncSessionLocal", TestSessionLocal),
-        patch("app.tasks.expiration._update_device_statuses", new=AsyncMock()),
+        patch("app.services.reservation_service._update_device_statuses", new=AsyncMock()),
         patch(
             "app.tasks.expiration._fetch_devices_best_effort",
             new=AsyncMock(return_value=[]),

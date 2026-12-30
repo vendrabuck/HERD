@@ -75,7 +75,7 @@ from app.schemas.reservation import (
     ReservationUpdate,
     check_max_duration,
 )
-from app.services import owed_release
+from app.services import owed_release, status_number
 from app.services.fork_device_set import (
     DEVICE_SET_TRIES,
     DeviceSet,
@@ -2866,56 +2866,78 @@ def _devices_gone(resp, sent: list[uuid.UUID]) -> set[uuid.UUID]:
     return gone if gone <= set(sent) else set()
 
 
+# How many held devices the sweep asks inventory about in one call (its batch takes 500).
+HELD_DEVICES_BATCH = 500
+
+
 class DeviceStatusWriteFailed(RuntimeError):
-    """Raised by `_update_device_statuses(raise_on_failure=True)`, and by
-    `release_owed_devices` when it leaves a debt to the next try. `answered` says whether
-    inventory answered the call, whatever it answered: False when no connection was made
-    or no answer came."""
+    """Inventory did not take a status write, or a debt is left to the next try. `answered`
+    says whether inventory answered the call, whatever it answered: False when no connection
+    was made or no answer came."""
 
     def __init__(self, message: str, *, answered: bool = False) -> None:
         super().__init__(message)
         self.answered = answered
 
 
-class StatusBatchNotApplied(DeviceStatusWriteFailed):
-    """Raised by `_update_device_statuses(raise_on_failure=True)` when the failure
-    proves inventory applied none of the batch (issue #1351): inventory answered 4xx,
-    and the batch is all or nothing (INV-STATUS-10), or no connection to inventory was
-    ever made. Every other failure raises DeviceStatusWriteFailed itself, because the write
-    may have applied: a timeout, a read or protocol error after the request was sent, or a
-    5xx answer (the test-only fault seam's 503 included, since a caller cannot tell it
-    from any other 503)."""
+class StatusWriteOutrun(DeviceStatusWriteFailed):
+    """Inventory left a device as it is because a write with the higher number `newer` had
+    come to it first."""
+
+    def __init__(self, newer: int) -> None:
+        super().__init__(f"inventory has applied status write {newer}", answered=True)
+        self.newer = newer
 
 
-def _batch_not_applied(exc: BaseException) -> bool:
-    """True when `exc` proves the status batch wrote nothing: a ConnectError or
-    ConnectTimeout (the request was never sent), or a 4xx answer."""
-    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
-        return True
-    return isinstance(exc, httpx.HTTPStatusError) and 400 <= exc.response.status_code < 500
+class StatusWriteUnconfirmed(DeviceStatusWriteFailed):
+    """Inventory took a status write and did not say that it judged the write's number, as an
+    inventory of an earlier release does. The statuses are written, and a write that is still
+    on its way can change them again."""
 
 
-async def _update_device_statuses(
-    device_ids: list[uuid.UUID],
-    status: str,
-    *,
-    only_from: str | None = None,
-    raise_on_failure: bool = False,
-) -> None:
-    """Set every device in `device_ids` to `status` in inventory with ONE call to
-    `POST /devices/status/batch` (issue #1351), which applies the whole list in one
-    transaction or none of it. With `only_from`, inventory leaves each device that is at
-    any other status as it is (INV-STATUS-14), which is no failure.
+# The one status each write changes (INV-STATUS-14). So reservations never changes a status
+# an admin has set, MAINTENANCE or OFFLINE, whether a hold begins or ends.
+_CHANGES_ONLY = {"RESERVED": "AVAILABLE", "AVAILABLE": "RESERVED"}
 
-    Default behavior is best-effort: a failure is logged and never raised. Pass
-    raise_on_failure=True to raise instead: `StatusBatchNotApplied` when the failure
-    proves nothing was written (a 4xx answer, or no connection made), its base
-    DeviceStatusWriteFailed when the write may have applied (`_reserve_attempt` reads the
-    difference). The create, scheduled activation, and PATCH paths wrap the call in
-    retry_with_backoff; a release is repeated by the sweep. Every attempt re-sends the
-    same list, and the same status sent again changes nothing, so a retry after an
-    attempt whose outcome is unknown (a timeout after inventory committed) converges on
-    every device at `status`.
+
+def _check_status_answer(resp: httpx.Response, status: str, sent: list[uuid.UUID], number: int):
+    """What inventory's 200 to a status batch says about the write's number (INV-STATUS-15).
+    Raises `StatusWriteOutrun` or `StatusWriteUnconfirmed`; else the write is the newest one
+    of every device it lists, and stays that until a higher number comes."""
+    try:
+        body = read_json_body(resp, expect=dict)
+    except UpstreamBodyUnusable:
+        body = {}
+    newer = body.get("newer_number")
+    if body.get("write_number") != number or not (newer is None or _is_json_integer(newer)):
+        logger.warning(
+            "Inventory did not confirm the number of a device status write; an inventory of "
+            "an earlier release does not, and the write is made again until one does",
+            extra={"action": "device_status_write_unconfirmed", "write_number": number},
+        )
+        raise StatusWriteUnconfirmed("inventory did not confirm the write", answered=True)
+    if newer is not None:
+        raise StatusWriteOutrun(newer)
+    at_status = body.get("device_ids")
+    left = [str(d) for d in sent if isinstance(at_status, list) and str(d) not in at_status]
+    if left and status == "RESERVED":
+        logger.warning(
+            "%d device(s) of a reservation keep the status an admin has set",
+            len(left),
+            extra={"action": "hold_leaves_admin_status", "device_ids": left},
+        )
+
+
+async def _update_device_statuses(device_ids: list[uuid.UUID], status: str, number: int) -> None:
+    """Set the devices of `device_ids` that are at the one status `status` follows
+    (`_CHANGES_ONLY`) to `status` in inventory, with ONE call to `POST /devices/status/batch`
+    (issue #1351), which applies the whole list in one transaction or none of it. Inventory
+    leaves a device at any other status as it is, and one that a write with a higher number
+    than `number` has come to first (INV-STATUS-14, INV-STATUS-15).
+
+    `write_device_statuses` is the one caller: it draws the number and knows which status is
+    each device's. Raises `DeviceStatusWriteFailed` when inventory did not take the call or
+    its answer says less than that the write stands; the failures are logged here.
 
     A device inventory has no row for counts as released when status is "AVAILABLE"
     (issue #716, RES-HOLD-6): a device execution already deleted (a dynamic-only
@@ -2930,7 +2952,7 @@ async def _update_device_statuses(
     if not settings.internal_api_token or not device_ids:
         return
     remaining = list(dict.fromkeys(device_ids))
-    condition = {} if only_from is None else {"only_from": only_from}
+    write = {"status": status, "only_from": _CHANGES_ONLY[status], "write_number": number}
     try:
         async with httpx.AsyncClient(verify=_TLS) as client:
             # At most one call per distinct id: each 404 that drops ids drops at
@@ -2939,7 +2961,7 @@ async def _update_device_statuses(
             for _ in range(len(remaining)):
                 resp = await client.post(
                     f"{settings.inventory_service_url}/devices/status/batch",
-                    json={"device_ids": [str(d) for d in remaining], "status": status, **condition},
+                    json={"device_ids": [str(d) for d in remaining], **write},
                     headers={"X-Internal-Token": settings.internal_api_token},
                     timeout=10.0,
                 )
@@ -2950,7 +2972,7 @@ async def _update_device_statuses(
                 )
                 if not gone:
                     resp.raise_for_status()
-                    return
+                    break
                 for did in remaining:
                     if did in gone:
                         logger.info(
@@ -2961,7 +2983,8 @@ async def _update_device_statuses(
                 remaining = [d for d in remaining if d not in gone]
                 if not remaining:
                     return
-            raise RuntimeError("inventory's not-found answers dropped no device")
+            else:
+                raise RuntimeError("inventory's not-found answers dropped no device")
     except Exception as exc:
         logger.error(
             "Failed to set %d device(s) status to %s (%s)",
@@ -2974,42 +2997,72 @@ async def _update_device_statuses(
             },
             exc_info=traceback_for(exc),
         )
-        error = StatusBatchNotApplied if _batch_not_applied(exc) else DeviceStatusWriteFailed
-        failure = error(
+        failure = DeviceStatusWriteFailed(
             f"inventory status update failed for {len(remaining)} device(s): "
             f"{[str(d) for d in remaining]}",
             answered=not isinstance(exc, httpx.TransportError),
         )
     else:
+        _check_status_answer(resp, status, remaining, number)
         return
     # Raised outside the except block, so the HTTP error (which can quote the
     # inventory URL) is not chained onto it (RES-UPSTREAM-3).
-    if raise_on_failure:
-        raise failure
+    raise failure
 
 
-@dataclass
-class _ReserveOutcome:
-    """Whether any attempt of one RESERVED write may have applied it (issue #1351)."""
+async def write_device_statuses(db: AsyncSession, device_ids: list[uuid.UUID]) -> set[uuid.UUID]:
+    """THE write of exclusive devices' statuses, for a hold that begins and for one that ends
+    (RES-HOLD-14, issue #2533): RESERVED for each device a reservation in {PENDING_PROVISION,
+    ACTIVE} has now, AVAILABLE for each other one. Returns those a reservation has.
 
-    may_have_applied: bool = False
+    A caller never says which status it wants. What it knows may be out of date by the time
+    inventory applies the write, so who has the devices is read here, together with a number
+    that is higher the later it was read (`status_number.draw`), and inventory leaves out a
+    write that comes after one with a higher number. So once a write made after a change has
+    been answered, no write made before it can undo that, however late it is applied, and no
+    lock and no connection is held while inventory answers.
+
+    `db` must have nothing uncommitted: this commits it. Raises `DeviceStatusWriteFailed`
+    when a write is to be made again, and whatever the database raises.
+    """
+    number = await status_number.draw(db)
+    held = await _devices_a_reservation_holds(db, device_ids)
+    await db.commit()
+    reserved = [d for d in device_ids if d in held]
+    free = [d for d in device_ids if d not in held]
+    # Started together: they list different devices, and a caller waits for one time-out.
+    writes = []
+    if reserved:
+        writes.append(_update_device_statuses(reserved, "RESERVED", number))
+    if free:
+        writes.append(_update_device_statuses(free, "AVAILABLE", number))
+    ended = await asyncio.gather(*writes, return_exceptions=True)
+    unconfirmed = None
+    for failure in (e for e in ended if isinstance(e, BaseException)):
+        if isinstance(failure, StatusWriteUnconfirmed):
+            unconfirmed = failure
+        elif not isinstance(failure, StatusWriteOutrun):
+            raise failure
+        # A higher number handed out here was drawn after this one, so what it wrote is newer.
+        elif await status_number.catch_up(db, failure.newer):
+            raise failure
+    if unconfirmed is not None:
+        raise unconfirmed
+    return held
 
 
-async def _reserve_attempt(device_ids: list[uuid.UUID], outcome: _ReserveOutcome) -> None:
-    """One attempt to set `device_ids` RESERVED, recorded on `outcome`. The create
-    and PATCH paths retry it, and one `outcome` spans all their attempts: an earlier
-    attempt whose answer was lost may have applied the batch before a later one was
-    refused, so any attempt that did not fail with `StatusBatchNotApplied` (a 4xx
-    answer, or no connection made) marks the write as possibly applied, and so does a
-    success (RES-HOLD-11)."""
-    try:
-        await _update_device_statuses(device_ids, "RESERVED", raise_on_failure=True)
-    except StatusBatchNotApplied:
-        raise
-    except Exception:
-        outcome.may_have_applied = True
-        raise
-    outcome.may_have_applied = True
+async def reserve_devices(db: AsyncSession, device_ids: list[uuid.UUID]) -> None:
+    """Set the exclusive devices a reservation has just come to hold RESERVED, three attempts.
+    Each is a write of its own (`write_device_statuses`), so one made after a cancel has ended
+    the hold reserves nothing. Raises what the last attempt did."""
+
+    async def attempt() -> None:
+        try:
+            await write_device_statuses(db, device_ids)
+        except StatusWriteUnconfirmed:
+            pass  # taken; the sweep looks again at every device a reservation has
+
+    await retry_with_backoff(attempt, attempts=3, initial_delay=0.5, factor=2.0, max_delay=5.0)
 
 
 async def _acquire_device_locks(db: AsyncSession, device_ids: list[uuid.UUID]) -> None:
@@ -3017,9 +3070,8 @@ async def _acquire_device_locks(db: AsyncSession, device_ids: list[uuid.UUID]) -
 
     `_claim_device_windows` (issue #1952), the gate every booking writer passes, calls
     it to serialize concurrent writers of the same device: without it both see no
-    conflict (the other's row is not yet committed), and both commit. A release takes the
-    same locks round its holder check and its write (`release_owed_devices`), so no
-    booking commits between the two, and `let_releases_under_way_end` waits on them.
+    conflict (the other's row is not yet committed), and both commit. No status write takes
+    them: those are ordered by their numbers (`write_device_statuses`).
 
     One lock per distinct device, taken in ascending order of the id's string form, so
     two callers whose device sets cross cannot deadlock. Locks auto-release when the
@@ -3454,14 +3506,12 @@ async def _devices_a_reservation_holds(
 
 
 class _OwedDevices(NamedTuple):
-    """The debts of one release by what inventory answers about each device. `settled`
-    needs no release, whoever has the device; what becomes of the others depends on whether
-    a reservation has it. `answered` is False when inventory gave no answer at all about
-    one of `unread`."""
+    """The debts of one release by what inventory answers about each device. `settled` needs
+    no write, whoever has the device. `answered` is False when inventory gave no answer at
+    all about one of `unread`."""
 
     settled: list[Debt]
-    available: list[Debt]
-    not_available: list[Debt]
+    to_write: list[Debt]
     unread: list[Debt]
     answered: bool
 
@@ -3471,13 +3521,11 @@ async def _judge_owed_devices(debts: list[Debt], *, context_label: str) -> _Owed
 
     Settled: a device inventory has no row for (issue #716: execution's teardown deletes a
     dynamic booking's devices), since it cannot be left RESERVED; and one that is not
-    exclusive (RES-HOLD-2). RESERVED and a status an admin has set are not told apart: what
-    is there when a write is applied decides, and inventory judges that (`_writes_owed`).
+    exclusive (RES-HOLD-2). The status it reads decides nothing: what is there when a write
+    is applied does, and inventory judges that.
     """
     records = await _fetch_devices_best_effort([d.device_id for d in debts])
-    judged = _OwedDevices(
-        [], [], [], [], not any(isinstance(r, httpx.TransportError) for r in records)
-    )
+    judged = _OwedDevices([], [], [], not any(isinstance(r, httpx.TransportError) for r in records))
     for debt, record in zip(debts, records):
         if isinstance(record, _DeviceGoneFromInventory):
             logger.info(
@@ -3496,37 +3544,10 @@ async def _judge_owed_devices(debts: list[Debt], *, context_label: str) -> _Owed
             )
             # Without the internal token no status is written at all, so no next try could
             # do more and the debt ends with this one (RES-HOLD-8).
-            (judged.unread if settings.internal_api_token else judged.not_available).append(debt)
-        elif not record.get("exclusive", True):
-            judged.settled.append(debt)
-        elif record.get("status") == "AVAILABLE":
-            judged.available.append(debt)
+            (judged.unread if settings.internal_api_token else judged.settled).append(debt)
         else:
-            judged.not_available.append(debt)
+            (judged.to_write if record.get("exclusive", True) else judged.settled).append(debt)
     return judged
-
-
-def _writes_owed(
-    judged: _OwedDevices, owed: list[Debt], held: set[uuid.UUID]
-) -> tuple[list[uuid.UUID], list[uuid.UUID], list[Debt]]:
-    """What a release does about the debts still `owed`, now that it knows which devices a
-    reservation has (`held`): the devices to set from RESERVED to AVAILABLE, those to set
-    from AVAILABLE to RESERVED, and the debts it leaves to the next try. Every other debt is
-    settled. This is the whole table, of a first try and of a repeated one:
-
-    - read, and nobody has it: released, whatever it reads. A RESERVED that inventory was
-      writing when it was read may be there by now, and one that is not RESERVED, an admin's
-      MAINTENANCE or OFFLINE too, stays as it is;
-    - reads anything but AVAILABLE and a reservation has it: left to that reservation;
-    - reads AVAILABLE and a reservation has it: set RESERVED again. An earlier try that
-      inventory did not answer in time was applied after that reservation's own write;
-    - not read: nothing, whoever has it. An admin may have set its status, and an earlier
-      try may still be applied over a holder's; the next try can read it.
-    """
-    read = [d for d in owed if d not in judged.settled and d not in judged.unread]
-    release = [d.device_id for d in read if d.device_id not in held]
-    reserve = [d.device_id for d in judged.available if d in owed and d.device_id in held]
-    return release, reserve, [d for d in owed if d in judged.unread]
 
 
 async def release_owed_devices(
@@ -3535,72 +3556,121 @@ async def release_owed_devices(
     device_ids: list[uuid.UUID],
     *,
     context_label: str,
-    repeated: bool = False,
 ) -> None:
-    """THE release of exclusive devices (RES-HOLD-3, RES-HOLD-12, issue #2384): set back to
-    AVAILABLE those of `device_ids` whose release `reservation_id` still owes, and settle
-    the debt. Every path that ends a hold stores the debt first (`owe`) and comes here,
-    right after its commit through `_release_exclusive_devices_best_effort`, and again
-    from the sweep (`repeated`) until inventory has taken it.
+    """Carry out what `reservation_id` still owes about `device_ids` (RES-HOLD-12, issue
+    #2384): give each the status that is true of it now (`write_device_statuses`), and settle
+    the debt once inventory has confirmed that. Every path that ends a hold stores the debt
+    first (`owe`) and comes here, right after its commit through
+    `_release_exclusive_devices_best_effort`, and again from the sweep.
 
-    A device a reservation in {PENDING_PROVISION, ACTIVE} has by now is not released: the
-    status is that reservation's, whose own end owes the release anew. The holder check and
-    the write stand under the devices' advisory locks, which every booking takes before it
-    commits (RES-CONFLICT-4), so a booking is either seen here or marks its devices after
-    this write. The same locks cover the RESERVED that puts a holder's status right
-    (`_writes_owed`), so the holder's own release waits for it and comes last.
+    A device a reservation has by now is not released. That may be the one that owes it, put
+    back to PENDING and claimed again since, or one the sweep found AVAILABLE under it.
 
-    Each write names the status it changes and inventory judges that under its row lock, so
-    a status an admin sets after the read stands.
-
-    A `repeated` try takes the locks before it reads: an earlier try of the same debt may be
-    applied while it waits for them, over the status of the reservation it then finds. A
-    first try has no earlier one, and a request holds no lock and no connection while it
-    reads.
-
-    `db` is a session of this call's own. It holds one connection while inventory takes a
-    write, and in a repeated try while the device is read too. Raises
-    `DeviceStatusWriteFailed` when inventory did not take one or a debt is left to the next
-    try, and whatever the database raises; every debt it did not settle stays.
+    `db` is a session of this call's own, and holds no connection while inventory answers.
+    Raises `DeviceStatusWriteFailed` when inventory did not take a write or a debt is left to
+    the next try, and whatever the database raises; every debt it did not settle stays.
     """
     debts = await owed_release.read(db, reservation_id, device_ids)
     await db.commit()
     if not debts:
         return
-    if repeated:
-        await _acquire_device_locks(db, [d.device_id for d in debts])
     judged = await _judge_owed_devices(debts, context_label=context_label)
-    undecided = [*judged.available, *judged.not_available, *judged.unread]
-    await _acquire_device_locks(db, [d.device_id for d in undecided])
-    owed = await owed_release.confirm(db, debts)
-    held = await _devices_a_reservation_holds(db, [d.device_id for d in undecided if d in owed])
-    for device_id in sorted(held, key=str):
-        logger.info(
-            "Reservation %s: not releasing device %s, a reservation holds it",
-            reservation_id,
-            device_id,
-            extra={
-                "action": "release_skipped_device_held",
-                "reservation_id": str(reservation_id),
-                "device_id": str(device_id),
-            },
-        )
-    release, reserve, left = _writes_owed(judged, owed, held)
-    if release:
-        await _update_device_statuses(
-            release, "AVAILABLE", only_from="RESERVED", raise_on_failure=True
-        )
-    if reserve:
-        await _update_device_statuses(
-            reserve, "RESERVED", only_from="AVAILABLE", raise_on_failure=True
-        )
-    await owed_release.settle(db, [d for d in owed if d not in left])
+    await owed_release.settle(db, judged.settled)
+    if judged.to_write:
+        held = await write_device_statuses(db, [d.device_id for d in judged.to_write])
+        for device_id in sorted(held, key=str):
+            logger.info(
+                "Reservation %s: not releasing device %s, a reservation holds it",
+                reservation_id,
+                device_id,
+                extra={
+                    "action": "release_skipped_device_held",
+                    "reservation_id": str(reservation_id),
+                    "device_id": str(device_id),
+                },
+            )
+        await owed_release.settle(db, judged.to_write)
     await db.commit()
-    if left:
+    if judged.unread:
         raise DeviceStatusWriteFailed(
-            f"the release of {len(left)} device(s) is left to the next try",
+            f"the release of {len(judged.unread)} device(s) is left to the next try",
             answered=judged.answered,
         )
+
+
+async def owe_held_devices_shown_available(db: AsyncSession) -> None:
+    """Store as owed every exclusive device that a reservation in {PENDING_PROVISION, ACTIVE}
+    has and that inventory shows AVAILABLE, so that the sweep sets it RESERVED (RES-HOLD-15,
+    issue #2532). A hold needs no row of its own to be remembered by: the reservation that has
+    the device is one, so this asks inventory for the status of each device so held, one call
+    for `HELD_DEVICES_BATCH` of them.
+
+    It asks nobody why the status is wrong: the write of an edit was not taken, a process
+    stopped before it, a write of an inventory that does not judge numbers came late, or an
+    admin set AVAILABLE. A device whose write is under way right now is written once more,
+    which changes nothing.
+
+    Raises `DeviceStatusWriteFailed` at the first call without a usable answer; what the calls
+    before it found is stored.
+    """
+    if not settings.internal_api_token:
+        return
+    rows = await db.execute(
+        select(ReservationDevice.device_id, Reservation.id)
+        .join(Reservation, Reservation.id == ReservationDevice.reservation_id)
+        .where(Reservation.status.in_(_DEVICE_HOLDING_STATUSES))
+    )
+    holders = {device_id: reservation_id for device_id, reservation_id in rows}
+    await db.commit()
+    device_ids = sorted(holders)
+    for start in range(0, len(device_ids), HELD_DEVICES_BATCH):
+        shown = await _devices_shown_available(device_ids[start : start + HELD_DEVICES_BATCH])
+        for device_id in shown:
+            logger.warning(
+                "Reservation %s has device %s, which inventory shows AVAILABLE; "
+                "setting it RESERVED",
+                holders[device_id],
+                device_id,
+                extra={
+                    "action": "held_device_shown_available",
+                    "reservation_id": str(holders[device_id]),
+                    "device_id": str(device_id),
+                },
+            )
+        await owed_release.owe_unless_owed(db, [(holders[d], d) for d in shown])
+        await db.commit()
+
+
+async def _devices_shown_available(device_ids: list[uuid.UUID]) -> list[uuid.UUID]:
+    """Those of `device_ids` that inventory's batch read shows AVAILABLE and exclusive."""
+    try:
+        resp = await call_service(
+            settings.inventory_service_url,
+            "POST",
+            "/internal/devices/batch",
+            json_body={"device_ids": [str(d) for d in device_ids]},
+            timeout=10.0,
+            auth=InternalTokenAuth(token=settings.internal_api_token),
+        )
+        resp.raise_for_status()
+        shown = set()
+        for entry in read_json_body(resp, expect=list):
+            if not isinstance(entry, dict) or not _is_uuid_text(entry.get("id")):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+            if entry.get("status") == "AVAILABLE" and entry.get("exclusive", True):
+                shown.add(uuid.UUID(entry["id"]))
+    except (httpx.HTTPError, UpstreamBodyUnusable) as exc:
+        logger.warning(
+            "Could not read the statuses of %d held device(s) (%s); the next tick reads them",
+            len(device_ids),
+            failure_label(exc),
+            extra={"action": "held_devices_read_failed"},
+            exc_info=traceback_for(exc),
+        )
+        answered = not isinstance(exc, httpx.TransportError)
+    else:
+        return [d for d in device_ids if d in shown]
+    raise DeviceStatusWriteFailed("the held devices could not be read", answered=answered)
 
 
 async def _release_exclusive_devices_best_effort(
@@ -3611,14 +3681,10 @@ async def _release_exclusive_devices_best_effort(
     context_label: str = "provision failure",
     user_id: uuid.UUID | None = None,
     db: AsyncSession | None = None,
-    owe_first: bool = False,
 ) -> None:
     """The first try of a release, right after the commit that stored it as owed: one
     attempt, never raising. What it does not settle stays owed, and the sweep repeats it
     (RES-HOLD-7), so a caller waits for no retry of its own.
-
-    `owe_first` is for a caller whose own transaction ended no hold and so stored nothing
-    (`_revert_flipped_devices_best_effort`): the debt is committed here, before the try.
 
     `context_label` names the caller's operation in the log lines, `log_action` is the
     action of the one logged when the try fails, and `user_id`, when given, is on it. The
@@ -3631,9 +3697,6 @@ async def _release_exclusive_devices_best_effort(
     own = AsyncSessionLocal() if db is None else AsyncSession(db.bind, expire_on_commit=False)
     try:
         async with own:
-            if owe_first:
-                await owed_release.owe(own, reservation_id, device_ids)
-                await own.commit()
             await release_owed_devices(own, reservation_id, device_ids, context_label=context_label)
     except Exception as exc:
         extra = {
@@ -3653,69 +3716,42 @@ async def _release_exclusive_devices_best_effort(
         )
 
 
-async def let_releases_under_way_end(device_ids: list[uuid.UUID]) -> None:
-    """Wait until no release that looked for holders before now is still writing one of
-    `device_ids`. A scheduled reservation takes its hold with no device lock (its claim
-    holds the row lock, RES-CONFLICT-4), so it calls this between committing the claim and
-    setting its devices RESERVED: a release after this sees the claim, and one before it
-    has written its AVAILABLE."""
-    async with AsyncSessionLocal() as db:
-        await _acquire_device_locks(db, device_ids)
-        await db.commit()
-
-
-async def _revert_flipped_devices_best_effort(
+async def end_fork_and_release_devices(
     reservation_id: uuid.UUID,
     device_ids: list[uuid.UUID],
+    log_action: str,
     *,
+    context_label: str = "provision failure",
+    user_id: uuid.UUID | None = None,
     db: AsyncSession | None = None,
-    log_action: str = "reservation_lost_activation_revert_failed",
 ) -> None:
-    """Best-effort release of the devices an activation may have reserved, once the
-    row no longer holds them (issues #899, #898, #1351).
+    """What every path that ends a reservation owes after its commit: release the devices, and
+    freeze the fork as the as-built record (ADR 0006 Decision 5).
 
-    The status batch is all or nothing, so after an activation's flip either every
-    device in it is RESERVED or none changed; an attempt whose outcome is unknown (a
-    timeout, a read error after the request was sent, a 5xx) may be either. So a
-    caller passes the whole set it tried to reserve when its write applied or may
-    have applied, and an empty list when every attempt was a known refusal (a 4xx,
-    or no connection made: RES-HOLD-11), never a subset:
-
-    - a create or scheduled activation that lost its status CAS (a cancel committed
-      during the inventory flip window) after its write succeeded;
-    - the create path's flip failure (RES-CREATE-15) that lost its CAS to a cancel;
-    - the scheduled path's flip failure, which reverted the row to PENDING, holding
-      nothing; it passes the whole set whatever the attempts answered, since a
-      same-tick predecessor's release skipped these devices because the row held
-      them as PENDING_PROVISION (issue #898);
-    - a PATCH whose row left ACTIVE while it reserved the added devices.
-
-    Those devices belong to nobody now, so their release is owed, stored here since the
-    caller's own transition did not store it for them, and tried once
-    (`_release_exclusive_devices_best_effort`). After an outcome that in fact wrote
-    nothing the devices still read AVAILABLE, and the release changes nothing. A failure is
-    logged with `log_action` and the reservation id, never raised.
+    Neither raises, and the sweep repeats each by itself. `device_ids` is empty when the
+    reservation held none. The transaction of `db`, a request's session, is ended first
+    (RES-POOL-1).
     """
+    if db is not None:
+        await _end_read_transaction(db)
     await _release_exclusive_devices_best_effort(
         reservation_id,
         device_ids,
         log_action,
-        context_label="lost or failed activation",
+        context_label=context_label,
+        user_id=user_id,
         db=db,
-        owe_first=True,
     )
+    await _archive_reservation_fork_best_effort(reservation_id)
 
 
-async def _lost_activation_race(
-    db: AsyncSession,
-    reservation: Reservation,
-    flipped: list[uuid.UUID],
-) -> Reservation:
-    """Clean loser path for create_reservation's status CAS (issue #899).
+async def _lost_activation_race(db: AsyncSession, reservation: Reservation) -> Reservation:
+    """Clean loser path for create_reservation's status CAS (issue #899): no event, no fork,
+    and the row as the winner left it.
 
-    No event, no fork. Release `flipped`, what this call's write may have reserved
-    (the whole set it tried to reserve, or nothing after a known refusal,
-    RES-HOLD-11), holder-aware, then return the row as the winner left it.
+    Nothing is taken back. The winner stored that its row's devices are owed, and gives each
+    the status that is true after its commit with a newer number than this create's writes
+    have, so none of those lands after it (RES-HOLD-14).
     """
     logger.warning(
         "Reservation %s left PENDING_PROVISION during the inventory flip; not activating",
@@ -3723,28 +3759,19 @@ async def _lost_activation_race(
         extra={"action": "reservation_create_lost_race", "reservation_id": str(reservation.id)},
     )
     await db.refresh(reservation)
-    await _revert_flipped_devices_best_effort(reservation.id, flipped, db=db)
     return reservation
 
 
 async def _fail_create_after_its_flip(
     db: AsyncSession,
     reservation: Reservation,
-    tried: list[uuid.UUID],
+    device_ids: list[uuid.UUID],
     user_id: uuid.UUID,
     exc: Exception,
 ) -> bool:
-    """End a create whose exclusive devices inventory did not set RESERVED: the row lands
-    FAILED with its event, and `tried` is released. False, with nothing done, when a
-    cancel took the row first.
-
-    `tried` is what the create may have reserved (RES-HOLD-11): the whole batch when an
-    attempt's outcome is unknown (a timeout after inventory committed may have reserved
-    every device), nothing when every attempt was refused with a 4xx or never reached
-    inventory. After a known refusal the request has nothing of its own to take back and
-    tries no release. One is owed all the same, as after every hold: another reservation's
-    release may have been settled because this row had the device, which then still reads
-    RESERVED. The sweep makes it.
+    """End a create whose exclusive devices, `device_ids`, inventory did not set RESERVED:
+    the row lands FAILED with its event, and they are released. False, with nothing done,
+    when a cancel took the row first.
     """
     # Compare-and-swap out of PENDING_PROVISION (issue #899): the flip window is seconds
     # long, and a cancel committed inside it owns the row.
@@ -3774,7 +3801,7 @@ async def _fail_create_after_its_flip(
     # A FAILED row holds nothing (RES-HOLD-1), so devices left RESERVED would be orphaned
     # and unbookable (issues #996, #1351).
     await _release_exclusive_devices_best_effort(
-        reservation.id, tried, "reservation_provision_revert_failed", db=db
+        reservation.id, device_ids, "reservation_provision_revert_failed", db=db
     )
     logger.error(
         "Reservation provisioning failed: %s",
@@ -3995,20 +4022,13 @@ async def create_reservation(
     if exclusive_uuid_ids:
         # One all-or-nothing batch (issue #1351): after it either every exclusive
         # device is RESERVED or none changed, so no attempt leaves a partial flip.
-        # `outcome` records whether any attempt may have applied it.
-        outcome = _ReserveOutcome()
         try:
-            await retry_with_backoff(
-                lambda: _reserve_attempt(exclusive_uuid_ids, outcome),
-                attempts=3,
-                initial_delay=0.5,
-                factor=2.0,
-                max_delay=5.0,
-            )
+            await reserve_devices(db, exclusive_uuid_ids)
         except Exception as exc:
-            tried = exclusive_uuid_ids if outcome.may_have_applied else []
-            if not await _fail_create_after_its_flip(db, reservation, tried, user_id, exc):
-                return await _lost_activation_race(db, reservation, tried)
+            if not await _fail_create_after_its_flip(
+                db, reservation, exclusive_uuid_ids, user_id, exc
+            ):
+                return await _lost_activation_race(db, reservation)
             raise UpstreamUnavailable(INVENTORY_RESERVE_FAILED) from exc
 
         if has_dynamic:
@@ -4023,7 +4043,7 @@ async def create_reservation(
             if not await _claim_provision_transition(
                 db, reservation.id, ReservationStatus.PENDING_PROVISION
             ):
-                return await _lost_activation_race(db, reservation, exclusive_uuid_ids)
+                return await _lost_activation_race(db, reservation)
             await enqueue_event(
                 db,
                 OutboxEvent,
@@ -4032,10 +4052,10 @@ async def create_reservation(
             )
         else:
             # Compare-and-swap into ACTIVE (issue #899): a cancel that committed
-            # during the flip window wins and this call stages no event, creates
-            # no fork, and reverts the devices it flipped.
+            # during the flip window wins and this call stages no event and creates
+            # no fork.
             if not await _claim_provision_transition(db, reservation.id, ReservationStatus.ACTIVE):
-                return await _lost_activation_race(db, reservation, exclusive_uuid_ids)
+                return await _lost_activation_race(db, reservation)
             # Re-read so the payload reflects the committed row (issue #899).
             await db.refresh(reservation)
             # Stage reservation.created in the same transaction that lands the row
@@ -4363,17 +4383,15 @@ async def apply_provision_result(
                 "error_class": error_class,
             },
         )
-    await _release_exclusive_devices_best_effort(
+    # The fork is archived on failure too: it captures intended wiring regardless of the
+    # provisioning outcome. The success branch does NOT archive: it activates and
+    # (re)creates the fork.
+    await end_fork_and_release_devices(
         reservation.id,
         list(reservation.device_ids),
         "reservation_provision_failed_release",
         db=db,
     )
-    # Archive the fork as the as-built record even on failure (ADR 0006 Decision 5):
-    # the fork captures intended wiring regardless of the provisioning outcome. The
-    # FAILED transition already committed above; this best-effort call never strands
-    # it. The success branch does NOT archive: it activates and (re)creates the fork.
-    await _archive_reservation_fork_best_effort(reservation.id)
     return reservation, True
 
 
@@ -4996,44 +5014,28 @@ async def _hold_added_devices_after_edit(
 ) -> None:
     """Set devices a committed PATCH added to an ACTIVE row to RESERVED (issue #994).
 
-    Runs AFTER the edit committed, so a failed commit never touches inventory.
-    Three attempts, the create path's retry; a write that still fails is logged
-    (`reservation_update_hold_failed`) and the edit stands, by decision: the edit
-    already committed and the conflict check reads reservations' own rows, so no
-    double booking follows, and reverting a committed device-set change from
-    here would race the owner's next edit. Inventory shows the device AVAILABLE
-    until the next transition of the row writes it.
+    Runs AFTER the edit committed, so a failed commit never touches inventory. A write that
+    fails three times is logged (`reservation_update_hold_failed`) and the edit stands, by
+    decision: the edit already committed and the conflict check reads reservations' own rows,
+    so no double booking follows, and reverting a committed device-set change from here would
+    race the owner's next edit. The sweep finds the device AVAILABLE and sets it (RES-HOLD-15).
 
-    Then, when the write succeeded or may have applied, what the row holds is read
-    again: a cancel, an auto-complete, or a later edit that took one of these devices
-    off may have committed since, and its own release may have come before this
-    write. Every device of this call that the row no longer holds is put back,
-    holder-aware (the same release a lost create uses). The batch is all or
-    nothing, and a failed attempt whose outcome is unknown may have reserved them
-    all, so each of those is released whatever the attempts answered (issue #1351).
-    When every attempt was a known refusal (a 4xx, or no connection made) nothing was
-    written and nothing is released (RES-HOLD-11). A change that commits after the
-    re-read releases the device itself, since the row then had it. The transaction of
-    `db`, the request's session, is ended before inventory is asked and the re-read has a
-    session of its own (RES-POOL-1), so a connection lost while inventory answers cannot
-    fail it. A re-read that fails all the same changes no answer: every device of this call
-    is then taken for given up, and the release leaves those the row holds alone.
+    A cancel, an auto-complete, or a later edit that takes one of these devices off meanwhile
+    needs nothing from here: its own write is the newer one (RES-HOLD-14). The transaction of
+    `db`, the request's session, is ended first and the write has a session of its own, so a
+    connection the request has lost does not stop it, and none is held while inventory
+    answers (RES-POOL-1).
     """
     if not device_ids:
         return
     await _end_read_transaction(db)
-    outcome = _ReserveOutcome()
     try:
-        await retry_with_backoff(
-            lambda: _reserve_attempt(device_ids, outcome),
-            attempts=3,
-            initial_delay=0.5,
-            factor=2.0,
-            max_delay=5.0,
-        )
+        async with AsyncSession(db.bind, expire_on_commit=False) as own:
+            await reserve_devices(own, device_ids)
     except Exception as exc:
         logger.error(
-            "Reservation %s: inventory hold of added devices failed after retries",
+            "Reservation %s: inventory hold of added devices failed after retries; "
+            "the sweep repeats it",
             reservation_id,
             extra={
                 "action": "reservation_update_hold_failed",
@@ -5043,47 +5045,6 @@ async def _hold_added_devices_after_edit(
             },
             exc_info=traceback_for(exc),
         )
-    if not outcome.may_have_applied:
-        return
-    still_held = select(ReservationDevice.device_id).where(
-        ReservationDevice.reservation_id == Reservation.id,
-        Reservation.id == reservation_id,
-        Reservation.status.in_(_DEVICE_HOLDING_STATUSES),
-    )
-    try:
-        async with AsyncSession(db.bind, expire_on_commit=False) as own:
-            held = set((await own.execute(still_held)).scalars())
-    except Exception as exc:
-        logger.warning(
-            "Reservation %s: could not read which added devices it still has; "
-            "releasing those no reservation holds (%s)",
-            reservation_id,
-            type(exc).__name__,
-            extra={
-                "action": "reservation_update_hold_recheck_failed",
-                "reservation_id": str(reservation_id),
-                "error_class": type(exc).__name__,
-            },
-        )
-        held = set()
-    given_up = [d for d in device_ids if d not in held]
-    if not given_up:
-        return
-    logger.warning(
-        "Reservation %s gave up added devices while they were being reserved; reverting them",
-        reservation_id,
-        extra={
-            "action": "reservation_update_hold_reverted",
-            "reservation_id": str(reservation_id),
-            "device_ids": [str(d) for d in given_up],
-        },
-    )
-    await _revert_flipped_devices_best_effort(
-        reservation_id,
-        given_up,
-        db=db,
-        log_action="reservation_update_hold_revert_failed",
-    )
 
 
 def _held_instance_device_ids(
@@ -5614,15 +5575,6 @@ async def update_reservation(
     # (RES-HOLD-1). PENDING_PROVISION is refused above, so that means ACTIVE.
     if observed_status in _DEVICE_HOLDING_STATUSES:
         await _hold_added_devices_after_edit(db, reservation.id, added_exclusive_uuids, user_id)
-        if removed_ids:
-            await _release_exclusive_devices_best_effort(
-                reservation.id,
-                removed_ids,
-                "reservation_update_release_failed",
-                context_label="device removal",
-                user_id=user_id,
-                db=db,
-            )
 
     # Decision 6 REMOVE half (ADR 0009 phase 7): a device removed from an ACTIVE
     # reservation releases its wiring through the fork's saved INTENDED set (cabling's
@@ -5633,6 +5585,14 @@ async def update_reservation(
     # prune 404s to a no-op) and are skipped outright; the ADD half deliberately
     # wires nothing until a fork save.
     if removed_ids and observed_status == ReservationStatus.ACTIVE:
+        await _release_exclusive_devices_best_effort(
+            reservation.id,
+            removed_ids,
+            "reservation_update_release_failed",
+            context_label="device removal",
+            user_id=user_id,
+            db=db,
+        )
         # The prune stores its outcome in sessions of its own (issue #2013).
         await _end_read_transaction(db)
         await _prune_removed_devices_from_fork_best_effort(reservation.id, removed_ids)
@@ -5966,20 +5926,14 @@ async def cancel_reservation(
     # The booking is already CANCELLED at this point, and its transaction stored that the
     # release of its devices is owed. A release that fails here changes nothing about the
     # cancel: the expiration sweep repeats it until inventory takes it (RES-HOLD-12).
-    if held_devices:
-        await _release_exclusive_devices_best_effort(
-            reservation.id,
-            list(reservation.device_ids),
-            "reservation_cancel_release_failed",
-            context_label="cancel",
-            user_id=user_id,
-            db=db,
-        )
-
-    # Freeze the fork as the as-built record now that the reservation is CANCELLED
-    # (ADR 0006 Decision 5). Best-effort: the cancel already committed and its
-    # devices are being released; an archive failure must not strand the teardown.
-    await _archive_reservation_fork_best_effort(reservation.id)
+    await end_fork_and_release_devices(
+        reservation.id,
+        list(reservation.device_ids) if held_devices else [],
+        "reservation_cancel_release_failed",
+        context_label="cancel",
+        user_id=user_id,
+        db=db,
+    )
 
     return reservation
 
@@ -6059,7 +6013,7 @@ async def release_reservation(
 
     # As on a cancel: the reservation stays COMPLETED even if this fails, and the sweep
     # repeats the release.
-    await _release_exclusive_devices_best_effort(
+    await end_fork_and_release_devices(
         reservation.id,
         list(reservation.device_ids),
         "reservation_release_inventory_failed",
@@ -6067,10 +6021,5 @@ async def release_reservation(
         user_id=user_id,
         db=db,
     )
-
-    # Freeze the fork as the as-built record now that the reservation is COMPLETED
-    # (ADR 0006 Decision 5). Best-effort, mirroring cancel: COMPLETED already
-    # committed; an archive failure must not strand the teardown.
-    await _archive_reservation_fork_best_effort(reservation.id)
 
     return reservation

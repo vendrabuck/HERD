@@ -30,6 +30,7 @@ from app.models.reservation import (
     TopologyType,
 )
 from app.schemas.reservation import ReservationUpdate, _naive_as_utc
+from app.services import owed_release
 from app.services.reservation_service import (
     TopologyDeviceNotMember,
     TopologyRoutingIntentInvalid,
@@ -987,6 +988,13 @@ async def test_cancel_reservation_all_non_exclusive_skips_inventory():
 # never revisited.
 
 
+async def _owe(reservation_id, *device_ids):
+    """What the transaction that ended the hold stored."""
+    async with TestSessionLocal() as db:
+        await owed_release.owe(db, reservation_id, device_ids)
+        await db.commit()
+
+
 @pytest.mark.asyncio
 async def test_release_exclusive_devices_best_effort_tries_once_and_swallows_the_failure(
     caplog,
@@ -995,6 +1003,7 @@ async def test_release_exclusive_devices_best_effort_tries_once_and_swallows_the
     issue #2384), swallows the exception, and emits the structured failure log the caller passes in
     as log_action."""
     reservation_id = uuid.uuid4()
+    await _owe(reservation_id, DEVICE_A)
     update_mock = AsyncMock(side_effect=RuntimeError("inventory 503"))
     with (
         patch("app.services.reservation_service.AsyncSessionLocal", TestSessionLocal),
@@ -1008,7 +1017,6 @@ async def test_release_exclusive_devices_best_effort_tries_once_and_swallows_the
         await _release_exclusive_devices_best_effort(
             reservation_id,
             [DEVICE_A],
-            owe_first=True,
             log_action="reservation_provision_failed_release",
         )
 
@@ -1031,6 +1039,7 @@ async def test_release_exclusive_devices_best_effort_honors_caller_log_action(ca
     helper, and that action name (not the provision-result sibling's) is what
     lands in the structured log."""
     reservation_id = uuid.uuid4()
+    await _owe(reservation_id, DEVICE_A)
     update_mock = AsyncMock(side_effect=RuntimeError("inventory 503"))
     with (
         patch("app.services.reservation_service.AsyncSessionLocal", TestSessionLocal),
@@ -1042,7 +1051,7 @@ async def test_release_exclusive_devices_best_effort_honors_caller_log_action(ca
         caplog.at_level("ERROR", logger="app.services.reservation_service"),
     ):
         await _release_exclusive_devices_best_effort(
-            reservation_id, [DEVICE_A], owe_first=True, log_action="provision_timeout_release"
+            reservation_id, [DEVICE_A], log_action="provision_timeout_release"
         )
 
     assert update_mock.await_count == 1
@@ -1058,6 +1067,7 @@ async def test_release_exclusive_devices_best_effort_includes_user_id_when_suppl
     acting user, which the helper did not carry before)."""
     reservation_id = uuid.uuid4()
     user_id = uuid.uuid4()
+    await _owe(reservation_id, DEVICE_A)
     update_mock = AsyncMock(side_effect=RuntimeError("inventory 503"))
     with (
         patch("app.services.reservation_service.AsyncSessionLocal", TestSessionLocal),
@@ -1073,7 +1083,6 @@ async def test_release_exclusive_devices_best_effort_includes_user_id_when_suppl
             [DEVICE_A],
             "reservation_cancel_release_failed",
             user_id=user_id,
-            owe_first=True,
         )
 
     failed = [
@@ -1092,6 +1101,7 @@ async def test_release_exclusive_devices_best_effort_omits_user_id_by_default(ca
     this parameter existed (the provision-result and expiration-timeout
     callers have no acting user in scope and must keep passing none)."""
     reservation_id = uuid.uuid4()
+    await _owe(reservation_id, DEVICE_A)
     update_mock = AsyncMock(side_effect=RuntimeError("inventory 503"))
     with (
         patch("app.services.reservation_service.AsyncSessionLocal", TestSessionLocal),
@@ -1105,7 +1115,6 @@ async def test_release_exclusive_devices_best_effort_omits_user_id_by_default(ca
         await _release_exclusive_devices_best_effort(
             reservation_id,
             [DEVICE_A],
-            owe_first=True,
             log_action="reservation_provision_failed_release",
         )
 

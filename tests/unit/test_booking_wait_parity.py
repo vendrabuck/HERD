@@ -113,7 +113,7 @@ REQUEST_ARGUMENTS = {"timeout", "headers", "json", "params"}
 SESSIONS = {"db", "own", "session"}
 HANDED_ON = "read_exclusive"
 # How often each definition on the way to a request names the next. The create names the read
-# again and the lost activation once per way through it that ends there.
+# again once per way through it that ends there.
 CALLS = {
     "create_new_reservation": {"_fetch_visible_device_ids": 1, "create_reservation": 1},
     "_fetch_visible_device_ids": {"_fetch_visible_device_ids_strict": 1},
@@ -121,8 +121,7 @@ CALLS = {
         "_fetch_devices": 1,
         "_validate_topology_connectivity": 1,
         "_validate_dynamic_requests": 1,
-        "_reserve_attempt": 1,
-        "_lost_activation_race": 3,
+        "reserve_devices": 1,
         "_fail_create_after_its_flip": 1,
         "_create_reservation_fork_best_effort": 1,
         "_exclusive_read_with_token": 2,
@@ -133,13 +132,12 @@ CALLS = {
         "_fetch_hypervisor_internal": 1,
     },
     "_fetch_dynamic_templates": {"fetch_one": 1},
-    "_reserve_attempt": {"_update_device_statuses": 1},
+    "reserve_devices": {"attempt": 1, "write_device_statuses": 1},
+    # Its two writes, of different devices, are started together.
+    "write_device_statuses": {"_update_device_statuses": 2},
     "_fail_create_after_its_flip": {"_release_exclusive_devices_best_effort": 1},
-    "_lost_activation_race": {"_revert_flipped_devices_best_effort": 1},
-    "_revert_flipped_devices_best_effort": {"_release_exclusive_devices_best_effort": 1},
     "_release_exclusive_devices_best_effort": {"release_owed_devices": 1},
-    # Its second write is of a try the sweep repeats, never of a request's.
-    "release_owed_devices": {"_judge_owed_devices": 1, "_update_device_statuses": 2},
+    "release_owed_devices": {"_judge_owed_devices": 1, "write_device_statuses": 1},
     "_judge_owed_devices": {"_fetch_devices_best_effort": 1},
     "_create_reservation_fork_best_effort": {"_create_reservation_fork": 1, "_one_try": 1},
     "_create_reservation_fork": {"send": 1},
@@ -159,7 +157,7 @@ IN_ONE_LIMIT = {"for_device_set": "_create_reservation_fork"}
 AT_ONCE = {"_fetch_devices_best_effort"}
 # What gives a client a pool of its own; None is `**` and a name that cannot be read here.
 POOL_ARGUMENTS = {"limits", "transport", "mounts", None}
-RETRIED = {"create_reservation", "_create_reservation_fork_best_effort"}
+RETRIED = {"reserve_devices", "_create_reservation_fork_best_effort"}
 LONGEST_WITHOUT_PUSHES_SECONDS = 300.0
 
 WHAT_TO_DO = (

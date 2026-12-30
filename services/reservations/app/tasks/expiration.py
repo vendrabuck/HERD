@@ -8,7 +8,6 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 
 from herd_common.outbox import enqueue_event
-from herd_common.retry import retry_with_backoff
 from sqlalchemy import and_, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -42,15 +41,15 @@ from app.services.reservation_service import (
     _release_exclusive_devices_best_effort,
     _reservation_created_event,
     _reservation_failed_event,
-    _revert_flipped_devices_best_effort,
     _stamp_pending_prune_attempt,
-    _update_device_statuses,
     clear_fork_membership_refused,
+    end_fork_and_release_devices,
     is_fork_membership_refused,
-    let_releases_under_way_end,
     name_live_instance_devices,
+    owe_held_devices_shown_available,
     prune_fork_membership_refused,
     release_owed_devices,
+    reserve_devices,
     stage_wiring_changed,
 )
 from app.services.upstream_failure import failure_label, traceback_for
@@ -171,14 +170,8 @@ async def _activate_pending_reservation(reservation_id: uuid.UUID) -> bool:
 
     if exclusive_ids:
         try:
-            await let_releases_under_way_end(exclusive_ids)
-            await retry_with_backoff(
-                lambda: _update_device_statuses(exclusive_ids, "RESERVED", raise_on_failure=True),
-                attempts=3,
-                initial_delay=0.5,
-                factor=2.0,
-                max_delay=5.0,
-            )
+            async with AsyncSessionLocal() as db:
+                await reserve_devices(db, exclusive_ids)
         except Exception:
             # Revert the claim so a later tick retries (retry-next-tick policy),
             # as a compare-and-swap (issue #899): a cancel that won meanwhile keeps
@@ -186,17 +179,16 @@ async def _activate_pending_reservation(reservation_id: uuid.UUID) -> bool:
             async with AsyncSessionLocal() as db:
                 await _claim_provision_transition(db, reservation_id, ReservationStatus.PENDING)
                 await db.commit()
-            # PENDING holds nothing (issue #897), so release ALL of the row's
-            # exclusive devices, holder-aware (issue #898), whatever the attempts
-            # answered: a same-tick predecessor's release skipped them BECAUSE this
-            # row held them as PENDING_PROVISION, so even a batch inventory refused
-            # with a 4xx leaves them RESERVED by that predecessor, and an attempt
-            # whose outcome is unknown may have reserved the whole batch (issue
-            # #1351). Unlike the create and PATCH paths (RES-HOLD-11), this release
-            # does not depend on whether this call's write may have applied. Whether
-            # or not the CAS won, these devices belong to nobody now; a claim of the
-            # row on a later tick re-flips them.
-            await _revert_flipped_devices_best_effort(reservation_id, exclusive_ids)
+            # PENDING holds nothing (issue #897), so the revert stored that the row's
+            # devices are owed, whatever the attempts answered: a same-tick predecessor's
+            # release left them alone BECAUSE this row held them as PENDING_PROVISION
+            # (issue #898). A claim of the row on a later tick re-flips them.
+            await _release_exclusive_devices_best_effort(
+                reservation_id,
+                exclusive_ids,
+                "reservation_activation_revert_failed",
+                context_label="failed activation",
+            )
             logger.warning(
                 "Scheduled activation deferred for %s: inventory flip failed; retry next tick",
                 reservation_id,
@@ -214,9 +206,8 @@ async def _activate_pending_reservation(reservation_id: uuid.UUID) -> bool:
     async with AsyncSessionLocal() as db:
         res = await db.get(Reservation, reservation_id)
         if res is None or res.status != ReservationStatus.PENDING_PROVISION:
-            # A cancel won the flip window (issue #899); the devices this call
-            # just flipped belong to nobody, so put them back.
-            await _revert_flipped_devices_best_effort(reservation_id, exclusive_ids, db=db)
+            # A cancel won the flip window (issue #899). It gives the devices their
+            # status with a newer write than this call's (RES-HOLD-14).
             return False
         if res.dynamic_requests:
             # Gated activation (ADR 0004): a dynamic-carrying reservation stays
@@ -231,7 +222,6 @@ async def _activate_pending_reservation(reservation_id: uuid.UUID) -> bool:
             if not await _claim_provision_transition(
                 db, reservation_id, ReservationStatus.PENDING_PROVISION
             ):
-                await _revert_flipped_devices_best_effort(reservation_id, exclusive_ids, db=db)
                 return False
             await enqueue_event(
                 db, OutboxEvent, PROVISION_REQUESTED_SUBJECT, _provision_requested_event(res)
@@ -248,9 +238,8 @@ async def _activate_pending_reservation(reservation_id: uuid.UUID) -> bool:
             return True
         # Compare-and-swap into ACTIVE (issue #899), replacing the db.get re-read
         # whose milliseconds gap a cancel could still land in. The loser stages
-        # no event, creates no fork, and reverts the devices it flipped.
+        # no event and creates no fork.
         if not await _claim_provision_transition(db, reservation_id, ReservationStatus.ACTIVE):
-            await _revert_flipped_devices_best_effort(reservation_id, exclusive_ids, db=db)
             return False
         await db.refresh(res)
         await enqueue_event(db, OutboxEvent, CREATED_SUBJECT, _reservation_created_event(res))
@@ -552,22 +541,18 @@ async def _run_expiration_cycle() -> None:
         await db.commit()
 
     # Release the completed reservations' devices BEFORE activating the claimed
-    # rows (issue #898): inventory status writes are absolute, so a release that
-    # ran after a same-tick successor activation would leave the successor's
-    # device AVAILABLE.
+    # rows (issue #898), so that a same-tick successor finds the ports its wiring
+    # needs given up.
     for res in completed:
         # Holder-aware (issue #898): a successor claimed above (R2.start == R1.end)
-        # is PENDING_PROVISION and holds the device, so it is skipped here rather
-        # than flipped to AVAILABLE under the successor's activation.
-        await _release_exclusive_devices_best_effort(
+        # is PENDING_PROVISION and holds the device, so it is not flipped to AVAILABLE
+        # under the successor's activation.
+        await end_fork_and_release_devices(
             res.id,
             list(res.device_ids),
             "auto_complete_release_failed",
             context_label="auto-complete",
         )
-        # Freeze the fork as the as-built record now the reservation is COMPLETED
-        # (ADR 0006 Decision 5). Best-effort, mirroring the manual release path.
-        await _archive_reservation_fork_best_effort(res.id)
 
     # Release the devices of rows the restart backstop reverted to PENDING (issue
     # #993). The revert committed above, so the row now holds nothing; leaving its
@@ -596,13 +581,11 @@ async def _run_expiration_cycle() -> None:
     # (the create path's orphaned-RESERVED discipline: FAILED is outside the
     # conflict status set, so a RESERVED device would be unbookable forever).
     for res in stuck:
-        await _release_exclusive_devices_best_effort(
+        # A FAILED reservation's fork is archived too: it records intended wiring even
+        # though provisioning never completed.
+        await end_fork_and_release_devices(
             res.id, list(res.device_ids), "provision_timeout_release"
         )
-        # A timed-out reservation is now FAILED; archive its fork as the as-built
-        # record (ADR 0006 Decision 5). A FAILED reservation still archives: the
-        # fork records intended wiring even though provisioning never completed.
-        await _archive_reservation_fork_best_effort(res.id)
 
 
 # What ends a tick's repeated releases before it has tried every one that is owed, so that
@@ -613,13 +596,21 @@ OWED_RELEASES_REFUSED = 20
 
 
 async def _run_owed_release_reconcile() -> None:
-    """Repeat the releases still owed (issue #2384, RES-HOLD-13): each device once a tick,
-    by itself, the one tried longest ago first, until inventory has taken it.
+    """The one step that puts a device's status in inventory right, in both directions. It
+    looks for held devices shown AVAILABLE and stores each as owed (RES-HOLD-15), then tries
+    what is owed, releases mostly (issue #2384, RES-HOLD-13): each device once a tick, by
+    itself, the one tried longest ago first, until inventory has confirmed its status.
 
     One device a try, where a transition sends all of its devices at once: inventory takes
     a batch whole or not at all, so one device it refuses would hold back the others. A try
     inventory did not answer ends the step, since the next one would wait for it too.
     """
+    async with AsyncSessionLocal() as db:
+        try:
+            await owe_held_devices_shown_available(db)
+        except DeviceStatusWriteFailed as exc:
+            if not exc.answered:
+                return
     tick = datetime.now(timezone.utc)
     ends = time.monotonic() + OWED_RELEASES_SECONDS
     refused = 0
@@ -638,7 +629,6 @@ async def _run_owed_release_reconcile() -> None:
                     debt.reservation_id,
                     [debt.device_id],
                     context_label="a repeated release",
-                    repeated=True,
                 )
             except DeviceStatusWriteFailed as exc:
                 if not exc.answered:
@@ -646,7 +636,7 @@ async def _run_owed_release_reconcile() -> None:
                 refused += 1
             else:
                 logger.info(
-                    "Reservation %s: the release of device %s is settled",
+                    "Reservation %s: the status of device %s is settled",
                     debt.reservation_id,
                     debt.device_id,
                     extra={"action": "owed_release_settled", **extra},
@@ -657,7 +647,7 @@ async def _run_owed_release_reconcile() -> None:
         if given_up is not None:
             name = given_up.device_name
             logger.error(
-                "Reservation %s: giving up the release of device %s (%s) after %d tries "
+                "Reservation %s: giving up the status of device %s (%s) after %d tries "
                 "inventory answered with an error. If no reservation has the device and it "
                 "still shows RESERVED, set its status by hand",
                 debt.reservation_id,

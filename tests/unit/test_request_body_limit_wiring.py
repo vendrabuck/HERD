@@ -734,6 +734,11 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     ): ("bounded", (10000, "at most 250 device ids")),
     (
         "services/reservations/app/services/reservation_service.py",
+        "_devices_shown_available",
+        "call_service POST /internal/devices/batch",
+    ): ("bounded", (20000, "HELD_DEVICES_BATCH (500) device ids")),
+    (
+        "services/reservations/app/services/reservation_service.py",
         "_update_device_statuses",
         'post POST f"{settings.inventory_service_url}/devices/status/batch"',
     ): ("bounded", (10000, "a status word and a reservation's device ids, at most 250")),

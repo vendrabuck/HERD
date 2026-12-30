@@ -48,7 +48,7 @@ async def setup_db():
 @pytest.fixture
 def inventory():
     """Stub every inventory, cabling, and retry seam the sweep and create touch."""
-    update = AsyncMock(side_effect=lambda ids, status, **_: list(ids))
+    update = AsyncMock(side_effect=lambda ids, status, number: None)
 
     async def exclusive(ids):
         return [{"id": str(i), "exclusive": True} for i in ids]
@@ -69,7 +69,6 @@ def inventory():
         return await fn()
 
     with (
-        patch(f"{EXP}._update_device_statuses", new=update),
         patch(f"{SVC}._update_device_statuses", new=update),
         patch(f"{EXP}._fetch_devices_best_effort", new=exclusive),
         patch(f"{SVC}._fetch_devices_best_effort", new=exclusive),

@@ -1,20 +1,22 @@
-"""Postgres-live proof that a repeated release never frees a device a booking has taken,
-and that none is lost (issue #2384, RES-HOLD-3, RES-HOLD-12, RES-HOLD-13).
+"""Postgres-live proof that a device's status in inventory follows who has the device, in
+both directions and however late inventory applies a write (issues #2384, #2532, and #2533,
+RES-HOLD-3, RES-HOLD-12 to RES-HOLD-15).
 
-The unit suite (test_owed_release.py) covers every way a hold ends; SQLite has no advisory
-lock and no row lock, so who waits for whom is shown only here. The real create, cancel,
+The unit suite (test_owed_release.py) covers every way a hold ends; SQLite has no row lock,
+so what two writers do to each other is shown only here. The real create, cancel, edit,
 scheduled activation, and sweep step run on connections of their own against each other,
 over the fake device table of `tests/_inventory_stand_in.py`, which can hold a status write
-back:
+back and judges its number as inventory does:
 
-- a release that is being written, and a create of its device: the create waits;
-- a create that has its device locks and has not committed, and a release: the release
-  waits, then finds the device held;
-- a release that is being written, and a scheduled activation of its device: the activation
-  has claimed its row and waits before it reserves;
-- a release that is being written, and the sweep, another sweep, or the same reservation
-  that comes to owe the device anew;
-- seeded random runs of all of them, with inventory failing in every way it can.
+- two writes of one device, whichever inventory applies first, for every pair of a hold and
+  a release: the one that read the holders later stands;
+- the number is drawn before the holders are read, so a second writer waits for the first
+  one's read, and for nothing else of it;
+- while inventory answers, a booking of the device waits for nothing;
+- a release, and the sweep, another sweep, or the same reservation that comes to owe the
+  device anew;
+- seeded random runs of all of them, with inventory failing in every way it can and
+  applying writes after their senders gave up.
 
 A wait is seen in `pg_stat_activity` under the connection's own application name, never
 assumed from a sleep. Every row is committed in a scratch schema of the test's own that
@@ -23,12 +25,14 @@ holds strangers' reservations first (issue #2245), compared after.
 
 import asyncio
 import contextlib
+import json
 import random
 import uuid
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 
 import herd_common.retry as retry_module
+import httpx
 import pytest
 import respx
 from app.config import settings
@@ -40,7 +44,7 @@ from app.models.reservation import (
     TopologyType,
 )
 from app.schemas.reservation import ReservationCreate, ReservationUpdate
-from app.services import owed_release
+from app.services import owed_release, status_number
 from app.services import reservation_service as svc
 from app.tasks import expiration
 from herd_common.pg_live_suite import pg_live_target
@@ -198,8 +202,8 @@ class _Bench:
         return gate
 
     async def waits_on(self, actor: str, task: asyncio.Task, event: str) -> None:
-        """Until a statement of `actor` waits for the lock `event` (`advisory` for a device
-        lock, `transactionid` for a row another transaction has written or locked)."""
+        """Until a statement of `actor` waits for the lock `event` (`transactionid` for a row
+        another transaction has written or locked)."""
         async with asyncio.timeout(LIMIT):
             while True:
                 assert not task.done(), f"{actor} waited for nothing: {task}"
@@ -245,102 +249,163 @@ async def _done(task: asyncio.Task):
     return await asyncio.wait_for(task, LIMIT)
 
 
-async def test_a_create_waits_for_a_release_that_is_being_written(bench):
-    """The release looked for holders and found none; the device then reads AVAILABLE, so a
-    booking that starts now comes past every check up to the device locks."""
+async def _edit(bench, rid, *devices):
+    async with bench.sessions() as s:
+        body = ReservationUpdate(device_ids=list(devices))
+        return await svc.update_reservation(s, rid, OWNER, body, token="t")
+
+
+# --- of two writes the one that read the holders later stands ------------------------------
+#
+# Each takes the device (RESERVED for an earlier reservation, or free) and returns a call
+# that writes its status, a hold's or a release's.
+
+
+async def _a_create(bench, device):
+    bench.inv.devices[device]["status"] = "AVAILABLE"
+    return lambda: bench.create(device)
+
+
+async def _an_edit(bench, device):
+    kept = bench.device()
+    rid = await bench.insert(ACTIVE, kept)
+    bench.inv.devices[device]["status"] = "AVAILABLE"
+    return lambda: _edit(bench, rid, kept, device)
+
+
+async def _a_scheduled_start(bench, device):
+    await bench.insert(PENDING, device)
+    return expiration._run_expiration_cycle
+
+
+HOLDS = pytest.mark.parametrize("hold", [_a_create, _an_edit, _a_scheduled_start])
+
+
+@HOLDS
+@pytest.mark.parametrize("late", [True, False])
+async def test_a_hold_stands_over_a_release_that_was_sent_before_it(bench, hold, late):
+    """The release looked for holders and found none. It arrives after the hold's write or
+    before it, and the hold waits for it in neither case."""
     device = bench.device()
     await bench.owe(uuid.uuid4(), device)
     write = bench.hold_back("AVAILABLE")
     release = bench.start("first", sweep)
     await asyncio.wait_for(write.reached.wait(), LIMIT)
 
-    bench.inv.devices[device]["status"] = "AVAILABLE"
-    create = bench.start("second", lambda: bench.create(device))
-    await bench.waits_on("second", create, "advisory")
-    write.go.set()
-    await _done(release)
-    booked = await _done(create)
+    take = await hold(bench, device)
+    if late:
+        await _done(bench.start("second", take))
+        assert bench.inv.status(device) == "RESERVED"
+        write.go.set()
+        await _done(release)
+    else:
+        write.go.set()
+        await _done(release)
+        await _done(bench.start("second", take))
+    assert device in await bench.held()
+    assert (bench.inv.status(device), await bench.owed()) == ("RESERVED", set())
 
-    assert (booked.status, bench.inv.status(device)) == (ACTIVE, "RESERVED")
-    assert [status for _, status in bench.inv.calls] == ["AVAILABLE", "RESERVED"]
-    assert await bench.owed() == set()
 
-
-async def test_a_release_waits_for_a_create_that_has_not_committed(bench, monkeypatch):
+@HOLDS
+@pytest.mark.parametrize("end", ["cancel", "sweep"])
+async def test_a_release_stands_over_a_hold_that_was_sent_before_it(bench, hold, end):
+    """The hold's RESERVED arrives after its reservation has ended and the release was
+    answered: by the cancel itself, or by a sweep after the cancel's process has stopped."""
     device = bench.device()
-    await bench.owe(uuid.uuid4(), device)
-    judged = _Gate()
-    real = svc._assert_no_window_conflicts
-
-    async def with_its_locks(*args, **kwargs):
-        await judged.stop()
-        await real(*args, **kwargs)
-
-    monkeypatch.setattr(svc, "_assert_no_window_conflicts", with_its_locks)
-    bench.inv.devices[device]["status"] = "AVAILABLE"
-    create = bench.start("second", lambda: bench.create(device))
-    await asyncio.wait_for(judged.reached.wait(), LIMIT)
-
-    # What the release reads of the device is older than the booking.
-    bench.inv.devices[device]["status"] = "RESERVED"
-    release = bench.start("first", sweep)
-    await bench.waits_on("first", release, "advisory")
-    judged.go.set()
-    booked = await _done(create)
-    await _done(release)
-
-    assert (booked.status, bench.inv.status(device)) == (ACTIVE, "RESERVED")
-    assert bench.inv.released() == []
-    assert await bench.owed() == set()
-
-
-@pytest.mark.parametrize("place", [0, 1])
-async def test_a_scheduled_activation_waits_for_a_release_that_is_being_written(bench, place):
-    """Its claim takes no device lock, so the release can have found no holder; the
-    activation then waits before it reserves, whichever of its devices the release is of,
-    and its RESERVED comes last."""
-    device, another = bench.device(), bench.device(status="AVAILABLE")
-    booked = [another]
-    booked.insert(place, device)
-    ended = await bench.insert(ACTIVE, device)
-    write = bench.hold_back("AVAILABLE")
-    release = bench.start("first", lambda: bench.cancel(ended))
+    take = await hold(bench, device)
+    write = bench.hold_back("RESERVED")
+    holding = bench.start("first", take)
     await asyncio.wait_for(write.reached.wait(), LIMIT)
 
-    due = await bench.insert(PENDING, *booked)
-    tick = bench.start("second", expiration._run_expiration_cycle)
-    await bench.waits_on("second", tick, "advisory")
-    assert await bench.status(due) == PROVISION
-    write.go.set()
-    await _done(release)
-    await _done(tick)
-
-    assert (await bench.status(due), bench.inv.status(device)) == (ACTIVE, "RESERVED")
+    async with bench.ledger.sessions() as s:
+        rid = await s.scalar(
+            select(ReservationDevice.reservation_id).where(ReservationDevice.device_id == device)
+        )
+    if end == "cancel":
+        await _done(bench.start("second", lambda: bench.cancel(rid)))
+    else:
+        await bench.end_and_stop(rid, device)
+        await _done(bench.start("second", sweep))
     assert await bench.owed() == set()
+    write.go.set()
+    await _done(holding)
+    assert await bench.status(rid) == ReservationStatus.CANCELLED
+    assert (bench.inv.status(device), await bench.owed()) == ("AVAILABLE", set())
 
 
-async def test_a_holder_that_ends_while_its_device_is_set_reserved_again_releases_it_after(bench):
-    """An earlier try was applied after the holder's RESERVED, and the sweep puts that right.
-    It has the device lock while it writes, so the holder's own release comes last."""
+async def test_a_writer_waits_until_another_has_read_the_holders_and_for_nothing_else(
+    bench, monkeypatch
+):
+    """Two releases of one device: the second gets its number once the first has read the
+    holders, so its higher number is of a later read. While the first's write is on its way
+    to inventory the second is not held up."""
+    device = bench.device()
+    await bench.owe(uuid.uuid4(), device)
+    await bench.owe(uuid.uuid4(), device)
+    reads = _Gate()
+    real = svc._devices_a_reservation_holds
+
+    async def stops_once(db, device_ids):
+        monkeypatch.setattr(svc, "_devices_a_reservation_holds", real)
+        await reads.stop()
+        return await real(db, device_ids)
+
+    monkeypatch.setattr(svc, "_devices_a_reservation_holds", stops_once)
+    first = bench.start("first", lambda: _write(bench, device))
+    await asyncio.wait_for(reads.reached.wait(), LIMIT)
+    second = bench.start("second", lambda: _write(bench, device))
+    await bench.waits_on("second", second, "transactionid")
+    write = bench.hold_back("AVAILABLE")
+    reads.go.set()
+    await asyncio.wait_for(write.reached.wait(), LIMIT)
+    done, _ = await asyncio.wait({first, second}, timeout=LIMIT, return_when="FIRST_COMPLETED")
+    assert len(done) == 1
+    write.go.set()
+    await _done(first)
+    await _done(second)
+
+
+async def _write(bench, device):
+    async with bench.sessions() as s:
+        return await svc.write_device_statuses(s, [device])
+
+
+async def test_numbers_drawn_at_once_are_all_different_and_follow_the_commits(bench):
+    """Eight writers draw ten each: a number is above every one that had been committed when
+    it was asked for."""
+    drawn: list[int] = []
+
+    async def draws():
+        for _ in range(10):
+            async with bench.sessions() as s:
+                before = max(drawn, default=0)
+                number = await status_number.draw(s)
+                assert number > before
+                await s.commit()
+            drawn.append(number)
+
+    await _done(asyncio.gather(*(bench.start(a, draws) for a in ("first", "second") * 4)))
+    assert sorted(drawn) == list(range(1, 81))
+
+
+async def test_a_booking_waits_for_nothing_while_inventory_takes_a_release(bench):
+    """The device reads AVAILABLE while its release is under way, so a booking that starts now
+    comes past every check, takes the device's lock, and ends before the release does."""
     device = bench.device(status="AVAILABLE")
     await bench.owe(uuid.uuid4(), device)
-    holder = await bench.insert(ACTIVE, device)
-    write = bench.hold_back("RESERVED")
-    repair = bench.start("first", sweep)
+    write = bench.hold_back("AVAILABLE")
+    release = bench.start("first", sweep)
     await asyncio.wait_for(write.reached.wait(), LIMIT)
-    cancel = bench.start("second", lambda: bench.cancel(holder))
-    await bench.waits_on("second", cancel, "advisory")
-    assert await bench.status(holder) == ReservationStatus.CANCELLED
+    booked = await _done(bench.start("second", lambda: bench.create(device)))
+    assert (booked.status, release.done()) == (ACTIVE, False)
     write.go.set()
-    await _done(repair)
-    await _done(cancel)
-    assert [status for _, status in bench.inv.calls] == ["RESERVED", "AVAILABLE"]
-    assert (bench.inv.status(device), await bench.owed()) == ("AVAILABLE", set())
+    await _done(release)
+    assert (bench.inv.status(device), await bench.owed()) == ("RESERVED", set())
 
 
 async def test_two_sweeps_that_set_one_device_reserved_again_look_for_its_holder_each(bench):
     """Two reservations owe one device that reads AVAILABLE under a holder. The holder ends
-    while the first sweep writes: the second finds no holder and sets nothing RESERVED."""
+    while the first sweep writes: the second finds no holder, and its write stands."""
     device = bench.device(status="AVAILABLE")
     await bench.owe(uuid.uuid4(), device)
     await bench.owe(uuid.uuid4(), device)
@@ -348,83 +413,34 @@ async def test_two_sweeps_that_set_one_device_reserved_again_look_for_its_holder
     write = bench.hold_back("RESERVED")
     first = bench.start("first", sweep)
     await asyncio.wait_for(write.reached.wait(), LIMIT)
-    second = bench.start("second", sweep)
-    await bench.waits_on("second", second, "advisory")
     await bench.end_and_stop(holder, device)
+    await _done(bench.start("second", sweep))
     write.go.set()
     await _done(first)
-    await _done(second)
     await sweep()
-    first_write, *later = [status for _, status in bench.inv.calls]
-    assert (first_write, set(later)) == ("RESERVED", {"AVAILABLE"})
     assert (bench.inv.status(device), await bench.owed()) == ("AVAILABLE", set())
 
 
-async def test_a_repeated_release_reads_its_device_after_a_write_that_is_under_way(bench):
-    """The process of the holder stopped between its end and its first try, so its debt is a
-    sweep's too. That sweep comes while another sets the device RESERVED for the holder: it
-    waits for that write, and its own comes last."""
-    device = bench.device(status="AVAILABLE")
-    await bench.owe(uuid.uuid4(), device)
-    holder = await bench.insert(ACTIVE, device)
-    write = bench.hold_back("RESERVED")
-    repair = bench.start("first", sweep)
-    await asyncio.wait_for(write.reached.wait(), LIMIT)
-    await bench.end_and_stop(holder, device)
-    release = bench.start("second", sweep)
-    await bench.waits_on("second", release, "advisory")
-    write.go.set()
-    await _done(repair)
-    await _done(release)
-    assert [status for _, status in bench.inv.calls] == ["RESERVED", "AVAILABLE"]
-    assert (bench.inv.status(device), await bench.owed()) == ("AVAILABLE", set())
-
-
-async def test_a_repeated_release_reads_its_device_once_it_has_the_locks(bench):
-    """An earlier try of the debt is applied over the holder's RESERVED while this one waits
-    for the device's lock. Read before the wait, the device would be RESERVED still: the debt
-    would be settled, and nothing would put the holder's status right."""
-    device = bench.device()
-    await bench.owe(uuid.uuid4(), device)
-    await bench.insert(ACTIVE, device)
-    async with bench.ledger.sessions() as s:
-        await svc._acquire_device_locks(s, [device])
-        release = bench.start("first", sweep)
-        await bench.waits_on("first", release, "advisory")
-        bench.inv.devices[device]["status"] = "AVAILABLE"
-        await s.commit()
-    await _done(release)
-    assert bench.inv.calls == [([str(device)], "RESERVED")]
-    assert (bench.inv.status(device), await bench.owed()) == ("RESERVED", set())
-
-
-async def test_an_edit_whose_connections_are_lost_while_it_reserves_still_puts_back(bench):
-    """A later edit takes the device off and releases it before the RESERVED of the edit
-    that added it lands; meanwhile the database ends every connection of the first."""
+async def test_an_edit_whose_connections_are_lost_while_it_reserves_answers_all_the_same(bench):
+    """A later edit takes the device off and releases it before the RESERVED of the edit that
+    added it arrives; meanwhile the database ends every connection of the first."""
     kept, added = bench.device(), bench.device(status="AVAILABLE")
     rid = await bench.insert(ACTIVE, kept)
-
-    async def edit(*devices):
-        async with bench.sessions() as s:
-            body = ReservationUpdate(device_ids=list(devices))
-            return await svc.update_reservation(s, rid, OWNER, body, token="t")
-
     write = bench.hold_back("RESERVED")
-    first = bench.start("first", lambda: edit(kept, added))
+    first = bench.start("first", lambda: _edit(bench, rid, kept, added))
     await asyncio.wait_for(write.reached.wait(), LIMIT)
-    await _done(bench.start("second", lambda: edit(kept)))
+    await _done(bench.start("second", lambda: _edit(bench, rid, kept)))
     assert bench.inv.status(added) == "AVAILABLE"
     await bench.lose_connections("first")
     write.go.set()
     assert set((await _done(first)).device_ids) == {kept, added}
-
     assert added not in await bench.held()
-    assert bench.inv.status(added) == "AVAILABLE"
-    assert await bench.owed() == set()
+    assert (bench.inv.status(added), await bench.owed()) == ("AVAILABLE", set())
 
 
-async def test_the_sweep_passes_by_a_debt_a_request_is_carrying_out(bench):
-    """And the request settles its own debt alone, not another reservation's of the device."""
+async def test_a_request_settles_its_own_debt_alone(bench):
+    """Not another reservation's of the device. A sweep that comes while inventory answers the
+    request tries the same debt, and neither is held up by the other."""
     device = bench.device()
     stranger = uuid.uuid4()
     await bench.owe(stranger, device)
@@ -437,10 +453,10 @@ async def test_the_sweep_passes_by_a_debt_a_request_is_carrying_out(bench):
     cancel = bench.start("first", lambda: bench.cancel(mine))
     await asyncio.wait_for(write.reached.wait(), LIMIT)
     await _done(bench.start("second", sweep))
-    assert await bench.owed() == {(mine, device), (stranger, device)}
+    assert await bench.owed() == {(stranger, device)}
     write.go.set()
     await _done(cancel)
-    assert bench.inv.released() == [str(device)]
+    assert bench.inv.status(device) == "AVAILABLE"
     assert await bench.owed() == {(stranger, device)}
 
 
@@ -473,14 +489,12 @@ async def test_a_device_owed_anew_during_its_release_is_still_owed_after(bench):
 
     async def one_release():
         async with bench.sessions() as s:
-            await svc.release_owed_devices(s, rid, [device], context_label="t", repeated=True)
+            await svc.release_owed_devices(s, rid, [device], context_label="t")
 
     release = bench.start("first", one_release)
     await asyncio.wait_for(write.reached.wait(), LIMIT)
-    anew = bench.start("second", lambda: bench.owe(rid, device))
-    await bench.waits_on("second", anew, "transactionid")
+    await _done(bench.start("second", lambda: bench.owe(rid, device)))
     write.go.set()
-    await _done(anew)
     await _done(release)
     assert bench.inv.released() == [str(device)]
     assert await bench.owed() == {(rid, device)}
@@ -528,8 +542,10 @@ async def test_random_runs_end_with_reserved_exactly_where_a_reservation_holds(
     bench, monkeypatch, seed
 ):
     """Creates, cancels, releases, scheduled bookings, ticks, and two sweeps at once, with
-    inventory failing in every way it can. Once it is well again and the sweep has run, a
-    device is RESERVED if and only if a reservation in PENDING_PROVISION or ACTIVE has it."""
+    inventory failing in every way it can and applying one write in four after its sender gave
+    up. Once inventory is well again, one run of the sweep puts every device right, and what
+    is applied after that changes none: a device is RESERVED if and only if a reservation in
+    PENDING_PROVISION or ACTIVE has it."""
     rnd = random.Random(seed)
     devices = [bench.device(status="AVAILABLE") for _ in range(4)]
     real_sleep = asyncio.sleep
@@ -547,6 +563,24 @@ async def test_random_runs_end_with_reserved_exactly_where_a_reservation_holds(
         bench.inv.mode = "ok" if rnd.random() < well else unwell
 
     bench.inv.on_call = slow_and_unwell
+    late = []
+
+    async def applies_some_too_late(request):
+        body = json.loads(request.content)
+        if bench.inv.on_call is None or rnd.random() < 0.75:
+            return await bench.inv._status_batch(request)
+        late.append(body)
+        if rnd.random() < 0.5:  # while the run goes on, else after its last sweep
+            asyncio.get_running_loop().call_later(rnd.random() * 0.05, apply_one)
+        raise httpx.ReadTimeout("no answer in time", request=request)
+
+    def apply_one():
+        if late:
+            body = late.pop(rnd.randrange(len(late)))
+            ids = [uuid.UUID(i) for i in body["device_ids"]]
+            bench.inv.apply(ids, body["status"], body["only_from"], body["write_number"])
+
+    bench.inv.route.mock(side_effect=applies_some_too_late)
 
     async def books():
         for _ in range(8):
@@ -583,4 +617,7 @@ async def test_random_runs_end_with_reserved_exactly_where_a_reservation_holds(
     await sweep()
     assert await bench.owed() == set()
     held = await bench.held()
+    assert {d for d in devices if bench.inv.status(d) == "RESERVED"} == held.intersection(devices)
+    while late:
+        apply_one()
     assert {d for d in devices if bench.inv.status(d) == "RESERVED"} == held.intersection(devices)
