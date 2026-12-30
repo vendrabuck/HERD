@@ -653,16 +653,19 @@ async def _run_owed_release_reconcile() -> None:
                 )
                 continue
         async with AsyncSessionLocal() as db:
-            if await owed_release.count_refusal(db, debt):
-                logger.error(
-                    "Reservation %s: giving up the release of device %s after %d tries "
-                    "inventory answered with an error. If no reservation has the device and it "
-                    "still shows RESERVED, set its status by hand",
-                    debt.reservation_id,
-                    debt.device_id,
-                    owed_release.MAX_REFUSALS,
-                    extra={"action": "owed_release_given_up", **extra},
-                )
+            given_up = await owed_release.count_refusal(db, debt)
+        if given_up is not None:
+            name = given_up.device_name
+            logger.error(
+                "Reservation %s: giving up the release of device %s (%s) after %d tries "
+                "inventory answered with an error. If no reservation has the device and it "
+                "still shows RESERVED, set its status by hand",
+                debt.reservation_id,
+                debt.device_id,
+                "no name stored" if name is None else f'"{name}"',
+                owed_release.MAX_REFUSALS,
+                extra={"action": "owed_release_given_up", **extra, "device_name": name},
+            )
 
 
 # Issue #710: an ACTIVE fork whose reservation_id this DB does not know (cabling

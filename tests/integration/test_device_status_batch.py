@@ -8,6 +8,8 @@ Through the gateway against the running stack:
   test_reservation_fork_flow.py does) a batch sets every listed device, and a
   batch naming an id no device has is refused whole with the ids named
   (INV-STATUS-10, INV-STATUS-11);
+- a batch with `only_from` leaves a device an admin set otherwise as it is
+  (INV-STATUS-14);
 - a booking of several exclusive devices ends with every device RESERVED, and its
   release with every device AVAILABLE (RES-HOLD-10).
 """
@@ -71,6 +73,23 @@ async def test_the_internal_token_sets_the_whole_batch_or_nothing(admin_client, 
     assert await _statuses(admin_client, devices) == ["MAINTENANCE"] * 3
     restored = await admin_client.post(URL, json=_body(devices, "AVAILABLE"), headers=headers)
     assert restored.status_code == 200, restored.text
+
+
+async def test_only_from_leaves_an_admins_status_alone(admin_client, fresh_devices):
+    if not INTERNAL_TOKEN:
+        pytest.skip("INTERNAL_API_TOKEN not available; cannot drive the internal route")
+    headers = {"X-Internal-Token": INTERNAL_TOKEN}
+    held, set_by_admin = devices = await fresh_devices(2)
+    assert (await admin_client.post(URL, json=_body(devices), headers=headers)).is_success
+    put = await admin_client.put(
+        f"/inventory/devices/{set_by_admin['id']}", json={"status": "MAINTENANCE"}
+    )
+    assert put.status_code == 200, put.text
+    body = _body(devices, "AVAILABLE") | {"only_from": "RESERVED"}
+    resp = await admin_client.post(URL, json=body, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["device_ids"] == [held["id"]]
+    assert await _statuses(admin_client, devices) == ["AVAILABLE", "MAINTENANCE"]
 
 
 async def test_a_booking_holds_and_releases_every_device(admin_client, fresh_devices):

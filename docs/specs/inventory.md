@@ -81,10 +81,11 @@ order: every writer below may set any of the four statuses.
 | any | any | `PUT /devices/{id}` with `status` | admin | nothing | INV-STATUS-4, INV-STATUS-7, INV-STATUS-9 |
 | any | any | `POST /devices/import` (update row) | admin | nothing | INV-STATUS-2, INV-STATUS-9 |
 | any | any | `POST /devices/{id}/status` | internal token | nothing | INV-STATUS-5, INV-STATUS-6 |
-| any | any, for every listed device or none | `POST /devices/status/batch` | internal token | nothing | INV-STATUS-6, INV-STATUS-10 to INV-STATUS-13 |
+| any | any, for every listed device or none | `POST /devices/status/batch` | internal token | nothing | INV-STATUS-6, INV-STATUS-10 to INV-STATUS-14 |
 
-**Concurrency.** No status write is a compare-and-swap: every write overwrites the
-column, so the last writer wins (INV-STATUS-7). The status batch alone takes row locks:
+**Concurrency.** A status write overwrites the column, so the last writer wins
+(INV-STATUS-7), but for a status batch that names the status it changes (`only_from`,
+INV-STATUS-14). The status batch alone takes row locks:
 it reads its rows `FOR UPDATE` in id order before its one UPDATE, so a concurrent write
 or delete of one of them waits for it, and two overlapping batches lock their common rows
 in the same order (INV-STATUS-11).
@@ -127,7 +128,8 @@ in the same order (INV-STATUS-11).
   Pinned by: `services/inventory/tests/test_devices.py` (`test_fault_injection_fails_sentinel_device`, `test_fault_injection_skips_normal_device`, `test_fault_injection_inert_when_env_unset`); `services/inventory/tests/test_device_status_batch.py` (`test_the_fault_seam_refuses_a_batch_holding_a_sentinel_device_whole`, `test_the_fault_seam_needs_both_the_variable_and_the_name`); `tests/integration/test_provisioning_failed.py` (`test_provisioning_failure_lands_failed_and_flips_no_device`)
 - **INV-STATUS-7.** Status writes are plain overwrites with no compare-and-swap, so an
   admin write and a reservations hold write racing for one device leave whichever
-  committed last. \
+  committed last. The one exception is a status batch with `only_from` (INV-STATUS-14),
+  as reservations' releases are. \
   Enforced in: `services/inventory/app/services/inventory_service.py` (`set_device_status`, `set_device_statuses`, `update_device`) \
   Pinned by: none
 - **INV-STATUS-8.** `POST /devices` and an import create row accept any of the four
@@ -140,11 +142,13 @@ in the same order (INV-STATUS-11).
   Enforced in: `services/inventory/app/services/inventory_service.py` (`create_device`, `update_device`) \
   Pinned by: none
 - **INV-STATUS-10.** `POST /devices/status/batch` (internal token) sets every listed
-  device to the given status in one transaction, or none of them: a list naming an id no
+  device (with `only_from`, every one at that status, INV-STATUS-14) to the given status
+  in one transaction, or none of them: a list naming an id no
   device has writes nothing and answers 404 with
   `{"error": "devices_not_found", "device_ids": [...]}`, every such id once, sorted; a
   database refusal of any row, or of the commit, leaves every row as it was. Repeated ids
-  count once; the answer is `{status, device_ids}` with the distinct ids sorted. Sending
+  count once; the answer is `{status, device_ids}` with the distinct ids now at the status,
+  sorted: every listed one without `only_from`. Sending
   the same batch again changes nothing, so a caller may retry after an unknown outcome.
   The transition order is not checked, as for every status writer (section 4). Its one
   caller is reservations (`reservations.md`, RES-HOLD-10). \
@@ -166,11 +170,21 @@ in the same order (INV-STATUS-11).
   Enforced in: `services/inventory/app/routers/devices.py` (`update_device_statuses_batch_internal`); `services/common/herd_common/internal_auth.py` (`internal_token_matches`) \
   Pinned by: `services/inventory/tests/test_device_status_batch.py` (`test_without_the_internal_token_nothing_is_written`, `test_an_unconfigured_token_refuses_every_caller`); `services/inventory/tests/test_refusal_wording.py` (`test_a_wrong_internal_token_answers_403_invalid_internal_token`); `tests/integration/test_device_status_batch.py` (`test_an_admin_without_the_internal_token_writes_nothing`)
 - **INV-STATUS-13.** A batch lists between 1 and 500 ids (the read batches' cap, counted
-  before repeats collapse) and one of the four statuses; any other body answers 422 and
+  before repeats collapse), one of the four statuses, and at most one as `only_from`; any other body answers 422 and
   writes nothing. The largest set its caller sends is one reservation's devices, at most
   250 (200 booked plus one instance device for each of at most 50 dynamic requests). \
   Enforced in: `services/inventory/app/routers/devices.py` (`DeviceStatusBatchRequest`, `DEVICE_BATCH_MAX_IDS`) \
   Pinned by: `services/inventory/tests/test_device_status_batch.py` (`test_the_cap_is_the_read_batch_cap_counted_before_deduplication`, `test_a_body_the_schema_refuses_answers_422_and_writes_nothing`)
+- **INV-STATUS-14.** A status batch may name one of the four statuses as `only_from`: it then
+  changes only the listed devices at that status, and leaves each other one as it is, which
+  refuses nothing (issue #2531). The status is judged under the row lock of the batch's
+  SELECT (INV-STATUS-11), so an admin's write that commits first stands, whenever the caller
+  read the device, and one that commits after comes last. The answer's `device_ids` leaves
+  out each listed device that was at neither status. Without `only_from`, or with null, the
+  batch changes every listed device. An unknown id refuses the batch either way
+  (INV-STATUS-10). \
+  Enforced in: `services/inventory/app/routers/devices.py` (`DeviceStatusBatchRequest`, `update_device_statuses_batch_internal`); `services/inventory/app/services/inventory_service.py` (`set_device_statuses`) \
+  Pinned by: `services/inventory/tests/test_device_status_batch.py` (`test_only_from_changes_the_devices_at_that_status_and_no_other`, `test_only_from_still_writes_nothing_when_an_id_is_unknown`, `test_an_only_from_of_null_is_the_plain_write`); `services/inventory/tests/test_device_status_batch_live_pg.py` (`test_only_from_judges_the_status_a_write_under_way_leaves`); `tests/integration/test_device_status_batch.py` (`test_only_from_leaves_an_admins_status_alone`)
 
 ## 5. API surface
 
@@ -251,7 +265,7 @@ Every route here requires `X-Internal-Token` (INV-INT-1).
 | Method | Path | Auth | Caller | Answers | Rules |
 |---|---|---|---|---|---|
 | POST | `/devices/{id}/status` | `X-Internal-Token` | none since issue #1351; kept one release for upgrades | the device | INV-INT-1, INV-STATUS-5, INV-STATUS-6, INV-DEV-19 |
-| POST | `/devices/status/batch` | `X-Internal-Token` | reservations (device holds) | `{status, device_ids}` | INV-INT-1, INV-STATUS-6, INV-STATUS-10 to INV-STATUS-13 |
+| POST | `/devices/status/batch` | `X-Internal-Token` | reservations (device holds) | `{status, device_ids}` | INV-INT-1, INV-STATUS-6, INV-STATUS-10 to INV-STATUS-14 |
 | GET | `/devices/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the device, password values in clear | INV-INT-1, INV-INT-2, INV-RED-3, INV-DEV-19 |
 | POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation; device types; the names at the ends of the cables it lists; the names a topology export writes), execution (the switch names of the wiring status; whether the device of a health row still exists, and its poll interval) | list of `{id, name, connection_type, status, resolved_poll_interval_seconds}` | INV-INT-1, INV-INT-3, INV-INT-4 |
 | POST | `/devices/resolve-by-name` | `X-Internal-Token` | cabling (topology import) | `{resolved: {name: id}}` | INV-INT-1, INV-INT-5 |
@@ -3260,7 +3274,7 @@ exist); #1025 tracks the corrections.
 
 ### Rules with no test
 
-- INV-STATUS-7: status writes have no compare-and-swap.
+- INV-STATUS-7: status writes other than a batch with `only_from` have no compare-and-swap.
 - INV-STATUS-8: create and import create accept any status.
 - INV-STATUS-9: an admin status write ignores reservation holds.
 - INV-TPL-6: a key repeated across sections.

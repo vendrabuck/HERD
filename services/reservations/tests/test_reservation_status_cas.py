@@ -24,7 +24,7 @@ from app.services.reservation_service import (
 )
 from sqlalchemy import select, update
 
-from tests._harness import TestSessionLocal
+from tests._harness import TestSessionLocal, answer_the_read_of_a_release
 
 SVC = "app.services.reservation_service"
 USER_ID = uuid.uuid4()
@@ -50,6 +50,11 @@ NON_TERMINAL = tuple(s for s in ReservationStatus if s not in TERMINAL)
 # Statuses whose row holds its exclusive devices (issue #897): a cancel that leaves
 # one of these releases them, a cancel that leaves anything else does not.
 DEVICE_HOLDING = (PROVISION, ACTIVE)
+
+
+@pytest.fixture(autouse=True)
+def _inventory_answers_the_release(monkeypatch):
+    answer_the_read_of_a_release(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -108,7 +113,7 @@ class Inventory:
         self.calls: list[tuple[list[str], str]] = []
         self.on_reserved = on_reserved
 
-    async def __call__(self, ids, status, *, raise_on_failure=False):
+    async def __call__(self, ids, status, *, only_from=None, raise_on_failure=False):
         self.calls.append(([str(i) for i in ids], status))
         if status == "RESERVED" and self.on_reserved is not None:
             await self.on_reserved()
