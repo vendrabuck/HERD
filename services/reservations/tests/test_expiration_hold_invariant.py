@@ -81,7 +81,7 @@ class _Spy:
     def __init__(self):
         self.calls: list[tuple[list[str], str]] = []
 
-    async def __call__(self, ids, status, **_):
+    async def __call__(self, ids, status, number):
         self.calls.append(([str(i) for i in ids], status))
         return list(ids)
 
@@ -97,7 +97,6 @@ def spy():
         return [{"id": str(i), "exclusive": True} for i in ids]
 
     with (
-        patch(f"{EXP}._update_device_statuses", new=s),
         patch(f"{SVC}._update_device_statuses", new=s),
         patch(f"{EXP}._fetch_devices_best_effort", new=exclusive),
         patch(f"{SVC}._fetch_devices_best_effort", new=exclusive),
@@ -125,7 +124,8 @@ async def test_adjacent_reservations_due_in_one_tick_end_reserved(spy):
 
 
 async def test_release_skips_device_another_active_row_holds(spy):
-    """A completed row's release flips only the devices no other live row holds."""
+    """A completed row's release frees only the devices no other live row holds, and says
+    of that one what is true: RESERVED."""
     held, free = uuid.uuid4(), uuid.uuid4()
     await _insert(
         ReservationStatus.ACTIVE, NOW - timedelta(hours=3), NOW - timedelta(hours=1), [held, free]
@@ -134,7 +134,7 @@ async def test_release_skips_device_another_active_row_holds(spy):
         ReservationStatus.ACTIVE, NOW - timedelta(hours=1), NOW + timedelta(hours=1), [held]
     )
     await _run_expiration_cycle()
-    assert spy.calls == [([str(free)], "AVAILABLE")]
+    assert spy.calls == [([str(held)], "RESERVED"), ([str(free)], "AVAILABLE")]
 
 
 async def test_release_skips_device_a_pending_provision_row_holds(spy):
@@ -149,7 +149,7 @@ async def test_release_skips_device_a_pending_provision_row_holds(spy):
         [held],
     )
     await _run_expiration_cycle()
-    assert spy.calls == []
+    assert spy.calls == [([str(held)], "RESERVED")]
 
 
 async def test_release_ignores_pending_and_terminal_rows_as_holders(spy):
@@ -211,8 +211,8 @@ async def test_pending_row_still_inside_its_window_is_still_activated(spy):
 class _FailingReserve(_Spy):
     """Records every write, then raises on RESERVED (the flip fails through retries)."""
 
-    async def __call__(self, ids, status, **kw):
-        await super().__call__(ids, status, **kw)
+    async def __call__(self, ids, status, number):
+        await super().__call__(ids, status, number)
         if status == "RESERVED":
             raise RuntimeError("inventory down")
         return list(ids)
@@ -226,15 +226,14 @@ def failing_spy(spy):
         return await fn()
 
     with (
-        patch(f"{EXP}._update_device_statuses", new=s),
         patch(f"{SVC}._update_device_statuses", new=s),
-        patch(f"{EXP}.retry_with_backoff", new=once),
+        patch(f"{SVC}.retry_with_backoff", new=once),
     ):
         yield s
 
 
 async def test_failed_successor_flip_releases_the_device_its_predecessor_skipped(failing_spy):
-    """R2 (claimed same tick) holds D as PENDING_PROVISION so R1's release skips D; when
+    """R2 (claimed same tick) holds D as PENDING_PROVISION so R1's release leaves D to it; when
     R2's flip fails and it reverts to PENDING (which holds nothing), D must be released."""
     dev = uuid.uuid4()
     boundary = NOW - timedelta(seconds=40)
@@ -244,7 +243,8 @@ async def test_failed_successor_flip_releases_the_device_its_predecessor_skipped
     assert await _status(r1) == ReservationStatus.COMPLETED
     assert await _status(r2) == ReservationStatus.PENDING
     writes = failing_spy.writes_for(dev)
-    assert writes == ["RESERVED", "AVAILABLE"]
+    # R1's release while R2 has the device, R2's own write, and the release it then owes.
+    assert writes == ["RESERVED", "RESERVED", "AVAILABLE"]
     assert "herd.reservations.created" not in await _subjects()
 
 
@@ -262,7 +262,8 @@ async def test_failed_successor_flip_does_not_release_a_device_a_third_row_holds
 
 
 async def test_failed_flip_revert_still_releases_when_a_cancel_won_meanwhile(failing_spy):
-    """The revert CAS loses to a cancel: the devices still belong to nobody."""
+    """The revert CAS loses to a cancel, whose process stops before its release: the devices
+    belong to nobody, and what the cancel owes is tried here."""
     dev = uuid.uuid4()
     rid = await _insert(
         ReservationStatus.PENDING_PROVISION,
@@ -272,25 +273,23 @@ async def test_failed_flip_revert_still_releases_when_a_cancel_won_meanwhile(fai
     )
     orig = failing_spy.__call__
 
-    async def cancel_then_fail(ids, status, **kw):
+    async def cancel_then_fail(ids, status, number):
         if status == "RESERVED":
             async with TestSessionLocal() as s:
-                from sqlalchemy import update
-
-                await s.execute(
-                    update(Reservation)
-                    .where(Reservation.id == rid)
-                    .values(status=ReservationStatus.CANCELLED)
+                assert await _claim_status_transition(
+                    s,
+                    rid,
+                    (ReservationStatus.PENDING_PROVISION,),
+                    ReservationStatus.CANCELLED,
+                    ended_at=NOW,
                 )
                 await s.commit()
-        return await orig(ids, status, **kw)
+        return await orig(ids, status, number)
 
+    from app.services.reservation_service import _claim_status_transition
     from app.tasks.expiration import _activate_pending_reservation
 
-    with (
-        patch(f"{EXP}._update_device_statuses", new=cancel_then_fail),
-        patch(f"{SVC}._update_device_statuses", new=cancel_then_fail),
-    ):
+    with patch(f"{SVC}._update_device_statuses", new=cancel_then_fail):
         assert await _activate_pending_reservation(rid) is False
     assert await _status(rid) == ReservationStatus.CANCELLED
     assert failing_spy.writes_for(dev) == ["RESERVED", "AVAILABLE"]

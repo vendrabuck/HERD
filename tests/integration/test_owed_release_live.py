@@ -5,7 +5,9 @@ from now.
 
 The second test runs the query the operations runbook gives for a device an earlier release
 left RESERVED, which no debt names. The third sets a reserved device MAINTENANCE or OFFLINE
-as an admin does, and the status outlasts the reservation (issue #2531). Self-seeded;
+as an admin does, and the status outlasts the reservation (issue #2531). The fourth starts a
+scheduled reservation on a device that is out of use: the status stands, and once an admin
+sets the device AVAILABLE the sweep sets it RESERVED (issue #2532, RES-HOLD-15). Self-seeded;
 inventory is started again whatever fails.
 """
 
@@ -161,3 +163,47 @@ async def test_a_status_an_admin_sets_on_a_reserved_device_outlasts_the_reservat
     finally:
         if live:
             await cancel_reservation_checked(admin_client, booked["id"])
+
+
+@pytest.mark.timeout(360)
+@pytest.mark.parametrize("status", ["MAINTENANCE", "OFFLINE"])
+async def test_a_device_out_of_use_at_a_scheduled_start_is_reserved_once_it_is_back(
+    admin_client, fresh_devices, status
+):
+    """The booking is made for later and its start is then moved up in the database, so the
+    stack's own sweep starts it."""
+    [device] = [d["id"] for d in await fresh_devices(1)]
+    start = datetime.now(timezone.utc) + timedelta(hours=1)
+    booked = await admin_client.post(
+        "/reservations/",
+        json={
+            "device_ids": [device],
+            "purpose": "owed release",
+            "start_time": start.isoformat(),
+            "end_time": (start + timedelta(hours=1)).isoformat(),
+        },
+    )
+    assert (booked.status_code, booked.json()["status"]) == (201, "PENDING"), booked.text
+    rid = uuid.UUID(booked.json()["id"])
+
+    async def set_by_an_admin(to: str) -> None:
+        put = await admin_client.put(f"/inventory/devices/{device}", json={"status": to})
+        assert put.status_code == 200, put.text
+
+    async def active():
+        found = await admin_client.get(f"/reservations/{rid}")
+        return found.json()["status"] == "ACTIVE"
+
+    async def reserved():
+        return await _status(admin_client, device) == "RESERVED"
+
+    try:
+        await set_by_an_admin(status)
+        _sql(f"UPDATE reservations.reservations SET start_time = now() WHERE id = '{rid}'")
+        await _until("the reservation ACTIVE", 150, active)
+        assert await _status(admin_client, device) == status
+        await set_by_an_admin("AVAILABLE")
+        await _until("the device RESERVED", 150, reserved)
+    finally:
+        await cancel_reservation_checked(admin_client, str(rid))
+    assert await _status(admin_client, device) == "AVAILABLE"

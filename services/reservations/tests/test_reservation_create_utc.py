@@ -379,7 +379,7 @@ async def test_a_start_now_in_every_form_takes_the_start_now_path(
     assert outcome == (201, "ACTIVE", start, end, start, end, start, end)
     if exclusive:
         # Devices reserved before the 201: the start-now path, not the scheduled one.
-        flip.assert_awaited_once_with([uuid.UUID(DEVICE)], "RESERVED", raise_on_failure=True)
+        flip.assert_awaited_once_with([uuid.UUID(DEVICE)], "RESERVED", 1)
     else:
         flip.assert_not_awaited()
     events = await _created_events()

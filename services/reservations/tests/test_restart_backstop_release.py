@@ -106,7 +106,7 @@ class _Spy:
     def __init__(self):
         self.calls: list[tuple[list[str], str]] = []
 
-    async def __call__(self, ids, status, **_):
+    async def __call__(self, ids, status, number):
         self.calls.append(([str(i) for i in ids], status))
         return list(ids)
 
@@ -122,7 +122,6 @@ def spy():
         return [{"id": str(i), "exclusive": True} for i in ids]
 
     with (
-        patch(f"{EXP}._update_device_statuses", new=s),
         patch(f"{SVC}._update_device_statuses", new=s),
         patch(f"{EXP}._fetch_devices_best_effort", new=exclusive),
         patch(f"{SVC}._fetch_devices_best_effort", new=exclusive),
@@ -185,7 +184,7 @@ async def test_restart_backstop_release_skips_a_device_another_live_row_holds(sp
     await _insert(ReservationStatus.ACTIVE, [held])
     await _run_expiration_cycle()
     assert await _status(rid) == ReservationStatus.PENDING
-    assert spy.calls == [([str(free)], "AVAILABLE")]
+    assert spy.calls == [([str(held)], "RESERVED"), ([str(free)], "AVAILABLE")]
 
 
 async def test_restart_backstop_lost_cas_releases_nothing(spy):

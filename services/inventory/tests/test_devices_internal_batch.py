@@ -39,7 +39,7 @@ def _internal_token(monkeypatch):
 
 
 async def _make_device(
-    *, name: str, connection_type: str | None, status=DeviceStatus.AVAILABLE
+    *, name: str, connection_type: str | None, status=DeviceStatus.AVAILABLE, exclusive=True
 ) -> uuid.UUID:
     async with TestSessionLocal() as db:
         driver_id = None
@@ -57,7 +57,9 @@ async def _make_device(
             await db.flush()
             driver_id = driver.id
 
-        template = DeviceTemplate(name=f"{name}-tmpl", driver_id=driver_id, sections=[])
+        template = DeviceTemplate(
+            name=f"{name}-tmpl", driver_id=driver_id, sections=[], exclusive=exclusive
+        )
         db.add(template)
         await db.flush()
 
@@ -103,6 +105,22 @@ async def test_batch_device_with_no_driver_has_null_connection_type():
             x_internal_token=INTERNAL_TOKEN,
         )
     assert result[0].connection_type is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exclusive", [True, False])
+async def test_batch_says_whether_a_device_is_exclusive(exclusive):
+    """As the single internal read does: reservations writes no status to a shared one."""
+    from app.routers.devices import InternalDeviceBatchRequest, get_devices_batch_internal
+
+    device_id = await _make_device(name="sw1", connection_type=None, exclusive=exclusive)
+    async with TestSessionLocal() as db:
+        [entry] = await get_devices_batch_internal(
+            body=InternalDeviceBatchRequest(device_ids=[device_id]),
+            db=db,
+            x_internal_token=INTERNAL_TOKEN,
+        )
+    assert entry.exclusive is exclusive
 
 
 @pytest.mark.asyncio

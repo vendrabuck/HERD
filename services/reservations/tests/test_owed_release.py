@@ -271,10 +271,10 @@ async def _create_whose_answers_were_lost(inv, client, device):
 
 
 async def _create_that_lost_to_a_cancel(inv, client, device):
-    """The cancel's own release comes first and is taken; then the create's RESERVED is
-    written, which the create has to take back."""
+    """The cancel's own release comes first; then the create's RESERVED arrives, which is the
+    older write. It changes nothing unless the cancel's was not taken."""
     inv.devices[device]["status"] = "AVAILABLE"
-    inv.modes = ["ok", "ok"] + _refuses(inv)
+    inv.modes = _refuses(inv)
     cancelled = []
 
     async def cancel_during_the_flip():
@@ -302,9 +302,16 @@ async def _scheduled_activation_that_failed(inv, client, device):
 
 
 async def _added_device_of_a_row_that_ended(inv, client, device):
-    """The row ended while the edit was still reserving what it had added."""
-    rid = await _insert(ReservationStatus.COMPLETED, [device])
-    inv.modes = ["ok"] + _refuses(inv)
+    """The row ends while the edit is still reserving what it has added."""
+    inv.devices[device]["status"] = "AVAILABLE"
+    rid = await _insert(ACTIVE, [device])
+    inv.modes = _refuses(inv)
+
+    async def cancel_during_the_hold():
+        inv.on_call = None
+        assert (await client.delete(f"/{rid}")).status_code == 204
+
+    inv.on_call = cancel_during_the_hold
     async with Session() as s:
         await svc._hold_added_devices_after_edit(s, rid, [device], OWNER)
     inv.down = inv.away_at_the_end
@@ -382,7 +389,7 @@ async def test_a_release_applied_after_the_new_holders_write_is_put_right(inv, h
     await _owe(uuid.uuid4(), device)
     await _insert(holder_status, [device])
     await sweep()
-    assert inv.calls == [([str(device)], "RESERVED")]
+    assert set(map(str, inv.calls)) == {str(([str(device)], "RESERVED"))}
     assert inv.status(device) == "RESERVED"
     assert await _owed() == set()
 
@@ -393,7 +400,7 @@ async def test_an_admins_status_on_a_device_with_a_holder_stands(inv, status):
     await _owe(uuid.uuid4(), device)
     await _insert(ACTIVE, [device])
     await sweep()
-    assert (inv.calls, inv.status(device)) == ([], status)
+    assert (inv.released(), inv.status(device)) == ([], status)
     assert await _owed() == set()
 
 
@@ -414,8 +421,7 @@ async def test_a_held_device_that_cannot_be_read_stays_owed(inv, applied_late):
     if applied_late:
         inv.devices[device]["status"] = "AVAILABLE"
     await sweep()
-    assert inv.calls == ([([str(device)], "RESERVED")] if applied_late else [])
-    assert inv.status(device) == "RESERVED"
+    assert (inv.released(), inv.status(device)) == ([], "RESERVED")
     assert await _owed() == set()
 
 
@@ -474,13 +480,13 @@ async def test_a_first_try_leaves_a_held_device_it_cannot_read_to_the_sweep(inv,
 
 
 async def test_a_first_try_sets_a_held_device_that_reads_available_reserved_again(inv, client):
-    """As a repeated try does. The request's other device is released first."""
+    """As a repeated try does. The request's other device is released."""
     device, other = _add_device(inv, status="AVAILABLE"), _add_device(inv)
     rid = await _insert(ACTIVE, [device, other])
     await _insert(ACTIVE, [device])
     assert (await client.delete(f"/{rid}")).status_code == 204
-    assert inv.calls == [([str(other)], "AVAILABLE"), ([str(device)], "RESERVED")]
-    assert inv.conditions == ["RESERVED", "AVAILABLE"]
+    assert inv.calls == [([str(device)], "RESERVED"), ([str(other)], "AVAILABLE")]
+    assert inv.conditions == ["AVAILABLE", "RESERVED"]
     assert (inv.status(device), inv.status(other)) == ("RESERVED", "AVAILABLE")
     assert await _owed() == set()
 
@@ -508,7 +514,7 @@ async def test_a_reservation_that_holds_its_device_again_keeps_it(inv, client):
     assert (await _status_of(rid), inv.status(device)) == (ACTIVE, "RESERVED")
     inv.calls.clear()
     await sweep()
-    assert (inv.status(device), inv.calls) == ("RESERVED", [])
+    assert (inv.status(device), inv.released()) == ("RESERVED", [])
     assert await _owed() == set()
 
 
@@ -617,8 +623,8 @@ async def test_an_edit_of_a_pending_reservation_owes_nothing(inv, client):
 
 
 async def test_a_device_taken_off_while_the_edit_that_added_it_reserves_it(inv):
-    """The later edit has released the device before the earlier one's RESERVED lands, and
-    the row stays ACTIVE: the earlier edit puts back what the row no longer has, only that."""
+    """The later edit has released the device before the earlier one's RESERVED arrives, and
+    the row stays ACTIVE: the older write leaves that device out, and reserves the other."""
     kept = _add_device(inv)
     added, other = (_add_device(inv, status="AVAILABLE") for _ in range(2))
     rid = await _insert(ACTIVE, [kept])
@@ -639,57 +645,18 @@ async def test_a_device_taken_off_while_the_edit_that_added_it_reserves_it(inv):
     assert await _owed() == set()
 
 
-@pytest.mark.parametrize("taken_off", [True, False])
-async def test_an_edit_that_cannot_read_what_its_row_holds_releases_what_nobody_does(
-    inv, monkeypatch, taken_off
-):
-    """The read after the RESERVED fails once. The edit answers all the same, and the added
-    device is put back only when no reservation has it."""
-    kept, added = _add_device(inv), _add_device(inv, status="AVAILABLE")
-    rid = await _insert(ACTIVE, [kept])
-    real = svc.AsyncSession
-
-    async def edit(*devices):
-        async with Session() as s:
-            body = ReservationUpdate(device_ids=list(devices))
-            return await svc.update_reservation(s, rid, OWNER, body, token="t")
-
-    def fails_once(*args, **kwargs):
-        monkeypatch.setattr(svc, "AsyncSession", real)
-        raise ConnectionError("no connection")
-
-    async def meanwhile():
-        inv.on_call = None
-        if taken_off:
-            await edit(kept)
-        monkeypatch.setattr(svc, "AsyncSession", fails_once)
-
-    inv.on_call = meanwhile
-    assert set((await edit(kept, added)).device_ids) == {kept, added}
-    assert svc.AsyncSession is real
-    assert inv.status(added) == ("AVAILABLE" if taken_off else "RESERVED")
-    assert await _owed() == set()
-
-
-@pytest.mark.parametrize("booked_since", [False, True])
-@pytest.mark.parametrize("mode", ["reject", "unreachable"])
-async def test_a_create_that_reserved_nothing_leaves_its_release_to_the_sweep(
-    inv, client, mode, booked_since
-):
-    """The request itself asks for no AVAILABLE. The sweep changes nothing, whether the device
-    is free or another reservation has it by then."""
+@pytest.mark.parametrize("mode", ["reject", "unreachable", "refuse", "lost"])
+async def test_a_create_that_could_not_reserve_leaves_its_device_free(inv, client, mode):
+    """Whatever became of its three writes, its one release ends it. The device can be booked
+    from now at once, and that booking keeps it."""
     device = _add_device(inv, status="AVAILABLE")
     inv.modes = [mode] * 3
     assert (await client.post("/", json=_booking(device))).status_code == 503
-    assert {d for _, d in await _owed()} == {device}
-    if booked_since:
-        assert (await client.post("/", json=_booking(device))).json()["status"] == "ACTIVE"
-    assert inv.released() == []
-    status = inv.status(device)
+    assert (inv.status(device), await _owed()) == ("AVAILABLE", set())
+    _assert_only_reserved_is_released(inv)
+    assert (await client.post("/", json=_booking(device))).json()["status"] == "ACTIVE"
     await sweep()
-    assert await _owed() == set()
-    assert inv.status(device) == status == ("RESERVED" if booked_since else "AVAILABLE")
-    _assert_only_reserved_is_released(inv, writes=not booked_since)
+    assert inv.status(device) == "RESERVED"
 
 
 @pytest.mark.parametrize("mode", ["reject", "unreachable"])
@@ -705,9 +672,9 @@ async def test_a_debt_settled_for_a_create_that_reserved_nothing_is_not_lost(inv
         await _owe(earlier, device)
         await sweep()
         assert await _owed() == set()
+        inv.modes = [mode] * 3
 
     inv.on_call = an_earlier_release_meets_the_create
-    inv.modes = [mode] * 3
     assert (await client.post("/", json=_booking(device))).status_code == 503
     await sweep()
     assert inv.status(device) == "AVAILABLE"
@@ -852,7 +819,6 @@ async def test_a_device_that_cannot_be_read_holds_back_no_other(inv, client):
     assert await _owed() == {(rid, unread)}
 
 
-@pytest.mark.parametrize("repeated", [False, True])
 @pytest.mark.parametrize(
     ("reads", "becomes", "held", "ends"),
     [
@@ -868,9 +834,7 @@ async def test_a_device_that_cannot_be_read_holds_back_no_other(inv, client):
         ("MAINTENANCE", "RESERVED", True, "RESERVED"),
     ],
 )
-async def test_a_status_set_between_the_read_and_the_write(
-    inv, repeated, reads, becomes, held, ends
-):
+async def test_a_status_set_between_the_read_and_the_write(inv, reads, becomes, held, ends):
     """Inventory judges the status it has when it writes, not the one the release read."""
     device, rid = _add_device(inv, status=reads), uuid.uuid4()
     await _owe(rid, device)
@@ -882,7 +846,7 @@ async def test_a_status_set_between_the_read_and_the_write(
 
     inv.on_read = somebody_sets_it
     async with Session() as s:
-        await svc.release_owed_devices(s, rid, [device], context_label="t", repeated=repeated)
+        await svc.release_owed_devices(s, rid, [device], context_label="t")
     assert inv.status(device) == ends
     assert await _owed() == set()
 
@@ -906,40 +870,37 @@ async def test_a_release_inventory_does_not_take_stays_owed_whatever_the_device_
     assert (inv.status(device), await _owed()) == (_after(status), set())
 
 
-@pytest.mark.parametrize("repeated", [False, True])
 @pytest.mark.parametrize("mode", ["refuse", "reject", "unreachable"])
-async def test_a_reserved_again_that_inventory_does_not_take_stays_owed(inv, mode, repeated):
-    """Settled there, nothing would set the holder's device RESERVED before that holder ends."""
+async def test_a_reserved_again_that_inventory_does_not_take_stays_owed(inv, mode):
     device, rid = _add_device(inv, status="AVAILABLE"), uuid.uuid4()
     await _owe(rid, device)
     await _insert(ACTIVE, [device])
     inv.modes = [mode]
     async with Session() as s:
         with pytest.raises(svc.DeviceStatusWriteFailed):
-            await svc.release_owed_devices(s, rid, [device], context_label="t", repeated=repeated)
+            await svc.release_owed_devices(s, rid, [device], context_label="t")
     assert (inv.status(device), await _owed()) == ("AVAILABLE", {(rid, device)})
     await sweep()
     assert (inv.status(device), await _owed()) == ("RESERVED", set())
 
 
-@pytest.mark.parametrize(
-    ("repeated", "order"), [(False, ["read", "locks"]), (True, ["locks", "read", "locks"])]
-)
-async def test_only_a_repeated_try_takes_the_locks_before_it_reads(
-    inv, monkeypatch, repeated, order
-):
-    """A request, whose try is a first one, does not hold the locks while it reads (RES-HOLD-13)."""
-    device, rid, steps = _add_device(inv), uuid.uuid4(), []
+async def test_a_release_holds_no_lock_and_no_connection_while_inventory_answers(inv, monkeypatch):
+    """A booking of its device waits for no call to inventory (RES-HOLD-7)."""
+    device, rid, during = _add_device(inv), uuid.uuid4(), []
     await _owe(rid, device)
 
-    async def takes_them(db, device_ids):
-        steps.append("locks")
+    async def never(db, device_ids):
+        raise AssertionError("a release takes no device lock")
 
-    monkeypatch.setattr(svc, "_acquire_device_locks", takes_them)
-    inv.before_read = lambda: steps.append("read")
+    monkeypatch.setattr(svc, "_acquire_device_locks", never)
     async with Session() as s:
-        await svc.release_owed_devices(s, rid, [device], context_label="t", repeated=repeated)
-    assert steps == order
+
+        async def note():
+            during.append(s.in_transaction())
+
+        inv.on_read = inv.on_call = note
+        await svc.release_owed_devices(s, rid, [device], context_label="t")
+    assert during == [False, False]
     assert (inv.status(device), await _owed()) == ("AVAILABLE", set())
 
 
@@ -1089,7 +1050,7 @@ async def test_a_debt_ends_after_its_last_refusal_and_says_so(inv, monkeypatch, 
     names = [name for name in stored if name]
     assert line.device_name == (names[-1] if names else None)
     shown = f'"{names[-1]}"' if names else "no name stored"
-    assert f"giving up the release of device {device} ({shown}) after 3 tries" in line.getMessage()
+    assert f"giving up the status of device {device} ({shown}) after 3 tries" in line.getMessage()
     assert "\n" not in JSONFormatter("reservations").format(line)
     assert "If no reservation has the device" in line.getMessage()
     calls = len(inv.calls)
@@ -1184,26 +1145,6 @@ async def test_without_a_token_nothing_is_written_and_nothing_stays_owed(
 
 
 # --- beside the rest of the service -------------------------------------------------------
-
-
-async def test_a_scheduled_activation_lets_releases_end_before_it_reserves(inv, monkeypatch):
-    """Its claim takes no device lock, so it waits on the locks before its first write."""
-    device = _add_device(inv, status="AVAILABLE")
-    await _insert(PENDING, [device])
-    steps = []
-    real = svc._acquire_device_locks
-
-    async def locks(db, device_ids):
-        steps.append(("locks", list(device_ids)))
-        await real(db, device_ids)
-
-    async def write():
-        steps.append(("write", None))
-
-    monkeypatch.setattr(svc, "_acquire_device_locks", locks)
-    inv.on_call = write
-    await expiration._run_expiration_cycle()
-    assert steps == [("locks", [device]), ("write", None)]
 
 
 @pytest.mark.parametrize("ending", [_cancel, _early_release, _taken_off_by_an_edit])

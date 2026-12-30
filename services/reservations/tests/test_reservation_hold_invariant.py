@@ -172,7 +172,8 @@ async def test_cancel_skips_a_device_another_live_row_holds(spy, holder_status):
         res = await _insert(db, ACTIVE, [HELD, other_dev])
         await _insert(db, holder_status, [HELD])
         await cancel_reservation(db, res.id, USER_ID, "token")
-    assert _calls(spy) == [([str(other_dev)], "AVAILABLE")]
+    # What is true of each: the holder's stays RESERVED.
+    assert _calls(spy) == [([str(HELD)], "RESERVED"), ([str(other_dev)], "AVAILABLE")]
 
 
 async def test_cancel_release_ignores_a_pending_row_as_holder(spy):
@@ -192,7 +193,7 @@ async def test_release_skips_a_device_another_live_row_holds(spy):
         await _insert(db, ACTIVE, [other_dev])
         out = await release_reservation(db, res.id, USER_ID, "token")
     assert out.status == ReservationStatus.COMPLETED
-    assert _calls(spy) == [([str(HELD)], "AVAILABLE")]
+    assert _calls(spy) == [([str(other_dev)], "RESERVED"), ([str(HELD)], "AVAILABLE")]
 
 
 async def test_a_release_whose_holder_lookup_fails_writes_nothing_and_stays_owed(spy):

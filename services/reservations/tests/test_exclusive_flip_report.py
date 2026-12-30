@@ -247,12 +247,12 @@ async def test_a_failed_read_again_is_logged_and_the_write_stands(writer, caplog
 async def test_a_create_that_ends_failed_reports_nothing(caplog):
     """The flip of E is refused on every attempt: the row lands FAILED and the create
     raises. Nothing is read again and nothing is logged as a report."""
-    from app.services.reservation_service import StatusBatchNotApplied
-
     now = datetime.now(timezone.utc).replace(microsecond=0)
     await _insert([D], now, now + H)
     inventory = Inventory(flips=[D])
-    refused = AsyncMock(side_effect=StatusBatchNotApplied("inventory answered 409"))
+    refused = AsyncMock(
+        side_effect=svc.DeviceStatusWriteFailed("inventory answered 409", answered=True)
+    )
     with (
         patch(f"{SVC}._fetch_devices", new=inventory),
         patch(f"{SVC}._update_device_statuses", new=refused),
@@ -519,7 +519,7 @@ async def _assert_every_step_done(writer, rid, steps):
         assert row.status == ReservationStatus.ACTIVE
         assert set(row.device_ids) == {D, E}
         # The inventory flip of the exclusive device, then activation, then the fork.
-        statuses.assert_awaited_once_with([E], "RESERVED", raise_on_failure=True)
+        statuses.assert_awaited_once_with([E], "RESERVED", 1)
         assert await _outbox_subjects(rid) == ["herd.reservations.created"]
         steps["fork"].assert_awaited_once()
         assert steps["fork"].await_args.args[0] == rid
@@ -527,7 +527,7 @@ async def _assert_every_step_done(writer, rid, steps):
         assert row.status == ReservationStatus.ACTIVE
         assert set(row.device_ids) == {E, D, G}
         # The added exclusive device held, the removed one released, its wiring pruned.
-        statuses.assert_awaited_once_with([G], "RESERVED", raise_on_failure=True)
+        statuses.assert_awaited_once_with([G], "RESERVED", 1)
         steps["release"].assert_awaited_once()
         assert steps["release"].await_args.args[:2] == (rid, [F])
         steps["prune"].assert_awaited_once_with(rid, [F])

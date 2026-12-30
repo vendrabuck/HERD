@@ -532,13 +532,7 @@ ROUTER = "app/routers/reservations.py"
 # "<module path>::<qualified scope>", the scope "<module>" for module level and
 # "<scope>:import" for a `from ... import` of the name under its own name.
 ALLOWED = {
-    "_acquire_device_locks": {
-        f"{SERVICE}::_claim_device_windows",
-        # A release looks for holders and writes under the same locks, and a scheduled
-        # activation waits on them; neither creates a hold (RES-HOLD-12).
-        f"{SERVICE}::release_owed_devices",
-        f"{SERVICE}::let_releases_under_way_end",
-    },
+    "_acquire_device_locks": {f"{SERVICE}::_claim_device_windows"},
     "_assert_no_window_conflicts": {f"{SERVICE}::_claim_device_windows"},
     "_claim_device_windows": {
         f"{SERVICE}::create_reservation",

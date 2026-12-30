@@ -19,9 +19,12 @@ table:
   the batch, which writes nothing and names the device, instead of writing the rest
   and answering 200;
 - `only_from` (INV-STATUS-14): a status another session has written and not committed is
-  the one the batch judges, once it is committed.
+  the one the batch judges, once it is committed;
+- `write_number` (INV-STATUS-15): the same of a number, so of two writes the one with the
+  lower number changes nothing whichever has the row first; and a row that takes a number
+  alone keeps its `updated_at`.
 
-Each test of the last two waits on a row lock another session holds, and goes on only once
+Each test of the last three waits on a row lock another session holds, and goes on only once
 Postgres reports the backend waiting (`pg_stat_activity`), so no step depends on timing.
 
 Env contract identical to the other live suites (HERD_TEST_PG_DSN,
@@ -408,7 +411,7 @@ async def test_overlapping_batches_lock_in_id_order_and_both_commit(
         b = asyncio.create_task(run(by_storage, DeviceStatus.MAINTENANCE, b_pid))
         await _wait_until_blocked(session_factory, await b_pid)
         await holder.rollback()
-    assert await asyncio.gather(a, b) == [([], batch), ([], batch)]
+    assert await asyncio.gather(a, b) == [([], batch, None), ([], batch, None)]
     rows = await _rows(session_factory, batch)
     assert {status for status, _ in rows.values()} == {DeviceStatus.MAINTENANCE}
 
@@ -481,3 +484,51 @@ async def test_only_from_judges_the_status_a_write_under_way_leaves(
     resp = await request
     assert resp.status_code == 200, resp.text
     assert (await _rows(session_factory, [device]))[device][0] == DeviceStatus(ends)
+
+
+async def _status_and_number(session_factory, device) -> tuple:
+    async with session_factory() as s:
+        row = await s.execute(
+            select(Device.status, Device.status_write_number).where(Device.id == device)
+        )
+        return tuple(row.one())
+
+
+@pytest.mark.parametrize("late_status", ["RESERVED", "AVAILABLE"])
+@pytest.mark.parametrize("late_has_the_row_first", [True, False])
+async def test_of_two_writes_at_once_the_higher_number_stands(
+    client, session_factory, lab, late_status, late_has_the_row_first
+):
+    """The batch that waits for the row judges the number the other one left there."""
+    newer_status = {"RESERVED": "AVAILABLE", "AVAILABLE": "RESERVED"}[late_status]
+    device = lab[0] if late_status == "RESERVED" else lab[3]
+    late, newer = (late_status, newer_status, 7), (newer_status, late_status, 8)
+    first, second = (late, newer) if late_has_the_row_first else (newer, late)
+
+    async with session_factory() as other:
+        pid = await _backend_pid(other)
+        status, _, number = first
+        await other.execute(
+            update(Device)
+            .where(Device.id == device)
+            .values(status=status, status_write_number=number)
+        )
+        status, only_from, number = second
+        request = asyncio.create_task(
+            _post(client, [device], status, only_from=only_from, write_number=number)
+        )
+        await _wait_until_it_blocks(session_factory, pid)
+        await other.commit()
+    resp = await request
+    assert resp.json()["newer_number"] == (None if late_has_the_row_first else 8)
+    assert await _status_and_number(session_factory, device) == (DeviceStatus(newer_status), 8)
+
+
+async def test_a_row_that_takes_the_number_alone_keeps_its_updated_at(client, session_factory, lab):
+    """`updated_at` says when the device was changed, and its status was not."""
+    before = await _rows(session_factory, lab)
+    resp = await _post(client, lab, "RESERVED", only_from="OFFLINE", write_number=9)
+    assert resp.json()["device_ids"] == [str(lab[3])]
+    assert await _rows(session_factory, lab) == before
+    for device in lab:
+        assert (await _status_and_number(session_factory, device))[1] == 9

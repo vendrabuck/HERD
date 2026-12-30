@@ -14,6 +14,7 @@ from app.models.reservation import (
     ReservationDevice,
     ReservationStatus,
 )
+from app.models.status_write_counter import StatusWriteCounter
 
 __all__ = [
     "ActivityLedgerStart",
@@ -24,4 +25,5 @@ __all__ = [
     "Reservation",
     "ReservationDevice",
     "ReservationStatus",
+    "StatusWriteCounter",
 ]
