@@ -391,12 +391,14 @@ async def test_a_turn_that_cannot_begin_gives_its_place_back(
     detail,
     monkeypatch,
 ):
+    """One place, not the others its person holds."""
     user = uuid.uuid4()
     _use(_Script())
     first = await _post(BUFFERED, user, {"question": "q"})
     body = {"question": "q", "conversation_id": first.json()["conversation_id"]}
     monkeypatch.setattr(owner, name, _raises(exc))
     monkeypatch.setitem(route._TURNS_OF, ANOTHER, 2)
+    monkeypatch.setitem(route._TURNS_OF, user, 2)
     if status is None:
         # The app's middleware turns the cancellation into a RuntimeError of its own.
         with pytest.raises(RuntimeError):
@@ -404,7 +406,7 @@ async def test_a_turn_that_cannot_begin_gives_its_place_back(
     else:
         refused = await _post(path, user, body)
         assert (refused.status_code, refused.json()) == (status, {"detail": detail})
-    assert route._TURNS_OF == {ANOTHER: 2}
+    assert route._TURNS_OF == {ANOTHER: 2, user: 2}
 
 
 @BOTH_ROUTES
