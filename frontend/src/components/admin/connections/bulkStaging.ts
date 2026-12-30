@@ -3,6 +3,7 @@ import type {
   Connection,
   ConnectionCreate,
 } from "@/types/connection.types";
+import { isolated } from "@/lib/operatorText";
 
 /**
  * Pure staging arithmetic for the admin multi-connect dialog, kept out of the
@@ -24,6 +25,8 @@ export interface StagedLine {
   // counterpart). Also warning-only, and rendered by PortColumn's CABLED tag.
   sourceCabled: boolean;
   targetCabled: boolean;
+  // Found stored when the connections were read again after a batch with no usable answer.
+  stored?: boolean;
   // Set from a rejected bulk row after a partially failed submit.
   error: string | null;
 }
@@ -34,27 +37,56 @@ export function pairKey(portA: string, portB: string): string {
 }
 
 /**
- * Pair keys for connections that already join the two selected devices,
- * normalized to (A-side port, B-side port) order.
+ * How many connections join each pair of ports of the two selected devices, by
+ * `pairKey` in (A-side port, B-side port) order.
  */
-export function existingPairKeys(
+export function cablesPerPair(
   connections: Connection[],
   deviceAId: string,
   deviceBId: string,
-): Set<string> {
-  const keys = new Set<string>();
+): Map<string, number> {
+  const counts = new Map<string, number>();
+  const add = (key: string) => counts.set(key, (counts.get(key) ?? 0) + 1);
   for (const conn of connections) {
     // Independent checks, not else-if: when the SAME device is picked on both
     // sides (a loopback cable patching two ports on one box), a single row is
     // a duplicate candidate in both orientations.
     if (conn.device_a_id === deviceAId && conn.device_b_id === deviceBId) {
-      keys.add(pairKey(conn.port_a, conn.port_b));
+      add(pairKey(conn.port_a, conn.port_b));
     }
     if (conn.device_a_id === deviceBId && conn.device_b_id === deviceAId) {
-      keys.add(pairKey(conn.port_b, conn.port_a));
+      add(pairKey(conn.port_b, conn.port_a));
     }
   }
-  return keys;
+  return counts;
+}
+
+/**
+ * The staged lines after a batch with no usable answer, once the connections were read
+ * again: a line whose pair has more cables than before the batch was sent is `stored`,
+ * whoever stored it, and a line whose pair has any is a duplicate. `storedText` says how
+ * many of them that is.
+ */
+export function markStored(
+  lines: StagedLine[],
+  before: ReadonlyMap<string, number>,
+  now: ReadonlyMap<string, number>,
+): StagedLine[] {
+  return lines.map((line) => {
+    const key = pairKey(line.sourcePortName, line.targetPortName);
+    const cables = now.get(key) ?? 0;
+    return { ...line, duplicate: cables > 0, stored: cables > (before.get(key) ?? 0) };
+  });
+}
+
+export function storedText(lines: StagedLine[]): string {
+  const stored = lines.filter((line) => line.stored).length;
+  if (stored === 0) return "The connections were read again: none of the staged connections was there.";
+  return (
+    `The connections were read again: ${stored} of ${lines.length} staged ` +
+    `${lines.length === 1 ? "connection is" : "connections are"} stored. ` +
+    "Remove a stored line, or confirming creates it a second time."
+  );
 }
 
 /**
@@ -121,3 +153,20 @@ export function applyBulkResult(lines: StagedLine[], result: BulkConnectionResul
       "Fix the flagged lines and retry.",
   };
 }
+
+/**
+ * What a partly refused batch says once its dialog was closed (issue #2574): the counts,
+ * and each refused line with its reason, at most five of them.
+ */
+export function lateRefusalText(outcome: BulkOutcome, sent: number): string {
+  const { remaining } = outcome;
+  const named = remaining
+    .slice(0, REFUSED_LINES_SHOWN)
+    .map((line) => `${isolated(line.sourcePortName)} to ${isolated(line.targetPortName)} (${isolated(line.error ?? "")})`);
+  const more = remaining.length - named.length;
+  return (
+    `Created ${sent - remaining.length} of ${sent} connections. Rejected: ` +
+    `${named.join(", ")}${more > 0 ? `, and ${more} more` : ""}.`
+  );
+}
+const REFUSED_LINES_SHOWN = 5;
