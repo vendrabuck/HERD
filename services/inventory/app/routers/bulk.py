@@ -160,6 +160,7 @@ async def import_devices_endpoint(
     file: UploadFile = File(...),
     format: str = Query("json", pattern="^(csv|json)$"),
     dry_run: bool = Query(False),
+    create_only: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     payload: dict = Depends(require_admin),
 ):
@@ -167,12 +168,14 @@ async def import_devices_endpoint(
 
     Each row is validated and committed independently; one bad row is rejected
     with a reason without aborting the batch. With dry_run=true nothing is
-    written and the full create/update/skip/reject report is returned.
+    written and the full create/update/skip/reject report is returned. With
+    create_only=true a row whose name a stored device has is rejected and changes
+    nothing, in a dry run and a commit alike; without it, it updates that device.
     """
     raw = await _read_capped(file, IMPORT_UPLOAD_BYTES)
     actor_id = uuid.UUID(payload["sub"])
     actor_name = payload.get("username", "")
-    return await import_devices(db, raw, format, dry_run, actor_id, actor_name)
+    return await import_devices(db, raw, format, dry_run, actor_id, actor_name, create_only)
 
 
 @router.get("/templates/export")

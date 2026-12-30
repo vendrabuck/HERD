@@ -249,7 +249,7 @@ in the same order (INV-STATUS-11).
 | GET | `/device-groups/visible-devices?user_id` | the user themself, or any admin | 200 | INV-VIS-8, INV-VIS-9 |
 | GET | `/device-groups/device/{id}` | any signed-in user (non-admins: visible devices only) | 200 | INV-GRP-10 to INV-GRP-13, INV-VIS-6 |
 | GET | `/devices/export`, `/templates/export` | admin | 200 | INV-BULK-1 to INV-BULK-3, INV-BULK-19, INV-BULK-21, INV-BULK-29, INV-CSV-1, INV-CSV-2 |
-| POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-TPL-32, INV-TPL-35, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-BULK-30, INV-CSV-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-COL-8 |
+| POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-TPL-32, INV-TPL-35, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-BULK-30, INV-BULK-31 (`create_only`, the device import), INV-CSV-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-COL-8 |
 | `/devices/{id}/config-versions...`, `/devices/{id}/apply-jobs`, `/apply-jobs/...` | | see `device-configuration.md` | | none here |
 
 `GET /devices` takes `template_id`, `topology_type`, `status`, `dut_only`, `search`,
@@ -2326,7 +2326,8 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_one_bad_row_does_not_abort_batch`, `test_a_device_import_report_is_exact_and_each_row_names_its_device`, `test_a_template_import_report_is_exact_and_each_cell_lands`, `test_a_refused_update_row_leaves_no_trace_once_a_later_row_commits`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_devices_failing_row_before_valid_row_still_creates`, `test_import_templates_failing_row_before_valid_row_still_creates`, `test_a_row_refused_after_a_write_leaves_nothing_once_the_next_row_commits`)
 - **INV-BULK-8.** A row matches the stored device or template whose name is the row's
   name exactly as the file writes it, spaces at its ends and upper and lower case
-  included, and updates it in place; no other stored row is ever written (issue #2377).
+  included, and updates it in place (in a create-only device import it is refused instead,
+  INV-BULK-31); no other stored row is ever written (issue #2377).
   A CSV cell is read by INV-CSV-3 first. A row whose name no stored row has as written,
   while one has it with the blanks at its ends removed (spaces, tabs, line breaks,
   no-break spaces, and every other character Python's `str.strip` removes), is rejected,
@@ -2363,7 +2364,8 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   rolled back when the import ends. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`, `import_templates`); `services/common/herd_common/rehearsal.py` (`rehearsal_session`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_dry_run_writes_nothing`, `test_device_dry_run_report_matches_commit_row_for_row_and_writes_nothing`); `tests/integration/test_bulk_import_export.py` (`test_device_import_dry_run_writes_nothing`)
-- **INV-BULK-12.** A device row is reported `update` only when the device then holds
+- **INV-BULK-12.** A device row, which only an import without `create_only` can report
+  `update` (INV-BULK-31), is reported so only when the device then holds
   every value the row carries in the import's columns (issue #2336), its `name` and
   `template_name` read by INV-BULK-8 and INV-BULK-9, a `field_data` key
   sent null or empty excepted when its field has a default, which it then takes
@@ -2385,6 +2387,33 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   value that can move, from absent, null, or empty to that default. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_device_json_reimport_omitting_columns_keeps_stored_values`, `test_device_csv_export_drop_columns_reimport_keeps_omitted_values`, `test_device_csv_name_and_template_only_is_a_no_op_update`, `test_import_existing_device_is_update`, `test_a_device_row_that_names_another_template_is_rejected`, `test_a_two_column_csv_that_names_another_template_is_rejected`, `test_every_device_column_an_update_row_carries_is_what_the_device_then_holds`, `test_a_json_key_that_is_no_device_column_is_not_read`, `test_an_update_rows_null_or_empty_key_takes_its_fields_default`, `test_an_export_imported_back_unchanged_changes_nothing_stored`, `test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`); `services/inventory/tests/test_bulk_round_trip_live_pg.py` (`test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_device_deleted_around_its_import_update_is_a_rejected_row`, `test_a_device_deleted_between_an_updates_two_reads_is_the_unknown_device`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_deleted_between_an_updates_two_reads_is_the_unknown_device`); `tests/integration/test_bulk_import_export.py` (`test_device_import_row_that_names_another_template_is_rejected`)
+- **INV-BULK-31.** The device import takes a query parameter `create_only`, a boolean,
+  false when it is not sent (issue #2591). With `create_only=true` a row whose name a
+  stored device has, by INV-BULK-8's reading of the name, changes nothing: no column of
+  the device, no group membership, and no other row. It is rejected with the create
+  route's own detail (INV-DEV-1), `Device with name '<name>' already exists`, and its name
+  as the `identity`. The name is judged after the item's shape (INV-BULK-26), a NUL in the
+  name (INV-BULK-28), and INV-BULK-8's refusals, and before the template and every other
+  column, so a stored name gets this one reason whatever else its row gets wrong. A device
+  created by an earlier row of the file counts as stored. A name that no device has as
+  written, while one has it without the blanks at its ends, is rejected as INV-BULK-8 says
+  with a sentence that speaks of no update: `no device is named '<the row's>', but one is
+  named '<the stored>', and the names differ only by a space at the start or end; give a
+  new device another name`. Every other row has the outcome it has without the mode. The
+  mode never looks for a device to update, so a device that another request creates under
+  the name, or renames into it, after the judgment is met by the insert, which refuses the
+  row with the same reason; of two requests for one name exactly one gets it. An import
+  without the mode that comes after the create finds the device and updates it
+  (INV-BULK-8). In the mode `updated` is therefore 0 in every report, and a dry run
+  equals the commit as INV-BULK-18 says.
+  Without the parameter, and with `create_only=false`, every answer and every write is the
+  one of an import without the mode, and the report has no key for it. A value that is not
+  a boolean, an empty one included, answers 422 naming `create_only`, and nothing is
+  written; of a parameter sent twice the last value counts, as for `dry_run`. No other
+  route reads it: the template import, the topology import, and the exports ignore it like
+  any query parameter they do not know. The import dialog does not send it. \
+  Enforced in: `services/inventory/app/routers/bulk.py` (`import_devices_endpoint`); `services/inventory/app/services/bulk_service.py` (`import_devices`, `_import_device_row`, `_create_only_refusal`, `CREATE_ONLY_NAME_DIFFERS_REASON`); `services/inventory/app/services/inventory_service.py` (`device_name_taken_detail`) \
+  Pinned by: `services/inventory/tests/test_bulk_create_only.py` (`test_each_kind_of_row_has_its_exact_answer_and_leaves_exactly_its_writes`, `test_a_create_only_dry_run_reports_what_the_commit_then_does`, `test_a_file_that_is_no_list_of_rows_gets_the_answer_it_always_had`, `test_items_that_are_not_rows_keep_their_reasons_in_the_mode`, `test_a_value_that_is_no_boolean_is_a_422_that_names_the_parameter`, `test_of_two_values_the_last_one_counts`, `test_the_parameter_on_the_export_changes_nothing`, `test_a_device_that_takes_the_name_after_the_judgment_is_never_updated`, `test_the_mode_asks_the_database_no_more_than_an_import_without_it`); `services/inventory/tests/test_bulk_service_unit.py` (`test_create_only_refuses_exactly_a_stored_name`, `test_the_sentence_for_an_outer_space_is_the_callers`, `test_create_only_is_asked_for_and_never_the_default`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_name_taken_after_a_create_only_judgment_leaves_its_device_as_it_was`, `test_of_two_requests_for_one_name_exactly_one_gets_it`); `tests/integration/test_bulk_import_export.py` (`test_a_create_only_import_leaves_a_stored_device_as_it_was`)
 - **INV-BULK-13.** A template row resolves its driver by name (rejected when the name is
   unknown) and goes through the template create or update functions. The driver's name is
   looked up as INV-BULK-9 looks up a template's: as written first, and trimmed only when
@@ -2484,7 +2513,8 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
 - **INV-BULK-18.** A dry run is a full rehearsal: every row goes through the same create
   and update functions as a committed import (INV-BULK-10, INV-BULK-13), a later row
   sees an earlier row's create (a name repeated in one file reports `create` then
-  `update`), and a rejected row is rolled back to its savepoint, so the dry-run report
+  `update`, and in a create-only device import `create` then `reject`, INV-BULK-31), and a
+  rejected row is rolled back to its savepoint, so the dry-run report
   equals the committed report row for row on the same starting data. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`, `import_templates`, `_import_device_rows`, `_import_template_rows`); `services/common/herd_common/rehearsal.py` (`rehearsal_session`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_dry_run_rejects_unknown_field_data_key_like_the_commit`, `test_dry_run_rejects_hypervisor_driver_on_device_template_like_the_commit`, `test_device_dry_run_report_matches_commit_row_for_row_and_writes_nothing`, `test_template_dry_run_duplicate_name_in_file_matches_commit`)
@@ -3271,7 +3301,7 @@ The calls other services make to inventory are section 7.
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/inventory/tests/` (`test_*_unit.py`, `test_db_refusal.py`, `test_template_schema_validators.py`, `test_schema_bounds.py`, `test_update_explicit_null.py`, `test_storage.py`, `test_storage_atomic_write.py`, `test_storage_constraints.py`, `test_device_delete_guard.py`); `services/common/tests/test_csv_safety.py`, `services/common/tests/test_csv_import.py`; `tests/unit/test_poll_floor_parity.py`; frontend `frontend/src/test/api/deleteDeviceErrorMessage.test.ts` | SQLite in memory; `test_storage_constraints.py` turns on SQLite foreign keys, no other inventory suite does |
-| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_archive_ceilings.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_devices_internal.py`, `test_field_data_depth.py`, `test_device_status_batch.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28), `test_bulk_round_trip_live_pg.py` imports HERD's own export back there (INV-BULK-8), and `test_device_status_batch_live_pg.py` proves the status batch all or nothing there (INV-STATUS-10, INV-STATUS-11) |
+| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_archive_ceilings.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_bulk_create_only.py`, `test_devices_internal.py`, `test_field_data_depth.py`, `test_device_status_batch.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28), `test_bulk_round_trip_live_pg.py` imports HERD's own export back there (INV-BULK-8), and `test_device_status_batch_live_pg.py` proves the status batch all or nothing there (INV-STATUS-10, INV-STATUS-11) |
 | Integration (running stack) | `tests/integration/test_device_delete_guard.py`, `test_device_group_visibility.py`, `test_device_batch_fetch.py`, `test_bulk_import_export.py`, `test_driver_flow.py`, `test_driver_archive_ceilings.py`, `test_dynamic_resources.py`, `test_provisioning_failed.py`, `test_device_status_batch.py`, `test_template_description_clear.py` | Run by the required CI `integration` job and the gates |
 | Stress and load | `tests/load/locustfile.py` (`InventoryBrowser`, `BulkExporter`; `ReservationUser` writes status batches through its bookings) | Read and export load, and the status batches every booking and release sends, three devices at a time in `create_and_release_several` |
 | Browser end-to-end | `tests/e2e/test_inventory_filters_playwright.py`, `test_inventory_expanded_playwright.py`, `test_inventory_saved_search_late_load_playwright.py`, `test_inventory_effects_playwright.py`, `test_templates_playwright.py`, `test_dynamic_template_authoring_playwright.py`, `test_device_groups.py`, `test_drivers.py`, `test_bulk_import_export.py`, `test_add_device_ui.py` | Nightly and the gates, not per-PR CI |
