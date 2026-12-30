@@ -1502,12 +1502,13 @@ route `POST /commit` (body `CommitRequest`); the flow in
   (`PUSH_REFUSES_WITH`, CFG-EXEC-5 in `device-configuration.md`). Cabling promises none for
   the topology create. A push that passed its deadline is judged where the deadline is
   (AI-COMMIT-20). No other function of `committer.py` reads a status class of httpx, calls
-  `raise_for_status`, compares a status by order or by membership, or names an error that
-  means not sent; a scan of the module fails on one that does. `_refused`, which picks the
-  status to relay, is not scanned. The scan does not see a judgment made by equality with
-  one status, such as the booking's 500 (AI-COMMIT-11) and the delete's 204 (AI-COMMIT-13),
-  one made through another name, or one in another module (`tools.py` has its own for a
-  write tool, AI-WRITE-5). \
+  `raise_for_status`, compares a status by order or by membership, divides or matches on
+  one, or names an error that means not sent; a scan of the module's functions fails on one
+  that does. `_refused`, which picks the status to relay, is not scanned. The scan does not
+  see a judgment made by equality with one status, such as the booking's 500 (AI-COMMIT-11)
+  and the delete's 204 (AI-COMMIT-13), one made through another name or on another value
+  worked out from the status, such as its text, one that catches a base class of those
+  errors, or one in another module (`tools.py` has its own for a write tool, AI-WRITE-5). \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`outcome_of`, `Outcome`, `BOOKING_REFUSES_WITH`, `PUSH_REFUSES_WITH`, `PUSH_NOT_SENT_ERRORS`) \
   Pinned by: `services/ai-orchestrator/tests/test_commit_lost_answers.py` (`test_only_a_4xx_is_a_refusal_of_its_own`, `test_a_server_error_is_a_refusal_only_where_that_service_promises_it`, `test_an_error_after_the_request_may_have_left_is_not_known`, `test_an_error_before_the_request_left_is_not_sent`, `test_a_refusal_is_told_as_one_with_its_status_and_sentence`, `test_a_booking_answered_with_no_refusal_is_never_told_as_one`, `test_a_read_answered_with_no_refusal_is_a_503_that_names_the_status`, `test_a_save_answered_with_no_success_is_undone`, `test_a_request_with_no_answer_is_failed_only_when_it_never_left`, `test_a_success_in_the_wrong_shape_is_neither_a_success_nor_a_failure`, `test_a_rollback_with_any_end_but_its_success_names_the_topology`, `test_no_other_function_of_the_committer_judges_a_status`, `test_the_scan_finds_a_second_judgment`, `test_the_scan_leaves_an_honest_place_alone`)
 

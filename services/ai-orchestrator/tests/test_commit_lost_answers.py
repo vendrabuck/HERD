@@ -321,11 +321,13 @@ async def test_a_topology_that_may_exist_is_always_named(end, stored):
 # --- The one owner --------------------------------------------------------------------
 
 _STATUS_WORDS = {
+    "is_informational",
     "is_success",
     "is_error",
     "is_client_error",
     "is_server_error",
     "is_redirect",
+    "has_redirect_location",
     "raise_for_status",
 }
 _NOT_SENT_NAMES = {"PUSH_NOT_SENT_ERRORS", *(e.__name__ for e in committer.PUSH_NOT_SENT_ERRORS)}
@@ -334,9 +336,10 @@ _NOT_A_JUDGMENT = {"outcome_of", "_refused"}
 
 
 def _own_judgments(source: str) -> list[str]:
-    """`<function>:<line>` for each place outside the owner that reads what an answer says
-    from its status: a comparison of a `status_code` by order or by `in`, a status class of
-    httpx or its `raise_for_status`, or the name of an error that means not sent."""
+    """`<function>:<line>` for each place in a function outside the owner that reads what an
+    answer says from its status: a comparison of a `status_code` by order or by `in`, a floor
+    division or a `match` of one, a status class of httpx or its `raise_for_status`, or the
+    name of an error that means not sent."""
     found = []
     for function in ast.walk(ast.parse(source)):
         if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
@@ -348,9 +351,12 @@ def _own_judgments(source: str) -> list[str]:
                 isinstance(op, ast.Lt | ast.LtE | ast.Gt | ast.GtE | ast.In | ast.NotIn)
                 for op in node.ops
             )
+            divided = isinstance(node, ast.BinOp) and isinstance(node.op, ast.FloorDiv)
+            matched = isinstance(node, ast.Match) and "status_code" in ast.unparse(node.subject)
             named = getattr(node, "attr", None) or getattr(node, "id", None)
             own = (
-                (compared and "status_code" in ast.unparse(node))
+                ((compared or divided) and "status_code" in ast.unparse(node))
+                or matched
                 or (isinstance(node, ast.Attribute) and node.attr in _STATUS_WORDS)
                 or (isinstance(node, ast.Name | ast.Attribute) and named in _NOT_SENT_NAMES)
             )
@@ -373,6 +379,8 @@ def test_no_other_function_of_the_committer_judges_a_status():
         "resp.raise_for_status()",
         "if resp.status_code in (500, 502, 504): pass",
         "if resp.status_code not in range(200, 300): pass",
+        "if resp.status_code // 100 == 5: pass",
+        "match resp.status_code:\n        case 500 | 502: pass",
         "try: pass\n    except PUSH_NOT_SENT_ERRORS: pass",
         "try: pass\n    except httpx.ConnectError: pass",
         "try: pass\n    except (httpx.ReadTimeout, ConnectTimeout): pass",
@@ -389,6 +397,8 @@ def test_the_scan_finds_a_second_judgment(line):
         "return resp.status_code == 409",
         "log(resp.status_code)",
         "return size > limit",
+        "return size // 2",
+        "return 'HTTP %d' % resp.status_code",
         "try: pass\n    except httpx.HTTPStatusError as exc: raise outcome(exc.response)",
         "return exc.role in roles",
     ],
