@@ -58,6 +58,7 @@ vi.mock("@/api/inventory", () => ({
 import { MemoryRouter } from "react-router-dom";
 import { TopologyTemplatesPage } from "@/pages/TopologyTemplatesPage";
 import type { TopologyTemplate, TopologyTemplateDetail } from "@/api/topologyTemplates";
+import { toastText } from "../toastText";
 
 const TEMPLATE_MINE: TopologyTemplate = {
   id: "tmpl-mine",
@@ -343,7 +344,7 @@ describe("TopologyTemplatesPage instantiate dialog", () => {
 
   it("surfaces the backend detail on an instantiate failure", async () => {
     mockInstantiate.mutateAsync.mockRejectedValueOnce({
-      response: { data: { detail: "role spine already committed" } },
+      response: { status: 409, data: { detail: "role spine already committed" } },
     });
     renderPage();
     fireEvent.click(screen.getAllByText("Use")[0]);
@@ -369,7 +370,9 @@ describe("TopologyTemplatesPage instantiate dialog", () => {
     fireEvent.change(selects[1], { target: { value: "dev-2" } });
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
 
-    await waitFor(() => expect(mockToastError).toHaveBeenCalledWith("Instantiate failed"));
+    await waitFor(() => expect(mockToastError.mock.calls.map(([m]) => toastText(m))).toContain(
+        "No usable answer came back, so the topology may have been created. Check the Topologies page before trying again.",
+      ));
   });
 
   it("Create is disabled while the name field is blank", () => {

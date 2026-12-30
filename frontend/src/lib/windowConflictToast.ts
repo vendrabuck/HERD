@@ -12,6 +12,8 @@ import {
   refusesLinesOfTheReservation,
   topologyKeepsDeviceText,
 } from "@/lib/reservationRefusal";
+import { REFUSES_WITH_4XX_OR_503, answerLostText } from "@/lib/removalOutcome";
+import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 
 /**
  * The text of a reservation PATCH refusal that names things, or null for any other
@@ -54,3 +56,20 @@ export function toastReservationSaveFailure(
   const hint = liveLineHint !== undefined && refusesLinesOfTheReservation(err) ? `\n${liveLineHint}` : "";
   toast.error(named + hint, { className: BREAK_ANYWHERE_CLASS });
 }
+
+/**
+ * A failed change of a reservation in its own dialogs: with no usable answer it may have
+ * been made, and any other failure is `toastReservationSaveFailure`'s. The live editor
+ * keeps to the latter, since it judges a lost answer of its own requests itself.
+ */
+export function toastReservationChangeFailure(
+  err: unknown,
+  fallback: string,
+  nameOf: DeviceNameLookup,
+  liveLineHint?: string,
+): void {
+  if (REFUSES_WITH_4XX_OR_503(err)) toastErrorUntilDismissed(CHANGE_ANSWER_LOST_TEXT);
+  else toastReservationSaveFailure(err, fallback, nameOf, liveLineHint);
+}
+
+const CHANGE_ANSWER_LOST_TEXT = answerLostText("the reservation may have been changed", "it");

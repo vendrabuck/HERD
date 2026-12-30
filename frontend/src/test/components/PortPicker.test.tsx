@@ -66,7 +66,7 @@ function openWiring(targetDeviceId = TARGET_DEVICE, topologyType: TopologyType =
 function openMulti(targetDeviceId = TARGET_DEVICE) {
   // A submit that never answers: the batch stays out.
   const onSubmit = vi.fn(() => new Promise<never>(() => {}));
-  render(<MultiConnectDialog open onSubmit={onSubmit} onSuccess={vi.fn()} onCancel={vi.fn()} />);
+  render(<MultiConnectDialog open onSubmit={onSubmit} onReadAgain={vi.fn()} onSuccess={vi.fn()} onCancel={vi.fn()} />);
   pickDevice("Device A", SOURCE_DEVICE);
   pickDevice("Device B", targetDeviceId);
 }

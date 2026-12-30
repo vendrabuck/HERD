@@ -11,7 +11,7 @@ import { loadState, noEntries } from "@/lib/loadState";
 import { NameOrWords } from "@/components/ui/NameOrWords";
 import { accountLabel } from "@/lib/nameLabels";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { toastWriteFailure } from "@/lib/removalOutcome";
 import { useAuthStore } from "@/stores/authStore";
 import type { ApiToken } from "@/types/apiToken.types";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
@@ -63,7 +63,7 @@ export function ApiTokensPage() {
       listRead.succeeded();
       toast.success("API token revoked");
     } catch (err: unknown) {
-      toastRemovalFailure(err, REVOKE_ANSWER_LOST_TEXT, "Failed to revoke API token");
+      toastWriteFailure(err, REVOKE_ANSWER_LOST_TEXT, "Failed to revoke API token");
     }
     setRevokeTarget(null);
   };

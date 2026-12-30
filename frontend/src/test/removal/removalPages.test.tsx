@@ -26,8 +26,8 @@ import { PAGE_DRIVERS, type PageDriver } from "./pageDrivers";
 // helpers, driven through the real page with its real hooks and the real API
 // client; only the network answers are scripted (issue #1782). For each row:
 // a refusal with text shows that text, a refusal without text shows the
-// page's fallback, a gateway 503 is a refusal or a lost answer by the row's
-// rule, a 500, a gateway 504, and a network error say the removal may have
+// page's fallback, a 503 the service wrote is a refusal or a lost answer by the
+// row's rule, a gateway 503, a 500, a gateway 504, and a network error say the removal may have
 // happened in a toast that stays until dismissed, and in each case the
 // message is shown while the read the removal starts is still held, which
 // proves the message does not wait for that read; a removal the server takes
@@ -75,9 +75,14 @@ const FAILURES: FailureCase[] = [
     expect: (_row, driver) => refusal(driver, false),
   },
   {
+    name: "a 503 with the service's text",
+    answer: () => HttpResponse.json({ detail: REFUSAL }, { status: 503 }),
+    expect: (row, driver) => (row.rule === "4xx-or-503" ? refusal(driver, true) : lost(row, driver)),
+  },
+  {
     name: "a gateway 503",
     answer: () => new HttpResponse("Service Unavailable", { status: 503 }),
-    expect: (row, driver) => (row.rule === "4xx-or-503" ? refusal(driver, false) : lost(row, driver)),
+    expect: lost,
   },
   { name: "a 500", answer: () => new HttpResponse("Internal Server Error", { status: 500 }), expect: lost },
   { name: "a gateway 504", answer: () => new HttpResponse("Gateway Timeout", { status: 504 }), expect: lost },

@@ -1,6 +1,5 @@
 import type { ToastOptions } from "react-hot-toast";
 import toast from "react-hot-toast";
-import { mayHaveBeenCreated } from "@/api/oneTimeSecret";
 import {
   aiCommitTopologyUnwireableDetail,
   aiCommitWindowConflictDetail,
@@ -14,6 +13,7 @@ import {
 // with the topology editor's edge labels (issue #1066).
 import { invalidEdgeReasonText } from "@/lib/edgeProblems";
 import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
+import { REFUSES_WITH_4XX_OR_503 } from "@/lib/removalOutcome";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import type { AICommitResponse } from "@/types/ai.types";
 
@@ -71,7 +71,7 @@ export function isAICommitAnswer(answer: unknown): answer is AICommitResponse {
  * itself what failed or what may be booked, so it is shown as it is. Every
  * other failure (no answer, one the client could not read, a gateway's own
  * 502 or 504, a 500 with no sentence) leaves the outcome unknown
- * (`mayHaveBeenCreated`).
+ * (`REFUSES_WITH_4XX_OR_503`).
  */
 export function aiCommitFailure(
   err: unknown,
@@ -102,7 +102,7 @@ export function aiCommitFailure(
   const detail = errorDetail(err, "");
   const status = responseStatus(err);
   const saidByTheService = detail !== "" && status !== null && status >= 500;
-  if (mayHaveBeenCreated(err) && !saidByTheService) {
+  if (REFUSES_WITH_4XX_OR_503(err) && !saidByTheService) {
     return commitOutcomeUnknown(topologyName);
   }
   const left = detail.includes(TOPOLOGY_LEFT_WORDS);

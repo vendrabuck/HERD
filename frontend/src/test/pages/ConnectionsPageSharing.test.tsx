@@ -388,9 +388,9 @@ describe("Connections page sharing: refusals of the change", () => {
     );
   });
 
-  it("503 with no sentence says HERD could not check", async () => {
+  it("503 with no sentence, the gateway's own, says the change may have been made", async () => {
     const error = await shareAndRefuse(503);
-    expect(error.textContent).toBe("HERD could not check the chain just now; nothing was changed. Try again.");
+    expect(error.textContent).toBe(CHANGE_ANSWER_LOST_TEXT);
   });
 
   it("404 says the connection is gone", async () => {

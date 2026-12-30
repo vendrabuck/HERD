@@ -68,6 +68,7 @@ vi.mock("@/api/recipes", () => ({
 }));
 
 import { DriversPage } from "@/pages/admin/DriversPage";
+import { toastText } from "../toastText";
 
 const SAMPLE_DRIVERS = [
   {
@@ -315,7 +316,7 @@ describe("DriversPage", () => {
 
   it("surfaces the server detail message when upload fails", async () => {
     mockCreateDriver.mutateAsync.mockRejectedValue({
-      response: { data: { detail: "duplicate driver name" } },
+      response: { status: 409, data: { detail: "duplicate driver name" } },
     });
     render(<DriversPage />);
 
@@ -357,7 +358,9 @@ describe("DriversPage", () => {
     fireEvent.click(submitBtn);
 
     await waitFor(() =>
-      expect(mockToastError).toHaveBeenCalledWith("Failed to upload driver"),
+      expect(mockToastError.mock.calls.map(([m]) => toastText(m))).toContain(
+        "No usable answer came back, so the driver may have been uploaded. Check the list before trying again.",
+      ),
     );
   });
 

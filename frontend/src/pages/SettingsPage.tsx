@@ -2,10 +2,10 @@ import { useEffect } from "react";
 import toast from "react-hot-toast";
 import { useCurrentUser, useUpdateMyProfile } from "@/api/auth";
 import { ProfileForm } from "@/components/profile/ProfileForm";
-import { profileSaveErrorText } from "@/lib/errors";
+import { PROFILE_ANSWER_LOST_TEXT, profileRefusalText } from "@/lib/profileEdit";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { isPlainObject, loadState } from "@/lib/loadState";
-import { REFUSES_WITH_4XX_ONLY, toastRemovalFailure } from "@/lib/removalOutcome";
+import { REFUSES_WITH_4XX_ONLY, toastWriteFailure } from "@/lib/removalOutcome";
 import type { ProfileUpdate } from "@/types/auth.types";
 import {
   useNotificationPreferences,
@@ -26,7 +26,7 @@ const takeDownSaveFailure = () => toast.remove(SAVE_ANSWER_LOST_TOAST_ID);
  * that nothing was stored.
  */
 const toastSaveFailure = (err: unknown) =>
-  toastRemovalFailure(
+  toastWriteFailure(
     err,
     "No usable answer came back, so your changes may or may not have been saved. Check your choices in Settings, then save again.",
     "Failed to save preferences",
@@ -75,7 +75,7 @@ function ProfileSection() {
       await update.mutateAsync(profile);
       toast.success("Profile saved");
     } catch (err) {
-      toast.error(profileSaveErrorText(err, "Failed to save profile"));
+      toastWriteFailure(err, PROFILE_ANSWER_LOST_TEXT, profileRefusalText);
     }
   };
 

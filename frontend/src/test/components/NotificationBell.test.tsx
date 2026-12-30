@@ -454,11 +454,11 @@ describe("NotificationBell", () => {
     const refusals: Array<[string, Answer, (a: (typeof actions)[ActionName]) => string]> = [
       ["a 404 with the server's text", () => HttpResponse.json({ detail: NOT_FOUND }, { status: 404 }), () => NOT_FOUND],
       ["a 403 with no text", () => new HttpResponse(null, { status: 403 }), (a) => a.fallback],
-      ["a gateway 503", () => new HttpResponse("Service Unavailable", { status: 503 }), (a) => a.fallback],
     ];
     const lostAnswers: Array<[string, Answer]> = [
       ["a 500", () => new HttpResponse("Internal Server Error", { status: 500 })],
       ["a gateway 502", () => new HttpResponse("Bad Gateway", { status: 502 })],
+      ["a gateway 503", () => new HttpResponse("Service Unavailable", { status: 503 })],
       ["a gateway 504", () => new HttpResponse("Gateway Timeout", { status: 504 })],
       ["a network error", () => HttpResponse.error()],
       [

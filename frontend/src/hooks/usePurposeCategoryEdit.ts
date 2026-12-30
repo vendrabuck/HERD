@@ -1,8 +1,9 @@
 import { useState } from "react";
-import toast from "react-hot-toast";
 import { usePurposeCategories, useSetPurposeCategory } from "@/api/reservations";
-import { errorDetail } from "@/lib/errors";
 import type { Reservation } from "@/types/reservation.types";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
+
+const CATEGORY_ANSWER_LOST_TEXT = answerLostText("the purpose category may have been changed", "the reservation");
 
 export type PurposeCategoryEdit = ReturnType<typeof usePurposeCategoryEdit>;
 
@@ -35,7 +36,7 @@ export function usePurposeCategoryEdit(reservation: Reservation | null) {
       await setPurposeCategory.mutateAsync({ id: reservation.id, purposeCategory: next });
     } catch (err) {
       setLocalPurposeCategory(previous);
-      toast.error(errorDetail(err, "Failed to update purpose category"));
+      toastWriteFailure(err, CATEGORY_ANSWER_LOST_TEXT, "Failed to update purpose category");
     }
   };
   return {

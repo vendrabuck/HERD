@@ -10,7 +10,7 @@ but nothing committed guarded the flow, which is what this module adds. That
 gap mattered because e2e does not run in per-PR CI: PR #538 was green on every
 check that actually executed and still broke a Playwright test.
 
-Two behaviors are covered, both asserted through backend API read-back rather
+Three behaviors are covered, each asserted through backend API read-back rather
 than UI acknowledgment, per the standing convention in
 test_connections_playwright.py:
 
@@ -19,6 +19,8 @@ test_connections_playwright.py:
 - the partial-success path, where the batch contains a row the backend
   rejects: created lines drop out of the dialog while the rejected line stays
   staged carrying the server's reason (applyBulkResult in bulkStaging.ts)
+- a batch that is stored and whose answer is then lost (issue #2574): the dialog says
+  that it may have been created, reads the cables again, and marks each stored line
 
 Devices are created fresh by each test (issue #670) rather than picked as
 the first pair the inventory API happens to return: on a stack that has been
@@ -454,4 +456,52 @@ def test_bulk_partial_success_keeps_rejected_line_staged(pw_page, bulk_fixture_d
         assert all(c["device_a_id"] != c["device_b_id"] for c in matches)
     finally:
         pw_page.unroute("**/api/cabling/connections/bulk")
+        _cleanup(pw_page, notes)
+
+
+def test_a_batch_whose_answer_is_lost_is_read_again_before_a_second_press(
+    pw_page, bulk_fixture_devices
+):
+    """Issue #2574: a lost answer is not a failure, and what is stored shows before a resend."""
+    (device_a, ports_a), (device_b, ports_b) = bulk_fixture_devices
+    notes = f"e2e-pw-lost-{int(time.time() * 1000)}"
+    sent = []
+
+    def store_then_cut(route) -> None:
+        sent.append(route.request.url)
+        assert route.fetch().ok
+        route.abort("connectionreset")
+
+    try:
+        dialog = _open_multi_dialog(pw_page, device_a, device_b)
+        free_a, free_b = _free_port_pairs(dialog, ports_a, ports_b, STAGED_LINES)
+        for port_a, port_b in zip(free_a, free_b):
+            dialog.get_by_test_id(f"port-row-{port_a['id']}").click()
+            dialog.get_by_test_id(f"port-row-{port_b['id']}").click()
+        pw_page.fill("#multi-connect-notes", notes)
+        pw_page.route("**/api/cabling/connections/bulk", store_then_cut)
+        confirm = dialog.get_by_role("button", name=f"Create {STAGED_LINES} connections")
+        confirm.click()
+
+        summary = dialog.get_by_test_id("submit-summary")
+        expect(summary).to_contain_text(
+            f"{STAGED_LINES} of {STAGED_LINES} staged connections are stored."
+        )
+        expect(dialog.get_by_text("stored now", exact=True)).to_have_count(STAGED_LINES)
+        expect(dialog.get_by_text("Failed to create connections")).to_have_count(0)
+        # A second press is the admin's choice, made with the stored lines before them.
+        expect(confirm).to_be_enabled()
+        dialog.get_by_role("button", name="Cancel", exact=True).click()
+        expect(pw_page.locator("dialog[open]")).to_have_count(0)
+        expect(pw_page.locator("tr", has_text=notes)).to_have_count(STAGED_LINES)
+
+        listing = pw_api(
+            pw_page,
+            "GET",
+            "/cabling/connections",
+            params={"device_id": device_a["id"], "skip": 0, "limit": 200},
+        ).json()["items"]
+        assert len([c for c in listing if c.get("notes") == notes]) == STAGED_LINES
+        assert len(sent) == 1
+    finally:
         _cleanup(pw_page, notes)

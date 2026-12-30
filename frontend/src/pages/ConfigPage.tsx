@@ -44,6 +44,18 @@ import {
   type ConfigStatus,
   type RestartResult,
 } from "@/api/config";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
+
+const SIGN_IN_ANSWER_LOST_TEXT = "No usable answer came back from the config service. Try again.";
+const PASSWORD_ANSWER_LOST_TEXT = answerLostText(
+  "the config password may have been changed",
+  "which password signs you in",
+);
+const SAVE_ANSWER_LOST_TEXT = answerLostText(
+  "the configuration may have been saved; nothing was restarted",
+  "the settings",
+);
+const RESTART_ANSWER_LOST_TEXT = answerLostText("the services may be restarting", "service health");
 
 // -- Config Login --
 
@@ -76,7 +88,7 @@ function ConfigLogin() {
     } catch (err) {
       const lockedText = loginRetryAfterText(err);
       if (lockedText === null) {
-        toast.error("Invalid config password");
+        toastWriteFailure(err, SIGN_IN_ANSWER_LOST_TEXT, () => "Invalid config password");
         return;
       }
       toast.error(lockedText);
@@ -157,7 +169,7 @@ function PasswordChange() {
         return;
       }
       // The server's own sentence for a refused password, else the generic text.
-      toast.error(configChangePasswordErrorText(err));
+      toastWriteFailure(err, PASSWORD_ANSWER_LOST_TEXT, configChangePasswordErrorText);
     }
   };
 
@@ -461,8 +473,8 @@ function ConfigEditor() {
 
   // Every other refusal of a save or an apply: the server's sentence, and for the one
   // that asks for a new password first (OPS-CONFIG-9), the step that sets it.
-  const showRefusal = (err: unknown, fallback: string) => {
-    toast.error(errorDetail(err, fallback));
+  const showRefusal = (err: unknown, lostText: string, fallback: string) => {
+    toastWriteFailure(err, lostText, fallback);
     if (configChangeFirst(err)) requirePasswordChange();
   };
 
@@ -472,7 +484,7 @@ function ConfigEditor() {
       await saveSettings.mutateAsync(values);
       toast.success("Configuration saved");
     } catch (err: unknown) {
-      if (!showSaveRefusal(err)) showRefusal(err, "Failed to save configuration");
+      if (!showSaveRefusal(err)) showRefusal(err, SAVE_ANSWER_LOST_TEXT, "Failed to save configuration");
     }
   };
 
@@ -489,7 +501,7 @@ function ConfigEditor() {
       await saveSettings.mutateAsync(values);
     } catch (err: unknown) {
       // A refused save names the settings, as Save does; nothing is restarted.
-      if (!showSaveRefusal(err)) showRefusal(err, "Failed to save or restart");
+      if (!showSaveRefusal(err)) showRefusal(err, SAVE_ANSWER_LOST_TEXT, "Failed to save or restart");
       return;
     }
     // From here on any panel would read as this click's result: an earlier run's
@@ -514,7 +526,7 @@ function ConfigEditor() {
         // restart itself can cut the request off (issue #1433), so the verdict comes
         // from the config service's record of the run.
         if (!answerWasLost(err)) {
-          showRefusal(err, "Failed to save or restart");
+          showRefusal(err, RESTART_ANSWER_LOST_TEXT, "Failed to save or restart");
           return;
         }
         const outcome = await waitForRestart(fetchLastRestart, priorId, {

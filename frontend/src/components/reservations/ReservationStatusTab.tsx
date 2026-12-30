@@ -3,7 +3,7 @@ import { useUpdateReservation } from "@/api/reservations";
 import { useDeviceNames } from "@/hooks/useDeviceNames";
 import { useAuthStore } from "@/stores/authStore";
 import toast from "react-hot-toast";
-import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
+import { toastReservationChangeFailure } from "@/lib/windowConflictToast";
 import { extensionAvailabilityRequest } from "@/lib/availability";
 import { canEditAs } from "@/lib/reservationStatus";
 import type { Reservation } from "@/types/reservation.types";
@@ -66,7 +66,7 @@ export function ReservationStatusTab({ reservation, onUpdated }: Props) {
       // The server's own refusal text, e.g. the duration cap (issue #995); a
       // window conflict also names each refused device and when it is free
       // again (issue #1939).
-      toastReservationSaveFailure(err, "Update failed", names.nameOf);
+      toastReservationChangeFailure(err, "Update failed", names.nameOf);
     }
   };
 

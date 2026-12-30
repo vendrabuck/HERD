@@ -6,7 +6,12 @@ import { AuthorCredit } from "@/components/layout/AuthorCredit";
 import { HerdMark } from "@/components/layout/HerdMark";
 import { Button } from "@/components/ui/Button";
 import { profileSaveErrorText } from "@/lib/errors";
+import { toastWriteFailure } from "@/lib/removalOutcome";
 import { FULL_NAME_MAX_LENGTH } from "@/lib/profileEdit";
+
+const SIGN_UP_ANSWER_LOST_TEXT =
+  "No usable answer came back, so your account may have been created. Try to sign in before registering again.";
+const signUpRefusalText = (err: unknown) => profileSaveErrorText(err, "Registration failed");
 
 export function RegisterPage() {
   const navigate = useNavigate();
@@ -30,7 +35,7 @@ export function RegisterPage() {
       // A string detail (the 409 collision) as is; a 422 naming the name
       // field per field; anything else (a 422 list for another field) the
       // generic text, never a raw list, which would crash the Toaster.
-      toast.error(profileSaveErrorText(err, "Registration failed"));
+      toastWriteFailure(err, SIGN_UP_ANSWER_LOST_TEXT, signUpRefusalText);
     }
   };
 

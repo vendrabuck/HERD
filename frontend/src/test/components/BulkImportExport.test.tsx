@@ -114,9 +114,15 @@ describe("BulkImportExport refused import (issue #1575)", () => {
   function openWithFile(
     onImport: (file: File, format: BulkFormat, dryRun: boolean) => Promise<BulkImportReport>,
     resourceLabel = "devices",
+    onImported?: () => void,
   ) {
     render(
-      <BulkImportExport resourceLabel={resourceLabel} onExport={vi.fn()} onImport={onImport} />,
+      <BulkImportExport
+        resourceLabel={resourceLabel}
+        onExport={vi.fn()}
+        onImport={onImport}
+        onImported={onImported}
+      />,
     );
     fireEvent.click(screen.getByText("Import"));
     const file = new File(["["], `${resourceLabel}.json`, { type: "application/json" });
@@ -156,7 +162,7 @@ describe("BulkImportExport refused import (issue #1575)", () => {
     ["a 422 with a blank detail", refusal(422, { detail: "  " }), "Failed to import devices"],
     ["a 422 with no body", refusal(422), "Failed to import devices"],
     ["a 422 whose body is an HTML page", refusal(422, "<html>422</html>"), "Failed to import devices"],
-    ["a 500 with no detail", refusal(500, "Internal Server Error"), "Failed to import devices"],
+    ["a 500 with no detail", refusal(500, "Internal Server Error"), "No usable answer came back. Nothing was imported: a dry run only checks the file."],
     [
       "a 503 with a string detail",
       refusal(503, { detail: "could not resolve device names via inventory: timeout" }),
@@ -177,7 +183,7 @@ describe("BulkImportExport refused import (issue #1575)", () => {
       refusal(403, { detail: "Admin or superadmin role required" }),
       "Failed to import devices",
     ],
-    ["a transport failure with no response", refusal(undefined), "Failed to import devices"],
+    ["a transport failure with no response", refusal(undefined), "No usable answer came back. Nothing was imported: a dry run only checks the file."],
   ])("%s shows exactly its text in the dialog", async (_name, err, expected) => {
     const onImport = vi.fn().mockRejectedValue(err);
     openWithFile(onImport);
@@ -188,9 +194,25 @@ describe("BulkImportExport refused import (issue #1575)", () => {
   });
 
   it("names the resource in the fallback (topologies)", async () => {
-    openWithFile(vi.fn().mockRejectedValue(refusal(500)), "topologies");
+    openWithFile(vi.fn().mockRejectedValue(refusal(403)), "topologies");
     fireEvent.click(screen.getByText("Import now"));
     expect(await alertText()).toBe("Failed to import topologies");
+  });
+
+  it.each([["Import now", 1], ["Dry run", 0]])("after a lost answer to %s the list is read again %i times", async (button, reads) => {
+    const onImported = vi.fn();
+    openWithFile(vi.fn().mockRejectedValue(refusal(502)), "topologies", onImported);
+    fireEvent.click(screen.getByText(button));
+    await alertText();
+    expect(onImported).toHaveBeenCalledTimes(reads);
+  });
+
+  it("an import with no usable answer says what may have been imported", async () => {
+    openWithFile(vi.fn().mockRejectedValue(refusal(502)), "topologies");
+    fireEvent.click(screen.getByText("Import now"));
+    expect(await alertText()).toBe(
+      "No usable answer came back, so some or all topologies may have been imported. Check the list before trying again.",
+    );
   });
 
   it("renders markup in a detail as text, never as HTML", async () => {

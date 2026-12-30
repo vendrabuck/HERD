@@ -17,14 +17,17 @@ import { Modal } from "@/components/ui/Modal";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { TransferList } from "@/components/ui/TransferList";
 import type { TransferItem } from "@/components/ui/TransferList";
-import { errorDetail } from "@/lib/errors";
-import { toastRefusedAdd } from "@/lib/refusedAdd";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { toastFailedAdd } from "@/lib/refusedAdd";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { NameOrWords } from "@/components/ui/NameOrWords";
 import { groupLabel, resolvedDeviceLabel } from "@/lib/nameLabels";
 import { isPlainObject, loadState } from "@/lib/loadState";
 import { useReadAfterAction } from "@/hooks/useReadAfterAction";
+
+const SAVE_ANSWER_LOST_TEXT = answerLostText("the device group may have been saved", "the Device Groups page");
+const ADD_DEVICES_ANSWER_LOST_TEXT = answerLostText("the devices may have been added");
+const ASSIGN_USER_GROUPS_ANSWER_LOST_TEXT = answerLostText("the user groups may have been assigned");
 
 const DELETE_ANSWER_LOST_TEXT =
   "No usable answer came back, so the device group may have been deleted. Check the list before trying again.";
@@ -187,8 +190,7 @@ export function DeviceGroupDetailPage() {
         toast.success("Device group updated");
       }
     } catch (err: unknown) {
-      const msg = errorDetail(err, "Failed to save device group");
-      toast.error(msg);
+      toastWriteFailure(err, SAVE_ANSWER_LOST_TEXT, "Failed to save device group");
     }
   };
 
@@ -198,7 +200,7 @@ export function DeviceGroupDetailPage() {
       toast.success("Device group deleted");
       navigate("/admin/device-groups");
     } catch (err: unknown) {
-      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete device group");
+      toastWriteFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete device group");
     }
     setShowDeleteConfirm(false);
   };
@@ -210,7 +212,7 @@ export function DeviceGroupDetailPage() {
       toast.success(`${result.added} device(s) added${result.skipped ? `, ${result.skipped} skipped` : ""}`);
       return true;
     } catch (err: unknown) {
-      toastRefusedAdd(err, availableDevices, "Failed to add devices");
+      toastFailedAdd(err, availableDevices, ADD_DEVICES_ANSWER_LOST_TEXT, "Failed to add devices");
       return false;
     }
   };
@@ -221,7 +223,7 @@ export function DeviceGroupDetailPage() {
       devicesRead.succeeded();
       toast.success(`${result.removed} device(s) removed`);
     } catch (err: unknown) {
-      toastRemovalFailure(err, REMOVE_DEVICES_ANSWER_LOST_TEXT, "Failed to remove devices");
+      toastWriteFailure(err, REMOVE_DEVICES_ANSWER_LOST_TEXT, "Failed to remove devices");
     }
   };
 
@@ -232,7 +234,7 @@ export function DeviceGroupDetailPage() {
       toast.success(`${result.added} user group(s) assigned${result.skipped ? `, ${result.skipped} skipped` : ""}`);
       return true;
     } catch (err: unknown) {
-      toastRefusedAdd(err, availableUGs, "Failed to assign user groups");
+      toastFailedAdd(err, availableUGs, ASSIGN_USER_GROUPS_ANSWER_LOST_TEXT, "Failed to assign user groups");
       return false;
     }
   };
@@ -243,7 +245,7 @@ export function DeviceGroupDetailPage() {
       permissionsRead.succeeded();
       toast.success(`${result.removed} user group(s) removed`);
     } catch (err: unknown) {
-      toastRemovalFailure(err, REMOVE_USER_GROUPS_ANSWER_LOST_TEXT, "Failed to remove user groups");
+      toastWriteFailure(err, REMOVE_USER_GROUPS_ANSWER_LOST_TEXT, "Failed to remove user groups");
     }
   };
 

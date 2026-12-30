@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import type { PaginatedResponse } from "@/types/pagination.types";
+import { LONG_WRITE_LIMIT_MS } from "./boundWrites";
 import apiClient from "./client";
 import { fetchAllPages, uniqueById } from "./paging";
 import { readAgainWithoutWaiting } from "./readAgain";
@@ -111,6 +112,8 @@ async function applyVersion(
 ): Promise<DeviceConfigApplyResponse> {
   const resp = await apiClient.post<DeviceConfigApplyResponse>(
     `/inventory/devices/${deviceId}/config-versions/${versionId}/apply`,
+    undefined,
+    { limitMs: LONG_WRITE_LIMIT_MS },
   );
   return resp.data;
 }
@@ -193,11 +196,7 @@ export function useCreateDeviceConfigVersion(deviceId: string | undefined) {
   return useMutation({
     mutationFn: (body: { config: Record<string, unknown>; description?: string }) =>
       createVersion(deviceId!, body),
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: ["devices", deviceId, "config-versions", "list"],
-      });
-    },
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["devices", deviceId, "config-versions", "list"] }),
   });
 }
 

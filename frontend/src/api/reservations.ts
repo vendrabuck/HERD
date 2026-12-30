@@ -45,9 +45,15 @@ import type { PaginatedResponse } from "@/types/pagination.types";
 import type { OwnerDeviceAnswer } from "@/lib/ownerDeviceAccess";
 import type { ReservationReadMode } from "@/lib/reservationStatus";
 import { genId } from "@/lib/id";
+import { LONG_WRITE_LIMIT_MS, MODEL_LIMIT_MS } from "./boundWrites";
 import apiClient, { rejectOnAbort, withClientTimeout } from "./client";
 import { readAgainWithoutWaiting } from "./readAgain";
-import { REFUSES_WITH_4XX_ONLY, toastRemovalFailure } from "@/lib/removalOutcome";
+import {
+  answerLostText,
+  REFUSES_WITH_4XX_ONLY,
+  REFUSES_WITH_4XX_OR_503,
+  toastWriteFailure,
+} from "@/lib/removalOutcome";
 import {
   FirstSeenInFlight,
   newestInFlightSince,
@@ -60,7 +66,6 @@ import {
 } from "@/lib/statusPolling";
 import { nextForkWriteOrder } from "@/lib/forkWriteOrder";
 import {
-  errorDetail,
   hasFields,
   isInstantString,
   isInvalidRoute,
@@ -114,16 +119,18 @@ async function fetchReservation(id: string): Promise<Reservation> {
 }
 
 async function createReservation(data: ReservationCreate): Promise<Reservation> {
-  const resp = await apiClient.post<Reservation>("/reservations/", data);
+  const resp = await apiClient.post<Reservation>("/reservations/", data, { limitMs: LONG_WRITE_LIMIT_MS });
   return resp.data;
 }
 
 async function cancelReservation(id: string): Promise<void> {
-  await apiClient.delete(`/reservations/${id}`);
+  await apiClient.delete(`/reservations/${id}`, { limitMs: LONG_WRITE_LIMIT_MS });
 }
 
 async function releaseReservation(id: string): Promise<Reservation> {
-  const resp = await apiClient.put<Reservation>(`/reservations/${id}/release`);
+  const resp = await apiClient.put<Reservation>(`/reservations/${id}/release`, undefined, {
+    limitMs: LONG_WRITE_LIMIT_MS,
+  });
   return resp.data;
 }
 
@@ -444,7 +451,7 @@ export function useCreateReservation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: createReservation,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] }),
   });
 }
 
@@ -465,7 +472,7 @@ export function useCancelReservation() {
     // 503 of its own, so the shared rule holds; the list is read again
     // whatever the failure, without making the message wait (issue #1782).
     onError: (err) => {
-      toastRemovalFailure(err, CANCEL_ANSWER_LOST_TEXT, "Failed to cancel reservation");
+      toastWriteFailure(err, CANCEL_ANSWER_LOST_TEXT, "Failed to cancel reservation");
       readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
     },
   });
@@ -481,14 +488,16 @@ export function useReleaseReservation() {
     },
     // As for a cancel (issue #1782).
     onError: (err) => {
-      toastRemovalFailure(err, RELEASE_ANSWER_LOST_TEXT, "Failed to release reservation");
+      toastWriteFailure(err, RELEASE_ANSWER_LOST_TEXT, "Failed to release reservation");
       readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
     },
   });
 }
 
 async function updateReservation({ id, data }: { id: string; data: ReservationUpdate }): Promise<Reservation> {
-  const resp = await apiClient.patch<Reservation>(`/reservations/${id}`, data);
+  const resp = await apiClient.patch<Reservation>(`/reservations/${id}`, data, {
+    limitMs: LONG_WRITE_LIMIT_MS,
+  });
   return resp.data;
 }
 
@@ -496,6 +505,10 @@ export function useUpdateReservation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: updateReservation,
+    // A refusal changed nothing; any other failure may have, so what is stored is read.
+    onError: (err) => {
+      if (REFUSES_WITH_4XX_OR_503(err)) readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
+    },
     // The answer is the stored reservation: it goes into the reservation's
     // own cache entry before the update settles, so a caller that reads that
     // entry next (the editor's commit computes its device diff from it, the
@@ -585,33 +598,26 @@ export async function fetchAvailability(
   // One bound over the whole read (issue #1971): its requests are sent side by
   // side, so a read that has not answered within AVAILABILITY_TIMEOUT_MS, or
   // whose `signal` fired (a superseded query), aborts every request of it and
-  // fails as a request that got no answer. The wait is raced with the abort as
-  // in `hydrateCanvasNodes`: a request that got a 401 waits on the token
-  // refresh, which the signal does not reach. The race rejects with a
-  // CanceledError, the error an aborted axios request rejects with, so
-  // `loadFailureDetail` says the server did not answer.
+  // fails as a request that got no answer.
   const answers = await withClientTimeout(
     AVAILABILITY_TIMEOUT_MS,
     (bound) =>
-      Promise.race([
-        Promise.all(
-          chunks.map(async (device_ids) => {
-            const resp = await apiClient.post<unknown>(
-              "/reservations/availability",
-              { ...request, device_ids },
-              { signal: bound },
-            );
-            if (
-              !isAvailabilityResponse(resp.data) ||
-              !answersEachAskedDevice(resp.data.devices, device_ids)
-            ) {
-              throw new Error("Unusable availability answer");
-            }
-            return resp.data.devices;
-          }),
-        ),
-        rejectOnAbort(bound),
-      ]),
+      Promise.all(
+        chunks.map(async (device_ids) => {
+          const resp = await apiClient.post<unknown>(
+            "/reservations/availability",
+            { ...request, device_ids },
+            { signal: bound },
+          );
+          if (
+            !isAvailabilityResponse(resp.data) ||
+            !answersEachAskedDevice(resp.data.devices, device_ids)
+          ) {
+            throw new Error("Unusable availability answer");
+          }
+          return resp.data.devices;
+        }),
+      ),
     signal,
   );
   return answers.flat();
@@ -676,7 +682,11 @@ export function useDeclareLongRunning() {
       toast.success("Long-running test saved");
     },
     onError: (err) => {
-      toast.error(errorDetail(err, "Failed to save the long-running test"));
+      toastWriteFailure(
+        err,
+        answerLostText("the long-running test may have been saved", "the reservation"),
+        "Failed to save the long-running test",
+      );
       readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
     },
   });
@@ -695,7 +705,7 @@ export function useClearLongRunning() {
     // it only when the UPDATE changed nothing, and has no 503 of its own, so the
     // shared removal rule holds (issue #1782).
     onError: (err) => {
-      toastRemovalFailure(err, LONG_RUNNING_CLEAR_ANSWER_LOST_TEXT, "Failed to clear the long-running test");
+      toastWriteFailure(err, LONG_RUNNING_CLEAR_ANSWER_LOST_TEXT, "Failed to clear the long-running test");
       readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] });
     },
   });
@@ -740,7 +750,7 @@ export function useSetPurposeCategory() {
   return useMutation({
     mutationFn: ({ id, purposeCategory }: { id: string; purposeCategory: string | null }) =>
       setPurposeCategory(id, purposeCategory),
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: ["reservations"] }),
   });
 }
 
@@ -790,7 +800,7 @@ export function useAcceptPurposeSuggestion() {
   return useMutation({
     mutationFn: ({ id, purposeCategory }: { id: string; purposeCategory: string | null }) =>
       acceptPurposeSuggestion(id, purposeCategory),
-    onSuccess: () => {
+    onSettled: () => {
       queryClient.invalidateQueries({ queryKey: purposeReviewQueryKey });
       queryClient.invalidateQueries({ queryKey: ["reservations"] });
     },
@@ -808,7 +818,7 @@ export function useDismissPurposeSuggestion() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => dismissPurposeSuggestion(id),
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: purposeReviewQueryKey }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: purposeReviewQueryKey }),
   });
 }
 
@@ -823,7 +833,7 @@ export function useBackfillPurposeClassification() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: backfillPurposeClassification,
-    onSuccess: () => readAgainWithoutWaiting(queryClient, { queryKey: purposeReviewQueryKey }),
+    onSettled: () => readAgainWithoutWaiting(queryClient, { queryKey: purposeReviewQueryKey }),
   });
 }
 
@@ -898,10 +908,11 @@ export async function putForkCanvas(
 ): Promise<ForkCanvasDraftResult> {
   const resp = await trackForkWrite(
     reservationId,
-    apiClient.put<ForkCanvasDraftResult>(`/reservations/${reservationId}/fork/canvas`, {
-      canvas_data: canvasData,
-      write_order: nextForkWriteOrder(reservationId, canvasData),
-    }),
+    apiClient.put<ForkCanvasDraftResult>(
+      `/reservations/${reservationId}/fork/canvas`,
+      { canvas_data: canvasData, write_order: nextForkWriteOrder(reservationId, canvasData) },
+      { limitMs: null },
+    ),
   );
   return resp.data;
 }
@@ -914,6 +925,7 @@ export async function saveReservationFork(
   const resp = await apiClient.post<ForkSaveResult>(
     `/reservations/${reservationId}/fork/save`,
     { canvas_data: canvasData, write_order: nextForkWriteOrder(reservationId, canvasData) },
+    { limitMs: null },
   );
   return resp.data;
 }
@@ -1087,7 +1099,7 @@ export function useRestoreForkVersion(reservationId: string) {
     // read again whatever the failure, without making the message wait, so
     // the panel's restored-draft chip shows what is stored.
     onError: (err) => {
-      toastRemovalFailure(
+      toastWriteFailure(
         err,
         FORK_RESTORE_ANSWER_LOST_TEXT,
         "Failed to restore version",
@@ -1168,6 +1180,8 @@ export async function retryReservationWiring(
 ): Promise<WiringRetryResponse> {
   const resp = await apiClient.post<WiringRetryResponse>(
     `/reservations/${reservationId}/wiring/retry`,
+    undefined,
+    { limitMs: LONG_WRITE_LIMIT_MS },
   );
   return resp.data;
 }
@@ -1281,7 +1295,16 @@ export function useRetryReservationWiring() {
       // Refresh the panel so the per-connection rows reflect the new state.
       queryClient.invalidateQueries({ queryKey: wiringStatusKey(reservationId) });
     },
-    onError: (err) => toast.error(errorDetail(err, "Failed to retry wiring")),
+    // Reservations answers 503 also when execution took the retry and its answer was lost.
+    onError: (err, reservationId) => {
+      toastWriteFailure(
+        err,
+        answerLostText("the retry may have been made", "the wiring rows"),
+        "Failed to retry wiring",
+        REFUSES_WITH_4XX_ONLY,
+      );
+      readAgainWithoutWaiting(queryClient, { queryKey: wiringStatusKey(reservationId) });
+    },
   });
 }
 
@@ -1417,6 +1440,8 @@ export function forkL3ConfigUnavailableDetail(err: unknown): ForkL3ConfigUnavail
 export async function classifyPurposeNow(id: string): Promise<PurposeClassifyResponse> {
   const resp = await apiClient.post<PurposeClassifyResponse>(
     `/reservations/admin/purpose-review/${id}/classify`,
+    undefined,
+    { limitMs: MODEL_LIMIT_MS },
   );
   return resp.data;
 }

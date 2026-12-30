@@ -1,4 +1,6 @@
 import type { ProfileUpdate, User } from "@/types/auth.types";
+import { profileSaveErrorText } from "@/lib/errors";
+import { answerLostText } from "@/lib/removalOutcome";
 
 // The editable profile fields as the form holds them (issue #1252): plain
 // strings, an empty string meaning "not set" for the two optional fields.
@@ -54,3 +56,9 @@ export function displayName(user: Pick<User, "full_name" | "username">): string 
   const name = user.full_name?.trim();
   return name ? name : user.username;
 }
+
+/** A save of a profile that got no usable answer (issue #2487), on both pages that send one. */
+export const PROFILE_ANSWER_LOST_TEXT = answerLostText("the profile may have been saved", "it");
+
+/** What a refused save of a profile says. */
+export const profileRefusalText = (err: unknown) => profileSaveErrorText(err, "Failed to save profile");

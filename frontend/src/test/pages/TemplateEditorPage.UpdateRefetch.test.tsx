@@ -115,7 +115,7 @@ function handlers() {
       const body = (await request.json()) as Record<string, unknown>;
       puts.push(body);
       if (putGate) await putGate;
-      if (putFails) return HttpResponse.json({ detail: "boom" }, { status: 500 });
+      if (putFails) return HttpResponse.json({ detail: "boom" }, { status: 422 });
       stored = {
         ...stored,
         ...Object.fromEntries(Object.entries(body).filter(([, v]) => v !== undefined)),

@@ -110,7 +110,7 @@ const DIALOGS = [
     devices: [SOURCE_DEVICE, TARGET_DEVICE],
     confirm: /^Create/,
     open: async (beforeReads: () => void) => {
-      withClient(<MultiConnectDialog open onSubmit={vi.fn()} onSuccess={vi.fn()} onCancel={vi.fn()} />);
+      withClient(<MultiConnectDialog open onSubmit={vi.fn()} onReadAgain={vi.fn()} onSuccess={vi.fn()} onCancel={vi.fn()} />);
       for (const label of ["Search Device A", "Search Device B"]) {
         fireEvent.change(screen.getByLabelText(label), { target: { value: "de" } });
       }
@@ -266,7 +266,7 @@ describe.each(DIALOGS)("$dialog", ({ devices, confirm, open }) => {
 
 describe("the multi-connection dialog", () => {
   it("a side with no device is not being read: it says what is missing, and the other side can be picked", async () => {
-    withClient(<MultiConnectDialog open onSubmit={vi.fn()} onSuccess={vi.fn()} onCancel={vi.fn()} />);
+    withClient(<MultiConnectDialog open onSubmit={vi.fn()} onReadAgain={vi.fn()} onSuccess={vi.fn()} onCancel={vi.fn()} />);
     const oneToOne = screen.getByRole("button", { name: "Connect 1:1 in order" });
     expect(screen.queryByText("Loading ports...")).not.toBeInTheDocument();
     fireEvent.click(oneToOne);
@@ -293,7 +293,7 @@ describe("the multi-connection dialog", () => {
             : HttpResponse.json({ items: [cable], total: 1, skip: 0, limit: 500 });
         }),
       );
-      withClient(<MultiConnectDialog open onSubmit={vi.fn()} onSuccess={vi.fn()} onCancel={vi.fn()} />);
+      withClient(<MultiConnectDialog open onSubmit={vi.fn()} onReadAgain={vi.fn()} onSuccess={vi.fn()} onCancel={vi.fn()} />);
       await pickDevice("Device A", SOURCE_DEVICE);
       fireEvent.click(screen.getByRole("button", { name: "Change" }));
       await pickDevice("Device A", OTHER_DEVICE);

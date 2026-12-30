@@ -12,14 +12,16 @@ import { Modal } from "@/components/ui/Modal";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import type { Hypervisor } from "@/types/hypervisor.types";
-import { errorDetail } from "@/lib/errors";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { NameOrWords } from "@/components/ui/NameOrWords";
 import { deletedSecretText, groupLabel, secretLabel } from "@/lib/nameLabels";
 import { loadState, noItems } from "@/lib/loadState";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
+
+const REGISTER_ANSWER_LOST_TEXT = answerLostText("the hypervisor may have been registered");
+const UPDATE_ANSWER_LOST_TEXT = answerLostText("the hypervisor may have been updated");
 
 interface FormState {
   name: string;
@@ -132,7 +134,7 @@ export function HypervisorsPage() {
       toast.success("Hypervisor registered");
       closeCreateModal();
     } catch (err: unknown) {
-      toast.error(errorDetail(err, "Failed to register hypervisor"));
+      toastWriteFailure(err, REGISTER_ANSWER_LOST_TEXT, "Failed to register hypervisor");
     }
   };
 
@@ -158,7 +160,7 @@ export function HypervisorsPage() {
       toast.success("Hypervisor updated");
       closeEditModal();
     } catch (err: unknown) {
-      toast.error(errorDetail(err, "Failed to update hypervisor"));
+      toastWriteFailure(err, UPDATE_ANSWER_LOST_TEXT, "Failed to update hypervisor");
     }
   };
 
@@ -169,7 +171,7 @@ export function HypervisorsPage() {
       listRead.succeeded();
       toast.success("Hypervisor deleted");
     } catch (err: unknown) {
-      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete hypervisor");
+      toastWriteFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete hypervisor");
     }
     setDeleteTarget(null);
   };

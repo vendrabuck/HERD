@@ -6,8 +6,7 @@ import { Modal } from "@/components/ui/Modal";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Pagination } from "@/components/ui/Pagination";
 import type { Grant, GrantCreate } from "@/types/acl.types";
-import { errorDetail } from "@/lib/errors";
-import { toastRemovalFailure } from "@/lib/removalOutcome";
+import { answerLostText, toastWriteFailure } from "@/lib/removalOutcome";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noItems } from "@/lib/loadState";
 import { NameOrWords } from "@/components/ui/NameOrWords";
@@ -15,6 +14,8 @@ import { groupLabel } from "@/lib/nameLabels";
 import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { useGrantResourceNames } from "@/hooks/useGrantResourceNames";
 import { HELD_CONTROL_CLASS, useReadAfterAction } from "@/hooks/useReadAfterAction";
+
+const CREATE_ANSWER_LOST_TEXT = answerLostText("the grant may have been created");
 
 const RESOURCE_TYPES: Grant["resource_type"][] = ["device", "topology", "reservation", "secret"];
 const PERMISSIONS: Grant["permission"][] = ["view", "manage"];
@@ -103,7 +104,7 @@ export function GrantsPage() {
       toast.success("Grant created");
       closeCreateModal();
     } catch (err: unknown) {
-      toast.error(errorDetail(err, "Failed to create grant"));
+      toastWriteFailure(err, CREATE_ANSWER_LOST_TEXT, "Failed to create grant");
     }
   };
 
@@ -114,7 +115,7 @@ export function GrantsPage() {
       listRead.succeeded();
       toast.success("Grant deleted");
     } catch (err: unknown) {
-      toastRemovalFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete grant");
+      toastWriteFailure(err, DELETE_ANSWER_LOST_TEXT, "Failed to delete grant");
     }
     setDeleteId(null);
   };

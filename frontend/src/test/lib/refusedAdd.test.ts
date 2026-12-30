@@ -5,7 +5,8 @@ vi.mock("react-hot-toast", () => ({ default: { error: toastError } }));
 
 import { STRING_DETAIL_MAX_LENGTH } from "@/lib/errors";
 import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
-import { toastRefusedAdd } from "@/lib/refusedAdd";
+import { toastFailedAdd } from "@/lib/refusedAdd";
+import { toastText } from "../toastText";
 
 // Issue #2333: a refused add names what it refused by the name the list showed.
 
@@ -19,12 +20,13 @@ const OFFERED = [
 
 const refusal = (detail: unknown, status = 422) => ({ response: { status, data: { detail } } });
 const FALLBACK = "Failed to add devices";
+const LOST = "The devices may have been added.";
 
 beforeEach(() => toastError.mockClear());
 
-describe("toastRefusedAdd", () => {
+describe("toastFailedAdd", () => {
   it("writes each listed id as its name, and leaves an id the list does not hold", () => {
-    toastRefusedAdd(refusal(`Devices not found: ${ONE}, ${UNLISTED}, ${TWO.toUpperCase()}`), OFFERED, FALLBACK);
+    toastFailedAdd(refusal(`Devices not found: ${ONE}, ${UNLISTED}, ${TWO.toUpperCase()}`), OFFERED, LOST, FALLBACK);
     expect(toastError.mock.calls).toEqual([
       [
         `Devices not found: \u2068Switch 3\u2069, ${UNLISTED}, \u2068Router 1\u2069`,
@@ -34,7 +36,7 @@ describe("toastRefusedAdd", () => {
   });
 
   it("keeps the rest of the sentence, the count of the ids it does not list included", () => {
-    toastRefusedAdd(refusal(`Users not found: ${ONE}, ${TWO} and 3 more`, 404), OFFERED, FALLBACK);
+    toastFailedAdd(refusal(`Users not found: ${ONE}, ${TWO} and 3 more`, 404), OFFERED, LOST, FALLBACK);
     expect(toastError.mock.calls[0][0]).toBe(
       "Users not found: \u2068Switch 3\u2069, \u2068Router 1\u2069 and 3 more",
     );
@@ -45,7 +47,7 @@ describe("toastRefusedAdd", () => {
       { id: ONE, label: `$& ${TWO}` },
       { id: TWO, label: "<b>x</b>\u2067" },
     ];
-    toastRefusedAdd(refusal(`Devices not found: ${ONE}, ${TWO}`), offered, FALLBACK);
+    toastFailedAdd(refusal(`Devices not found: ${ONE}, ${TWO}`), offered, LOST, FALLBACK);
     expect(toastError.mock.calls[0][0]).toBe(
       `Devices not found: \u2068$& ${TWO}\u2069, \u2068<b>x</b>\u2067\u2069\u2069`,
     );
@@ -58,7 +60,7 @@ describe("toastRefusedAdd", () => {
     }));
     const sentence = `Devices not found: ${many.map((d) => d.id).join(", ")}`;
     expect(sentence.length).toBeGreaterThan(STRING_DETAIL_MAX_LENGTH);
-    toastRefusedAdd(refusal(sentence), many, FALLBACK);
+    toastFailedAdd(refusal(sentence), many, LOST, FALLBACK);
     expect(toastError.mock.calls[0][0]).toBe(
       `Devices not found: ${many.map((d) => `\u2068${d.label}\u2069`).join(", ")}`,
     );
@@ -72,10 +74,21 @@ describe("toastRefusedAdd", () => {
       refusal([{ loc: ["body", "device_ids"], msg: "too long", type: "too_long" }]),
       "device_ids: too long",
     ],
-    ["a 500 with no body", { response: { status: 500 } }, FALLBACK],
-    ["no answer", new Error("Network Error"), FALLBACK],
-  ])("%s shows what it showed before, with no options", (_name, err, text) => {
-    toastRefusedAdd(err, OFFERED, FALLBACK);
-    expect(toastError.mock.calls).toEqual([[text]]);
+    ["a refusal with no text", refusal(null, 404), FALLBACK],
+  ])("%s shows its own words", (_name, err, text) => {
+    toastFailedAdd(err, OFFERED, LOST, FALLBACK);
+    expect(toastError.mock.calls).toEqual([[text, { className: BREAK_ANYWHERE_CLASS }]]);
+  });
+
+  it.each([
+    ["no answer", new Error("Network Error")],
+    ["a 500", refusal("Internal Server Error", 500)],
+    ["a gateway's 502", { response: { status: 502, data: "Bad Gateway" } }],
+    ["a gateway's 503", { response: { status: 503, data: "no available server" } }],
+  ])("%s says that the items may have been added, until dismissed (issue #2489)", (_name, err) => {
+    toastFailedAdd(err, OFFERED, LOST, FALLBACK);
+    expect(toastError.mock.calls.map(([message, options]) => [toastText(message), options.duration])).toEqual([
+      [LOST, Infinity],
+    ]);
   });
 });

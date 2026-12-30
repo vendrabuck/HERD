@@ -10,19 +10,15 @@ import { Announcement } from "@/components/topology-editor/wiring/Announcement";
 import { useAnnouncement } from "@/components/topology-editor/wiring/useAnnouncement";
 import { PortPicker } from "@/components/topology-editor/wiring/PortPicker";
 import { usePortPicker } from "@/components/topology-editor/wiring/usePortPicker";
+import { CablesUnreadNotice } from "./CablesUnreadNotice";
 import { DeviceSearchPicker, type PickedDevice } from "./DeviceSearchPicker";
-import {
-  applyBulkResult,
-  buildBulkItems,
-  existingPairKeys,
-  pairKey,
-  type StagedLine,
-} from "./bulkStaging";
-import { errorDetail } from "@/lib/errors";
+import { existingPairKeys, pairKey, type StagedLine } from "./bulkStaging";
+import { useBatchCreate } from "./useBatchCreate";
 import { genId } from "@/lib/id";
 import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import type {
   BulkConnectionResult,
+  Connection,
   ConnectionCreate,
 } from "@/types/connection.types";
 import type { Port } from "@/types/port.types";
@@ -31,14 +27,20 @@ export interface MultiConnectDialogProps {
   open: boolean;
   /** Submits the batch; resolves with the row-level result (200 even on rejections). */
   onSubmit: (items: ConnectionCreate[]) => Promise<BulkConnectionResult>;
-  /** Called only when EVERY row was created, with the created count. */
+  /** Reads a device's connections again, after a batch with no usable answer. */
+  onReadAgain: (deviceId: string) => Promise<Connection[]>;
+  /**
+   * Called only when EVERY row was created, with the created count, also after the
+   * dialog was closed. It says so; closing is `onCancel`.
+   */
   onSuccess: (created: number) => void;
+  /** Closes the dialog. */
   onCancel: () => void;
 }
 
 // A stable reference: a fresh Set per render would give the memo below a new value
 // on every render.
-const NO_PAIR_KEYS: ReadonlySet<string> = new Set<string>();
+const NO_PAIRS: ReadonlySet<string> = new Set<string>();
 
 // Plain pixel colors, no layer vocabulary: a registered cable carries a
 // connection_type string, not an OSI layer.
@@ -66,7 +68,13 @@ function strokeFor(line: StagedLine): string {
  * The columns, the gestures, and the drawn lines are the shared `PortPicker` over
  * `usePortPicker`, which the topology editor's WiringDialog uses too.
  */
-export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: MultiConnectDialogProps) {
+export function MultiConnectDialog({
+  open,
+  onSubmit,
+  onReadAgain,
+  onSuccess,
+  onCancel,
+}: MultiConnectDialogProps) {
   const [deviceA, setDeviceA] = useState<PickedDevice | null>(null);
   const [deviceB, setDeviceB] = useState<PickedDevice | null>(null);
 
@@ -78,8 +86,8 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
   const [connectionType, setConnectionType] = useState("ethernet");
   const [notes, setNotes] = useState("");
 
-  const existingKeys = useMemo(() => {
-    if (!deviceA || !deviceB) return NO_PAIR_KEYS;
+  const existing = useMemo(() => {
+    if (!deviceA || !deviceB) return NO_PAIRS;
     return existingPairKeys(source.connections, deviceA.id, deviceB.id);
   }, [source.connections, deviceA, deviceB]);
 
@@ -90,64 +98,39 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
       sourcePortName: src.name,
       targetPortId: tgt.id,
       targetPortName: tgt.name,
-      duplicate: existingKeys.has(pairKey(src.name, tgt.name)),
+      duplicate: existing.has(pairKey(src.name, tgt.name)),
       sourceCabled: source.cabled.has(src.name),
       targetCabled: target.cabled.has(tgt.name),
       error: null,
     }),
-    [existingKeys, source.cabled, target.cabled],
+    [existing, source.cabled, target.cabled],
   );
 
   const picker = usePortPicker({ availability, link: "cable", busy: submitting, newLine: buildLine });
-  const { lines, setLines, selectLine, setReviewOpen, canConfirm } = picker;
+  const { lines, setLines, selectLine, canConfirm } = picker;
   const { say, disarm, onFilterChange } = picker;
   const duplicateCount = useMemo(() => lines.filter((l) => l.duplicate).length, [lines]);
 
-  const handleConfirm = useCallback(async () => {
+  const { send, check, lostCount } = useBatchCreate({
+    picker,
+    saySummary,
+    setSubmitting,
+    onSubmit,
+    onReadAgain,
+    onSuccess,
+    onClose: onCancel,
+  });
+  const { forget } = check;
+
+  const handleConfirm = () => {
     if (!deviceA || !deviceB || !canConfirm) return;
     if (lines.length > BULK_CONNECTION_LIMIT) {
       say(`Batches are capped at ${BULK_CONNECTION_LIMIT} connections; remove some lines`);
       return;
     }
-    setSubmitting(true);
-    say(null);
-    saySummary(null);
-    try {
-      const items = buildBulkItems(lines, deviceA.id, deviceB.id, connectionType, notes);
-      const result = await onSubmit(items);
-      const outcome = applyBulkResult(lines, result);
-      if (outcome.remaining.length === 0) {
-        setLines([]);
-        onSuccess(result.created);
-        return;
-      }
-      // Partial success: the created rows drop out of staging (re-submitting
-      // them would duplicate real cabling, which the backend permits), the
-      // rejected ones stay with their reason so a retry sends only failures.
-      setLines(outcome.remaining);
-      saySummary(outcome.summary);
-      selectLine(null);
-      setReviewOpen(true);
-    } catch (err: unknown) {
-      say(errorDetail(err, "Failed to create connections"));
-    } finally {
-      setSubmitting(false);
-    }
-  }, [
-    deviceA,
-    deviceB,
-    lines,
-    canConfirm,
-    connectionType,
-    notes,
-    onSubmit,
-    onSuccess,
-    setLines,
-    selectLine,
-    setReviewOpen,
-    say,
-    saySummary,
-  ]);
+    const before = source.connections;
+    send({ deviceAId: deviceA.id, deviceBId: deviceB.id, lines, before, connectionType, notes });
+  };
 
   const handleDeviceChange = useCallback(
     (side: Side, device: PickedDevice | null) => {
@@ -155,11 +138,12 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
       else setDeviceB(device);
       selectLine(null);
       saySummary(null);
+      forget();
       onFilterChange[side]("");
       disarm(lines.length > 0 ? "Staged connections were cleared because the device changed" : null);
       setLines([]);
     },
-    [lines.length, onFilterChange, setLines, selectLine, saySummary, disarm],
+    [lines.length, onFilterChange, setLines, selectLine, saySummary, forget, disarm],
   );
 
   const selectSourceDevice = useCallback(
@@ -268,7 +252,9 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
           reviewMarks={(line) => (
             <>
               {line.duplicate && (
-                <span className="shrink-0 text-[10px] uppercase text-amber-700">duplicate</span>
+                <span className="shrink-0 text-[10px] uppercase text-amber-700">
+                  {line.stored ? "stored now" : "duplicate"}
+                </span>
               )}
               {line.error && (
                 <span className={`min-w-0 text-[11px] text-red-600 ${BREAK_ANYWHERE_CLASS}`}>{line.error}</span>
@@ -320,6 +306,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
                 </p>
               )}
               <Announcement said={summary} testId="submit-summary" />
+              <CablesUnreadNotice check={check} count={lostCount} />
             </>
           }
           actions={
@@ -331,7 +318,7 @@ export function MultiConnectDialog({ open, onSubmit, onSuccess, onCancel }: Mult
                 variant="primary"
                 size="sm"
                 onClick={handleConfirm}
-                disabled={!canConfirm || !deviceA || !deviceB}
+                disabled={!canConfirm || !deviceA || !deviceB || check.isUnread}
               >
                 {confirmLabel}
               </Button>
