@@ -11,6 +11,7 @@ canvas is stored.
 """
 
 import itertools
+import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -238,7 +239,7 @@ async def test_a_save_that_tries_again_is_compared_again(fork, monkeypatch, newe
     real_commit = version_service.commit_in_time
     tries = []
 
-    async def lose_the_first(db, apply_by):
+    async def lose_the_first(db, fork_id, apply_by):
         tries.append(1)
         if len(tries) == 1:
             await db.rollback()
@@ -257,7 +258,7 @@ async def test_a_save_that_tries_again_is_compared_again(fork, monkeypatch, newe
                     row.canvas_data = _at(fork.two, 6)
                 await other.commit()
             raise IntegrityError("version number taken", None, Exception())
-        await real_commit(db, apply_by)
+        await real_commit(db, fork_id, apply_by)
 
     monkeypatch.setattr(version_service, "commit_in_time", lose_the_first)
     resp = await fork.write("save", 5)
@@ -274,7 +275,7 @@ async def test_the_second_try_of_a_save_is_held_to_its_time_too(fork, monkeypatc
     real_commit, real_claims = version_service.commit_in_time, fork_save_service.lock_port_claims
     tries = []
 
-    async def lose_the_first(db, apply_by):
+    async def lose_the_first(db, fork_id, apply_by):
         tries.append(1)
         if len(tries) == 1:
             await db.rollback()
@@ -282,7 +283,7 @@ async def test_the_second_try_of_a_save_is_held_to_its_time_too(fork, monkeypatc
                 other.add(ForkVersion(fork_id=fork.id, version_number=2))
                 await other.commit()
             raise IntegrityError("version number taken", None, Exception())
-        await real_commit(db, apply_by)
+        await real_commit(db, fork_id, apply_by)
 
     async def slow_the_second_time(*args, **kwargs):
         if tries:
@@ -310,24 +311,40 @@ def clock(monkeypatch):
     return Clock(monkeypatch)
 
 
+def _write_logs(caplog):
+    return [
+        (level, message)
+        for name, level, message in caplog.record_tuples
+        if name == fork_write_order.__name__
+    ]
+
+
 @EVERY_KIND
 @pytest.mark.parametrize("session", [SESSION, None], ids=["session", "no-session"])
-async def test_a_write_past_its_time_changes_nothing(fork, clock, kind, session):
+async def test_a_write_past_its_time_changes_nothing(fork, clock, kind, session, caplog):
     before = await fork.state()
     resp = await fork.write(kind, 5, session, clock.now - timedelta(microseconds=1))
     assert _refused(resp, FORK_WRITE_EXPIRED_DETAIL)
+    assert _write_logs(caplog) == [
+        (
+            logging.WARNING,
+            f"fork_write_expired fork_id={fork.id} stage=row_lock seconds_late=0.000001",
+        )
+    ]
     # An earlier write of the same canvas may be stored, so it speaks of this one alone.
     assert resp.json()["detail"]["message"] == (
         "The server took too long, so this attempt was not stored. Try again."
     )
     assert await fork.state() == before
     # Its number is still free: the same canvas is taken when it is sent again in time.
+    caplog.clear()
     assert (await fork.write(kind, 5, session, clock.now)).status_code == 200
+    assert _write_logs(caplog) == []
 
 
 @EVERY_KIND
 async def test_a_write_whose_time_runs_out_while_it_works_changes_nothing(
-    fork, clock, monkeypatch, kind
+    fork, clock, monkeypatch, kind, caplog
 ):
     """In time when it had the row lock, late when it is ready to commit."""
     module, name = (
@@ -345,6 +362,12 @@ async def test_a_write_whose_time_runs_out_while_it_works_changes_nothing(
     before = await fork.state()
     resp = await fork.write(kind, 5, apply_by=clock.now + timedelta(seconds=20))
     assert _refused(resp, FORK_WRITE_EXPIRED_DETAIL)
+    assert _write_logs(caplog) == [
+        (
+            logging.WARNING,
+            f"fork_write_expired fork_id={fork.id} stage=before_commit seconds_late=1.000000",
+        )
+    ]
     assert await fork.state() == before
 
 

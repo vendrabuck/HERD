@@ -274,13 +274,13 @@ async def test_a_write_that_lost_its_version_number_takes_the_number_again(
     before = await fork.stored()
     real, tries = version_service.commit_in_time, []
 
-    async def lose_the_first(db, apply_by):
+    async def lose_the_first(db, fork_id, apply_by):
         tries.append(1)
         if len(tries) == 1:
             await db.rollback()
             assert (await fork.tell(5)).status_code == 204
             raise IntegrityError("version number taken", None, Exception())
-        await real(db, apply_by)
+        await real(db, fork_id, apply_by)
 
     monkeypatch.setattr(version_service, "commit_in_time", lose_the_first)
     answer = await asyncio.wait_for(fork.write(kind, 4), LIMIT)

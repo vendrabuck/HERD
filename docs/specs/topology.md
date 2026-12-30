@@ -1366,7 +1366,9 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   in between. Past it the write is refused with 409 `{"error": "fork_write_expired",
   "message": "The server took too long, so this attempt was not stored. Try again."}` and changes
   nothing, as in TOPO-ORDER-1; a canvas that is also older than the stored one is answered
-  with that rule's 409. A write with no `apply_by` has no limit. Reservations sends it on
+  with that rule's 409. Each refusal for expiry logs one `fork_write_expired` warning with
+  the `fork_id`, `seconds_late` and the stage (`row_lock` or `before_commit`), without
+  canvas content (issue #2473). A write with no `apply_by` has no limit. Reservations sends it on
   every canvas write it forwards (`reservations.md`, RES-FORK-26, which says what the two
   services' clocks must share). \
   Enforced in: `services/cabling/app/services/fork_write_order.py` (`take_turn`, `refuse_expired`, `commit_in_time`, `FORK_WRITE_EXPIRED_DETAIL`); `services/cabling/app/schemas/fork.py` (`ForkWriteLimits`); `services/cabling/app/services/version_service.py` (`_commit_with_new_version`) \
