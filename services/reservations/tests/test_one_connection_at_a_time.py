@@ -267,11 +267,11 @@ async def _patch(client):
         resp = await client.patch(f"/{mine}", json={"device_ids": [str(keep), str(D), str(added)]})
     own = [
         "_hold_added_devices_after_edit",
-        "_release_exclusive_devices_best_effort",
         "device_set_to_send",
         "_devices_marked_for_a_prune",
         "_prune_removed_devices_from_fork",
         "_clear_pending_fork_prune",
+        "_release_exclusive_devices_best_effort",
     ]
     events = ["herd.reservations.updated", "herd.reservations.wiring_changed"]
     return resp, 200, "ACTIVE", [*own, "_report_overlaps"], events

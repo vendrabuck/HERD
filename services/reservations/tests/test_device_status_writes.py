@@ -35,7 +35,7 @@ from app.schemas.reservation import ReservationCreate, ReservationUpdate
 from app.services import owed_release, status_number
 from app.services import reservation_service as svc
 from app.tasks import expiration
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from tests._inventory_stand_in import Inventory, device_record
@@ -694,3 +694,86 @@ async def test_a_number_whose_reader_failed_is_drawn_again_and_nothing_is_sent(i
     monkeypatch.setattr(svc, "_devices_a_reservation_holds", real)
     await sweep()
     assert (inv.status(device), await _counter()) == ("AVAILABLE", 1)
+
+
+# --- the wires go first (issue #2282) -----------------------------------------------------------
+
+
+def _note_order(inv, monkeypatch, fork_step):
+    order = []
+    for module in (svc, expiration):
+
+        async def fork(*args, **kwargs):
+            order.append("fork")
+
+        monkeypatch.setattr(module, fork_step, fork)
+
+    async def status():
+        order.append(inv.calls[-1][1])
+
+    inv.on_call = status
+    return order
+
+
+async def _by_cancel(inv, device):
+    await _cancel(await _insert(ACTIVE, device))
+
+
+async def _by_early_release(inv, device):
+    async with Session() as s:
+        await svc.release_reservation(s, await _insert(ACTIVE, device), OWNER, "t")
+
+
+async def _by_its_end_time(inv, device):
+    rid = await _insert(ACTIVE, device)
+    async with Session() as s:
+        past = NOW - timedelta(minutes=1)
+        await s.execute(update(Reservation).where(Reservation.id == rid).values(end_time=past))
+        await s.commit()
+    await expiration._run_expiration_cycle()
+
+
+async def _by_a_failed_provision(inv, device):
+    async with Session() as s:
+        rid = await _insert(PROVISION, device)
+        await svc.apply_provision_result(s, rid, succeeded=False, device_ids=[])
+
+
+@pytest.mark.parametrize(
+    "end", [_by_cancel, _by_early_release, _by_its_end_time, _by_a_failed_provision]
+)
+async def test_the_fork_is_archived_before_its_devices_are_released(inv, monkeypatch, end):
+    """So a device shown AVAILABLE has no port left claimed by the reservation that had it."""
+    device = _add_device(inv, status="RESERVED")
+    order = _note_order(inv, monkeypatch, "_archive_reservation_fork_best_effort")
+    await end(inv, device)
+    assert order == ["fork", "AVAILABLE"]
+
+
+async def test_an_edit_takes_the_wires_out_of_the_fork_before_it_releases_a_device(
+    inv, monkeypatch
+):
+    kept, taken_off = _add_device(inv, status="RESERVED"), _add_device(inv, status="RESERVED")
+    added = _add_device(inv)
+    order = _note_order(inv, monkeypatch, "_prune_removed_devices_from_fork_best_effort")
+    await _edit(await _insert(ACTIVE, kept, taken_off), kept, added)
+    assert order == ["RESERVED", "fork", "AVAILABLE"]
+
+
+@pytest.mark.parametrize("answer", [500, 404, 409])
+@pytest.mark.parametrize("end", [_by_cancel, None])
+async def test_a_fork_call_that_fails_holds_no_device_back(inv, monkeypatch, end, answer):
+    """The device is released right after it, and the fork's own repair goes on."""
+    device, kept = _add_device(inv, status="RESERVED"), _add_device(inv, status="RESERVED")
+    inv.cabling_answer = answer
+    if end is not None:
+        await end(inv, device)
+    else:
+        rid = await _insert(ACTIVE, kept, device)
+        monkeypatch.setattr(svc, "_tell_device_set", _nothing)
+        await _edit(rid, kept)
+    assert (inv.status(device), await _owed()) == ("AVAILABLE", [])
+
+
+async def _nothing(*args, **kwargs):
+    return None

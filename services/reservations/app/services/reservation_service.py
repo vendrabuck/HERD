@@ -3725,15 +3725,19 @@ async def end_fork_and_release_devices(
     user_id: uuid.UUID | None = None,
     db: AsyncSession | None = None,
 ) -> None:
-    """What every path that ends a reservation owes after its commit: release the devices, and
-    freeze the fork as the as-built record (ADR 0006 Decision 5).
+    """What every path that ends a reservation owes after its commit, in this order (issue
+    #2282, RES-HOLD-16): freeze the fork as the as-built record (ADR 0006 Decision 5), which
+    gives up the ports it claims, then release the devices. So a device shown AVAILABLE has
+    no port left claimed by the reservation that had it.
 
-    Neither raises, and the sweep repeats each by itself. `device_ids` is empty when the
+    Neither raises. A fork that cabling does not archive holds no device back: the release
+    follows at once, and the sweep repeats each by itself. `device_ids` is empty when the
     reservation held none. The transaction of `db`, a request's session, is ended first
     (RES-POOL-1).
     """
     if db is not None:
         await _end_read_transaction(db)
+    await _archive_reservation_fork_best_effort(reservation_id)
     await _release_exclusive_devices_best_effort(
         reservation_id,
         device_ids,
@@ -3742,7 +3746,6 @@ async def end_fork_and_release_devices(
         user_id=user_id,
         db=db,
     )
-    await _archive_reservation_fork_best_effort(reservation_id)
 
 
 async def _lost_activation_race(db: AsyncSession, reservation: Reservation) -> Reservation:
@@ -5585,6 +5588,11 @@ async def update_reservation(
     # prune 404s to a no-op) and are skipped outright; the ADD half deliberately
     # wires nothing until a fork save.
     if removed_ids and observed_status == ReservationStatus.ACTIVE:
+        # The prune stores its outcome in sessions of its own (issue #2013).
+        await _end_read_transaction(db)
+        await _prune_removed_devices_from_fork_best_effort(reservation.id, removed_ids)
+        # Then the devices, so that one shown AVAILABLE has no wire left in this fork
+        # (issue #2282). A prune that failed holds no device back: the sweep repeats both.
         await _release_exclusive_devices_best_effort(
             reservation.id,
             removed_ids,
@@ -5593,9 +5601,6 @@ async def update_reservation(
             user_id=user_id,
             db=db,
         )
-        # The prune stores its outcome in sessions of its own (issue #2013).
-        await _end_read_transaction(db)
-        await _prune_removed_devices_from_fork_best_effort(reservation.id, removed_ids)
 
     logger.info(
         "Reservation updated: %s",
