@@ -143,6 +143,7 @@ from app.config import settings
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.route_assignment import RouteAssignment
+from app.models.vlan_assignment import VlanAssignment
 from app.services import frozen_wiring, l2_join_numbers
 from app.services.frozen_wiring import FrozenUnsettledReporter, find_frozen_unsettled
 from app.services.l1_assignment_service import (
@@ -750,6 +751,75 @@ async def _number_joins(
     return numbers
 
 
+def _needs_a_number(row: L2PortAssignment, allocations: dict[uuid.UUID, VlanAssignment]) -> bool:
+    """Whether the allocation of a pending join is resolved again before the join is driven:
+    the row names none, or one that is not ACTIVE (issue #1413: a join that lost to a release,
+    or any failed join whose allocation was released since). `allocations` are those the rows
+    name, as the pass read them."""
+    allocation = allocations.get(row.vlan_assignment_id)
+    return allocation is None or allocation.status != "ACTIVE"
+
+
+async def _number_joins_anew(
+    joins: dict[str, list[L2PortAssignment]],
+    allocations: dict[uuid.UUID, VlanAssignment],
+    intents: dict[str, list[dict]],
+    ctx: UpstreamReader,
+    get_db_session,
+    upstream_failed: dict[str, str] | None,
+) -> dict[uuid.UUID, l2_join_numbers.JoinNumbers]:
+    """The numbers of the pending joins whose allocation is resolved again
+    (`_needs_a_number`), by row id; a join that is driven on the allocation its row names is
+    not in the answer. `joins` are the wanted ones, by reservation.
+
+    A lookup with no answer stops its reservation alone, which `upstream_failed` then names
+    with the exception's class (issue #1204); with None, on the manual channel, it is raised.
+    """
+    by_row: dict[uuid.UUID, l2_join_numbers.JoinNumbers] = {}
+    for res_str, rows in joins.items():
+        try:
+            unserved = [row for row in rows if _needs_a_number(row, allocations)]
+            if not unserved:
+                continue
+            targets = {(str(row.switch_device_id), row.port) for row in unserved}
+            numbers = await _number_joins(res_str, targets, intents[res_str], ctx, get_db_session)
+        except TransientUpstreamError as exc:
+            if upstream_failed is None:
+                raise
+            upstream_failed[res_str] = type(exc).__name__
+            continue
+        by_row.update(dict.fromkeys((row.id for row in unserved), numbers))
+    return by_row
+
+
+async def _join_op(
+    row: L2PortAssignment,
+    numbers: l2_join_numbers.JoinNumbers | None,
+    allocations: dict[uuid.UUID, VlanAssignment],
+    claims: WiringRowClaims,
+    get_db_session,
+) -> dict | None:
+    """The op that drives a pending join: on the number `numbers` holds for its switch, or,
+    with None, on the allocation the row names. None when the switch was assigned no number:
+    the refusal is then recorded on the row."""
+    switch_id = str(row.switch_device_id)
+    if numbers is None:
+        va_id = row.vlan_assignment_id
+        vlan_id = allocations[va_id].vlan_id
+    elif (reason := numbers.refused.get(switch_id)) is not None:
+        await _record_refusal(row, reason, claims, get_db_session)
+        return None
+    else:
+        va_id, vlan_id = numbers.allocations[switch_id]
+    return {
+        "switch_device_id": switch_id,
+        "port": row.port,
+        "vlan_assignment_id": va_id,
+        "vlan_id": vlan_id,
+        "row_id": row.id,
+    }
+
+
 async def _record_refusal(
     row: L2PortAssignment, reason: str, claims: WiringRowClaims, get_db_session
 ) -> None:
@@ -1032,7 +1102,6 @@ async def _reattempt_l2_rows(
     action `wiring_retry_superseded_release_upstream_failed` and the class name only,
     and the outcomes are still returned; on the manual channel it propagates (503).
     """
-    from app.models.vlan_assignment import VlanAssignment
     from app.services.l2_membership_service import (
         pending_joins_beside_an_active_row,
         settle_pending_join_beside_an_active_row,
@@ -1058,10 +1127,8 @@ async def _reattempt_l2_rows(
             .scalars()
             .all()
         )
+    allocations = {v.id: v for v in va_rows}
     vlan_by_va = {v.id: v.vlan_id for v in va_rows}
-    # Issue #1413: a build drives only an allocation read ACTIVE here; a release after
-    # this read is judged by record_l2_membership_active's guard.
-    active_va_ids = {v.id for v in va_rows if v.status == "ACTIVE"}
 
     superseded_ids: set[uuid.UUID] = set()
     superseded_va_ids: set[uuid.UUID] = set()
@@ -1103,15 +1170,6 @@ async def _reattempt_l2_rows(
         # remove_from_vlan could name. A RELEASED allocation still has its number.
         return row.vlan_assignment_id == _NIL or row.vlan_assignment_id not in vlan_by_va
 
-    def _add_needs_resolution(row: L2PortAssignment) -> bool:
-        # A build-direction row whose allocation is unusable: no number at all, or an
-        # allocation that is not ACTIVE (issue #1413: a join that lost to a release, or
-        # any failed join whose allocation was released since). Re-resolve before the
-        # driver call so add_to_vlan never names an allocation read here as not ACTIVE.
-        return row.intended != "RELEASED" and (
-            _has_no_vlan_number(row) or row.vlan_assignment_id not in active_va_ids
-        )
-
     # Build-intent revalidation (issue #491), BEFORE re-resolution so no allocation
     # is minted for dead intent. blocked_build_ids collects every build row that
     # must not be driven this tick: parked stale rows, directly-released nil rows,
@@ -1148,30 +1206,21 @@ async def _reattempt_l2_rows(
             has_number = not _has_no_vlan_number(row)
             await _settle_unwanted_join(row, has_number, claims, get_db_session)
 
-    # Re-resolve allocations per reservation for the add rows that need it, so the
-    # retry never drives add_to_vlan against the nil/vlan-0 placeholder.
-    resolve_targets: dict[str, set[tuple[str, str]]] = {}
-    for row in rows:
-        if row.id in superseded_ids or row.id in blocked_build_ids:
-            continue
-        if _add_needs_resolution(row):
-            resolve_targets.setdefault(str(row.reservation_id), set()).add(
-                (str(row.switch_device_id), row.port)
-            )
-    resolved: dict[str, l2_join_numbers.JoinNumbers] = {}
-    for res_str, targets in resolve_targets.items():
-        try:
-            numbers = await _number_joins(res_str, targets, intents[res_str], ctx, get_db_session)
-        except TransientUpstreamError as exc:
-            if upstream_skips is None:
-                raise
-            # Issue #1204: this reservation is not applied this tick (below), so no
-            # row of it is driven.
-            upstream_failed[res_str] = type(exc).__name__
-            continue
-        resolved[res_str] = numbers
-        # Fold the freshly-resolved VLAN numbers into the read-back map so a healed
-        # row's outcome reports its real VLAN, not None.
+    joins = {
+        res_str: [row for row in res_rows if row.id not in blocked_build_ids]
+        for res_str, res_rows in build_rows_by_res.items()
+    }
+    numbers_by_row = await _number_joins_anew(
+        joins,
+        allocations,
+        intents,
+        ctx,
+        get_db_session,
+        upstream_failed if upstream_skips is not None else None,
+    )
+    # Fold the freshly-resolved VLAN numbers into the read-back map so a healed
+    # row's outcome reports its real VLAN, not None.
+    for numbers in numbers_by_row.values():
         vlan_by_va.update(numbers.allocations.values())
 
     # reservation to {"removes": [...], "adds": [...]} of membership op dicts. Each op
@@ -1199,24 +1248,9 @@ async def _reattempt_l2_rows(
             by_res.setdefault(res_str, {"removes": [], "adds": []})["removes"].append(entry)
             continue
 
-        if _add_needs_resolution(row):
-            numbers, switch_id = resolved[res_str], str(row.switch_device_id)
-            if (reason := numbers.refused.get(switch_id)) is not None:
-                await _record_refusal(row, reason, claims, get_db_session)
-                continue
-            va_id, vlan_id = numbers.allocations[switch_id]
-        else:
-            va_id = row.vlan_assignment_id
-            vlan_id = vlan_by_va[row.vlan_assignment_id]
-
-        entry = {
-            "switch_device_id": str(row.switch_device_id),
-            "port": row.port,
-            "vlan_assignment_id": va_id,
-            "vlan_id": vlan_id,
-            "row_id": row.id,
-        }
-        by_res.setdefault(res_str, {"removes": [], "adds": []})["adds"].append(entry)
+        join = await _join_op(row, numbers_by_row.get(row.id), allocations, claims, get_db_session)
+        if join is not None:
+            by_res.setdefault(res_str, {"removes": [], "adds": []})["adds"].append(join)
 
     for res_str, sets in by_res.items():
         apply_error = await _apply_l2_reservation(res_str, sets, ctx, get_db_session, claims)
