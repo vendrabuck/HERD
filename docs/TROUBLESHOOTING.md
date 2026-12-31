@@ -975,7 +975,12 @@ reservation in the batch is still driven. A known limit by decision, WIRE-RETRY-
   `hop set is not a simple chain`. The saved wiring cannot be applied as recorded, so a
   driver retry would fail the same way. On an `ACTIVE` reservation, fix the cause (the
   switch, its template, or its driver package) and re-save the fork wiring; the Wiring tab
-  reports these rows as not retryable. On an ended reservation no channel will retry them:
+  reports these rows as not retryable. A row with one of the two reasons and nothing after
+  it needs nothing else: the save that connects or drops its line settles it, and so does the
+  end of the reservation (WIRE-RETRY-33). It stays only when a run of the reservation may be a
+  connect or a disconnect of its two ports; check those ports on the switch, and settle the
+  row by hand once the reservation has ended. On an ended reservation no channel will retry
+  the others:
   the tick leaves them out, a manual retry reports them `not_retryable`, and a fork re-save
   needs an `ACTIVE` reservation. A row that was going to RELEASE (`intended` is `RELEASED`)
   may mean the hardware was left connected: the disconnect never ran, and no retry channel
@@ -1135,7 +1140,8 @@ What to do, for each listed reservation:
    reservation's terminal event ("DLQ has messages" below). An `ACTIVE` allocation that no
    row names asks nothing of you: the retry tick releases it, at most
    `WIRING_RETRY_BATCH_SIZE` of them a tick. One that stays is the sign of a failing tick: look
-   for the action `wiring_ended_reservation_check_failed`, whose `error_class` names the error.
+   for the action `wiring_ended_reservation_check_failed`, whose `error_class` names the error,
+   and check that a replica runs the tick (`WIRING_RETRY_ENABLED`).
 
 The line does not cover everything an ended reservation can leave behind: a row that
 reads `RELEASED` while the device still holds a route added after the release was

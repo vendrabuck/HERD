@@ -1710,8 +1710,8 @@ switch on it must connect, and refuses to guess when the chain is ambiguous.
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_unresolvable_hop_lands_failed_with_pinned_reason`)
 - **WIRE-PAIR-5.** A failed hop is recorded FAILED with attempts 0, keyed on the hop's own
   `device_a_id`, `port_a`, and `port_b`, with intended `ACTIVE`: it is a hop of the intended
-  set. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_wiring_pairs`, `handle_wiring_changed`) \
+  set. On a key that a port pair's row holds it is logged and has no row (WIRE-RETRY-33). \
+  Enforced in: `services/execution/app/services/owes_nothing.py` (`record_unpaired_hops`); `services/execution/app/services/nats_consumer.py` (`_apply_wiring_pairs`) \
   Pinned by: `services/execution/tests/test_nats_consumer_wiring_changed.py` (`test_unresolvable_hop_lands_failed_with_pinned_reason`)
 - **WIRE-PAIR-6.** When two or more groups each end on one Layer 1 switch, so that their
   hops there pair with nothing, one WARNING line `wiring_hops_pair_with_nothing` names the
