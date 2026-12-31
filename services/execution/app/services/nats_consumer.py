@@ -2876,6 +2876,37 @@ async def _claimed_release_is_due(
     return writable and not settled
 
 
+async def _port_action_may_start(
+    db,
+    intended: str,
+    res_uuid: uuid.UUID,
+    switch_uuid: uuid.UUID,
+    port_a: str,
+    port_b: str,
+    retry_row_id: uuid.UUID | None,
+    claims: "WiringRowClaims | None",
+) -> bool:
+    """Whether `_apply_one_port_action` may store its run and ask the switch.
+
+    A retry pass (`claims`) takes its row, and a removal is checked under that claim. A save's
+    connect starts."""
+    from app.services.l1_assignment_service import settle_release_if_port_held
+
+    if claims is not None and not await claims.claim(
+        db, L1ConnectionAssignment, retry_row_id, intended=intended
+    ):
+        return False
+    if intended == "RELEASED":
+        return await _claimed_release_is_due(
+            db,
+            L1ConnectionAssignment,
+            retry_row_id,
+            claims,
+            lambda: settle_release_if_port_held(db, res_uuid, switch_uuid, port_a, port_b),
+        )
+    return True
+
+
 async def _apply_one_port_action(
     db,
     action: str,
@@ -2931,22 +2962,13 @@ async def _apply_one_port_action(
         record_l1_connect,
         record_l1_failed,
         release_l1_connection,
-        settle_release_if_port_held,
     )
 
     # The direction this call drives (issue #1496): the claim requires the row to
     # intend it, and a failure write records it (WIRE-LEDGER-5).
     intended = "ACTIVE" if action == "connect_ports" else "RELEASED"
-    if claims is not None and not await claims.claim(
-        db, L1ConnectionAssignment, retry_row_id, intended=intended
-    ):
-        return
-    if action == "disconnect_ports" and not await _claimed_release_is_due(
-        db,
-        L1ConnectionAssignment,
-        retry_row_id,
-        claims,
-        lambda: settle_release_if_port_held(db, res_uuid, switch_uuid, port_a, port_b),
+    if not await _port_action_may_start(
+        db, intended, res_uuid, switch_uuid, port_a, port_b, retry_row_id, claims
     ):
         return
 
