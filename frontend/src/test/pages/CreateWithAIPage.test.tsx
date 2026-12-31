@@ -385,6 +385,36 @@ describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
     renderCreateWithAI(PLAN_A);
     expect((await cellsOf(1))[2]).toBe("12345678901234567000the browser cannot show this number exactly");
   });
+
+  it("two whole numbers the browser rounds alike are not the same for every device, and a rounded default says so", async () => {
+    const serial = { ...FIELDS[0], key: "serial", label: "Serial", type: "number" };
+    const text = JSON.stringify(
+      plan({
+        fields: [serial, { ...serial, key: "asset", label: "Asset", default: 333, has_default: true }],
+        rows: [1, 2].map((n) => row(n, { values: { serial: n * 111 }, waits_for: [], marks: { name: [], values: {}, from_template: ["asset"], missing: [] } })),
+      }),
+    )
+      .replace('"serial":111', '"serial":12345678901234567890')
+      .replace('"serial":222', '"serial":12345678901234567891')
+      .replace('"default":333', `"default":${"9".repeat(309)}`);
+    const service = fakeService(plan());
+    service.answers.read = () => new HttpResponse(text, { headers: { "Content-Type": "application/json" } });
+    renderCreateWithAI(PLAN_A);
+    const inexact = "the browser cannot show this number exactly";
+    expect((await cellsOf(1))[2]).toBe(`12345678901234567000${inexact}`);
+    expect(screen.getByText("Asset").closest("div")).toHaveTextContent(`Assetfrom the template: Infinity${inexact}`);
+  });
+
+  it.each([
+    ["fewer rows than it counts", { devices: 3 }],
+    ["a value under a password field", { rows: [row(1, { values: { ip: "a", password: "from-the-model" } })] }],
+  ])("a plan with %s is said not to be read, and offers nothing to confirm", async (_what, over) => {
+    fakeService(plan(over));
+    renderCreateWithAI(PLAN_A);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Could not load the plan\./);
+    expect(screen.queryByRole("button", { name: /Create \d/ })).toBeNull();
+    expect(screen.queryByText("from-the-model")).toBeNull();
+  });
 });
 
 describe("Create with AI: one button writes, once, the plan on screen (AI-PLAN-21)", () => {

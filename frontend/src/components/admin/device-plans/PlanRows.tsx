@@ -123,12 +123,14 @@ function passwordText(plan: DevicePlan, field: DevicePlanField): string {
   return plan.state === "open" ? "you type it below" : "typed at the confirm";
 }
 
+const INEXACT_TEXT = "the browser cannot show this number exactly";
+
 function Cell({ cell }: { cell: PlanCell }) {
   if (cell.kind === "value") {
     return (
       <>
         <Value text={cell.text} marks={cell.marks} />
-        {!cell.isExact && <Mark>the browser cannot show this number exactly</Mark>}
+        {!cell.isExact && <Mark>{INEXACT_TEXT}</Mark>}
       </>
     );
   }
@@ -142,6 +144,7 @@ function Cell({ cell }: { cell: PlanCell }) {
           : <Value text={cell.text} marks={[]} />
         </>
       )}
+      {!cell.isExact && <Mark>{INEXACT_TEXT}</Mark>}
     </span>
   );
 }

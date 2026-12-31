@@ -33,6 +33,10 @@ import type { DeviceTemplate } from "@/types/template.types";
 
 export const CREATE_WITH_AI_PATH = "/admin/create-with-ai";
 
+/** Whether the browser holds a value as the service wrote it: it rounds a larger whole number when it reads one. */
+const isExact = (value: unknown) =>
+  typeof value !== "number" || (Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value)));
+
 /** The bounds ai-orchestrator puts on a request (`app/schemas/device_plan.py`). */
 export const PLAN_TEXT_MAX = 20_000;
 export const PLAN_REMARK_MAX = 4_000;
@@ -112,9 +116,18 @@ const SUMMARY_FIELDS: Record<string, FieldCheck> = {
   confirmed_at: isInstantOrNull,
 };
 
+/**
+ * Whether the page can show all of a plan: as many rows as it counts, and no value under a
+ * password field, whose column the page leaves out.
+ */
+function isWhole({ devices, rows, fields }: DevicePlan): boolean {
+  const passwords = fields.filter(isPasswordField).map((field) => field.key);
+  return rows.length === devices && !rows.some((row) => passwords.some((key) => ownValue(row.values, key) !== undefined));
+}
+
 /** Whether an answer holds everything the page shows and sends of a plan. */
 export function isDevicePlan(answer: unknown): boolean {
-  return hasFields(answer, {
+  const isRead = hasFields(answer, {
     ...SUMMARY_FIELDS,
     fingerprint: isString,
     fields: (fields) => isListOf(fields, isField),
@@ -123,6 +136,7 @@ export function isDevicePlan(answer: unknown): boolean {
     masked_lines: (lines) => isListOf(lines, isNumber),
     problem: isStringOrNull,
   });
+  return isRead && isWhole(answer as DevicePlan);
 }
 
 export function isDevicePlanPage(answer: DevicePlanPage): boolean {
@@ -209,11 +223,12 @@ export interface PlanColumn {
   label: string;
   /** What the template fills in where a row has no value. */
   fallback: string | null;
+  isFallbackExact: boolean;
 }
 
 export type PlanCell =
   | { kind: "value"; text: string; marks: DevicePlanMark[]; isExact: boolean }
-  | { kind: "template"; text: string | null }
+  | { kind: "template"; text: string | null; isExact: boolean }
   | { kind: "missing" }
   | { kind: "none" };
 
@@ -224,11 +239,10 @@ export function cellOf(row: DevicePlanRow, column: PlanColumn): PlanCell {
       kind: "value",
       text: String(value),
       marks: ownValue(row.marks.values, column.key) ?? [],
-      // The browser rounds a larger whole number when it reads the answer; the plan holds it whole.
-      isExact: !Number.isInteger(value) || Number.isSafeInteger(value),
+      isExact: isExact(value),
     };
   }
-  if (row.marks.from_template.includes(column.key)) return { kind: "template", text: column.fallback };
+  if (row.marks.from_template.includes(column.key)) return { kind: "template", text: column.fallback, isExact: column.isFallbackExact };
   return { kind: row.marks.missing.includes(column.key) ? "missing" : "none" };
 }
 
@@ -288,14 +302,17 @@ export function planColumns(plan: DevicePlan, changes: PlanChanges | null = null
       key: field.key,
       label: field.label,
       fallback: field.default === null ? null : String(field.default),
+      isFallbackExact: isExact(field.default),
     }));
   // A value whose field the plan does not describe is still a value the write sends.
   const known = new Set(plan.fields.map((field) => field.key));
   for (const key of new Set(plan.rows.flatMap((row) => Object.keys(row.values)))) {
-    if (!known.has(key)) columns.push({ key, label: key, fallback: null });
+    if (!known.has(key)) columns.push({ key, label: key, fallback: null, isFallbackExact: true });
   }
   const isShared = (column: PlanColumn) => {
     const cells = plan.rows.map((row) => JSON.stringify(cellOf(row, column)));
+    // Two whole numbers can read alike here and be stored apart.
+    if (plan.rows.some((row) => !isExact(ownValue(row.values, column.key)))) return false;
     const isChanged = plan.rows.some(
       (row) => valueBefore(changes, row, column.key) !== null || lostMark(changes, row, column.key),
     );
