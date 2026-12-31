@@ -242,7 +242,9 @@ async def _pending_join_elsewhere(
     """The allocation this row names when it is a pending join (FAILED intended ACTIVE)
     on an ACTIVE allocation other than `vlan_uuid`; None for every other row.
 
-    A writer that names `vlan_uuid` never moves such a row (WIRE-LEDGER-3). A port that
+    A writer that names `vlan_uuid` never moves such a row (WIRE-LEDGER-3), but for a retry
+    whose join the allocation no longer reaches, which leaves a row owing the removal in its
+    place (`l2_join_numbers.move_pending_join`). A port that
     joins again on the allocation its owed row names writes on that same row, so after a
     failed re-add the pending join is the only record of the removal that was owed, and
     the row does not say whether it carries one. A join-direction writer parks it as an
