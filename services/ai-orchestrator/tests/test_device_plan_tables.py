@@ -811,6 +811,21 @@ def test_what_was_read_differently_is_kept_and_what_looks_like_a_credential_is_n
     assert second["source"]["looks_like_credential"] == []
 
 
+@pytest.mark.parametrize("sign", ["", "-"])
+def test_a_whole_number_a_browser_would_round_keeps_its_cell_beside_it(sign):
+    """2 to the 53rd and one more are the same number to a browser."""
+    table = _read(f"name;port\na;{sign}{2**53 - 1}\nb;{sign}{2**53}\nc;{sign}{2**53 + 1}\n")
+    rows = cells.table_rows(table, ColumnMapping(1, {"port": 2}), FIELDS, {})
+    assert [row["values"]["port"] for row in rows] == [
+        int(f"{sign}{2**53 + more}") for more in (-1, 0, 1)
+    ]
+    assert [row["source"]["written"] for row in rows] == [
+        {},
+        {"port": f"{sign}{2**53}"},
+        {"port": f"{sign}{2**53 + 1}"},
+    ]
+
+
 def test_characters_that_do_not_show_are_marked_and_no_cell_is_called_a_stranger():
     table = _read("name,note\nle\u200baf,a\u2028b\nspine,x\n")
     rows = cells.table_rows(table, ColumnMapping(1, {"note": 2}), FIELDS, {})

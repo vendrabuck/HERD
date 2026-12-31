@@ -3556,11 +3556,12 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   for `exclusive`, in any case. Any other cell stays the text it is, and the rehearsal
   refuses its row. An empty cell is no value. The row's `source` holds its line number and,
   under `written`, the cell of each value that, written out, is not that cell letter for
-  letter (`0022` read as 22). A cell the credential mask would cut is copied, and its field is
+  letter (`0022` read as 22), and of each whole number past 2 to the 53rd less one, which is
+  stored exactly but which a browser rounds. A cell the credential mask would cut is copied, and its field is
   named in `looks_like_credential`. No value of these plans is marked `not_in_text`; the
   other marks of AI-PLAN-7 stay. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_cells.py` (`value_of`, `table_rows`, `TRUE_WORDS`, `FALSE_WORDS`); `services/ai-orchestrator/app/services/device_plan.py` (`EveryValueKnown`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_a_cell_becomes_the_value_its_field_asks_for_or_stays_as_it_is`, `test_what_was_read_differently_is_kept_and_what_looks_like_a_credential_is_named`, `test_characters_that_do_not_show_are_marked_and_no_cell_is_called_a_stranger`); `tests/unit/test_import_boolean_words_parity.py` (`test_both_services_read_the_same_words`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_a_cell_becomes_the_value_its_field_asks_for_or_stays_as_it_is`, `test_what_was_read_differently_is_kept_and_what_looks_like_a_credential_is_named`, `test_a_whole_number_a_browser_would_round_keeps_its_cell_beside_it`, `test_characters_that_do_not_show_are_marked_and_no_cell_is_called_a_stranger`); `tests/unit/test_import_boolean_words_parity.py` (`test_both_services_read_the_same_words`)
 - **AI-TABLE-10.** A line with more cells than the header, empty ones at the end not counted,
   is a row HERD refuses itself: `refused` names the line and both counts, and the row holds no
   name and no value, since no cell is sure of its place. It is neither rehearsed nor sent. A

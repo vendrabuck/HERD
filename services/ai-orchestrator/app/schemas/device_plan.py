@@ -137,7 +137,8 @@ class RowSource(BaseModel):
 
     line: int
     written: dict[str, str] = Field(
-        description="Field key to the cell, where the value is not that cell letter for letter."
+        description="Field key to the cell, where the value is not that cell letter for letter, "
+        "or is a whole number a browser would show rounded."
     )
     looks_like_credential: list[str] = Field(
         description="Fields whose cell looks as if it holds a password; copied all the same."

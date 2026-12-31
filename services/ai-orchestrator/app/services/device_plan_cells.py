@@ -33,6 +33,9 @@ FALSE_WORDS = frozenset({"0", "false", "no", "n"})
 _NUMBER = re.compile(r"-?[0-9]+(\.[0-9]+)?")
 # Any number this long fits a float. A longer cell stays text, which the rehearsal refuses.
 _NUMBER_MAX_LENGTH = 300
+# The largest whole number every reader of JSON holds exactly. A browser shows a larger one
+# rounded.
+_EXACT_IN_A_BROWSER = 2**53 - 1
 
 
 def value_of(cell: str, field_type: str) -> str | int | float | bool:
@@ -47,6 +50,13 @@ def value_of(cell: str, field_type: str) -> str | int | float | bool:
         if word in TRUE_WORDS or word in FALSE_WORDS:
             return word in TRUE_WORDS
     return cell
+
+
+def _reads_as(value: Any, cell: str) -> bool:
+    """Whether the person who reads the value on a page reads the cell, letter for letter."""
+    if isinstance(value, int) and abs(value) > _EXACT_IN_A_BROWSER:
+        return False
+    return text_form(value) == cell
 
 
 def table_rows(
@@ -71,7 +81,9 @@ def table_rows(
         made["source"] = {
             "line": line.line,
             "written": {
-                key: cell for key, cell in written.items() if text_form(made["values"][key]) != cell
+                key: cell
+                for key, cell in written.items()
+                if not _reads_as(made["values"][key], cell)
             },
             "looks_like_credential": [
                 key for key, cell in written.items() if redact_command_text(cell)[1]
