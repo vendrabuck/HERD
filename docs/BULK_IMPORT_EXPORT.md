@@ -335,8 +335,12 @@ import anything.
 
 The route never writes, and no parameter makes it: send the two lists to the two imports,
 the templates first, with `create_only=true`. It takes no CSV. While it runs, a request that
-wants one of its new names waits for it to end. Do not run two at once on the same names:
-issue #2600 holds here as it does for two dry runs.
+wants one of its new names waits for it to end. A rename of a stored template that the
+document's devices use to one of its new template names can be refused with 409 `Another
+request held what this one needed; nothing was stored. Send it again`, or can make the
+device rows on that template read `reject` with `the database was unavailable or busy; run
+the import again`: send the one that was refused again. Do not run two at once on the same
+names: issue #2600 holds here as it does for two dry runs.
 
 ### Devices
 

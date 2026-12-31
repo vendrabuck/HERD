@@ -11,6 +11,9 @@ Through the real routes, each request's session on its own connection:
   imports, another rehearsal, a device created under a planned name, and a template
   renamed into one. The second request always gets what it gets alone, once the rehearsal
   has ended; the rehearsal says of each name either that it is free or that it is taken;
+- a rename that crosses the rehearsal, a stored template its device rows use renamed to a
+  new template name of the document, and two bulk adds that cross without any rehearsal:
+  PostgreSQL refuses one of the two, and a refused request answers in words (INV-ERR-1);
 - a rehearsal that is cut off, by its task or by its server process: nothing is stored,
   no transaction stays open, and the names are free at once.
 
@@ -33,6 +36,7 @@ from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.models.device import Device
+from app.models.device_group import DeviceGroup, DeviceGroupDevice
 from app.models.template import DeviceTemplate
 from app.services import bulk_service
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
@@ -58,6 +62,11 @@ UNAVAILABLE = "the database was unavailable or busy; run the import again"
 # Generated documents, and rounds of each race, few enough for the gate.
 GENERATED_SETS = 60
 RACE_ROUNDS = 24
+# Rounds of a deadlock, each of which lasts PostgreSQL's `deadlock_timeout` (1 s) or two.
+DEADLOCK_ROUNDS = 2
+DEADLOCK = {
+    "detail": "Another request held what this one needed; nothing was stored. Send it again"
+}
 
 pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
 
@@ -348,6 +357,96 @@ async def test_beside_another_request_on_its_names(client, sessions, schema, mon
     assert waited, "no rival ever waited for the rehearsal"
     if rival != "another rehearsal":
         assert met["taken"] and met["free"]
+
+
+async def _waits_past_the_deadlock_check(sessions, schema: str) -> None:
+    """Until a request has waited for a lock longer than `deadlock_timeout`: PostgreSQL
+    looks for a deadlock once in each wait, so that request is not the one refused."""
+    waited = text(
+        "SELECT count(*) FROM pg_stat_activity WHERE application_name = :schema "
+        "AND wait_event_type = 'Lock' AND clock_timestamp() - query_start > "
+        "current_setting('deadlock_timeout')::interval + interval '200 ms'"
+    )
+    async with asyncio.timeout(20):
+        while True:
+            async with sessions() as db:
+                if await db.scalar(waited, {"schema": schema}):
+                    return
+            await asyncio.sleep(0.02)
+
+
+@pytest.mark.parametrize("refused", ["the rename", "the rehearsal"])
+async def test_a_rename_that_crosses_a_rehearsal(client, sessions, schema, monkeypatch, refused):
+    """The rehearsal holds `New` and then wants `Old`; the rename holds `Old` and wants
+    `New`. PostgreSQL looks for a deadlock once in each wait, `deadlock_timeout` after it
+    began, and refuses the request that finds one: the rename when the rehearsal waits
+    before that moment of the rename's wait, else the rehearsal's row."""
+    steps = _Steps(monkeypatch)
+    for n in range(DEADLOCK_ROUNDS):
+        new, old, device = f"New {n}", f"Old {n}", f"d{n}"
+        assert (await imported(client, "templates", [_template(old)]))["created"] == 1
+        async with sessions() as db:
+            stored = select(DeviceTemplate.id).where(DeviceTemplate.name == old)
+            path = f"/templates/{await db.scalar(stored)}"
+        before = await tables(sessions)
+        started: list[asyncio.Task] = []
+
+        async def rename():
+            started.append(asyncio.create_task(client.put(path, json={"name": new})))
+            async with asyncio.timeout(20):
+                while not await _waits_for_a_lock(sessions, schema):
+                    assert not started[0].done(), "the rename did not wait"
+            if refused == "the rehearsal":
+                await _waits_past_the_deadlock_check(sessions, schema)
+
+        steps.set("the template is created", rename)
+        document = [_template(new)], [_device(device, old), _device(f"{device} new", new)]
+        joint = await asyncio.wait_for(asyncio.create_task(steps.rehearse(client, *document)), 30)
+        answer = await asyncio.wait_for(started[0], 30)
+
+        assert _ends(joint["templates"]) == [None]
+        if refused == "the rename":
+            assert _ends(joint["devices"]) == [None, None]
+            assert (answer.status_code, answer.json()) == (409, DEADLOCK)
+            assert await tables(sessions) == before
+            answer = await client.put(path, json={"name": new})
+        else:
+            assert _ends(joint["devices"]) == [UNAVAILABLE, None]
+        assert (answer.status_code, answer.json()["name"]) == (200, new)
+        assert {new, device} & await _names(sessions) == {new}
+
+
+async def test_two_bulk_adds_that_cross_answer_in_words(client, sessions, schema):
+    """The same devices added to one group in opposite orders, without a rehearsal: a
+    second session takes the other order's part, so the two cross in every round."""
+    assert (await client.post("/device-groups", json={"name": "G"})).status_code == 201
+    async with sessions() as db:
+        group = await db.scalar(select(DeviceGroup.id).where(DeviceGroup.name == "G"))
+        template = await db.scalar(select(DeviceTemplate.id).where(DeviceTemplate.name == "Twin"))
+        devices = [
+            Device(name=f"add {n}", template_id=template, topology_type="PHYSICAL") for n in "ab"
+        ]
+        db.add_all(devices)
+        await db.commit()
+        a, b = (device.id for device in devices)
+    before = await tables(sessions)
+    body = {"device_ids": [str(a), str(b)]}
+    path = f"/device-groups/{group}/devices/bulk"
+    async with sessions() as other:
+        other.add(DeviceGroupDevice(device_group_id=group, device_id=b))
+        await other.flush()
+        request = asyncio.create_task(client.post(path, json=body))
+        async with asyncio.timeout(20):
+            while not await _waits_for_a_lock(sessions, schema):
+                assert not request.done(), "the add did not wait"
+        other.add(DeviceGroupDevice(device_group_id=group, device_id=a))
+        await asyncio.wait_for(other.flush(), 20)
+        answer = await asyncio.wait_for(request, 20)
+        await other.rollback()
+    assert (answer.status_code, answer.json()) == (409, DEADLOCK)
+    assert await tables(sessions) == before
+    again = await client.post(path, json=body)
+    assert (again.status_code, again.json()) == (200, {"added": 2, "skipped": 0})
 
 
 # A rehearsal that is cut off ------------------------------------------------------------

@@ -2475,20 +2475,20 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   Until it ends, the rehearsal holds what a dry run holds: the new template and device
   names, and a share lock on each stored row its rows refer to. Another request for one of
   the names waits for it to end and then gets the answer it would have got alone. So does a
-  delete or a rename of one of those stored rows, as far as its own lock wait allows; a read,
-  or an edit that keeps the name, does not wait. One request can meet it both ways: a rename
-  of a stored template that a later device row uses to a new template name of the document.
-  Each then waits for the other until PostgreSQL's deadlock timeout (one second by default)
-  refuses one of them: the rename, which answers 500 and changes nothing, or, when the
-  rename had already waited that long, each such device row in turn, as `the database was
-  unavailable or busy`. Two dry runs do not meet this, as neither holds both. A client that
-  leaves does not end it. When it ends, however it ends, the locks are gone with its
-  transaction and it has stored no row. Two rehearsals of the same new names in one order
-  run one after the other; two that meet names of each other in different orders refuse
-  each other's rows, as two dry runs do, and the devices of a template refused this way are
-  refused with it. Known gap, see #2600. \
+  delete or a rename of one of those stored rows, as far as its own lock wait allows; a
+  read, or an edit that keeps the name, does not wait. One request can meet it both ways: a
+  rename of a stored template that a later device row uses to a new template name of the
+  document. Each then waits for the other until PostgreSQL's deadlock timeout (one second by
+  default) refuses one of them: the rename, which answers 409 (INV-ERR-1) and changes
+  nothing, or, when the rename had already waited that long, each such device row in turn,
+  as `the database was unavailable or busy`. Two dry runs do not meet this, as neither holds
+  both. A client that leaves does not end it. When it ends, however it ends, the locks are
+  gone with its transaction and it has stored no row. Two rehearsals of the same new names
+  in one order run one after the other; two that meet names of each other in different
+  orders refuse each other's rows, as two dry runs do, and the devices of a template refused
+  this way are refused with it. Known gap, see #2600. \
   Enforced in: `services/inventory/app/routers/bulk.py` (`rehearse_import_endpoint`); `services/inventory/app/services/bulk_service.py` (`rehearse_import`, `_read_rehearsal`, `_refused_names`, `_no_template_reason`, `_import_template_rows`, `_import_device_rows`, `TEMPLATE_REFUSED_REASON`, `REHEARSAL_SHAPE_DETAIL`); `services/inventory/app/schemas/bulk.py` (`BulkRehearsalReport`); `services/common/herd_common/rehearsal.py` (`rehearsal_session`) \
-  Pinned by: `services/inventory/tests/test_bulk_rehearsal.py` (`test_a_device_row_follows_the_end_of_its_templates_row`, `test_the_answer_is_two_import_reports`, `test_a_device_row_is_judged_by_its_name_before_its_template`, `test_a_row_refused_for_its_template_leaves_its_name_free`, `test_the_imports_give_the_name_to_the_row_the_rehearsal_refused`, `test_the_device_import_still_takes_the_stored_template`, `test_a_rehearsal_says_of_each_row_what_the_two_imports_say`, `test_nothing_a_caller_can_send_makes_it_write`, `test_the_route_declares_its_file_and_nothing_else`, `test_a_request_that_fails_half_way_leaves_nothing`, `test_a_document_of_another_shape_is_refused`, `test_a_file_the_imports_cannot_read_is_refused_with_their_words`, `test_a_file_one_byte_over_the_bound_is_refused`, `test_a_user_who_is_no_admin_is_refused`, `test_the_document_and_its_cells_are_read_off_the_loop`, `test_no_connection_is_held_while_the_document_is_read`, `test_no_log_line_holds_a_value_of_the_document`, `test_it_asks_the_database_what_the_two_dry_runs_ask`, `test_the_refused_names_are_those_no_row_created`); `services/inventory/tests/test_bulk_rehearsal_live_pg.py` (`test_a_rehearsal_says_of_each_row_what_the_two_imports_say`, `test_a_row_the_database_refuses_ends_alone_in_either_list`, `test_beside_another_request_on_its_names`, `test_a_canceled_rehearsal_leaves_nothing`, `test_a_rehearsal_whose_connection_is_lost_leaves_nothing`); `tests/integration/test_bulk_import_export.py` (`test_a_rehearsal_says_what_the_two_imports_then_say`)
+  Pinned by: `services/inventory/tests/test_bulk_rehearsal.py` (`test_a_device_row_follows_the_end_of_its_templates_row`, `test_the_answer_is_two_import_reports`, `test_a_device_row_is_judged_by_its_name_before_its_template`, `test_a_row_refused_for_its_template_leaves_its_name_free`, `test_the_imports_give_the_name_to_the_row_the_rehearsal_refused`, `test_the_device_import_still_takes_the_stored_template`, `test_a_rehearsal_says_of_each_row_what_the_two_imports_say`, `test_nothing_a_caller_can_send_makes_it_write`, `test_the_route_declares_its_file_and_nothing_else`, `test_a_request_that_fails_half_way_leaves_nothing`, `test_a_document_of_another_shape_is_refused`, `test_a_file_the_imports_cannot_read_is_refused_with_their_words`, `test_a_file_one_byte_over_the_bound_is_refused`, `test_a_user_who_is_no_admin_is_refused`, `test_the_document_and_its_cells_are_read_off_the_loop`, `test_no_connection_is_held_while_the_document_is_read`, `test_no_log_line_holds_a_value_of_the_document`, `test_it_asks_the_database_what_the_two_dry_runs_ask`, `test_the_refused_names_are_those_no_row_created`); `services/inventory/tests/test_bulk_rehearsal_live_pg.py` (`test_a_rehearsal_says_of_each_row_what_the_two_imports_say`, `test_a_row_the_database_refuses_ends_alone_in_either_list`, `test_beside_another_request_on_its_names`, `test_a_rename_that_crosses_a_rehearsal`, `test_a_canceled_rehearsal_leaves_nothing`, `test_a_rehearsal_whose_connection_is_lost_leaves_nothing`); `tests/integration/test_bulk_import_export.py` (`test_a_rehearsal_says_what_the_two_imports_then_say`)
 - **INV-BULK-13.** A template row resolves its driver by name (rejected when the name is
   unknown) and goes through the template create or update functions. The driver's name is
   looked up as INV-BULK-9 looks up a template's: as written first, and trimmed only when
@@ -3265,6 +3265,34 @@ upload and `DriverUpdate`.
 (`device-configuration.md`) keep their own bounds. Query parameters of the read
 routes are not request bodies and are not covered here.
 
+### 8.18 Requests that wait for each other
+
+**What it does.** Two requests can each hold a row or a name the other needs. PostgreSQL
+ends such a deadlock after its `deadlock_timeout` (one second by default) by refusing one of
+them; this section says what that one answers.
+
+**Surfaces.** Every route.
+
+**Rules.**
+
+- **INV-ERR-1.** A request that fails because PostgreSQL ended a deadlock by refusing its
+  statement (SQLSTATE 40P01) answers 409 `Another request held what this one needed; nothing
+  was stored. Send it again`; a call that carries `X-Internal-Token` answers 503 with the
+  same detail, since execution gives up a dynamic device on any 4xx and tries again after a
+  5xx (`dynamic-resources.md`). The transaction the request had open is undone. One handler
+  answers for every route, so where a rule of this document says that any other refusal of
+  the database propagates or answers 500, a deadlock is not meant. The log line names the
+  exception's class only. An error that is no deadlock stays the 500 it was. A row of an
+  import or of a rehearsal that is refused this way is a `reject` in the report instead
+  (INV-BULK-28), and a lock wait that reached the limit of an admin write keeps the answer
+  of INV-TPL-33. An immediate apply of a configuration writes its outcome after execution
+  has answered: refused at that write, it may have changed the device, and only the record
+  of it is not stored. \
+  Enforced in: `services/inventory/app/services/db_refusal.py` (`answer_deadlock`, `DEADLOCK_DETAIL`, `DEADLOCK_DETECTED`); `services/inventory/app/main.py` (`app`) \
+  Pinned by: `services/inventory/tests/test_deadlock_answer.py` (`test_an_admin_write_the_database_refuses`, `test_a_write_with_no_mapping_of_its_own`, `test_a_call_of_another_service_keeps_a_status_it_tries_again`, `test_the_hold_read`, `test_the_log_line_names_the_class_only`); `services/inventory/tests/test_bulk_rehearsal_live_pg.py` (`test_a_rename_that_crosses_a_rehearsal`, `test_two_bulk_adds_that_cross_answer_in_words`); `services/inventory/tests/test_device_stored_with_its_group_live_pg.py` (`test_a_membership_that_cannot_be_written_leaves_no_device`)
+
+**Out of scope.** Which of the two requests PostgreSQL refuses.
+
 ## 9. Errors
 
 FastAPI validation errors (422) carry `detail` as a list of `{loc, msg, type}`; every
@@ -3303,6 +3331,7 @@ other error carries `detail` as a string or as the object shown.
 | 409 | `The driver of a dynamic template cannot be changed while execution still tracks an instance of the template (one being created, or one whose teardown has not finished); ...` | the same change with no instance device, while execution counts a live ledger row of the template | INV-TPL-33 |
 | 409 | `The hypervisor of a dynamic template cannot be changed while execution still tracks an instance of the template (one being created, or one whose teardown has not finished); ...` | the same hypervisor change with no instance device, while execution counts a live ledger row of the template | INV-TPL-33 |
 | 409 | `Another change to this template or hypervisor is in progress; nothing was changed. Try again` | a dynamic template update that locks its row, a dynamic template delete, or a hypervisor delete waited past 1 s for a lock | INV-TPL-33, INV-TPL-19, INV-HYP-7 |
+| 409 | `Another request held what this one needed; nothing was stored. Send it again` | PostgreSQL ended a deadlock between this request and another by refusing this one | INV-ERR-1 |
 | 409 | `Driver with name '<name>' already exists` | duplicate driver name on upload or rename (a unique violation only) | INV-DRV-8, INV-DRV-10 |
 | 409 | `Cannot delete driver: templates still reference it` | driver delete while referenced, a template committed during the delete included (the foreign key refuses the row delete) | INV-DRV-13 |
 | 409 | `Driver file was replaced by another request during this upload; this file was not applied, upload it again` | a file replace whose row another replace changed after this one read it; nothing is changed by this one | INV-DRV-12 |
@@ -3333,8 +3362,8 @@ other error carries `detail` as a string or as the object shown.
 | 422 | `generated port names would exceed 255 characters; ...` (validation list) | a bulk port create whose last generated name is too long | INV-PORT-6 |
 | 500 | `internal: missing Authorization header while resolving user groups` or `... group names` | a visibility lookup, or a name lookup with a user group to name, with no header to forward | INV-VIS-3 |
 | 500 | `Internal Server Error` (the framework's unhandled-error answer) | the driver archive could not be stored on upload or file replace; no row is committed or changed | INV-DRV-20 |
-| 500 | `Internal Server Error` (the framework's unhandled-error answer) | a file replace's UPDATE or commit failed, or a driver delete's DELETE or commit failed other than by the foreign key; whichever archive the row names is still stored | INV-DRV-12, INV-DRV-13 |
-| 500 | `Internal Server Error` (the framework's unhandled-error answer) | the database refused a row of a status batch, or its commit; no row is changed | INV-STATUS-10 |
+| 500 | `Internal Server Error` (the framework's unhandled-error answer) | a file replace's UPDATE or commit failed, or a driver delete's DELETE or commit failed other than by the foreign key or a deadlock (INV-ERR-1); whichever archive the row names is still stored | INV-DRV-12, INV-DRV-13 |
+| 500 | `Internal Server Error` (the framework's unhandled-error answer) | the database refused a row of a status batch, or its commit, other than to end a deadlock (INV-ERR-1); no row is changed | INV-STATUS-10 |
 | 503 | `auth service unreachable while fetching user groups` or `auth service returned <status> when fetching user groups` | visibility lookup failed | INV-VIS-2, INV-VIS-6, INV-VIS-8, INV-BATCH-5 |
 | 503 | `auth service unreachable while fetching group names`, `auth service returned <status> when fetching group names`, or `auth service group list did not end within 200 pages when fetching group names` | by-device group name lookup failed | INV-GRP-11, INV-GRP-12 |
 | 503 | `Could not verify device is not in use` | the delete guard could not ask reservations or cabling | INV-DEL-5 |
@@ -3343,6 +3372,7 @@ other error carries `detail` as a string or as the object shown.
 | 503 | `secrets service returned an unreadable answer while validating secret` | the secrets service answered 200 without a readable `managed_by` | INV-HYP-17, INV-HYP-6 |
 | 503 | `The execution service could not say whether a dynamic instance still depends on this; nothing was changed. Try again once the execution service answers` | a dynamic template's driver or hypervisor change, a dynamic template delete, or a hypervisor delete that asked execution for its live ledger rows and got no usable count | INV-TPL-33, INV-TPL-19, INV-HYP-7 |
 | 503 | `The template or the hypervisor is held by a change in progress; try again` | the hold read waited past 8 s for a lock | INV-DYN-12 |
+| 503 | `Another request held what this one needed; nothing was stored. Send it again` | the same deadlock, on a call that carries `X-Internal-Token` | INV-ERR-1 |
 | 503 | `fault injection: simulated inventory status-update failure` | the test seam fired, on the per-device route or for a whole status batch | INV-STATUS-6 |
 
 A rejected import row is not an HTTP error: it is a `reject` entry with a `reason` in a
@@ -3381,7 +3411,7 @@ The calls other services make to inventory are section 7.
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/inventory/tests/` (`test_*_unit.py`, `test_db_refusal.py`, `test_template_schema_validators.py`, `test_schema_bounds.py`, `test_update_explicit_null.py`, `test_storage.py`, `test_storage_atomic_write.py`, `test_storage_constraints.py`, `test_device_delete_guard.py`); `services/common/tests/test_csv_safety.py`, `services/common/tests/test_csv_import.py`; `tests/unit/test_poll_floor_parity.py`; frontend `frontend/src/test/api/deleteDeviceErrorMessage.test.ts` | SQLite in memory; `test_storage_constraints.py` turns on SQLite foreign keys, no other inventory suite does |
+| Unit | `services/inventory/tests/` (`test_*_unit.py`, `test_db_refusal.py`, `test_deadlock_answer.py`, `test_template_schema_validators.py`, `test_schema_bounds.py`, `test_update_explicit_null.py`, `test_storage.py`, `test_storage_atomic_write.py`, `test_storage_constraints.py`, `test_device_delete_guard.py`); `services/common/tests/test_csv_safety.py`, `services/common/tests/test_csv_import.py`; `tests/unit/test_poll_floor_parity.py`; frontend `frontend/src/test/api/deleteDeviceErrorMessage.test.ts` | SQLite in memory; `test_storage_constraints.py` turns on SQLite foreign keys, no other inventory suite does |
 | Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_archive_ceilings.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_bulk_create_only.py`, `test_bulk_rehearsal.py`, `test_devices_internal.py`, `test_device_stored_with_its_group.py`, `test_field_data_depth.py`, `test_device_status_batch.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28), `test_bulk_round_trip_live_pg.py` imports HERD's own export back there (INV-BULK-8), `test_bulk_rehearsal_live_pg.py` holds the rehearsal of templates and devices to the two imports there (INV-BULK-32), and `test_device_status_batch_live_pg.py` proves the status batch all or nothing there (INV-STATUS-10, INV-STATUS-11), and `test_device_stored_with_its_group_live_pg.py` proves a device and its group stored together or not at all there (INV-DEV-4) |
 | Integration (running stack) | `tests/integration/test_device_delete_guard.py`, `test_device_group_visibility.py`, `test_device_batch_fetch.py`, `test_bulk_import_export.py`, `test_driver_flow.py`, `test_driver_archive_ceilings.py`, `test_dynamic_resources.py`, `test_provisioning_failed.py`, `test_device_status_batch.py`, `test_template_description_clear.py` | Run by the required CI `integration` job and the gates |
 | Stress and load | `tests/load/locustfile.py` (`InventoryBrowser`, `BulkExporter`; `ReservationUser` writes status batches through its bookings; `ImportRehearser`, `make test-load-import-rehearsals`, in no gate) | Read and export load, and the status batches every booking and release sends, three devices at a time in `create_and_release_several`; `ImportRehearser` rehearses a template with 50 devices beside device lists (INV-BULK-32) |
