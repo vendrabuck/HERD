@@ -365,6 +365,15 @@ TEMPLATE_CASES = {
             _template_taken("X"),
         ),
     ],
+    "a stored name of another type in a wrong row": [
+        ("Port", {**PORT_TEMPLATE, "driver_name": "Nope"}, UNKNOWN_DRIVER, _template_taken("Port")),
+        (
+            "Dynamic",
+            {**DYNAMIC_TEMPLATE, "hypervisor_name": "Nope"},
+            UNKNOWN_HYPERVISOR,
+            _template_taken("Dynamic"),
+        ),
+    ],
     "a new name in a wrong row": [
         ("N", {"driver_name": "Nope", "hypervisor_name": "Nope"}, UNKNOWN_DRIVER, None),
         ("N", {"hypervisor_name": "Nope", "exclusive": "banana"}, UNKNOWN_HYPERVISOR, None),
