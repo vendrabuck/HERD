@@ -44,7 +44,8 @@ class DeviceTemplate(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
-    # Null only on a template stored before the column existed (issue #2621).
+    # Null: the creator is not known (INV-TPL-30). It is so on a template stored before the
+    # column existed, or by an earlier release that still ran beside the migrated table.
     created_by: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
     modified_by: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
     poll_interval_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)

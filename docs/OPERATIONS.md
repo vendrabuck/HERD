@@ -232,12 +232,14 @@ reservation that still waits for its drawing then takes the topology's newest ve
 before. Upgrade cabling before reservations: an older cabling makes an empty drawing where the
 new one refuses because the topology was deleted. With `DB_MIGRATE_ON_START=false` run it
 right after the recreate, as for revision 0020.
-`make migrate-inventory` revision 0030 (issue #2621) adds `device_templates.created_by`,
-nullable with no default, so Postgres adds it without rewriting any row: the account that
-created a template (INV-TPL-30). Templates stored before read NULL and stay so; nothing says
-who created them. With `DB_MIGRATE_ON_START=false` inventory's reads of templates, and of the
-devices and ports that use them, fail on the missing column from the recreate onto the new
-image until the migration runs, so run it right after.
+`make migrate-inventory` revision 0030 (issue #2621) adds `device_templates.created_by`, nullable
+with no default, so Postgres adds it without rewriting any row: the account that created a
+template (INV-TPL-30). Templates stored before read NULL and stay so; nothing says who created
+them. An inventory of the earlier release that still runs beside the migrated table stores NULL
+for each template it creates, so stop the old process before the new one starts. With
+`DB_MIGRATE_ON_START=false` inventory's reads of templates, and of the devices and ports that use
+them, fail on the missing column from the recreate onto the new image until the migration runs, so
+run it right after.
 `make migrate-secrets` revision 0003 (issue #1650) adds `secrets.managed_by` and sets it
 to `integration` on every existing secret whose name starts with `webhook-signing-key-`
 (exactly and case sensitively). The secrets service runs it when it starts on the new

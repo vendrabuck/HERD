@@ -220,6 +220,30 @@ async def test_an_import_that_updates_leaves_the_creator(lab, kind):
 
 
 @pytest.mark.parametrize("kind", TYPES)
+async def test_no_later_write_moves_the_time_of_the_create(lab, kind):
+    """Who created a template is judged with when (INV-BULK-31), so `created_at` stays too:
+    through each field an update takes, all of them, an import that updates, and a create
+    that is refused, each by another admin."""
+    made = await lab.create(ALICE, "T", kind)
+    at = datetime(2020, 1, 2, 3, 4, 5)
+    async with SessionLocal() as db:
+        await db.execute(update(DeviceTemplate).values(created_at=at))
+        await db.commit()
+    path, changes = f"/templates/{made['id']}", _changes(lab.ids, kind)
+    for body in [*({field: value} for field, value in changes.items()), changes]:
+        resp = await lab.client.put(path, json=body, headers=_as(BOB))
+        assert resp.status_code == 200, (body, resp.text)
+        assert datetime.fromisoformat(resp.json()["created_at"]).replace(tzinfo=None) == at, body
+    report = await lab.load(_as(BOB), [lab.row("renamed", kind, description="from the file")])
+    assert report["updated"] == 1, report
+    report = await lab.load(_as(BOB), [lab.row("renamed", kind)], create_only="true")
+    assert report["rejected"] == 1, report
+    async with SessionLocal() as db:
+        [stored] = (await db.execute(select(DeviceTemplate.created_at))).scalars()
+    assert stored.replace(tzinfo=None) == at
+
+
+@pytest.mark.parametrize("kind", TYPES)
 async def test_a_refused_create_leaves_the_creator(lab, kind):
     await lab.create(ALICE, "T", kind)
     resp = await lab.client.post("/templates", json=lab.body("T", kind), headers=_as(BOB))
@@ -329,10 +353,11 @@ def test_a_create_that_names_no_creator_cannot_be_called():
 
 
 def _template_inserts(source: str) -> list[str]:
-    """The function (or `<module>`) around each call in the source that makes a new
-    template row: a call of the model's name, bare or as an attribute, and an `insert`
-    whose arguments name the model. A row made under another name for the model, or by SQL
-    text, is not seen."""
+    """The function (or `<module>`) around each call in the source that calls the model by
+    its name, bare or as an attribute, or whose own name holds `insert` and that names the
+    model anywhere in it, a call that only passes it to such a name included. A row made in
+    another way is not seen: through another name for the model or its table, a call that
+    is handed the model (`partial`), a copy of a stored row, or SQL text."""
     found = []
 
     def names_model(node: ast.AST) -> bool:
