@@ -206,3 +206,20 @@ async def let_go(db: AsyncSession, turn: OpenTurn) -> None:
         )
         with contextlib.suppress(Exception):
             await db.rollback()
+
+
+async def end_holds_of_before(db: AsyncSession) -> None:
+    """Called as the service starts, in the image its only process: whatever still holds a
+    conversation is a turn of a process that is gone. Only the hold's end is moved, so a
+    turn that does run, in another process, is still stored while no later question took
+    its conversation. Best effort: a hold this cannot end ends by itself."""
+    try:
+        await db.execute(
+            update(AssistantConversation)
+            .where(AssistantConversation.turn_held_until > func.now())
+            .values(turn_held_until=func.now())
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+    except Exception as exc:
+        logger.warning("ai_conversation_holds_not_ended", extra={"error_class": type(exc).__name__})

@@ -236,6 +236,18 @@ async def test_a_hold_is_written_and_judged_by_the_databases_clock(live, ahead):
     assert (await turn)[0] == 502
 
 
+async def test_a_start_of_the_service_ends_the_holds_of_the_process_before(live):  # noqa: F811
+    """And costs a turn that does still run, in another process, nothing by itself."""
+    lost, runs = await _a_new_one(live), await _a_new_one(live)
+    await _set_hold(live, lost, 60)
+    turn = await _open(live, runs, "one")
+    async with live.factory() as db:
+        await conversation_turn.end_holds_of_before(db)
+    assert (await live.ask("next", lost))[0] == 200
+    assert await _store(live, turn) == "stored"
+    await _whole_after(live, runs, "one")
+
+
 # --- Two who want one conversation -----------------------------------------------------
 
 

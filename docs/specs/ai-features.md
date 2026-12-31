@@ -1689,7 +1689,9 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   the service too. \
   **The hold ends by itself**, `ASSISTANT_OVERALL_DEADLINE_S` plus `HOLD_MARGIN_SECONDS`
   (45) after it was taken, 135 seconds by default, because the process of its turn can be
-  killed; the next question is then answered. The deadline bounds the loop, and the margin
+  killed; the next question is then answered. A start of the service ends every hold that
+  is left (`end_holds_of_before`), so after a kill and a restart the next question need not
+  wait for that. The deadline bounds the loop, and the margin
   what comes after it: 5 seconds for the tools' client to close (AI-TURN-4), 30 for a
   pooled connection, and the turn's last statements. A turn still running when its hold ends
   loses nothing by that alone: it stores its answer as long as the row names it. Once a
@@ -1705,8 +1707,8 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   delete. No read of a conversation (AI-PURPOSE-6) takes the lock or is refused by the
   hold. A first turn holds nothing: no caller can name its conversation before it is
   stored. \
-  Enforced in: `services/ai-orchestrator/app/services/conversation_turn.py` (`open_later`, `store`, `let_go`, `HoldLostError`, `HOLD_MARGIN_SECONDS`); `services/ai-orchestrator/app/services/conversation_repo.py` (`get_or_404`, `ConversationBusyError`); `services/ai-orchestrator/app/models/conversation.py` (`AssistantConversation`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_prepare_turn`, `CONVERSATION_BUSY_DETAIL`) \
-  Pinned by: `services/ai-orchestrator/tests/test_assistant_turns_of_one_conversation_live_pg.py` (`test_a_question_sent_while_another_is_answered_is_refused_and_later_sees_the_whole_turn`, `test_a_question_after_a_turn_that_failed_sees_nothing_of_it`, `test_a_conversation_that_is_not_the_askers_is_refused_without_waiting`, `test_turns_of_other_conversations_do_not_wait`, `test_pairs_of_turns_at_the_same_moment_leave_whole_conversations`); `services/ai-orchestrator/tests/test_assistant_turn_hold_live_pg.py` (`test_a_killed_process_leaves_a_whole_turn_or_none_and_its_hold_ends`, `test_a_hold_lasts_as_long_as_its_turn_may`, `test_a_hold_is_written_and_judged_by_the_databases_clock`, `test_of_two_questions_after_a_killed_turn_one_is_answered`, `test_a_turn_that_outlived_its_hold_never_writes_over_a_later_one`, `test_a_turn_that_outlived_its_hold_is_stored_while_nobody_took_its_place`, `test_a_question_that_meets_a_row_lock_waits_for_nothing`, `test_a_refused_question_leaves_no_lock_while_it_is_told`, `test_a_hold_that_cannot_be_ended_still_leaves_the_tokens_booked`); `services/ai-orchestrator/tests/test_assistant_turn_not_saved.py` (`test_a_turn_whose_conversation_is_no_longer_its_own_writes_nothing_into_it`); `services/ai-orchestrator/tests/test_conversation_repo.py` (`test_only_a_locked_row_is_told_as_a_busy_conversation`); `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_turn_that_cannot_begin_gives_its_place_back`); `tests/integration/test_ai_assistant_tools.py` (`test_a_turn_that_waits_on_the_mock_holds_its_conversation_and_no_connection`)
+  Enforced in: `services/ai-orchestrator/app/services/conversation_turn.py` (`open_later`, `store`, `let_go`, `end_holds_of_before`, `HoldLostError`, `HOLD_MARGIN_SECONDS`); `services/ai-orchestrator/app/main.py` (`lifespan`); `services/ai-orchestrator/app/services/conversation_repo.py` (`get_or_404`, `ConversationBusyError`); `services/ai-orchestrator/app/models/conversation.py` (`AssistantConversation`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_prepare_turn`, `CONVERSATION_BUSY_DETAIL`) \
+  Pinned by: `services/ai-orchestrator/tests/test_assistant_turns_of_one_conversation_live_pg.py` (`test_a_question_sent_while_another_is_answered_is_refused_and_later_sees_the_whole_turn`, `test_a_question_after_a_turn_that_failed_sees_nothing_of_it`, `test_a_conversation_that_is_not_the_askers_is_refused_without_waiting`, `test_turns_of_other_conversations_do_not_wait`, `test_pairs_of_turns_at_the_same_moment_leave_whole_conversations`); `services/ai-orchestrator/tests/test_assistant_turn_hold_live_pg.py` (`test_a_killed_process_leaves_a_whole_turn_or_none_and_its_hold_ends`, `test_a_hold_lasts_as_long_as_its_turn_may`, `test_a_hold_is_written_and_judged_by_the_databases_clock`, `test_a_start_of_the_service_ends_the_holds_of_the_process_before`, `test_of_two_questions_after_a_killed_turn_one_is_answered`, `test_a_turn_that_outlived_its_hold_never_writes_over_a_later_one`, `test_a_turn_that_outlived_its_hold_is_stored_while_nobody_took_its_place`, `test_a_question_that_meets_a_row_lock_waits_for_nothing`, `test_a_refused_question_leaves_no_lock_while_it_is_told`, `test_a_hold_that_cannot_be_ended_still_leaves_the_tokens_booked`); `services/ai-orchestrator/tests/test_assistant_turn_not_saved.py` (`test_a_turn_whose_conversation_is_no_longer_its_own_writes_nothing_into_it`); `services/ai-orchestrator/tests/test_conversation_repo.py` (`test_only_a_locked_row_is_told_as_a_busy_conversation`); `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_turn_that_cannot_begin_gives_its_place_back`); `tests/integration/test_ai_assistant_tools.py` (`test_a_turn_that_waits_on_the_mock_holds_its_conversation_and_no_connection`)
 - **AI-LOOP-1.** Each loop call sends the system prompt, the history, the active tools,
   automatic tool choice, and the per-call timeout `ASSISTANT_PER_CALL_TIMEOUT_S`. \
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`_turn_events`) \
@@ -3762,10 +3764,12 @@ AI-UPLOAD-28; #1648 by AI-UPLOAD-9 and AI-UPLOAD-18; #1741 by AI-UPLOAD-29; #247
 ### Limits by decision
 
 - After ai-orchestrator is killed in the middle of an assistant's answer, the next question
-  of that conversation is refused as busy until the hold of the lost turn ends, at most 135
-  seconds after its question by default (AI-CONV-14). A new conversation can be started at
-  once. The wait is the price of a hold that needs no connection: nothing tells the database
-  that the process is gone. An ordinary stop ends its turns and their holds (AI-TURN-12).
+  of that conversation is refused as busy until the service has started again, which ends
+  the hold of the lost turn, or until the hold ends by itself, at most 135 seconds after its
+  question by default (AI-CONV-14). With several processes, a start of one ends the holds of
+  the others' running turns too: a question sent then is answered, and the earlier turn,
+  which can no longer be stored, is told as failed. An ordinary stop ends its turns and
+  their holds (AI-TURN-12).
 - The assistant never names a person other than the asker in a run (AI-TOOL-17, issue
   #2178): a run another user started or retried says `another user` or `an administrator`,
   for an admin asker too. The project lead decided this for now and the owner may reverse

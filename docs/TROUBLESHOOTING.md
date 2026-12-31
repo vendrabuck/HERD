@@ -664,7 +664,7 @@ The commit does not know how the configuration push for those devices ended: eac
 
 ### The assistant is still answering an earlier question, though nothing is being answered
 
-Another window may be asking in the same conversation, or its reader left and the answer is still being made; it ends within `ASSISTANT_OVERALL_DEADLINE_S` (90 seconds by default). If ai-orchestrator was killed in the middle of an answer (not stopped: a stop ends its answers), the conversation stays held until 45 seconds after that deadline. Wait, or start a new conversation. The hold is in the database, `turn_id` and `turn_held_until` of `ai_orchestrator.assistant_conversations`; there is nothing to clean up. ai-orchestrator has no session `idle in transaction` while it waits for the model (AI-POOL-1), so one that stays so in `pg_stat_activity` is a defect worth reporting.
+Another window may be asking in the same conversation, or its reader left and the answer is still being made; it ends within `ASSISTANT_OVERALL_DEADLINE_S` (90 seconds by default). If ai-orchestrator was killed in the middle of an answer (not stopped: a stop ends its answers), the conversation stays held until the service has started again, or at the latest until 45 seconds after that deadline. Wait, or start a new conversation. The hold is in the database, `turn_id` and `turn_held_until` of `ai_orchestrator.assistant_conversations`; there is nothing to clean up. ai-orchestrator has no session `idle in transaction` while it waits for the model (AI-POOL-1), so one that stays so in `pg_stat_activity` is a defect worth reporting.
 
 ### AI button is disabled in the topology editor
 
