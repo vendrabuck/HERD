@@ -2,7 +2,7 @@ import logging
 import uuid
 
 from fastapi import HTTPException
-from sqlalchemy import delete, select
+from sqlalchemy import Uuid, delete, exists, insert, literal, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -19,6 +19,9 @@ from app.services.db_refusal import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The default group every new device joins, found by this name (INV-DEV-4, INV-GRP-16).
+NO_POOL_GROUP_NAME = "No Pool"
 
 
 async def create_device_group(
@@ -359,26 +362,30 @@ async def get_device_groups_for_device(db: AsyncSession, device_id: uuid.UUID) -
 
 
 async def get_no_pool_group(db: AsyncSession) -> DeviceGroup | None:
-    result = await db.execute(select(DeviceGroup).where(DeviceGroup.name == "No Pool"))
+    result = await db.execute(select(DeviceGroup).where(DeviceGroup.name == NO_POOL_GROUP_NAME))
     return result.scalar_one_or_none()
 
 
 async def add_device_to_no_pool(db: AsyncSession, device_id: uuid.UUID) -> None:
-    """Add a device to the 'No Pool' default group if it exists.
+    """Write a new device's membership of the 'No Pool' default group in the caller's
+    transaction, which holds the device's own insert: this function neither commits nor
+    rolls back, so the two are stored together or not at all (INV-DEV-4).
 
-    A unique violation (the device is already a member) and a foreign-key refusal
-    (another request deleted the device, or the group, after the lookup) leave the
-    membership out and return: the rollback expires every instance the session
-    holds, so the caller reads its device back (``db_refusal.read_committed``) and
-    answers for what is stored (issue #1829). Any other refusal propagates."""
-    no_pool = await get_no_pool_group(db)
-    if not no_pool:
-        return
-    entry = DeviceGroupDevice(device_group_id=no_pool.id, device_id=device_id)
-    db.add(entry)
-    try:
-        await db.commit()
-    except IntegrityError as exc:
-        await db.rollback()
-        if sqlstate_of(exc) not in (UNIQUE_VIOLATION, FOREIGN_KEY_VIOLATION):
-            raise
+    One statement finds the group, holds its row `FOR KEY SHARE`, and inserts the
+    membership. A group that is missing, or that another request deletes or renames
+    first (the statement waits for one in progress), gives no row to insert, and neither
+    does a membership that is already there: no refusal has to be told apart, and any
+    error of the statement is the caller's failure. A delete or a rename that comes
+    after the statement waits for the caller's commit. SQLite has no row locks and
+    ignores the clause; it has one writer at a time."""
+    already_in = exists().where(
+        DeviceGroupDevice.device_group_id == DeviceGroup.id,
+        DeviceGroupDevice.device_id == device_id,
+    )
+    group = (
+        select(DeviceGroup.id, literal(device_id, Uuid(as_uuid=True)))
+        .where(DeviceGroup.name == NO_POOL_GROUP_NAME, ~already_in)
+        .with_for_update(read=True, key_share=True)
+    )
+    columns = [DeviceGroupDevice.device_group_id, DeviceGroupDevice.device_id]
+    await db.execute(insert(DeviceGroupDevice).from_select(columns, group))

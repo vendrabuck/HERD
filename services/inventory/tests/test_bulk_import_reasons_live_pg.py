@@ -1136,7 +1136,7 @@ async def test_a_template_deleted_before_a_device_insert_is_not_a_name_clash(
     client, session_factory, lab, tag, sentinel, caplog, monkeypatch
 ):
     """A real foreign key violation (23503): another connection deletes the device's
-    template after create_device read it and before the insert commits."""
+    template after create_device read it and before it inserts the device."""
     caplog.set_level(logging.INFO)
     async with session_factory() as s:
         doomed = DeviceTemplate(
@@ -1145,11 +1145,11 @@ async def test_a_template_deleted_before_a_device_insert_is_not_a_name_clash(
         s.add(doomed)
         await s.commit()
         doomed_id = doomed.id
-    real_commit = AsyncSession.commit
+    real_flush = AsyncSession.flush
     raced = False
 
-    async def template_goes_first(self):
-        # The request's commit of the new device: another connection deletes the
+    async def template_goes_first(self, *args, **kwargs):
+        # The request's insert of the new device: another connection deletes the
         # template first, after create_device has read and checked it.
         nonlocal raced
         pending = [obj for obj in self.new if isinstance(obj, Device)]
@@ -1157,10 +1157,10 @@ async def test_a_template_deleted_before_a_device_insert_is_not_a_name_clash(
             raced = True
             async with session_factory() as other:
                 await other.execute(delete(DeviceTemplate).where(DeviceTemplate.id == doomed_id))
-                await real_commit(other)
-        return await real_commit(self)
+                await other.commit()
+        return await real_flush(self, *args, **kwargs)
 
-    monkeypatch.setattr(AsyncSession, "commit", template_goes_first)
+    monkeypatch.setattr(AsyncSession, "flush", template_goes_first)
     payload = {
         "name": f"fk-{tag}",
         "template_id": str(doomed_id),

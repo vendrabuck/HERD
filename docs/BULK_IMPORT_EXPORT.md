@@ -131,7 +131,16 @@ Every import returns a `BulkImportReport`:
   [create-only](#creating-devices-only) device import, which reports `reject` (the topology
   importer treats a re-import that changes nothing as a no-op update rather than a
   `skip`).
-- `reject`: no change was saved for this row. The `reason` explains why.
+- `reject`: no change was saved for this row. The `reason` explains why. A device row
+  that would have created a device has created none: a device is saved together with its
+  place in the `No Pool` group, or not at all. (One case cannot be told: the database
+  connection is lost at the very moment the row is being committed. The row then reads
+  `the database was unavailable or busy; run the import again`, and the device may be there,
+  in its group. Running the file again settles it. If the device was not saved, the row
+  creates it. If it was, the row reads `update`, or, in a
+  [create-only](#creating-devices-only) import, `reject` with `Device with name '<name>'
+  already exists`: that device is then the one the first run saved, unless somebody else
+  made one of that name in the meantime.)
   The import continues after a rejection. Each row commits on its
   own except in a topology CSV, where records with exactly the same name commit
   together. If one is rejected, none of that name's changes are saved. Other

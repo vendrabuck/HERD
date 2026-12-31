@@ -16,6 +16,7 @@ from app.models.driver_package import DriverPackage
 from app.models.template import DeviceTemplate
 from app.schemas.device import DEVICE_NAME_MAX_LENGTH, DeviceCreate, DeviceUpdate
 from app.services.db_refusal import UNIQUE_VIOLATION, read_committed, sqlstate_of
+from app.services.device_group_service import add_device_to_no_pool
 
 logger = logging.getLogger(__name__)
 
@@ -283,32 +284,61 @@ async def create_device(
         )
     validate_field_data(template, data.field_data)
 
-    device = Device(**data.model_dump(), created_by=created_by, created_by_name=created_by_name)
+    device = await _store_new_device(
+        db, Device(**data.model_dump(), created_by=created_by, created_by_name=created_by_name)
+    )
+    if device is None:
+        raise HTTPException(status_code=409, detail=device_name_taken_detail(data.name))
+    return device
+
+
+async def _store_new_device(db: AsyncSession, device: Device) -> Device | None:
+    """THE one place a device is stored: its row and its "No Pool" membership in one
+    transaction, both or neither (issue #2599, INV-DEV-4). Every creator comes here.
+
+    Returns the device read back after the commit, or None when its insert hit a unique
+    violation (its name, or its request_id, is taken; classified by the SQLSTATE alone,
+    `db_refusal.sqlstate_of`). Any other integrity error of the insert is the generic
+    refusal (`_device_write_refused`, INV-DEV-11). A failure of the membership, of the
+    read, or of the commit propagates as raised. In each of these cases the transaction
+    is rolled back first and no device is stored; only a connection lost while the
+    commit is under way leaves it open which of the two, both or neither, it was.
+
+    The device is loaded, template included, before the commit: what the answer needs is
+    then in hand before the create is final."""
+    name = device.name
     db.add(device)
     try:
-        await db.commit()
+        await db.flush()
     except IntegrityError as exc:
         await db.rollback()
-        # Only a unique violation is a taken name; anything else answers the
-        # generic detail (INV-DEV-11), as on update.
-        raise _device_write_refused(exc, data.name) from exc
-    device_id = device.id
+        if sqlstate_of(exc) == UNIQUE_VIOLATION:
+            return None
+        raise _device_write_refused(exc, name) from exc
+    try:
+        await add_device_to_no_pool(db, device.id)
+        await db.refresh(device)
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
+    return await _read_back_created_device(db, device)
 
-    # Auto-assign to "No Pool" default device group
-    from app.services.device_group_service import add_device_to_no_pool
 
-    await add_device_to_no_pool(db, device_id)
+async def _read_back_created_device(db: AsyncSession, device: Device) -> Device:
+    """The answer of a create whose commit is done: the stored row, or the unknown
+    device's 404 when another request deleted it since (issue #1829).
 
-    return await _read_back_created_device(db, device_id)
-
-
-async def _read_back_created_device(db: AsyncSession, device_id: uuid.UUID) -> Device:
-    """A device a create just committed, read back after its "No Pool" membership
-    (issue #1829). Another request may have deleted the device since the create's
-    commit, and a membership the database refused rolled back and expired the
-    instance this session held; the answer is then the stored row, or, when the
-    device is gone, the unknown device's 404."""
-    stored = await read_committed(db, Device, device_id)
+    A read-back that fails is not a create that failed: the device is stored, so the
+    answer is the device as this create stored it, never a failure (issue #2599). The
+    session is closed, which detaches that device with its values and ends the failed
+    transaction, and it begins a new one at its next use (the next row of an import)."""
+    try:
+        stored = await read_committed(db, Device, device.id)
+    except Exception as exc:
+        logger.warning("read-back of a created device failed: %s", type(exc).__name__)
+        await db.close()
+        return device
     if stored is None:
         raise HTTPException(status_code=404, detail="Device not found")
     return stored
@@ -405,33 +435,20 @@ async def _insert_dynamic_device(
     field_data: dict[str, Any],
     request_id: uuid.UUID | None = None,
 ) -> Device | None:
-    """Insert one RESERVED dynamic-instance device.
-
-    Returns the Device as committed (the caller reads it back,
-    ``_read_back_created_device``), or None when the commit hit a unique violation
-    (the name, or the request_id, is taken), so the caller can look for a device
-    holding the request_id and otherwise treat the name as taken (issue #275). The violation is
-    classified by its SQLSTATE alone (``db_refusal.sqlstate_of``), never its text;
-    any other integrity error raises the generic refusal (``_device_write_refused``,
-    INV-DEV-11) at once, never a retry under the next name.
-    """
-    device = Device(
-        name=name,
-        template_id=template_id,
-        topology_type=TopologyType.CLOUD,
-        status=DeviceStatus.RESERVED,
-        field_data=field_data,
-        request_id=request_id,
+    """Store one RESERVED dynamic-instance device through ``_store_new_device``, or
+    answer None when the name or the request_id is taken, so the caller can look for a
+    device holding the request_id and otherwise treat the name as taken (issue #275)."""
+    return await _store_new_device(
+        db,
+        Device(
+            name=name,
+            template_id=template_id,
+            topology_type=TopologyType.CLOUD,
+            status=DeviceStatus.RESERVED,
+            field_data=field_data,
+            request_id=request_id,
+        ),
     )
-    db.add(device)
-    try:
-        await db.commit()
-    except IntegrityError as exc:
-        await db.rollback()
-        if sqlstate_of(exc) != UNIQUE_VIOLATION:
-            raise _device_write_refused(exc, name) from exc
-        return None
-    return device
 
 
 async def _holder_of_request_id(db: AsyncSession, request_id: uuid.UUID | None) -> Device | None:
@@ -552,12 +569,7 @@ async def create_dynamic_instance_device(
                 detail=f"Could not generate a unique device name for prefix '{prefix}'",
             )
 
-    device_id = device.id
-    # Auto-assign to "No Pool" default device group, like every device.
-    from app.services.device_group_service import add_device_to_no_pool
-
-    await add_device_to_no_pool(db, device_id)
-    return await _read_back_created_device(db, device_id)
+    return device
 
 
 async def delete_dynamic_instance_device(db: AsyncSession, device_id: uuid.UUID) -> str:
