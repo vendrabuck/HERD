@@ -3,7 +3,7 @@
 `read_columns` shows what HERD read and what the assistant would get, and asks nobody.
 `draft_from_table` reads the same table again, gets the mapping from the person or from the
 model, copies the rows, and hands them to `rehearse_and_store`, the end every plan shares.
-The table is read and copied on a bulk worker thread, and no database connection is held
+The table is read, judged, and copied on a bulk worker thread, and no database connection is held
 while it, inventory, or the model is waited for.
 """
 
@@ -78,7 +78,7 @@ async def read_columns(
     table = await _read(given)
     template = await template_to_draft_on(person, template_id)
     fields = usable_template_fields(template)
-    return table, shown_columns(table, fields, released=given.released)
+    return table, await run_bulk_work(shown_columns, table, fields, (), given.released)
 
 
 async def draft_from_table(
@@ -102,7 +102,7 @@ async def draft_from_table(
     template = await template_to_draft_on(person, template_id)
     fields = usable_template_fields(template)
     filled = filled_values(fill, fields)
-    columns = shown_columns(table, fields, marked, given.released)
+    columns = await run_bulk_work(shown_columns, table, fields, marked, given.released)
     if asked is None:
         mapping, explanation = await _ask_for_the_mapping(
             db, ai, person, template["name"], fields, filled, columns, table.header_line

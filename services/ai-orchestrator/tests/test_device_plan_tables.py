@@ -249,6 +249,9 @@ def test_spaces_at_the_ends_are_removed_and_counted_for_each_column():
     table = _read("name, ip\nleaf , 1\nspine, 2 \n\u00a0x,3\n")
     assert _rows(table) == [(2, ["leaf", "1"]), (3, ["spine", "2"]), (4, ["x", "3"])]
     assert [(c.header, c.trimmed) for c in table.columns] == [("name", 2), ("ip", 3)]
+    # A line that keeps no cell lost no space.
+    table = _read("name,ip\nleaf ,1\n a , b , c\n", "comma")
+    assert [column.trimmed for column in table.columns] == [1, 0]
 
 
 def test_a_column_without_a_header_is_called_by_its_number():
@@ -505,15 +508,15 @@ UNCLEAR = "header_unclear"
 
 @pytest.mark.parametrize("at", range(4))
 def test_a_title_taken_for_the_header_shows_the_model_no_column_of_passwords(at):
-    """Every title that leaves a column without a name, and the one that names them all, with
-    up to two more lines of it, over a password column at every place."""
+    """Every title, the one that names all the columns too, with up to two more lines of it,
+    over a password column at every place."""
     names, cells_of = ["name", "ip", "note"], ["leaf-1", "10.0.0.1", "x"]
     names.insert(at, "password")
     cells_of.insert(at, "S3cret")
     for given in itertools.product(["", "Export"], repeat=4):
         for more in ([], [["", "Site", "", ""]], [["Union City", "", "", ""], ["", "", "x", ""]]):
             above = [list(given), *more]
-            if not any(given) or (all(given) and more):
+            if not any(given):
                 continue
             text = "\n".join(",".join(line) for line in (*above, names, cells_of, cells_of))
             table = _read(text, "comma")
@@ -571,6 +574,17 @@ def test_no_cell_of_a_column_without_a_name_is_shown_unless_it_is_released():
         ("name,ip,,\nleaf,1,,\nspine,a,b,\n", None, [UNCLEAR] * 3),
         # The line under the header may be the header.
         ("Lab,Site,May\nname,password,ip\nleaf,x,1\n", None, [None, UNCLEAR, None]),
+        (
+            "Lab,Site,May\nIn,the,lab\nname,Auth password,ip\nleaf,x,1\n",
+            None,
+            [None, UNCLEAR, None],
+        ),
+        # So may a line the model does not get, but no line after the last it gets.
+        ("Lab,Site\nname,PW,\nleaf,x\n", None, [None, UNCLEAR]),
+        ("n,i\n" + "leaf,1\n" * 5 + "name,PW\n", None, [None, None]),
+        ("n,i\n" + "leaf,1\n" * 4 + "name,PW\n", None, [None, UNCLEAR]),
+        # A cell that holds a credential or honest text around one is no header.
+        ("n,i\nleaf,password: x\nspine,auth server 10.0.0.1\n", None, [None, None]),
         ("name,PW,\nleaf,x,1\n", None, [UNCLEAR, "credential_name", UNCLEAR]),
     ],
 )
@@ -582,7 +596,7 @@ def test_a_column_is_held_back_where_its_name_cannot_be_relied_on(text, header_l
         kept for kept in why if kept not in (None, UNCLEAR)
     ]
     # The person's own mark is the stronger one, and says so.
-    assert _why(table, marked={1})[0] == "marked"
+    assert _why(table, marked={1, 2})[:2] == ["marked", "marked"]
 
 
 @pytest.mark.parametrize(

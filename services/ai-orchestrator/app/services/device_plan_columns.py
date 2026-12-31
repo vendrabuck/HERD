@@ -28,7 +28,7 @@ from app.services.device_plan import (
     holds_unstorable_text,
     model_fields,
 )
-from app.services.device_plan_table import Column, Table
+from app.services.device_plan_table import Column, Table, TableRow
 from app.services.llm_provider import ToolSchema
 from app.services.refusal_text import bounded
 
@@ -143,16 +143,28 @@ def shown_text(text: str) -> str:
     return bounded(redact_command_text(text)[0], SHOWN_MAX_LENGTH)
 
 
-def _unclear_columns(table: Table, fields: Sequence[PlanField]) -> set[int]:
+def _unclear_columns(
+    table: Table, fields: Sequence[PlanField], sampled: Sequence[TableRow]
+) -> set[int]:
     """The columns whose name cannot be relied on, so that a password may stand in them and no
-    name would tell: all of them under an unclear header, one without a name, and one with a
-    credential's name in the line under the header, which may be the real one."""
+    name would tell: all of them under an unclear header, one without a name, and one that
+    holds a credential's name itself, down to the last line the assistant would get: that line
+    may be the real header."""
     if table.is_header_unclear:
         return {column.number for column in table.columns}
-    below = table.rows[0].cells
+    last = sampled[-1].line if sampled else 0
     return {column.number for column in table.columns if not column.is_named} | {
-        number for number, cell in enumerate(below, start=1) if held_back_by_header(cell, fields)
+        number
+        for row in table.rows
+        if row.line <= last
+        for number, cell in enumerate(row.cells, start=1)
+        if held_back_by_header(cell, fields) and not _GIVES_A_VALUE.search(cell)
     }
+
+
+# What tells a credential in a cell (`password: x`, `auth server 10.0.0.1`) from the name of
+# one (`Auth password`). The mask cuts the first.
+_GIVES_A_VALUE = re.compile(r"[:=]\s*\S|\d\d")
 
 
 def _held_back(
@@ -188,8 +200,8 @@ def shown_columns(
     unknown = {*marked, *released} - {column.number for column in table.columns}
     if unknown:
         raise mapping_not_usable(f"There is no column {min(unknown)} in this table.")
-    unclear = _unclear_columns(table, fields)
     whole = [row for row in table.rows if row.is_whole][:SAMPLE_ROWS]
+    unclear = _unclear_columns(table, fields, whole)
     shown = []
     for column in table.columns:
         held_back = _held_back(column, fields, marked, unclear, released)

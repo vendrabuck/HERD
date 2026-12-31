@@ -3489,8 +3489,8 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
 - **AI-TABLE-3.** The table is the `file` part of a multipart form, pasted text too. It holds
   at most 1 MiB (413 `body_too_large`), 500 rows (`too_many_rows`), and 60 columns
   (`too_many_columns`); a table past a limit is refused with the count found, never cut. It
-  is read and copied on a bulk worker thread with no database connection held, and neither
-  the file, its name, nor a column that is not mapped is stored or logged, but for the
+  is read, judged, and copied on a bulk worker thread with no database connection held, and
+  neither the file, its name, nor a column that is not mapped is stored or logged, but for the
   headers AI-TABLE-11 names. A part sent twice, but for `held_back` and `released`, is 422
   `part_repeated`: only the last would be read. \
   Enforced in: `services/ai-orchestrator/app/routes/device_plan_tables.py` (`the_table`, `one_of_each_part`); `services/ai-orchestrator/app/services/device_plan_table.py` (`read_table`, `TABLE_MAX_BYTES`, `MAX_TABLE_ROWS`, `MAX_TABLE_COLUMNS`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`draft_from_table`) \
@@ -3589,10 +3589,12 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`refine`, `again`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_plan_from_a_table_is_not_refined_and_the_rest_of_it_is_planned_again`, `test_lines_with_too_many_cells_are_never_planned_again`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_the_rest_of_a_plan_is_made_again_beside_its_confirm`)
 - **AI-TABLE-13.** A column whose name cannot be relied on is held back too
-  (`header_unclear`): one without a header; one with a credential's name in the line under
-  the header, which may be the real header; and every column when the table has no header,
-  when its header line holds an address, or when that line gives no name to a column in which
-  a line with the header's count of cells has something, as a title above the headers does.
+  (`header_unclear`): one without a header; one that holds a credential's name in a cell, down
+  to the last line the model would get, since that line may be the real header (a cell with
+  something after `:` or `=`, or with two digits in a row, is taken for a value and no name);
+  and every column when the table has no header, when its header line holds an address, or
+  when that line gives no name to a column in which a line with the header's count of cells
+  has something, as a title above the headers does.
   The person opens such a column by its number (`released`, a part of both routes), and no
   other: a number the table does not have, a column its header holds back, and one the person
   marked are 422 `mapping_not_usable`. `table/columns` shows the cells of a released column,
@@ -4012,13 +4014,11 @@ written.
   explanation, which is stored until then. A value under a password field's key never does.
 - A column of passwords in a table is held back by its header or by the person (AI-TABLE-5).
   Under a header neither knows, in a table read with another separator than its own, or under
-  a line taken for the header that names every column, holds no address, and does not stand
-  right above the real one (a data line without an address, a title of two such lines), its
-  cells reach the model as the person was shown them, and so does the header, which the plan
-  keeps when the column is not held back. HERD cannot tell whether the person looked before
-  they released a column (AI-TABLE-13). In a line with
-  fewer cells than the header a cell left out in the middle moves the ones after it, a password
-  among them, into the field before; the row is marked (`short_line`) and shown. A line with
+  a data line without an address taken for the header, its cells reach the model as the person
+  was shown them, and so does the header, which the plan keeps when the column is not held
+  back. HERD cannot tell whether the person looked before they released a column
+  (AI-TABLE-13). In a line with fewer cells than the header a cell left out in the middle moves
+  the ones after it, a password among them, into the field before; the row is marked (`short_line`) and shown. A line with
   one separator too many inside a value and one cell left out has the header's count: its
   cells can stand under the wrong columns with no mark, and reach the model.
 - Nothing in an import's report says that inventory honored `create_only`: one that ignored
