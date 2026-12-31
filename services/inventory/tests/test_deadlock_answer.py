@@ -8,11 +8,13 @@ import uuid
 from contextlib import contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.models.device import Device
+from app.models.device_config_version import DeviceConfigVersion
 from app.models.device_group import DeviceGroup
 from app.models.driver_package import DriverPackage
 from app.models.hypervisor import Hypervisor
@@ -243,6 +245,49 @@ async def test_the_hold_read(client, engine, lab, sqlstate, answer):
     with _refusing(engine, sqlstate, "SELECT hypervisors.id"):
         resp = await _send(client, lab, ("GET", path, None), TOKEN)
     assert _answer(resp) == answer
+
+
+@pytest.mark.parametrize("statement", ["UPDATE device_config_versions", "UPDATE devices"])
+async def test_an_apply_the_device_took_is_not_answered_as_undone(client, engine, statement):
+    """The device has the configuration when the record of the immediate apply is refused, so
+    the answer does not say to send it again, and it is no 4xx: the page reads a 4xx as
+    "nothing changed" (`REFUSES_WITH_4XX_OR_503`, `frontend/src/lib/removalOutcome.ts`)."""
+    archive = {"filename": "d.zip", "size_bytes": 1, "sha256": "0" * 64, "uploaded_by": "a"}
+    async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+        driver = DriverPackage(name="m", connection_type="Management", storage_key="2", **archive)
+        db.add(driver)
+        await db.flush()
+        template = DeviceTemplate(
+            name="managed", vendor="V", model="M", sections=[], driver_id=driver.id
+        )
+        db.add(template)
+        await db.flush()
+        device = Device(name="managed", template_id=template.id, topology_type="PHYSICAL")
+        db.add(device)
+        await db.flush()
+        version = DeviceConfigVersion(
+            device_id=device.id,
+            connection_type="Management",
+            config={"vlan": 1},
+            created_by=uuid.UUID(int=1),
+            version_number=1,
+        )
+        db.add(version)
+        await db.commit()
+    execution = AsyncMock()
+    execution.__aenter__.return_value = execution
+    execution.post.return_value = httpx.Response(
+        200, json={"id": str(uuid.UUID(int=3)), "status": "SUCCESS"}
+    )
+    path = f"/devices/{device.id}/config-versions/{version.id}/apply"
+    with (
+        patch("app.routers.device_configs.httpx.AsyncClient", return_value=execution),
+        _refusing(engine, "40P01", statement),
+    ):
+        resp = await client.post(path)
+    assert execution.post.await_count == 1
+    assert "nothing was stored" not in resp.text
+    assert not 400 <= resp.status_code < 500, resp.text
 
 
 @pytest.mark.parametrize("raised", [OperationalError, DBAPIError])

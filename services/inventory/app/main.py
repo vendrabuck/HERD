@@ -224,7 +224,8 @@ app.add_middleware(RequestLoggingMiddleware)
 # past the limit, before authentication; upload routes add their own bound).
 install_validation_errors(app, max_body_bytes=settings.max_request_body_bytes)
 
-# A deadlock PostgreSQL ended is a worded refusal on every route (INV-ERR-1).
+# A deadlock PostgreSQL ended is a worded refusal on every route but the immediate apply
+# of a configuration (INV-ERR-1).
 app.add_exception_handler(DBAPIError, answer_deadlock)
 
 app.include_router(bulk_router)

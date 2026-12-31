@@ -3271,7 +3271,7 @@ routes are not request bodies and are not covered here.
 ends such a deadlock after its `deadlock_timeout` (one second by default) by refusing one of
 them; this section says what that one answers.
 
-**Surfaces.** Every route.
+**Surfaces.** Every route but the immediate apply of a configuration.
 
 **Rules.**
 
@@ -3280,16 +3280,19 @@ them; this section says what that one answers.
   was stored. Send it again`; a call that carries `X-Internal-Token` answers 503 with the
   same detail, since execution gives up a dynamic device on any 4xx and tries again after a
   5xx (`dynamic-resources.md`). The transaction the request had open is undone. One handler
-  answers for every route, so where a rule of this document says that any other refusal of
-  the database propagates or answers 500, a deadlock is not meant. The log line names the
+  answers for every route but one, so where a rule of this document or of
+  `device-configuration.md` says that any other refusal of the database propagates or
+  answers 500, a deadlock is not meant. The log line names the
   exception's class only. An error that is no deadlock stays the 500 it was. A row of an
   import or of a rehearsal that is refused this way is a `reject` in the report instead
   (INV-BULK-28), and a lock wait that reached the limit of an admin write keeps the answer
-  of INV-TPL-33. An immediate apply of a configuration writes its outcome after execution
-  has answered: refused at that write, it may have changed the device, and only the record
-  of it is not stored. \
+  of INV-TPL-33. One route is left out: an immediate apply of a configuration writes its
+  outcome after execution has answered, so when that write is refused the device may have
+  the configuration. It answers the bare 500, which the page reads as "the configuration
+  may have been applied" (`device-configuration.md`), never this 409, which a page reads as
+  "nothing changed". \
   Enforced in: `services/inventory/app/services/db_refusal.py` (`answer_deadlock`, `DEADLOCK_DETAIL`, `DEADLOCK_DETECTED`); `services/inventory/app/main.py` (`app`) \
-  Pinned by: `services/inventory/tests/test_deadlock_answer.py` (`test_an_admin_write_the_database_refuses`, `test_a_write_with_no_mapping_of_its_own`, `test_a_call_of_another_service_keeps_a_status_it_tries_again`, `test_the_hold_read`, `test_the_log_line_names_the_class_only`); `services/inventory/tests/test_bulk_rehearsal_live_pg.py` (`test_a_rename_that_crosses_a_rehearsal`, `test_two_bulk_adds_that_cross_answer_in_words`); `services/inventory/tests/test_device_stored_with_its_group_live_pg.py` (`test_a_membership_that_cannot_be_written_leaves_no_device`)
+  Pinned by: `services/inventory/tests/test_deadlock_answer.py` (`test_an_admin_write_the_database_refuses`, `test_a_write_with_no_mapping_of_its_own`, `test_a_call_of_another_service_keeps_a_status_it_tries_again`, `test_the_hold_read`, `test_an_apply_the_device_took_is_not_answered_as_undone`, `test_the_log_line_names_the_class_only`); `services/inventory/tests/test_bulk_rehearsal_live_pg.py` (`test_a_rename_that_crosses_a_rehearsal`, `test_two_bulk_adds_that_cross_answer_in_words`); `services/inventory/tests/test_device_stored_with_its_group_live_pg.py` (`test_a_membership_that_cannot_be_written_leaves_no_device`)
 
 **Out of scope.** Which of the two requests PostgreSQL refuses.
 

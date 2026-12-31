@@ -21,7 +21,8 @@ driver, and port updates, the internal status write, and the scheduler's claim
 (INV-DEV-2, INV-DEV-4, INV-DYN-6, INV-PORT-3, INV-PORT-7, INV-TPL-3, INV-TPL-15,
 INV-HYP-2, INV-HYP-5, INV-DEV-8, INV-GRP-2, INV-GRP-18, INV-DRV-8, INV-DRV-10,
 INV-STATUS-5, CFG-VER-5, CFG-JOB-7, CFG-JOB-12, CFG-STATE-2). ``answer_deadlock``
-answers, for every route, the request PostgreSQL refused to end a deadlock (INV-ERR-1).
+answers, for every route but the immediate apply of a configuration, the request
+PostgreSQL refused to end a deadlock (INV-ERR-1).
 """
 
 import logging
@@ -52,8 +53,9 @@ async def answer_deadlock(request: Request, exc: DBAPIError) -> JSONResponse:
     deadlock is 409 `DEADLOCK_DETAIL`, and 503 with the same text for a call that carries
     `X-Internal-Token`, since execution gives up a dynamic device on any 4xx and tries
     again after a 5xx. PostgreSQL has already undone the transaction. Any other error is
-    raised again and stays the 500 it was."""
-    if sqlstate_of(exc) != DEADLOCK_DETECTED:
+    raised again and stays the 500 it was, and so is a deadlock of an immediate apply, whose
+    device may have the configuration already: "nothing was stored" would not be true."""
+    if sqlstate_of(exc) != DEADLOCK_DETECTED or request.url.path.endswith("/apply"):
         raise exc
     logger.warning(
         "request refused: PostgreSQL ended a deadlock (%s)",
