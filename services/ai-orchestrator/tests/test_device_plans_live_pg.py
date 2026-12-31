@@ -362,7 +362,7 @@ async def test_the_list_is_newest_first_and_pages(world):
 
 async def _from_table(world, rows: int = 2, start: str = "t", **parts):
     lines = "".join(f"{start}-{n:03},10.0.{n // 250}.{n % 250}\n" for n in range(rows))
-    parts = {"mapping": mapped(1, ip=2), **parts}
+    parts = {"header_line": "1", "mapping": mapped(1, ip=2), **parts}
     return await world.client.post("/admin/plans/table", **form(f"name,ip\n{lines}", **parts))
 
 
@@ -417,10 +417,9 @@ async def test_no_connection_is_held_while_a_table_is_read_mapped_and_checked(
     world.model.during = during
     world.inventory.on_rehearsal = check
     monkeypatch.setattr(device_plan_table_flow, "run_bulk_work", on_a_thread)
-    asks = {"mapping": None, "header_line": "1"} if asks_the_model else {}
-    resp = await _from_table(world, **asks)
+    resp = await _from_table(world, **({"mapping": None} if asks_the_model else {}))
     assert resp.status_code == 201
-    waits = {"read_table", "template", "shown_columns", "table_rows", "source_table", "check"}
+    waits = {"read_table", "template", "shown_columns", "table_rows", "check"}
     waits |= {"model"} if asks_the_model else set()
     assert held == {what: {0} for what in waits}
 

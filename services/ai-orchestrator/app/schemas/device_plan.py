@@ -92,7 +92,7 @@ class TableColumnsResponse(BaseModel):
     separator: SeparatorName
     header_line: int = Field(
         description="The line taken for the headers, 0 for none. A guess where the request names "
-        "none: the assistant is asked only when the person sends it."
+        "none: a plan is made only when the person sends it."
     )
     header_looks_like_device: bool = Field(
         description="A warning: that line reads like one of the devices, so the table may have "

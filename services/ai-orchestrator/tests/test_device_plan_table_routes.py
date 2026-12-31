@@ -60,11 +60,9 @@ async def world(monkeypatch):
 
 
 async def _draft(world, table=LEAVES, **parts):
-    """A draft as the page sends it: where the assistant maps the columns, the person has said
-    that line 1 holds the headers. `header_line=None` leaves that answer out."""
-    if parts.get("mapping") is None:
-        parts = {"header_line": "1", **parts}
-    return await world.client.post(URL, **form(table, **parts))
+    """A draft as the page sends it: the person has said that line 1 holds the headers.
+    `header_line=None` leaves that answer out."""
+    return await world.client.post(URL, **form(table, **{"header_line": "1", **parts}))
 
 
 async def _columns(world, table=LEAVES, **parts):
@@ -474,7 +472,7 @@ TITLED = "Inventory export,,,\nname,ip,password,rack\nleaf-01,10.0.0.1,S3cret,r1
 @pytest.mark.parametrize(
     ("table", "warned"),
     [
-        # Nothing speaks against the line HERD takes, and it is sent no more for that.
+        # Nothing speaks against the line HERD takes, and that changes nothing.
         (LEAVES, (False, [])),
         ("leaf-01,Rack 1,S3cret\nleaf-02,Rack 2,Tr0ub4dor\n", (False, [])),
         ("leaf-01,Rack 1,S3cret\n", None),
@@ -483,11 +481,11 @@ TITLED = "Inventory export,,,\nname,ip,password,rack\nleaf-01,10.0.0.1,S3cret,r1
         ("leaf-01,r1,S3cret\nleaf-02,r2,S3cret\n", (True, [])),
     ],
 )
-async def test_the_model_is_asked_about_no_table_whose_header_line_the_request_leaves_open(
-    world, table, warned
+async def test_no_plan_is_made_of_a_table_whose_header_line_the_request_leaves_open(
+    world, monkeypatch, table, warned
 ):
-    """Whatever the table looks like. No warning decides it, and no part of the request but
-    `header_line` or a mapping ends it."""
+    """Whatever the table looks like, whoever maps the columns, and whatever else is wrong with
+    the request or missing. No warning decides it."""
     if warned:
         shown = (await _columns(world, table)).json()
         assert (shown["header_looks_like_device"], shown["lines_like_headers"]) == warned
@@ -498,7 +496,16 @@ async def test_the_model_is_asked_about_no_table_whose_header_line_the_request_l
             cell or f"Column {n}" for n, cell in enumerate(first, start=1)
         ]
     read = len(world.inventory.requests)
-    for parts in ({}, {"held_back": ["1"]}, {"separator": "comma", "fill": {"note": "x"}}):
+    hand = mapped(1, ip=2)
+    for parts in (
+        *({}, {"held_back": ["1"]}, {"separator": "comma", "fill": {"note": "x"}}),
+        *({"mapping": hand}, {"mapping": hand, "held_back": ["3"], "separator": "comma"}),
+        *({"mapping": "{"}, {"mapping": hand, "fill": "["}),
+        {"no": "provider"},
+    ):
+        if parts.pop("no", None):
+            monkeypatch.setattr(config_module.settings, "ai_api_key", "")
+            monkeypatch.setattr(config_module.settings, "ai_base_url", "")
         for line in (None, ""):
             resp = await _draft(world, table, header_line=line, **parts)
             assert _refusal(resp) == (422, "header_line_needed")
@@ -510,51 +517,75 @@ async def test_the_model_is_asked_about_no_table_whose_header_line_the_request_l
         assert await usage_repo.get_today_total(db, ADMIN) == 0
 
 
+async def _everything_kept_and_told(world, plan):
+    """The rows of a plan, and as one text all else that is stored of it or answered."""
+    [stored] = await _stored()
+    kept = {column.key: getattr(stored, column.key) for column in DevicePlan.__table__.columns}
+    listed = (await world.client.get("/admin/plans", headers=headers())).text
+    read = (await world.get(plan)).json()
+    assert read == plan
+    rows = [*kept.pop("rows"), *plan["rows"]]
+    return rows, repr(kept) + listed + repr({**plan, "rows": None})
+
+
+@pytest.mark.parametrize("by_hand", [False, True])
 @pytest.mark.parametrize("header_line", [None, *range(7)])
-async def test_the_request_to_the_model_holds_the_cells_of_the_line_the_person_named_alone(
-    world, header_line
+async def test_a_header_sent_or_kept_is_a_cell_of_the_line_the_person_named(
+    world, header_line, by_hand
 ):
-    """A marker of its own in every cell of every line, and the three requests one question can
-    become (AI-PROV-21) searched whole. With no line named there is no request at all, nor with
-    one that no device stands under."""
+    """A marker of its own in every cell of every line. The three requests one question can
+    become (AI-PROV-21) are searched whole, and so is all that a plan stores and answers. With
+    no line named, or with one that no device stands under, there is no request and no plan."""
     lines = [[f"L{line}C{column}K" for column in range(1, 4)] for line in range(1, 6)]
     table = "\n".join(",".join(line) for line in lines)
     world.model.first = [_refused_forced_choice(), _reply(words="Sure.", stop_reason="end_turn")]
     world.model.answer = {**mapped(1, ip=2), "explanation": "x"}
+    parts = {"mapping": mapped(1, ip=2)} if by_hand else {}
     sent = None if header_line is None else str(header_line)
-    resp = await _draft(world, table, header_line=sent)
+    resp = await _draft(world, table, header_line=sent, **parts)
     if header_line not in range(5):
         code = "header_line_needed" if header_line is None else "no_rows"
-        assert _refusal(resp) == (422, code) and not world.model.calls
+        assert _refusal(resp) == (422, code)
+        assert not world.model.calls and not world.inventory.requests and not await _stored()
         return
-    assert resp.status_code == 201 and len(world.model.calls) == 3
-    named = set(lines[header_line - 1]) if header_line else set()
+    assert resp.status_code == 201 and len(world.model.calls) == (0 if by_hand else 3)
+    named = lines[header_line - 1] if header_line else []
     for call in world.model.calls:
-        assert set(re.findall(r"L\dC\dK", repr(call))) == named
+        assert set(re.findall(r"L\dC\dK", repr(call))) == {*named}
+    rows, rest = await _everything_kept_and_told(world, resp.json())
+    assert set(re.findall(r"L\dC\dK", rest)) == {*named}
+    # The third column has no use, and its cells are nowhere: a device's are values or nothing.
+    devices = lines[header_line:]
+    assert [(row["name"], row["values"]) for row in rows] == [
+        (name, {"ip": address}) for name, address, _ in devices
+    ] * 2
+    for row, (name, address, _) in zip(rows, devices * 2, strict=True):
+        assert set(re.findall(r"L\dC\dK", repr(row))) == {name, address}
 
 
-async def test_a_mapping_by_hand_needs_no_header_line_and_a_doubted_one_leaves_no_text(world):
-    """No model is asked, so HERD's own first line stands. The plan keeps the text of the
-    columns without a use only where nothing speaks against that line, or the person named
-    it."""
-    hand = mapped(1, ip=2)
-    honest = await _plan(world, mapping=hand)
-    assert honest["source_table"]["header_line"] == 1
-    assert honest["source_table"]["columns"][2] == {**_used(3, "Rack"), "use": "not_used"}
-    alone = {**_used(3, None), "use": "held_back"}
-    for table, text_of_3 in (
-        ("leaf-01,10.0.0.1,S3cret\nleaf-02,10.0.0.2,x\n", "S3cret"),
-        ("leaf-01,r1,S3cret\nleaf-02,r2,password\n", "S3cret"),
-        ("Lab,,May\nname,PW,rack\nleaf-01,x,r1\n", "May"),
-    ):
-        plan = await _plan(world, table, mapping=hand)
-        assert plan["source_table"]["columns"][2] == alone
-        assert [c["use"] for c in plan["source_table"]["columns"][:2]] == ["used", "used"]
-        assert text_of_3 not in json.dumps(plan)
-        for line, kept in (("1", text_of_3), ("0", "Column 3")):
-            plan = await _plan(world, table, mapping=hand, header_line=line)
-            assert plan["source_table"]["columns"][2] == {**_used(3, kept), "use": "not_used"}
-    assert not world.model.calls
+@pytest.mark.parametrize("by_hand", [False, True])
+@pytest.mark.parametrize(
+    ("table", "texts"),
+    [
+        ("leaf-01,10.0.0.1,zone-9\nleaf-02,10.0.0.2,x\n", ["leaf-01", "10.0.0.1", "zone-9"]),
+        ("leaf-01,r1,zone-9\nleaf-02,r2,password\n", ["leaf-01", "r1", "zone-9"]),
+        ("Lab,,May\nname,PW,rack\nleaf-01,x,r1\n", ["Lab", "Column 2", "May"]),
+    ],
+)
+async def test_what_speaks_against_the_named_line_decides_nothing_of_the_plan(
+    world, table, texts, by_hand
+):
+    world.model.answer = {**mapped(1, ip=2), "explanation": "x"}
+    parts = {"mapping": mapped(1, ip=2)} if by_hand else {}
+    shown = (await _columns(world, table, header_line="1")).json()
+    assert shown["header_looks_like_device"] or shown["lines_like_headers"]
+    for line, kept in (("1", texts), ("0", ["Column 1", "Column 2", "Column 3"])):
+        plan = await _plan(world, table, header_line=line, **parts)
+        assert plan["source_table"]["columns"] == [
+            _used(1, kept[0], is_name=True),
+            _used(2, kept[1], ["ip"]),
+            {**_used(3, kept[2]), "use": "not_used"},
+        ]
 
 
 async def test_the_real_header_line_under_a_title_holds_the_passwords_back(world):

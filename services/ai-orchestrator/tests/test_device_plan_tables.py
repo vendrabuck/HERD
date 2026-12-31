@@ -816,7 +816,7 @@ def test_the_persons_mapping_is_refused_with_the_column_and_the_field(name_colum
 
 def test_the_person_may_use_a_column_its_header_held_back():
     mapping = columns.requested_mapping(_choices(3, [(3, "note")]), TABLE.columns, {2}, FIELDS, {})
-    kept = cells.source_table(TABLE, SHOWN, mapping, FIELDS, {}, "person")
+    kept = cells.source_table(TABLE, SHOWN, mapping, {}, "person")
     assert kept["columns"][2] == {
         "number": 3,
         "use": "used",
@@ -826,7 +826,7 @@ def test_the_person_may_use_a_column_its_header_held_back():
         "trimmed": 0,
     }
     alone = columns.requested_mapping(_choices(3, []), TABLE.columns, {2}, FIELDS, {})
-    named = cells.source_table(TABLE, SHOWN, alone, FIELDS, {}, "person")["columns"][2]
+    named = cells.source_table(TABLE, SHOWN, alone, {}, "person")["columns"][2]
     assert (named["use"], named["is_name"], named["fields"]) == ("used", True, [])
     # Of a column held back the plan keeps its number alone.
     assert kept["columns"][1] == {"number": 2, "use": "held_back"}
@@ -940,7 +940,7 @@ def test_the_fingerprint_covers_where_a_plan_came_from():
         rows=cells.table_rows(table, mapping, FIELDS, {}),
         masked_lines=[],
         from_plan_id=None,
-        source_table=cells.source_table(table, shown, mapping, FIELDS, {}, "person"),
+        source_table=cells.source_table(table, shown, mapping, {}, "person"),
     )
     [row], kept = content.rows, content.source_table
     others = [{**kept, key: "other"} for key in kept] + [None, {}]

@@ -1,9 +1,9 @@
 """Which column of a table is which field (ADR 0020, ADM-2, ADM-4, issue #2608).
 
-The model is asked that one question and nothing else, and only about a table whose header
-line the person named (`header_line_needed`). Of the columns that are not held back it gets the
-headers, and of their cells only the shapes (`shown_columns`): no text of a line of data is in
-the question, so none has to be found and taken out. Its answer has no place for a value:
+The model is asked that one question and nothing else. Of the columns that are not held back it
+gets the headers, which are the cells of the line the person named, and of their cells only the
+shapes (`shown_columns`): no text of a line of data is in the question, so none has to be found
+and taken out. Its answer has no place for a value:
 `read_mapping` takes numbers of columns and keys of fields it was offered, or nothing.
 A mapping the person made is held to the same judgment (`requested_mapping`). The values are
 copied from the table in `device_plan_cells.py`.
@@ -316,17 +316,6 @@ def no_name_column() -> PlanRefused:
         422,
         "no_name_column",
         "No column was recognized as the device's name, so no plan was made. Choose it.",
-    )
-
-
-def header_line_needed() -> PlanRefused:
-    return PlanRefused(
-        422,
-        "header_line_needed",
-        "The assistant gets the headers of a table only from a line you name, and this request "
-        "names none, so it was not asked and no plan was made. Look at the columns HERD reads "
-        "in this table and name the line that holds the headers (`header_line`, 0 when there "
-        "is none), or choose the columns yourself.",
     )
 
 

@@ -153,8 +153,8 @@ export interface DevicePlanTableColumn {
 
 export interface DevicePlanTableColumns {
   separator: DevicePlanSeparator;
-  // The line taken for the headers. A guess until the person names one: a draft that asks the
-  // assistant has to send the person's answer, and never this number unasked.
+  // The line taken for the headers. A guess until the person names one: every draft has to send
+  // the person's answer, and never this number unasked.
   header_line: number;
   // Two warnings to show beside the question. Neither holds anything back.
   header_looks_like_device: boolean;

@@ -66,9 +66,6 @@ class Table:
     separator: SeparatorName
     # 0 when the table has no header.
     header_line: int
-    # The person said which line holds the headers, or that none does. Otherwise the line is
-    # a guess, and the model is asked nothing (`draft_from_table`).
-    is_header_named: bool
     # A warning for the person: the line reads like one of the devices.
     header_looks_like_device: bool
     # How many cells a line should have (`_count`): `columns` can be fewer.
@@ -81,8 +78,9 @@ class Table:
 
 
 def read_table(raw: bytes, separator: SeparatorName | None, header_line: int | None) -> Table:
-    """The table in `raw`. An absent `separator` is found (`_find_separator`), an absent
-    `header_line` is the first line that is not empty, and 0 says that there is none."""
+    """The table in `raw`. An absent `separator` is found (`_find_separator`), and 0 says that
+    no line holds the headers. An absent `header_line` is the first line that is not empty: a
+    guess to show the person, on which no plan is made."""
     text = _text_of(raw)
     first = header_line or 1
     if separator is None:
@@ -123,7 +121,6 @@ def read_table(raw: bytes, separator: SeparatorName | None, header_line: int | N
     return Table(
         separator=separator,
         header_line=header.line if header else 0,
-        is_header_named=header_line is not None,
         header_looks_like_device=header is not None
         and (looks_like_data(header.cells) or _stands_again(header, rows)),
         cells_in_a_line=count,
@@ -131,6 +128,16 @@ def read_table(raw: bytes, separator: SeparatorName | None, header_line: int | N
         lines_above=len(filled) - len(body) - (1 if header else 0),
         columns=_columns(header, body, width),
         rows=rows,
+    )
+
+
+def header_line_needed() -> PlanRefused:
+    return PlanRefused(
+        422,
+        "header_line_needed",
+        "This request does not say which line of the table holds the headers, so no plan was "
+        "made. Look at the columns HERD reads in this table and name that line (`header_line`, "
+        "0 when there is none).",
     )
 
 

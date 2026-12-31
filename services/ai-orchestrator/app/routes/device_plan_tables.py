@@ -1,9 +1,9 @@
 """A plan of devices from a table: the two routes (ADR 0020, issue #2608).
 
 Both take the table as a file part, read it, and store none of it; `POST /table/columns`
-answers its columns and asks nobody, `POST /table` makes the plan. The model, the provider,
-and the caller's daily tokens are needed only when the request brings no `mapping`, and then
-it has to name the `header_line`.
+answers its columns and asks nobody, `POST /table` makes the plan of a table whose header line
+the request names. The model, the provider, and the caller's daily tokens are needed only when
+it brings no `mapping`.
 """
 
 import uuid
@@ -36,7 +36,7 @@ from app.services.ai_client import AIClient, get_ai_client
 from app.services.device_plan import PlanRefused
 from app.services.device_plan_columns import SHOWN_MAX_LENGTH, MappingAnswer, mapping_not_usable
 from app.services.device_plan_flow import Person
-from app.services.device_plan_table import TABLE_MAX_BYTES, SeparatorName
+from app.services.device_plan_table import TABLE_MAX_BYTES, SeparatorName, header_line_needed
 from app.services.refusal_text import bounded
 
 # The parts of the two forms, as the routes below declare them (a test holds them equal).
@@ -83,18 +83,28 @@ _MAPPING = TypeAdapter(MappingAnswer)
 _FILL = TypeAdapter(FillRequest)
 
 
+HeaderLine = Annotated[
+    int | None,
+    Form(
+        ge=0,
+        description="The line that holds the headers, as the person says; 0 says that none does. "
+        "A draft has to name it. Without it `table/columns` shows the first line that is not "
+        "empty as HERD's guess.",
+    ),
+]
+
+
+async def the_named_line(header_line: HeaderLine = None) -> int:
+    """THE rule of the header line: no plan is made of a table on HERD's own guess of it,
+    whoever maps the columns. Only who asks and `the_form` are judged before it."""
+    if header_line is None:
+        raise refusal_of(header_line_needed())
+    return header_line
+
+
 async def the_table(
     file: Annotated[UploadFile, File(description="The table, as CSV in UTF-8.")],
     separator: Annotated[SeparatorName | None, Form(description="Absent: found by HERD.")] = None,
-    header_line: Annotated[
-        int | None,
-        Form(
-            ge=0,
-            description="Only when the person says which line holds the headers; 0 says that "
-            "none does. Absent: HERD takes the first line that is not empty, and the assistant "
-            "is not asked: a draft then needs a `mapping`.",
-        ),
-    ] = None,
 ) -> flow.GivenTable:
     """The table of the form. One byte past the limit is read, so a longer file is refused
     exactly at it, whatever the request body limit is."""
@@ -103,7 +113,7 @@ async def the_table(
         raise HTTPException(
             status.HTTP_413_CONTENT_TOO_LARGE, [body_too_large_error(TABLE_MAX_BYTES)]
         )
-    return flow.GivenTable(raw, separator, header_line)
+    return flow.GivenTable(raw, separator)
 
 
 def ai_client_maker() -> Callable[[], AIClient]:
@@ -127,6 +137,7 @@ def _read_json(part: str, shape: TypeAdapter, what: str) -> Any:
 @extends_body_limit(lambda: TABLE_MAX_BYTES)
 async def read_table_columns(
     template_id: Annotated[uuid.UUID, Form()],
+    header_line: HeaderLine = None,
     given: flow.GivenTable = Depends(the_table),
     person: Person = Depends(the_person),
 ) -> TableColumnsResponse:
@@ -135,7 +146,7 @@ async def read_table_columns(
     cell. Without a `header_line` it shows the line HERD would take, and says what speaks
     against it. Asks no model, stores nothing, and reads only the template."""
     try:
-        shown = await flow.read_columns(person, template_id, given)
+        shown = await flow.read_columns(person, template_id, given, header_line)
     except PlanRefused as exc:
         raise refusal_of(exc) from exc
     return columns_response(*shown)
@@ -164,15 +175,16 @@ async def draft_plan_from_table(
     fill: Annotated[
         str | None, Form(description="JSON: field key to one plain value for every row.")
     ] = None,
+    header_line: int = Depends(the_named_line),
     given: flow.GivenTable = Depends(the_table),
     person: Person = Depends(the_person),
     make_ai: Callable[[], AIClient] = Depends(ai_client_maker),
     db: AsyncSession = Depends(get_db),
 ) -> PlanResponse:
-    """Make a plan of up to 500 devices from a table. The request's own mapping, or the
-    assistant when the request names the `header_line`, says which column is which field;
-    every value is copied from the table. Checks the rows against the inventory without
-    storing anything there. Creates no device."""
+    """Make a plan of up to 500 devices from a table whose `header_line` the request names. The
+    assistant, or the request's own mapping, says which column is which field; every value is
+    copied from the table. Checks the rows against the inventory without storing anything
+    there. Creates no device."""
     if mapping is None:
         require_provider()
     try:
@@ -184,6 +196,7 @@ async def draft_plan_from_table(
             template_id=template_id,
             topology_type=topology_type,
             given=given,
+            header_line=header_line,
             marked=held_back,
             asked=asked,
             fill=_read_json(fill, _FILL, "values for every row") if fill is not None else {},

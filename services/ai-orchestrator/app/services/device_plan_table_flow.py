@@ -34,7 +34,6 @@ from app.services.device_plan_columns import (
     ShownColumn,
     build_mapping_tool,
     filled_values,
-    header_line_needed,
     lines_like_headers,
     mapping_message,
     mapping_unreadable,
@@ -64,18 +63,18 @@ class GivenTable:
 
     raw: bytes = field(repr=False)
     separator: SeparatorName | None = None
-    header_line: int | None = None
 
 
-async def _read(given: GivenTable) -> Table:
-    return await run_bulk_work(read_table, given.raw, given.separator, given.header_line)
+async def _read(given: GivenTable, header_line: int | None) -> Table:
+    return await run_bulk_work(read_table, given.raw, given.separator, header_line)
 
 
 async def read_columns(
-    person: Person, template_id: uuid.UUID, given: GivenTable
+    person: Person, template_id: uuid.UUID, given: GivenTable, header_line: int | None
 ) -> tuple[Table, list[ShownColumn], list[int]]:
-    """The table, its columns, and the lines that may hold the real headers."""
-    table = await _read(given)
+    """The table, its columns, and the lines that may hold the real headers. Only here may the
+    header line be absent, and HERD's guess of it be read."""
+    table = await _read(given, header_line)
     template = await template_to_draft_on(person, template_id)
     fields = usable_template_fields(template)
     columns = await run_bulk_work(shown_columns, table, fields)
@@ -90,6 +89,7 @@ async def draft_from_table(
     template_id: uuid.UUID,
     topology_type: str,
     given: GivenTable,
+    header_line: int,
     marked: Collection[int],
     asked: MappingAnswer | None,
     fill: Mapping[str, str],
@@ -97,15 +97,13 @@ async def draft_from_table(
     """A plan of the table's rows. `ai` is asked for the mapping when `asked` is None, and
     only then is the caller's quota checked and booked.
 
-    THE rule that keeps a device's cells from the model: it is asked only about a table whose
-    header line the person named, or said to be absent. The line HERD would take is never
-    sent as headers, however much it reads like them."""
+    `header_line` is the person's word, 0 for a table without headers, and there is no plan
+    without it: so a header, sent to the model or kept in the plan, is a cell of the line they
+    named and never of one HERD took for it."""
     if asked is None:
-        if given.header_line is None:
-            raise header_line_needed()
         await usage_repo.enforce_quota(db, person.id)
     await end_read_transaction(db)
-    table = await _read(given)
+    table = await _read(given, header_line)
     if all(row.is_long for row in table.rows):
         raise PlanRefused(
             422,
@@ -126,7 +124,7 @@ async def draft_from_table(
         explanation, mapped_by = "", "person"
     await end_read_transaction(db)
     rows = await run_bulk_work(table_rows, table, mapping, fields, filled)
-    kept = await run_bulk_work(source_table, table, columns, mapping, fields, filled, mapped_by)
+    kept = source_table(table, columns, mapping, filled, mapped_by)
     basis = Basis(template_id, template, fields, topology_type, source_table=kept)
     return await rehearse_and_store(db, person, basis, rows, explanation, [])
 

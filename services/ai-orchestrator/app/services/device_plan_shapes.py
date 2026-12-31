@@ -92,7 +92,7 @@ def shapes_of(cells: Iterable[str]) -> dict[CellShape, int]:
 def looks_like_data(cells: Sequence[str]) -> bool:
     """Whether a line reads like one of devices rather than of headers: a cell is an address or
     has one among its words, or more than half of the cells that are not empty are data. A
-    warning for the person: nothing the model gets depends on it."""
+    warning for the person that decides nothing."""
     filled = [cell for cell in cells if cell.strip()]
     return any(shape_of(word) in _ADDRESSES for cell in filled for word in cell.split()) or (
         2 * sum(shape_of(cell) in _OF_DATA for cell in filled) > len(filled)
