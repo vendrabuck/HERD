@@ -556,7 +556,8 @@ def _parse_csv(
     return rows
 
 
-def _parse_json(raw: str) -> list[dict[str, Any]]:
+def _load_json(raw: str) -> Any:
+    """An uploaded JSON document, with the 422 of each kind that cannot be read."""
     try:
         doc = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -566,6 +567,11 @@ def _parse_json(raw: str) -> list[dict[str, Any]]:
         raise HTTPException(status_code=422, detail=IMPORT_JSON_UNREADABLE_DETAIL) from None
     if holds_lone_surrogate(doc):
         raise HTTPException(status_code=422, detail=IMPORT_NOT_TEXT_DETAIL)
+    return doc
+
+
+def _parse_json(raw: str) -> list[dict[str, Any]]:
+    doc = _load_json(raw)
     if isinstance(doc, dict) and "items" in doc:
         items = doc["items"]
     elif isinstance(doc, list):
@@ -580,11 +586,9 @@ def _parse_json(raw: str) -> list[dict[str, Any]]:
     return items
 
 
-def parse_import(
-    raw: bytes, fmt: str, columns: list[str], text_columns: set[str] | None = None
-) -> list[dict[str, Any]]:
+def _import_text(raw: bytes) -> str:
     try:
-        text = raw.decode("utf-8-sig")
+        return raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         # A file saved in a legacy encoding (Latin-1, Windows-1252) is a client
         # input error, not a server fault (issue #1022).
@@ -592,6 +596,12 @@ def parse_import(
             status_code=422,
             detail="Import file must be UTF-8 encoded; re-save it as UTF-8 and retry",
         ) from exc
+
+
+def parse_import(
+    raw: bytes, fmt: str, columns: list[str], text_columns: set[str] | None = None
+) -> list[dict[str, Any]]:
+    text = _import_text(raw)
     if fmt == "csv":
         # text_columns applies only to CSV: a JSON import was never run
         # through csv_safe_cell on export, so it carries no quote to strip.
@@ -734,11 +744,15 @@ def _validation_reason(exc: ValidationError) -> str:
 # Import: devices ------------------------------------------------------------
 
 
+def _decode_device_cells(rows: list[Any]) -> None:
+    _decode_json_cells(rows, "field_data", {})
+
+
 def _read_device_import(raw: bytes, fmt: str) -> list[Any]:
     """The device file parsed and its `field_data` cells decoded: the import's CPU
     work, run on a bulk worker thread (issue #1417)."""
     rows = parse_import(raw, fmt, DEVICE_CSV_COLUMNS, DEVICE_CSV_TEXT_COLUMNS)
-    _decode_json_cells(rows, "field_data", {})
+    _decode_device_cells(rows)
     return rows
 
 
@@ -911,11 +925,15 @@ async def _import_device_rows(
 # Import: templates ----------------------------------------------------------
 
 
+def _decode_template_cells(rows: list[Any]) -> None:
+    _decode_json_cells(rows, "sections", [])
+
+
 def _read_template_import(raw: bytes, fmt: str) -> list[Any]:
     """The template file parsed and its `sections` cells decoded: the import's CPU
     work, run on a bulk worker thread (issue #1417)."""
     rows = parse_import(raw, fmt, TEMPLATE_CSV_COLUMNS, TEMPLATE_CSV_TEXT_COLUMNS)
-    _decode_json_cells(rows, "sections", [])
+    _decode_template_cells(rows)
     return rows
 
 
