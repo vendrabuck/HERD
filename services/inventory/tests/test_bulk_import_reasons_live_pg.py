@@ -32,6 +32,9 @@ routes, with the request session on Postgres:
   values, and the import's row is refused with the fixed reason; beside an update of the
   stored row itself, it is refused and the update alone is stored; and the judgment calls
   taken exactly the names the unique index refuses;
+- of two creates of one template at the same moment by two admins, the stored row names the
+  one whose create was answered 201, and no create, update, or import beside it changes
+  that (INV-TPL-30);
 - a generated dynamic-instance name is stored whole by the real column whatever the
   template name's length (INV-DYN-2);
 - a `field_data` at the depth bound is stored by the real `json` column through the
@@ -69,6 +72,7 @@ import io
 import json
 import logging
 import uuid
+from contextvars import ContextVar
 from unittest.mock import AsyncMock
 
 import httpx
@@ -99,6 +103,10 @@ PG_DSN = _PG.dsn
 # the live database keeps them under "inventory".
 _CONNECT_ARGS = {"server_settings": {"search_path": "inventory"}}
 ADMIN = {"sub": "00000000-0000-0000-0000-00000000a002", "role": "admin", "username": "pg"}
+RIVAL = {**ADMIN, "sub": "00000000-0000-0000-0000-00000000a003", "username": "rival"}
+EDITOR = {**ADMIN, "sub": "00000000-0000-0000-0000-00000000a004", "username": "editor"}
+# Who asks. A race sets it in the task that sends one of its requests.
+CALLER: ContextVar[dict] = ContextVar("caller", default=ADMIN)
 
 pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
 
@@ -145,7 +153,10 @@ def sentinel(tag) -> str:
 # (model, the columns compared) for every named table this suite writes.
 _SNAPSHOT = (
     (Device, ("name", "field_data", "poll_interval_seconds", "updated_at")),
-    (DeviceTemplate, ("name", "sections", "description", "part_number", "updated_at")),
+    (
+        DeviceTemplate,
+        ("name", "sections", "description", "part_number", "created_by", "updated_at"),
+    ),
     (Port, ("name", "field_data", "updated_at")),
     (DeviceGroup, ("name", "description", "updated_at")),
     (Hypervisor, ("name", "endpoint", "hypervisor_type", "updated_at")),
@@ -277,11 +288,17 @@ async def client(session_factory):
             yield session
 
     app.dependency_overrides[get_db] = pg_db
-    app.dependency_overrides[get_current_user_payload] = lambda: ADMIN
+    app.dependency_overrides[get_current_user_payload] = lambda: CALLER.get()
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
         yield ac
     app.dependency_overrides.clear()
+
+
+async def _by(caller: dict, request):
+    """Await the request as that caller, in the task that awaits this."""
+    CALLER.set(caller)
+    return await request
 
 
 async def _send(client, method: str, path: str, body: dict) -> httpx.Response:
@@ -1058,7 +1075,7 @@ async def test_of_two_requests_for_one_name_exactly_one_gets_it(
 
         report, (rival_won, rival_reason) = await asyncio.gather(
             _import(client, named.resource, [item], dry_run=False, create_only=True),
-            race.rival(send_rival),
+            _by(RIVAL, race.rival(send_rival)),
         )
 
         if race.start == "at the judgment":
@@ -1071,6 +1088,48 @@ async def test_of_two_requests_for_one_name_exactly_one_gets_it(
         assert report.json()["updated"] == 0
         row = await named.stored(session_factory, name)
         assert named.mark_of(row) == ("rival" if rival_won else "import")
+        # The row names whose create won; a rename into the name created no row.
+        created_it = RIVAL if rival_won and rival != "rename" else ADMIN
+        assert row["created_by"] == uuid.UUID(created_it["sub"])
+
+
+async def test_beside_every_other_write_a_template_names_whose_create_won(
+    client, session_factory, lab, tag
+):
+    """INV-TPL-30: two creates of one name at one moment, by two admins, and then the
+    loser's create again beside an update and an updating import, each by another one."""
+    named = _Named("templates", lab)
+    callers = {caller["username"]: caller for caller in (ADMIN, RIVAL)}
+    for n in range(RACE_ROUNDS):
+        name = f"creator-{n}-{tag}"
+
+        def create(caller):
+            body = named.body(name, caller["username"])
+            return _by(caller, client.post("/templates", json=body))
+
+        answers = await asyncio.gather(*(create(caller) for caller in callers.values()))
+        made = {who: a for who, a in zip(callers, answers, strict=True) if a.status_code == 201}
+        assert sorted(a.status_code for a in answers) == [201, 409]
+        [(who, answer)] = made.items()
+        winner = callers.pop(who)
+        [loser] = callers.values()
+        # The next round starts with the other one, so neither is always first.
+        callers = {loser["username"]: loser, who: winner}
+        row = await named.stored(session_factory, name)
+        assert answer.json()["created_by"] == str(row["created_by"]) == winner["sub"]
+        assert named.mark_of(row) == who and row["modified_by"] is None
+
+        path = f"/templates/{answer.json()['id']}"
+        again, updated, imported = await asyncio.gather(
+            create(loser),
+            _by(EDITOR, client.put(path, json=named.marked("edited"))),
+            _by(loser, _import(client, "templates", [named.item(name, "file")], dry_run=False)),
+        )
+        assert (again.status_code, updated.status_code) == (409, 200), updated.text
+        assert _outcomes(imported) == [(name, "update", None)]
+        row = await named.stored(session_factory, name)
+        assert row["created_by"] == uuid.UUID(winner["sub"])
+        assert row["modified_by"] in (uuid.UUID(EDITOR["sub"]), uuid.UUID(loser["sub"]))
 
 
 async def test_beside_an_update_of_the_stored_row_only_the_update_is_stored(
@@ -1085,13 +1144,14 @@ async def test_beside_an_update_of_the_stored_row_only_the_update_is_stored(
     for n in range(RACE_ROUNDS):
         requests = [
             _import(client, named.resource, [named.item(name, "file")], False, create_only=True),
-            client.put(path, json=named.marked(f"update {n}")),
+            _by(EDITOR, client.put(path, json=named.marked(f"update {n}"))),
         ]
         report, updated = await asyncio.gather(*requests)
         assert updated.status_code == 200, updated.text
         assert _outcomes(report) == [(name, "reject", named.taken(name))]
         after = await named.stored(session_factory, name)
         assert named.mark_of(after) == f"update {n}"
+        assert after["modified_by"] == uuid.UUID(EDITOR["sub"])
         moved = {c for c in after if after[c] != before[c]}
         assert moved <= {column, "updated_at", "modified_by", "modified_by_name"}
 
