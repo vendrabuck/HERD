@@ -88,7 +88,8 @@ async def test_the_tick_settles_what_a_cut_off_pass_left_of_an_ended_reservation
         released = await _until(lambda: _allocation(rid), "RELEASED|[]", timeout=20)
         assert released == "RELEASED|[]"
 
-        _sql(
+        # Read by the statement that writes it: a tick may come right after.
+        left = _sql(
             "INSERT INTO execution.vlan_assignments (id, reservation_id, fabric_id, vlan_id, "
             "switch_device_ids, defined_switch_ids, created_switch_ids, status) VALUES "
             f"('{uuid.uuid4()}', '{live}', '{uuid.uuid4()}', 4000, '[]', '[]', '[]', 'ACTIVE'); "
@@ -97,9 +98,9 @@ async def test_the_tick_settles_what_a_cut_off_pass_left_of_an_ended_reservation
             f"('{join}', '{rid}', '{switch_id}', '2', '{NIL}', 'FAILED', 'ACTIVE', 1, 'boom'); "
             "UPDATE execution.vlan_assignments SET status = 'ACTIVE', released_at = NULL, "
             f"defined_switch_ids = '[\"{switch_id}\"]', created_switch_ids = '[\"{switch_id}\"]' "
-            f"WHERE reservation_id = '{rid}'"
+            f"WHERE reservation_id = '{rid}' RETURNING status, defined_switch_ids"
         )
-        assert _allocation(rid) == f'ACTIVE|["{switch_id}"]'
+        assert f'ACTIVE|["{switch_id}"]' in left.splitlines()
 
         settled = await _until(lambda: _allocation(rid), "RELEASED|[]", timeout=150)
 
