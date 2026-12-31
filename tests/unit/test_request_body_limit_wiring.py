@@ -213,6 +213,7 @@ UPLOAD_ROUTES = {
     ("cabling", "POST", "/topologies/import"): IMPORT_UPLOAD_BYTES,
     ("inventory", "POST", "/devices/import"): IMPORT_UPLOAD_BYTES,
     ("inventory", "POST", "/templates/import"): IMPORT_UPLOAD_BYTES,
+    ("inventory", "POST", "/import/rehearsal"): IMPORT_UPLOAD_BYTES,
     ("inventory", "POST", "/drivers"): PROBE_DRIVER_BYTES,
     ("inventory", "PUT", "/drivers/{driver_id}/file"): PROBE_DRIVER_BYTES,
     ("execution", "POST", "/internal/validate-package"): 4 * ((PROBE_PACKAGE_BYTES + 2) // 3),

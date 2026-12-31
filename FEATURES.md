@@ -148,6 +148,8 @@ one per area; all ten areas are written.
   which belong to one booking (issue #1068). A device or template import through the API can be
   told to create only (`create_only=true`): a row whose name a stored device or template
   has is then rejected, and what is stored keeps every value (issues #2591, #2609).
+  Templates and the devices that use them can be rehearsed together through the API before
+  either is stored (issue #2610).
   Reservations, ACL grants, and users are out of scope.
 
 ## Topology

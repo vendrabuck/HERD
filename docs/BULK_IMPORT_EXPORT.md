@@ -30,7 +30,9 @@ came from, or none: see [Which topology a row updates](#which-topology-a-row-upd
 
 Import order matters: import templates before devices (so a device's
 `template_name` resolves), and import devices before topologies (so a topology's
-canvas device names resolve).
+canvas device names resolve). A dry run of a device file knows only the templates that are
+stored. To see how devices fare on templates you have not imported yet, use
+[Rehearsing templates and devices together](#rehearsing-templates-and-devices-together).
 
 ## Endpoints
 
@@ -43,6 +45,7 @@ cabling service. There is no cross-schema bulk path.
 | `POST /api/inventory/devices/import?format=csv\|json&dry_run=true\|false&create_only=true\|false` | devices | admin |
 | `GET /api/inventory/templates/export?format=csv\|json` | templates | admin |
 | `POST /api/inventory/templates/import?format=csv\|json&dry_run=true\|false&create_only=true\|false` | templates | admin |
+| `POST /api/inventory/import/rehearsal` | templates and devices together, never written | admin |
 | `GET /api/cabling/topologies/export?format=csv\|json` | topologies | any authenticated user |
 | `POST /api/cabling/topologies/import?format=csv\|json&dry_run=true\|false` | topologies | any authenticated user (create); creator or admin, per row (update) |
 
@@ -287,6 +290,57 @@ a create-only template import rejects a template because the name is stored, a d
 file imported after it creates its devices on the stored template, which can have other
 fields than the one in your file. Read the report of the template import first, and leave
 out the devices whose template it rejected.
+
+### Rehearsing templates and devices together
+
+`POST /api/inventory/import/rehearsal` tells you, before anything is written, what a
+create-only import of some templates and then one of the devices on them would report. It
+takes one JSON document in the form field `file`. The items of its two lists are the ones a
+JSON import of templates and one of devices take, and both lists must be there, empty or
+not:
+
+```json
+{
+  "templates": [
+    { "name": "Arista 7050", "driver_name": "EOS SSH", "vendor": "Arista", "model": "7050",
+      "sections": [{ "name": "Management", "fields": [
+        { "key": "ip", "label": "IP address", "type": "string", "required": true } ] }] }
+  ],
+  "devices": [
+    { "name": "switch-01", "template_name": "Arista 7050", "topology_type": "PHYSICAL",
+      "field_data": { "ip": "192.0.2.10" } },
+    { "name": "switch-02", "template_name": "Arista 7050", "topology_type": "PHYSICAL" }
+  ]
+}
+```
+
+```bash
+curl -sS -X POST "https://<your HERD host>/api/inventory/import/rehearsal" \
+  -H "Authorization: Bearer $TOKEN" -F "file=@plan.json"
+```
+
+The answer is `{"templates": <report>, "devices": <report>}`, two reports of the
+[shape above](#dry-run-and-the-per-row-report). Here the template and `switch-01` read
+`create`, and `switch-02` reads `reject` with `Required field missing: ip`.
+
+A device whose template was rejected in the same document is rejected too, with `its
+template 'Arista 7050' was refused in the same file`. That holds also when a stored
+template has the name, where the device import itself would create the device on the stored
+one (see [Creating only](#creating-only)). Every other row reads as it would in the two
+imports, as long as nothing changes in between, with one consequence of that rule: when a
+later device row has the name of a device that was rejected with its template, it can read
+`create`, while the device import would create the first of the two and reject the later
+one. So when a template was rejected, correct the document and rehearse it again before you
+import anything.
+
+The route never writes, and no parameter makes it: send the two lists to the two imports,
+the templates first, with `create_only=true`. It takes no CSV. While it runs, a request that
+wants one of its new names waits for it to end. A rename of a stored template that the
+document's devices use to one of its new template names can be refused with 409 `Another
+request held what this one needed; nothing was stored. Send it again`, or can make the
+device rows on that template read `reject` with `the database was unavailable or busy; run
+the import again`: send the one that was refused again. Do not run two at once on the same
+names: issue #2600 holds here as it does for two dry runs.
 
 ### Devices
 

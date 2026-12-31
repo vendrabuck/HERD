@@ -11,9 +11,10 @@ on its own connection, against three tables:
 
 - a fault: the membership's insert is refused with an SQLSTATE, canceled by a statement
   timeout, or loses its connection, and the commit itself is refused. The answer is a
-  failure (a 500, or a `reject` with its fixed reason), no device, membership, port, or
-  outbox row is stored, a dry run reports and leaves the same, and the same request made
-  again without the fault stores the device in its group. The opposite fault, a read-back
+  failure (a 500, the worded refusal of a deadlock, or a `reject` with its fixed
+  reason), no device, membership, port, or outbox row is stored, a dry run reports and
+  leaves the same, and the same request made again without the fault stores the device in
+  its group. The opposite fault, a read-back
   that fails once the commit is done, is answered as the success it is;
 - a second request: the group deleted, renamed, or deleted and made again before the
   membership's statement, while that statement waits, and between it and the commit; the
@@ -61,6 +62,10 @@ PG_DSN = _PG.dsn
 
 ADMIN = {"sub": "00000000-0000-0000-0000-00000000a005", "role": "admin", "username": "pg"}
 UNAVAILABLE = "the database was unavailable or busy; run the import again"
+# The body of the answer to a request PostgreSQL refused to end a deadlock (INV-ERR-1).
+DEADLOCK = (
+    '{"detail":"Another request held what this one needed; nothing was stored. Send it again"}'
+)
 STATEMENT_TIMEOUT_MS = 400
 
 pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
@@ -305,9 +310,12 @@ async def impatient_client(schema, client):
     await engine.dispose()
 
 
-def _failure(creator: str, reason: str):
+def _failure(creator: str, fault: str, reason: str):
     if creator in IMPORTS:
         return "failed", ("reject", reason)
+    if fault == "deadlock victim":
+        # INV-ERR-1: 503 for the internal create, which execution then makes again.
+        return "failed", (409 if creator == "device create" else 503, DEADLOCK)
     return "failed", (500, "Internal Server Error")
 
 
@@ -323,9 +331,9 @@ async def test_a_membership_that_cannot_be_written_leaves_no_device(
 
     if creator in IMPORTS:
         rehearsed = await _create(impatient_client, lab, creator, dry_run=True)
-        assert rehearsed == _failure(creator, reason)
+        assert rehearsed == _failure(creator, fault, reason)
         await _assert_nothing_stored(sessions)
-    assert await _create(impatient_client, lab, creator) == _failure(creator, reason)
+    assert await _create(impatient_client, lab, creator) == _failure(creator, fault, reason)
     await _assert_nothing_stored(sessions)
 
     await _run(sessions, text("DROP FUNCTION staged() CASCADE"))
@@ -368,7 +376,7 @@ async def test_a_commit_that_is_refused_leaves_no_device(client, sessions, lab, 
     table = "device_group_devices DEFERRABLE INITIALLY DEFERRED"
     await _run(sessions, *_staged(_raises("40001"), table, when))
 
-    assert await _create(client, lab, creator) == _failure(creator, UNAVAILABLE)
+    assert await _create(client, lab, creator) == _failure(creator, "a refused commit", UNAVAILABLE)
     await _assert_nothing_stored(sessions)
 
 

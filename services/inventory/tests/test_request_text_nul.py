@@ -136,6 +136,7 @@ CLASSIFICATION = {
     "PUT /drivers/{driver_id}/file body file": _DRIVER_FILE,
     "POST /devices/import body file": _FILE,
     "POST /templates/import body file": _FILE,
+    "POST /import/rehearsal body file": _FILE,
     "GET /devices/export query format": _FORMAT,
     "POST /devices/import query format": _FORMAT,
     "GET /templates/export query format": _FORMAT,

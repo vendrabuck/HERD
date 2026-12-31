@@ -4254,7 +4254,7 @@ fixed set (OPS-VALID-7).
   | Route | Service | Extra bytes | Limit with the defaults |
   |---|---|---|---|
   | `POST /drivers`, `PUT /drivers/{driver_id}/file` | inventory | `DRIVER_MAX_SIZE_BYTES` (10485760) | 10747904 |
-  | `POST /devices/import`, `POST /templates/import` | inventory | `IMPORT_UPLOAD_BYTES`, 10485760 fixed in `app/routers/bulk.py`; `_read_capped` applies the same number to the file itself (INV-BULK-23) | 10747904 |
+  | `POST /devices/import`, `POST /templates/import`, `POST /import/rehearsal` | inventory | `IMPORT_UPLOAD_BYTES`, 10485760 fixed in `app/routers/bulk.py`; `_read_capped` applies the same number to the file itself (INV-BULK-23) | 10747904 |
   | `POST /topologies/import` | cabling | `IMPORT_UPLOAD_BYTES`, 10485760 fixed in `app/routes/bulk.py`; `_read_capped` applies the same number to the file itself (TOPO-BULK-20) | 10747904 |
   | `POST /generate` | ai-orchestrator | `UPLOAD_MAX_FILES` times `UPLOAD_MAX_FILE_BYTES` (5 times 5242880), the aggregate `_read_uploads` enforces | 26476544 |
   | `POST /admin/plans/table`, `POST /admin/plans/table/columns` | ai-orchestrator | `TABLE_MAX_BYTES`, 1048576 fixed in `app/services/device_plan_table.py`; `the_table` applies the same number to the file itself (AI-TABLE-3) | 1310720 |
