@@ -1,7 +1,7 @@
 """Static pin: a plan from a table reads yes and no by the words inventory's import reads.
 
 ai-orchestrator holds its own copy of the two sets of words (AI-TABLE-9), in
-services/ai-orchestrator/app/services/device_plan_cells.py; they must stay equal to those of
+services/ai-orchestrator/app/services/device_plan_shapes.py; they must stay equal to those of
 services/inventory/app/services/bulk_service.py, where the import reads its `exclusive`
 column by them.
 
@@ -18,7 +18,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INVENTORY = REPO_ROOT / "services/inventory/app/services/bulk_service.py"
-ORCHESTRATOR = REPO_ROOT / "services/ai-orchestrator/app/services/device_plan_cells.py"
+ORCHESTRATOR = REPO_ROOT / "services/ai-orchestrator/app/services/device_plan_shapes.py"
 
 
 def _words(path: Path, names: tuple[str, str]) -> list[set[str]]:

@@ -3,9 +3,9 @@
 `read_table` turns the bytes of a CSV file, or of pasted text, into columns known by their
 number and rows of cells, or raises PlanRefused. What it cannot know for certain it does not
 guess: a row with more cells than the header keeps none of them, since no cell is sure of
-its place, and nothing is left out without a count. Which columns the model hears of is in
-`device_plan_columns.py`, how a cell becomes a value in `device_plan_cells.py`. Nothing here
-logs or stores.
+its place, and nothing is left out without a count. Which columns the model hears of, and
+whether the line taken for the headers can be one, is in `device_plan_columns.py`, how a cell
+becomes a value in `device_plan_cells.py`. Nothing here logs or stores.
 """
 
 from __future__ import annotations
@@ -17,7 +17,8 @@ from typing import Literal
 
 from herd_common.csv_import import CsvRow, CsvRowUnreadable, CsvSpaceBeforeMark, read_csv_table
 
-from app.services.device_plan import PlanRefused, is_address
+from app.services.device_plan import PlanRefused
+from app.services.device_plan_shapes import looks_like_data
 
 TABLE_MAX_BYTES = 1024 * 1024
 MAX_TABLE_ROWS = 500
@@ -44,6 +45,10 @@ class TableRow:
 
     line: int
     cells: list[str]
+    # The cells of a long line, which belong to no column; none where they are more than a
+    # table may have columns. Only the judgment of the headers reads them: under a title such
+    # a line may hold the real ones.
+    unplaced: list[str]
     # How many cells the line has; for a long one, up to its last that is not empty.
     count: int
     # The line is judged by its whole count of cells, empty cells at the end counted: they
@@ -56,18 +61,14 @@ class TableRow:
     # have moved the others, as in a long line, but every value has a column.
     has_extra: bool
 
-    @property
-    def is_whole(self) -> bool:
-        """The line has the count of cells the header and most lines have, so each most likely
-        has its place."""
-        return not (self.is_short or self.is_long or self.has_extra)
-
 
 @dataclass(frozen=True)
 class Table:
     separator: SeparatorName
     # 0 when the table has no header.
     header_line: int
+    # The person said which line holds the headers, or that none does.
+    is_header_named: bool
     header_looks_like_device: bool
     # How many cells a line should have (`_count`): `columns` can be fewer.
     cells_in_a_line: int
@@ -76,19 +77,6 @@ class Table:
     lines_above: int
     columns: list[Column]
     rows: list[TableRow]
-
-    @property
-    def is_header_unclear(self) -> bool:
-        """Whether no name of a column can be relied on: there is no header, or the line
-        taken for it looks like a device, or it leaves cells without a name, as a title above
-        the headers does. The cells of a line whose count is off say nothing here."""
-        whole = [row for row in self.rows if row.is_whole]
-        return self.header_looks_like_device or any(
-            row.cells[column.number - 1]
-            for column in self.columns
-            if not column.is_named
-            for row in whole
-        )
 
 
 def read_table(raw: bytes, separator: SeparatorName | None, header_line: int | None) -> Table:
@@ -130,17 +118,18 @@ def read_table(raw: bytes, separator: SeparatorName | None, header_line: int | N
             f"The table has {width} columns, and HERD reads at most {MAX_TABLE_COLUMNS}. No plan "
             "was made. Remove the ones that are not needed.",
         )
+    rows = [_row(line, count, usual, width) for line in body]
     return Table(
         separator=separator,
         header_line=header.line if header else 0,
-        header_looks_like_device=any(is_address(cell.strip()) for cell in header.cells)
-        if header
-        else False,
+        is_header_named=header_line is not None,
+        header_looks_like_device=header is not None
+        and (looks_like_data(header.cells) or _stands_again(header, rows)),
         cells_in_a_line=count,
         empty_lines=len(lines) - len(filled),
         lines_above=len(filled) - len(body) - (1 if header else 0),
         columns=_columns(header, body, width),
-        rows=[_row(line, count, usual, width) for line in body],
+        rows=rows,
     )
 
 
@@ -262,14 +251,27 @@ def _columns(header: CsvRow | None, body: Sequence[CsvRow], width: int) -> list[
     return columns
 
 
+def _stands_again(header: CsvRow, rows: Sequence[TableRow]) -> bool:
+    """Whether a cell of the header line is, letter for letter, the value of a row in the same
+    column, as a rack or a password that two devices share is where the table has no header."""
+    names = [cell.strip() for cell in header.cells]
+    return any(
+        name and name == cell for row in rows for name, cell in zip(names, row.cells, strict=False)
+    )
+
+
 def _row(line: CsvRow, count: int, usual: int, width: int) -> TableRow:
     last, found = _last(line), len(line.cells)
     if last > count:
-        return TableRow(line.line, [], last, is_short=False, is_long=True, has_extra=False)
+        unplaced = line.cells[:last] if last <= MAX_TABLE_COLUMNS else []
+        return TableRow(
+            line.line, [], unplaced, last, is_short=False, is_long=True, has_extra=False
+        )
     cells = [cell.strip() for cell in line.cells[:width]] + [""] * (width - found)
     return TableRow(
         line.line,
         cells,
+        [],
         found,
         is_short=found < max(count, usual),
         is_long=False,

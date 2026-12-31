@@ -77,6 +77,13 @@ def _sent(template, table: str | bytes, **parts) -> dict:
     return {"files": {"file": ("devices.csv", raw, "text/csv")}, "data": data, "timeout": 120}
 
 
+async def _columns(client, template, table, **parts):
+    """The first route, which takes no topology type."""
+    sent = _sent(template, table, **parts)
+    del sent["data"]["topology_type"]
+    return await client.post(f"{TABLES}/columns", **sent)
+
+
 async def _planned(admin_client, template, table, **parts) -> dict:
     resp = await admin_client.post(TABLES, **_sent(template, table, **parts))
     assert resp.status_code == 201, resp.text
@@ -91,8 +98,9 @@ async def _confirm(admin_client, plan) -> dict:
 
 
 async def test_a_user_reads_no_table(user_client, template):
-    for path in (TABLES, f"{TABLES}/columns"):
-        resp = await user_client.post(path, **_sent(template, "name,ip\nx,1\n"))
+    table = "name,ip\nx,1\n"
+    drafted = await user_client.post(TABLES, **_sent(template, table))
+    for resp in (drafted, await _columns(user_client, template, table)):
         assert resp.status_code == 403, resp.text
 
 
@@ -121,10 +129,19 @@ async def test_five_hundred_rows_are_stored_as_the_table_wrote_them(admin_client
     ]
     table = "Name,IP Address,Port,Managed,Note,Login PW\r\n" + "\r\n".join(quoted) + "\r\n"
 
-    shown = await admin_client.post(f"{TABLES}/columns", **_sent(template, table))
+    shown = await _columns(admin_client, template, table)
     assert shown.status_code == 200, shown.text
-    assert (shown.json()["rows"], IN_THE_TABLE in shown.text) == (500, False)
+    assert (shown.json()["rows"], mark in shown.text) == (500, False)
+    assert IN_THE_TABLE not in shown.text
     assert [c["held_back"] for c in shown.json()["columns"]] == [None] * 5 + ["credential_name"]
+    assert [c["shapes"] for c in shown.json()["columns"]] == [
+        {"one word": 5},
+        {"IPv4 address": 5},
+        {"empty": 2, "whole number": 3},
+        {"yes or no": 5},
+        {"empty": 1, "several words": 4},
+        {},
+    ]
 
     plan = await _planned(admin_client, template, table)
     assert (plan["devices"], plan["refused"]) == (500, 0), plan["rows"][0]["refused"]
@@ -222,25 +239,23 @@ async def test_an_answer_outside_the_rules_makes_no_plan(admin_client, template,
     assert await _devices(admin_client, template) == []
 
 
-async def test_a_title_above_the_headers_shows_the_model_nothing_until_the_person_answers(
+async def test_a_title_above_the_headers_asks_no_model_until_the_person_names_the_line(
     admin_client, template
 ):
     name = f"int-table-{uuid.uuid4().hex[:8]}"
     table = f"Inventory export,,,\nname,ip,password,note\n{name},192.0.2.1,{IN_THE_TABLE},x\n"
-    shown = await admin_client.post(f"{TABLES}/columns", **_sent(template, table))
+    shown = await _columns(admin_client, template, table)
     assert [c["held_back"] for c in shown.json()["columns"]] == ["header_unclear"] * 4
     assert IN_THE_TABLE not in shown.text
     asked = await admin_client.post(TABLES, **_sent(template, table))
     assert (asked.status_code, asked.json()["detail"]["code"]) == (422, "headers_unclear")
-    # Released, a column is shown to the person first; nothing else of the table is.
-    opened = await admin_client.post(
-        f"{TABLES}/columns", **_sent(template, table, released=["1", "4"])
-    )
-    assert [c["sample"] for c in opened.json()["columns"]] == [
-        ["name", name],
-        [],
-        [],
-        ["note", "x"],
+    opened = await _columns(admin_client, template, table, header_line="2")
+    assert name not in opened.text
+    assert [(c["header"], c["held_back"], c["shapes"]) for c in opened.json()["columns"]] == [
+        ("name", None, {"one word": 1}),
+        ("ip", None, {"IPv4 address": 1}),
+        ("password", "password_field", {}),
+        ("note", None, {"one word": 1}),
     ]
     plan = await _planned(admin_client, template, table, header_line="2")
     assert [(row["name"], row["values"]) for row in plan["rows"]] == [
@@ -255,6 +270,7 @@ async def test_a_title_above_the_headers_shows_the_model_nothing_until_the_perso
 async def test_two_files_in_one_request_are_refused(admin_client, template):
     sent = _sent(template, "name,ip\nint-table-x,192.0.2.1\n")
     sent["files"] = [("file", sent["files"]["file"])] * 2
-    for path in (TABLES, f"{TABLES}/columns"):
-        resp = await admin_client.post(path, **sent)
+    drafted = await admin_client.post(TABLES, **sent)
+    del sent["data"]["topology_type"]
+    for resp in (drafted, await admin_client.post(f"{TABLES}/columns", **sent)):
         assert (resp.status_code, resp.json()["detail"]["code"]) == (422, "part_repeated")

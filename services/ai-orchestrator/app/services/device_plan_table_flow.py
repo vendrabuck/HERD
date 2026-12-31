@@ -24,7 +24,6 @@ from app.services.ai_client import AIClient
 from app.services.device_plan import (
     PlanField,
     PlanRefused,
-    accepted_rows,
     usable_template_fields,
 )
 from app.services.device_plan_cells import source_table, table_rows
@@ -59,13 +58,11 @@ ANSWER_CUT_TEXT = (
 
 @dataclass(frozen=True)
 class GivenTable:
-    """The table as it was sent, how the person says it is to be read, and which columns
-    with an unclear header they let the assistant see."""
+    """The table as it was sent, and how the person says it is to be read."""
 
     raw: bytes = field(repr=False)
     separator: SeparatorName | None = None
     header_line: int | None = None
-    released: tuple[int, ...] = ()
 
 
 async def _read(given: GivenTable) -> Table:
@@ -78,7 +75,7 @@ async def read_columns(
     table = await _read(given)
     template = await template_to_draft_on(person, template_id)
     fields = usable_template_fields(template)
-    return table, await run_bulk_work(shown_columns, table, fields, (), given.released)
+    return table, await run_bulk_work(shown_columns, table, fields)
 
 
 async def draft_from_table(
@@ -99,10 +96,16 @@ async def draft_from_table(
         await usage_repo.enforce_quota(db, person.id)
     await end_read_transaction(db)
     table = await _read(given)
+    if all(row.is_long for row in table.rows):
+        raise PlanRefused(
+            422,
+            "no_row_to_check",
+            "Every row has more cells than the header, so no plan was made. Correct the table.",
+        )
     template = await template_to_draft_on(person, template_id)
     fields = usable_template_fields(template)
     filled = filled_values(fill, fields)
-    columns = await run_bulk_work(shown_columns, table, fields, marked, given.released)
+    columns = await run_bulk_work(shown_columns, table, fields, marked)
     if asked is None:
         mapping, explanation = await _ask_for_the_mapping(
             db, ai, person, template["name"], fields, filled, columns, table.header_line
@@ -113,12 +116,6 @@ async def draft_from_table(
         explanation, mapped_by = "", "person"
     await end_read_transaction(db)
     rows = await run_bulk_work(table_rows, table, mapping, fields, filled)
-    if not accepted_rows(rows):
-        raise PlanRefused(
-            422,
-            "no_row_to_check",
-            "Every row has more cells than the header, so no plan was made. Correct the table.",
-        )
     kept = source_table(table, columns, mapping, filled, mapped_by)
     basis = Basis(template_id, template, fields, topology_type, source_table=kept)
     return await rehearse_and_store(db, person, basis, rows, explanation, [])

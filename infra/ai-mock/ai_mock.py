@@ -93,7 +93,8 @@ refuse, `herd-ai-mock:invent-value <name>` puts INVENTED_VALUE in its first offe
 field, `herd-ai-mock:drop <name>` leaves the row out, and `herd-ai-mock:slow <seconds>`
 waits before the answer, at most MAX_SLOW_SECONDS. The explanation counts the rows.
 
-Mapping columns. The builder reads the columns the message lists, one JSON object a line. A
+Mapping columns. The builder reads the columns the message lists, one JSON object a line, and
+of each only its number and its header: a table without headers gets no mapping. A
 header equal to an offered field's key or label, in any case, maps its column to that field,
 the first such column only; the first header `name`, `hostname`, or `device` is the name
 column, null when there is none. A table has no line for a directive, so a directive is the
@@ -466,7 +467,7 @@ def _directed(
 
 
 def _table_columns(conversation: Conversation) -> list[dict[str, Any]]:
-    """The columns the message lists: number, header, and sample of each."""
+    """The columns the message lists: number, header, and the shapes of the cells of each."""
     found = TABLE_COLUMNS.search(conversation.question)
     if found is None:
         raise Unscripted

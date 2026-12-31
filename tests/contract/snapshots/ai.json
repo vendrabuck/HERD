@@ -133,7 +133,6 @@
         "header_line": "anyOf",
         "held_back": "array",
         "mapping": "anyOf",
-        "released": "array",
         "separator": "anyOf",
         "template_id": "string",
         "topology_type": "string"
@@ -161,7 +160,6 @@
       "properties": {
         "file": "string",
         "header_line": "anyOf",
-        "released": "array",
         "separator": "anyOf",
         "template_id": "string"
       },
@@ -754,14 +752,14 @@
         "header": "string",
         "held_back": "anyOf",
         "number": "integer",
-        "sample": "array",
+        "shapes": "object",
         "trimmed": "integer"
       },
       "required": [
         "header",
         "held_back",
         "number",
-        "sample",
+        "shapes",
         "trimmed"
       ],
       "type": "object"

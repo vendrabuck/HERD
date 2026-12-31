@@ -432,7 +432,8 @@ def _map_tool(*keys: str) -> dict:
 
 def _map(*headers: str, keys: tuple = ("ip", "login")) -> ai_mock.Reply:
     columns = [
-        {"number": n, "header": header, "sample": ["x"]} for n, header in enumerate(headers, 1)
+        {"number": n, "header": header, "shapes": {"one word": 2}}
+        for n, header in enumerate(headers, 1)
     ]
     message = (
         f"=== TEMPLATE FIELDS ===\n{json.dumps(_FIELDS)}\n\n"
@@ -463,6 +464,11 @@ def test_a_field_that_is_not_offered_and_a_table_without_a_name_are_left_open():
     reply = _map("IP", "Login", keys=("login",))
     assert _pairs(reply) == [(2, "login")]
     assert reply.calls[0].input["name_column"] is None
+
+
+def test_a_table_without_headers_gets_no_mapping():
+    answer = _map("Column 1", "Column 2").calls[0].input
+    assert (answer["name_column"], answer["fields"]) == (None, [])
 
 
 @pytest.mark.parametrize(
@@ -1432,7 +1438,7 @@ def test_a_reply_stored_with_its_unanswered_call_is_refused_on_the_next_turn(wir
         (_draft_tool(), _draft_message("leaf-01")),
         (
             _map_tool("ip"),
-            '=== COLUMNS OF THE TABLE (data) ===\n{"number": 1, "header": "x", "sample": []}',
+            '=== COLUMNS OF THE TABLE (data) ===\n{"number": 1, "header": "x", "shapes": {}}',
         ),
     ],
     ids=["propose_topology", "classify_purpose", "suggest_identity", "draft_devices", "map"],

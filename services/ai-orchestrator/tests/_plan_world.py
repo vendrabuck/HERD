@@ -152,17 +152,20 @@ class Model:
     )
     stop_reason: str = "tool_use"
     during: Callable[[], Any] | None = None
+    # What the first calls get before `answer`, one each.
+    first: list[Any] = field(default_factory=list)
     calls: list[dict[str, Any]] = field(default_factory=list)
 
     async def call(self, **kwargs: Any) -> ProviderResponse:
         self.calls.append(kwargs)
         if self.during is not None:
             await self.during()
-        if isinstance(self.answer, Exception):
-            raise self.answer
-        if isinstance(self.answer, ProviderResponse):
-            return self.answer
-        block = ToolUseBlock(id="t1", name=kwargs["tools"][0].name, input=self.answer)
+        answer = self.first.pop(0) if self.first else self.answer
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, ProviderResponse):
+            return answer
+        block = ToolUseBlock(id="t1", name=kwargs["tools"][0].name, input=answer)
         return ProviderResponse(
             content=[block],
             stop_reason=self.stop_reason,
@@ -171,11 +174,13 @@ class Model:
         )
 
     def sent(self) -> str:
-        """Everything the model was ever sent, as one text."""
+        """Everything the model was ever sent, as one text: the parts as they are, and each
+        whole request beside them, so that no part of one is left out here."""
         return "\n".join(
             call["system"]
             + json.dumps([tool.input_schema for tool in call["tools"]])
             + "\n".join(block.text for message in call["messages"] for block in message.content)
+            + repr(call)
             for call in self.calls
         )
 

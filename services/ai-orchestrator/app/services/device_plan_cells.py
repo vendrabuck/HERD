@@ -8,7 +8,6 @@ columns and reads the table itself.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -22,15 +21,9 @@ from app.services.device_plan import (
     text_form,
 )
 from app.services.device_plan_columns import ColumnMapping, ShownColumn
+from app.services.device_plan_shapes import FALSE_WORDS, NUMBER, TRUE_WORDS
 from app.services.device_plan_table import Table, TableRow
 
-# The words inventory's import reads for its own `exclusive` column, copies of the constants
-# in services/inventory/app/services/bulk_service.py
-# (tests/unit/test_import_boolean_words_parity.py keeps them equal).
-TRUE_WORDS = frozenset({"1", "true", "yes", "y"})
-FALSE_WORDS = frozenset({"0", "false", "no", "n"})
-
-_NUMBER = re.compile(r"-?[0-9]+(\.[0-9]+)?")
 # Any number this long fits a float. A longer cell stays text, which the rehearsal refuses.
 _NUMBER_MAX_LENGTH = 300
 # The largest whole number every reader of JSON holds exactly. A browser shows a larger one
@@ -42,7 +35,7 @@ def value_of(cell: str, field_type: str) -> str | int | float | bool:
     """A cell that is not empty as its field's value. One that is no such value stays as it
     is written, and the rehearsal refuses its row and says why."""
     if field_type == "number" and len(cell) <= _NUMBER_MAX_LENGTH:
-        number = _NUMBER.fullmatch(cell)
+        number = NUMBER.fullmatch(cell)
         if number:
             return float(cell) if number[1] else int(cell)
     if field_type == "boolean":

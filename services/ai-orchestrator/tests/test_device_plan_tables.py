@@ -271,10 +271,23 @@ def test_a_cell_under_no_header_keeps_its_column():
 
 @pytest.mark.parametrize(
     ("first", "looks"),
-    [("leaf,10.0.0.1", True), ("leaf, fe80::1", True), ("name,ip", False), ("n,10.0.0", False)],
+    [
+        *(("leaf,10.0.0.1", True), ("leaf, fe80::1", True), ("leaf,10.0.0.1/24", True)),
+        *(("leaf,00:1c:73:aa:bb:01", True), ("leaf,mgmt 10.0.0.1", True)),
+        *(("name,ip", False), ("n,10.0.0", False), ("mgmt.port.ip,name", False)),
+        # Data in more than half of the cells that hold something.
+        *(("7,2026-12-31,leaf", True), ("7,leaf", False), ("7,yes", True), ("7,", True)),
+        # A cell that is the value of a device in its column, and only there.
+        *(("leaf,Rack 1", True), ("leaf, Rack 1 ", True), ("leaf,rack 1", False)),
+        ("Rack 1,leaf", False),
+    ],
 )
-def test_a_first_line_with_an_address_looks_like_a_device(first, looks):
-    assert _read(f"{first}\nspine,10.0.0.2\n").header_looks_like_device is looks
+def test_a_first_line_that_reads_like_a_device_is_reported(first, looks):
+    text = f"{first}\nspine,Rack 2\nlong,Rack 3,x,y\nborder,Rack 1\n"
+    for header_line in (None, 1):
+        table = _read(text, "comma", header_line)
+        assert table.header_looks_like_device is looks
+    assert _read(text, "comma", 0).header_looks_like_device is False
 
 
 def test_a_longer_row_loses_its_cells_and_a_shorter_one_is_marked():
@@ -287,6 +300,11 @@ def test_a_longer_row_loses_its_cells_and_a_shorter_one_is_marked():
     ]
     assert _rows(table)[0] == (2, ["a", "1", ""])
     assert table.rows[2].cells == []
+
+
+def _is_whole(row):
+    """No mark says that a cell of the line may have moved."""
+    return not (row.is_short or row.is_long or row.has_extra)
 
 
 def _moved(cells):
@@ -303,7 +321,7 @@ def _moved(cells):
 @pytest.mark.parametrize("padding", [0, 1, 2])
 @pytest.mark.parametrize("last", ["M-note", ""])
 @pytest.mark.parametrize("name", SEPARATORS)
-def test_a_line_with_another_count_of_cells_is_marked_and_none_of_it_is_shown(name, last, padding):
+def test_a_line_with_another_count_of_cells_is_marked(name, last, padding):
     char = SEPARATORS[name]
     header = ["name", "location", "password", "note"] + [""] * padding
     honest = ["leaf-02", "r2", "p-2", "n2"] + [""] * padding
@@ -312,14 +330,14 @@ def test_a_line_with_another_count_of_cells_is_marked_and_none_of_it_is_shown(na
         text = "\n".join(char.join(cells) for cells in (header, line, [""] * len(line), honest))
         table = _read(text, name)
         moved, other = table.rows
-        assert (table.empty_lines, other.is_whole) == (1, True)
+        assert (table.empty_lines, _is_whole(other)) == (1, True)
         counts.add(len(line) - len(header))
-        assert moved.is_whole == (len(line) == len(header)), line
-        assert [moved.is_short, moved.is_long, moved.has_extra].count(True) == (not moved.is_whole)
-        # Released: only the count of cells keeps the line from the model here.
-        message, _ = _question(columns.shown_columns(table, FIELDS, released=_open(table)))
-        assert "leaf-02" in message
-        assert moved.is_whole or "M-" not in message, line
+        assert _is_whole(moved) == (len(line) == len(header)), line
+        assert [moved.is_short, moved.is_long, moved.has_extra].count(True) == (
+            len(line) != len(header)
+        )
+        message, _ = _question(columns.shown_columns(table, FIELDS))
+        assert "M-" not in message and "leaf-02" not in message, line
         [row, _] = cells.table_rows(table, ColumnMapping(1, {"ip": 2, "note": 4}), FIELDS, {})
         marks = [row["source"][mark] for mark in ("short_line", "long_line", "extra_cells")]
         assert marks == [moved.is_short, moved.is_long, moved.has_extra]
@@ -335,10 +353,11 @@ def test_lines_that_all_end_in_one_separator_more_are_whole_only_where_the_heade
     lines = "".join(f"leaf-{n},10.0.0.{n},p-{n},\n" for n in range(3))
     padded = _read("name,ip,password,\n" + lines, "comma")
     assert [column.header for column in padded.columns] == ["name", "ip", "password"]
-    assert all(row.is_whole for row in padded.rows)
+    assert all(map(_is_whole, padded.rows))
     bare = _read("name,ip,password\n" + lines, "comma")
     assert all(row.has_extra for row in bare.rows) and _rows(bare) == _rows(padded)
-    assert [column.sample for column in columns.shown_columns(bare, FIELDS)] == [[]] * 3
+    # The marks are for the person. What the model gets of the columns does not depend on them.
+    assert columns.shown_columns(bare, FIELDS) == columns.shown_columns(padded, FIELDS)
     moved = _read("name,location,password,note\n" + "leaf,Rack 1, Row 2,S3cret,\n" * 3, "comma")
     assert all(row.has_extra for row in moved.rows)
 
@@ -365,8 +384,6 @@ def test_one_defect_never_passes_for_a_whole_line_where_the_others_end_otherwise
     for line in _with_one_defect(["M-leaf", *(f"M-{key}" for key in order)]):
         lines = [header + [""] * of_header, line + [""] * of_lines, *honest]
         table = _read("\n".join(map(",".join, lines)), "comma")
-        message, _ = _question(columns.shown_columns(table, FIELDS, released=_open(table)))
-        assert "M-" not in message, lines
         source = cells.table_rows(table, use, FIELDS, {})[0]["source"]
         assert source["short_line"] or source["long_line"] or source["extra_cells"], lines
         reached += len(line) + of_lines == len(header) + of_header
@@ -375,7 +392,7 @@ def test_one_defect_never_passes_for_a_whole_line_where_the_others_end_otherwise
 
 def test_where_as_many_lines_have_the_headers_count_the_header_decides():
     table = _read("name,ip,note\na,1,x\nb,2\n", "comma")
-    assert [row.is_whole for row in table.rows] == [True, False]
+    assert [*map(_is_whole, table.rows)] == [True, False]
 
 
 def test_a_line_too_long_is_told_the_whole_count_of_the_header():
@@ -528,7 +545,7 @@ TABLE = _read(
 )
 
 
-def test_the_model_gets_five_whole_rows_of_the_open_columns_masked_and_cut():
+def test_the_model_gets_the_shapes_of_the_first_five_rows_that_keep_their_cells():
     shown = columns.shown_columns(TABLE, FIELDS, {2})
     assert [(c.number, c.held_back) for c in shown] == [
         (1, None),
@@ -537,29 +554,22 @@ def test_the_model_gets_five_whole_rows_of_the_open_columns_masked_and_cut():
         (4, None),
         (5, "credential_name"),
     ]
-    assert shown[0].sample == ["leaf-01", "leaf-2", "leaf-3", "leaf-4", "leaf-5"]
-    assert shown[3].sample[0] == "password: [redacted]"
-    assert [len(cell) for cell in shown[3].sample[1:]] == [80] * 4
-    assert all(column.sample == [] for column in shown if column.held_back)
+    # The short line is one of them, the long one has no cell to speak of.
+    assert shown[0].shapes == {"one word": 5}
+    assert shown[3].shapes == {"empty": 1, "one word": 3, "several words": 1}
+    assert all(column.shapes == {} for column in shown if column.held_back)
+    assert columns.shown_columns(TABLE, FIELDS)[1].shapes == {"IPv4 address": 4, "one word": 1}
 
 
-def _open(table):
-    """Every column a person may release."""
-    numbers = [column.number for column in table.columns]
-    return [
-        n for n in numbers if not columns.held_back_by_header(table.columns[n - 1].header, FIELDS)
-    ]
-
-
-def _why(table, released=(), marked=()):
-    return [c.held_back for c in columns.shown_columns(table, FIELDS, marked, released)]
+def _why(table, marked=()):
+    return [c.held_back for c in columns.shown_columns(table, FIELDS, marked)]
 
 
 UNCLEAR = "header_unclear"
 
 
 @pytest.mark.parametrize("at", range(4))
-def test_a_title_taken_for_the_header_shows_the_model_no_column_of_passwords(at):
+def test_a_title_taken_for_the_header_holds_the_column_of_passwords_back(at):
     """Every title, the one that names all the columns too, with up to two more lines of it,
     over a password column at every place."""
     names, cells_of = ["name", "ip", "note"], ["leaf-1", "10.0.0.1", "x"]
@@ -574,8 +584,8 @@ def test_a_title_taken_for_the_header_shows_the_model_no_column_of_passwords(at)
             table = _read(text, "comma")
             assert table.header_line == 1
             shown = columns.shown_columns(table, FIELDS)
-            assert "S3cret" not in _question(shown)[0]
-            assert shown[at].held_back == UNCLEAR and shown[at].sample == []
+            assert shown[at].held_back == UNCLEAR and shown[at].shapes == {}
+            # The real header names a column the title leaves without a name.
             if not all(given):
                 assert {column.held_back for column in shown} == {UNCLEAR}
             # Named by its line, the real header holds the password back by its name.
@@ -583,89 +593,78 @@ def test_a_title_taken_for_the_header_shows_the_model_no_column_of_passwords(at)
             assert [w for w in _why(real) if w] == ["password_field"]
 
 
-def test_no_cell_of_a_column_without_a_name_is_shown_unless_it_is_released():
-    chosen = random.Random(4)
-    offered = held = 0
-    for _ in range(1500):
-        width = chosen.randrange(2, 6)
-        header = [chosen.choice(["", f"head{n}"]) for n in range(1, width + 1)]
-        body = [[f"c{n}-{line}." for n in range(1, width + 1)] for line in range(3)]
-        for line in body:
-            line[chosen.randrange(width)] = ""
-        for _ in range(chosen.randrange(3)):
-            body[chosen.randrange(3)].append("")
-        header_line = 0 if chosen.random() < 0.2 or not any(header) else None
-        lines = body if header_line == 0 else [header, *body]
-        table = _read("\n".join(",".join(line) for line in lines), "comma", header_line)
-        numbers = range(1, len(table.columns) + 1)
-        released = {n for n in numbers if chosen.random() < 0.4}
-        message, tool = _question(columns.shown_columns(table, FIELDS, released=released))
-        choices = tool.input_schema["properties"]["name_column"]["enum"]
-        for n in numbers:
-            named = header_line is None and header[n - 1]
-            if n not in released and not named:
-                assert f"c{n}-" not in message and f'"number": {n},' not in message
-                assert n not in choices
-                held += 1
-            else:
-                offered += n in choices
-    assert offered > 1000 and held > 1000
+@pytest.mark.parametrize("title", ["Export,Site 4", "Export,Site 4\nOwner,Bob", "Export"])
+def test_a_real_header_longer_than_the_title_above_it_holds_every_column_back(title):
+    """Such a line has too many cells, which belong to no column, so all are in doubt."""
+    table = _read(title + "\nname,password,note\nleaf-01,S3cret\nleaf-02,S3cret\n", "comma")
+    assert set(_why(table)) == {UNCLEAR}
+    # One that names no credential, is a device's, or has more cells than a table may have
+    # columns holds nothing back.
+    for line in ("spare,a,b", "10.0.0.1,auth server,b", "auth server," + "x," * 60 + "x"):
+        table = _read(f"name,ip\n{line}\nleaf-02,2\n", "comma")
+        assert (table.rows[0].is_long, _why(table)) == (True, [None, None])
 
 
 @pytest.mark.parametrize(
-    ("text", "header_line", "why"),
+    "name",
     [
-        ("name,ip\nleaf,1\n", None, [None, None]),
-        # No header, or a device where it should be.
-        ("leaf,1\nspine,2\n", 0, [UNCLEAR, UNCLEAR]),
-        ("leaf,10.0.0.1\nspine,10.0.0.2\n", None, [UNCLEAR, UNCLEAR]),
-        # A column of numbers in front, as some programs write it.
-        (",name,ip\n0,leaf,1\n", None, [UNCLEAR] * 3),
-        # A cell past the header in a line that is marked anyway names nothing.
-        ("name,ip,,\nleaf,1,,\nspine,a,b,,\n", None, [None, None, UNCLEAR]),
-        ("name,ip,,\nleaf,1,,\nspine,a,b,\n", None, [UNCLEAR] * 3),
-        # The line under the header may be the header.
-        ("Lab,Site,May\nname,password,ip\nleaf,x,1\n", None, [None, UNCLEAR, None]),
-        (
-            "Lab,Site,May\nIn,the,lab\nname,Auth password,ip\nleaf,x,1\n",
-            None,
-            [None, UNCLEAR, None],
-        ),
-        # So may a line the model does not get, but no line after the last it gets.
-        ("Lab,Site\nname,PW,\nleaf,x\n", None, [None, UNCLEAR]),
-        ("n,i\n" + "leaf,1\n" * 5 + "name,PW\n", None, [None, None]),
-        ("n,i\n" + "leaf,1\n" * 4 + "name,PW\n", None, [None, UNCLEAR]),
-        # A cell that holds a credential or honest text around one is no header.
-        ("n,i\nleaf,password: x\nspine,auth server 10.0.0.1\n", None, [None, None]),
-        ("name,PW,\nleaf,x,1\n", None, [UNCLEAR, "credential_name", UNCLEAR]),
+        *("password", "Password 1", "pwd1", "Password (old)", "Password (min 12)"),
+        *("Password: SSH", "Auth password 2026", "PW="),
     ],
 )
-def test_a_column_is_held_back_where_its_name_cannot_be_relied_on(text, header_line, why):
-    table = _read(text, "comma", header_line)
+def test_a_credentials_name_in_a_line_under_a_title_is_a_name_whatever_stands_beside_it(name):
+    table = _read(f"Export,Site,Lab\nname,{name},rack\nleaf-01,S3cret,r1\n", "comma")
+    assert _why(table) == [None, UNCLEAR, None]
+
+
+@pytest.mark.parametrize(
+    ("text", "why"),
+    [
+        ("name,ip\nleaf,1\n", [None, None]),
+        # A device where the header should be.
+        ("leaf,10.0.0.1\nspine,10.0.0.2\n", [UNCLEAR, UNCLEAR]),
+        ("leaf,r1,S3cret\nspine,r2,S3cret\n", [UNCLEAR] * 3),
+        # What pandas and R write in front, a remark on the right, a column of marks: a column
+        # without a name holds none of the others back, nor is it held back itself.
+        (",name,ip\n0,leaf,1\n", [None] * 3),
+        (",name,ip\nrow one,leaf,1\n", [None] * 3),
+        ("name,ip,,\nleaf,1,,moved in May\nspine,2,,\n", [None] * 4),
+        ("name,,ip\nleaf,x,1\nspine,,2\n", [None] * 3),
+        (",name,ip,password\n0,leaf,r1,pass 1\n", [None] * 3 + ["password_field"]),
+        (",name,note\n0,leaf,key contact\n", [None, None, UNCLEAR]),
+        ("name,PW,\nleaf,my pass,x\n", [None, "credential_name", None]),
+        # The line under the header may be the header.
+        ("Lab,Site,May\nname,password,ip\nleaf,x,1\n", [None, UNCLEAR, None]),
+        ("Lab,Site,May\nIn,the,lab\nname,Auth password,ip\nleaf,x,1\n", [None, UNCLEAR, None]),
+        ("Lab,Site\nname,PW,\nleaf,x\n", [None, UNCLEAR]),
+        ("Lab,,\nname,PW,rack\nleaf,x,r1\n", [UNCLEAR] * 3),
+        # None after the last line of the sample is looked at.
+        ("n,i\n" + "leaf,1\n" * 5 + "name,PW\n", [None, None]),
+        ("n,i\n" + "leaf,1\n" * 4 + "name,PW\n", [None, UNCLEAR]),
+        # A device whose name or note has a credential's word in it.
+        ("n,i\nauth-01,r1\nkey-0042,r2\n", [None, None]),
+        ("n,i,c\nleaf,10.0.0.1,key contact\n", [None] * 3),
+        ("n,i\nleaf,key contact\n", [None, UNCLEAR]),
+        ("n,i\nleaf,password: x\n", [None, UNCLEAR]),
+    ],
+)
+def test_a_column_is_held_back_where_its_name_is_in_doubt_until_the_line_is_named(text, why):
+    table = _read(text, "comma")
     assert _why(table) == why
-    opened = _why(table, released=_open(table))
-    assert [kept for kept in opened if kept] == [
-        kept for kept in why if kept not in (None, UNCLEAR)
-    ]
+    named = [kept if kept != UNCLEAR else None for kept in why]
+    assert _why(_read(text, "comma", 1)) == named
+    assert _why(_read(text, "comma", 0)) == [None] * len(why)
     # The person's own mark is the stronger one, and says so.
     assert _why(table, marked={1, 2})[:2] == ["marked", "marked"]
 
 
-@pytest.mark.parametrize(
-    ("released", "marked", "says"),
-    [
-        ({5}, (), "The assistant cannot get column 5: its header names a credential."),
-        ({1}, {1}, "The assistant cannot get column 1: it is held back by you."),
-        ({6}, (), "There is no column 6 in this table."),
-        ((), {0}, "There is no column 0 in this table."),
-    ],
-)
-def test_a_release_opens_no_column_its_header_or_the_person_holds_back(released, marked, says):
+@pytest.mark.parametrize("number", [0, 6, -1])
+def test_a_column_the_table_does_not_have_cannot_be_marked(number):
     with pytest.raises(PlanRefused) as raised:
-        columns.shown_columns(TABLE, FIELDS, marked, released)
+        columns.shown_columns(TABLE, FIELDS, {1, number})
     assert (raised.value.code, raised.value.message) == (
         "mapping_not_usable",
-        f"{says} No plan was made.",
+        f"There is no column {number} in this table. No plan was made.",
     )
 
 
@@ -676,9 +675,10 @@ def _asked(marked=(), filled=()):
 def test_a_header_is_masked_too_and_the_mask_comes_before_the_cut():
     """Cut first, the address would lose the sign that tells the mask where its password ends."""
     address = "https://ada:S3cret" + "x" * 80 + "@host"
-    table = _read(f"name,{address}\nleaf,{address}\n")
-    column = columns.shown_columns(table, FIELDS)[1]
-    assert column.header == column.sample[0] == "https://ada:[redacted]@host"
+    table = _read(f"name,{address}\nleaf,x\n")
+    assert columns.shown_columns(table, FIELDS)[1].header == "https://ada:[redacted]@host"
+    long = _read(f"name,{'n' * 100}\nleaf,x\n")
+    assert columns.shown_columns(long, FIELDS)[1].header == "n" * 77 + "..."
 
 
 def _question(shown, filled=()):

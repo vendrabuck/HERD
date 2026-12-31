@@ -127,12 +127,28 @@ export interface DevicePlan extends DevicePlanSummary {
   source_table?: DevicePlanSourceTable;
 }
 
-// A column of a table before a plan is made: `sample` is what the assistant would get.
+// What kind of text a cell holds. The assistant is told these and never gets a cell.
+export type DevicePlanCellShape =
+  | "empty"
+  | "IPv4 address"
+  | "IPv6 address"
+  | "MAC address"
+  | "whole number"
+  | "number with a point"
+  | "yes or no"
+  | "date"
+  | "host name"
+  | "one word"
+  | "several words";
+
+// A column of a table before a plan is made, as the assistant would get it.
 export interface DevicePlanTableColumn {
   number: number;
   header: string;
+  // `header_unclear` ends when the person names the header line, or says that there is none.
   held_back: "password_field" | "credential_name" | "marked" | "header_unclear" | null;
-  sample: string[];
+  // How many of the first cells have each shape. Empty for a column held back.
+  shapes: Partial<Record<DevicePlanCellShape, number>>;
   trimmed: number;
 }
 

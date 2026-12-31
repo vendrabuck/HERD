@@ -53,6 +53,14 @@ def form(text: str | bytes, **parts: Any) -> dict[str, Any]:
     }
 
 
+def columns_form(text: str | bytes, **parts: Any) -> dict[str, Any]:
+    """The same for the route that shows the columns, which takes no topology type."""
+    sent = form(text, **parts)
+    if "topology_type" not in parts:
+        del sent["data"]["topology_type"]
+    return sent
+
+
 def mapped(name_column: int | None = 1, **columns: int) -> dict[str, Any]:
     """A mapping: `mapped(1, ip=2)`."""
     pairs = [{"column": column, "field": key} for key, column in columns.items()]

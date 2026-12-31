@@ -7,7 +7,7 @@ and the caller's daily tokens are needed only when the request brings no `mappin
 
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
@@ -38,31 +38,39 @@ from app.services.device_plan_flow import Person
 from app.services.device_plan_table import TABLE_MAX_BYTES, SeparatorName
 from app.services.refusal_text import bounded
 
-# The parts that hold one number each and come once for every column.
-PARTS_THAT_REPEAT = frozenset({"held_back", "released"})
+# The parts of the two forms, as the routes below declare them (a test holds them equal).
+COLUMNS_PARTS = ("file", "template_id", "separator", "header_line")
+DRAFT_PARTS = (*COLUMNS_PARTS, "topology_type", "held_back", "mapping", "fill")
+# The one that holds a number and comes once for every column.
+PART_THAT_REPEATS = "held_back"
 
 
-async def one_of_each_part(request: Request) -> None:
-    """Refuse a form HERD would read otherwise than it was sent: of two parts of one name only
-    the last is read, and an empty `mapping` counts as none, which would ask the model."""
-    form = await request.form()
-    for part, times in Counter(name for name, _ in form.multi_items()).items():
-        if times > 1 and part not in PARTS_THAT_REPEAT:
+def the_form(*parts: str) -> Callable[[Request], Awaitable[None]]:
+    """Refuses a form HERD would read otherwise than it was sent: of two parts of
+    one name only the last is read; and an empty `mapping` counts as none, which would ask
+    the model."""
+
+    async def judge(request: Request) -> None:
+        form = await request.form()
+        for part, times in Counter(name for name, _ in form.multi_items()).items():
             shown = bounded(part, SHOWN_MAX_LENGTH)
-            why = f"The part '{shown}' was sent {times} times. Send it once. No plan was made."
-            raise refusal_of(PlanRefused(422, "part_repeated", why))
-    if form.get("mapping") == "":
-        raise refusal_of(
-            mapping_not_usable(
-                "The mapping of this request is empty. Leave it out to ask the assistant."
+            if times > 1 and part != PART_THAT_REPEATS:
+                why = f"The part '{shown}' was sent {times} times. Send it once. No plan was made."
+                raise refusal_of(PlanRefused(422, "part_repeated", why))
+        if form.get("mapping") == "":
+            raise refusal_of(
+                mapping_not_usable(
+                    "The mapping of this request is empty. Leave it out to ask the assistant."
+                )
             )
-        )
+
+    return judge
 
 
 router = APIRouter(
     prefix="/admin/plans/table",
     tags=["admin-plans"],
-    dependencies=[Depends(require_admin_assistant), Depends(one_of_each_part)],
+    dependencies=[Depends(require_admin_assistant)],
 )
 
 _MAPPING = TypeAdapter(MappingAnswer)
@@ -74,15 +82,13 @@ async def the_table(
     separator: Annotated[SeparatorName | None, Form(description="Absent: found by HERD.")] = None,
     header_line: Annotated[
         int | None,
-        Form(ge=0, description="Absent: the first line that is not empty. 0: no header."),
-    ] = None,
-    released: Annotated[
-        list[int],
         Form(
-            description="The columns with an unclear header that the assistant may get all the "
-            "same; repeat the part for each."
+            ge=0,
+            description="Only when the person says which line holds the headers; 0 says that "
+            "none does. Absent: HERD takes the first line that is not empty, and holds back "
+            "what it cannot be sure of.",
         ),
-    ] = [],  # noqa: B006
+    ] = None,
 ) -> flow.GivenTable:
     """The table of the form. One byte past the limit is read, so a longer file is refused
     exactly at it, whatever the request body limit is."""
@@ -91,7 +97,7 @@ async def the_table(
         raise HTTPException(
             status.HTTP_413_CONTENT_TOO_LARGE, [body_too_large_error(TABLE_MAX_BYTES)]
         )
-    return flow.GivenTable(raw, separator, header_line, tuple(released))
+    return flow.GivenTable(raw, separator, header_line)
 
 
 def ai_client_maker() -> Callable[[], AIClient]:
@@ -107,16 +113,20 @@ def _read_json(part: str, shape: TypeAdapter, what: str) -> Any:
         raise mapping_not_usable(f"The {what} of this request could not be read.") from None
 
 
-@router.post("/columns", response_model=TableColumnsResponse)
+@router.post(
+    "/columns",
+    response_model=TableColumnsResponse,
+    dependencies=[Depends(the_form(*COLUMNS_PARTS))],
+)
 @extends_body_limit(lambda: TABLE_MAX_BYTES)
 async def read_table_columns(
     template_id: Annotated[uuid.UUID, Form()],
     given: flow.GivenTable = Depends(the_table),
     person: Person = Depends(the_person),
 ) -> TableColumnsResponse:
-    """Show the columns of a table, which of them are held back, and exactly the cells the
-    assistant would get, those of `released` columns among them. Asks no model, stores
-    nothing, and reads only the template."""
+    """Show the columns of a table, which of them are held back, and exactly what the
+    assistant would get of the others: the header and the shapes of the first cells, never a
+    cell. Asks no model, stores nothing, and reads only the template."""
     try:
         table, columns = await flow.read_columns(person, template_id, given)
     except PlanRefused as exc:
@@ -124,7 +134,12 @@ async def read_table_columns(
     return columns_response(table, columns)
 
 
-@router.post("", response_model=PlanResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=PlanResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(the_form(*DRAFT_PARTS))],
+)
 @extends_body_limit(lambda: TABLE_MAX_BYTES)
 async def draft_plan_from_table(
     template_id: Annotated[uuid.UUID, Form()],

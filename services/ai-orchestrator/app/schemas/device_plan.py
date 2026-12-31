@@ -16,6 +16,7 @@ from pydantic import AfterValidator, BaseModel, Field, StrictStr
 from app.models.device_plan import DevicePlan
 from app.services.device_plan_columns import HeldBack, ShownColumn
 from app.services.device_plan_results import Results, RowOutcome, in_utc, outcome_counts
+from app.services.device_plan_shapes import CellShape
 from app.services.device_plan_table import MAX_TABLE_ROWS, SeparatorName, Table
 
 TEXT_MAX_LENGTH = 20000
@@ -80,11 +81,12 @@ class TableColumnResponse(BaseModel):
     number: int
     header: str = Field(description='"Column 4" where the table gives none.')
     held_back: HeldBack | None = Field(
-        description="Why the assistant would not get the column. The person can release one "
-        "whose header is unclear (`header_unclear`), and no other."
+        description="Why the assistant would not get the column. `header_unclear` ends when "
+        "the person names the header line (`header_line`)."
     )
-    sample: list[str] = Field(
-        description="Its cells as the assistant would get them; none for a column held back."
+    shapes: dict[CellShape, int] = Field(
+        description="How many of its first cells have each shape: all the assistant would get "
+        "of them. Empty for a column held back."
     )
     trimmed: int = Field(description="How many cells, the header among them, lost spaces.")
 
@@ -93,7 +95,7 @@ class TableColumnsResponse(BaseModel):
     separator: SeparatorName
     header_line: int = Field(description="The line taken for the headers, 0 for none.")
     header_looks_like_device: bool = Field(
-        description="A cell of that line is an address: the table may have no header."
+        description="That line reads like one of the devices: the table may have no header."
     )
     rows: int
     empty_lines: int
