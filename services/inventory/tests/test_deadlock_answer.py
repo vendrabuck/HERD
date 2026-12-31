@@ -19,7 +19,7 @@ from app.models.hypervisor import Hypervisor
 from app.models.template import DeviceTemplate
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -97,7 +97,7 @@ async def lab(engine) -> dict[str, str]:
 
 
 @contextmanager
-def _refusing(engine, sqlstate: str | None, start: str, nth: int = 1):
+def _refusing(engine, sqlstate: str | None, start: str, nth: int = 1, raised=OperationalError):
     """The database refuses the `nth` statement that starts with `start`."""
     met = []
 
@@ -107,7 +107,7 @@ def _refusing(engine, sqlstate: str | None, start: str, nth: int = 1):
             if len(met) == nth:
                 orig = MagicMock(sqlstate=sqlstate, sqlite_errorname=None)
                 orig.__str__ = lambda self: VALUE
-                raise OperationalError(statement, {}, orig)
+                raise raised(statement, {}, orig)
 
     event.listen(engine.sync_engine, "before_cursor_execute", refuse)
     try:
@@ -245,14 +245,16 @@ async def test_the_hold_read(client, engine, lab, sqlstate, answer):
     assert _answer(resp) == answer
 
 
-async def test_the_log_line_names_the_class_only(client, engine, lab, caplog):
+@pytest.mark.parametrize("raised", [OperationalError, DBAPIError])
+async def test_the_log_line_names_the_class_only(client, engine, lab, caplog, raised):
+    """Which class a deadlock has is the driver's and SQLAlchemy's choice."""
     caplog.set_level(logging.DEBUG)
     request, statement = OF_THE_ADMIN_WRITES["a template update's commit"]
-    with _refusing(engine, "40P01", *statement):
+    with _refusing(engine, "40P01", *statement, raised=raised):
         assert (await _send(client, lab, request)).status_code == 409
     [line] = [r for r in caplog.records if getattr(r, "action", None) == "deadlock_refused"]
     assert line.levelno == logging.WARNING
-    text = "request refused: PostgreSQL ended a deadlock (OperationalError)"
+    text = f"request refused: PostgreSQL ended a deadlock ({raised.__name__})"
     assert (line.getMessage(), line.exc_info) == (text, None)
     for record in caplog.records:
         if record.name.startswith(("app", "herd")):
