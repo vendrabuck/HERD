@@ -975,11 +975,17 @@ reservation in the batch is still driven. A known limit by decision, WIRE-RETRY-
   `hop set is not a simple chain`. The saved wiring cannot be applied as recorded, so a
   driver retry would fail the same way. On an `ACTIVE` reservation, fix the cause (the
   switch, its template, or its driver package) and re-save the fork wiring; the Wiring tab
-  reports these rows as not retryable. On an ended reservation no channel will retry them:
-  the tick leaves them out, a manual retry reports them `not_retryable`, and a fork re-save
-  needs an `ACTIVE` reservation. A row that was going to RELEASE (`intended` is `RELEASED`)
-  may mean the hardware was left connected: the disconnect never ran, and no retry channel
-  will run it later. For a release row whose reason is a broken driver package
+  reports these rows as not retryable. A row with one of the two reasons and nothing after
+  it needs nothing else: the save that connects or drops its line settles it, and so does the
+  end of the reservation (WIRE-RETRY-33). It stays after that only when the reservation has a
+  run on the row's switch that names both its ports, or a connect or a disconnect there that a
+  person started, whatever ports it names (a dry run counts too); check the row's two ports on
+  the switch, and settle the row by hand once the reservation has ended. On an ended
+  reservation no channel will retry the others: the tick leaves them out, a manual retry
+  reports them `not_retryable`, and a fork re-save needs an `ACTIVE` reservation. A row
+  that was going to RELEASE (`intended` is `RELEASED`) may mean the hardware was left
+  connected: the disconnect never ran, and no retry channel will run it later. For a release
+  row whose reason is a broken driver package
   (`recorded hop unresolvable: driver load failed: ...`) or a missing template of the
   row's own switch, an admin can drive it once the package or template is fixed:
   `POST /api/execution/reservations/{id}/wiring/redrive-pinned-releases` with an admin
@@ -1081,7 +1087,10 @@ change (the total, a ledger's rows, or the listed ids), and at most once an hour
 otherwise, until every such row is `RELEASED`. That is per replica that runs the retry
 tick, and a restart of execution logs the line again on its first tick, because the
 record of the last line is kept in the process. The tick reports these rows and never
-drives them for the warning. The switch may still carry what the row names: a
+drives them for the warning. What owes a switch nothing is settled earlier in the same tick,
+a batch at a time, and is then not counted: an allocation that no row names is released, and a
+Layer 1 hop that no switch was asked to connect or a join that was given no number is
+settled (WIRE-RETRY-33). The switch may still carry what the row names: a
 cross-connect, a port in the VLAN, the VLAN definition, or routes, which the next
 reservation of that switch would inherit. `frozen_unsettled_reservations` on the
 `wiring_retry_tick` line is the same count on every tick, `null` when it could not be
@@ -1120,8 +1129,7 @@ What to do, for each listed reservation:
    release row whose reason is a broken driver package or a missing template is the admin
    re-drive's (`excluded_not_retryable` above).
 3. Every other row (a `FAILED` row intended `ACTIVE`, an `ACTIVE` row, a pinned row of a
-   switch that is gone, an allocation still `ACTIVE` that no row of step 2 names) is
-   driven by no HERD channel. Check
+   switch that is gone) is driven by no HERD channel. Check
    the switch by hand, as described for `excluded_not_retryable` above: whether the
    row's ports are still cross-connected (L1), still in the VLAN (L2), whether the VLAN is
    still defined on the switches the allocation lists, or whether the routes are still
@@ -1131,8 +1139,10 @@ What to do, for each listed reservation:
    VLAN allocation no other row names is released with it, and the line stops counting them.
    An `ACTIVE` row is not settled this way: its teardown never completed, so replay the
    reservation's terminal event ("DLQ has messages" below). An `ACTIVE` allocation that no
-   row names is released by the settle of another row of the reservation, also by the same
-   call on one settled before; with no such row left it stays.
+   row names asks nothing of you: the retry tick releases it, at most
+   `WIRING_RETRY_BATCH_SIZE` of them a tick. One that stays is the sign of a failing tick: look
+   for the action `wiring_ended_reservation_check_failed`, whose `error_class` names the error,
+   and check that a replica runs the tick (`WIRING_RETRY_ENABLED`).
 
 The line does not cover everything an ended reservation can leave behind: a row that
 reads `RELEASED` while the device still holds a route added after the release was

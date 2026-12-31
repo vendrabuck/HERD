@@ -848,9 +848,14 @@ async def test_the_no_delta_check_runs_before_the_define_step():
 
 
 async def _tick(up: _Upstreams) -> dict:
+    """One tick without its own look at every ended reservation (WIRE-RETRY-33), so what a
+    retry pass's check does is seen alone."""
+    from app.services import wiring_retry_service
     from app.services.wiring_retry_service import run_wiring_retry_tick
 
+    settle = {"settle_ended_reservations": AsyncMock(return_value={})}
     with ExitStack() as stack:
+        stack.enter_context(patch.multiple(wiring_retry_service, **settle))
         up.enter(stack)
         return await run_wiring_retry_tick(_db_session_factory(), reader=up.reader())
 

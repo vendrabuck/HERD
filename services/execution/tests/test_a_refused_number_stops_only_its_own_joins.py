@@ -573,20 +573,28 @@ async def test_the_end_after_the_refusal_settles_the_row_undriven(stage):
 
 
 @pytest.mark.parametrize("reason", ["create_vlan failed: boom", WIRING_UNRESOLVABLE_REASON])
-@pytest.mark.parametrize("names", ["none", "a_released_one"])
+@pytest.mark.parametrize(
+    ("names", "step"),
+    [
+        ("none", "settle_rows_of_the_ended"),
+        ("none", "_release_reservation_orphaned_allocations"),
+        ("a_released_one", "_vlan_ids_for"),
+    ],
+)
 async def test_a_join_never_started_when_its_reservation_ended_keeps_the_allocation_it_had(
-    stage, reason, names
+    stage, reason, names, step
 ):
     """A retry took a number for the join, and a step before the join failed. Its record comes
-    after the teardown read the row and before the teardown settles it."""
+    before the teardown settles the row, or after it settled one that names no allocation, and
+    then writes nothing."""
     port = (stage.s1, P1)
     had = NIL if names == "none" else await released_allocation(stage, stage.s1)
     row = await stage.failed_row(stage.a, *port, "ACTIVE", had, last_error=REASON)
     taken = await stage.allocation(stage.a, OLD_NUMBER + 1, stage.s1)
     await stage.freeze()
-    real, wrote = nats_consumer._vlan_ids_for, []
+    real, wrote = getattr(nats_consumer, step), []
 
-    async def _failure_after_the_read(*args):
+    async def _failure_first(*args, **kwargs):
         if not wrote:
             async with stage.sessions() as s:
                 await l2_membership_service.record_l2_failed(
@@ -594,11 +602,14 @@ async def test_a_join_never_started_when_its_reservation_ended_keeps_the_allocat
                     intended="ACTIVE", row_id=row, claims=WiringRowClaims(),
                 )  # fmt: skip
             wrote.append(await stage.written(row))
-        return await real(*args)
+        return await real(*args, **kwargs)
 
-    with patch.object(nats_consumer, "_vlan_ids_for", _failure_after_the_read):
+    with patch.object(nats_consumer, step, _failure_first):
         await stage.teardown()
-    assert wrote == [("FAILED", "ACTIVE", 3, reason, None, had)]
+    if step == "_release_reservation_orphaned_allocations":
+        assert wrote[0][0] == "RELEASED" and reason not in wrote[0][3]
+    else:
+        assert wrote == [("FAILED", "ACTIVE", 3, reason, None, had)]
     assert await stage.live_rows() == {} and await numbers_kept(stage) == set()
 
 

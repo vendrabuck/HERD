@@ -104,6 +104,15 @@ async def test_a_pending_join_of_an_ended_reservation_owes_its_removal(stage, pi
     await history.a_pending_join_of_an_ended_reservation(stage, pinned=pinned)
 
 
+@pytest.mark.parametrize("claimed", [True, False], ids=["claim_live", "claim_over"])
+async def test_a_join_on_no_allocation_is_settled_after_the_upgrade_and_the_end(stage, claimed):
+    await history.a_claimed_join_on_no_allocation(stage, claimed=claimed)
+
+
+async def test_a_claimed_join_of_a_live_reservation_is_joined_after_the_upgrade(stage):
+    await history.a_claimed_join_of_a_live_reservation(stage)
+
+
 def test_both_reasons_are_ones_the_retry_drives():
     assert history.REMOVAL == LANDED_JOIN_PENDING_REMOVAL
     assert is_retryable_failure(history.JOIN) and is_retryable_failure(history.REMOVAL)

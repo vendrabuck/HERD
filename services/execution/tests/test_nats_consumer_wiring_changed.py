@@ -42,6 +42,26 @@ from tests._driver_audit import (
     read_runs,
     run_input_params,
 )
+from tests._l1_line import (
+    DRIVER_ID,
+    DUT1,
+    DUT2,
+    DUT3,
+    DUT4,
+    DUT_DATA,
+    GONE_ID,
+    RES_ID,
+    SUCCESS_RESULT,
+    SWITCH2_ID,
+    SWITCH_DATA,
+    SWITCH_ID,
+    TEMPLATE_DATA,
+    _device_lookup,
+    _event,
+    _patches,
+    _sandbox_recorder,
+    _wire,
+)
 from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
@@ -75,53 +95,6 @@ def _db_session_factory():
         return _Ctx()
 
     return _get
-
-
-SWITCH_ID = str(uuid.uuid4())
-SWITCH2_ID = str(uuid.uuid4())
-DRIVER_ID = str(uuid.uuid4())
-RES_ID = str(uuid.uuid4())
-DUT1 = str(uuid.uuid4())
-DUT2 = str(uuid.uuid4())
-DUT3 = str(uuid.uuid4())
-DUT4 = str(uuid.uuid4())
-GONE_ID = str(uuid.uuid4())
-
-
-def _switch_data(switch_id: str, name: str) -> dict:
-    return {
-        "id": switch_id,
-        "name": name,
-        "template_id": "tmpl-1",
-        "driver_id": DRIVER_ID,
-        "driver_sha256": "sha256abc",
-        "driver_filename": "driver.zip",
-        "connection_type": "Layer 1 Switch",
-        "field_data": {"ip": "10.0.0.1"},
-    }
-
-
-SWITCH_DATA = _switch_data(SWITCH_ID, "L1-Switch")
-SWITCH2_DATA = _switch_data(SWITCH2_ID, "L1-Switch-2")
-DUT_DATA = {"id": DUT1, "name": "server", "connection_type": "Server", "field_data": {}}
-TEMPLATE_DATA = {
-    "id": "tmpl-1",
-    "name": "L1 Template",
-    "sections": [{"name": "Net", "fields": [{"key": "ip", "type": "string"}]}],
-}
-SUCCESS_RESULT = {"success": True, "output": {"result": True}, "error": None, "duration_ms": 5}
-
-
-def _wire(device_a, port_a, device_b, port_b, phys=None, edge_key=None):
-    return {
-        "device_a_id": device_a,
-        "port_a": port_a,
-        "device_b_id": device_b,
-        "port_b": port_b,
-        "layer": "L1",
-        "physical_connection_id": phys,
-        "edge_key": edge_key,
-    }
 
 
 # A cross-connect between DUT1 and DUT2 through the switch is two recorded hops whose
@@ -174,53 +147,6 @@ Y_BRANCH = [
 ]
 
 
-def _device_lookup(**overrides):
-    table = {
-        SWITCH_ID: SWITCH_DATA,
-        SWITCH2_ID: SWITCH2_DATA,
-        DUT1: DUT_DATA,
-        DUT2: DUT_DATA,
-        DUT3: DUT_DATA,
-        DUT4: DUT_DATA,
-    }
-    table.update(overrides)
-
-    async def _fetch(device_id, client=None):
-        return table.get(str(device_id))
-
-    return _fetch
-
-
-def _sandbox_recorder(fail_pairs=None, fail_actions=None):
-    """Return (execute_fn, calls). calls records (action, port_a, port_b) in order.
-
-    fail_pairs: set of frozenset({port_a, port_b}) whose port op fails.
-    fail_actions: set of actions ("login"/"connect_ports"/...) that fail wholesale.
-    """
-    fail_pairs = fail_pairs or set()
-    fail_actions = fail_actions or set()
-    calls = []
-
-    def execute_fn(driver_path, action, context, **kwargs):
-        mk = kwargs.get("method_kwargs") or {}
-        pa, pb = mk.get("port_a"), mk.get("port_b")
-        calls.append((action, pa, pb))
-        if action in fail_actions:
-            return {"success": False, "output": None, "error": "boom", "duration_ms": 1}
-        if pa is not None and frozenset({pa, pb}) in fail_pairs:
-            return {"success": False, "output": None, "error": "boom", "duration_ms": 1}
-        return SUCCESS_RESULT
-
-    return execute_fn, calls
-
-
-def _patches(execute_fn):
-    return [
-        patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
-        patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-    ]
-
-
 def _reader(device_fetch, fork_wires=None, fork_raises=None, template=TEMPLATE_DATA):
     return StubUpstreamReader(
         devices=device_fetch,
@@ -271,16 +197,6 @@ async def _last_applied():
             )
         ).scalar_one_or_none()
     return row.last_applied_fork_version if row else None
-
-
-def _event(fork_version, released, built):
-    return {
-        "event": "reservation.wiring_changed",
-        "reservation_id": RES_ID,
-        "fork_version": fork_version,
-        "released": released,
-        "built": built,
-    }
 
 
 async def _run(
@@ -373,7 +289,11 @@ async def test_gap_full_reconcile_releases_active_row_no_longer_desired():
     await _seed_state(last_applied=0)
     await _seed_active("0/0/8", "0/0/9")
     await _seed_failed(
-        "0/0/20", "0/0/21", intended="ACTIVE", attempts=0, last_error=WIRING_UNRESOLVABLE_REASON
+        "0/0/20",
+        "0/0/21",
+        intended="ACTIVE",
+        attempts=0,
+        last_error=f"{WIRING_UNRESOLVABLE_REASON}: switch {SWITCH_ID} not found",
     )
     # A release-direction FAILED row: excluded from the stale-build widening by the
     # intended-ACTIVE-only filter (only a build-direction failure needs settling
@@ -1596,16 +1516,18 @@ async def test_stale_build_release_failure_parks_failed_intended_released_retrya
 
 
 @pytest.mark.asyncio
-async def test_stale_pinned_reason_build_row_is_not_release_driven():
+async def test_a_build_row_with_a_pinned_reason_is_not_release_driven():
     """A FAILED intended-ACTIVE row parked with a pinned verbatim-apply reason is NOT
-    widened into the release diff (issue #491 scoping): it never reached a driver, its
-    identity is a raw hop rather than a switch pair, and its recovery stays a re-save."""
-    fid = await _seed_failed("0/0/1", "0/0/2", attempts=0, last_error=WIRING_UNRESOLVABLE_REASON)
+    widened into the release diff (issue #491 scoping). A pair whose switch could not be
+    driven waits for a re-save; an unpaired hop the fork no longer holds never reached a
+    driver, and is settled with no call (WIRE-RETRY-33)."""
+    pinned = f"{WIRING_UNRESOLVABLE_REASON}: driver load failed: DriverPackageError"
+    fid = await _seed_failed("0/0/1", "0/0/2", attempts=0, last_error=pinned)
+    await _seed_failed("0/0/5", "0/0/6", attempts=0, last_error=WIRING_UNRESOLVABLE_REASON)
     execute_fn, calls = _sandbox_recorder()
     await _run(_event(1, released=None, built=None), execute_fn, fork_wires=[])
 
     assert calls == [], "no driver call for a pinned-reason row"
     failed = await _assignments("FAILED")
-    assert [r.id for r in failed] == [fid]
-    assert failed[0].intended == "ACTIVE"
-    assert failed[0].last_error == WIRING_UNRESOLVABLE_REASON
+    assert [(r.id, r.intended, r.last_error) for r in failed] == [(fid, "ACTIVE", pinned)]
+    assert [r.port_a for r in await _assignments("RELEASED")] == ["0/0/5"]

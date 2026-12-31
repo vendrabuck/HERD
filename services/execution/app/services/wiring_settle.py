@@ -15,9 +15,8 @@ comes after finds a row that is no longer FAILED.
 On L2 the reservation-wide allocation check of WIRE-VLAN-4 follows, in its own transactions,
 so an allocation only this row named is released and its VLAN deleted where HERD created it.
 The row stays settled whatever the check does. A process that dies or a database error can
-leave the allocation ACTIVE, and only another settle, or a retry pass that applies another row
-of the reservation, would look again; either may never come. So the same call on a row settled
-here writes nothing and runs the check again.
+leave the allocation ACTIVE: the retry tick then finds and releases it (`owes_nothing`), and
+the same call on a row settled here writes nothing and runs the check again.
 """
 
 from __future__ import annotations

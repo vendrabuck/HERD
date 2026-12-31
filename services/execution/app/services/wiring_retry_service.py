@@ -168,6 +168,7 @@ from app.services.l2_membership_service import (
     supersede_l2_release_if_reclaimed,
 )
 from app.services.nats_consumer import NON_RETRYABLE_REASON_PREFIXES
+from app.services.owes_nothing import settle_ended_reservations
 from app.services.route_service import (
     due_failed_route_rows,
     failed_route_assignments_for_reservation,
@@ -1848,6 +1849,75 @@ async def redrive_pinned_releases(
 # --- Background auto-retry channel (Decision 6 item 2) -----------------------
 
 
+# The outcomes the tick totals; each is a key of its stats.
+_TALLIED = ("reconnected", "released", "superseded", "still_failed", "in_progress")
+# The stats of which one above zero puts the tick's line at INFO; it is DEBUG otherwise.
+_NOTEWORTHY = (
+    "rows_due",
+    "excluded_not_retryable",
+    "excluded_frozen",
+    "settled_owing_nothing",
+    "ended_allocations",
+)
+
+
+async def _standing_counts(
+    get_db_session, max_attempts: int, reporter: FrozenUnsettledReporter | None
+) -> dict[str, int | None]:
+    """The tick's three standing counts, each None when its read failed: the FAILED,
+    under-cap rows the selects leave out (issue #1190), and the frozen reservations past the
+    threshold that still hold a row that is not RELEASED (issue #1501, frozen_wiring)."""
+    stats: dict[str, int | None] = {
+        "excluded_not_retryable": None,
+        "excluded_frozen": None,
+        "frozen_unsettled_reservations": None,
+    }
+    # The standing population the selects exclude, so a ledger's stale rows stay
+    # visible on every tick now that they no longer reach the skip counters. On its own
+    # session and best-effort: a failed count is logged and reported as None, and the
+    # tick goes on to drive what it selected.
+    try:
+        async with get_db_session() as db:
+            excluded = [
+                await count_tick_excluded(db, model, max_attempts)
+                for model in (L1ConnectionAssignment, L2PortAssignment, RouteAssignment)
+            ]
+        stats["excluded_not_retryable"] = sum(not_retryable for not_retryable, _ in excluded)
+        stats["excluded_frozen"] = sum(frozen for _, frozen in excluded)
+    except Exception:
+        logger.warning(
+            "wiring retry tick: could not count the rows its selects exclude; the "
+            "excluded_* stats are unknown this tick",
+            exc_info=True,
+        )
+
+    # Issue #1501, the owner's piece 4: wiring rows an ended reservation still holds,
+    # not RELEASED, an hour or more after its freeze, reported in one warning line and
+    # never driven (frozen_wiring). Read before anything is driven, on its own session
+    # and best-effort like the count above: a failed read is logged, reports None,
+    # never reaches the reporter, and the tick goes on. The reporter bounds the line's
+    # repeats; the stat carries the count on every tick.
+    try:
+        async with get_db_session() as db:
+            found = await find_frozen_unsettled(db, datetime.now(timezone.utc))
+        stats["frozen_unsettled_reservations"] = found.reservations
+        (reporter or frozen_wiring.DEFAULT_REPORTER).report(logger, found)
+    except Exception:
+        logger.warning(
+            "wiring retry tick: could not read the unsettled wiring of frozen "
+            "reservations; frozen_unsettled_reservations is unknown this tick",
+            exc_info=True,
+        )
+    return stats
+
+
+def _tally(stats: dict, outcomes: list[dict]) -> None:
+    """Add a layer's outcomes to the tick's totals, each under its own name."""
+    for outcome in outcomes:
+        if outcome["outcome"] in _TALLIED:
+            stats[outcome["outcome"]] += 1
+
+
 async def run_wiring_retry_tick(
     get_db_session,
     reporter: FrozenUnsettledReporter | None = None,
@@ -1924,6 +1994,8 @@ async def run_wiring_retry_tick(
     # (issue #1204). Passing the set is what turns on the per-reservation catch.
     upstream_skips: set[uuid.UUID] = set()
 
+    settled = await settle_ended_reservations(get_db_session, batch, reader)
+
     async with get_db_session() as db:
         due = await due_failed_rows(db, batch, max_attempts)
         due_l2 = await due_failed_l2_rows(db, batch, max_attempts)
@@ -1944,56 +2016,12 @@ async def run_wiring_retry_tick(
         "in_progress": 0,
         "skipped_frozen": 0,
         "skipped_not_retryable": 0,
-        # FAILED, under-cap rows the three selects leave out (issue #1190); filled in
-        # below, None when the count could not be read.
-        "excluded_not_retryable": None,
-        "excluded_frozen": None,
-        # Frozen reservations past the threshold that still hold a row that is not
-        # RELEASED (issue #1501, frozen_wiring); None when the read failed.
-        "frozen_unsettled_reservations": None,
         "l1_rows_retried": 0,
         "l2_rows_retried": 0,
         "l3_rows_retried": 0,
     }
 
-    # The standing population the selects exclude, so a ledger's stale rows stay
-    # visible on every tick now that they no longer reach the skip counters. On its own
-    # session and best-effort: a failed count is logged and reported as None, and the
-    # tick goes on to drive what it selected.
-    try:
-        async with get_db_session() as db:
-            excluded = [
-                await count_tick_excluded(db, model, max_attempts)
-                for model in (L1ConnectionAssignment, L2PortAssignment, RouteAssignment)
-            ]
-        stats["excluded_not_retryable"] = sum(not_retryable for not_retryable, _ in excluded)
-        stats["excluded_frozen"] = sum(frozen for _, frozen in excluded)
-    except Exception:
-        logger.warning(
-            "wiring retry tick: could not count the rows its selects exclude; the "
-            "excluded_* stats are unknown this tick",
-            exc_info=True,
-        )
-
-    # Issue #1501, the owner's piece 4: wiring rows an ended reservation still holds,
-    # not RELEASED, an hour or more after its freeze, reported in one warning line and
-    # never driven (frozen_wiring). Read before anything is driven, on its own session
-    # and best-effort like the count above: a failed read is logged, reports None,
-    # never reaches the reporter, and the tick goes on. The reporter bounds the line's
-    # repeats; the stat carries the count on every tick.
-    if reporter is None:
-        reporter = frozen_wiring.DEFAULT_REPORTER
-    try:
-        async with get_db_session() as db:
-            found = await find_frozen_unsettled(db, datetime.now(timezone.utc))
-        stats["frozen_unsettled_reservations"] = found.reservations
-        reporter.report(logger, found)
-    except Exception:
-        logger.warning(
-            "wiring retry tick: could not read the unsettled wiring of frozen "
-            "reservations; frozen_unsettled_reservations is unknown this tick",
-            exc_info=True,
-        )
+    stats.update(settled | await _standing_counts(get_db_session, max_attempts, reporter))
 
     frozen_cache: dict[uuid.UUID, bool] = {}
 
@@ -2041,19 +2069,6 @@ async def run_wiring_retry_tick(
             continue
         to_retry_l3.append(row)
 
-    def _tally(outcomes: list[dict]) -> None:
-        for o in outcomes:
-            if o["outcome"] == "reconnected":
-                stats["reconnected"] += 1
-            elif o["outcome"] == "released":
-                stats["released"] += 1
-            elif o["outcome"] == "superseded":
-                stats["superseded"] += 1
-            elif o["outcome"] == "still_failed":
-                stats["still_failed"] += 1
-            elif o["outcome"] == "in_progress":
-                stats["in_progress"] += 1
-
     if to_retry:
         try:
             async with open_reader(reader) as ctx:
@@ -2071,7 +2086,7 @@ async def run_wiring_retry_tick(
             )
             outcomes = []
         stats["l1_rows_retried"] = len(outcomes)
-        _tally(outcomes)
+        _tally(stats, outcomes)
 
     if to_retry_l2:
         try:
@@ -2085,7 +2100,7 @@ async def run_wiring_retry_tick(
             )
             outcomes_l2 = []
         stats["l2_rows_retried"] = len(outcomes_l2)
-        _tally(outcomes_l2)
+        _tally(stats, outcomes_l2)
 
     if to_retry_l3:
         try:
@@ -2099,7 +2114,7 @@ async def run_wiring_retry_tick(
             )
             outcomes_l3 = []
         stats["l3_rows_retried"] = len(outcomes_l3)
-        _tally(outcomes_l3)
+        _tally(stats, outcomes_l3)
 
     stats["rows_retried"] = (
         stats["l1_rows_retried"] + stats["l2_rows_retried"] + stats["l3_rows_retried"]
@@ -2108,10 +2123,9 @@ async def run_wiring_retry_tick(
     # (issue #1204, any layer), and on any other exception (issue #2232, L2 only).
     stats.update(skipped_upstream=len(upstream_skips), skipped_error=len(claims.left_by_error))
 
-    # INFO while there is anything to see: rows selected, or rows the selects exclude.
+    # INFO while there is anything to see: rows selected, excluded, or settled, or numbers freed.
     # A stack whose ledgers hold only stale rows selects nothing, and must not go quiet.
-    noteworthy = stats["rows_due"] or stats["excluded_not_retryable"] or stats["excluded_frozen"]
-    log = logger.info if noteworthy else logger.debug
+    log = logger.info if any(stats.get(key) for key in _NOTEWORTHY) else logger.debug
     log("wiring_retry_tick", extra={"action": "wiring_retry_tick", **stats})
     return stats
 

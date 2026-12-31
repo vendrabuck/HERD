@@ -421,3 +421,41 @@ async def a_pending_join_of_an_ended_reservation(stage: RunHistoryStage, *, pinn
     await stage.tick()
     assert (stage.members == set()) is not pinned
     assert (await stage.active_numbers() == []) is not pinned
+
+
+async def a_claimed_join_on_no_allocation(stage: RunHistoryStage, *, claimed: bool) -> None:
+    """A retry held P1's pending join, on no allocation yet, when execution stopped for the
+    upgrade (issue #2527). The migration leaves the row, and so do the teardown and a tick
+    while the claim is live; the first tick after it settles the row. `claimed` False: the
+    claim had ended before the reservation did, and the teardown settles it."""
+    until = datetime.now(timezone.utc) + timedelta(minutes=5 if claimed else -5)
+    where = {"vlan_assignment_id": NO_ALLOCATION, "last_error": "boom", "claimed_until": until}
+    row = await stage.seed_row(P1, status="FAILED", attempts=1, **where)
+    await stage.migrate()
+    left = [(P1, "ACTIVE", NO_ALLOCATION, "boom")]
+    assert await stage.written() == left
+    async with stage.sessions() as s:
+        stored = (await s.get(L2PortAssignment, row)).claimed_until
+    assert stored.replace(tzinfo=timezone.utc) == until
+    await stage.freeze()
+    assert await stage.teardown() == []
+    if claimed:
+        assert await stage.tick() == []
+        assert await stage.written() == left
+        await stage.end_claims()
+        assert await stage.tick() == []
+    assert await stage.written() == []
+    assert (await stage.last_error(row)).endswith("the reservation has ended; it was: boom")
+
+
+async def a_claimed_join_of_a_live_reservation(stage: RunHistoryStage) -> None:
+    """The same row while its reservation is live is joined once the claim has ended."""
+    await stage.seed_n1()
+    until = datetime.now(timezone.utc) + timedelta(minutes=5)
+    where = {"vlan_assignment_id": NO_ALLOCATION, "last_error": "boom", "claimed_until": until}
+    row = await stage.seed_row(P1, status="FAILED", attempts=1, **where)
+    await stage.migrate()
+    assert await stage.tick(P1) == []
+    await stage.end_claims()
+    assert await stage.tick(P1) == [("add_to_vlan", P1, stage.vlan)]
+    assert await stage.row(row) == ("ACTIVE", "ACTIVE", stage.n1)

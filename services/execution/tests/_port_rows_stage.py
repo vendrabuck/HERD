@@ -534,7 +534,8 @@ async def a_removal_refused_with_a_pinned_reason(
     await stage.settle_by_hand(n0_row.id, stage.older_vlan)
     stage.pin(None)
     second = await stage.a_second_number_on_the_port()
-    assert await stage.tick() == []
+    # No row names N0 now, so the tick releases it.
+    assert await stage.tick() == [("delete_vlan", None, stage.older_vlan)]
     await stage.redrive()
     if cause == "switch_not_found":
         assert stage.port_calls() == []

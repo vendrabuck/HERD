@@ -1095,19 +1095,26 @@ async def test_tick_skips_non_retryable_l2_and_l3_rows(monkeypatch):
 @pytest.mark.asyncio
 async def test_tick_skips_frozen_l2_and_l3_build_rows(monkeypatch):
     """Direction-scoped freeze applies uniformly across layers: a frozen reservation's
-    build-direction L2 and L3 rows are never driven. Since issue #1190 the selects
-    leave them out (counted excluded_frozen, rows_due 0), where before they were loaded
-    and counted skipped_frozen."""
+    build-direction L2 (on a stored allocation) and L3 rows are never driven. Since issue
+    #1190 the selects leave them out (counted excluded_frozen, rows_due 0), where before
+    they were loaded and counted skipped_frozen."""
     from app.models.l2_port_assignment import L2PortAssignment
     from app.models.route_assignment import RouteAssignment
+    from app.models.vlan_assignment import VlanAssignment
 
     monkeypatch.setattr(settings, "wiring_retry_batch_size", 20)
     await _seed_state(frozen=True)
+    allocation = uuid.uuid4()
     async with TestSessionLocal() as s:
+        s.add(
+            VlanAssignment(
+                id=allocation, reservation_id=uuid.UUID(RES_ID), fabric_id=uuid.uuid4(), vlan_id=100
+            )
+        )
         s.add(
             L2PortAssignment(
                 reservation_id=uuid.UUID(RES_ID),
-                vlan_assignment_id=uuid.uuid4(),
+                vlan_assignment_id=allocation,
                 switch_device_id=uuid.UUID(SWITCH_ID),
                 port="0/0/1",
                 intended="ACTIVE",
