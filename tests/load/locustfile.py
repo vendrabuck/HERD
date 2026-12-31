@@ -2097,7 +2097,8 @@ REHEARSAL_SETUP_ROW = "/api/inventory [import rehearsal setup]"
 REHEARSAL_ROW = "/api/inventory/import/rehearsal [50 devices]"
 BESIDE_REHEARSAL_ROW = "/api/inventory/devices [beside a rehearsal]"
 # (method, row): the p95 the run fails above, in ms.
-IMPORT_REHEARSAL_LIMITS_MS = {("POST", REHEARSAL_ROW): 3000, ("GET", BESIDE_REHEARSAL_ROW): 1000}
+# The rehearsal's is about three and a half times the 340 ms it takes on a 32-core host.
+IMPORT_REHEARSAL_LIMITS_MS = {("POST", REHEARSAL_ROW): 1200, ("GET", BESIDE_REHEARSAL_ROW): 1000}
 
 
 class ImportRehearser(HerdUser):
