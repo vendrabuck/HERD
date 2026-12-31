@@ -36,6 +36,7 @@ from sqlalchemy.pool import StaticPool
 from tests import test_nats_consumer_wiring_changed as l1
 from tests._ended_stage import CUTS, LONG_AGO, NIL, EndedStage
 from tests._held_allocation_stage import P1
+from tests._save_at_the_end_stage import ORDERS, STEPS, SaveAtTheEndStage, a_save_beside_the_end
 from tests._settle_stage import PACKAGE_PIN
 from tests._upstream_stub import StubUpstreamReader, always
 
@@ -79,6 +80,12 @@ async def test_one_tick_releases_what_a_pass_was_cut_off_before_releasing(stage,
     stage.deletes = []
     await stage.tick()
     assert (stage.stats["ended_allocations"], stage.deletes) == (0, [])
+
+
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("step", STEPS)
+async def test_a_save_still_running_at_the_end_leaves_no_number_and_no_port(stage, step, order):
+    await a_save_beside_the_end(SaveAtTheEndStage(stage.sessions), step, order)
 
 
 HOLDS = [

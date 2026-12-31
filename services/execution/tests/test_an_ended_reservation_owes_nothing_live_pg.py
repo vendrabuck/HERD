@@ -9,6 +9,8 @@ in both orders with the first SEEN at the step, and at the same moment over many
   allocation is released once, and each switch HERD created its VLAN on is asked once;
 - the end of a live reservation with a pending join, beside a retry that numbers the join:
   at most two ticks later no allocation of the reservation is ACTIVE and no port is joined;
+- a fork save held at each of `STEPS` while its reservation is frozen, ticked, and torn down
+  (_save_at_the_end_stage.py): no number is released under a port, and nothing is left;
 - a row another transaction has locked is passed over and never waited for.
 
 Used ledger (issue #819): every test runs in a scratch schema of its own, built from the models
@@ -50,6 +52,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._ended_stage import CUTS, LONG_AGO, NIL, EndedStage
 from tests._held_allocation_stage import P1
+from tests._save_at_the_end_stage import ORDERS, STEPS, SaveAtTheEndStage, a_save_beside_the_end
 from tests._settle_stage import REASON
 
 _PG = pg_live_target()
@@ -311,6 +314,12 @@ async def test_a_reservation_that_ends_after_the_read_is_left_to_a_later_tick(st
     assert (await stage.n1_status(), stage.deletes) == ("ACTIVE", [])
     await stage.tick()
     await _released_once(stage, stage.n1, "the next tick")
+
+
+@pytest.mark.parametrize("order", ORDERS)
+@pytest.mark.parametrize("step", STEPS)
+async def test_a_save_still_running_at_the_end_leaves_no_number_and_no_port(stage, step, order):
+    await a_save_beside_the_end(SaveAtTheEndStage(stage.sessions), step, order)
 
 
 @pytest.mark.parametrize("layer", ["l1", "l2"])
