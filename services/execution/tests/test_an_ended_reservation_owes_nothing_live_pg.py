@@ -26,13 +26,11 @@ HERD_TEST_PG_REQUIRED, herd_common.pg_live_suite).
 from __future__ import annotations
 
 import asyncio
-import functools
 import os
 import random
 import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -42,7 +40,11 @@ from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.schemas.wiring_settle import WiringRowSettleRequest
 from app.services import owes_nothing, vlan_service
-from app.services.nats_consumer import WIRING_UNRESOLVABLE_REASON, _teardown_from_ledgers
+from app.services.nats_consumer import (
+    WIRING_PASS_LOCK_PREFIX,
+    WIRING_UNRESOLVABLE_REASON,
+    _teardown_from_ledgers,
+)
 from app.services.wiring_retry_service import run_wiring_retry_tick
 from app.services.wiring_settle import (
     SettleRefused,
@@ -51,10 +53,10 @@ from app.services.wiring_settle import (
     settle_wiring_row,
 )
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from tests import test_nats_consumer_wiring_changed as l1
+from tests import _l1_line as l1
 from tests._ended_stage import CUTS, LONG_AGO, NIL, EndedStage
 from tests._held_allocation_stage import P1
 from tests._save_at_the_end_stage import ORDERS, STEPS, SaveAtTheEndStage, a_save_beside_the_end
@@ -64,7 +66,6 @@ from tests._unpaired_hops_stage import (
     a_save_cut_at_every_step,
     a_save_that_lost_its_slot,
 )
-from tests.test_wiring_lag_sweep_live_pg import _terminate_lock_backend
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -366,10 +367,23 @@ async def test_a_locked_row_is_passed_over_and_settled_by_the_next_tick(stage, l
 
 async def test_a_save_that_lost_its_slot_settles_no_hop_a_newer_save_recorded(stage):
     """The older save's lock connection is ended while it drives Layer 1."""
-    lab = SimpleNamespace(res=l1.RES_ID)
-    await a_save_that_lost_its_slot(
-        stage, functools.partial(_terminate_lock_backend, stage.sessions, lab)
-    )
+    held = """
+        FROM pg_locks AS l, (SELECT hashtext(:key)::bigint AS k) AS h
+        WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+          AND l.classid::bigint = ((h.k >> 32) & 4294967295)
+          AND l.objid::bigint = (h.k & 4294967295)
+    """
+    key = {"key": f"{WIRING_PASS_LOCK_PREFIX}{l1.RES_ID}"}
+
+    async def _end_its_connection() -> None:
+        async with stage.sessions() as s:
+            ended = await s.scalars(text(f"SELECT pg_terminate_backend(l.pid) {held}"), key)
+            assert list(ended) == [True]
+            async with asyncio.timeout(20):
+                while await s.scalar(text(f"SELECT count(*) {held}"), key):
+                    await asyncio.sleep(0.02)
+
+    await a_save_that_lost_its_slot(stage, _end_its_connection)
 
 
 async def test_a_claim_taken_while_the_settle_waits_to_write_is_respected(stage):

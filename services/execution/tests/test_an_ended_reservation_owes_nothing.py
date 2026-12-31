@@ -47,7 +47,7 @@ from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
-from tests import test_nats_consumer_wiring_changed as l1
+from tests import _l1_line as l1
 from tests._ended_stage import CUTS, LONG_AGO, NIL, Cut, EndedStage
 from tests._held_allocation_stage import P1
 from tests._save_at_the_end_stage import ORDERS, STEPS, SaveAtTheEndStage, a_save_beside_the_end

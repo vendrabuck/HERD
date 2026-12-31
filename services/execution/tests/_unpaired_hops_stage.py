@@ -29,7 +29,7 @@ from app.services import nats_consumer, owes_nothing
 from app.services.nats_consumer import handle_reservation_event
 from sqlalchemy import delete, event, select, update
 
-from tests import test_nats_consumer_wiring_changed as l1
+from tests import _l1_line as l1
 from tests._ended_stage import LONG_AGO, Cut, EndedStage
 from tests._upstream_stub import StubUpstreamReader, always
 
