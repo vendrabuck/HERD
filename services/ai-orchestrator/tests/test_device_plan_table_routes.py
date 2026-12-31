@@ -747,7 +747,10 @@ async def test_a_mapping_that_cannot_be_used_makes_no_plan(world, parts, code):
     "parts", [{"separator": "pipe"}, {"header_line": "-1"}, {"held_back": ["x"]}]
 )
 async def test_a_part_outside_its_choices_is_a_422(world, parts):
-    assert (await _draft(world, **parts)).status_code == 422
+    resp = await _draft(world, **parts)
+    assert resp.status_code == 422
+    [entry] = resp.json()["detail"]
+    assert entry["loc"][1] == next(iter(parts))
     assert not world.inventory.requests
 
 
