@@ -282,6 +282,12 @@ If the answer to a create-only template import is lost, the stored templates do 
 whether that import created them: a template records who last updated it, not who created
 it. Sending the same file again is safe, and rejects every name that is stored by then.
 
+A device row finds its template by name, whatever became of that template's own row. When
+a create-only template import rejects a template because the name is stored, a device
+file imported after it creates its devices on the stored template, which can have other
+fields than the one in your file. Read the report of the template import first, and leave
+out the devices whose template it rejected.
+
 ### Devices
 
 JSON export is an object with a `resource`, a `version`, and an `items` list;

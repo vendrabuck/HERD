@@ -676,28 +676,38 @@ async def test_the_mode_asks_the_database_no_more_than_an_import_without_it(clie
     assert counts[1] == counts[0] > 0
 
 
-@pytest.mark.parametrize("name", ["X", "Y "])
+@pytest.mark.parametrize(
+    "kind, name, row",
+    [
+        ("devices", "X", DEVICE),
+        ("devices", "Y ", DEVICE),
+        ("templates", "X", DEVICE_TEMPLATE),
+        ("templates", "Y ", DEVICE_TEMPLATE),
+        ("templates", "Port", PORT_TEMPLATE),
+        ("templates", "Dynamic", DYNAMIC_TEMPLATE),
+    ],
+)
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
-@pytest.mark.parametrize("kind", KINDS)
 async def test_a_name_taken_after_the_judgment_is_never_updated(
-    client, monkeypatch, kind, dry_run, name
+    client, monkeypatch, kind, name, row, dry_run
 ):
     """The judgment says the name is free and a stored row has it when the row is written:
-    the insert refuses it with the same reason, and the stored row keeps every value."""
+    the insert refuses it with the same reason, and the stored row keeps every value. For
+    a template of each type, by a row an import without the mode would update it with."""
 
     async def judged_free(*_args):
         return None
 
     monkeypatch.setattr(bulk_service, "_create_only_refusal", judged_free)
     before = await _tables()
-    items = [{"name": name, **ROW[kind]}, {"name": "N", **ROW[kind]}]
+    items = [{"name": name, **row}, {"name": "N", **row}]
     resp = await _post(
         client, kind, _file(kind, items, "json"), "json", dry_run, create_only="true"
     )
     assert resp.status_code == 200, resp.text
     assert resp.content == _answer([(name, TAKEN[kind](name)), ("N", "create")], dry_run)
     after = await _tables()
-    assert [row for row in after[TABLE[kind]] if row["name"] != "N"] == before[TABLE[kind]]
+    assert [r for r in after[TABLE[kind]] if r["name"] != "N"] == before[TABLE[kind]]
     async with SessionLocal() as db:
         members = (await db.execute(select(DeviceGroupDevice.device_id))).scalars().all()
     joined = kind == "devices" and not dry_run

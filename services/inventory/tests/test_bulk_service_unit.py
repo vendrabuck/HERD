@@ -12,6 +12,7 @@ import json
 import sqlite3
 import uuid
 import weakref
+from unittest.mock import AsyncMock
 
 import pytest
 from app.database import Base
@@ -54,7 +55,7 @@ from sqlalchemy.exc import (
     InvalidRequestError,
     PendingRollbackError,
 )
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
 engine = create_async_engine(TEST_DATABASE_URL, echo=False)
@@ -381,6 +382,7 @@ async def _seed_named(db, kind: str, *names: str) -> None:
         ("x", False),
         ("X ", False),
         ("N", False),
+        (_LONG_NAME[:-1], False),
     ],
 )
 @pytest.mark.parametrize("kind", _KINDS)
@@ -447,6 +449,18 @@ async def test_a_row_is_judged_by_its_name_before_the_rest_of_it(db_setup, kind,
             else:
                 assert (refused.row, refused.action) == (row, "reject")
                 assert (refused.identity, refused.reason) == refusal
+
+
+@pytest.mark.parametrize("create_only", [False, True], ids=["no-mode", "create-only"])
+@pytest.mark.parametrize("kind", _KINDS)
+async def test_a_nul_in_a_name_is_refused_before_the_database_is_asked(kind, create_only):
+    """PostgreSQL refuses a statement that carries one, where SQLite answers it, so the order
+    is pinned by a session that nothing may be asked of. The space makes both judgments ask."""
+    model, _, taken_detail = _KINDS[kind]
+    db = AsyncMock(spec=AsyncSession)
+    with pytest.raises(ValidationError):
+        await _refused_for_its_name(db, 0, "X\0 ", model, kind, taken_detail, create_only)
+    assert db.mock_calls == []
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
