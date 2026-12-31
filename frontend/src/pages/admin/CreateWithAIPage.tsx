@@ -92,7 +92,7 @@ function DevicePlans({ status }: { status: AIStatusResponse }) {
         failure={drafting.failure}
         aiOffReason={aiOffReason}
       />
-      <PlanList />
+      <PlanList draftLostAt={drafting.lostAt} />
     </>
   );
 }

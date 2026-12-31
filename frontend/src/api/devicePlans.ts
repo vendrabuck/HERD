@@ -34,12 +34,18 @@ async function fetchDevicePlan(id: string): Promise<DevicePlan> {
   return resp.data;
 }
 
-export function useDevicePlans(skip: number, limit: number) {
+/**
+ * A page of the plans. While a draft of this page is lost (`draftLostAt`) it is read again
+ * every few seconds: the service may still be making that plan, minutes after the browser
+ * gave up, and the person is told to look for it here before they draft again.
+ */
+export function useDevicePlans(skip: number, limit: number, draftLostAt: number | null) {
   return useQuery({
     queryKey: [...DEVICE_PLANS_KEY, "list", skip, limit],
     queryFn: () => fetchDevicePlans(skip, limit),
     placeholderData: keepPreviousData,
     staleTime: 0,
+    refetchInterval: pollWhileInFlight<DevicePlanPage>(() => draftLostAt),
   });
 }
 

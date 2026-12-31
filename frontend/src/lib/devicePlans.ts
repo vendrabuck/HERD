@@ -146,7 +146,7 @@ export function planInFlightSince(plan: DevicePlan, confirmLostAt: number | null
 // --- What a request that failed says -------------------------------------------------
 
 /** A draft, a refinement, or a plan of the rest: each makes a new plan or none. */
-export const NEW_PLAN_LOST_TEXT = answerLostText("the plan may have been made", "the list of plans");
+export const NEW_PLAN_LOST_TEXT = answerLostText("the plan may have been made, or may still be made", "the list of plans");
 
 export const CONFIRM_LOST_TEXT =
   "No usable answer came back, so the devices may have been created. This page keeps reading the plan and shows what was recorded. Confirming again is safe: a plan is written once.";

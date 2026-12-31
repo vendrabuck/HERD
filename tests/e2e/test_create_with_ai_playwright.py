@@ -8,6 +8,7 @@ In a real browser, against the real services and the scripted AI mock, whose
   created again; the typed password is nowhere in the page, its storage, or an answer;
 - a draft that makes no plan says why in the service's words, and a value the text did not
   hold is marked, and stays pointed at when a remark's words take the mark off;
+- a draft whose answer is cut shows in the list once the service has made its plan;
 - a confirm whose answer is cut is never called failed: the page shows what was recorded;
 - the page is not there for a regular user, and says that it is off while it is.
 
@@ -226,6 +227,29 @@ def test_a_draft_that_makes_no_plan_says_why_and_an_invented_value_is_marked(pw_
     expect(_row(page, first)).not_to_contain_text("not found in the text")
     expect(_row(page, second)).to_contain_text("changed, was no value")
     expect(_row(page, second)).not_to_contain_text("not found")
+
+
+def test_a_draft_whose_answer_is_cut_shows_in_the_list_once_it_is_made(pw_page, lab):
+    """The browser loses the answer first, and the service stores the plan after that."""
+    page, template, (first, *_) = pw_page, lab["template"], lab["names"]
+    sent = []
+
+    def cut(route) -> None:
+        sent.append(route.request.post_data_json)
+        route.abort("connectionreset")
+
+    page.route(
+        "**/api/ai/admin/plans", lambda r: cut(r) if r.request.method == "POST" else r.fallback()
+    )
+    _draft(page, template, f"{first} 192.0.2.1")
+    expect(page.get_by_role("alert")).to_contain_text(
+        "the plan may have been made, or may still be made", timeout=WAIT_MS
+    )
+    listed = page.get_by_role("link", name=f"1 device from {template['name']}", exact=True)
+    expect(listed).to_have_count(0)
+    pw_api(page, "POST", "/ai/admin/plans", json=sent[0])
+    expect(listed).to_be_visible(timeout=WAIT_MS)
+    assert len(sent) == 1, "the page drafts nothing again by itself"
 
 
 def test_a_confirm_whose_answer_is_cut_shows_what_was_recorded(pw_page, lab):

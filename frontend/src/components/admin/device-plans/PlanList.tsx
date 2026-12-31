@@ -15,10 +15,13 @@ import type { DevicePlanSummary } from "@/types/devicePlan.types";
 
 const PAGE_SIZE = 20;
 
-/** The person's own plans and every confirmed one, newest first (AI-PLAN-16). */
-export function PlanList() {
+/**
+ * The person's own plans and every confirmed one, newest first (AI-PLAN-16), read again by
+ * itself after a draft whose answer was lost at `draftLostAt`.
+ */
+export function PlanList({ draftLostAt }: { draftLostAt: number | null }) {
   const [skip, setSkip] = useState(0);
-  const query = useDevicePlans(skip, PAGE_SIZE);
+  const query = useDevicePlans(skip, PAGE_SIZE, draftLostAt);
   const state = loadState(useHeldFailure(query, isDevicePlanPage), noItems, isDevicePlanPage);
   const items = state === "loaded" ? (query.data?.items ?? []) : [];
   // An open plan that a newer one came from looks like it and can still be confirmed.

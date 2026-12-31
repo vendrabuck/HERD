@@ -3495,14 +3495,16 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   Enforced in: `frontend/src/lib/devicePlans.ts` (`planFailureText`); `frontend/src/lib/removalOutcome.ts` (`REFUSES_WITH_A_CODE`) \
   Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`%s is told in the service's words, and the page stays usable`, `the feature is switched off while the page is open: the confirm says so, and the next status takes the page away`, `the template was deleted: the form no longer holds it, and a confirm of a plan of it is refused`, `the session ended between the review and the confirm: one confirm, one refresh, and what is said is a refusal`)
 - **AI-PLAN-25.** Any other failure, a 2xx that is no whole plan or, for a confirm, another
-  plan included, is never called failed: the page says that the plan may have been made, or
-  the devices created, sends nothing again by itself, and reads the plans again. After a lost confirm it goes on
-  reading the plan until the service has marked it, and shows what was recorded. A failed
-  read is said with its reason and Retry, never as an empty list or as waiting. An answer
-  that arrives after the person left the screen it was asked on is told in a toast and moves
-  nobody; a second draft waits for the first while the page is open. \
-  Enforced in: `frontend/src/lib/devicePlans.ts` (`isDevicePlan`, `isDevicePlanPage`, `CONFIRM_LOST_TEXT`); `frontend/src/hooks/useNewPlan.ts` (`useNewPlan`); `frontend/src/components/admin/device-plans/PlanView.tsx` (`PlanView`); `frontend/src/components/admin/device-plans/PlanList.tsx` (`PlanList`) \
-  Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`%s with %s is said to be not known, never to have failed, and is not sent again`, `a confirm answered with another plan is no answer`, `a confirm whose answer was lost shows what the service recorded`, `the list with %s is said not to be read, never to be empty, and Retry brings it`, `a plan with %s is said not to be read, offers nothing to confirm, and Retry brings it`, `%s %s after the person left the page is told in a toast and moves nobody`, `a draft that ends while another plan is on screen leaves that plan there, and holds a second draft until then`); `frontend/src/test/lib/devicePlans.test.ts` (`a plan whose %s is %s is not`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_confirm_whose_answer_is_cut_shows_what_was_recorded`)
+  plan included, is never called failed: the page says that the plan may have been made or
+  may still be, or that the devices may have been created, sends nothing again by itself,
+  and reads the plans again. After a lost draft it goes on reading the list of plans until
+  the next draft is sent, since the service may still be making that plan. After a lost
+  confirm it goes on reading the plan until the service has marked it, and shows what was
+  recorded. A failed read is said with its reason and Retry, never as an empty list or as
+  waiting. An answer that arrives after the person left the screen it was asked on is told
+  in a toast and moves nobody; a second draft waits for the first while the page is open. \
+  Enforced in: `frontend/src/lib/devicePlans.ts` (`isDevicePlan`, `isDevicePlanPage`, `NEW_PLAN_LOST_TEXT`, `CONFIRM_LOST_TEXT`); `frontend/src/hooks/useNewPlan.ts` (`useNewPlan`); `frontend/src/api/devicePlans.ts` (`useDevicePlans`); `frontend/src/components/admin/device-plans/PlanView.tsx` (`PlanView`); `frontend/src/components/admin/device-plans/PlanList.tsx` (`PlanList`) \
+  Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`%s with %s is said to be not known, never to have failed, and is not sent again`, `a confirm answered with another plan is no answer`, `a confirm whose answer was lost shows what the service recorded`, `a draft whose answer was lost shows in the list when the service has made it, until the next draft`, `the list with %s is said not to be read, never to be empty, and Retry brings it`, `a plan with %s is said not to be read, offers nothing to confirm, and Retry brings it`, `%s %s after the person left the page is told in a toast and moves nobody`, `a draft that ends while another plan is on screen leaves that plan there, and holds a second draft until then`); `frontend/src/test/lib/devicePlans.test.ts` (`a plan whose %s is %s is not`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_draft_whose_answer_is_cut_shows_in_the_list_once_it_is_made`, `test_a_confirm_whose_answer_is_cut_shows_what_was_recorded`)
 
 **Out of scope.** More than 50 devices and file uploads, templates, device groups, access,
 ports, cables, a conversation, and changing or deleting a device (ADR 0020). The import

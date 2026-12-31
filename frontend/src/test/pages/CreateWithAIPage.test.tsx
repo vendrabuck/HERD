@@ -787,6 +787,29 @@ describe("Create with AI: a lost, late, or wrong-shaped answer of each request (
     expect(service.bodiesOf("confirm")).toHaveLength(1);
   });
 
+  it("a draft whose answer was lost shows in the list when the service has made it, until the next draft", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const service = fakeService();
+    service.answers.draft = () => HttpResponse.error();
+    const user = await send("draft", service);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "No usable answer came back, so the plan may have been made, or may still be made. Check the list of plans before trying again.",
+    );
+    expect(await screen.findByText("No plans yet")).toBeVisible();
+    service.stored.set(PLAN_A, plan());
+    await vi.advanceTimersByTimeAsync(4_500);
+    expect(await screen.findByRole("link", { name: "2 devices from Leaf switch" })).toBeVisible();
+    expect(service.bodiesOf("draft")).toHaveLength(1);
+    // A refusal says that no plan was made, so there is none to wait for.
+    service.answers.draft = coded(422, "no_devices", "The assistant found no device in the text, so no plan was made.");
+    await user.click(button("Draft plan"));
+    expect(await screen.findByText(/found no device/)).toBeVisible();
+    await flushPending();
+    const reads = service.bodiesOf("list").length;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(service.bodiesOf("list")).toHaveLength(reads);
+  });
+
   it.each(nothing)("the list with %s is said not to be read, never to be empty, and Retry brings it", async (_what, answer) => {
     const service = fakeService(plan());
     service.answers.list = answer;
