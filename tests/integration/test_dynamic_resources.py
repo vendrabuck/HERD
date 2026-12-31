@@ -650,11 +650,12 @@ async def test_a_booking_with_an_instance_keeps_the_drawing_it_named(
 ):
     """Issue #2553, RES-TOPO-9: the topology is saved while the instance is being made. The
     reservation's drawing is the revision that was booked, not the one stored when the
-    instance is ready."""
+    instance is ready. The two differ in the node's place: a save that changes only a
+    device's label makes no version (TOPO-STRIP-4), so there would be nothing to mix up."""
 
-    def canvas(label: str) -> dict:
-        data = {"device": {"id": fresh_device["id"]}, "label": label}
-        return {"nodes": [{"id": "n", "data": data, "position": {"x": 0, "y": 0}}], "edges": []}
+    def canvas(x: int) -> dict:
+        data = {"device": {"id": fresh_device["id"]}}
+        return {"nodes": [{"id": "n", "data": data, "position": {"x": x, "y": 0}}], "edges": []}
 
     made = await admin_client.post(
         "/cabling/topologies", json={"name": f"int-dyn-booked-{uuid.uuid4().hex[:8]}"}
@@ -662,14 +663,14 @@ async def test_a_booking_with_an_instance_keeps_the_drawing_it_named(
     made.raise_for_status()
     topology_id = made.json()["id"]
 
-    async def save(revision: int, label: str) -> None:
-        body = {"canvas_data": canvas(label), "expected_revision": revision}
+    async def save(revision: int, x: int) -> None:
+        body = {"canvas_data": canvas(x), "expected_revision": revision}
         saved = await admin_client.put(f"/cabling/topologies/{topology_id}", json=body)
         assert saved.status_code == 200, saved.text
 
     reservation = device_id = None
     try:
-        await save(0, "booked")
+        await save(0, 100)
         reservation = await _reserve_dynamic(
             admin_client,
             fresh_device["id"],
@@ -677,7 +678,9 @@ async def test_a_booking_with_an_instance_keeps_the_drawing_it_named(
             topology_id=topology_id,
             topology_revision=1,
         )
-        await save(1, "saved since")
+        await save(1, 200)
+        versions = await admin_client.get(f"/cabling/topologies/{topology_id}/versions")
+        assert versions.json()["total"] == 2, "the save made no version of its own"
         waiting = (await admin_client.get(f"/reservations/{reservation['id']}")).json()
         assert waiting["status"] == "PENDING_PROVISION", "the save came after the instance"
         active = await _poll_reservation_status(admin_client, reservation["id"], "ACTIVE")
@@ -685,7 +688,7 @@ async def test_a_booking_with_an_instance_keeps_the_drawing_it_named(
         device_id = _dynamic_device_id(active, fresh_device["id"])
         fork = await admin_client.get(f"/reservations/{reservation['id']}/fork")
         assert fork.status_code == 200, fork.text
-        assert [n["data"]["label"] for n in fork.json()["canvas_data"]["nodes"]] == ["booked"]
+        assert [n["position"]["x"] for n in fork.json()["canvas_data"]["nodes"]] == [100]
     finally:
         if reservation is not None:
             await _cancel_and_drain(admin_client, reservation["id"], device_id)
