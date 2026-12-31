@@ -95,14 +95,16 @@ def _a_run_may_be_its_call():
     order, or a connect or disconnect there that a person started. Such a run can name its ports
     in its arguments, or spell them another way, so any of them counts; so does a run that was
     cut off before its call."""
-    model, run = L1ConnectionAssignment, ExecutionRun
-    named = (run.port_a, run.port_b)
-    by_hand = and_(run.initiator != RunInitiator.WIRING, run.action.in_(PAIR_ACTIONS))
+    model = L1ConnectionAssignment
+    named = (ExecutionRun.port_a, ExecutionRun.port_b)
+    by_hand = and_(
+        ExecutionRun.initiator != RunInitiator.WIRING, ExecutionRun.action.in_(PAIR_ACTIONS)
+    )
     return (
-        select(run.id)
+        select(ExecutionRun.id)
         .where(
-            run.reservation_id == model.reservation_id,
-            run.device_id == model.switch_device_id,
+            ExecutionRun.reservation_id == model.reservation_id,
+            ExecutionRun.device_id == model.switch_device_id,
             or_(and_(model.port_a.in_(named), model.port_b.in_(named)), by_hand),
         )
         .exists()
