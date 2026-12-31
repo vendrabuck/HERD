@@ -25,6 +25,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import httpx
+from herd_common.read_transaction import end_read_transaction
 from herd_common.upstream_body import WRONG_FIELD, UpstreamBodyUnusable, read_json_body
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -320,6 +321,7 @@ async def author_recipe(
     previous_meta = existing.driver_metadata_json if existing else None
     feedback = admin_feedback
 
+    await end_read_transaction(db)
     try:
         driver_py, metadata, explanation, report, attempts = await _draft_until_valid(
             ai,

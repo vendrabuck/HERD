@@ -318,6 +318,31 @@ describe("AIAssistantTab (streaming chat)", () => {
     expect(screen.getByText(/2 iterations/)).toBeInTheDocument();
   });
 
+  it("shows each write of a turn that could not be saved on a line of its own", async () => {
+    // Issue #2559 (AI-TURN-13): nothing stored tells of these writes, so the bubble does.
+    const message = [
+      "Assistant call failed",
+      "",
+      "Actions that landed before the failure:",
+      "- propose_config_change",
+      "",
+      "Actions whose outcome is not known:",
+      "- schedule_config_apply: look under Scheduled applies on the device's page before asking for it again",
+    ].join("\n");
+    server.use(
+      http.post(STREAM_URL, () => sseStream([{ event: "error", data: { message } }])),
+    );
+    renderWithProviders(<ChatHarness />);
+    fireEvent.change(screen.getByTestId("assistant-input"), {
+      target: { value: "rename it" },
+    });
+    fireEvent.click(screen.getByTestId("assistant-send"));
+
+    const bubble = await screen.findByText(/^Assistant call failed/);
+    expect(bubble.textContent).toBe(message);
+    expect(bubble.closest(".whitespace-pre-wrap")).not.toBeNull();
+  });
+
   it("shows an error bubble and toasts on an error event mid-stream", async () => {
     server.use(
       http.post(STREAM_URL, () =>

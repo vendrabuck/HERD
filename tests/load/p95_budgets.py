@@ -218,6 +218,10 @@ _DEVICE_PLANS_ONLY = (
     "DevicePlanner runs alone, only under `make test-load-device-plans` (issue #2592), which "
     "judges itself; no nightly records it"
 )
+_ASSISTANT_TURNS_ONLY = (
+    "AssistantCrowd runs alone, only under `make test-load-assistant-turns` (issue #2557), "
+    "which judges itself; no nightly records it"
+)
 _IMPORT_REHEARSALS_ONLY = (
     "ImportRehearser runs alone, only under `make test-load-import-rehearsals` (issue #2610), "
     "which judges itself; no nightly records it"
@@ -289,6 +293,12 @@ NOT_IN_THE_DATA = {
     "POST /api/ai/admin/plans [50 devices]": _DEVICE_PLANS_ONLY,
     "POST /api/ai/admin/plans/[id]/confirm [50 devices]": _DEVICE_PLANS_ONLY,
     "GET /api/inventory/devices [beside a plan confirm]": _DEVICE_PLANS_ONLY,
+    "GET /api [assistant turn setup]": _ASSISTANT_TURNS_ONLY,
+    "POST /api [assistant turn setup]": _ASSISTANT_TURNS_ONLY,
+    "PUT /api [assistant turn setup]": _ASSISTANT_TURNS_ONLY,
+    "DELETE /api [assistant turn setup]": _ASSISTANT_TURNS_ONLY,
+    "POST /api/ai/reservations/[id]/assistant [slow answer]": _ASSISTANT_TURNS_ONLY,
+    "GET /api/ai/quota [beside slow turns]": _ASSISTANT_TURNS_ONLY,
     "POST /api/inventory [import rehearsal setup]": _IMPORT_REHEARSALS_ONLY,
     "GET /api/inventory [import rehearsal setup]": _IMPORT_REHEARSALS_ONLY,
     "DELETE /api/inventory [import rehearsal setup]": _IMPORT_REHEARSALS_ONLY,

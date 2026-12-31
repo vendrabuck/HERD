@@ -97,6 +97,10 @@ class AssistantConversation(Base):
         server_default=func.now(),
         nullable=False,
     )
+    # The turn that runs in this conversation, and when its hold ends by itself
+    # (`conversation_turn`, AI-CONV-14). Both null while none runs.
+    turn_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    turn_held_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     messages: Mapped[list[AssistantMessage]] = relationship(
         "AssistantMessage",
