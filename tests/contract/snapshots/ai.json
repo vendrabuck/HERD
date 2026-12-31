@@ -9,6 +9,14 @@
       "/admin/plans"
     ],
     [
+      "POST",
+      "/admin/plans/table"
+    ],
+    [
+      "POST",
+      "/admin/plans/table/columns"
+    ],
+    [
       "GET",
       "/admin/plans/{plan_id}"
     ],
@@ -118,6 +126,24 @@
       ],
       "type": "object"
     },
+    "Body_draft_plan_from_table_admin_plans_table_post": {
+      "properties": {
+        "file": "string",
+        "fill": "anyOf",
+        "header_line": "anyOf",
+        "held_back": "array",
+        "mapping": "anyOf",
+        "separator": "anyOf",
+        "template_id": "string",
+        "topology_type": "string"
+      },
+      "required": [
+        "file",
+        "template_id",
+        "topology_type"
+      ],
+      "type": "object"
+    },
     "Body_generate_generate_post": {
       "properties": {
         "end_time": "anyOf",
@@ -127,6 +153,19 @@
       },
       "required": [
         "prompt"
+      ],
+      "type": "object"
+    },
+    "Body_read_table_columns_admin_plans_table_columns_post": {
+      "properties": {
+        "file": "string",
+        "header_line": "anyOf",
+        "separator": "anyOf",
+        "template_id": "string"
+      },
+      "required": [
+        "file",
+        "template_id"
       ],
       "type": "object"
     },
@@ -418,6 +457,7 @@
         "problem": "anyOf",
         "refused": "integer",
         "rows": "array",
+        "source_table": "anyOf",
         "state": "string",
         "template_name": "string",
         "topology_type": "string"
@@ -454,6 +494,7 @@
         "reason": "anyOf",
         "refused": "anyOf",
         "result": "anyOf",
+        "source": "anyOf",
         "values": "object",
         "waits_for": "array"
       },
@@ -624,6 +665,63 @@
       "required": [],
       "type": "string"
     },
+    "RowSource": {
+      "properties": {
+        "extra_cells": "boolean",
+        "last_line": "integer",
+        "line": "integer",
+        "long_line": "boolean",
+        "looks_like_credential": "array",
+        "short_line": "boolean",
+        "written": "object"
+      },
+      "required": [
+        "extra_cells",
+        "last_line",
+        "line",
+        "long_line",
+        "looks_like_credential",
+        "short_line",
+        "written"
+      ],
+      "type": "object"
+    },
+    "SourceColumn": {
+      "properties": {
+        "fields": "array",
+        "header": "anyOf",
+        "is_name": "boolean",
+        "number": "integer",
+        "trimmed": "integer",
+        "use": "string"
+      },
+      "required": [
+        "number",
+        "use"
+      ],
+      "type": "object"
+    },
+    "SourceTable": {
+      "properties": {
+        "columns": "array",
+        "empty_lines": "integer",
+        "filled": "object",
+        "header_line": "integer",
+        "lines_above": "integer",
+        "mapped_by": "string",
+        "separator": "string"
+      },
+      "required": [
+        "columns",
+        "empty_lines",
+        "filled",
+        "header_line",
+        "lines_above",
+        "mapped_by",
+        "separator"
+      ],
+      "type": "object"
+    },
     "SuggestIdentityRequest": {
       "properties": {
         "description": "anyOf",
@@ -648,6 +746,54 @@
         "model",
         "reasoning",
         "vendor"
+      ],
+      "type": "object"
+    },
+    "TableColumnResponse": {
+      "properties": {
+        "header": "string",
+        "held_back": "anyOf",
+        "number": "integer",
+        "shapes": "object",
+        "trimmed": "integer"
+      },
+      "required": [
+        "header",
+        "held_back",
+        "number",
+        "shapes",
+        "trimmed"
+      ],
+      "type": "object"
+    },
+    "TableColumnsResponse": {
+      "properties": {
+        "columns": "array",
+        "empty_lines": "integer",
+        "extra_lines": "array",
+        "header_line": "integer",
+        "header_looks_like_device": "boolean",
+        "lines_above": "integer",
+        "lines_like_headers": "array",
+        "long_lines": "array",
+        "rows": "integer",
+        "rows_over_lines": "array",
+        "separator": "string",
+        "short_lines": "array"
+      },
+      "required": [
+        "columns",
+        "empty_lines",
+        "extra_lines",
+        "header_line",
+        "header_looks_like_device",
+        "lines_above",
+        "lines_like_headers",
+        "long_lines",
+        "rows",
+        "rows_over_lines",
+        "separator",
+        "short_lines"
       ],
       "type": "object"
     },

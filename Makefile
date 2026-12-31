@@ -1478,10 +1478,11 @@ test-load-slow-drivers:  ## Run the slow-driver load test alone (needs a running
 	cd tests/load && HERD_LOAD_SLOW_DRIVERS=1 uv run locust -f locustfile.py SlowDriverCaller --host $(LOAD_HOST) --headless -u 1 -r 1 --run-time 1m --stop-timeout 60 --csv "$(HERD_LOAD_RESULTS_DIR)/slow_drivers"
 
 # More slow AI drafts at once than ai-orchestrator's pool has connections, with a quota read
-# beside them, then a confirmed plan of 50 devices beside device lists (issue #2592): judged
-# by the locustfile itself, never by the p95 budgets. No gate runs it. Needs the AI mock.
+# beside them, then confirmed plans of 50 devices and of 500 from a table beside device lists,
+# and the list of 100 plans of 500 (issues #2592 and #2608): judged by the locustfile itself,
+# never by the p95 budgets. No gate runs it. Needs the AI mock.
 test-load-device-plans:  ## Run the device plan load test alone (needs a running stack on the AI mock)
-	cd tests/load && HERD_LOAD_DEVICE_PLANS=1 uv run locust -f locustfile.py DevicePlanner --host $(LOAD_HOST) --headless -u 1 -r 1 --run-time 1m --stop-timeout 60 --csv "$(HERD_LOAD_RESULTS_DIR)/device_plans"
+	cd tests/load && HERD_LOAD_DEVICE_PLANS=1 uv run locust -f locustfile.py DevicePlanner --host $(LOAD_HOST) --headless -u 1 -r 1 --run-time 8m --stop-timeout 120 --csv "$(HERD_LOAD_RESULTS_DIR)/device_plans"
 
 # More slow assistant turns at once than ai-orchestrator's pool has connections, with a
 # quota read beside them (issue #2557): judged by the locustfile itself, never by the p95

@@ -1,4 +1,5 @@
-"""The administrator's assistant, slice 1: devices from a description (ADR 0020, #2592).
+"""The administrator's assistant: plans of devices, and drafting one from a description
+(ADR 0020, #2592). Drafting one from a table is in `device_plan_tables.py`.
 
 Every route is refused while `ai_admin_assistant_enabled` is off, then needs the admin
 role. Drafting and refining ask the model, so they need a configured provider and count
@@ -65,7 +66,7 @@ router = APIRouter(
 )
 
 
-def _refusal(exc: PlanRefused) -> HTTPException:
+def refusal_of(exc: PlanRefused) -> HTTPException:
     return HTTPException(exc.status_code, {"code": exc.code, "message": exc.message})
 
 
@@ -89,7 +90,7 @@ async def draft_plan(
             text=body.text,
         )
     except PlanRefused as exc:
-        raise _refusal(exc) from exc
+        raise refusal_of(exc) from exc
     return plan_response(plan, None, person.id)
 
 
@@ -106,7 +107,7 @@ async def refine_plan(
     try:
         plan = await flow.refine(db, ai, person, plan_id, body.remark)
     except PlanRefused as exc:
-        raise _refusal(exc) from exc
+        raise refusal_of(exc) from exc
     return plan_response(plan, None, person.id)
 
 
@@ -121,7 +122,7 @@ async def plan_again(
     try:
         plan = await flow.again(db, person, plan_id)
     except PlanRefused as exc:
-        raise _refusal(exc) from exc
+        raise refusal_of(exc) from exc
     return plan_response(plan, None, person.id)
 
 
@@ -144,7 +145,7 @@ async def confirm_plan(
             for_row=body.row_passwords,
         )
     except PlanRefused as exc:
-        raise _refusal(exc) from exc
+        raise refusal_of(exc) from exc
     return plan_response(plan, results, person.id)
 
 
@@ -157,7 +158,7 @@ async def list_plans(
 ) -> PlanPage:
     """The caller's own plans and every confirmed one, newest first."""
     plans, total = await store.page(db, person.id, skip=skip, limit=limit)
-    items = [plan_summary(plan, store.results_now(plan), person.id) for plan in plans]
+    items = [plan_summary(plan, store.outcomes_now(plan), person.id) for plan in plans]
     return PlanPage(items=items, total=total, skip=skip, limit=limit)
 
 
@@ -171,5 +172,5 @@ async def get_plan(
     try:
         plan, results = await flow.open_plan(db, person, plan_id)
     except PlanRefused as exc:
-        raise _refusal(exc) from exc
+        raise refusal_of(exc) from exc
     return plan_response(plan, results, person.id)

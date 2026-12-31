@@ -5,16 +5,17 @@ AIClient sits above the LLMProvider Protocol (app/services/llm_provider.py)
 and does not import any SDK directly. Provider implementations under
 app/services/providers/ translate to and from their respective SDK shapes.
 
-The five structured calls (propose_topology, suggest_template_identity, draft_recipe,
-draft_devices, classify_purpose) each offer one tool and read its tool_use block; all make their
-requests through AIClient._structured_call (AI-PROV-21), which forces that tool and, on
+The six structured calls (propose_topology, suggest_template_identity, draft_recipe,
+draft_devices, map_columns, classify_purpose) each offer one tool and read its tool_use block; all
+make their requests through AIClient._structured_call (AI-PROV-21), which forces that tool and, on
 an endpoint that refuses a forced tool choice, asks for it under a tool choice of auto.
 
 Public methods:
 - propose_topology: single tool_use against a per-request topology tool
   (see build_topology_tool); template_name is enum-constrained to live inventory.
 - suggest_template_identity: single tool_use against IDENTITY_SUGGEST_TOOL.
-- draft_recipe, draft_devices, classify_purpose: single tool_use against their own tools.
+- draft_recipe, draft_devices, map_columns, classify_purpose: single tool_use against their own
+  tools.
 - answer_reservation_question_with_tools: multi-turn loop dispatching HERD tools via
   ToolDispatcher; the loop logic, tool-result echoing, and iteration cap all live
   here (AIClient._turn_events), not in the provider.
@@ -805,9 +806,9 @@ class AIClient:
         """The request, or requests, of one structured call (AI-PROV-21): the reply to
         read the `tool` call from, and the tokens of every answered request.
 
-        THE one place the five structured calls (propose_topology,
-        suggest_template_identity, draft_recipe, draft_devices, classify_purpose) decide
-        how to ask.
+        THE one place the six structured calls (propose_topology,
+        suggest_template_identity, draft_recipe, draft_devices, map_columns,
+        classify_purpose) decide how to ask.
         The first request forces `tool`, the shape every endpoint that accepts a
         forced choice got before issue #1950, byte for byte, and its reply is returned
         as it comes, whatever it holds. Some Claude models refuse a forced choice with
@@ -1106,11 +1107,37 @@ class AIClient:
         """
         from app.services.device_plan import DEVICE_DRAFT_SYSTEM_PROMPT
 
-        resp, usage = await self._structured_call(
-            system=DEVICE_DRAFT_SYSTEM_PROMPT, user_content=message, tool=tool
+        return await self._one_whole_call(
+            system=DEVICE_DRAFT_SYSTEM_PROMPT,
+            message=message,
+            tool=tool,
+            event="ai_devices_draft",
         )
+
+    async def map_columns(self, *, message: str, tool: ToolSchema) -> tuple[Any, Usage]:
+        """Ask which column of a table is which field; return the call's input and usage.
+
+        `message` and `tool` are built by `device_plan_columns.mapping_message` and
+        `device_plan_columns.build_mapping_tool`; what the answer holds is judged by
+        `device_plan_columns.read_mapping`. Which replies are refused is as for
+        `draft_devices`.
+        """
+        from app.services.device_plan_columns import COLUMN_MAPPING_SYSTEM_PROMPT
+
+        return await self._one_whole_call(
+            system=COLUMN_MAPPING_SYSTEM_PROMPT,
+            message=message,
+            tool=tool,
+            event="ai_table_columns_mapped",
+        )
+
+    async def _one_whole_call(
+        self, *, system: str, message: str, tool: ToolSchema, event: str
+    ) -> tuple[Any, Usage]:
+        """The input of the one call of `tool` a reply holds, when the reply is whole."""
+        resp, usage = await self._structured_call(system=system, user_content=message, tool=tool)
         logger.info(
-            "ai_devices_draft",
+            event,
             extra={
                 "model": resp.raw_model,
                 "input_tokens": usage.input_tokens,

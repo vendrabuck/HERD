@@ -1,6 +1,6 @@
-// Plans of devices drafted by the administrators' assistant (ADR 0020, issue #2592): the
-// answers and bodies of ai-orchestrator's /admin/plans routes. The rules are AI-PLAN-1 to
-// AI-PLAN-17 in docs/specs/ai-features.md, section 8.15.
+// Plans of devices drafted by the administrators' assistant (ADR 0020, issues #2592 and
+// #2608): the answers and bodies of ai-orchestrator's /admin/plans routes. The rules are
+// sections 8.15 and, for a plan from a table, 8.17 of docs/specs/ai-features.md.
 
 export type DevicePlanState = "open" | "confirmed" | "done";
 
@@ -39,6 +39,23 @@ export interface DevicePlanRowMarks {
   missing: string[];
 }
 
+// Where a row of a table came from, and what a person should look at.
+export interface DevicePlanRowSource {
+  line: number;
+  // A later line than `line` where the row runs over more than one: a value with a line break,
+  // or a quotation mark left open, and then the devices on the lines after the first have no row.
+  last_line: number;
+  // Field key to the cell as it is written, where the value is not that cell letter for letter.
+  written: Record<string, string>;
+  // Fields whose cell looks as if it holds a password; it was copied all the same.
+  looks_like_credential: string[];
+  short_line: boolean;
+  long_line: boolean;
+  // More cells than the header or than most lines, the ones past the header's count empty: a
+  // value may be in the wrong column.
+  extra_cells: boolean;
+}
+
 export interface DevicePlanRow {
   number: number;
   name: string;
@@ -46,10 +63,39 @@ export interface DevicePlanRow {
   // The password fields the person types before the confirm.
   waits_for: string[];
   marks: DevicePlanRowMarks;
-  // Inventory's reason in the rehearsal; such a row is never sent.
+  // Inventory's reason in the rehearsal, or HERD's own for a line of a table with too many
+  // cells; such a row is never sent.
   refused: string | null;
   result: DevicePlanOutcome | null;
   reason: string | null;
+  // Only in a plan made from a table.
+  source?: DevicePlanRowSource;
+}
+
+export type DevicePlanSeparator = "comma" | "tab" | "semicolon";
+
+export interface DevicePlanSourceColumn {
+  // From 1. A column held back has its number alone; the rest is empty.
+  number: number;
+  use: "used" | "not_used" | "held_back";
+  header: string | null;
+  is_name: boolean;
+  fields: string[];
+  // How many cells, the header among them, lost spaces at an end.
+  trimmed: number;
+}
+
+// How the table of a plan was read, and where each column went.
+export interface DevicePlanSourceTable {
+  separator: DevicePlanSeparator;
+  // 0 when the table has no header.
+  header_line: number;
+  empty_lines: number;
+  lines_above: number;
+  mapped_by: "assistant" | "person";
+  // Field key to the value every row was given.
+  filled: Record<string, string>;
+  columns: DevicePlanSourceColumn[];
 }
 
 export interface DevicePlanSummary {
@@ -80,6 +126,51 @@ export interface DevicePlan extends DevicePlanSummary {
   // The lines of the text or remark, from 1, that the credential mask cut.
   masked_lines: number[];
   problem: string | null;
+  // Only in a plan made from a table; such a plan cannot be refined.
+  source_table?: DevicePlanSourceTable;
+}
+
+// What kind of text a cell holds. The assistant is told these and never gets a cell.
+export type DevicePlanCellShape =
+  | "empty"
+  | "IPv4 address"
+  | "IPv6 address"
+  | "MAC address"
+  | "whole number"
+  | "number with a point"
+  | "yes or no"
+  | "date"
+  | "host name"
+  | "one word"
+  | "several words";
+
+// A column of a table before a plan is made, as the assistant would get it.
+export interface DevicePlanTableColumn {
+  number: number;
+  header: string;
+  held_back: "password_field" | "credential_name" | "marked" | null;
+  // How many of the first cells have each shape. Empty for a column held back.
+  shapes: Partial<Record<DevicePlanCellShape, number>>;
+  trimmed: number;
+}
+
+export interface DevicePlanTableColumns {
+  separator: DevicePlanSeparator;
+  // The line taken for the headers. A guess until the person names one: every draft has to send
+  // the person's answer, and never this number unasked.
+  header_line: number;
+  // Two warnings to show beside the question. Neither holds anything back.
+  header_looks_like_device: boolean;
+  lines_like_headers: number[];
+  rows: number;
+  empty_lines: number;
+  lines_above: number;
+  short_lines: number[];
+  long_lines: number[];
+  extra_lines: number[];
+  // The first line of each row that runs over more than one.
+  rows_over_lines: number[];
+  columns: DevicePlanTableColumn[];
 }
 
 export interface DevicePlanPage {

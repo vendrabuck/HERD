@@ -98,7 +98,7 @@ class AnthropicProvider:
         # minutes"), which trips for large max_tokens with a reasoning model. The real
         # per-call bound is the `timeout_s` each caller passes, enforced by
         # asyncio.wait_for in call() and call_stream(): the assistant passes
-        # ASSISTANT_PER_CALL_TIMEOUT_S and the five structured calls pass
+        # ASSISTANT_PER_CALL_TIMEOUT_S and the six structured calls pass
         # AI_STRUCTURED_CALL_TIMEOUT_S, cut to what remains of their deadline (issue
         # #2034). This SDK timeout is reached only by a call given no `timeout_s`.
         http_client = _build_anthropic_http_client(verify_tls=verify_tls, ca_cert=ca_cert)

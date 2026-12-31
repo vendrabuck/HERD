@@ -5,7 +5,8 @@ model (`user_message`, `build_draft_tool`); its answer becomes rows (`read_answe
 `plan_rows`); the rows and everything else the review shows are one `PlanContent`, and
 `fingerprint` names exactly that. The request bodies built from the rows are in
 `device_plan_bodies.py`, the calls in `device_plan_inventory.py`, the order of the steps in
-`device_plan_flow.py`.
+`device_plan_flow.py`. A plan from a table (issue #2608) gets its rows from
+`device_plan_cells.py` instead, and is the same plan from there on.
 """
 
 from __future__ import annotations
@@ -103,10 +104,15 @@ class PlanContent:
     rows: list[dict[str, Any]]
     masked_lines: list[int]
     from_plan_id: str | None
+    source_table: dict[str, Any] | None = None
 
 
 def fingerprint(content: PlanContent) -> str:
-    text = json.dumps(asdict(content), sort_keys=True, separators=(",", ":"))
+    covered = asdict(content)
+    # A plan from a text keeps the fingerprint it was stored with before tables existed.
+    if content.source_table is None:
+        del covered["source_table"]
+    text = json.dumps(covered, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode()).hexdigest()
 
 
@@ -220,15 +226,9 @@ def build_draft_tool(fields: Iterable[PlanField]) -> ToolSchema:
     )
 
 
-def user_message(
-    template_name: str,
-    fields: Iterable[PlanField],
-    shown_text: str,
-    current_rows: list[dict[str, Any]] | None = None,
-) -> str:
-    """The one message of a draft, or of a refinement when `current_rows` are given.
-    `shown_text` is the person's text or remark after `masked_text`. No default of the
-    template is in it, only that the template has one."""
+def described_template(template_name: str, fields: Iterable[PlanField]) -> list[str]:
+    """What every request to the model says of the template: its name and its fields but the
+    password fields. No default is in it, only that the template has one."""
     described = [
         {
             "key": field.key,
@@ -240,15 +240,27 @@ def user_message(
         }
         for field in model_fields(fields)
     ]
-    parts = [
+    return [
         f"=== TEMPLATE ===\n{template_name}",
         f"=== TEMPLATE FIELDS ===\n{json.dumps(described)}",
     ]
+
+
+def user_message(
+    template_name: str,
+    fields: Iterable[PlanField],
+    shown_text: str,
+    current_rows: list[dict[str, Any]] | None = None,
+) -> str:
+    """The one message of a draft, or of a refinement when `current_rows` are given.
+    `shown_text` is the person's text or remark after `masked_text`."""
+    fields = list(fields)
+    parts = described_template(template_name, fields)
     if current_rows is None:
         parts.append(f"=== THE ADMINISTRATOR'S TEXT (data) ===\n{shown_text}")
     else:
         # A field that has become a password field since the plan was made is not sent.
-        shown = {field["key"] for field in described}
+        shown = {field.key for field in model_fields(fields)}
         rows = [
             {
                 "name": row["name"],
@@ -334,7 +346,7 @@ def read_answer(answer: Any, fields: list[PlanField]) -> tuple[list[DraftedDevic
     if (
         not isinstance(devices, list)
         or nested_deeper_than(answer, _ANSWER_MAX_DEPTH)
-        or _holds_unstorable_text(answer)
+        or holds_unstorable_text(answer)
     ):
         raise answer_unreadable()
     if len(devices) > MAX_DEVICES:
@@ -360,7 +372,7 @@ def read_answer(answer: Any, fields: list[PlanField]) -> tuple[list[DraftedDevic
     return drafted, bounded(explanation.strip(), EXPLANATION_MAX_LENGTH)
 
 
-def _holds_unstorable_text(value: Any) -> bool:
+def holds_unstorable_text(value: Any) -> bool:
     """A lone surrogate, which no answer can carry, or a NUL, which no column takes, in a
     string or a key at any depth."""
     if holds_lone_surrogate(value):
@@ -461,7 +473,7 @@ def occurs_in(text: str, ends: bytearray, value: str) -> bool:
     """Whether `text`, with its `word_ends`, holds `value` as it is written and as whole
     words: 22 is not in `leaf-22`, `10.0.22.1`, or `00:11:22`, nor `leaf-01` in
     `leaf-01-old`."""
-    after = _AFTER_AN_ADDRESS if _is_address(value) else _AFTER_A_VALUE
+    after = _AFTER_AN_ADDRESS if is_address(value) else _AFTER_A_VALUE
     start = text.find(value) if value else -1
     while start != -1:
         stop = start + len(value)
@@ -472,7 +484,7 @@ def occurs_in(text: str, ends: bytearray, value: str) -> bool:
     return False
 
 
-def _is_address(value: str) -> bool:
+def is_address(value: str) -> bool:
     try:
         ip_address(value)
     except ValueError:
@@ -503,7 +515,15 @@ class KnownText:
         return form in self._earlier or occurs_in(self._text, self._ends, form)
 
 
-def value_marks(value: Any, known: KnownText) -> list[str]:
+class EveryValueKnown:
+    """In the place of a `KnownText` for a plan from a table: HERD copied each value from the
+    person's own rows, so none can be a stranger."""
+
+    def holds(self, _value: Any) -> bool:
+        return True
+
+
+def value_marks(value: Any, known: KnownText | EveryValueKnown) -> list[str]:
     marks = []
     if not known.holds(value):
         marks.append(NOT_IN_TEXT)
@@ -520,7 +540,9 @@ def value_marks(value: Any, known: KnownText) -> list[str]:
 
 
 def plan_rows(
-    devices: Iterable[DraftedDevice], fields: list[PlanField], known: KnownText
+    devices: Iterable[DraftedDevice],
+    fields: list[PlanField],
+    known: KnownText | EveryValueKnown,
 ) -> list[dict[str, Any]]:
     """The plan's rows before the rehearsal: every value, what the template fills, what is
     missing, which fields wait for a password, and the marks."""
@@ -560,18 +582,19 @@ def plan_rows(
 
 
 def with_refusals(rows: list[dict[str, Any]], reasons: Mapping[int, str]) -> list[dict[str, Any]]:
-    """The rows with the rehearsal's reason on each row it refused, by row number."""
+    """The rows with the rehearsal's reason on each row it refused, by row number. A row
+    HERD refused itself was not rehearsed and keeps its reason."""
     return [
         {
             **row,
             "refused": bounded(reasons[row["number"]], SENTENCE_MAX_LENGTH)
             if row["number"] in reasons
-            else None,
+            else row["refused"],
         }
         for row in rows
     ]
 
 
 def accepted_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    """THE rows a confirm sends: those the rehearsal did not refuse."""
+    """THE rows a rehearsal and a confirm send: those nothing refused before."""
     return [row for row in rows if row["refused"] is None]

@@ -25,6 +25,11 @@ client can upload:
 - Anything the csv module still refuses (``csv.Error``) answers 422 with a fixed
   detail naming the physical line the reader had reached, never the module's own
   text and never a cell.
+
+``read_csv_table`` is a second reader, for a table whose layout is not known yet (issue
+#2608): it answers each row as a list of cells with the lines the row began and ended on, takes the
+separator, and reads strictly, so a quotation mark that is not closed is an error and never
+a shorter table. It holds the same lock and restores the same limit.
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ from __future__ import annotations
 import csv
 import io
 import threading
+from typing import NamedTuple
 
 from fastapi import HTTPException
 
@@ -73,4 +79,90 @@ def read_csv_rows(text: str) -> list[dict]:
             csv.field_size_limit(previous)
 
 
-__all__ = ["CSV_UNREADABLE_DETAIL", "read_csv_rows"]
+class CsvRow(NamedTuple):
+    """One row as it stands in the text: the number of the line it began on, from 1, its
+    cells, unchanged, and the line it ended on, a later one where a line end stands inside
+    quotation marks. An empty line is a row of no cells."""
+
+    line: int
+    cells: list[str]
+    last_line: int
+
+
+class CsvRowUnreadable(Exception):
+    """The row that began on ``line`` breaks the rules of quotation marks."""
+
+    def __init__(self, line: int) -> None:
+        super().__init__(line)
+        self.line = line
+
+
+class CsvSpaceBeforeMark(CsvRowUnreadable):
+    """A cell of the row that began on ``line`` has a space, a tab, or other white space before
+    the quotation mark that was meant to open it, so the marks would become a part of the cell,
+    and a separator between them would split it."""
+
+
+def _refuse_a_space_before_a_mark(rows: list[CsvRow], text: str, separator: str) -> None:
+    """A quoted cell may itself hold a space and then a mark. The two are told apart by a
+    second reading that skips the spaces: it changes only a cell that was not quoted. The csv
+    module skips spaces alone, so the other white space inside a line is read as spaces."""
+    if not any(_space_then_mark(cell) for row in rows for cell in row.cells):
+        return
+    as_spaces = {
+        ord(char): " " for char in set(text) if char.isspace() and char not in f"\r\n{separator}"
+    }
+    reader = csv.reader(
+        io.StringIO(text.translate(as_spaces), newline=""),
+        delimiter=separator,
+        strict=True,
+        skipinitialspace=True,
+    )
+    for row in rows:
+        try:
+            again = next(reader)
+        except csv.Error:
+            raise CsvSpaceBeforeMark(row.line) from None
+        for index, cell in enumerate(row.cells):
+            if _space_then_mark(cell) and again[index : index + 1] != [cell.translate(as_spaces)]:
+                raise CsvSpaceBeforeMark(row.line)
+
+
+def _space_then_mark(cell: str) -> bool:
+    return cell[:1].isspace() and cell.lstrip().startswith('"')
+
+
+def read_csv_table(text: str, separator: str) -> list[CsvRow]:
+    """Every row of ``text``, the empty lines among them, split at ``separator``.
+
+    A quotation mark that is never closed, or text after a closing one, raises
+    ``CsvRowUnreadable``, and white space before the mark that opens a cell its
+    ``CsvSpaceBeforeMark``. A mark inside any other cell that does not begin with one is a
+    character of the cell. No header is assumed and nothing is judged: how many cells a row should
+    have is the caller's to say.
+    """
+    rows: list[CsvRow] = []
+    with _FIELD_LIMIT_LOCK:
+        previous = csv.field_size_limit(_field_limit_for(text))
+        reader = csv.reader(io.StringIO(text, newline=""), delimiter=separator, strict=True)
+        line = 1
+        try:
+            for cells in reader:
+                rows.append(CsvRow(line, cells, reader.line_num))
+                line = reader.line_num + 1
+            _refuse_a_space_before_a_mark(rows, text, separator)
+        except csv.Error:
+            raise CsvRowUnreadable(line) from None
+        finally:
+            csv.field_size_limit(previous)
+    return rows
+
+
+__all__ = [
+    "CSV_UNREADABLE_DETAIL",
+    "CsvRow",
+    "CsvRowUnreadable",
+    "CsvSpaceBeforeMark",
+    "read_csv_rows",
+    "read_csv_table",
+]

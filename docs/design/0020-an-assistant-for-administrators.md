@@ -1,7 +1,8 @@
 # Decision: An AI Assistant for Administrators
 
 Status: Accepted 2026-12-30. Slices 0 and 1 are built (section 8.15 of
-`docs/specs/ai-features.md`). The owner decided D1 to D9 that day, all as
+`docs/specs/ai-features.md`), and of slice 2 the service half, without its page (section 8.17
+there). The owner decided D1 to D9 that day, all as
 recommended. "What this record adds to the decisions" lists what the owner was not asked. Two
 questions beside the nine were not answered; "Open questions" holds the working answer to
 each. No code in this document. Tracking issue: #2589.

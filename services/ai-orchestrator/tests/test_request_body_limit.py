@@ -117,7 +117,7 @@ async def test_the_generate_route_takes_its_own_limit(monkeypatch):
     assert refused.json() == {"detail": [body_too_large_error(LIMIT + upload)]}
 
 
-def test_the_larger_routes_are_exactly_generate_and_commit():
+def test_the_larger_routes_are_exactly_the_uploads_and_commit():
     from fastapi.routing import iter_route_contexts
     from herd_common.validation_errors import LARGE_JSON_BODY_BYTES, route_body_limit
 
@@ -129,6 +129,8 @@ def test_the_larger_routes_are_exactly_generate_and_commit():
     assert {k: v for k, v in limits.items() if v != LIMIT} == {
         ("POST", "/generate"): LIMIT + settings.upload_max_files * settings.upload_max_file_bytes,
         ("POST", "/commit"): LIMIT + LARGE_JSON_BODY_BYTES,
+        ("POST", "/admin/plans/table"): LIMIT + 1024 * 1024,
+        ("POST", "/admin/plans/table/columns"): LIMIT + 1024 * 1024,
     }
 
 

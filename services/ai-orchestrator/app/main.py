@@ -6,11 +6,12 @@ questions about active reservations by calling a configurable LLM provider.
 Two backends are supported via AI_PROVIDER: "anthropic" (the AsyncAnthropic
 SDK against Anthropic's API) and "openai_compat" (the AsyncOpenAI SDK
 against any compatible chat-completions endpoint, including vLLM, Ollama,
-LM Studio, OpenAI proper, and Azure OpenAI). Nine AI routes (generate, the
+LM Studio, OpenAI proper, and Azure OpenAI). Eleven AI routes (generate, the
 buffered and streaming reservation assistant, suggest-identity, recipe draft
-and refine, the device plan's draft and refine, and the two
+and refine, the device plan's draft, refine, and draft from a table, and the two
 purpose-classification routes) gate on
-ai_is_configured() and 503 when the provider is not configured. The AI is called with tool_use
+ai_is_configured() and 503 when the provider is not configured; the draft from a
+table does so only when the request brings no mapping of its columns. The AI is called with tool_use
 and a strict input_schema so the topology-generation response is structured
 JSON. Proposed roles are validated against the live inventory summary and
 resolved to concrete AVAILABLE devices using the caller's JWT so device
@@ -38,6 +39,7 @@ from app.config import (
 )
 from app.database import AsyncSessionLocal, Base, engine
 from app.routes.commit import router as commit_router
+from app.routes.device_plan_tables import router as device_plan_tables_router
 from app.routes.device_plans import router as device_plans_router
 from app.routes.generate import router as generate_router
 from app.routes.purpose_classification import router as purpose_classification_router
@@ -139,6 +141,7 @@ app.include_router(quota_router)
 app.include_router(usage_router)
 app.include_router(recipes_router)
 app.include_router(device_plans_router)
+app.include_router(device_plan_tables_router)
 app.include_router(purpose_classification_router)
 
 
