@@ -737,13 +737,8 @@ RUNS = {
 }
 
 
-@pytest.mark.parametrize("kind", RUNS)
-async def test_the_run_history_says_whether_a_call_was_sent_for_a_hops_key(stage, kind):
-    """So a hop an earlier release wrote over a port pair's row is not written off either."""
-    values, settled = RUNS[kind]
-    switch = uuid.uuid4()
-    key = {"switch_device_id": switch, "port_a": "0/0/1", "port_b": "0/0/2"}
-    rid = await stage.layer_row("l1", **{**L1_HOP, **key})
+async def _store_run(stage: EndedStage, switch: uuid.UUID, values: dict) -> None:
+    """A wiring pass's connect of the hop's key, with `values` in place of its own."""
     run = {
         "device_id": switch,
         "driver_id": uuid.uuid4(),
@@ -758,9 +753,68 @@ async def test_the_run_history_says_whether_a_call_was_sent_for_a_hops_key(stage
     async with stage.sessions() as s:
         s.add(ExecutionRun(**{**run, **values}))
         await s.commit()
+
+
+@pytest.mark.parametrize("kind", RUNS)
+async def test_the_run_history_says_whether_a_call_was_sent_for_a_hops_key(stage, kind):
+    """So a hop an earlier release wrote over a port pair's row is not written off either."""
+    values, settled = RUNS[kind]
+    switch = uuid.uuid4()
+    key = {"switch_device_id": switch, "port_a": "0/0/1", "port_b": "0/0/2"}
+    rid = await stage.layer_row("l1", **{**L1_HOP, **key})
+    await _store_run(stage, switch, values)
     await stage.end()
     await owes_nothing.settle_ended_reservations(stage.factory(), 50)
     assert (await stage.read("l1", rid)).status == ("RELEASED" if settled else "FAILED")
+
+
+# state: (the key's row, a run beside a wiring pass's connect of the key, driven on after the end)
+A_CONNECT: dict = {}
+NOW_RELEASED = {"status": "RELEASED", "released_at": "soon"}
+DRIVEN_ON = {
+    "nothing": (None, None, False),
+    "a_hop": (L1_HOP, None, False),
+    "a_hop_and_a_connect_by_hand": (L1_HOP, BY_HAND, True),
+    "a_failed_connect": ({"intended": "ACTIVE", "last_error": "boom"}, None, True),
+    "a_failed_connect_of_another_reservation": ({"reservation_id": uuid.uuid4()}, None, False),
+    "a_failed_connect_on_another_switch": ({"switch_device_id": uuid.uuid4()}, None, False),
+    "a_connect": (None, A_CONNECT, True),
+    "a_connect_with_its_ports_the_other_way": (
+        None,
+        {"port_a": "0/0/2", "port_b": "0/0/1"},
+        True,
+    ),
+    "a_disconnect": (None, {"action": "disconnect_ports"}, False),
+    "a_connect_of_its_first_port_alone": (None, {"port_b": "0/0/3"}, False),
+    "a_connect_of_its_second_port_alone": (None, {"port_a": "0/0/3"}, False),
+    "a_connect_on_another_switch": (None, {"device_id": uuid.uuid4()}, False),
+    "a_connect_of_another_reservation": (None, {"reservation_id": uuid.uuid4()}, False),
+    "released_since_the_connect": (NOW_RELEASED, A_CONNECT, False),
+    "released_before_the_connect": (
+        {**NOW_RELEASED, "released_at": LONG_AGO},
+        A_CONNECT,
+        True,
+    ),
+    "another_pair_released_since": ({**NOW_RELEASED, "port_b": "0/0/3"}, A_CONNECT, True),
+}
+
+
+@pytest.mark.parametrize("state", DRIVEN_ON)
+async def test_a_connect_is_driven_on_after_the_end_only_where_one_may_have_landed(stage, state):
+    """The question a save asks of its reservation's own rows and runs, ports in any order."""
+    row, run, driven_on = DRIVEN_ON[state]
+    switch, mine = uuid.uuid4(), uuid.UUID(stage.a)
+    key = {"switch_device_id": switch, "port_a": "0/0/1", "port_b": "0/0/2"}
+    if row is not None:
+        values = {**key, **row}
+        if values.get("released_at") == "soon":
+            values["released_at"] = datetime.now(timezone.utc) + SOON
+        await stage.layer_row("l1", **values)
+    if run is not None:
+        await _store_run(stage, switch, run)
+    async with stage.sessions() as s:
+        asked = await owes_nothing.may_have_been_driven(s, mine, switch, "0/0/2", "0/0/1")
+    assert asked is driven_on
 
 
 async def test_the_run_of_a_connect_is_stored_before_the_switch_is_asked(on_disk):
