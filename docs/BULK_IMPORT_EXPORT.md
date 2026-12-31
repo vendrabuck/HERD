@@ -141,6 +141,9 @@ Every import returns a `BulkImportReport`:
   [create-only](#creating-devices-only) import, `reject` with `Device with name '<name>'
   already exists`: that device is then the one the first run saved, unless somebody else
   made one of that name in the meantime.)
+  A known defect (issue #2606): a row that updates a device, or creates or updates a
+  template, can read `reject` although its change was saved, when the saved row cannot be
+  read back. Running the file again then reports `update` for it.
   The import continues after a rejection. Each row commits on its
   own except in a topology CSV, where records with exactly the same name commit
   together. If one is rejected, none of that name's changes are saved. Other
@@ -183,7 +186,10 @@ then `reject` in a [create-only](#creating-devices-only) device import). (Two
 topologies of one name in one file are told apart by their ids, or rejected.) On the same starting
 data, the dry-run report equals the committing report row for row. Run a dry run
 first to preview a migration; a committing import can still differ only when the
-data changes between the two runs.
+data changes between the two runs. One known exception (issue #2600): two dry runs of a
+device import at once that hold the same new names wait on each other, and a row that a
+commit would create can then read `reject` with `the database was unavailable or busy;
+run the import again`. Run that dry run again by itself.
 
 ## File schemas
 

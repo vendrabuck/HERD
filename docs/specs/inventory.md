@@ -2342,7 +2342,8 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   transaction on one connection, so every row after the loss that needs the database is
   rejected too, `the database was unavailable or busy; run the import again`, while a
   committing import goes on with a new connection. A refusal that comes at the commit
-  itself is met by no dry run. \
+  itself is met by no dry run. A rejected update row, or template row, can have been
+  stored all the same. Known gap, see #2606. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`, `import_templates`, `_tally`); `services/inventory/app/services/inventory_service.py` (`_store_new_device`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_one_bad_row_does_not_abort_batch`, `test_a_device_import_report_is_exact_and_each_row_names_its_device`, `test_a_template_import_report_is_exact_and_each_cell_lands`, `test_a_refused_update_row_leaves_no_trace_once_a_later_row_commits`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_devices_failing_row_before_valid_row_still_creates`, `test_import_templates_failing_row_before_valid_row_still_creates`, `test_a_row_refused_after_a_write_leaves_nothing_once_the_next_row_commits`); `services/inventory/tests/test_device_stored_with_its_group.py` (`test_a_rejected_rows_device_is_not_stored_by_the_rows_after_it`); `services/inventory/tests/test_device_stored_with_its_group_live_pg.py` (`test_a_membership_that_cannot_be_written_leaves_no_device`, `test_a_row_whose_membership_is_refused_leaves_the_rows_around_it`, `test_the_rows_after_a_failed_read_back_are_imported`, `test_a_connection_lost_in_a_file_ends_a_dry_run_and_not_an_import`, `test_a_file_beside_single_creates_of_its_names_stores_each_name_once`)
 - **INV-BULK-8.** A row matches the stored device or template whose name is the row's
@@ -2536,7 +2537,8 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   sees an earlier row's create (a name repeated in one file reports `create` then
   `update`, and in a create-only device import `create` then `reject`, INV-BULK-31), and a
   rejected row is rolled back to its savepoint, so the dry-run report
-  equals the committed report row for row on the same starting data. \
+  equals the committed report row for row on the same starting data. Two dry runs of the
+  same new names at once can refuse each other's rows. Known gap, see #2600. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`, `import_templates`, `_import_device_rows`, `_import_template_rows`); `services/common/herd_common/rehearsal.py` (`rehearsal_session`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_dry_run_rejects_unknown_field_data_key_like_the_commit`, `test_dry_run_rejects_hypervisor_driver_on_device_template_like_the_commit`, `test_device_dry_run_report_matches_commit_row_for_row_and_writes_nothing`, `test_template_dry_run_duplicate_name_in_file_matches_commit`)
 - **INV-BULK-19.** `format` is `csv` or `json` (default `json`); any other value answers
@@ -3339,7 +3341,15 @@ INV-PORT-6, by a throwaway script against the service on SQLite with foreign key
 
 ### Open defects
 
-None at present. (#1279 is resolved by INV-DRV-7.)
+- Issue #2606: a write other than a device create that is committed is answered as a
+  failure when the row cannot be read back after the commit. A write route answers 500, and
+  an import row that updates a device, or creates or updates a template, reads `reject`
+  though its change is stored (INV-BULK-7).
+- Issue #2600: two dry runs of a device import at once that hold the same new names wait on
+  each other, and a row one of them would create can read `reject` as refused by a busy
+  database (INV-BULK-18).
+
+(#1279 is resolved by INV-DRV-7.)
 
 ### Limits by decision
 

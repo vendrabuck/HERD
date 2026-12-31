@@ -2021,7 +2021,8 @@ goes, the port leaves it.
   the one being removed from is recorded on a row of its own there: that row says that the port
   is wanted, the save is stamped, and the retry drives it. So a port the fork asks for is, at
   the end of any two passes, in its VLAN, on a row in the join direction, or in a version that
-  is not stamped. \
+  is not stamped. A pass cut off inside a save's removal is outside this. Known gap, see
+  #2594. \
   A row under another pass's live claim is written by that pass alone. A failure written by
   key, a release, the settlement of a lost join's undo, and the park of a moved join leave it
   (`not_held_by_another`); the writes by row id have that condition from WIRE-CLAIM-8. The
@@ -4395,6 +4396,10 @@ driver call or request is added, and no answer changes.
 
 ### Open defects
 
+- Issue #2594: a save removes an `ACTIVE` port with no record before the switch is asked.
+  When the pass is cut off after the switch took the port out and before the removal is
+  recorded, the row stays `ACTIVE`, and a save that puts the port back before the event is
+  delivered again finds nothing to join (WIRE-L2-10).
 - Not yet filed, what #1413 leaves of an owed removal (WIRE-VLAN-4):
   - A removal that keeps failing keeps the row owing it until its attempts reach the
     retry cap; from then on the tick does not drive it (WIRE-RETRY-13), while a manual
