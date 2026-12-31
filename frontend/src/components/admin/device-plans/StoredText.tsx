@@ -18,7 +18,7 @@ export function StoredText({ children }: { children: string }) {
       className={cn("relative inline-block max-w-full px-1 rounded border border-gray-300 bg-white font-mono text-gray-900", BREAK_ANYWHERE_CLASS)}
     >
       <span className="sr-only">value </span>
-      <bdi className={cn("whitespace-pre-wrap", BREAK_ANYWHERE_CLASS)}>{children}</bdi>
+      <bdi className={cn("whitespace-break-spaces", BREAK_ANYWHERE_CLASS)}>{children}</bdi>
     </span>
   );
 }

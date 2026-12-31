@@ -231,7 +231,7 @@ describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () =>
     for (const text of ["a  b", "x  y", "s  t"]) {
       const shown = [...container.querySelectorAll("bdi")].filter((element) => element.textContent === text);
       expect(shown).toHaveLength(1);
-      expect(shown[0]).toHaveClass("whitespace-pre-wrap", "[overflow-wrap:anywhere]");
+      expect(shown[0]).toHaveClass("whitespace-break-spaces", "[overflow-wrap:anywhere]");
       for (let at: Element | null = shown[0]; at !== null && !at.matches("tr, dl"); at = at.parentElement) {
         expect(at.className).not.toMatch(/truncate|line-clamp|text-ellipsis|text-clip|overflow-(x-|y-)?hidden|(^| )(max-)?h-\d|sr-only/);
       }
