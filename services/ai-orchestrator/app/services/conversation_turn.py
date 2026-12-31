@@ -173,7 +173,6 @@ async def _still_held(db: AsyncSession, turn: OpenTurn) -> AssistantConversation
             AssistantConversation.turn_id == turn.hold,
         )
         .with_for_update()
-        .execution_options(populate_existing=True)
     )
     conversation = found.scalar_one_or_none()
     if conversation is None:

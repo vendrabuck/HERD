@@ -492,6 +492,12 @@ BROKEN = {
         "",
     ),
     "after one that ends it on one way only": ("await look(db, 1)\nawait ai.ask()", HALF_ENDER),
+    "after one of two of that name": (
+        "await look(db, 1)\nawait ai.ask()",
+        ENDER + HALF_ENDER,
+    ),
+    "after an end that may be skipped": ("x and await db.commit()\nawait ai.ask()", ""),
+    "after an end in a comprehension": ("[await db.commit() for x in y]\nawait ai.ask()", ""),
     "of a holder's session": ("await t.db.get(M, 1)\nawait ai.ask()", HOLDER),
     "after a holder is handed on": (
         "t = await begin(db)\nawait other(t)\nawait ai.ask()",

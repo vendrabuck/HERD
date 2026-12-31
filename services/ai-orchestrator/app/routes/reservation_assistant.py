@@ -119,9 +119,8 @@ TOO_MANY_TURNS_DETAIL = {
     ),
 }
 
-# Issue #871 review follow-up: header for the landed-actions list appended to
-# INCOMPLETE_AFTER_TOOLS_ANSWER when a side effect landed but its iteration
-# never made it into `segments` (see _closing_incomplete_text below).
+# The heading of the writes that landed and that no stored turn tells of, in the closing
+# text of an incomplete turn (issue #871) and in the answer of one that could not be saved.
 INCOMPLETE_LANDED_ACTIONS_HEADER = "Actions that landed before the failure:"
 
 get_current_user, _require_admin = make_auth_dependencies(

@@ -13,7 +13,7 @@ import httpx
 import pytest
 from app.models.conversation import AssistantConversation, AssistantMessage
 from app.routes import reservation_assistant as route
-from app.services import conversation_repo
+from app.services import conversation_repo, conversation_turn
 from app.services.ai_client import AIError
 from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -142,3 +142,21 @@ async def test_a_turn_whose_conversation_is_no_longer_its_own_writes_nothing_int
         # And the later turn still holds it.
         async with _Session() as db:
             assert (await db.get(AssistantConversation, conversation)).turn_id == later
+
+
+async def test_a_hold_that_cannot_be_ended_never_fails_the_turns_end(caplog):
+    """With the connection gone the rollback fails too; the hold ends by itself."""
+
+    class Gone:
+        async def execute(self, _statement):
+            raise ConnectionResetError("database gone")
+
+        async def rollback(self):
+            raise ConnectionResetError("database gone")
+
+    ids = {k: uuid.uuid4() for k in ("conversation_id", "user_id", "reservation_id", "hold")}
+    await conversation_turn.let_go(
+        Gone(), conversation_turn.OpenTurn(question="q", messages=[], **ids)
+    )
+    (line,) = [r for r in caplog.records if r.getMessage() == "ai_conversation_hold_not_ended"]
+    assert line.error_class == "ConnectionResetError"

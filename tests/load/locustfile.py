@@ -1,7 +1,7 @@
 """Locust load test definitions for HERD.
 
-Twelve user classes, selected by default (SlowDriverCaller and DevicePlanner run alone, each
-under a make target of its own):
+Twelve user classes, selected by default (SlowDriverCaller, DevicePlanner, and
+AssistantCrowd run alone, each under a make target of its own):
 - ReservationUser: creates, lists, queries calendar, releases reservations
 - ReservationEditor: exactly one user that books three devices, edits the booking's
   device set and end time several times, and releases it (issue #2230)

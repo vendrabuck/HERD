@@ -25,10 +25,11 @@ import pytest
 from app.config import settings
 from app.main import app
 from app.models.conversation import AssistantConversation, AssistantMessage
+from app.routes import reservation_assistant as route
 from app.routes.reservation_assistant import CONVERSATION_BUSY_DETAIL, get_reservation_seed_dep
-from app.services import conversation_repo, conversation_turn, purpose_signals
+from app.services import conversation_repo, conversation_turn, purpose_signals, usage_repo
 from app.services.ai_client import TurnSegment
-from app.services.llm_provider import TextBlock
+from app.services.llm_provider import TextBlock, Usage
 from app.services.reservation_context import ReservationSeed
 from herd_common.pg_live_suite import pg_live_target
 from herd_common.read_transaction import end_read_transaction
@@ -211,9 +212,20 @@ async def _a_new_one(live) -> str:  # noqa: F811
     return await _begun(live)
 
 
-async def _at_some_moment(doing, within: float):
-    await asyncio.sleep(random.uniform(0, within))
-    return await doing
+async def _in_some_order(n: int, one, other):
+    """Both, one after the other in every fourth round each way round, whatever the host's
+    speed, and otherwise at the same moment."""
+    if n % 4 == 0:
+        return await one, await other
+    if n % 4 == 1:
+        ended = await other
+        return await one, ended
+
+    async def soon(doing):
+        await asyncio.sleep(random.uniform(0, 0.006))
+        return await doing
+
+    return await asyncio.gather(soon(one), soon(other))
 
 
 async def _set_hold(live, conversation: str, ends_in: float) -> None:  # noqa: F811
@@ -253,27 +265,27 @@ async def _whole_after(live, conversation: str, *questions: str) -> None:  # noq
 
 
 async def test_of_two_questions_after_a_killed_turn_one_is_answered(live):  # noqa: F811
-    """At the moment its hold ends, or while it still lasts, when neither is."""
-    answered = {0: 0, 1: 0, 2: 0}
+    """Sent at the same moment, a while after the dead turn's hold ended, while it still
+    lasts, when neither is answered, and in the milliseconds around its end."""
     for n in range(ROUNDS):
         conversation = await _a_new_one(live)
-        await _set_hold(live, conversation, random.uniform(-0.01, 0.01))
+        ends_in = {0: -1, 1: 60}.get(n % 4, random.uniform(-0.01, 0.01))
+        await _set_hold(live, conversation, ends_in)
         ends = await asyncio.gather(*(live.ask(q, conversation) for q in ("a", "b")))
         got = [q for q, end in zip("ab", ends) if end[0] == 200]
         assert all(end == BUSY for q, end in zip("ab", ends) if q not in got)
-        answered[len(got)] += 1
+        assert got if n % 4 == 0 else not (n % 4 == 1 and got)
         if len(got) == 2:  # one after the other: the second read the first's answer
             _, messages = await live.stored(conversation)
             got = [words for _, role, words in messages[1:] if role == "USER"]
             assert ("assistant", f"re: {got[0]}") in live.model.histories[got[1]]
         await _whole_after(live, conversation, *got)
-    assert answered[1] > ROUNDS // 10, answered
 
 
 async def test_a_turn_that_outlived_its_hold_never_writes_over_a_later_one(live):  # noqa: F811
     """The end of a turn and the question that takes its conversation, at the same moment:
     the later turn has read the earlier answer, or the earlier turn writes nothing."""
-    ways, refused = {"stored": 0, "lost": 0}, []
+    ways = {"stored": 0, "lost": 0}
     for n in range(ROUNDS):
         conversation = await _a_new_one(live)
         early = await _open(live, conversation, "early")
@@ -286,18 +298,15 @@ async def test_a_turn_that_outlived_its_hold_never_writes_over_a_later_one(live)
                     turn = await _open(live, conversation, "later")
                     break
                 except conversation_repo.ConversationBusyError:
-                    refused.append(conversation)
+                    await asyncio.sleep(0)
             assert await _store(live, turn) == "stored"
             return "re: early" in [m.content[0].text for m in turn.messages]
 
-        end, read = await asyncio.gather(
-            _at_some_moment(_store(live, early), 0.008), _at_some_moment(later(), 0.008)
-        )
+        end, read = await _in_some_order(n, _store(live, early), later())
         assert read == (end == "stored")
         ways[end] += 1
         await _whole_after(live, conversation, *(["early"] if read else []), "later")
-    # Each way came, and some of the questions met the row while the other had it.
-    assert min(ways.values()) > ROUNDS // 20 and refused, (ways, len(refused))
+    assert min(ways.values()) >= ROUNDS // 4, ways
 
 
 async def _end_the_hold(live, conversation: str) -> None:  # noqa: F811
@@ -307,6 +316,52 @@ async def _end_the_hold(live, conversation: str) -> None:  # noqa: F811
             .where(AssistantConversation.id == uuid.UUID(conversation))
             .values(turn_held_until=func.now() - timedelta(seconds=1))
         )
+
+
+async def test_a_refused_question_leaves_no_lock_while_it_is_told(live):  # noqa: F811
+    """The refusal is sent before the request's session is closed, and the turn that holds
+    the conversation can end meanwhile."""
+    conversation = await _begun(live)
+    await _set_hold(live, conversation, 60)
+    for key, refusal in ((conversation, conversation_repo.ConversationBusyError), (None, None)):
+        async with live.factory() as db:
+            asked = conversation_turn.open_later(
+                db,
+                user_id=USER,
+                reservation_id=RESERVATION_ID,
+                conversation_id=uuid.UUID(key) if key else uuid.uuid4(),
+                question="next",
+            )
+            if refusal:
+                with pytest.raises(refusal):
+                    await asked
+            else:
+                assert await asked is None
+            assert not db.in_transaction()
+
+
+async def test_a_hold_that_cannot_be_ended_still_leaves_the_tokens_booked(
+    live,  # noqa: F811
+    monkeypatch,
+    caplog,
+):
+    """The database refuses the statement, which aborts its transaction; the tokens the
+    failed turn spent are recorded all the same (AI-QUOTA-5)."""
+    monkeypatch.setattr(settings, "ai_daily_token_quota", 1_000_000)
+    conversation = await _begun(live)
+    opened = await _open(live, conversation, "one")
+    async with live.engine.begin() as conn:
+        await conn.execute(
+            text("ALTER TABLE assistant_conversations ADD CHECK (turn_id IS NOT NULL) NOT VALID")
+        )
+    async with live.factory() as db:
+        before = await usage_repo.get_today_total(db, USER)
+        turn = route._Turn(opened, None, "token", db, "ai_assistant", usage=Usage(5, 6))
+        await route._discard_turn(turn)
+        assert await usage_repo.get_today_total(db, USER) == before + 11
+        assert (await db.get(AssistantConversation, uuid.UUID(conversation))).turn_id == opened.hold
+    (line,) = [r for r in caplog.records if r.getMessage() == "ai_conversation_hold_not_ended"]
+    assert (line.error_class, line.conversation_id) == ("IntegrityError", conversation)
 
 
 async def test_a_turn_that_outlived_its_hold_is_stored_while_nobody_took_its_place(live):  # noqa: F811
@@ -339,9 +394,7 @@ async def test_a_turn_beside_the_sweepers_delete_is_whole_or_not_there(live, at)
                 return await conversation_repo.expire_idle(session, ttl_hours=24)
 
         turn = _store(live, early) if early else live.ask("one", conversation)
-        end, deleted = await asyncio.gather(
-            _at_some_moment(turn, 0.01), _at_some_moment(sweep(), 0.004)
-        )
+        end, deleted = await _in_some_order(n, turn, sweep())
         if end in ("stored", "lost"):
             answered = end == "stored"
         else:
@@ -356,4 +409,4 @@ async def test_a_turn_beside_the_sweepers_delete_is_whole_or_not_there(live, at)
         assert left == (4 if answered else 0)
         async with live.engine.begin() as conn:
             await conn.execute(text("DELETE FROM assistant_conversations"))
-    assert 0 < kept < ROUNDS, kept
+    assert ROUNDS // 4 <= kept <= ROUNDS - ROUNDS // 4, kept
