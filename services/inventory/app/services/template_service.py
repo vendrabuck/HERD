@@ -66,6 +66,11 @@ def _integrity_kind(exc: IntegrityError) -> str:
     return "unknown"
 
 
+def template_name_taken_detail(name: str) -> str:
+    """The one sentence for a template name another template has."""
+    return f"Template with name '{name}' already exists"
+
+
 def _integrity_http_error(exc: IntegrityError, name: str) -> HTTPException:
     """Map a template-write IntegrityError to an accurate HTTPException.
 
@@ -82,10 +87,7 @@ def _integrity_http_error(exc: IntegrityError, name: str) -> HTTPException:
             detail="Referenced hypervisor or driver does not exist",
         )
     if kind == "unique":
-        return HTTPException(
-            status_code=409,
-            detail=f"Template with name '{name}' already exists",
-        )
+        return HTTPException(status_code=409, detail=template_name_taken_detail(name))
     return HTTPException(
         status_code=409,
         detail="Template violates a database constraint",

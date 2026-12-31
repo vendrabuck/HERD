@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from herd_common.auth import make_auth_dependencies
+from herd_common.read_transaction import end_read_transaction
 from herd_common.validation_errors import extends_body_limit
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -249,6 +250,7 @@ async def generate(
 
     user_id = uuid.UUID(user["sub"])
     await usage_repo.enforce_quota(db, user_id)
+    await end_read_transaction(db)
 
     try:
         extracted = await _read_uploads(files, owner=user_id)

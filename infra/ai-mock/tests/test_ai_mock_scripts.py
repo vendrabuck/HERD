@@ -405,6 +405,14 @@ def test_a_slow_answer_waits_a_bounded_time(line, seconds):
     assert _draft(f"leaf-01\n{line}").delay_seconds == seconds
 
 
+@pytest.mark.parametrize(("asked", "seconds"), [("2.5", 2.5), ("900", ai_mock.MAX_SLOW_SECONDS)])
+def test_a_slow_assistant_answer_calls_no_tool(asked, seconds):
+    question = _user(f"take your time\nherd-ai-mock:slow {asked}")
+    script, reply = ai_mock.reply_for(_anthropic([question], tools=[_tool("a"), _tool("b")]))
+    assert (script, reply.delay_seconds, reply.calls) == ("slow", seconds, [])
+    assert reply.text == "herd-ai-mock answer: this answer took its time"
+
+
 def test_a_draft_without_the_administrators_text_is_unscripted():
     conversation = _anthropic([_user("leaf-01")], tools=[_draft_tool()], choice="draft_devices")
     with pytest.raises(ai_mock.Unscripted):
@@ -1123,6 +1131,7 @@ SCRIPT_RUNS = {
             "the dry run is scheduled; confirm it in the assistant tab",
         ),
         ("herd-ai-mock:docs ldap", "according to the manual page LDAP sync"),
+        ("herd-ai-mock:slow 0", "this answer took its time"),
         (f"herd-ai-mock:deep 4 {DEVICE}", "get_device ran the nested call"),
         (
             f"herd-ai-mock:end-with-call {DEVICE}",
@@ -1292,8 +1301,8 @@ def test_every_script_leaves_a_history_the_next_turn_replays(wire, script):
         assert (answer, dispatched) == (ai_mock.END_WITH_CALL_ANSWER, 0)
     else:
         assert answer == f"herd-ai-mock answer: {expected}"
-        # `seed` answers from the question alone; every other script calls a tool.
-        assert (dispatched >= 1) is (script != "seed")
+        # These two answer from the question alone; every other script calls a tool.
+        assert (dispatched >= 1) is (script not in ("seed", "slow"))
     assert product.turn("What devices are here?") == (ai_mock.DEFAULT_ANSWER, 0)
     assert product.turn(question)[0] == answer
 
