@@ -953,6 +953,69 @@ def _template_update(
     return TemplateUpdate(**update_kwargs)
 
 
+async def _import_template_row(
+    db: AsyncSession,
+    index: int,
+    raw_row: dict[str, Any],
+    name: str,
+    driver_ids_by_name: Mapping[str, uuid.UUID],
+    hypervisor_ids_by_name: Mapping[str, uuid.UUID],
+    actor_id: uuid.UUID | None,
+) -> RowResult:
+    """One template row's outcome. A row that fails in the schema, in the create or update
+    function, or in the database raises, and the row loop rolls it back and names it."""
+    _RowName(name=name)
+    refusal = await _name_refusal(db, DeviceTemplate, "template", name)
+    if refusal is not None:
+        return _rejected(index, name if name.strip() else None, refusal)
+
+    driver_name = _reference_cell(raw_row, "driver_name", driver_ids_by_name)
+    driver_id = driver_ids_by_name.get(driver_name) if driver_name else None
+    if driver_name and driver_id is None:
+        return _rejected(index, name, f"driver not found by name: {driver_name!r}")
+    hypervisor_name = _reference_cell(raw_row, "hypervisor_name", hypervisor_ids_by_name)
+    hypervisor_id = hypervisor_ids_by_name.get(hypervisor_name) if hypervisor_name else None
+    if hypervisor_name and hypervisor_id is None:
+        return _rejected(index, name, f"hypervisor not found by name: {hypervisor_name!r}")
+
+    sections = _coerce_json_cell(raw_row.get("sections"), [])
+    poll = _coerce_int(raw_row.get("poll_interval_seconds"))
+    template_type = _given_cell(raw_row, "template_type")
+    exclusive = _coerce_bool(raw_row.get("exclusive"), True)
+
+    existing = (
+        await db.execute(select(DeviceTemplate).where(DeviceTemplate.name == name))
+    ).scalar_one_or_none()
+
+    if existing is None:
+        create = TemplateCreate(
+            name=name,
+            template_type="device" if template_type is None else template_type,
+            driver_id=driver_id,
+            hypervisor_id=hypervisor_id,
+            exclusive=exclusive,
+            icon=_given_cell(raw_row, "icon"),
+            description=_given_cell(raw_row, "description"),
+            vendor=_given_cell(raw_row, "vendor"),
+            model=_given_cell(raw_row, "model"),
+            part_number=_given_cell(raw_row, "part_number"),
+            sections=sections,
+            poll_interval_seconds=poll,
+        )
+        await create_template(db, create)
+        return RowResult(row=index, action="create", identity=name)
+
+    update = _template_update(
+        raw_row, existing.template_type, driver_id, hypervisor_id, sections, poll
+    )
+    updated = await update_template(db, existing.id, update, modified_by=actor_id)
+    if updated is None:
+        # Another request deleted the template after the lookup above: the row is refused
+        # with the create path's detail for the same case.
+        raise HTTPException(status_code=404, detail="Template not found")
+    return RowResult(row=index, action="update", identity=name)
+
+
 async def _import_template_rows(
     db: AsyncSession,
     rows: list[dict[str, Any]],
@@ -975,115 +1038,22 @@ async def _import_template_rows(
     for index, raw_row in enumerate(rows):
         shape_reason = _row_shape_reason(raw_row)
         if shape_reason is not None:
-            report.rows.append(RowResult(row=index, action="reject", reason=shape_reason))
+            report.rows.append(_rejected(index, None, shape_reason))
             continue
         name = raw_row.get("name") or ""
         try:
-            _RowName(name=name)
-            refusal = await _name_refusal(db, DeviceTemplate, "template", name)
-            if refusal is not None:
-                report.rows.append(
-                    RowResult(
-                        row=index,
-                        action="reject",
-                        identity=name if name.strip() else None,
-                        reason=refusal,
-                    )
-                )
-                continue
-
-            driver_id: uuid.UUID | None = None
-            driver_name = _reference_cell(raw_row, "driver_name", driver_ids_by_name)
-            if driver_name:
-                driver_id = driver_ids_by_name.get(driver_name)
-                if driver_id is None:
-                    report.rows.append(
-                        RowResult(
-                            row=index,
-                            action="reject",
-                            identity=name,
-                            reason=f"driver not found by name: {driver_name!r}",
-                        )
-                    )
-                    continue
-
-            hypervisor_id: uuid.UUID | None = None
-            hypervisor_name = _reference_cell(raw_row, "hypervisor_name", hypervisor_ids_by_name)
-            if hypervisor_name:
-                hypervisor_id = hypervisor_ids_by_name.get(hypervisor_name)
-                if hypervisor_id is None:
-                    report.rows.append(
-                        RowResult(
-                            row=index,
-                            action="reject",
-                            identity=name,
-                            reason=f"hypervisor not found by name: {hypervisor_name!r}",
-                        )
-                    )
-                    continue
-
-            sections = _coerce_json_cell(raw_row.get("sections"), [])
-            poll = _coerce_int(raw_row.get("poll_interval_seconds"))
-            template_type = _given_cell(raw_row, "template_type")
-            exclusive = _coerce_bool(raw_row.get("exclusive"), True)
-
-            existing = (
-                await db.execute(select(DeviceTemplate).where(DeviceTemplate.name == name))
-            ).scalar_one_or_none()
-
-            if existing is None:
-                create = TemplateCreate(
-                    name=name,
-                    template_type="device" if template_type is None else template_type,
-                    driver_id=driver_id,
-                    hypervisor_id=hypervisor_id,
-                    exclusive=exclusive,
-                    icon=_given_cell(raw_row, "icon"),
-                    description=_given_cell(raw_row, "description"),
-                    vendor=_given_cell(raw_row, "vendor"),
-                    model=_given_cell(raw_row, "model"),
-                    part_number=_given_cell(raw_row, "part_number"),
-                    sections=sections,
-                    poll_interval_seconds=poll,
-                )
-                await create_template(db, create)
-                report.rows.append(RowResult(row=index, action="create", identity=name))
-            else:
-                update = _template_update(
-                    raw_row, existing.template_type, driver_id, hypervisor_id, sections, poll
-                )
-                updated = await update_template(db, existing.id, update, modified_by=actor_id)
-                if updated is None:
-                    # Another request deleted the template after the lookup above: the
-                    # row is refused with the create path's detail for the same case.
-                    raise HTTPException(status_code=404, detail="Template not found")
-                report.rows.append(RowResult(row=index, action="update", identity=name))
+            result = await _import_template_row(
+                db, index, raw_row, name, driver_ids_by_name, hypervisor_ids_by_name, actor_id
+            )
         except HTTPException as exc:
             await db.rollback()
-            report.rows.append(
-                RowResult(
-                    row=index, action="reject", identity=name or None, reason=_http_reason(exc)
-                )
-            )
+            result = _rejected(index, name or None, _http_reason(exc))
         except ValidationError as exc:
             await db.rollback()
-            report.rows.append(
-                RowResult(
-                    row=index,
-                    action="reject",
-                    identity=name or None,
-                    reason=_validation_reason(exc),
-                )
-            )
+            result = _rejected(index, name or None, _validation_reason(exc))
         except Exception as exc:
             await db.rollback()
-            report.rows.append(
-                RowResult(
-                    row=index,
-                    action="reject",
-                    identity=name or None,
-                    reason=_row_failure_reason(exc),
-                )
-            )
+            result = _rejected(index, name or None, _row_failure_reason(exc))
+        report.rows.append(result)
 
     return _tally(report)
