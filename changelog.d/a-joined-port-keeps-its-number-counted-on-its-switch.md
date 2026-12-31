@@ -1,0 +1,1 @@
+- Fixed: a port that is joined keeps its VLAN number counted as in use on its own switch, whatever its allocation's list of switches says, also after a cable between the switches was removed. The count ends when the port is removed. When another allocation of the same number is released meanwhile, the VLAN stays defined on that switch.
