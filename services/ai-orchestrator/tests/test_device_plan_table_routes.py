@@ -16,7 +16,7 @@ from app import config as config_module
 from app.database import AsyncSessionLocal, Base, engine
 from app.main import app
 from app.models.device_plan import DevicePlan
-from app.routes.device_plan_tables import COLUMNS_PARTS, ai_client_maker
+from app.routes.device_plan_tables import COLUMNS_PARTS, DRAFT_PARTS, ai_client_maker
 from app.routes.device_plans import ADMIN_ASSISTANT_DISABLED_DETAIL
 from app.services import device_plan_flow as flow
 from app.services import device_plan_store as store
@@ -683,6 +683,37 @@ async def test_a_part_sent_twice_is_refused_and_neither_is_read(world, path, par
     assert _refusal(resp) == (422, "part_repeated")
     assert f"The part '{part}' was sent 2 times." in resp.json()["detail"]["message"]
     assert not world.inventory.requests and not world.model.calls and not await _stored()
+
+
+@pytest.mark.parametrize("path", ["", "/columns"])
+@pytest.mark.parametrize(
+    "part",
+    [
+        *("held-back", "held_back[]", "Held_Back", "heldback", "released", "Mapping", ""),
+        *("held_back", "mapping", "fill", "topology_type", "x" * 200),
+    ],
+)
+async def test_a_part_of_another_name_is_refused_before_anything_else(world, path, part):
+    """Ignored, a misspelt `held_back` would leave the column it names open."""
+    if not path and part in DRAFT_PARTS:
+        return
+    sent = (columns_form if path else form)(b"\xff not text")
+    sent["data"][part] = "2"
+    resp = await world.client.post(URL + path, **sent)
+    assert _refusal(resp) == (422, "part_unknown")
+    shown = part if len(part) < 80 else "x" * 77 + "..."
+    assert f"This request has no part '{shown}', only file, " in resp.json()["detail"]["message"]
+    assert not world.inventory.requests and not world.model.calls and not await _stored()
+    sent["headers"] = headers("user")
+    assert (await world.client.post(URL + path, **sent)).status_code == 403
+
+
+def test_the_parts_a_form_may_have_are_the_ones_its_route_reads():
+    described = app.openapi()
+    for path, parts in ((URL, DRAFT_PARTS), (f"{URL}/columns", COLUMNS_PARTS)):
+        body = described["paths"][path]["post"]["requestBody"]["content"]["multipart/form-data"]
+        named = described["components"]["schemas"][body["schema"]["$ref"].rsplit("/", 1)[1]]
+        assert set(named["properties"]) == set(parts) and len(parts) == len(set(parts))
 
 
 async def test_an_empty_mapping_is_refused_and_not_taken_for_none(world):

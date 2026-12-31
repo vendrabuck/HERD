@@ -274,3 +274,10 @@ async def test_two_files_in_one_request_are_refused(admin_client, template):
     del sent["data"]["topology_type"]
     for resp in (drafted, await admin_client.post(f"{TABLES}/columns", **sent)):
         assert (resp.status_code, resp.json()["detail"]["code"]) == (422, "part_repeated")
+
+
+async def test_a_misspelt_part_is_refused_and_no_column_is_left_open(admin_client, template):
+    table = "name,ip,zone\nint-table-x,192.0.2.1,x\n"
+    resp = await admin_client.post(TABLES, **_sent(template, table, **{"held-back": "3"}))
+    assert (resp.status_code, resp.json()["detail"]["code"]) == (422, "part_unknown")
+    assert "'held-back'" in resp.json()["detail"]["message"]

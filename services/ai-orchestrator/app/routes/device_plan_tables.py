@@ -46,7 +46,8 @@ PART_THAT_REPEATS = "held_back"
 
 
 def the_form(*parts: str) -> Callable[[Request], Awaitable[None]]:
-    """Refuses a form HERD would read otherwise than it was sent: of two parts of
+    """Refuses a form HERD would read otherwise than it was sent: a part of another name is
+    not read at all, so a misspelt `held_back` would leave its column open; of two parts of
     one name only the last is read; and an empty `mapping` counts as none, which would ask
     the model."""
 
@@ -54,6 +55,9 @@ def the_form(*parts: str) -> Callable[[Request], Awaitable[None]]:
         form = await request.form()
         for part, times in Counter(name for name, _ in form.multi_items()).items():
             shown = bounded(part, SHOWN_MAX_LENGTH)
+            if part not in parts:
+                why = f"This request has no part '{shown}', only {', '.join(parts)}."
+                raise refusal_of(PlanRefused(422, "part_unknown", f"{why} No plan was made."))
             if times > 1 and part != PART_THAT_REPEATS:
                 why = f"The part '{shown}' was sent {times} times. Send it once. No plan was made."
                 raise refusal_of(PlanRefused(422, "part_repeated", why))
@@ -70,7 +74,8 @@ def the_form(*parts: str) -> Callable[[Request], Awaitable[None]]:
 router = APIRouter(
     prefix="/admin/plans/table",
     tags=["admin-plans"],
-    dependencies=[Depends(require_admin_assistant)],
+    # Who asks is judged before what the form holds.
+    dependencies=[Depends(require_admin_assistant), Depends(the_person)],
 )
 
 _MAPPING = TypeAdapter(MappingAnswer)
