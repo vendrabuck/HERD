@@ -8,6 +8,7 @@ SQLite keeps what a transaction wrote before a refused statement, so a create th
 roll back would show here as a device the next commit of the same session stores.
 """
 
+import asyncio
 import io
 import json
 import uuid
@@ -25,6 +26,7 @@ from herd_common.enums import TopologyType
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event, select, text
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as NoFreeConnection
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 ADMIN = {"sub": "00000000-0000-0000-0000-000000000009", "role": "admin", "username": "a"}
@@ -146,13 +148,17 @@ FAILING_STEPS = {
 }
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [OperationalError("STATEMENT", {}, Exception("the connection is gone")), RuntimeError("other")],
+    ids=lambda f: type(f).__name__,
+)
 @pytest.mark.parametrize("step", FAILING_STEPS)
 async def test_the_one_place_a_device_is_stored_rolls_back_before_it_raises(
-    sessions, templates, step
+    sessions, templates, step, failure
 ):
     """Whatever fails after the device's insert, with whatever error, is raised as it came,
     and a caller that caught it and committed would store nothing."""
-    failure = OperationalError("STATEMENT", {}, Exception("the connection is gone"))
     async with sessions() as db:
         device = Device(
             name="refused",
@@ -162,7 +168,7 @@ async def test_the_one_place_a_device_is_stored_rolls_back_before_it_raises(
         )
         with (
             patch.object(*FAILING_STEPS[step], side_effect=failure) as failed,
-            pytest.raises(OperationalError) as raised,
+            pytest.raises(type(failure)) as raised,
         ):
             await inventory_service._store_new_device(db, device)
         failed.assert_called_once()
@@ -171,21 +177,47 @@ async def test_the_one_place_a_device_is_stored_rolls_back_before_it_raises(
     assert await _stored(sessions) == {}
 
 
+READ_BACK_FAILURES = [
+    OperationalError("SELECT secret-statement", {}, Exception("secret-text")),
+    # The pool's own error, which is no error of the database driver.
+    NoFreeConnection("secret-text"),
+]
+
+
+@pytest.mark.parametrize("failure", READ_BACK_FAILURES, ids=lambda f: type(f).__name__)
 @pytest.mark.parametrize("creator", CREATORS)
 async def test_a_failed_read_back_is_answered_with_the_device_as_stored(
-    client, sessions, templates, creator, caplog
+    client, sessions, templates, creator, failure, caplog
 ):
     """The create is committed, so a failure answer would say what is not so. The log names
     the error's class and none of its text."""
-    failure = OperationalError("SELECT secret-statement", {}, Exception("secret-text"))
     with patch.object(inventory_service, "read_committed", side_effect=failure) as read_back:
         resp = await _create(client, templates, creator, "new")
     read_back.assert_awaited_once()
     assert resp.status_code == 201
     assert await _stored(sessions) == {"new": "No Pool"}
     assert resp.json() == (await client.get(f"/devices/{resp.json()['id']}")).json()
-    assert "read-back of a created device failed: OperationalError" in caplog.text
+    assert f"read-back of a created device failed: {type(failure).__name__}" in caplog.text
     assert "secret" not in caplog.text
+
+
+async def test_a_create_cut_off_at_its_read_back_stays_cut_off(sessions, templates):
+    """A cancellation is not a read-back that failed: it is raised, never answered. The
+    service function is called directly, since the application's middleware raises a
+    request's cancellation again, whatever its handler does with it."""
+    device = Device(
+        name="cut",
+        template_id=templates["device create"],
+        topology_type=TopologyType.PHYSICAL,
+        field_data={},
+    )
+    async with sessions() as db:
+        with (
+            patch.object(inventory_service, "read_committed", side_effect=asyncio.CancelledError),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await inventory_service._store_new_device(db, device)
+    assert await _stored(sessions) == {"cut": "No Pool"}
 
 
 @pytest.mark.parametrize("creator", CREATORS)

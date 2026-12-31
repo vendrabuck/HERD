@@ -333,6 +333,33 @@ async def test_a_membership_that_cannot_be_written_leaves_no_device(
     assert await _stored(sessions) == {"new": ["No Pool"]}
 
 
+async def test_an_instance_create_sent_again_under_its_request_id_joins_the_group(
+    client, sessions, lab
+):
+    """As the execution service sends it: a `request_id` and no name. The membership is
+    refused, and the same request sent again stores one device, in its group."""
+    body = {
+        "template_id": str(lab["dynamic"]),
+        "reservation_id": str(uuid.uuid4()),
+        "request_id": str(uuid.uuid4()),
+    }
+
+    async def send():
+        return await client.post(
+            "/devices/internal", json=body, headers={"X-Internal-Token": "test-token"}
+        )
+
+    await _run(sessions, *_staged(_raises("40001"), "device_group_devices"))
+    assert (await send()).status_code == 500
+    await _assert_nothing_stored(sessions)
+
+    await _run(sessions, text("DROP FUNCTION staged() CASCADE"))
+    made, again = await send(), await send()
+    assert (made.status_code, again.status_code) == (201, 201)
+    assert made.json() == again.json()
+    assert await _stored(sessions) == {made.json()["name"]: ["No Pool"]}
+
+
 @pytest.mark.parametrize("creator", CREATORS)
 async def test_a_commit_that_is_refused_leaves_no_device(client, sessions, lab, creator):
     """The refusal comes at the COMMIT, from a deferred constraint trigger, once every
@@ -369,6 +396,34 @@ async def test_a_row_whose_membership_is_refused_leaves_the_rows_around_it(
         ("create", None),
     ]
     assert await _stored(sessions) == {"a": ["No Pool"], "c": ["No Pool"]}
+
+
+@pytest.mark.parametrize("creator", IMPORTS)
+async def test_a_connection_lost_in_a_file_ends_a_dry_run_and_not_an_import(
+    client, sessions, lab, creator
+):
+    """The second row's membership loses the connection. The import rejects that row and goes
+    on with a new connection; a dry run is one transaction on the lost one, so it rejects
+    every row after it too, and stores nothing."""
+    body = (
+        "BEGIN IF EXISTS (SELECT 1 FROM devices WHERE id = NEW.device_id AND name = 'b') THEN "
+        "PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(30); END IF; "
+        "RETURN NEW; END"
+    )
+    await _run(sessions, *_staged(body, "device_group_devices"))
+    only = creator == "create-only import row"
+
+    rehearsed = (await _import(client, ["a", "b", "c", "d"], only, dry_run=True)).json()
+    await _assert_nothing_stored(sessions)
+    committed = (await _import(client, ["a", "b", "c", "d"], only)).json()
+
+    created, rejected = ("create", None), ("reject", UNAVAILABLE)
+    outcomes = [
+        [(r["action"], r["reason"]) for r in report["rows"]] for report in (rehearsed, committed)
+    ]
+    assert outcomes[0] == [created, rejected, rejected, rejected]
+    assert outcomes[1] == [created, rejected, created, created]
+    assert await _stored(sessions) == {n: ["No Pool"] for n in ("a", "c", "d")}
 
 
 READ_BACK_FAULTS = {
