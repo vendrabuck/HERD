@@ -3537,7 +3537,7 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   `table/columns` reads the table and the template and answers the columns: it asks no
   model and stores nothing. `table` reads the same table again and makes the plan. It needs
   a configured provider (503), checks the daily quota (429), and books tokens (AI-PLAN-3)
-  only when the request brings no `mapping`; such a request has to name the `header_line`
+  only when the request brings no `mapping`. Either way it has to name the `header_line`
   (AI-TABLE-13). \
   Enforced in: `services/ai-orchestrator/app/routes/device_plan_tables.py` (`read_table_columns`, `draft_plan_from_table`, `ai_client_maker`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`read_columns`, `draft_from_table`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_both_routes_need_the_setting_and_an_admin`, `test_only_a_request_without_a_mapping_needs_a_provider_and_tokens`, `test_the_quota_is_checked_before_the_model_and_booked_after_it`, `test_the_columns_are_shown_as_the_assistant_would_get_them_and_nothing_else_happens`, `test_every_request_of_a_table_carries_the_callers_token_alone`); `tests/integration/test_admin_assistant_tables.py` (`test_a_user_reads_no_table`)
@@ -3564,8 +3564,8 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   line the row began on, never a shorter table. Without a named `separator` it is the one of
   comma, tab, and semicolon that gives every row that is not empty the same count of cells,
   at least two; where none or more than one does the answer is 422 `separator_unclear`, and a
-  table that holds none of the three has one column. Without a `header_line` the headers are
-  the first line that is not empty; 0 says that there are none, and a line no row begins on is
+  table that holds none of the three has one column. The headers are on the `header_line` the
+  person names (AI-TABLE-13); 0 says that there are none, and a line no row begins on is
   422 `no_header_line`. An empty header reads "Column 4". Columns at the end with neither a
   header nor a cell do not count. Lines that are empty, lines above the header, and for each
   column the cells that lost spaces are counted in the answer. A header line that reads like a
@@ -3670,9 +3670,7 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_a_longer_row_loses_its_cells_and_a_shorter_one_is_marked`, `test_a_line_with_another_count_of_cells_is_marked`, `test_lines_that_all_end_in_one_separator_more_are_whole_only_where_the_header_does_too`, `test_one_defect_never_passes_for_a_whole_line_where_the_others_end_otherwise`, `test_where_as_many_lines_have_the_headers_count_the_header_decides`, `test_a_line_too_long_is_told_the_whole_count_of_the_header`, `test_without_a_header_the_count_most_lines_have_is_the_width`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_empty_cells_at_the_end_hide_no_line_whose_cells_may_have_moved`, `test_the_one_line_with_the_headers_count_is_marked_where_most_have_another`, `test_every_line_longer_than_the_header_leaves_nothing_to_check`, `test_a_row_inventory_refuses_and_one_it_would_not_read_as_a_number`)
 - **AI-TABLE-11.** The plan keeps under `source_table` the separator, the header line, the
   counts of AI-TABLE-4, who made the mapping, the values given for every row, and each column
-  with its number, its header, and its use. A column held back is kept by its number alone, and
-  so is a column without a use where nobody named a header line that a warning speaks against
-  (AI-TABLE-13).
+  with its number, its header, and its use. A column held back is kept by its number alone.
   The fingerprint covers `source_table` and each row's `source`. The answer of a plan from a
   text has neither key. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_cells.py` (`source_table`); `services/ai-orchestrator/app/services/device_plan.py` (`PlanContent`, `fingerprint`); `services/ai-orchestrator/app/schemas/device_plan.py` (`PlanResponse`, `PlanRowResponse`) \
@@ -3682,29 +3680,26 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   `source_table` and each row's `source` over and leaves out the lines of AI-TABLE-10. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`refine`, `again`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_plan_from_a_table_is_not_refined_and_the_rest_of_it_is_planned_again`, `test_lines_with_too_many_cells_are_never_planned_again`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_the_rest_of_a_plan_is_made_again_beside_its_confirm`)
-- **AI-TABLE-13.** The model is asked about a table only when the request itself names the
-  header line: `header_line` is the number of the line that holds the headers, or 0 for a table
-  without any. A draft with neither a `header_line` nor a `mapping` is 422
-  `header_line_needed`, before the quota, the table, or inventory is read, and nothing is
-  stored. So the header text in a request to the model is the cells of the line the request
-  names and of no other, and with 0 it is "Column 1", "Column 2", and so on. No judgment of
-  what a line looks like has a part in this. \
+- **AI-TABLE-13.** Every draft of a table names its header line, whoever maps the columns:
+  `header_line` is the number of the line that holds the headers, or 0 for a table without any.
+  A draft without it is 422 `header_line_needed`, whatever else the request carries: only the
+  caller's role and the form's own parts (AI-TABLE-3) are judged before it, no provider, quota,
+  table, or inventory is read, and nothing is stored. So a header in a request to the model, and
+  one the plan keeps (AI-TABLE-11), is a cell of the line the request names and of no other, and
+  with 0 it is "Column 1", "Column 2", and so on. No judgment of what a line looks like has a
+  part in this. \
   Without a `header_line`, `table/columns` answers the line HERD would take, the first that is
   not empty, with its number and its cells as the headers of the columns, for the person to say
-  yes or to name another. That line is a guess, and two warnings beside it say what speaks
-  against it, whoever named the line: `header_looks_like_device` (AI-TABLE-4), and
-  `lines_like_headers`, the lines below it, down to the last of the 5 rows of AI-TABLE-6, that
-  may be the real headers under a title. Such a line does not read like a line of data and
+  yes or to name another. That line is a guess on which nothing acts, and two warnings beside it
+  say what speaks against it, whoever named the line: `header_looks_like_device` (AI-TABLE-4),
+  and `lines_like_headers`, the lines below it, down to the last of the 5 rows of AI-TABLE-6,
+  that may be the real headers under a title. Such a line does not read like a line of data and
   holds a credential's name (AI-TABLE-5; one word with two digits in a row, such as `auth-01`,
   is taken for the name of a thing) in a column whose own header is none; one with too many
-  cells counts too, unless they are more than a table may have columns. A warning refuses
-  nothing, and nothing the model gets depends on one. \
-  A draft with a `mapping` asks no model and needs no `header_line`: without one its header
-  line is the first that is not empty, as `table/columns` shows it. Where a warning speaks
-  against that line, the plan keeps every column without a use by its number alone
-  (AI-TABLE-11). \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`draft_from_table`, `read_columns`); `services/ai-orchestrator/app/services/device_plan_table.py` (`read_table`); `services/ai-orchestrator/app/services/device_plan_columns.py` (`header_line_needed`, `lines_like_headers`); `services/ai-orchestrator/app/services/device_plan_cells.py` (`source_table`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_the_model_is_asked_about_no_table_whose_header_line_the_request_leaves_open`, `test_the_request_to_the_model_holds_the_cells_of_the_line_the_person_named_alone`, `test_a_mapping_by_hand_needs_no_header_line_and_a_doubted_one_leaves_no_text`, `test_the_real_header_line_under_a_title_holds_the_passwords_back`, `test_the_model_gets_the_columns_as_they_were_shown_for_the_line_the_person_named`, `test_a_mark_on_a_column_holds_it_back_whatever_line_is_named`); `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_the_real_header_under_a_title_is_pointed_at_and_named_holds_the_passwords_back`, `test_a_real_header_longer_than_the_title_above_it_is_pointed_at`, `test_a_credentials_name_in_a_line_under_a_title_is_a_name_whatever_stands_beside_it`, `test_the_lines_that_may_be_the_real_headers_are_told_and_hold_nothing_back`, `test_a_line_that_reads_like_a_device_holds_no_column_back`); `tests/integration/test_admin_assistant_tables.py` (`test_no_model_is_asked_until_the_person_names_the_line_of_the_headers`)
+  cells counts too, unless they are more than a table may have columns. A warning decides
+  nothing. \
+  Enforced in: `services/ai-orchestrator/app/routes/device_plan_tables.py` (`the_named_line`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`draft_from_table`, `read_columns`); `services/ai-orchestrator/app/services/device_plan_table.py` (`read_table`, `header_line_needed`); `services/ai-orchestrator/app/services/device_plan_columns.py` (`lines_like_headers`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_no_plan_is_made_of_a_table_whose_header_line_the_request_leaves_open`, `test_a_header_sent_or_kept_is_a_cell_of_the_line_the_person_named`, `test_what_speaks_against_the_named_line_decides_nothing_of_the_plan`, `test_the_real_header_line_under_a_title_holds_the_passwords_back`, `test_the_model_gets_the_columns_as_they_were_shown_for_the_line_the_person_named`, `test_a_mark_on_a_column_holds_it_back_whatever_line_is_named`); `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_the_real_header_under_a_title_is_pointed_at_and_named_holds_the_passwords_back`, `test_a_real_header_longer_than_the_title_above_it_is_pointed_at`, `test_a_credentials_name_in_a_line_under_a_title_is_a_name_whatever_stands_beside_it`, `test_the_lines_that_may_be_the_real_headers_are_told_and_hold_nothing_back`, `test_a_line_that_reads_like_a_device_holds_no_column_back`); `tests/integration/test_admin_assistant_tables.py` (`test_no_plan_is_made_until_the_person_names_the_line_of_the_headers`)
 
 **Out of scope.** Excel files, a table fetched from an address, rows of more than one
 template or topology type, columns split or joined into a value, changing a device that
@@ -4119,14 +4114,11 @@ written.
   which is stored and which every admin reads once the plan is confirmed, or in the
   explanation, which is stored until then. A value under a password field's key never does.
 - A person can name the wrong line as the header line. The cells of that line then go to the
-  model as headers and stay in the plan, a password in it included when it is a device's.
-  `table/columns` shows them those cells, with its warnings, before they name it; HERD cannot
-  tell whether they looked, nor whether a program sent the number without asking. Where the
-  line is a title, the real header line becomes a row the person sees in the plan.
-- A plan mapped by hand without a `header_line` keeps the cells of the first line as headers: of
-  the columns it uses always, and of the others where no warning speaks against the line. In a
-  table without headers they are the first device's (`leaf-01,Rack 1,S3cret` above other names,
-  racks, and passwords), which is then no row of the plan. No model gets them.
+  model as headers, unless the person maps the columns, and stay in the plan, a password in it
+  included when it is a device's. `table/columns` shows them those cells, with its warnings,
+  before they name it; HERD cannot tell whether they looked, nor whether a program sent the
+  number without asking. Where the line is a title, the real header line becomes a row the
+  person sees in the plan.
 - A value can stand in the wrong field of a stored row with no mark, a password too. A line
   with one separator too many inside a value and one cell left out has the usual count of
   cells. So has a line with one of the two alone, where the lines do not all end in the same
