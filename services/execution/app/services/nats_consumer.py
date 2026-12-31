@@ -61,6 +61,11 @@ from app.services import l2_join_numbers, l2_join_start
 from app.services.execution_service import device_field_data_withheld, driver_result_failed
 from app.services.health_scheduler import apply_reservation_event_tiers
 from app.services.l2_port_drive import another_pass_drives, live_rows_of_port, membership_key
+from app.services.owes_nothing import (
+    record_unpaired_hops,
+    settle_paired_hops,
+    settle_rows_of_the_ended,
+)
 from app.services.protected_ports import (
     PORT_ACTIONS,
     REFUSED_PROTECTED,
@@ -2441,30 +2446,6 @@ async def _run_driver_with_retry(
     return False, attempt, last_error, last_result
 
 
-async def _record_unpaired_hops(
-    reservation_id: uuid.UUID, unresolvable: list[tuple[dict, str]], get_db_session
-) -> None:
-    """Park each hop that could not be paired FAILED with its pinned reason, keyed on the
-    hop's own recorded endpoints (Decision 5): a recorded endpoint is gone, or the hop set is
-    not a simple chain. A verbatim apply cannot proceed, and re-routing or guessing is
-    forbidden."""
-    from app.services.l1_assignment_service import record_l1_failed
-
-    for wire, reason in unresolvable:
-        async with get_db_session() as db:
-            await record_l1_failed(
-                db,
-                reservation_id,
-                str(wire.get("device_a_id")),
-                str(wire.get("port_a")),
-                str(wire.get("port_b")),
-                attempts=0,
-                last_error=reason,
-                physical_connection_id=wire.get("physical_connection_id"),
-                intended="ACTIVE",
-            )
-
-
 async def _apply_wiring_pairs(
     reservation_id: str,
     release_by_switch: dict[str, list[tuple[str, str, str | None]]],
@@ -2638,7 +2619,7 @@ async def _apply_wiring_pairs(
                     claims=claims,
                 )
 
-    await _record_unpaired_hops(res_uuid, unresolvable, get_db_session)
+    await record_unpaired_hops(res_uuid, unresolvable, get_db_session)
 
     switch_ids = list({*release_by_switch.keys(), *build_by_switch.keys()})
     for index, switch_id in enumerate(switch_ids):
@@ -6516,6 +6497,7 @@ async def _apply_wiring_changed(
             get_db_session,
             parks=l1_parks,
         )
+        await settle_paired_hops(reservation_id, unresolvable, get_db_session)
 
         await slot.ensure_held(reservation_id, "l2")
         # L2 membership reconcile runs AFTER the L1 pass (Decision 4 ordering: L2 removes
@@ -6738,7 +6720,6 @@ async def _teardown_ledger_rows(
         active_memberships_for_reservation,
         failed_memberships_for_reservation,
         owes_a_landed_join,
-        release_l2_membership,
     )
     from app.services.route_service import (
         TEARDOWN_PENDING_REMOVAL,
@@ -6751,6 +6732,10 @@ async def _teardown_ledger_rows(
     from app.services.wiring_claim import WiringRowClaims, switch_walk_budget, write_guard
 
     res_str = str(reservation_id)
+
+    # First, so no list below holds a row that owes a switch nothing. One another pass holds a
+    # claim on stays, and the retry tick settles it once that claim has ended.
+    await settle_rows_of_the_ended(get_db_session, reservation_id=res_str)
 
     # L1: disconnect every ACTIVE cross-connect pair, verbatim from the ledger. A driver
     # failure lands a FAILED intended-RELEASED row (release-side of _apply_one_port_action);
@@ -6913,15 +6898,12 @@ async def _teardown_ledger_rows(
         # Issue #1501, the L1 park above for L2, in the reconcile's stale-settlement
         # form (WIRE-STALE-2): a FAILED intended-ACTIVE membership with a resolvable
         # allocation is parked intended RELEASED and removed with the ACTIVE ones (its
-        # allocation is then checked for release with theirs); a nil or dangling
-        # allocation has no VLAN number to remove and never reached add_to_vlan, so the
-        # row is released with no driver call, whatever its reason. Other pinned-reason
-        # rows are left as they are, and so is a row whose (switch, port, allocation)
-        # also has an ACTIVE row (that row's removal drives the same VLAN). The direct
-        # release names the row and matches only a FAILED one, so an ACTIVE row of the
-        # port on another allocation does not keep it from being made (issue #2176). A row
-        # a retry pass holds a live claim on is left as it is, as
-        # on L1 (write_guard with an empty claim ledger), and it does not itself bring
+        # allocation is then checked for release with theirs); one that names no stored
+        # allocation was settled at the start of the teardown, or is held by another pass.
+        # Pinned-reason rows are left as they are, and so is a row whose (switch, port,
+        # allocation) also has an ACTIVE row (that row's removal drives the same VLAN). A row
+        # a retry pass holds a live claim on is left as it is, as on L1 (write_guard with an
+        # empty claim ledger), and it does not itself bring
         # its allocation into the emptied-allocation check (an ACTIVE row, or a parked
         # FAILED row, of the reservation on the same allocation still does). Every row
         # left FAILED here keeps the allocation it names through that check
@@ -6936,22 +6918,6 @@ async def _teardown_ledger_rows(
             if (*port_key, va_id) in active_l2_keys:
                 continue
             if not _resolvable(row):
-                async with (
-                    get_db_session() as db,
-                    write_guard(db, L2PortAssignment, row.id, WiringRowClaims()) as unclaimed_now,
-                ):
-                    if unclaimed_now:
-                        # Issue #1413: only the row this teardown read, on its nil
-                        # or dangling allocation, never one moved since.
-                        await release_l2_membership(
-                            db,
-                            res_str,
-                            row.switch_device_id,
-                            row.port,
-                            expected_vlan_assignment_id=row.vlan_assignment_id,
-                            removal_driven=False,
-                            row_id=row.id,
-                        )
                 continue
             if (row.last_error or "").startswith(NON_RETRYABLE_REASON_PREFIXES):
                 continue

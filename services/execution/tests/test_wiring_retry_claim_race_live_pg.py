@@ -357,6 +357,11 @@ def _patches(execute_fn, reservation_id: uuid.UUID):
             "app.services.wiring_retry_service.due_failed_route_rows",
             new=_scope_to_reservation(_real_due_failed_route_rows, reservation_id),
         ),
+        # Nor does it settle what other ended reservations of the ledger left (WIRE-RETRY-33).
+        patch(
+            "app.services.wiring_retry_service.settle_ended_reservations",
+            new=AsyncMock(return_value={}),
+        ),
     ], reader
 
 

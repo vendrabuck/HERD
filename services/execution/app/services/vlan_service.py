@@ -72,6 +72,7 @@ from app.config import settings
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services.wiring.upstream import PermanentEventError, TransientUpstreamError
+from app.services.wiring_due import reservation_frozen
 
 logger = logging.getLogger(__name__)
 
@@ -329,16 +330,28 @@ async def reservation_orphaned_allocations(
     res_uuid = (
         reservation_id if isinstance(reservation_id, uuid.UUID) else uuid.UUID(str(reservation_id))
     )
-    result = await db.execute(
+    result = await db.execute(_orphaned().where(VlanAssignment.reservation_id == res_uuid))
+    return list(result.scalars().all())
+
+
+def _orphaned():
+    """The ids of the ACTIVE allocations that no unreleased membership names, oldest first."""
+    return (
         select(VlanAssignment.id)
-        .where(
-            VlanAssignment.reservation_id == res_uuid,
-            VlanAssignment.status == "ACTIVE",
-            not_(named_by_an_unreleased_membership()),
-        )
+        .where(VlanAssignment.status == "ACTIVE", not_(named_by_an_unreleased_membership()))
         .order_by(VlanAssignment.created_at, VlanAssignment.id)
     )
-    return list(result.scalars().all())
+
+
+async def ended_orphaned_allocations(db: AsyncSession, limit: int) -> list[uuid.UUID]:
+    """The retry tick's candidates (WIRE-RETRY-33): the ids of at most `limit` ACTIVE
+    allocations, oldest first, that no unreleased membership names and whose reservation has
+    ended. Of a live reservation none is returned: a pass may have assigned a number whose
+    join it is about to start, and the reservation's next save, or its end, asks again. A
+    freeze is never undone (WIRE-FREEZE-1), and an ended reservation starts no join
+    (WIRE-L2-9), so what is returned stays without a member until it is released."""
+    ended = _orphaned().where(reservation_frozen(VlanAssignment)).limit(limit)
+    return list((await db.execute(ended)).scalars().all())
 
 
 async def release_allocation_if_orphaned(db: AsyncSession, allocation_id: uuid.UUID) -> bool:

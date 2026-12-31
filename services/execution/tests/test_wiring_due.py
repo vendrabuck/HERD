@@ -59,6 +59,7 @@ from tests._wiring_due_cases import (
     assert_parity,
     assert_reason_expectations_match_python,
     build_population,
+    released_allocation,
 )
 
 test_engine = create_async_engine(
@@ -103,6 +104,9 @@ ROW_ACTIONS = (
 async def setup_db():
     async with test_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+    async with TestSessionLocal() as s:
+        s.add(released_allocation())
+        await s.commit()
     yield
     async with test_engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)

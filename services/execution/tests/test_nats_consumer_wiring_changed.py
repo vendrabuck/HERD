@@ -373,7 +373,11 @@ async def test_gap_full_reconcile_releases_active_row_no_longer_desired():
     await _seed_state(last_applied=0)
     await _seed_active("0/0/8", "0/0/9")
     await _seed_failed(
-        "0/0/20", "0/0/21", intended="ACTIVE", attempts=0, last_error=WIRING_UNRESOLVABLE_REASON
+        "0/0/20",
+        "0/0/21",
+        intended="ACTIVE",
+        attempts=0,
+        last_error=f"{WIRING_UNRESOLVABLE_REASON}: switch {SWITCH_ID} not found",
     )
     # A release-direction FAILED row: excluded from the stale-build widening by the
     # intended-ACTIVE-only filter (only a build-direction failure needs settling
@@ -1596,16 +1600,18 @@ async def test_stale_build_release_failure_parks_failed_intended_released_retrya
 
 
 @pytest.mark.asyncio
-async def test_stale_pinned_reason_build_row_is_not_release_driven():
+async def test_a_build_row_with_a_pinned_reason_is_not_release_driven():
     """A FAILED intended-ACTIVE row parked with a pinned verbatim-apply reason is NOT
-    widened into the release diff (issue #491 scoping): it never reached a driver, its
-    identity is a raw hop rather than a switch pair, and its recovery stays a re-save."""
-    fid = await _seed_failed("0/0/1", "0/0/2", attempts=0, last_error=WIRING_UNRESOLVABLE_REASON)
+    widened into the release diff (issue #491 scoping). A pair whose switch could not be
+    driven waits for a re-save; an unpaired hop the fork no longer holds never reached a
+    driver, and is settled with no call (WIRE-RETRY-33)."""
+    pinned = f"{WIRING_UNRESOLVABLE_REASON}: driver load failed: DriverPackageError"
+    fid = await _seed_failed("0/0/1", "0/0/2", attempts=0, last_error=pinned)
+    await _seed_failed("0/0/5", "0/0/6", attempts=0, last_error=WIRING_UNRESOLVABLE_REASON)
     execute_fn, calls = _sandbox_recorder()
     await _run(_event(1, released=None, built=None), execute_fn, fork_wires=[])
 
     assert calls == [], "no driver call for a pinned-reason row"
     failed = await _assignments("FAILED")
-    assert [r.id for r in failed] == [fid]
-    assert failed[0].intended == "ACTIVE"
-    assert failed[0].last_error == WIRING_UNRESOLVABLE_REASON
+    assert [(r.id, r.intended, r.last_error) for r in failed] == [(fid, "ACTIVE", pinned)]
+    assert [r.port_a for r in await _assignments("RELEASED")] == ["0/0/5"]

@@ -46,7 +46,7 @@ from app.database import Base
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.route_assignment import RouteAssignment
-from app.services import frozen_wiring
+from app.services import frozen_wiring, wiring_retry_service
 from app.services.frozen_wiring import (
     FROZEN_UNSETTLED_ACTION,
     FROZEN_UNSETTLED_AFTER,
@@ -232,8 +232,12 @@ def _reporter() -> FrozenUnsettledReporter:
 
 async def _tick(execute_fn, reporter: FrozenUnsettledReporter | None = None) -> dict:
     """One tick; with no reporter given, a fresh one of its own, so no test reads or
-    leaves state in the module's default instance unless it means to."""
+    leaves state in the module's default instance unless it means to. The tick's settling
+    of what an ended reservation owes nothing for (WIRE-RETRY-33) is left out: rows it takes
+    stand here for rows that stay."""
+    settle = {"settle_ended_reservations": AsyncMock(return_value={})}
     with ExitStack() as stack:
+        stack.enter_context(patch.multiple(wiring_retry_service, **settle))
         reader = _patches(execute_fn, stack)
         return await run_wiring_retry_tick(
             _db_session_factory(),

@@ -51,7 +51,7 @@ from sqlalchemy.pool import StaticPool
 
 from tests._held_allocation_stage import P1, P2, P3
 from tests._raised_apply_stage import RaisedApplyStage
-from tests._settle_stage import KINDS, OLD, REASON, SettleStage, auth
+from tests._settle_stage import KINDS, OLD, PACKAGE_PIN, REASON, SettleStage, auth
 
 test_engine = create_async_engine(
     "sqlite+aiosqlite:///:memory:",
@@ -109,6 +109,7 @@ async def test_an_l2_row_no_channel_drives_is_settled_and_its_number_freed(stage
 @pytest.mark.parametrize("layer", ["l1", "l3"])
 async def test_an_l1_or_l3_row_is_settled_with_no_allocation_check(stage, layer, intended):
     await stage.end()
+    await stage.layer_row("l2", intended="ACTIVE", last_error=PACKAGE_PIN)
     rid = await stage.layer_row(layer, intended=intended)
     n1_before = await stage.n1_status()
     await stage.drive_every_channel()
@@ -588,8 +589,8 @@ async def test_a_check_that_raises_leaves_the_row_settled_and_the_repeat_finishe
     (record,) = [r for r in caplog.records if getattr(r, "action", "") == CHECK_FAILED_ACTION]
     assert record.error_class == "RuntimeError"
     assert "hunter2" not in JSONFormatter("execution").format(record)
+    assert await stage.tick() == [("delete_vlan", None, VLAN)], "the next tick finishes it"
     await stage.drive_every_channel()
-    assert await stage.n1_status() == "ACTIVE", "no channel finishes it"
     assert (await _repeat(stage, rid)).json()["allocation_check"] == "done"
     await stage.check(held=False)
 

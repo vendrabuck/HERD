@@ -168,6 +168,7 @@ from app.services.l2_membership_service import (
     supersede_l2_release_if_reclaimed,
 )
 from app.services.nats_consumer import NON_RETRYABLE_REASON_PREFIXES
+from app.services.owes_nothing import settle_ended_reservations
 from app.services.route_service import (
     due_failed_route_rows,
     failed_route_assignments_for_reservation,
@@ -1985,6 +1986,8 @@ async def run_wiring_retry_tick(
     # (issue #1204). Passing the set is what turns on the per-reservation catch.
     upstream_skips: set[uuid.UUID] = set()
 
+    settled = await settle_ended_reservations(get_db_session, batch, reader)
+
     async with get_db_session() as db:
         due = await due_failed_rows(db, batch, max_attempts)
         due_l2 = await due_failed_l2_rows(db, batch, max_attempts)
@@ -2010,7 +2013,7 @@ async def run_wiring_retry_tick(
         "l3_rows_retried": 0,
     }
 
-    stats.update(await _standing_counts(get_db_session, max_attempts, reporter))
+    stats.update(settled | await _standing_counts(get_db_session, max_attempts, reporter))
 
     frozen_cache: dict[uuid.UUID, bool] = {}
 

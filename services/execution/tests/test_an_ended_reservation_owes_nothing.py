@@ -1,0 +1,524 @@
+"""What an ended reservation holds and owes nothing for is settled by the retry tick
+(WIRE-RETRY-33, WIRE-VLAN-4; issues #2563, #2527, #2294), on in-memory SQLite.
+
+- A pass cut off before it releases an allocation (`_ended_stage.CUTS`): one tick releases it,
+  with its VLAN's delete. An allocation a FAILED row names stays, whatever the row says, and a
+  live reservation's is not looked at.
+- The tick cut off at each step of its own check, and a VLAN's delete that is refused, raises,
+  or cannot be judged or started.
+- The table of FAILED rows: which are settled, on an ended and on a live reservation.
+- Unpaired Layer 1 hops through `handle_reservation_event`: settled by the save that connects
+  or drops their lines, kept while they still cannot be paired, settled by the end.
+
+The races are in test_an_ended_reservation_owes_nothing_live_pg.py.
+"""
+
+import uuid
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from app.config import settings
+from app.database import Base
+from app.models.l1_connection_assignment import L1ConnectionAssignment
+from app.models.l2_port_assignment import L2PortAssignment
+from app.models.route_assignment import RouteAssignment
+from app.services import nats_consumer, owes_nothing, vlan_service, wiring_settle
+from app.services.nats_consumer import (
+    WIRING_NOT_SIMPLE_CHAIN_REASON,
+    WIRING_UNRESOLVABLE_REASON,
+    handle_reservation_event,
+)
+from app.services.wiring.upstream import TransientUpstreamError
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
+from tests import test_nats_consumer_wiring_changed as l1
+from tests._ended_stage import CUTS, LONG_AGO, NIL, EndedStage
+from tests._held_allocation_stage import P1
+from tests._settle_stage import PACKAGE_PIN
+from tests._upstream_stub import StubUpstreamReader, always
+
+SOON = timedelta(minutes=5)
+CHAIN, GONE = WIRING_NOT_SIMPLE_CHAIN_REASON, WIRING_UNRESOLVABLE_REASON
+
+
+@pytest.fixture
+async def stage():
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield EndedStage(async_sessionmaker(engine, expire_on_commit=False))
+    await engine.dispose()
+
+
+# --- the allocation of an ended reservation (#2563) ---
+
+
+@pytest.mark.parametrize("cut", CUTS)
+async def test_one_tick_releases_what_a_pass_was_cut_off_before_releasing(stage, cut):
+    await CUTS[cut](stage)
+    assert await stage.n1_status() == "ACTIVE", "the stage left nothing to release"
+    stage.deletes = []
+
+    await stage.tick()
+
+    assert stage.stats["ended_allocations"] == 1
+    status, defined = await stage.stored(stage.n1)
+    assert (status, defined) == ("RELEASED", [])
+    # The join's number was given by the cut tick and no switch defines it yet.
+    switches = [] if cut == "join" else sorted([stage.s1, stage.s2])
+    assert sorted(stage.deletes) == [(s, stage.vlan) for s in switches]
+    if cut != "join":
+        await stage.check(held=False)
+    assert stage.stats["frozen_unsettled_reservations"] == 0
+    stage.deletes = []
+    await stage.tick()
+    assert (stage.stats["ended_allocations"], stage.deletes) == (0, [])
+
+
+HOLDS = [
+    pytest.param(values, id=name)
+    for name, values in {
+        "owed": {"intended": "RELEASED", "last_error": "boom"},
+        "owed_at_the_cap": {"intended": "RELEASED", "last_error": "boom", "attempts": 99},
+        "owed_pinned": {"intended": "RELEASED", "last_error": PACKAGE_PIN},
+        "owed_claimed": {"intended": "RELEASED", "last_error": "boom", "claimed": True},
+        "join": {"intended": "ACTIVE", "last_error": "boom"},
+        "join_untried": {"intended": "ACTIVE", "last_error": None},
+        "join_pinned": {"intended": "ACTIVE", "last_error": PACKAGE_PIN},
+        "join_with_a_hops_reason": {"intended": "ACTIVE", "last_error": GONE},
+        "join_at_the_cap": {"intended": "ACTIVE", "last_error": "boom", "attempts": 99},
+        "member": {"status": "ACTIVE", "intended": "ACTIVE"},
+    }.items()
+]
+
+
+@pytest.mark.parametrize("values", HOLDS)
+async def test_an_allocation_a_row_names_stays_and_so_does_the_row(stage, values):
+    values = {"status": "FAILED", **values}
+    if values.pop("claimed", False):
+        values["claimed_until"] = datetime.now(timezone.utc) + SOON
+    await stage.seed_n1()
+    rid = await stage.seed_row(P1, **values)
+    await stage.end()
+    before = await stage.read("l2", rid)
+    stats = await owes_nothing.settle_ended_reservations(stage.factory(), 50)
+    assert stats == {"settled_owing_nothing": 0, "ended_allocations": 0}
+    after = await stage.read("l2", rid)
+    assert (after.status, after.revision, after.last_error) == (
+        before.status,
+        before.revision,
+        before.last_error,
+    )
+    assert await stage.n1_status() == "ACTIVE"
+
+
+@pytest.mark.parametrize("frozen", [False, None], ids=["live", "no_state_row"])
+async def test_a_live_reservations_allocation_is_not_looked_at(stage, frozen):
+    va = await stage.new_allocation(700, frozen=frozen)
+    await stage.tick()
+    assert (stage.stats["ended_allocations"], stage.deletes) == (0, [])
+    assert await stage.stored(va) == ("ACTIVE", [stage.s1])
+
+
+async def test_a_backlog_is_released_oldest_first_one_batch_a_tick(stage, monkeypatch):
+    monkeypatch.setattr(settings, "wiring_retry_batch_size", 3)
+    ids = [await stage.new_allocation(700 + n, age=9 - n) for n in range(7)]
+    oldest_first = list(reversed(ids))
+    live = await stage.new_allocation(710, frozen=False, age=-5)
+    asked = []
+    for _ in range(4):
+        await stage.tick()
+        asked.append(stage.stats["ended_allocations"])
+        released = [(await stage.stored(va))[0] == "RELEASED" for va in oldest_first]
+        assert released == [n < sum(asked) for n in range(7)]
+    assert asked == [3, 3, 1, 0]
+    assert len(stage.deletes) == len(set(stage.deletes)) == 7
+    assert (await stage.stored(live))[0] == "ACTIVE"
+
+
+def _check_failures(caplog) -> list:
+    action = owes_nothing.CHECK_FAILED_ACTION
+    return [r for r in caplog.records if getattr(r, "action", "") == action]
+
+
+async def test_what_one_allocation_raises_keeps_no_other_from_its_release(stage, caplog):
+    ids = [await stage.new_allocation(700 + n, age=n) for n in range(3)]
+    real = nats_consumer._run_vlan_definition_op
+
+    async def _broken(switch, op, vlan, *args, **kwargs):
+        if vlan == 700:
+            raise KeyError("a password")
+        return await real(switch, op, vlan, *args, **kwargs)
+
+    with patch.object(nats_consumer, "_run_vlan_definition_op", _broken):
+        await stage.tick()
+    assert [(await stage.stored(va))[0] for va in ids] == ["RELEASED"] * 3
+    assert [vlan for _, vlan in stage.deletes] == [701, 702]
+    (line,) = [
+        r for r in caplog.records if getattr(r, "action", "") == owes_nothing.CHECK_FAILED_ACTION
+    ]
+    assert (line.error_class, line.vlan_assignment_id) == ("KeyError", str(ids[0]))
+    assert "a password" not in caplog.text
+
+
+# --- the tick's own check cut off, and an answer that does not come ---
+
+STEPS = {
+    "before_it_reads": (owes_nothing, "ended_orphaned_allocations", False),
+    "after_it_read": (owes_nothing, "ended_orphaned_allocations", True),
+    "before_the_release": (vlan_service, "release_allocation_if_orphaned", False),
+    "after_the_release": (vlan_service, "release_allocation_if_orphaned", True),
+    "before_the_delete": (nats_consumer, "_run_vlan_definition_op", False),
+    "after_the_delete": (nats_consumer, "_run_vlan_definition_op", True),
+}
+
+
+@pytest.mark.parametrize("step", STEPS)
+async def test_the_tick_cut_off_at_a_step_is_finished_by_the_next(stage, step):
+    """The number is free after the next tick, and no delete is driven twice. A cut between
+    the release and the delete leaves the VLAN on the switch, listed on the row, as it does
+    in every release (WIRE-VLAN-12)."""
+    target, name, after = STEPS[step]
+    va = await stage.new_allocation(700)
+    await stage.cut_at(target, name, stage.tick, after=after)
+    released_before = (await stage.stored(va))[0] == "RELEASED"
+    assert released_before is (
+        step in ("after_the_release", "before_the_delete", "after_the_delete")
+    )
+    await stage.tick()
+    assert (await stage.stored(va))[0] == "RELEASED"
+    assert stage.stats["ended_allocations"] == (0 if released_before else 1)
+    undriven = step in ("after_the_release", "before_the_delete")
+    assert stage.deletes == ([] if undriven else [(stage.s1, 700)])
+    assert (await stage.stored(va))[1] == ([stage.s1] if released_before else [])
+
+
+async def _raises(*_args, **_kwargs):
+    raise TransientUpstreamError("cabling said secret-text")
+
+
+ANSWERS = ["refused", "driver_raises", "inventory_down", "cabling_down"]
+
+
+@pytest.mark.parametrize("answer", ANSWERS)
+async def test_a_delete_that_is_not_confirmed_leaves_the_vlan_listed(stage, answer, caplog):
+    va = await stage.new_allocation(700)
+    if answer == "refused":
+        stage.refuse = {(stage.s1, "delete_vlan")}
+    elif answer == "driver_raises":
+        stage.broken = {stage.s1}
+    elif answer == "inventory_down":
+        stage._device = _raises
+    else:
+        # Cabling is asked about another allocation of the number.
+        await stage.new_allocation(700, frozen=False, fabric_id=uuid.uuid4())
+        stage.fabric_id = _raises
+    await stage.tick()
+    assert await stage.stored(va) == ("RELEASED", [stage.s1])
+    assert stage.stats["ended_allocations"] == 1
+    sent = len(stage.deletes)
+    assert (sent > 0) is (answer == "refused")
+    await stage.tick()
+    assert (stage.stats["ended_allocations"], len(stage.deletes)) == (0, sent)
+
+
+async def test_a_step_that_raises_is_logged_by_class_and_the_tick_goes_on(stage, caplog):
+    await stage.seed_n1()
+    owed = await stage.seed_row(P1, status="FAILED", intended="RELEASED", last_error="boom")
+    await stage.end()
+    broken = AsyncMock(side_effect=RuntimeError("secret-text"))
+    with (
+        patch.object(owes_nothing, "settle_rows_of_the_ended", broken),
+        patch.object(owes_nothing, "ended_orphaned_allocations", broken),
+    ):
+        await stage.tick()
+    assert stage.stats["settled_owing_nothing"] is None
+    assert stage.stats["ended_allocations"] is None
+    lines = [
+        r for r in caplog.records if getattr(r, "action", "") == owes_nothing.CHECK_FAILED_ACTION
+    ]
+    assert [r.error_class for r in lines] == ["RuntimeError"] * 2
+    assert "secret-text" not in caplog.text
+    assert (await stage.row(owed))[0] == "RELEASED"
+
+
+# --- which rows are settled ---
+
+L2_JOIN = {"port": P1, "vlan_assignment_id": NIL, "intended": "ACTIVE", "attempts": 3}
+L1_HOP = {"intended": "ACTIVE", "attempts": 0, "last_error": CHAIN}
+# (layer, the row's values, settled once its reservation has ended).
+ROWS = {
+    "join": ("l2", {**L2_JOIN, "last_error": "boom"}, True),
+    "join_with_no_error": ("l2", {**L2_JOIN, "last_error": None}, True),
+    "join_pinned": ("l2", {**L2_JOIN, "last_error": PACKAGE_PIN}, True),
+    "join_at_the_cap": ("l2", {**L2_JOIN, "last_error": "boom", "attempts": 99}, True),
+    "join_whose_claim_ended": ("l2", {**L2_JOIN, "claimed_until": LONG_AGO}, True),
+    "join_claimed": ("l2", {**L2_JOIN, "claimed_until": "soon"}, False),
+    "join_with_a_number": ("l2", {**L2_JOIN, "vlan_assignment_id": "n1"}, False),
+    "removal_on_no_number": ("l2", {**L2_JOIN, "intended": "RELEASED"}, False),
+    "member_on_no_number": ("l2", {**L2_JOIN, "status": "ACTIVE"}, False),
+    "chain_hop": ("l1", L1_HOP, True),
+    "gone_hop": ("l1", {**L1_HOP, "last_error": GONE}, True),
+    "hop_claimed": ("l1", {**L1_HOP, "claimed_until": "soon"}, False),
+    "hop_with_an_attempt": ("l1", {**L1_HOP, "attempts": 1}, False),
+    "hop_that_owes_a_removal": ("l1", {**L1_HOP, "intended": "RELEASED"}, False),
+    "pair_of_a_broken_package": ("l1", {**L1_HOP, "last_error": PACKAGE_PIN}, False),
+    "pair_with_no_error": ("l1", {**L1_HOP, "last_error": None}, False),
+    "pair_connected": ("l1", {**L1_HOP, "status": "ACTIVE"}, False),
+    "l3_pin": ("l3", {"intended": "ACTIVE", "attempts": 0, "last_error": GONE}, False),
+}
+
+
+@pytest.mark.parametrize("ended", [True, False], ids=["ended", "live"])
+@pytest.mark.parametrize("kind", ROWS)
+async def test_the_rows_that_owe_nothing_are_settled_once_the_reservation_ended(stage, kind, ended):
+    layer, values, owes_none = ROWS[kind]
+    await stage.seed_n1()
+    values = dict(values)
+    if values.get("vlan_assignment_id") == "n1":
+        values["vlan_assignment_id"] = stage.n1
+    if values.get("claimed_until") == "soon":
+        values["claimed_until"] = datetime.now(timezone.utc) + SOON
+    rid = await stage.layer_row(layer, **values)
+    if ended:
+        await stage.end()
+    before = await stage.read(layer, rid)
+
+    settled = await owes_nothing.settle_rows_of_the_ended(stage.factory(), limit=5)
+
+    row = await stage.read(layer, rid)
+    if not (ended and owes_none):
+        assert settled == 0
+        assert (row.revision if layer != "l3" else None) == (
+            before.revision if layer != "l3" else None
+        )
+        assert (row.status, row.last_error) == (before.status, before.last_error)
+        return
+    assert settled == 1
+    assert (row.status, row.intended, row.claimed_until) == ("RELEASED", "RELEASED", None)
+    assert row.released_at is not None and row.attempts == before.attempts
+    because = owes_nothing.HOP_ENDED if layer == "l1" else owes_nothing.JOIN_ENDED
+    was = f"; it was: {before.last_error}" if before.last_error else ""
+    assert row.last_error == because + was
+    assert not wiring_settle.is_settled_by_hand(row)
+
+
+async def test_a_tick_settles_a_batch_of_rows_and_drives_nothing_for_them(stage, monkeypatch):
+    monkeypatch.setattr(settings, "wiring_retry_batch_size", 2)
+    await stage.end()
+    for n in range(3):
+        await stage.layer_row("l2", **{**L2_JOIN, "port": f"p{n}"})
+        await stage.layer_row("l1", **{**L1_HOP, "port_a": f"p{n}"})
+    counts = []
+    for _ in range(3):
+        assert await stage.tick() == []
+        counts.append(
+            (stage.stats["settled_owing_nothing"], stage.stats["frozen_unsettled_reservations"])
+        )
+    assert counts == [(4, 1), (2, 0), (0, 0)]
+
+
+async def test_a_join_claimed_when_the_reservation_ended_is_settled_once_the_claim_ends(stage):
+    """#2527: the teardown leaves the claimed row, no retry drives it, and the first tick
+    after the claim settles it."""
+    rid = await stage.layer_row(
+        "l2", **{**L2_JOIN, "claimed_until": datetime.now(timezone.utc) + SOON}
+    )
+    await stage.end()
+    await stage.teardown()
+    await stage.tick()
+    assert (await stage.row(rid))[0] == "FAILED"
+    assert stage.stats["frozen_unsettled_reservations"] == 1
+    await stage.write("l2", rid, claimed_until=LONG_AGO)
+    assert await stage.tick() == []
+    assert (await stage.row(rid))[:2] == ("RELEASED", "RELEASED")
+    assert stage.stats["frozen_unsettled_reservations"] == 0
+
+
+async def test_a_live_reservations_join_on_no_number_is_joined(stage):
+    await stage.seed_n1()
+    rid = await stage.layer_row("l2", **{**L2_JOIN, "last_error": "boom", "attempts": 1})
+    assert await stage.tick(P1) == [("add_to_vlan", P1, stage.vlan)]
+    assert await stage.row(rid) == ("ACTIVE", "ACTIVE", stage.n1)
+
+
+async def test_the_teardown_settles_its_own_rows_and_no_other_reservations(stage):
+    await stage.end()
+    mine = [await stage.layer_row("l2", **L2_JOIN), await stage.layer_row("l1", **L1_HOP)]
+    async with stage.sessions() as s:
+        from app.models.reservation_wiring_state import ReservationWiringState
+
+        s.add(ReservationWiringState(reservation_id=uuid.UUID(stage.e), frozen=True))
+        await s.commit()
+    other = await stage.layer_row("l1", stage.e, **L1_HOP)
+    assert await stage.teardown() == []
+    assert [(await stage.read(x, r)).status for x, r in zip(("l2", "l1"), mine, strict=True)] == [
+        "RELEASED"
+    ] * 2
+    assert (await stage.read("l1", other)).status == "FAILED"
+
+
+# --- unpaired Layer 1 hops, through the real event handler (#2294) ---
+
+UNTAGGED = [
+    l1._wire(l1.DUT1, "eth0", l1.SWITCH_ID, "0/0/1"),
+    l1._wire(l1.SWITCH_ID, "0/0/2", l1.DUT2, "eth0"),
+    l1._wire(l1.DUT3, "eth0", l1.SWITCH_ID, "0/0/3"),
+    l1._wire(l1.SWITCH_ID, "0/0/4", l1.DUT4, "eth0"),
+]
+TAGGED = [{**w, "edge_key": f"edge-{n // 2}"} for n, w in enumerate(UNTAGGED)]
+
+
+class Lines:
+    """One reservation's saves, applied by the event handler on the stage's ledger."""
+
+    def __init__(self, stage: EndedStage):
+        self.stage, self.version = stage, 0
+        self.calls: list[tuple] = []
+        self.fail_pairs: set = set()
+        stage.a = l1.RES_ID
+
+    async def _handle(self, event: dict, wires: list[dict], **devices) -> None:
+        execute, self.calls = l1._sandbox_recorder(fail_pairs=self.fail_pairs)
+        reader = StubUpstreamReader(
+            devices=l1._device_lookup(**devices),
+            templates=always(l1.TEMPLATE_DATA),
+            fork_intents=always(wires),
+        )
+        patches = l1._patches(execute)
+        for p in patches:
+            p.start()
+        try:
+            await handle_reservation_event(event, self.stage.factory(), reader=reader)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+
+    async def save(self, wires: list[dict], **devices) -> None:
+        self.version += 1
+        await self._handle(l1._event(self.version, released=[], built=wires), wires, **devices)
+
+    async def end(self) -> None:
+        event = {"event": "reservation.completed", "reservation_id": l1.RES_ID, "device_ids": []}
+        await self._handle(event, [])
+
+    async def failed(self) -> list[str]:
+        rows = await self.stage.l1_rows()
+        return [error for status, _, error in rows if status == "FAILED"]
+
+    async def active(self) -> int:
+        return sum(status == "ACTIVE" for status, *_ in await self.stage.l1_rows())
+
+
+@pytest.fixture
+def lines(stage):
+    return Lines(stage)
+
+
+async def test_the_save_that_connects_or_drops_a_line_settles_its_unpaired_hops(lines):
+    """The four versions of issue #2294."""
+    await lines.save(UNTAGGED)
+    assert (await lines.active(), await lines.failed()) == (0, [CHAIN] * 4)
+    await lines.save([])
+    assert (await lines.active(), await lines.failed()) == (0, [])
+    await lines.save(TAGGED)
+    assert (await lines.active(), await lines.failed()) == (2, [])
+    await lines.save(TAGGED)
+    assert (await lines.active(), await lines.failed()) == (2, [])
+    settled = [e for s, _, e in await lines.stage.l1_rows() if s == "RELEASED"]
+    assert settled == [f"{owes_nothing.HOP_PAIRED}; it was: {CHAIN}"] * 4
+    assert not [call for call in lines.calls if call[0] == "disconnect_ports"]
+    status = await lines.stage.status_rows()
+    assert sorted(row["status"] for row in status.values()) == ["ACTIVE"] * 2 + ["RELEASED"] * 4
+
+
+async def test_the_save_after_an_unpaired_one_may_connect_it_at_once(lines):
+    await lines.save(UNTAGGED)
+    await lines.save(TAGGED)
+    assert (await lines.active(), await lines.failed()) == (2, [])
+
+
+async def test_a_hop_that_still_cannot_be_paired_keeps_its_row(lines):
+    """Two hops name a device inventory no longer has. One line is redrawn, one is kept."""
+    gone = str(uuid.uuid4())
+    kept = l1._wire(gone, "eth0", l1.SWITCH_ID, "0/0/3")
+    dropped = l1._wire(gone, "eth0", l1.SWITCH_ID, "0/0/5")
+    await lines.save([kept, dropped])
+    async with lines.stage.sessions() as s:
+        from sqlalchemy import select
+
+        rows = {r.port_a: r.id for r in await s.scalars(select(L1ConnectionAssignment))}
+    assert await lines.failed() == [GONE, GONE]
+    await lines.save([kept, *TAGGED[:2]])
+    assert (await lines.active(), await lines.failed()) == (1, [GONE])
+    assert (await lines.stage.read("l1", rows["0/0/3"])).status == "FAILED"
+    assert (await lines.stage.read("l1", rows["0/0/5"])).status == "RELEASED"
+
+
+async def test_the_end_of_the_reservation_settles_its_unpaired_hops(lines):
+    await lines.save(UNTAGGED)
+    await lines.end()
+    assert await lines.failed() == []
+    settled = [error for _, _, error in await lines.stage.l1_rows()]
+    assert settled == [f"{owes_nothing.HOP_ENDED}; it was: {CHAIN}"] * 4
+
+
+async def test_an_apply_that_raises_settles_no_hop_until_it_is_applied_again(lines):
+    await lines.save(UNTAGGED)
+    with (
+        patch.object(
+            nats_consumer, "_apply_wiring_pairs", AsyncMock(side_effect=TransientUpstreamError("x"))
+        ),
+        pytest.raises(TransientUpstreamError),
+    ):
+        await lines.save(TAGGED)
+    assert await lines.failed() == [CHAIN] * 4
+    lines.version -= 1
+    await lines.save(TAGGED)
+    assert (await lines.active(), await lines.failed()) == (2, [])
+
+
+PAIR_ROWS = {
+    "owes_a_disconnect": {"intended": "RELEASED", "last_error": "boom", "attempts": 1},
+    "parked": {"intended": "RELEASED", "last_error": "build intent gone", "attempts": 0},
+    "pinned_build": {"intended": "ACTIVE", "last_error": PACKAGE_PIN, "attempts": 0},
+}
+
+
+@pytest.mark.parametrize("kind", PAIR_ROWS)
+async def test_a_hop_with_the_key_of_a_port_pairs_row_leaves_that_row_as_it_is(lines, kind):
+    """The hop's first end is the switch, and its two port names are the pair's."""
+    stage = lines.stage
+    key = {"switch_device_id": uuid.UUID(l1.SWITCH_ID), "port_a": "0/0/1", "port_b": "0/0/2"}
+    rid = await stage.layer_row("l1", **key, **PAIR_ROWS[kind])
+    before = await stage.read("l1", rid)
+    hop = l1._wire(l1.SWITCH_ID, "0/0/2", str(uuid.uuid4()), "0/0/1")
+    await owes_nothing.record_unpaired_hops(uuid.UUID(stage.a), [(hop, GONE)], stage.factory())
+    row = await stage.read("l1", rid)
+    assert (row.revision, row.intended, row.last_error) == (0, before.intended, before.last_error)
+    assert len(await stage.l1_rows()) == 1
+    await owes_nothing.settle_paired_hops(uuid.UUID(stage.a), [], stage.factory())
+    assert (await stage.read("l1", rid)).status == "FAILED"
+
+
+async def test_a_failed_connect_whose_line_was_dropped_is_still_disconnected(lines):
+    """A connect that failed may have landed: the switch is asked, no row is written off."""
+    lines.fail_pairs = {frozenset({"0/0/1", "0/0/2"})}
+    await lines.save(TAGGED[:2])
+    lines.fail_pairs = set()
+    await lines.save([])
+    assert ("disconnect_ports", "0/0/1", "0/0/2") in lines.calls
+    assert await lines.failed() == []
+
+
+def test_every_ledger_with_failed_rows_is_judged_here_or_named_as_left_out():
+    """A Layer 3 pin that records no routes is released by the terminal teardown itself, and
+    any other may have left routes on the switch."""
+    judged = {L1ConnectionAssignment, L2PortAssignment}
+    assert set(wiring_settle.SETTLE_MODELS.values()) == judged | {RouteAssignment}

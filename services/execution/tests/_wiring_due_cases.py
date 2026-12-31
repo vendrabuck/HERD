@@ -37,11 +37,25 @@ from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.route_assignment import RouteAssignment
+from app.models.vlan_assignment import VlanAssignment
 from app.services import l1_assignment_service, l2_membership_service, route_service
 from app.services.wiring_retry_service import is_retryable_failure
 
 SWITCH_ID = uuid.uuid4()
+# The stored allocation the L2 rows name: a join that names none is settled once its
+# reservation has ended (WIRE-RETRY-33). `released_allocation` is its row.
+RELEASED_ALLOCATION = uuid.UUID(int=77)
 ROUTES = [{"destination": "198.51.100.0/24", "next_hop": "198.51.100.1"}]
+
+
+def released_allocation() -> VlanAssignment:
+    return VlanAssignment(
+        id=RELEASED_ALLOCATION,
+        reservation_id=uuid.uuid4(),
+        fabric_id=uuid.uuid4(),
+        vlan_id=1000,
+        status="RELEASED",
+    )
 
 
 @dataclass(frozen=True)
@@ -77,7 +91,7 @@ class Ledger:
                 **cols,
             )
         if self.model is L2PortAssignment:
-            cols.setdefault("vlan_assignment_id", uuid.uuid4())
+            cols.setdefault("vlan_assignment_id", RELEASED_ALLOCATION)
             return L2PortAssignment(
                 reservation_id=reservation_id,
                 switch_device_id=SWITCH_ID,

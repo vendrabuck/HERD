@@ -88,7 +88,7 @@ services/execution/app/services/nats_consumer.py::_release_orphaned_allocations 
 
 services/execution/app/services/nats_consumer.py::_teardown_attempt 145 18 fa71e9dd
 
-services/execution/app/services/nats_consumer.py::_teardown_ledger_rows 200 63 08fa4093
+services/execution/app/services/nats_consumer.py::_teardown_ledger_rows 186 62 b58a3f4f
 
 services/execution/app/services/package_validator.py::_credential_literal_errors 34 24 a1d11c68
 
@@ -104,7 +104,7 @@ services/execution/app/services/wiring_retry_service.py::reattempt_reservation 7
 
 services/execution/app/services/wiring_retry_service.py::redrive_pinned_releases 52 32 f76caeb8
 
-services/execution/app/services/wiring_retry_service.py::run_wiring_retry_tick 122 30 a4f26a2b
+services/execution/app/services/wiring_retry_service.py::run_wiring_retry_tick 111 24 21c57ed6
 
 services/integration/app/services/delivery.py::deliver_one 129 7 176448d7
 
