@@ -15,8 +15,9 @@ import uuid
 
 import pytest
 from app.database import Base
+from app.models.vlan_assignment import VlanAssignment
 from app.services import vlan_service
-from app.services.vlan_service import VLAN_MIN
+from app.services.vlan_service import VLAN_MIN, find_superseding_allocation
 from app.services.wiring.upstream import TransientUpstreamError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -164,6 +165,17 @@ async def test_a_joined_port_s_switch_with_no_answer_assigns_nothing(stage):
     with pytest.raises(TransientUpstreamError):
         await stage.assigned(asking, switch=stage.s2)
     assert await stage.allocations(asking) == []
+
+
+async def test_a_row_on_the_released_allocation_itself_stops_no_delete(stage):
+    """A row may owe its removal on the allocation that is released, when the release came first.
+    It is not a row of another allocation, so the VLAN is deleted."""
+    line = ("RELEASED", True, "owes_its_removal", S1)
+    row_id = await stage.put(line, how="by_its_stored_fabric")
+    _status, _intended, allocation = await stage.row(row_id)
+    async with stage.sessions() as s:
+        released = await s.get(VlanAssignment, allocation)
+        assert await find_superseding_allocation(s, released, [stage.s1], stage.resolver()) is None
 
 
 async def test_a_release_with_a_joined_port_on_the_switch_asks_cabling_nothing(stage):
