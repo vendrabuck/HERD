@@ -220,3 +220,41 @@ async def test_an_answer_outside_the_rules_makes_no_plan(admin_client, template,
     resp = await admin_client.post(TABLES, **_sent(template, table))
     assert resp.json()["detail"]["code"] == code, resp.text
     assert await _devices(admin_client, template) == []
+
+
+async def test_a_title_above_the_headers_shows_the_model_nothing_until_the_person_answers(
+    admin_client, template
+):
+    name = f"int-table-{uuid.uuid4().hex[:8]}"
+    table = f"Inventory export,,,\nname,ip,password,note\n{name},192.0.2.1,{IN_THE_TABLE},x\n"
+    shown = await admin_client.post(f"{TABLES}/columns", **_sent(template, table))
+    assert [c["held_back"] for c in shown.json()["columns"]] == ["header_unclear"] * 4
+    assert IN_THE_TABLE not in shown.text
+    asked = await admin_client.post(TABLES, **_sent(template, table))
+    assert (asked.status_code, asked.json()["detail"]["code"]) == (422, "headers_unclear")
+    # Released, a column is shown to the person first; nothing else of the table is.
+    opened = await admin_client.post(
+        f"{TABLES}/columns", **_sent(template, table, released=["1", "4"])
+    )
+    assert [c["sample"] for c in opened.json()["columns"]] == [
+        ["name", name],
+        [],
+        [],
+        ["note", "x"],
+    ]
+    plan = await _planned(admin_client, template, table, header_line="2")
+    assert [(row["name"], row["values"]) for row in plan["rows"]] == [
+        (name, {"ip": "192.0.2.1", "note": "x"})
+    ]
+    assert plan["source_table"]["columns"][2] == {
+        **{"number": 3, "use": "held_back", "header": None},
+        **{"is_name": False, "fields": [], "trimmed": 0},
+    }
+
+
+async def test_two_files_in_one_request_are_refused(admin_client, template):
+    sent = _sent(template, "name,ip\nint-table-x,192.0.2.1\n")
+    sent["files"] = [("file", sent["files"]["file"])] * 2
+    for path in (TABLES, f"{TABLES}/columns"):
+        resp = await admin_client.post(path, **sent)
+        assert (resp.status_code, resp.json()["detail"]["code"]) == (422, "part_repeated")
