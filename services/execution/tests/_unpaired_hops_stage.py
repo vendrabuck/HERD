@@ -1,0 +1,259 @@
+"""One reservation's saves through the real event handler, with Layer 1 hops that cannot be
+paired, on either database (WIRE-RETRY-33, issue #2294). Shared by
+test_an_ended_reservation_owes_nothing.py (SQLite) and
+test_an_ended_reservation_owes_nothing_live_pg.py (PostgreSQL 16).
+
+`Lines` applies the saves. `a_save_cut_at_every_step` ends the process of one save before each
+of its statements, its commits, and its driver calls in turn, goes on as `THEN` says, ends the
+reservation, and lets one tick settle what is left. After every step of it:
+
+- a hop's row is settled as undriven only when no call that names its key was sent;
+- a hop's row that stays FAILED has a run of its key, so one that never had a call is settled;
+- a pair that is on the switch has a row that is not RELEASED, where it had one when it was
+  connected (a connect with no row before it is issue #2619).
+"""
+
+import uuid
+from collections import Counter
+from contextlib import contextmanager
+from unittest.mock import patch
+
+import pytest
+from app.models.execution_run import ExecutionRun
+from app.models.l1_connection_assignment import L1ConnectionAssignment
+from app.models.reservation_wiring_state import ReservationWiringState
+from app.services import nats_consumer, owes_nothing
+from app.services.nats_consumer import handle_reservation_event
+from sqlalchemy import delete, event, select, update
+
+from tests import test_nats_consumer_wiring_changed as l1
+from tests._ended_stage import LONG_AGO, Cut, EndedStage
+from tests._upstream_stub import StubUpstreamReader, always
+
+UNTAGGED = [
+    l1._wire(l1.DUT1, "eth0", l1.SWITCH_ID, "0/0/1"),
+    l1._wire(l1.SWITCH_ID, "0/0/2", l1.DUT2, "eth0"),
+    l1._wire(l1.DUT3, "eth0", l1.SWITCH_ID, "0/0/3"),
+    l1._wire(l1.SWITCH_ID, "0/0/4", l1.DUT4, "eth0"),
+]
+
+
+def tagged(wires: list[dict]) -> list[dict]:
+    """The same hops with their lines' ids, so that they pair."""
+    return [{**w, "edge_key": f"edge-{n // 2}"} for n, w in enumerate(wires)]
+
+
+TAGGED = tagged(UNTAGGED)
+# The second end of the first line's last hop is a port named as the switch's first port, so
+# that hop and the switch's port pair have one key.
+SAME_KEY = [UNTAGGED[0], l1._wire(l1.SWITCH_ID, "0/0/2", l1.DUT2, "0/0/1"), *UNTAGGED[2:]]
+SAME_KEY_TAGGED = tagged(SAME_KEY)
+PAIR = frozenset({"0/0/1", "0/0/2"})
+
+
+class Lines:
+    """One reservation's saves, applied by the event handler on the stage's ledger."""
+
+    def __init__(self, stage: EndedStage):
+        self.stage, self.version = stage, 0
+        self.calls: list[tuple] = []
+        self.fail_pairs: set = set()
+        stage.a = l1.RES_ID
+
+    def _switch(self):
+        execute, self.calls = l1._sandbox_recorder(fail_pairs=self.fail_pairs)
+        return execute
+
+    async def _handle(self, message: dict, wires: list[dict], **devices) -> None:
+        reader = StubUpstreamReader(
+            devices=l1._device_lookup(**devices),
+            templates=always(l1.TEMPLATE_DATA),
+            fork_intents=always(wires),
+        )
+        patches = l1._patches(self._switch())
+        for p in patches:
+            p.start()
+        try:
+            await handle_reservation_event(message, self.stage.factory(), reader=reader)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+
+    async def save(self, wires: list[dict], **devices) -> None:
+        self.version += 1
+        await self._handle(l1._event(self.version, released=[], built=wires), wires, **devices)
+
+    async def end(self) -> None:
+        message = {"event": "reservation.completed", "reservation_id": l1.RES_ID, "device_ids": []}
+        await self._handle(message, [])
+
+    async def failed(self) -> list[str]:
+        rows = await self.stage.l1_rows()
+        return [error for status, _, error in rows if status == "FAILED"]
+
+    async def active(self) -> int:
+        return sum(status == "ACTIVE" for status, *_ in await self.stage.l1_rows())
+
+
+# scene: (the saves before, the save that is cut off)
+SCENES = {
+    "pair_connected": ([SAME_KEY], SAME_KEY_TAGGED),
+    "line_dropped": ([SAME_KEY], []),
+    "hop_kept": ([SAME_KEY], SAME_KEY),
+    "pair_taken_apart": ([SAME_KEY_TAGGED], SAME_KEY),
+    "hop_after_a_pair": ([SAME_KEY_TAGGED, []], SAME_KEY),
+    "first_save": ([], SAME_KEY_TAGGED),
+}
+# The saves between the cut and the end; None is the cut save's own event, delivered again.
+THEN = {"ended": [], "dropped": [[]], "unpaired": [SAME_KEY], "delivered_again": [None]}
+# The scenes the suite runs, on both databases: a pair connected on the hop's own row, and a
+# hop recorded on the key of a connect that left no row.
+CUT_SCENES = [
+    ("pair_connected", "ended"),
+    ("pair_connected", "dropped"),
+    ("first_save", "unpaired"),
+]
+
+
+class CutLines(Lines):
+    """`Lines` that knows what is on the switch, and can end a save's process at its n-th step."""
+
+    def __init__(self, stage: EndedStage):
+        super().__init__(stage)
+        self.sent: list[tuple[str, frozenset]] = []
+        self.on_switch: dict[frozenset, bool] = {}
+        self.judged: set[uuid.UUID] = set()
+        self.steps, self.cut_at = 0, None
+
+    def _step(self, *_args) -> None:
+        self.steps += 1
+        if self.cut_at is not None and self.steps >= self.cut_at:
+            raise Cut
+
+    def _switch(self):
+        execute = super()._switch()
+
+        def _call(driver_path, action, context, **kwargs):
+            self._step()
+            answer = execute(driver_path, action, context, **kwargs)
+            ports = kwargs.get("method_kwargs") or {}
+            pair = frozenset(ports.values())
+            if action in owes_nothing.PAIR_ACTIONS:
+                self.sent.append((action, pair))
+            if action == "connect_ports":
+                # Also where the switch's answer says it failed: it may have landed.
+                self.on_switch[pair] = True
+            if action == "disconnect_ports" and answer["success"]:
+                self.on_switch.pop(pair, None)
+            return answer
+
+        return _call
+
+    @contextmanager
+    def cut(self, at: int | None):
+        """End the process before step `at`; every later statement of it is refused too."""
+        engine = self.stage.sessions.kw["bind"].sync_engine
+        self.steps, self.cut_at = 0, at
+        for name in ("before_cursor_execute", "commit"):
+            event.listen(engine, name, self._step)
+        try:
+            yield
+        except Cut:
+            assert at is not None
+        finally:
+            for name in ("before_cursor_execute", "commit"):
+                event.remove(engine, name, self._step)
+            self.cut_at = None
+
+    async def clean(self) -> None:
+        mine = uuid.UUID(self.stage.a)
+        async with self.stage.sessions() as s:
+            for model in (L1ConnectionAssignment, ExecutionRun, ReservationWiringState):
+                await s.execute(delete(model).where(model.reservation_id == mine))
+            await s.commit()
+
+    async def claims_end(self) -> None:
+        model = L1ConnectionAssignment
+        mine = (model.reservation_id == uuid.UUID(self.stage.a), model.claimed_until.is_not(None))
+        async with self.stage.sessions() as s:
+            await s.execute(update(model).where(*mine).values(claimed_until=LONG_AGO))
+            await s.commit()
+
+    async def rows(self) -> list[L1ConnectionAssignment]:
+        """The rows of the key that a hop and the pair share."""
+        model = L1ConnectionAssignment
+        async with self.stage.sessions() as s:
+            rows = await s.scalars(
+                select(model).where(
+                    model.reservation_id == uuid.UUID(self.stage.a),
+                    model.switch_device_id == uuid.UUID(l1.SWITCH_ID),
+                )
+            )
+            return [row for row in rows if {row.port_a, row.port_b} == PAIR]
+
+    async def judge(self) -> None:
+        """No row settled since the last call of this had a call sent for its key."""
+        for row in await self.rows():
+            if (row.last_error or "").startswith("settled: ") and row.id not in self.judged:
+                assert PAIR not in {pair for _, pair in self.sent}, "written off after a call"
+                self.judged.add(row.id)
+
+    async def has_a_run(self) -> bool:
+        async with self.stage.sessions() as s:
+            mine = ExecutionRun.reservation_id == uuid.UUID(self.stage.a)
+            runs = await s.scalars(select(ExecutionRun).where(mine))
+            return any({run.port_a, run.port_b} == PAIR for run in runs)
+
+
+async def _one_cut(stage, scene: str, then: str, at: int, claims_over: bool, fails: bool):
+    """Answers whether the cut was reached, and what became of the key's hop row."""
+    before, wires = SCENES[scene]
+    lines = CutLines(stage)
+    await lines.clean()
+    for earlier in before:
+        await lines.save(earlier)
+        await lines.judge()
+    had_a_row = any(row.status != "RELEASED" for row in await lines.rows())
+    lines.fail_pairs = {PAIR} if fails else set()
+    with lines.cut(at):
+        await lines.save(wires)
+    reached = lines.steps >= at
+    lines.fail_pairs = set()
+    await lines.judge()
+    if claims_over:
+        await lines.claims_end()
+    for later in THEN[then]:
+        if later is None:
+            lines.version -= 1
+        await lines.save(wires if later is None else later)
+        await lines.judge()
+    await lines.end()
+    await lines.judge()
+    await lines.claims_end()
+    await owes_nothing.settle_ended_reservations(stage.factory(), 50)
+    await lines.judge()
+
+    rows = await lines.rows()
+    # A row whose reason is still the hop's own, and no switch's answer.
+    left = [r for r in rows if r.status == "FAILED" and r.last_error in owes_nothing._hop_reasons()]
+    assert not left or await lines.has_a_run(), "a hop no driver was asked for was not settled"
+    if PAIR in lines.on_switch and had_a_row:
+        assert any(row.status != "RELEASED" for row in rows), "on the switch, and no row says so"
+    return reached, "left" if left else "settled" if lines.judged else "neither"
+
+
+async def a_save_cut_at_every_step(
+    stage, scene: str, then: str, *, claims_over: bool = True, fails: bool = False
+) -> Counter:
+    """Every cut of one scene, and how many of them ended in each way."""
+    ends: Counter = Counter()
+    for at in range(1, 500):
+        try:
+            with patch.object(nats_consumer, "WIRING_DRIVER_INITIAL_DELAY", 0):
+                reached, end = await _one_cut(stage, scene, then, at, claims_over, fails)
+        except AssertionError as exc:
+            pytest.fail(f"{scene}, {then}, cut before step {at}: {exc}")
+        if not reached:
+            return ends
+        ends[end] += 1
+    raise AssertionError("the save never ran to its end")

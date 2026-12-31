@@ -8,38 +8,58 @@
   or cannot be judged or started.
 - The table of FAILED rows: which are settled, on an ended and on a live reservation.
 - Unpaired Layer 1 hops through `handle_reservation_event`: settled by the save that connects
-  or drops their lines, kept while they still cannot be paired, settled by the end.
+  or drops their lines, kept while they still cannot be paired, settled by the end. One whose
+  key a driver call named keeps its row: a save cut off at every step (_unpaired_hops_stage.py).
 
 The races are in test_an_ended_reservation_owes_nothing_live_pg.py.
 """
 
 import functools
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from app.config import settings
 from app.database import Base
+from app.models.execution_run import ExecutionRun
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.route_assignment import RouteAssignment
-from app.services import nats_consumer, owes_nothing, vlan_service, wiring_settle
+from app.services import (
+    l1_assignment_service,
+    nats_consumer,
+    owes_nothing,
+    vlan_service,
+    wiring_settle,
+)
 from app.services.nats_consumer import (
     WIRING_NOT_SIMPLE_CHAIN_REASON,
     WIRING_UNRESOLVABLE_REASON,
-    handle_reservation_event,
 )
 from app.services.wiring.upstream import TransientUpstreamError
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from tests import test_nats_consumer_wiring_changed as l1
-from tests._ended_stage import CUTS, LONG_AGO, NIL, EndedStage
+from tests._ended_stage import CUTS, LONG_AGO, NIL, Cut, EndedStage
 from tests._held_allocation_stage import P1
 from tests._save_at_the_end_stage import ORDERS, STEPS, SaveAtTheEndStage, a_save_beside_the_end
 from tests._settle_stage import PACKAGE_PIN
-from tests._upstream_stub import StubUpstreamReader, always
+from tests._unpaired_hops_stage import (
+    CUT_SCENES,
+    PAIR,
+    SAME_KEY,
+    SAME_KEY_TAGGED,
+    TAGGED,
+    UNTAGGED,
+    CutLines,
+    Lines,
+    a_save_cut_at_every_step,
+)
 
 SOON = timedelta(minutes=5)
 CHAIN, GONE = WIRING_NOT_SIMPLE_CHAIN_REASON, WIRING_UNRESOLVABLE_REASON
@@ -412,55 +432,6 @@ async def test_the_teardown_settles_its_own_rows_and_no_other_reservations(stage
 
 # --- unpaired Layer 1 hops, through the real event handler (#2294) ---
 
-UNTAGGED = [
-    l1._wire(l1.DUT1, "eth0", l1.SWITCH_ID, "0/0/1"),
-    l1._wire(l1.SWITCH_ID, "0/0/2", l1.DUT2, "eth0"),
-    l1._wire(l1.DUT3, "eth0", l1.SWITCH_ID, "0/0/3"),
-    l1._wire(l1.SWITCH_ID, "0/0/4", l1.DUT4, "eth0"),
-]
-TAGGED = [{**w, "edge_key": f"edge-{n // 2}"} for n, w in enumerate(UNTAGGED)]
-
-
-class Lines:
-    """One reservation's saves, applied by the event handler on the stage's ledger."""
-
-    def __init__(self, stage: EndedStage):
-        self.stage, self.version = stage, 0
-        self.calls: list[tuple] = []
-        self.fail_pairs: set = set()
-        stage.a = l1.RES_ID
-
-    async def _handle(self, event: dict, wires: list[dict], **devices) -> None:
-        execute, self.calls = l1._sandbox_recorder(fail_pairs=self.fail_pairs)
-        reader = StubUpstreamReader(
-            devices=l1._device_lookup(**devices),
-            templates=always(l1.TEMPLATE_DATA),
-            fork_intents=always(wires),
-        )
-        patches = l1._patches(execute)
-        for p in patches:
-            p.start()
-        try:
-            await handle_reservation_event(event, self.stage.factory(), reader=reader)
-        finally:
-            for p in reversed(patches):
-                p.stop()
-
-    async def save(self, wires: list[dict], **devices) -> None:
-        self.version += 1
-        await self._handle(l1._event(self.version, released=[], built=wires), wires, **devices)
-
-    async def end(self) -> None:
-        event = {"event": "reservation.completed", "reservation_id": l1.RES_ID, "device_ids": []}
-        await self._handle(event, [])
-
-    async def failed(self) -> list[str]:
-        rows = await self.stage.l1_rows()
-        return [error for status, _, error in rows if status == "FAILED"]
-
-    async def active(self) -> int:
-        return sum(status == "ACTIVE" for status, *_ in await self.stage.l1_rows())
-
 
 @pytest.fixture
 def lines(stage):
@@ -500,8 +471,6 @@ async def test_a_hop_that_still_cannot_be_paired_keeps_its_row(lines):
     dropped = l1._wire(gone, "eth0", l1.SWITCH_ID, "0/0/5")
     await lines.save([kept, dropped])
     async with lines.stage.sessions() as s:
-        from sqlalchemy import select
-
         rows = {r.port_a: r.id for r in await s.scalars(select(L1ConnectionAssignment))}
     assert await lines.failed() == [GONE, GONE]
     await lines.save([kept, *TAGGED[:2]])
@@ -602,6 +571,172 @@ async def test_a_failed_connect_whose_line_was_dropped_is_still_disconnected(lin
     await lines.save([])
     assert ("disconnect_ports", "0/0/1", "0/0/2") in lines.calls
     assert await lines.failed() == []
+
+
+async def _pair_row(stage: EndedStage) -> L1ConnectionAssignment:
+    async with stage.sessions() as s:
+        rows = await s.scalars(select(L1ConnectionAssignment))
+        (row,) = [r for r in rows if {r.port_a, r.port_b} == PAIR]
+        return row
+
+
+async def _connect_cut_off(lines) -> None:
+    """The save after an unpaired one connects the pair on the hop's own row, and the process
+    ends after the switch has answered and before the connect is recorded."""
+    real = l1_assignment_service.record_l1_connect
+
+    async def _cut(db, res, switch, port_a, port_b, *args, **kwargs):
+        if {port_a, port_b} == PAIR:
+            raise Cut
+        return await real(db, res, switch, port_a, port_b, *args, **kwargs)
+
+    await lines.save(SAME_KEY)
+    with patch.object(l1_assignment_service, "record_l1_connect", _cut), pytest.raises(Cut):
+        await lines.save(SAME_KEY_TAGGED)
+    assert any(c[0] == "connect_ports" and set(c[1:]) == PAIR for c in lines.calls)
+    row = await _pair_row(lines.stage)
+    assert (row.status, row.attempts) == ("FAILED", 0)
+    await lines.stage.write("l1", row.id, claimed_until=LONG_AGO)
+
+
+@pytest.mark.parametrize("then", ["ended", "ended_under_the_claim", "dropped"])
+async def test_a_hops_row_a_connect_was_driven_on_is_not_written_off(lines, then):
+    """The connect may have landed: the row stays FAILED, or the pair's disconnect is driven."""
+    await _connect_cut_off(lines)
+    stage, row = lines.stage, await _pair_row(lines.stage)
+    if then == "dropped":
+        await lines.save([])
+    else:
+        if then == "ended_under_the_claim":
+            soon = datetime.now(timezone.utc) + SOON
+            await stage.write("l1", row.id, claimed_until=soon)
+        await lines.end()
+        await stage.write("l1", row.id, claimed_until=LONG_AGO)
+        await owes_nothing.settle_ended_reservations(stage.factory(), 50)
+    asked = any(c[0] == "disconnect_ports" and set(c[1:]) == PAIR for c in lines.calls)
+    assert asked or (await _pair_row(stage)).status == "FAILED", (await _pair_row(stage)).last_error
+
+
+# kind: (what the run's row has beside a wiring pass's connect of the hop's key, settled)
+BY_HAND = {"initiator": "user", "port_a": None, "port_b": None}
+RUNS = {
+    "as_stored": ({}, False),
+    "ports_the_other_way": ({"port_a": "0/0/2", "port_b": "0/0/1"}, False),
+    "of_a_disconnect": ({"action": "disconnect_ports"}, False),
+    "by_hand_with_its_ports_in_the_arguments": (BY_HAND, False),
+    "by_hand_spelled_another_way": ({"initiator": "retry", "port_a": "1", "port_b": "2"}, False),
+    "of_an_earlier_release": ({"initiator": "unknown"}, False),
+    "by_hand_of_no_pair": ({**BY_HAND, "action": "status"}, True),
+    "of_another_pair": ({"port_b": "0/0/3"}, True),
+    "of_one_of_its_ports_twice": ({"port_b": "0/0/1"}, True),
+    "of_a_login": ({"action": "login", "port_a": None, "port_b": None}, True),
+    "on_another_switch": ({"device_id": uuid.uuid4()}, True),
+    "of_another_reservation": ({"reservation_id": uuid.uuid4()}, True),
+    "of_no_reservation": ({"reservation_id": None, "initiator": "user"}, True),
+}
+
+
+@pytest.mark.parametrize("kind", RUNS)
+async def test_the_run_history_says_whether_a_call_was_sent_for_a_hops_key(stage, kind):
+    """So a hop an earlier release wrote over a port pair's row is not written off either."""
+    values, settled = RUNS[kind]
+    switch = uuid.uuid4()
+    key = {"switch_device_id": switch, "port_a": "0/0/1", "port_b": "0/0/2"}
+    rid = await stage.layer_row("l1", **{**L1_HOP, **key})
+    run = {
+        "device_id": switch,
+        "driver_id": uuid.uuid4(),
+        "driver_sha256": "sha",
+        "action": "connect_ports",
+        "user_id": NIL,
+        "initiator": "wiring",
+        "reservation_id": uuid.UUID(stage.a),
+        "port_a": "0/0/1",
+        "port_b": "0/0/2",
+    }
+    async with stage.sessions() as s:
+        s.add(ExecutionRun(**{**run, **values}))
+        await s.commit()
+    await stage.end()
+    await owes_nothing.settle_ended_reservations(stage.factory(), 50)
+    assert (await stage.read("l1", rid)).status == ("RELEASED" if settled else "FAILED")
+
+
+async def test_the_run_of_a_connect_is_stored_before_the_switch_is_asked(lines):
+    """What makes a missing run a proof: another session reads the run while the call is sent."""
+    seen, real = [], nats_consumer._run_driver_with_retry
+
+    async def _asked(driver_path, action, *args, **kwargs):
+        if action == "connect_ports":
+            async with lines.stage.sessions() as s:
+                runs = await s.scalars(select(ExecutionRun).where(ExecutionRun.action == action))
+                ports = kwargs["method_kwargs"]
+                seen.append(
+                    (ports["port_a"], ports["port_b"]) in {(r.port_a, r.port_b) for r in runs}
+                )
+        return await real(driver_path, action, *args, **kwargs)
+
+    with patch.object(nats_consumer, "_run_driver_with_retry", _asked):
+        await lines.save(TAGGED)
+    assert seen == [True, True]
+
+
+def test_no_code_deletes_a_run():
+    """The other half: a history that is pruned would make a driven hop read as undriven. Code
+    that prunes it has to change `owes_nothing.undriven_hop` first."""
+    service = Path(__file__).resolve().parents[1]
+    files = [*service.glob("app/**/*.py"), *service.glob("migrations/versions/*.py")]
+    assert len(files) > 50
+    deletes = re.compile(
+        r"delete\(\s*(ExecutionRun\b|_?runs\b)|_?runs(\.c)?\.delete\(|(DELETE\s+FROM|TRUNCATE)[^;]*execution_runs",
+        re.IGNORECASE,
+    )
+    assert [f.name for f in files if deletes.search(f.read_text())] == []
+
+
+@pytest.fixture
+async def on_disk(tmp_path):
+    """A stage whose database outlives the connection of a process that ended."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/ledger.db")
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _no_wait_for_the_disk(connection, _record):
+        connection.execute("PRAGMA synchronous = OFF")
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield EndedStage(async_sessionmaker(engine, expire_on_commit=False))
+    await engine.dispose()
+
+
+@pytest.mark.parametrize(("scene", "then"), CUT_SCENES)
+async def test_a_save_cut_at_every_step_writes_off_no_call_and_keeps_no_undriven_hop(
+    on_disk, scene, then
+):
+    ends = await a_save_cut_at_every_step(on_disk, scene, then)
+    # Cuts before and after the connect's run was stored.
+    assert ends["settled"] and ends["left"]
+
+
+async def test_a_hop_whose_key_was_connected_before_keeps_its_row_and_its_reason_is_current(
+    lines, caplog
+):
+    """The price of the run history: the row waits for a save that connects its key, or for an
+    admin. It is a hop's own row and no port pair's, so no warning says otherwise."""
+    cut = CutLines(lines.stage)
+    for wires in (SAME_KEY_TAGGED, [], SAME_KEY, SAME_KEY):
+        await cut.save(wires)
+    (row,) = [r for r in await cut.rows() if r.status != "RELEASED"]
+    args = (uuid.UUID(lines.stage.a), [(SAME_KEY[1], GONE)], lines.stage.factory())
+    await owes_nothing.record_unpaired_hops(*args)
+    assert (await lines.stage.read("l1", row.id)).last_error == GONE
+    assert owes_nothing.HOP_KEY_TAKEN_ACTION not in {
+        getattr(r, "action", "") for r in caplog.records
+    }
+    await cut.save([])
+    await cut.end()
+    await owes_nothing.settle_ended_reservations(lines.stage.factory(), 50)
+    assert await cut.failed() == [GONE]
 
 
 def test_every_ledger_with_failed_rows_is_judged_here_or_named_as_left_out():

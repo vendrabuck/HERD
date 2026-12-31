@@ -11,6 +11,8 @@ in both orders with the first SEEN at the step, and at the same moment over many
   at most two ticks later no allocation of the reservation is ACTIVE and no port is joined;
 - a fork save held at each of `STEPS` while its reservation is frozen, ticked, and torn down
   (_save_at_the_end_stage.py): no number is released under a port, and nothing is left;
+- a save cut off before each of its statements, commits, and driver calls: a hop's row is
+  settled only where no call named its key, and there always (_unpaired_hops_stage.py);
 - a row another transaction has locked is passed over and never waited for.
 
 Used ledger (issue #819): every test runs in a scratch schema of its own, built from the models
@@ -54,6 +56,7 @@ from tests._ended_stage import CUTS, LONG_AGO, NIL, EndedStage
 from tests._held_allocation_stage import P1
 from tests._save_at_the_end_stage import ORDERS, STEPS, SaveAtTheEndStage, a_save_beside_the_end
 from tests._settle_stage import REASON
+from tests._unpaired_hops_stage import CUT_SCENES, a_save_cut_at_every_step
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -320,6 +323,14 @@ async def test_a_reservation_that_ends_after_the_read_is_left_to_a_later_tick(st
 @pytest.mark.parametrize("step", STEPS)
 async def test_a_save_still_running_at_the_end_leaves_no_number_and_no_port(stage, step, order):
     await a_save_beside_the_end(SaveAtTheEndStage(stage.sessions), step, order)
+
+
+@pytest.mark.parametrize(("scene", "then"), CUT_SCENES)
+async def test_a_save_cut_at_every_step_writes_off_no_call_and_keeps_no_undriven_hop(
+    stage, scene, then
+):
+    ends = await a_save_cut_at_every_step(stage, scene, then)
+    assert ends["settled"] and ends["left"]
 
 
 @pytest.mark.parametrize("layer", ["l1", "l2"])

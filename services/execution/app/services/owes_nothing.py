@@ -8,7 +8,8 @@ them, and no retry channel drives either (WIRE-RETRY-4, WIRE-RETRY-14):
 - a hop that could not be paired (`undriven_hop`): `record_unpaired_hops` keys it on the
   hop's own ends, not on a switch's port pair. It stands for a hop the wiring holds and
   cannot connect, so it is settled by the save after which that is no longer so
-  (`settle_paired_hops`), or by the end of the reservation;
+  (`settle_paired_hops`), or by the end of the reservation. Its key can be a port pair's too,
+  so the run history is asked whether a call was ever sent for it;
 - a pending join that names no VLAN allocation (`join_on_no_allocation`): a retry gives it a
   number and joins its port, until its reservation has ended.
 
@@ -29,9 +30,10 @@ import logging
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import and_, func, literal, not_, select, update
+from sqlalchemy import and_, func, literal, not_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.execution_run import ExecutionRun, RunInitiator
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
@@ -47,6 +49,8 @@ logger = logging.getLogger(__name__)
 ROWS_SETTLED_ACTION = "wiring_rows_owing_nothing_settled"
 CHECK_FAILED_ACTION = "wiring_ended_reservation_check_failed"
 HOP_KEY_TAKEN_ACTION = "wiring_unpaired_hop_not_recorded"
+
+PAIR_ACTIONS = ("connect_ports", "disconnect_ports")
 
 # What a settled row's `last_error` starts with; the reason it had follows.
 HOP_PAIRED = (
@@ -65,16 +69,43 @@ def _hop_reasons() -> tuple[str, ...]:
     return WIRING_UNRESOLVABLE_REASON, WIRING_NOT_SIMPLE_CHAIN_REASON
 
 
-def undriven_hop():
-    """SQL for a hop `record_unpaired_hops` wrote and no driver was asked for: the bare
-    reason, which only that writer stores (a switch that cannot be driven stores more after
-    it), and no attempt counted."""
+def unpaired_hop():
+    """SQL for a row as `record_unpaired_hops` writes it: the bare reason, which only that writer
+    stores (a switch that cannot be driven stores more after it), and no attempt counted."""
     model = L1ConnectionAssignment
     return and_(
         model.status == "FAILED",
         model.intended == "ACTIVE",
         model.attempts == 0,
         model.last_error.in_(_hop_reasons()),
+    )
+
+
+def undriven_hop():
+    """SQL for an unpaired hop's row that no driver was asked for. The row alone does not say so:
+    a save connects a port pair of the same key on this very row, and leaves only its claim there
+    until the switch has answered (`hold_l1_build`). The run history says it: a run is committed
+    before its driver call (`create_execution_run`) and none is ever deleted, so where no run may
+    be a call for the row's key, none was sent."""
+    return and_(unpaired_hop(), not_(_a_run_may_be_its_call()))
+
+
+def _a_run_may_be_its_call():
+    """SQL: the reservation has a run on the row's switch that names both its ports, in either
+    order, or a connect or disconnect there that a person started. Such a run can name its ports
+    in its arguments, or spell them another way, so any of them counts; so does a run that was
+    cut off before its call."""
+    model, run = L1ConnectionAssignment, ExecutionRun
+    named = (run.port_a, run.port_b)
+    by_hand = and_(run.initiator != RunInitiator.WIRING, run.action.in_(PAIR_ACTIONS))
+    return (
+        select(run.id)
+        .where(
+            run.reservation_id == model.reservation_id,
+            run.device_id == model.switch_device_id,
+            or_(and_(model.port_a.in_(named), model.port_b.in_(named)), by_hand),
+        )
+        .exists()
     )
 
 
@@ -94,8 +125,8 @@ async def record_unpaired_hops(
     not a simple chain. A verbatim apply cannot proceed, and re-routing or guessing is
     forbidden.
 
-    A live row of the same key that is not such a hop is a switch's port pair and may owe a
-    call: it is left as it is, and the hop is logged and has no row."""
+    A live row of the same key that does not read as such a hop is a switch's port pair and may
+    owe a call: it is left as it is, and the hop is logged and has no row."""
     model = L1ConnectionAssignment
     for wire, reason in unresolvable:
         switch, port_a, port_b = _hop_key(wire)
@@ -107,7 +138,7 @@ async def record_unpaired_hops(
                     model.port_a == port_a,
                     model.port_b == port_b,
                     model.status != "RELEASED",
-                    not_(undriven_hop()),
+                    not_(unpaired_hop()),
                 )
             )
             if taken is not None:
