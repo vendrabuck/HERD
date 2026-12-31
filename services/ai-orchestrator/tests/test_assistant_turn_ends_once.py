@@ -19,7 +19,7 @@ from app.main import app, lifespan
 from app.models.ai_usage import AIUsage
 from app.models.conversation import AssistantConversation, AssistantMessage
 from app.routes import reservation_assistant as route
-from app.services import conversation_repo
+from app.services import conversation_repo, conversation_turn
 from app.services.ai_client import INCOMPLETE_AFTER_TOOLS_ANSWER
 from app.services.tools import ToolDispatcher
 from fastapi import HTTPException
@@ -376,7 +376,7 @@ async def test_a_turn_whose_end_itself_fails_gives_its_place_back(path, monkeypa
     [
         (route.usage_repo, "enforce_quota", HTTPException(429, {"limit": 1}), 429, {"limit": 1}),
         (conversation_repo, "get_or_404", conversation_repo.ConversationBusyError(), 429, BUSY),
-        (conversation_repo, "append_user_text", RuntimeError("a bug"), None, None),
+        (conversation_turn, "open_later", RuntimeError("a bug"), None, None),
         (conversation_repo, "load_messages", asyncio.CancelledError(), None, None),
     ],
     ids=["over-quota", "busy", "a-bug", "cancelled"],

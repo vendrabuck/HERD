@@ -1,16 +1,13 @@
 """POST /reservations/{id}/assistant: multi-turn chat about a reservation.
 
-Branch 3 of ROADMAP #16: the route now persists conversations in the
-ai_orchestrator schema so the model can hold context across turns. The
-seed is rendered once at conversation creation and pinned as the position-0
-user message; each request appends either a new conversation (when
-AssistantRequest.conversation_id is None) or another turn on an existing
-one (404 when the caller does not own it).
+Conversations are kept in the ai_orchestrator schema so the model can hold context across
+turns. The seed is rendered once, at a conversation's first turn, and pinned as the
+position-0 user message; each request is that first turn (AssistantRequest.conversation_id
+is None) or another turn of an existing conversation (404 when the caller does not own it).
 
-The AIClient takes a pre-built messages list now, runs the same tool-use
-loop, and returns segmented per-iteration content blocks that the route
-persists via conversation_repo. Eviction (turn cap + token budget) runs
-after persistence; the seed is pinned so the model never loses grounding.
+The AIClient takes a pre-built messages list, runs the tool-use loop, and returns segmented
+per-iteration content blocks. A turn holds no database connection while it does:
+`conversation_turn` opens the turn before the loop and stores it whole after it.
 """
 
 import asyncio
@@ -27,12 +24,12 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from herd_common.auth import make_auth_dependencies
+from herd_common.read_transaction import end_read_transaction
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.types import Receive, Scope, Send
 
 from app.config import settings
 from app.database import get_db
-from app.models.conversation import AssistantConversation
 from app.routes.bearer import bearer_token
 from app.schemas.assistant import (
     AssistantRequest,
@@ -40,7 +37,7 @@ from app.schemas.assistant import (
     PendingApply,
     ToolCallSummary,
 )
-from app.services import conversation_repo, usage_repo
+from app.services import conversation_repo, conversation_turn, usage_repo
 from app.services.ai_client import (
     AI_NOT_CONFIGURED_DETAIL,
     AI_PROVIDER_UNREACHABLE_DETAIL,
@@ -53,8 +50,8 @@ from app.services.ai_client import (
     ai_is_configured,
     get_ai_client,
 )
+from app.services.conversation_turn import OpenTurn
 from app.services.llm_provider import (
-    Message,
     TextBlock,
     Usage,
 )
@@ -108,8 +105,8 @@ CONVERSATION_BUSY_DETAIL = {
 }
 
 # How many turns of one person run at once in this process. A turn goes on without its
-# reader (AI-STREAM-8) and holds a pooled connection until it ends, so without a bound a
-# person who asks and closes the page again and again takes the whole pool.
+# reader (AI-STREAM-8) and asks the model until it ends, so without a bound a person who
+# asks and closes the page again and again keeps the model busy for everybody.
 TURNS_PER_PERSON = 3
 _TURNS_OF: Counter[uuid.UUID] = Counter()
 
@@ -122,9 +119,8 @@ TOO_MANY_TURNS_DETAIL = {
     ),
 }
 
-# Issue #871 review follow-up: header for the landed-actions list appended to
-# INCOMPLETE_AFTER_TOOLS_ANSWER when a side effect landed but its iteration
-# never made it into `segments` (see _closing_incomplete_text below).
+# The heading of the writes that landed and that no stored turn tells of, in the closing
+# text of an incomplete turn (issue #871) and in the answer of one that could not be saved.
 INCOMPLETE_LANDED_ACTIONS_HEADER = "Actions that landed before the failure:"
 
 get_current_user, _require_admin = make_auth_dependencies(
@@ -171,75 +167,40 @@ async def _prepare_turn(
     user_id: uuid.UUID,
     db: AsyncSession,
     seed_gatherer,
-):
+) -> OpenTurn:
     """Shared setup for both the buffered and streaming endpoints.
 
-    Enforces quota, resolves or creates the conversation, appends the new user
-    turn, and returns (conversation, messages) ready for the tool loop. Raises
-    HTTPException on 404/quota/busy, so both endpoints behave the same up to
-    the point where one buffers and the other streams.
-
-    The new user turn is only FLUSHED here, never committed: the commit is
-    deferred to _store_turn, which writes the assistant reply in the same
-    transaction. Keeping the whole turn in one transaction makes it atomic, if
-    the AI loop fails (provider raises, returns no text, or times out) the
-    session closes without committing and the user message never persists. That
-    is the fix for the wedge bug: a committed orphan trailing user message would
-    make the next turn's reconstructed history put two user messages in a row,
-    which the provider rejects with a 400, permanently jamming the conversation.
+    Enforces the quota, then opens the turn: a first one after its seed is gathered, a
+    later one by taking its conversation. Raises HTTPException on 404/quota/busy, so both
+    endpoints behave the same up to the point where one buffers and the other streams.
+    Nothing of the question is stored here (AI-CONV-6): a stored question with no answer
+    would put two user messages in a row in the next turn's history, which the provider
+    refuses with a 400, for good.
     """
     await usage_repo.enforce_quota(db, user_id)
-
-    # Resolve or create the conversation. A non-None conversation_id that
-    # does not match (user_id, reservation_id) returns 404 to avoid leaking
-    # existence; a missing one creates fresh (gather seed first since the
-    # seed is the position-0 user message).
     if body.conversation_id is None:
+        await end_read_transaction(db)
         seed = await seed_gatherer()
-        seed_block = render_seed_block(seed)
-        conversation = await conversation_repo.create(
+        return conversation_turn.open_first(
+            user_id=user_id,
+            reservation_id=reservation_id,
+            seed_block=render_seed_block(seed),
+            question=body.question,
+        )
+    try:
+        opened = await conversation_turn.open_later(
             db,
             user_id=user_id,
             reservation_id=reservation_id,
-            seed_block=seed_block,
-            commit=False,
+            conversation_id=body.conversation_id,
+            question=body.question,
         )
-        is_new_conversation = True
-    else:
-        try:
-            conversation = await conversation_repo.get_or_404(
-                db,
-                user_id=user_id,
-                reservation_id=reservation_id,
-                conversation_id=body.conversation_id,
-            )
-        except conversation_repo.ConversationBusyError as exc:
-            raise HTTPException(
-                status.HTTP_429_TOO_MANY_REQUESTS, CONVERSATION_BUSY_DETAIL
-            ) from exc
-        if conversation is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
-        is_new_conversation = False
-
-    # Append the new user turn before loading messages so the LLM sees the
-    # latest question as the most recent user message.
-    if is_new_conversation:
-        # The seed message at position 0 carries the user's first question
-        # too: combine seed + wrapped question into one opening user
-        # message so the model has both grounding and a concrete prompt.
-        await conversation_repo.set_seed_with_question(
-            db, conversation=conversation, question=body.question
-        )
-    else:
-        await conversation_repo.append_user_text(db, conversation=conversation, text=body.question)
-    # Flush, do NOT commit: the user turn must persist atomically with the
-    # assistant reply written in _store_turn. load_messages reads the flushed
-    # (uncommitted) rows from this same session, so the AI loop still sees the
-    # full history.
-    await db.flush()
-
-    messages = await conversation_repo.load_messages(db, conversation_id=conversation.id)
-    return conversation, messages
+    except conversation_repo.ConversationBusyError as exc:
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, CONVERSATION_BUSY_DETAIL) from exc
+    if opened is None:
+        # Another person's or another reservation's is not told apart from none.
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+    return opened
 
 
 def _pending_apply(calls: list[ToolCallRecord]) -> PendingApply | None:
@@ -291,8 +252,14 @@ def _closing_incomplete_text(*, segments: list[TurnSegment], dispatcher: ToolDis
     """
     stored = sum(len(segment.tool_result_blocks) for segment in segments)
     cut = dispatcher.call_log[stored:]
-    landed = [f"- {call.name}" for call in cut if call.side_effect is not None]
-    parts = [INCOMPLETE_AFTER_TOOLS_ANSWER]
+    return _with_writes(INCOMPLETE_AFTER_TOOLS_ANSWER, cut, dispatcher)
+
+
+def _with_writes(text: str, calls: list[ToolCallRecord], dispatcher: ToolDispatcher) -> str:
+    """`text`, then the writes of `calls` that landed and every write of the turn whose
+    outcome is not known."""
+    parts = [text]
+    landed = [f"- {call.name}" for call in calls if call.side_effect is not None]
     if landed:
         parts.append("\n".join([INCOMPLETE_LANDED_ACTIONS_HEADER, *landed]))
     if dispatcher.unknown_writes:
@@ -303,16 +270,12 @@ def _closing_incomplete_text(*, segments: list[TurnSegment], dispatcher: ToolDis
 @dataclass
 class _Turn:
     """One request's turn, as both routes run it: who asked what, and what its loop
-    has done so far."""
+    has done so far. Its session is in no transaction while the loop runs."""
 
-    reservation_id: uuid.UUID
-    user_id: uuid.UUID
+    opened: OpenTurn
     caller_name: str | None
     token: str
-    question: str
     db: AsyncSession
-    conversation: AssistantConversation
-    messages: list[Message]
     # What the names of this turn's log lines start with: which route it came by.
     log_prefix: str
     # None until the dispatcher is open.
@@ -327,16 +290,16 @@ class _Turn:
     def new_dispatcher(self) -> ToolDispatcher:
         return ToolDispatcher(
             token=self.token,
-            reservation_id=self.reservation_id,
+            reservation_id=self.opened.reservation_id,
             char_cap=settings.assistant_tool_result_char_cap,
-            caller_id=self.user_id,
+            caller_id=self.opened.user_id,
             caller_name=self.caller_name,
         )
 
     def loop_arguments(self) -> dict[str, Any]:
         """What either AIClient loop method is called with."""
         return {
-            "messages": self.messages,
+            "messages": self.opened.messages,
             "dispatcher": self.dispatcher,
             "max_iterations": settings.assistant_max_tool_iterations,
             "per_call_timeout_s": settings.assistant_per_call_timeout_s,
@@ -380,7 +343,7 @@ async def _begin_turn(
     user_id = uuid.UUID(user["sub"])
     _take_a_place(user_id)
     try:
-        conversation, messages = await _prepare_turn(
+        opened = await _prepare_turn(
             reservation_id=reservation_id,
             body=body,
             user_id=user_id,
@@ -391,14 +354,10 @@ async def _begin_turn(
         _give_the_place_back(user_id)
         raise
     return _Turn(
-        reservation_id=reservation_id,
-        user_id=user_id,
+        opened=opened,
         caller_name=user.get("username"),
         token=token,
-        question=body.question,
         db=db,
-        conversation=conversation,
-        messages=messages,
         log_prefix=log_prefix,
     )
 
@@ -417,6 +376,13 @@ class _TurnFailure:
 
 
 _CALL_FAILED = _TurnFailure(status.HTTP_502_BAD_GATEWAY, ASSISTANT_CALL_FAILED_DETAIL)
+
+
+def _not_saved(dispatcher: ToolDispatcher) -> _TurnFailure:
+    """The answer of a turn that could not be stored. Its writes stand all the same, and
+    no stored turn tells of any of them, so each is named (AI-TURN-13)."""
+    detail = _with_writes(ASSISTANT_CALL_FAILED_DETAIL, dispatcher.call_log, dispatcher)
+    return _TurnFailure(_CALL_FAILED.status_code, detail)
 
 
 def _read_failure(exc: BaseException) -> tuple[str, _TurnFailure]:
@@ -445,7 +411,10 @@ def _log_failure(turn: _Turn, exc: BaseException, *, stored: bool) -> None:
     if isinstance(exc, TimeoutError):
         return
     if not isinstance(exc, AIError):
-        extra = {"reservation_id": str(turn.reservation_id), "error_class": type(exc).__name__}
+        extra = {
+            "reservation_id": str(turn.opened.reservation_id),
+            "error_class": type(exc).__name__,
+        }
         logger.error(f"{turn.log_prefix}_unexpected_error", exc_info=exc, extra=extra)
     elif stored:
         return
@@ -485,40 +454,32 @@ def _stored_as(
         stop_reason=stop_reason,
         tool_calls=_tool_call_summaries(dispatcher.call_log),
         tool_iterations=iterations,
-        conversation_id=str(turn.conversation.id),
+        conversation_id=str(turn.opened.conversation_id),
         pending_apply=_pending_apply(dispatcher.call_log),
         incomplete=reason,
     )
     return response, segments
 
 
-async def _store_turn(turn: _Turn, segments: list[TurnSegment]) -> None:
-    """Commit the question and `segments`, held to the history budget."""
-    for segment in segments:
-        await conversation_repo.append_assistant_turn(
-            turn.db,
-            conversation=turn.conversation,
-            assistant_blocks=segment.assistant_blocks,
-            tool_result_blocks=segment.tool_result_blocks or None,
-        )
-    await conversation_repo.evict_to_budget(turn.db, conversation=turn.conversation)
-    await conversation_repo.touch(turn.db, conversation=turn.conversation)
-    await turn.db.commit()
+async def _store_turn(turn: _Turn, segments: list[TurnSegment]) -> int:
+    """Commit the question and `segments`; how many turns the conversation then has."""
+    return await conversation_turn.store(turn.db, turn.opened, segments)
 
 
 async def _discard_turn(turn: _Turn) -> None:
-    """Leave nothing of the turn but the tokens it spent (issue #1034).
+    """Leave nothing of the turn but the tokens it spent (issue #1034), and let its
+    conversation go.
 
-    The rollback comes first: booking the tokens commits, and a committed question with
-    no answer would put two user messages in a row in the next turn's history, which the
-    provider refuses with a 400, for good.
+    The rollback comes first: what follows commits, and must not commit a part of a turn
+    whose store failed.
     """
     try:
         await turn.db.rollback()
     except Exception:
         logger.exception(f"{turn.log_prefix}_rollback_failed")
         return
-    await usage_repo.record_failed_usage(turn.db, turn.user_id, turn.usage)
+    await conversation_turn.let_go(turn.db, turn.opened)
+    await usage_repo.record_failed_usage(turn.db, turn.opened.user_id, turn.usage)
 
 
 async def _finish_turn(
@@ -536,23 +497,22 @@ async def _finish_turn(
     failure = _CALL_FAILED
     if isinstance(outcome, BaseException):
         reason, failure = _read_failure(outcome)
-    stored = None
+    stored, turn_count = None, 0
     try:
         stored = _stored_as(turn, outcome, reason)
         if stored is not None:
-            await _store_turn(turn, stored[1])
+            turn_count = await _store_turn(turn, stored[1])
     except Exception:
-        # The writes stand all the same, and with no turn stored this line is their record.
         calls = turn.dispatcher.call_log
         logger.exception(
             f"{turn.log_prefix}_not_saved",
             extra={
-                "reservation_id": str(turn.reservation_id),
+                "reservation_id": str(turn.opened.reservation_id),
                 "landed_writes": [c.name for c in calls if c.side_effect is not None],
                 "unknown_writes": [c.name for c in calls if c.outcome_unknown],
             },
         )
-        stored, failure = None, _CALL_FAILED
+        stored, failure = None, _not_saved(turn.dispatcher)
     if isinstance(outcome, BaseException):
         _log_failure(turn, outcome, stored=stored is not None)
     if stored is None:
@@ -561,27 +521,27 @@ async def _finish_turn(
 
     response, _ = stored
     spent = outcome.usage if isinstance(outcome, AssistantTurnResult) else turn.usage
-    _log_stored_turn(turn, response)
+    _log_stored_turn(turn, response, turn_count)
     await usage_repo.record_usage(
-        turn.db, turn.user_id, spent, fallback_text=turn.question + response.answer
+        turn.db, turn.opened.user_id, spent, fallback_text=turn.opened.question + response.answer
     )
     return response
 
 
-def _log_stored_turn(turn: _Turn, response: AssistantResponse) -> None:
+def _log_stored_turn(turn: _Turn, response: AssistantResponse, turn_count: int) -> None:
     """The line of a stored turn, the same facts whichever route it came by: what it
     spent, what it ran, and how it ended."""
     facts = {
-        "reservation_id": str(turn.reservation_id),
+        "reservation_id": str(turn.opened.reservation_id),
         "conversation_id": response.conversation_id,
         "model": response.model,
         "input_tokens": response.input_tokens,
         "output_tokens": response.output_tokens,
         "stop_reason": response.stop_reason,
-        "question_length": len(turn.question),
+        "question_length": len(turn.opened.question),
         "tool_iterations": response.tool_iterations,
         "tool_call_count": len(response.tool_calls),
-        "turn_count": turn.conversation.turn_count,
+        "turn_count": turn_count,
     }
     if response.incomplete is None:
         logger.info("ai_reservation_assistant", extra=facts)
@@ -598,22 +558,22 @@ _RUNNING: set[asyncio.Task] = set()
 TURNS_DRAIN_SECONDS = 5.0
 
 
-def _start_turn(
-    turn: _Turn, loop: Callable[[], Awaitable[AssistantTurnResult]]
-) -> asyncio.Task[AssistantResponse | _TurnFailure]:
+# Either AIClient loop method, or what stands before it; called with loop_arguments().
+_Loop = Callable[..., Awaitable[AssistantTurnResult]]
+
+
+def _start_turn(turn: _Turn, loop: _Loop) -> asyncio.Task[AssistantResponse | _TurnFailure]:
     """Run the turn in a task of its own, so that it ends by itself, whoever still waits
     for its answer (issue #2471)."""
     task = asyncio.create_task(_run_turn(turn, loop))
     _RUNNING.add(task)
     task.add_done_callback(_RUNNING.discard)
-    task.add_done_callback(lambda _: _give_the_place_back(turn.user_id))
+    task.add_done_callback(lambda _: _give_the_place_back(turn.opened.user_id))
     return task
 
 
-async def _run_turn(
-    turn: _Turn, loop: Callable[[], Awaitable[AssistantTurnResult]]
-) -> AssistantResponse | _TurnFailure:
-    """A whole turn after its question is written: `loop`, then the turn's one end.
+async def _run_turn(turn: _Turn, loop: _Loop) -> AssistantResponse | _TurnFailure:
+    """A whole turn once it is open: `loop`, then the turn's one end.
 
     The deadline bounds the loop alone (issue #904): neither the close of the
     dispatcher's client nor the end is cut by it. A cancellation, which only the server's
@@ -621,9 +581,10 @@ async def _run_turn(
     """
     outcome: AssistantTurnResult | BaseException | None = None
     try:
+        await end_read_transaction(turn.db)
         async with turn.new_dispatcher() as turn.dispatcher:
             async with asyncio.timeout(settings.assistant_overall_deadline_s):
-                outcome = await loop()
+                outcome = await loop(**turn.loop_arguments())
     except (Exception, asyncio.CancelledError) as exc:
         # A loop that returned has finished, whatever is raised after it (issue #2513).
         outcome = outcome or exc
@@ -678,10 +639,7 @@ async def reservation_assistant(
         log_prefix="ai_assistant",
     )
 
-    async def loop() -> AssistantTurnResult:
-        return await ai.answer_reservation_question_with_tools(**turn.loop_arguments())
-
-    ended = await _end_of(_start_turn(turn, loop))
+    ended = await _end_of(_start_turn(turn, ai.answer_reservation_question_with_tools))
     if isinstance(ended, _TurnFailure):
         raise HTTPException(ended.status_code, ended.detail)
     return ended
@@ -723,19 +681,17 @@ async def reservation_assistant_stream(
     )
     # Never full, so a slow reader never holds the turn up; None ends it.
     frames: asyncio.Queue[str | None] = asyncio.Queue()
-    task = _start_turn(turn, partial(_send_events, turn, ai, frames))
+    task = _start_turn(turn, partial(_send_events, ai, frames))
     task.add_done_callback(lambda _: frames.put_nowait(None))
     return _TurnStream(task, frames)
 
 
 async def _send_events(
-    turn: _Turn, ai: AIClient, frames: asyncio.Queue[str | None]
+    ai: AIClient, frames: asyncio.Queue[str | None], **loop_arguments: Any
 ) -> AssistantTurnResult:
     """The streamed loop: a frame for each of its events but the last, which is its
     result."""
-    async with aclosing(
-        ai.answer_reservation_question_streaming(**turn.loop_arguments())
-    ) as events:
+    async with aclosing(ai.answer_reservation_question_streaming(**loop_arguments)) as events:
         async for ev in events:
             if ev.type == "done":
                 return ev.result

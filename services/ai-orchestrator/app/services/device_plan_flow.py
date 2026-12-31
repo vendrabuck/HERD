@@ -182,6 +182,7 @@ async def _ask_for_rows(
     """One structured call and its rows. The tokens are booked as soon as the model has
     answered, before anything that can still refuse the plan. Provider text goes nowhere:
     it can quote the person's."""
+    await end_read_transaction(db)
     try:
         answer, usage = await ai.draft_devices(
             message=message, tool=build_draft_tool(template_fields)

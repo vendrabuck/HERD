@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from herd_common.auth import make_auth_dependencies
+from herd_common.read_transaction import end_read_transaction
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -74,6 +75,7 @@ async def suggest_identity(
 
     user_id = uuid.UUID(admin["sub"])
     await usage_repo.enforce_quota(db, user_id)
+    await end_read_transaction(db)
 
     try:
         result, usage = await ai.suggest_template_identity(

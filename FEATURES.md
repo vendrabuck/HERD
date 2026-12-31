@@ -145,10 +145,10 @@ one per area; all ten areas are written.
   templates, and topologies alike, is a full rehearsal through the same checks as the
   committing import, rolled back at the end, so its report matches the commit row for
   row (issues #1017, #1064). The device export leaves out dynamic-instance devices,
-  which belong to one booking (issue #1068). A device import through the API can be told
-  to create only (`create_only=true`): a row whose name a stored device has is then
-  rejected, and that device keeps every value (issue #2591). Reservations, ACL grants,
-  and users are out of scope.
+  which belong to one booking (issue #1068). A device or template import through the API can be
+  told to create only (`create_only=true`): a row whose name a stored device or template
+  has is then rejected, and what is stored keeps every value (issues #2591, #2609).
+  Reservations, ACL grants, and users are out of scope.
 
 ## Topology
 

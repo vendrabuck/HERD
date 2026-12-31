@@ -291,7 +291,7 @@ async def test_pairs_of_turns_at_the_same_moment_leave_whole_conversations(live)
 
 @pytest.mark.parametrize("path", [BUFFERED, STREAMED])
 async def test_a_person_has_a_bounded_number_of_turns_running(live, path):
-    """AI-STREAM-9: over the bound a question is refused before it takes a connection; a
+    """AI-STREAM-9: over the bound a question is refused; a
     turn that ended, whatever ended it, and one that could not begin give the place back."""
     running = [f"held {n}" for n in range(TURNS_PER_PERSON)]
     for question in running:
@@ -303,7 +303,7 @@ async def test_a_person_has_a_bounded_number_of_turns_running(live, path):
     for _ in range(3):
         refused = await asyncio.wait_for(live.ask("over", path=path), 5)
         assert refused == (429, {"detail": TOO_MANY_TURNS_DETAIL})
-    assert live.engine.pool.checkedout() == TURNS_PER_PERSON
+    assert live.engine.pool.checkedout() == 0
     assert (await asyncio.wait_for(live.ask("another", path=path, by=STRANGER), 5))[0] == 200
 
     live.model.failing.add(running[0])

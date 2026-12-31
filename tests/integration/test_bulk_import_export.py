@@ -325,6 +325,90 @@ async def test_a_create_only_import_leaves_a_stored_device_as_it_was(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fmt", ["json", "csv"])
+async def test_a_create_only_import_leaves_a_stored_template_as_it_was(
+    admin_client, mgmt_driver, fmt
+):
+    """INV-BULK-31 through the gateway, for templates: a file with a stored template's row,
+    one whose row also names an unknown driver, a new one, and the new one again, a dry run
+    first. The stored template keeps every value the API answers, `modified_by` and
+    `updated_at` included, and only the new row creates."""
+    tag = uuid.uuid4().hex[:8]
+    held, new = f"int-bulk-held-{tag}", f"int-bulk-only-{tag}"
+    sections = [{"name": "General", "fields": [{"key": "k", "label": "K", "type": "string"}]}]
+    made = await admin_client.post(
+        "/inventory/templates",
+        json={
+            "name": held,
+            "template_type": "device",
+            "driver_id": mgmt_driver["id"],
+            "vendor": "Held",
+            "model": "Held",
+            "description": "held",
+            "sections": sections,
+        },
+    )
+    assert made.status_code == 201, made.text
+    path = f"/inventory/templates/{made.json()['id']}"
+    columns = {
+        "template_type": "device",
+        "driver_name": mgmt_driver["name"],
+        "vendor": "File",
+        "model": "File",
+        "description": "from the file",
+        "sections": [{"name": "File", "fields": sections[0]["fields"]}],
+    }
+    items = [
+        {"name": held, **columns},
+        {"name": held, **columns, "driver_name": f"no-such-driver-{tag}"},
+        {"name": new, **columns},
+        {"name": new, **columns},
+    ]
+    if fmt == "json":
+        body = json.dumps(items).encode()
+    else:
+        out = io.StringIO()
+        writer = csv.DictWriter(out, fieldnames=["name", *columns])
+        writer.writeheader()
+        writer.writerows({**i, "sections": json.dumps(i["sections"])} for i in items)
+        body = out.getvalue().encode()
+
+    async def stored(name: str) -> list[dict]:
+        resp = await admin_client.get("/inventory/templates/export", params={"format": "json"})
+        assert resp.status_code == 200, resp.text
+        return [t for t in resp.json()["items"] if t["name"] == name]
+
+    def refused(name: str) -> tuple:
+        return (name, "reject", f"Template with name '{name}' already exists")
+
+    try:
+        before = (await admin_client.get(path)).json()
+        for dry_run in ("true", "false"):
+            resp = await admin_client.post(
+                "/inventory/templates/import",
+                params={"format": fmt, "dry_run": dry_run, "create_only": "true"},
+                files={"file": (f"t.{fmt}", io.BytesIO(body), "text/plain")},
+            )
+            assert resp.status_code == 200, resp.text
+            report = resp.json()
+            assert [(r["identity"], r["action"], r["reason"]) for r in report["rows"]] == [
+                refused(held),
+                refused(held),
+                (new, "create", None),
+                refused(new),
+            ]
+            assert (report["created"], report["updated"], report["rejected"]) == (1, 0, 3)
+            assert (await admin_client.get(path)).json() == before
+            assert len(await stored(new)) == (0 if dry_run == "true" else 1)
+    finally:
+        listed = await admin_client.get("/inventory/templates", params={"limit": 500})
+        for template in listed.json()["items"]:
+            if template["name"] in (held, new):
+                gone = await admin_client.delete(f"/inventory/templates/{template['id']}")
+                assert gone.status_code == 204, gone.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["json", "csv"])
 async def test_template_rows_update_only_what_they_then_hold(admin_client, mgmt_driver, fmt):
     """Issue #2397 through the gateway: a shared device template with a poll interval and
     a port template, both exported and imported back, a dry run first, are updates that
