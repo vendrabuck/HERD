@@ -977,14 +977,15 @@ reservation in the batch is still driven. A known limit by decision, WIRE-RETRY-
   switch, its template, or its driver package) and re-save the fork wiring; the Wiring tab
   reports these rows as not retryable. A row with one of the two reasons and nothing after
   it needs nothing else: the save that connects or drops its line settles it, and so does the
-  end of the reservation (WIRE-RETRY-33). It stays only when a run of the reservation may be a
-  connect or a disconnect of its two ports; check those ports on the switch, and settle the
-  row by hand once the reservation has ended. On an ended reservation no channel will retry
-  the others:
-  the tick leaves them out, a manual retry reports them `not_retryable`, and a fork re-save
-  needs an `ACTIVE` reservation. A row that was going to RELEASE (`intended` is `RELEASED`)
-  may mean the hardware was left connected: the disconnect never ran, and no retry channel
-  will run it later. For a release row whose reason is a broken driver package
+  end of the reservation (WIRE-RETRY-33). It stays after that only when the reservation has a
+  run on the row's switch that names both its ports, or a connect or a disconnect there that a
+  person started, whatever ports it names (a dry run counts too); check the row's two ports on
+  the switch, and settle the row by hand once the reservation has ended. On an ended
+  reservation no channel will retry the others: the tick leaves them out, a manual retry
+  reports them `not_retryable`, and a fork re-save needs an `ACTIVE` reservation. A row
+  that was going to RELEASE (`intended` is `RELEASED`) may mean the hardware was left
+  connected: the disconnect never ran, and no retry channel will run it later. For a release
+  row whose reason is a broken driver package
   (`recorded hop unresolvable: driver load failed: ...`) or a missing template of the
   row's own switch, an admin can drive it once the package or template is fixed:
   `POST /api/execution/reservations/{id}/wiring/redrive-pinned-releases` with an admin
