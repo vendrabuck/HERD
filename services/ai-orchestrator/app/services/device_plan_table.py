@@ -45,8 +45,18 @@ class TableRow:
     cells: list[str]
     # How many cells the line has; for a long one, up to its last that is not empty.
     count: int
+    # The line is judged by its whole count of cells against the table's `cells_in_a_line`,
+    # empty cells at the end counted: they would hide one too many or one too few.
     is_short: bool
     is_long: bool
+    # More cells, and the ones past the count empty: a separator that is part of a value may
+    # have moved the others, as in a long line, but every value has a column.
+    has_extra: bool
+
+    @property
+    def is_whole(self) -> bool:
+        """The line has the header's count of cells, so each most likely has its place."""
+        return not (self.is_short or self.is_long or self.has_extra)
 
 
 @dataclass(frozen=True)
@@ -55,6 +65,8 @@ class Table:
     # 0 when the table has no header.
     header_line: int
     header_looks_like_device: bool
+    # How many cells a line should have (`_count`): `columns` can be fewer.
+    cells_in_a_line: int
     # Lines with nothing in them, and lines with something above the header: neither is a row.
     empty_lines: int
     lines_above: int
@@ -91,7 +103,8 @@ def read_table(raw: bytes, separator: SeparatorName | None, header_line: int | N
             f"The table has {len(body)} devices, and one plan holds at most {MAX_TABLE_ROWS}. No "
             "plan was made. Split the table.",
         )
-    width = _width(header, body)
+    count = _count(header, body)
+    width = _width(count, header, body)
     if width > MAX_TABLE_COLUMNS:
         raise PlanRefused(
             422,
@@ -105,10 +118,11 @@ def read_table(raw: bytes, separator: SeparatorName | None, header_line: int | N
         header_looks_like_device=any(is_address(cell.strip()) for cell in header.cells)
         if header
         else False,
+        cells_in_a_line=count,
         empty_lines=len(lines) - len(filled),
         lines_above=len(filled) - len(body) - (1 if header else 0),
         columns=_columns(header, body, width),
-        rows=[_row(line, width) for line in body],
+        rows=[_row(line, count, width) for line in body],
     )
 
 
@@ -189,15 +203,18 @@ def _last(line: CsvRow) -> int:
     return max((n for n, cell in enumerate(line.cells, start=1) if cell.strip()), default=0)
 
 
-def _width(header: CsvRow | None, body: Sequence[CsvRow]) -> int:
-    """How many columns the table has: the header's count of cells, or without a header the
-    count most lines have, the smaller of two as frequent. Columns at the end with no header
-    and no cell do not count."""
+def _count(header: CsvRow | None, body: Sequence[CsvRow]) -> int:
+    """How many cells a line should have: the header's count, or without a header the count
+    most lines have, the smaller of two as frequent."""
     if header:
-        count = len(header.cells)
-    else:
-        times = Counter(len(line.cells) for line in body)
-        count = min(times, key=lambda cells: (-times[cells], cells))
+        return len(header.cells)
+    times = Counter(len(line.cells) for line in body)
+    return min(times, key=lambda cells: (-times[cells], cells))
+
+
+def _width(count: int, header: CsvRow | None, body: Sequence[CsvRow]) -> int:
+    """How many columns the table has: `count`, without those at the end that have no header
+    and no cell."""
     lines = [header, *body] if header else body
     return max((last for line in lines if (last := _last(line)) <= count), default=count)
 
@@ -220,10 +237,11 @@ def _columns(header: CsvRow | None, body: Sequence[CsvRow], width: int) -> list[
     return columns
 
 
-def _row(line: CsvRow, width: int) -> TableRow:
-    last = _last(line)
-    if last > width:
-        return TableRow(line.line, [], last, is_short=False, is_long=True)
-    count = len(line.cells)
-    cells = [cell.strip() for cell in line.cells[:width]] + [""] * (width - count)
-    return TableRow(line.line, cells, count, is_short=count < width, is_long=False)
+def _row(line: CsvRow, count: int, width: int) -> TableRow:
+    last, found = _last(line), len(line.cells)
+    if last > count:
+        return TableRow(line.line, [], last, is_short=False, is_long=True, has_extra=False)
+    cells = [cell.strip() for cell in line.cells[:width]] + [""] * (width - found)
+    return TableRow(
+        line.line, cells, found, is_short=found < count, is_long=False, has_extra=found > count
+    )

@@ -48,6 +48,8 @@ export interface DevicePlanRowSource {
   looks_like_credential: string[];
   short_line: boolean;
   long_line: boolean;
+  // More cells than the header, the ones past it empty: a value may be in the wrong column.
+  extra_cells: boolean;
 }
 
 export interface DevicePlanRow {
@@ -142,6 +144,7 @@ export interface DevicePlanTableColumns {
   lines_above: number;
   short_lines: number[];
   long_lines: number[];
+  extra_lines: number[];
   columns: DevicePlanTableColumn[];
 }
 

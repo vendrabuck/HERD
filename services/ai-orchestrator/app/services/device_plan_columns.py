@@ -113,7 +113,7 @@ def shown_columns(
     """Every column, with the sample the assistant would get: the first lines that have the
     header's count of cells. A line with another count can hold a password under a neighbour
     of its column."""
-    whole = [row for row in table.rows if not row.is_short and not row.is_long][:SAMPLE_ROWS]
+    whole = [row for row in table.rows if row.is_whole][:SAMPLE_ROWS]
     shown = []
     for column in table.columns:
         by_header = held_back_by_header(column.header, fields)

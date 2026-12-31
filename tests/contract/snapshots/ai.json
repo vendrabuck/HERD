@@ -667,6 +667,7 @@
     },
     "RowSource": {
       "properties": {
+        "extra_cells": "boolean",
         "line": "integer",
         "long_line": "boolean",
         "looks_like_credential": "array",
@@ -674,6 +675,7 @@
         "written": "object"
       },
       "required": [
+        "extra_cells",
         "line",
         "long_line",
         "looks_like_credential",
@@ -766,6 +768,7 @@
       "properties": {
         "columns": "array",
         "empty_lines": "integer",
+        "extra_lines": "array",
         "header_line": "integer",
         "header_looks_like_device": "boolean",
         "lines_above": "integer",
@@ -777,6 +780,7 @@
       "required": [
         "columns",
         "empty_lines",
+        "extra_lines",
         "header_line",
         "header_looks_like_device",
         "lines_above",

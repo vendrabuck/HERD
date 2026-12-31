@@ -152,6 +152,7 @@ async def test_the_columns_are_shown_as_the_assistant_would_get_them_and_nothing
         "lines_above": 0,
         "short_lines": [4],
         "long_lines": [],
+        "extra_lines": [],
         "columns": [
             _column(1, "name", None, ["leaf-01"]),
             _column(2, "SNMP community", "credential_name", []),
@@ -228,6 +229,7 @@ async def test_a_table_becomes_a_plan_and_the_plan_the_devices(world):
         "looks_like_credential": [],
         "short_line": False,
         "long_line": False,
+        "extra_cells": False,
     }
     assert second["values"] == {"ip": "10.0.0.2", "managed": False, "note": "new"}
     assert (third["name"], third["values"], third["waits_for"]) == ("", {}, [])
@@ -401,6 +403,30 @@ async def test_no_cell_and_no_header_of_a_held_back_column_goes_anywhere(world, 
     assert len(world.inventory.writes) == 2 and len(world.model.calls) == 1
     for secret in secrets:
         assert not [found for found in texts if secret.casefold() in found.casefold()], secret
+
+
+@pytest.mark.parametrize(
+    ("header", "line", "mark"),
+    [
+        # A separator inside the location, not quoted, and nothing in the last column.
+        ("name,ip,password,note", "leaf-01,Rack 1, Row 2,S3cret,", "extra_cells"),
+        # The same under a header a spreadsheet padded: the cell stands under no header.
+        ("name,ip,password,,", "leaf-01,Rack 1, Row 2,S3cret,,", "extra_cells"),
+        # A cell left out, hidden by the padding.
+        ("name,ip,password,,", "leaf-01,S3cret,,", "short_line"),
+    ],
+)
+async def test_empty_cells_at_the_end_hide_no_line_whose_cells_may_have_moved(
+    world, header, line, mark
+):
+    world.model.answer = {**mapped(1, ip=2), "explanation": "x"}
+    table = f"{header}\n{line}\nleaf-02,10.0.0.2,p-2" + "," * (header.count(",") - 2) + "\n"
+    shown = (await _columns(world, table, separator="comma")).json()
+    assert "S3cret" not in json.dumps(shown)
+    assert shown[{"extra_cells": "extra_lines"}.get(mark, "short_lines")] == [2]
+    plan = await _plan(world, table, separator="comma")
+    assert "S3cret" not in world.model.sent() and "leaf-02" in world.model.sent()
+    assert [row["source"][mark] for row in plan["rows"]] == [True, False]
 
 
 async def test_a_column_the_person_maps_by_hand_is_copied_and_the_model_never_hears_of_it(world):

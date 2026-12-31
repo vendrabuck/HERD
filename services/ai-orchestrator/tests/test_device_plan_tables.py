@@ -112,8 +112,9 @@ def test_every_value_of_a_generated_table_is_its_cell_or_is_kept_beside_it():
         for row, (_, row_cells) in zip(rows, seen, strict=True):
             source = row["source"]
             last = max(n for n, cell in enumerate(row_cells, start=1) if cell.strip())
-            assert source["long_line"] == (last > len(table.columns))
-            assert source["short_line"] == (len(row_cells) < len(table.columns))
+            assert source["long_line"] == (last > width)
+            assert source["short_line"] == (len(row_cells) < width)
+            assert source["extra_cells"] == (last <= width < len(row_cells))
             if source["long_line"]:
                 assert (row["name"], row["values"], source["written"]) == ("", {}, {})
                 assert f"Line {source['line']} " in row["refused"]
@@ -272,14 +273,74 @@ def test_a_first_line_with_an_address_looks_like_a_device(first, looks):
 
 def test_a_longer_row_loses_its_cells_and_a_shorter_one_is_marked():
     table = _read("name,ip,note\na,1\nb,2,x,\nc,3,x,S3cret\nd,4,x, ,\n", "comma")
-    assert [(r.is_short, r.is_long, r.count) for r in table.rows] == [
-        (True, False, 2),
-        (False, False, 4),
-        (False, True, 4),
-        (False, False, 5),
+    assert [(r.is_short, r.is_long, r.has_extra, r.count) for r in table.rows] == [
+        (True, False, False, 2),
+        (False, False, True, 4),
+        (False, True, False, 4),
+        (False, False, True, 5),
     ]
     assert _rows(table)[0] == (2, ["a", "1", ""])
     assert table.rows[2].cells == []
+
+
+def _moved(cells):
+    """The line as it is, and with a cell left out, one more, or an empty one more at every
+    place, each with up to three empty cells after it."""
+    lines = [cells]
+    for at in range(len(cells) + 1):
+        lines += [cells[:at] + [more] + cells[at:] for more in ("M-more", "")]
+        if at < len(cells):
+            lines.append(cells[:at] + cells[at + 1 :])
+    return [line + [""] * empty for line in lines for empty in range(4)]
+
+
+@pytest.mark.parametrize("padding", [0, 1, 2])
+@pytest.mark.parametrize("last", ["M-note", ""])
+@pytest.mark.parametrize("name", SEPARATORS)
+def test_a_line_with_another_count_of_cells_is_marked_and_none_of_it_is_shown(name, last, padding):
+    char = SEPARATORS[name]
+    header = ["name", "location", "password", "note"] + [""] * padding
+    honest = ["leaf-02", "r2", "p-2", "n2"] + [""] * padding
+    counts = set()
+    for line in _moved(["M-leaf", "M-rack", "M-S3cret", last]):
+        text = "\n".join(char.join(cells) for cells in (header, line, [""] * len(line), honest))
+        table = _read(text, name)
+        moved, other = table.rows
+        assert (table.empty_lines, other.is_whole) == (1, True)
+        counts.add(len(line) - len(header))
+        assert moved.is_whole == (len(line) == len(header)), line
+        assert [moved.is_short, moved.is_long, moved.has_extra].count(True) == (not moved.is_whole)
+        message, _ = _question(columns.shown_columns(table, FIELDS))
+        assert "leaf-02" in message
+        assert moved.is_whole or "M-" not in message, line
+        [row, _] = cells.table_rows(table, ColumnMapping(1, {"ip": 2, "note": 4}), FIELDS, {})
+        marks = [row["source"][mark] for mark in ("short_line", "long_line", "extra_cells")]
+        assert marks == [moved.is_short, moved.is_long, moved.has_extra]
+        # What stands past the header's count leaves no cell a sure place.
+        if moved.is_long:
+            assert (row["name"], row["values"]) == ("", {}) and row["refused"]
+    assert {-1, 0, 1, 2} <= counts
+
+
+def test_lines_that_all_end_in_one_separator_more_are_whole_only_where_the_header_does_too():
+    """`Rack 1, Row 2` in every line and an empty last column gives the same counts as an
+    export that ends each line in one separator more, so HERD does not take it for one."""
+    lines = "".join(f"leaf-{n},10.0.0.{n},p-{n},\n" for n in range(3))
+    padded = _read("name,ip,password,\n" + lines, "comma")
+    assert [column.header for column in padded.columns] == ["name", "ip", "password"]
+    assert all(row.is_whole for row in padded.rows)
+    bare = _read("name,ip,password\n" + lines, "comma")
+    assert all(row.has_extra for row in bare.rows) and _rows(bare) == _rows(padded)
+    assert [column.sample for column in columns.shown_columns(bare, FIELDS)] == [[]] * 3
+    moved = _read("name,location,password,note\n" + "leaf,Rack 1, Row 2,S3cret,\n" * 3, "comma")
+    assert all(row.has_extra for row in moved.rows)
+
+
+def test_a_line_too_long_is_told_the_whole_count_of_the_header():
+    table = _read("name,ip,,\nleaf,1,,\nspine,a,b,c,d\n", "comma")
+    assert len(table.columns) == 2
+    rows = cells.table_rows(table, ColumnMapping(1, {"ip": 2}), FIELDS, {})
+    assert "has 5 cells and the header has 4" in rows[1]["refused"]
 
 
 def test_without_a_header_the_count_most_lines_have_is_the_width():
@@ -353,7 +414,10 @@ def test_the_model_gets_five_whole_rows_of_the_open_columns_masked_and_cut():
 
 
 def _asked(marked=(), filled=()):
-    shown = columns.shown_columns(TABLE, FIELDS, marked)
+    return _question(columns.shown_columns(TABLE, FIELDS, marked), filled)
+
+
+def _question(shown, filled=()):
     offered = [column for column in shown if column.held_back is None]
     open_fields = [field for field in FIELDS if field.key not in filled]
     message = columns.mapping_message("Leaf Switch", open_fields, offered)
@@ -551,6 +615,7 @@ def test_what_was_read_differently_is_kept_and_what_looks_like_a_credential_is_n
         "looks_like_credential": ["ip", "note"],
         "short_line": False,
         "long_line": False,
+        "extra_cells": False,
     }
     assert second["source"]["written"] == {} == second["marks"]["values"]
     assert second["source"]["looks_like_credential"] == []

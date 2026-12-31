@@ -78,6 +78,7 @@ def table_rows(
             ],
             "short_line": line.is_short,
             "long_line": line.is_long,
+            "extra_cells": line.has_extra,
         }
         if line.is_long:
             made["refused"] = _too_many_cells(table, line)
@@ -101,7 +102,7 @@ def _too_many_cells(table: Table, row: TableRow) -> str:
     compared = "the header has" if table.header_line else "most lines have"
     return (
         f"Line {row.line} of the table has {row.count} cells and {compared} "
-        f"{len(table.columns)}, so HERD cannot tell which value belongs where. Correct the "
+        f"{table.cells_in_a_line}, so HERD cannot tell which value belongs where. Correct the "
         "line and draft the table again."
     )
 
