@@ -47,7 +47,7 @@ A setting saved on the HERD Configuration page (`/config`) outranks `.env`. If a
    Expected:
 
    ```json
-   {"enabled": true, "provider": "openai_compat", "model": "your-model-identifier", "recipe_authoring": false, "degraded": false, "reason": null, "purpose_classification": false, "generation_window": {"start_grace_seconds": 300, "max_start_ahead_seconds": 31536000, "max_duration_seconds": 2592000}}
+   {"enabled": true, "provider": "openai_compat", "model": "your-model-identifier", "recipe_authoring": false, "admin_assistant": false, "degraded": false, "reason": null, "purpose_classification": false, "generation_window": {"start_grace_seconds": 300, "max_start_ahead_seconds": 31536000, "max_duration_seconds": 2592000}}
    ```
 
    `generation_window` repeats the reservation window bounds the generate dialog checks, so its numbers follow your `RESERVATION_*` settings.
@@ -96,7 +96,7 @@ A setting saved on the HERD Configuration page (`/config`) outranks `.env`. If a
    Expected:
 
    ```json
-   {"enabled": true, "provider": "anthropic", "model": "claude-sonnet-4-6", "recipe_authoring": false, "degraded": false, "reason": null, "purpose_classification": false, "generation_window": {"start_grace_seconds": 300, "max_start_ahead_seconds": 31536000, "max_duration_seconds": 2592000}}
+   {"enabled": true, "provider": "anthropic", "model": "claude-sonnet-4-6", "recipe_authoring": false, "admin_assistant": false, "degraded": false, "reason": null, "purpose_classification": false, "generation_window": {"start_grace_seconds": 300, "max_start_ahead_seconds": 31536000, "max_duration_seconds": 2592000}}
    ```
 
 4. Same smoke call (`suggest-identity`).
@@ -108,7 +108,7 @@ To disable AI without removing the configuration, blank the credential for the a
 - Under `anthropic`: set both `AI_API_KEY=` and `AI_BASE_URL=` (empty); either one alone keeps the provider configured and AI enabled.
 - Under `openai_compat`: set `AI_BASE_URL=` (empty).
 
-Recreate `ai-orchestrator` and `config`. `GET /api/ai/status` will then return `{"enabled": false, "provider": "...", "model": "...", "recipe_authoring": ..., "degraded": false, "reason": null, "purpose_classification": false, "generation_window": {...}}`, the frontend will show the **Use AI** button disabled, with the reason on hover and as its accessible description, and hide the **AI Assistant** tab, the template editor's **Suggest with AI** button, and the **Draft with AI** button, and the guarded endpoints will return 503. A browser page that is already open can go on showing the old state; reload it.
+Recreate `ai-orchestrator` and `config`. `GET /api/ai/status` will then return `{"enabled": false, "provider": "...", "model": "...", "recipe_authoring": ..., "admin_assistant": ..., "degraded": false, "reason": null, "purpose_classification": false, "generation_window": {...}}`, the frontend will show the **Use AI** button disabled, with the reason on hover and as its accessible description, and hide the **AI Assistant** tab, the template editor's **Suggest with AI** button, and the **Draft with AI** button, and the guarded endpoints will return 503. A browser page that is already open can go on showing the old state; reload it.
 
 ## Choosing a model
 
