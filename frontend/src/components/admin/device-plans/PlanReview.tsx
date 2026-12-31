@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { usePlanDevicesAgain, useRefineDevicePlan } from "@/api/devicePlans";
 import { EarlierPlans } from "@/components/admin/device-plans/EarlierPlans";
 import { LostConfirm, LostPlans } from "@/components/admin/device-plans/LostAnswers";
@@ -56,11 +56,12 @@ export function PlanReview({
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => heading.current?.focus(), []);
   // The button that had the focus is gone then; the results are under the heading.
-  const confirming = useConfirmPlan(plan, () => heading.current?.focus(), () => lost.confirmLost(plan.id));
+  const toHeading = useCallback(() => heading.current?.focus(), []);
+  const confirming = useConfirmPlan(plan, toHeading, () => lost.confirmLost(plan.id));
 
   // Such a line holds a credential: it is shown while it can still help, and no longer.
   const isHeld = heldText?.planId === plan.id && plan.state === "open";
-  const isBusy = confirming.isPending || refineRequest.isPending || againRequest.isPending;
+  const isBusy = confirming.isPending || refinement.isPending || rest.isPending;
   const canChange = plan.mine && plan.state === "open";
   const before = useEarlierPlans(plan, canChange);
 
@@ -117,7 +118,7 @@ export function PlanReview({
             onRefine={() => void refinement.ask(() => refineRequest.request({ id: plan.id, body: { remark } }))}
             refusal={refinement.refusal}
             aiOffReason={aiOffReason}
-            isPending={refineRequest.isPending}
+            isPending={refinement.isPending}
             isBusy={isBusy}
           />
           <PlanPasswords
@@ -126,13 +127,17 @@ export function PlanReview({
             onChange={confirming.setTyped}
             disabled={isBusy}
           />
-          <LostConfirm at={lost.confirms.get(plan.id)} />
+        </>
+      )}
+      <LostConfirm at={canChange ? lost.confirms.get(plan.id) : undefined} onEnd={toHeading} />
+      {canChange && (
+        <>
           {confirming.refusal && <EndNotice>{confirming.refusal}</EndNotice>}
           <ConfirmBar
             plan={plan}
             confirming={confirming}
             isBusy={isBusy}
-            isRefining={refineRequest.isPending}
+            isRefining={refinement.isPending}
             isReadingEarlier={before.isLoading}
           />
         </>
@@ -143,7 +148,7 @@ export function PlanReview({
           plan={plan}
           onAgain={() => void rest.ask(() => againRequest.request(plan.id))}
           refusal={rest.refusal}
-          isPlanning={againRequest.isPending}
+          isPlanning={rest.isPending}
           onLookAgain={onLookAgain}
           isReading={isReading}
         />

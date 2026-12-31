@@ -18,8 +18,6 @@ import {
   planFailureText,
   planInFlightSince,
   waitingFields,
-  withFoundPlans,
-  type LostPlan,
   type TypedPasswords,
 } from "@/lib/devicePlans";
 import { ADMIN_NAV } from "@/lib/adminNav";
@@ -257,31 +255,5 @@ describe("which values a remark has, over every plan before (AI-PLAN-20)", () =>
       }
     }
     expect(told).toBeGreaterThan(50);
-  });
-});
-
-describe("which plan a lost request made (AI-PLAN-25)", () => {
-  const lost = (over: Partial<LostPlan> = {}): LostPlan => ({ kind: "draft", from: null, at: 1, known: new Set(), found: null, ...over });
-  const ids = (after: readonly LostPlan[]) => after.map((each) => each.found?.id ?? null);
-
-  it.each([
-    ["a new draft of the person's", lost(), plan({ id: "new" }), "new"],
-    ["one the page knew before", lost({ known: new Set(["new"]) }), plan({ id: "new" }), null],
-    ["another person's", lost(), plan({ id: "new", mine: false }), null],
-    ["a refinement is no draft", lost(), plan({ id: "new", from_plan_id: "p" }), null],
-    ["a refinement of that plan", lost({ from: "p" }), plan({ id: "new", from_plan_id: "p" }), "new"],
-    ["a refinement of another plan", lost({ from: "p" }), plan({ id: "new", from_plan_id: "q" }), null],
-  ])("%s", (_what, request, item, found) => {
-    expect(ids(withFoundPlans([request], [item]))).toEqual([found]);
-  });
-
-  it("two lost requests share two plans out in their order, one plan is never both's, and nothing new is no change", () => {
-    const requests = [lost({ at: 1 }), lost({ at: 2 })];
-    const newestFirst = [plan({ id: "second" }), plan({ id: "first" })];
-    const one = withFoundPlans(requests, newestFirst.slice(1));
-    expect(ids(one)).toEqual(["first", null]);
-    expect(ids(withFoundPlans(one, newestFirst))).toEqual(["first", "second"]);
-    expect(ids(withFoundPlans(requests, newestFirst))).toEqual(["first", "second"]);
-    expect(withFoundPlans(one, newestFirst.slice(1))).toBe(one);
   });
 });

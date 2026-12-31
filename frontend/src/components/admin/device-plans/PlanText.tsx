@@ -23,9 +23,10 @@ export function PlanNotice({ tone, children }: { tone: keyof typeof TONES; child
 /**
  * How a request the person sent ended without what they asked for. Its button is off while
  * the request is out, and a browser takes the focus from it then, so the focus comes here;
- * a person who went on to another control keeps it there.
+ * a person who went on to another control keeps it there. What it says can change while it
+ * stays on screen, and with it its `tone`: the focus stays on it then.
  */
-export function EndNotice({ children }: { children: ReactNode }) {
+export function EndNotice({ tone = "error", children }: { tone?: keyof typeof TONES; children: ReactNode }) {
   const notice = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const at = document.activeElement;
@@ -33,7 +34,7 @@ export function EndNotice({ children }: { children: ReactNode }) {
   }, []);
   return (
     <div ref={notice} tabIndex={-1} className="rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">
-      <PlanNotice tone="error">{children}</PlanNotice>
+      <PlanNotice tone={tone}>{children}</PlanNotice>
     </div>
   );
 }

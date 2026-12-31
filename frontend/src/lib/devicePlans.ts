@@ -159,64 +159,10 @@ export function planInFlightSince(plan: DevicePlan | undefined, confirmLostAt: n
   return plan.state === "open" ? confirmLostAt : null;
 }
 
-// --- A new plan whose answer was lost ---------------------------------------------------
-
-/** What the person asked for: a draft, a refinement of a plan, or a plan of the rest of one. */
-export type NewPlanKind = "draft" | "refinement" | "rest";
-
-/** A request for a new plan that got no usable answer: the service may be making the plan. */
-export interface LostPlan {
-  kind: NewPlanKind;
-  /** The plan it was asked from; null for a draft. */
-  from: string | null;
-  at: number;
-  /** Every plan the page knew by then or was answered since: none of them is this one. */
-  known: ReadonlySet<string>;
-  /** The plan, once a read of the list held one that can only be it (`withFoundPlans`). */
-  found: DevicePlanSummary | null;
-}
-
-/**
- * The lost requests with the plan of each that `items`, a read of the list from its newest
- * plan on, holds: the person's own, made from the same plan or, like a draft, from none, and
- * not known to the page before. The requests share the plans out in the order they were made.
- * `lost` itself comes back when nothing new was found. A plan made in another tab
- * meanwhile, from the same plan, cannot be told from the lost one.
- */
-export function withFoundPlans(lost: readonly LostPlan[], items: readonly DevicePlanSummary[]): readonly LostPlan[] {
-  const taken = new Set(lost.flatMap((each) => (each.found === null ? [] : [each.found.id])));
-  const oldestFirst = [...items].reverse();
-  let isNew = false;
-  const after = lost.map((each) => {
-    if (each.found !== null) return each;
-    const found = oldestFirst.find(
-      (item) => item.mine && item.from_plan_id === each.from && !each.known.has(item.id) && !taken.has(item.id),
-    );
-    if (found === undefined) return each;
-    taken.add(found.id);
-    isNew = true;
-    return { ...each, found };
-  });
-  return isNew ? after : lost;
-}
-
 // --- What a request that failed says -------------------------------------------------
 
 /** A draft, a refinement, or a plan of the rest: each makes a new plan or none. */
 export const NEW_PLAN_LOST_TEXT = answerLostText("the plan may have been made, or may still be made", "the list of plans");
-
-export const LOST_PLAN_KINDS: Record<NewPlanKind, string> = {
-  draft: "Draft",
-  refinement: "Refinement",
-  rest: "Plan of the rest",
-};
-
-/** After `NEW_PLAN_LOST_TEXT` where the list is on screen. */
-export const LOST_PLAN_READING_TEXT = "This page keeps reading the list, and says so here when the plan is in it.";
-
-/** In place of both once reads of the list have shown no plan for `STATUS_POLL_STALE_THRESHOLD_MS`. */
-export const LOST_PLAN_LATE_TEXT =
-  "No usable answer came back, and no plan of it was in the list 15 minutes later, so it was probably not made. This page still reads the list now and then.";
 
 export const CONFIRM_LOST_TEXT =
   "No usable answer came back, so the devices may have been created. This page keeps reading the plan and shows what was recorded. Confirming again is safe: a plan is written once.";

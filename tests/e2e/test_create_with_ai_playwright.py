@@ -46,6 +46,7 @@ WAIT_MS = 30_000
 # What the mock's `invent-value` fills in (`INVENTED_VALUE` in `infra/ai-mock/ai_mock.py`).
 INVENTED_VALUE = "203.0.113.99"
 LOST_MARK = "not found in your earlier text, but a remark of yours has the same value"
+MADE_MEANWHILE = "No usable answer came back, but a plan was made meanwhile."
 PUT_ON_THIS_ROW = "a remark of yours has this value; the assistant put it on this row"
 PAGE = f"{HOST_BASE_URL}/admin/create-with-ai"
 STORED_JS = "() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, history.state])"
@@ -265,13 +266,57 @@ def test_a_draft_whose_answer_is_cut_shows_in_the_list_once_it_is_made(pw_page, 
     )
     listed = page.get_by_role("link", name=f"1 device from {template['name']}", exact=True)
     expect(listed).to_have_count(0)
+    expect(page.locator(":focus")).to_contain_text("the plan may have been made")
     pw_api(page, "POST", "/ai/admin/plans", json=sent[0])
     expect(listed).to_be_visible(timeout=WAIT_MS)
+    expect(page.locator(":focus")).to_contain_text(MADE_MEANWHILE, timeout=WAIT_MS)
     page.get_by_role(
         "link", name=f"Open the plan of 1 device from {template['name']}", exact=True
     ).click()
     expect(_row(page, first)).to_contain_text("192.0.2.1", timeout=WAIT_MS)
     assert len(sent) == 1, "the page drafts nothing again by itself"
+
+
+def test_an_earlier_refinement_is_not_taken_for_one_whose_answer_was_cut(pw_page, lab):
+    """The page is opened at a draft that was refined before, so it has read no list."""
+    page, template, (first, second, third) = pw_page, lab["template"], lab["names"]
+    _draft(page, template, f"{first} 192.0.2.1")
+    expect(_row(page, first)).to_contain_text("192.0.2.1", timeout=WAIT_MS)
+    draft = page.url
+    page.get_by_label("What should change", exact=True).fill(f"{second} 192.0.2.2")
+    page.get_by_role("button", name="Refine plan", exact=True).click()
+    expect(_row(page, second)).to_be_visible(timeout=WAIT_MS)
+    earlier = page.url
+    page.goto(draft)
+    expect(_row(page, first)).to_contain_text("192.0.2.1", timeout=WAIT_MS)
+    sent = []
+
+    def cut(route) -> None:
+        sent.append(route.request.post_data_json)
+        route.abort("connectionreset")
+
+    page.route("**/api/ai/admin/plans/*/refine", cut)
+    page.get_by_label("What should change", exact=True).fill(f"{third} 192.0.2.3")
+    page.get_by_role("button", name="Refine plan", exact=True).click()
+    lost = page.get_by_text(re.compile("^Refinement of "))
+    expect(lost).to_contain_text("may still be made", timeout=WAIT_MS)
+    page.get_by_role("link", name="Back to all plans", exact=True).click()
+    # The list holds the earlier refinement, and the page reads it twice more by itself.
+    listed = page.get_by_role("link", name=f"2 devices from {template['name']}", exact=True)
+    expect(listed).to_have_count(1, timeout=WAIT_MS)
+    for _ in range(2):
+        with page.expect_response("**/api/ai/admin/plans?*", timeout=WAIT_MS):
+            pass
+    expect(lost).to_contain_text("This page keeps reading the list")
+    expect(page.get_by_role("link", name=re.compile("^Open the plan of"))).to_have_count(0)
+
+    made = f"/ai/admin/plans/{draft.split('?plan=')[1]}/refine"
+    pw_api(page, "POST", made, json=sent[0])
+    expect(lost).to_contain_text(MADE_MEANWHILE, timeout=WAIT_MS)
+    page.get_by_role("link", name=re.compile("^Open the plan of 2 devices")).click()
+    expect(_row(page, third)).to_contain_text("192.0.2.3", timeout=WAIT_MS)
+    assert page.url not in (draft, earlier)
+    assert len(sent) == 1, "the page refines nothing again by itself"
 
 
 def test_a_confirm_whose_answer_is_cut_shows_what_was_recorded(pw_page, lab):
@@ -323,6 +368,7 @@ def test_a_confirm_and_the_reads_after_it_are_lost_and_its_end_is_shown_all_the_
     page.unroute("**/api/ai/admin/plans/*", cut_read)
     expect(page.get_by_text("1 created.", exact=True)).to_be_visible(timeout=2 * WAIT_MS)
     expect(page.get_by_text(re.compile("tries again by itself"))).to_have_count(0)
+    expect(page.get_by_role("heading", name=re.compile("^Plan of 1 device"))).to_be_focused()
     assert [d["name"] for d in _devices_of(page, template)] == [first]
 
 

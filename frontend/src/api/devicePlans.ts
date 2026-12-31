@@ -33,8 +33,8 @@ const planPath = (id: string) => `/ai/admin/plans/${encodeURIComponent(id)}`;
 const PLAN_READ_LIMIT_MS = 60_000;
 
 /** An answer of another shape is a read that failed: what was read before stays on screen. */
-async function fetchDevicePlans(skip: number, limit: number): Promise<DevicePlanPage> {
-  const resp = await withClientTimeout(PLAN_READ_LIMIT_MS, (signal) =>
+async function fetchDevicePlans(skip: number, limit: number, limitMs = PLAN_READ_LIMIT_MS): Promise<DevicePlanPage> {
+  const resp = await withClientTimeout(limitMs, (signal) =>
     apiClient.get<DevicePlanPage>("/ai/admin/plans", { params: { skip, limit }, signal }),
   );
   return usableAnswer(resp.data, (answer) => isDevicePlanPage(answer as DevicePlanPage));
@@ -73,6 +73,22 @@ export function useNewestPlans(waitingSince: number | null) {
     enabled: waitingSince !== null,
     refetchInterval: pollUntilKnown<DevicePlanPage>(() => waitingSince),
   });
+}
+
+/** How long the read below may hold up the request it comes before. */
+const PLANS_BEFORE_LIMIT_MS = 10_000;
+
+/**
+ * The newest plans as the service has them now, for a request about to be sent, or null when
+ * they could not be read. Not through the query cache, which may hand out an answer or a
+ * read of before.
+ */
+export async function readPlansBeforeARequest(): Promise<DevicePlanPage | null> {
+  try {
+    return await fetchDevicePlans(0, PLANS_PAGE_SIZE, PLANS_BEFORE_LIMIT_MS);
+  } catch {
+    return null;
+  }
 }
 
 const isPlanGone = (err: unknown) =>

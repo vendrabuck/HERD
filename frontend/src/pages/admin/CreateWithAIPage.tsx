@@ -94,7 +94,7 @@ function DevicePlans({ status }: { status: AIStatusResponse }) {
         draft={draft}
         onChange={setDraft}
         onDraft={() => void drafting.ask(() => request.request(draft))}
-        isPending={request.isPending}
+        isPending={drafting.isPending}
         refusal={drafting.refusal}
         aiOffReason={aiOffReason}
       />

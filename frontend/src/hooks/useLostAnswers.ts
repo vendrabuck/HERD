@@ -1,8 +1,7 @@
-import { useCallback, useMemo, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { DEVICE_PLANS_KEY, useNewestPlans } from "@/api/devicePlans";
-import { withFoundPlans, type LostPlan, type NewPlanKind } from "@/lib/devicePlans";
-import type { DevicePlan, DevicePlanPage } from "@/types/devicePlan.types";
+import { useCallback, useMemo, useRef, useState } from "react";
+import { readPlansBeforeARequest, useNewestPlans } from "@/api/devicePlans";
+import { usePlansRead } from "@/hooks/usePlansRead";
+import { EMPTY_LEDGER, listReadBackTo, lostPlans, withFoundPlans, withRead, type NewPlanKind, type PlanRequest } from "@/lib/lostPlans";
 
 /**
  * The requests of this page whose answer was lost, a draft, a refinement, a plan of the rest,
@@ -12,39 +11,73 @@ import type { DevicePlan, DevicePlanPage } from "@/types/devicePlan.types";
  * list is on screen (`planId` null), and the open plan, by `useDevicePlan`, while that is.
  */
 export function useLostAnswers(planId: string | null) {
-  const queryClient = useQueryClient();
-  const [plans, setPlans] = useState<readonly LostPlan[]>([]);
+  const plansRead = usePlansRead();
+  const [ledger, setLedger] = useState(EMPTY_LEDGER);
   const [confirms, setConfirms] = useState<ReadonlyMap<string, number>>(new Map());
+  const sent = useRef(0);
 
-  const waiting = plans.filter((each) => each.found === null);
-  const reading = useNewestPlans(planId === null && waiting.length > 0 ? Math.max(...waiting.map((each) => each.at)) : null);
+  const waitingSince = ledger.requests.flatMap((each) => (each.lostAt === null || each.found !== null ? [] : [each.lostAt]));
+  const reading = useNewestPlans(planId === null && waitingSince.length > 0 ? Math.max(...waitingSince) : null);
 
+  // What the list held is of use only while a request is followed.
+  const isRead = reading.data !== undefined && ledger.requests.length > 0;
+  let after = withFoundPlans(isRead ? withRead(ledger, reading.data.items) : ledger);
   // Opened by now, a found plan needs no pointing at.
-  const unopened = planId !== null && plans.some((each) => each.found?.id === planId) ? plans.filter((each) => each.found?.id !== planId) : plans;
-  const after = reading.data === undefined ? unopened : withFoundPlans(unopened, reading.data.items);
-  if (after !== plans) setPlans(after);
+  if (planId !== null && after.requests.some((each) => each.found?.id === planId)) {
+    after = { ...after, requests: after.requests.filter((each) => each.found?.id !== planId) };
+  }
+  if (after !== ledger) setLedger(after);
 
-  /** Every plan this page has read or was answered, before a request is sent. */
-  const knownPlans = useCallback((): ReadonlySet<string> => {
-    const read = queryClient.getQueriesData<DevicePlan | DevicePlanPage>({ queryKey: DEVICE_PLANS_KEY });
-    return new Set(read.flatMap(([, data]) => (data === undefined ? [] : "items" in data ? data.items.map((item) => item.id) : [data.id])));
-  }, [queryClient]);
-
+  /**
+   * To be awaited just before a request for a new plan is sent: reads the list, so that a
+   * plan made before the request is never taken for its own. A read that fails holds nothing up.
+   */
+  const planAsked = useCallback(
+    async (kind: NewPlanKind, from: string | null): Promise<number> => {
+      const list = await readPlansBeforeARequest();
+      const items = list?.items ?? [];
+      const request: PlanRequest = {
+        id: (sent.current += 1),
+        kind,
+        from,
+        known: new Set([...plansRead(), ...items.map((item) => item.id)]),
+        readBackTo: list === null ? null : listReadBackTo(list),
+        lostAt: null,
+        found: null,
+      };
+      setLedger((before) => {
+        const { read, requests } = withRead(before, items);
+        return { read, requests: [...requests, request] };
+      });
+      return request.id;
+    },
+    [plansRead],
+  );
   const planLost = useCallback(
-    (kind: NewPlanKind, from: string | null, known: ReadonlySet<string>) =>
-      setPlans((before) => [...before, { kind, from, at: Date.now(), known, found: null }]),
+    (id: number) =>
+      setLedger((before) => ({
+        ...before,
+        requests: before.requests.map((each) => (each.id === id ? { ...each, lostAt: Date.now() } : each)),
+      })),
     [],
   );
-  /** A request that was answered made this plan, so it is no lost one's. */
-  const planAnswered = useCallback(
-    (id: string) => setPlans((before) => before.map((each) => ({ ...each, known: new Set([...each.known, id]) }))),
+  /** The request was answered: with the plan `madeId`, which is no other request's, or with a refusal, and made none. */
+  const planEnded = useCallback(
+    (id: number, madeId: string | null) =>
+      setLedger((before) => ({
+        ...before,
+        requests: before.requests
+          .filter((each) => each.id !== id)
+          .map((each) => (madeId === null ? each : { ...each, known: new Set([...each.known, madeId]) })),
+      })),
     [],
   );
   const confirmLost = useCallback((id: string) => setConfirms((before) => new Map(before).set(id, Date.now())), []);
 
+  const plans = useMemo(() => lostPlans(ledger), [ledger]);
   return useMemo(
-    () => ({ plans, confirms, reading, knownPlans, planLost, planAnswered, confirmLost }),
-    [plans, confirms, reading, knownPlans, planLost, planAnswered, confirmLost],
+    () => ({ plans, confirms, reading, planAsked, planLost, planEnded, confirmLost }),
+    [plans, confirms, reading, planAsked, planLost, planEnded, confirmLost],
   );
 }
 
