@@ -541,6 +541,12 @@ one per area; all ten areas are written.
   existing device, and a typed password reaches neither the model nor the stored plan.
   Off by default behind `AI_ADMIN_ASSISTANT_ENABLED`. See
   [docs/design/0020-an-assistant-for-administrators.md](docs/design/0020-an-assistant-for-administrators.md).
+- **Devices from a table, through the API** (Shipped): `POST /api/ai/admin/plans/table`
+  makes the same kind of plan for up to 500 devices of an existing template from a CSV file
+  or a pasted table. The AI, or the request's own `mapping` without any AI, says which column
+  is which field, and HERD copies every value from the table itself. No page takes a table
+  yet (issue #2608). Off by default behind `AI_ADMIN_ASSISTANT_ENABLED`. See section 8.17 of
+  [the AI features specification](docs/specs/ai-features.md).
 - **Pluggable LLM provider** (Shipped): decouple the AI features from a single
   proprietary provider. Set `AI_PROVIDER=openai_compat` and `AI_BASE_URL` to
   point HERD at any OpenAI-compatible chat-completions endpoint (vLLM, Ollama,

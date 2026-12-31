@@ -260,8 +260,9 @@ question such as "which templates have no device?". The chat is slice 4.
 Not taken:
 
 - **Start with the chat.** It first needs the loop, the dispatcher, and the conversation table
-  changed (D4), and it adds turns to a known weakness: by issue #2557 a turn holds a database
-  connection while the model answers, and about fifteen at once use up the pool.
+  changed (D4), and it adds turns to what was then a known weakness: by issue #2557 a turn held
+  a database connection while the model answered, and about fifteen at once used up the pool
+  (fixed since, AI-POOL-1).
 
 ### D8. Who sends the confirmed write
 
@@ -355,10 +356,10 @@ Revisit when the audit log is built: the record of ADM-5 should move there.
 | Before | Change | Why |
 |---|---|---|
 | Slice 1 | Inventory's device import gains a create-only mode, in the dry run too, off by default (built as slice 0, INV-BULK-31) | ADM-2: otherwise a planned create can overwrite a device |
-| Slice 1 | A rule for the new routes: end the database transaction before the model is called, with `end_read_transaction` of `services/common/herd_common/read_transaction.py` (built with slice 1, AI-PLAN-10) | Issue #2557 describes the harm for assistant turns. With a quota set, `suggest_identity` also keeps its transaction open across the call, so it is not a pattern to copy. |
+| Slice 1 | A rule for the new routes: end the database transaction before the model is called, with `end_read_transaction` of `services/common/herd_common/read_transaction.py` (built with slice 1, AI-PLAN-10) | Issue #2557 described the harm for assistant turns. It is fixed since, and `suggest_identity` too ends its transaction before the call (AI-POOL-1). |
 | Slice 3 | The template import gains the same mode, and inventory can rehearse templates and devices together (built, INV-BULK-31 and INV-BULK-32) | Devices on a new template could not be rehearsed |
 | Slice 4 | The loop takes its tools and prompt as inputs, the dispatcher takes a scope, and a conversation may have no reservation | D4 |
-| Slice 4 | Issues #2557, #2558, and #1951 | A chat adds turns to the pool; a person who leaves loses the conversation and with it the way to the plan; a second tool set makes the changed-tools case more common |
+| Slice 4 | Issues #2557 (fixed since, AI-POOL-1), #2558, and #1951 | A chat adds turns to the pool; a person who leaves loses the conversation and with it the way to the plan; a second tool set makes the changed-tools case more common |
 | Slice 6 | A rule for a cable write whose answer was lost | Sending it again would store each cable twice |
 | Any change to an existing row | Device and template updates name the version they were read from, and the rehearsal shows old and new values | Otherwise an older view can overwrite a newer one |
 

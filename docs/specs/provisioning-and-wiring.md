@@ -4495,6 +4495,7 @@ driver call or request is added, and no answer changes.
   When the pass is cut off after the switch took the port out and before the removal is
   recorded, the row stays `ACTIVE`, and a save that puts the port back before the event is
   delivered again finds nothing to join (WIRE-L2-10).
+- Issue #2619: some connected pairs with no row stay as they are (WIRE-RETRY-33 names them).
 - Not yet filed, what #1413 leaves of an owed removal (WIRE-VLAN-4):
   - A removal that keeps failing keeps the row owing it until its attempts reach the
     retry cap; from then on the tick does not drive it (WIRE-RETRY-13), while a manual
