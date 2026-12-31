@@ -40,6 +40,8 @@ def test_the_set_is_closed_and_small():
         # What a password looks like is told by its white space alone.
         ("one word", ["leaf-01", "leaf-01.lab", "S3cret", "S3cret!", "pa$$/w\u00f6rd", "x" * 9999]),
         ("one word", ["001c73aabb01", "00:1c-73:aa:bb:01", "2026-12/31", "10.0.0", "1.2.3", "+4"]),
+        # Nothing beside it, or it is no such thing.
+        ("one word", ["10.0.0.1!", "00:1C:73:aa:bb:01!", "22!", "2026-12-31!", "a.b.cd!"]),
         ("one word", ["one", "1e3", "\u0661\u0662", "a..b.cd", "10.0.0.1:22"]),
         ("several words", ["Rack 1", "a\nb", "correct horse battery staple", *SHAPES[1:9:4]]),
     ],
