@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
 engine = create_async_engine(TEST_DATABASE_URL, echo=False)
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
+CREATOR = uuid.UUID("00000000-0000-0000-0000-0000000000aa")
 
 
 @pytest.fixture(autouse=True)
@@ -68,9 +69,10 @@ async def test_create_template_success():
             driver_id=driver.id,
             sections=[_make_section()],
         )
-        tmpl = await create_template(db, data)
+        tmpl = await create_template(db, data, created_by=CREATOR)
         assert tmpl.name == "T1"
         assert tmpl.template_type == "device"
+        assert (tmpl.created_by, tmpl.modified_by) == (CREATOR, None)
 
 
 @pytest.mark.asyncio
@@ -85,9 +87,9 @@ async def test_create_template_duplicate_name():
             driver_id=driver.id,
             sections=[_make_section()],
         )
-        await create_template(db, data)
+        await create_template(db, data, created_by=CREATOR)
         with pytest.raises(HTTPException) as exc:
-            await create_template(db, data)
+            await create_template(db, data, created_by=CREATOR)
         assert exc.value.status_code == 409
 
 
@@ -99,7 +101,7 @@ async def test_create_port_template():
             template_type="port",
             sections=[_make_section()],
         )
-        tmpl = await create_template(db, data)
+        tmpl = await create_template(db, data, created_by=CREATOR)
         assert tmpl.template_type == "port"
 
 
@@ -136,7 +138,7 @@ async def test_update_template_with_sections():
             driver_id=driver.id,
             sections=[_make_section()],
         )
-        tmpl = await create_template(db, data)
+        tmpl = await create_template(db, data, created_by=CREATOR)
         new_section = SectionDefinition(name="Updated", fields=[])
         update_data = TemplateUpdate(sections=[new_section])
         updated = await update_template(db, tmpl.id, update_data)
@@ -157,6 +159,7 @@ async def test_update_template_duplicate_name():
                 driver_id=driver.id,
                 sections=[_make_section()],
             ),
+            created_by=CREATOR,
         )
         tmpl2 = await create_template(
             db,
@@ -168,6 +171,7 @@ async def test_update_template_duplicate_name():
                 driver_id=driver.id,
                 sections=[_make_section()],
             ),
+            created_by=CREATOR,
         )
         with pytest.raises(HTTPException) as exc:
             await update_template(db, tmpl2.id, TemplateUpdate(name="Taken"))
@@ -196,7 +200,7 @@ async def test_delete_template_success():
             driver_id=driver.id,
             sections=[_make_section()],
         )
-        tmpl = await create_template(db, data)
+        tmpl = await create_template(db, data, created_by=CREATOR)
         result = await delete_template(db, tmpl.id)
         assert result is True
 
@@ -213,7 +217,7 @@ async def test_delete_template_with_device_refs():
             driver_id=driver.id,
             sections=[_make_section()],
         )
-        tmpl = await create_template(db, data)
+        tmpl = await create_template(db, data, created_by=CREATOR)
         device = Device(
             name="Dev1",
             template_id=tmpl.id,
@@ -249,7 +253,7 @@ async def test_delete_template_with_port_refs():
             template_type="port",
             sections=[_make_section()],
         )
-        port_tmpl = await create_template(db, port_data)
+        port_tmpl = await create_template(db, port_data, created_by=CREATOR)
 
         device = Device(
             name="Dev1",
@@ -278,7 +282,9 @@ async def test_delete_template_with_port_refs():
         # INV-TPL-19 counts this template's ports only: a port template no port uses
         # deletes while the other one's port remains.
         free = await create_template(
-            db, TemplateCreate(name="PortFree", template_type="port", sections=[_make_section()])
+            db,
+            TemplateCreate(name="PortFree", template_type="port", sections=[_make_section()]),
+            created_by=CREATOR,
         )
         assert await delete_template(db, free.id) is True
         assert await get_template(db, free.id) is None
@@ -303,6 +309,7 @@ async def test_list_templates_pagination():
                     driver_id=driver.id,
                     sections=[_make_section()],
                 ),
+                created_by=CREATOR,
             )
         templates, total = await list_templates(db, skip=1, limit=2)
         assert len(templates) == 2
@@ -323,6 +330,7 @@ async def test_list_templates_filter_type():
                 driver_id=driver.id,
                 sections=[_make_section()],
             ),
+            created_by=CREATOR,
         )
         await create_template(
             db,
@@ -331,6 +339,7 @@ async def test_list_templates_filter_type():
                 template_type="port",
                 sections=[_make_section()],
             ),
+            created_by=CREATOR,
         )
         devices, total = await list_templates(db, template_type="device")
         assert total == 1

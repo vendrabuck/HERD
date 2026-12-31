@@ -1232,6 +1232,7 @@
       "properties": {
         "connection_type": "anyOf",
         "created_at": "string",
+        "created_by": "anyOf",
         "description": "anyOf",
         "driver_filename": "anyOf",
         "driver_id": "anyOf",

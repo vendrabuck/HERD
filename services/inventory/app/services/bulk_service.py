@@ -964,7 +964,7 @@ async def import_templates(
     raw: bytes,
     fmt: str,
     dry_run: bool,
-    actor_id: uuid.UUID | None,
+    actor_id: uuid.UUID,
     create_only: bool = False,
 ) -> BulkImportReport:
     """Import a template file. With `create_only` a row whose name a stored template has is
@@ -1036,7 +1036,7 @@ async def _import_template_row(
     name: str,
     driver_ids_by_name: Mapping[str, uuid.UUID],
     hypervisor_ids_by_name: Mapping[str, uuid.UUID],
-    actor_id: uuid.UUID | None,
+    actor_id: uuid.UUID,
     create_only: bool,
 ) -> RowResult:
     """One template row's outcome. A row that fails in the schema, in the create or update
@@ -1079,7 +1079,7 @@ async def _import_template_row(
             sections=sections,
             poll_interval_seconds=poll,
         )
-        await create_template(db, create)
+        await create_template(db, create, created_by=actor_id)
         return RowResult(row=index, action="create", identity=name)
 
     update = _template_update(
@@ -1096,7 +1096,7 @@ async def _import_template_row(
 async def _import_template_rows(
     db: AsyncSession,
     rows: list[dict[str, Any]],
-    actor_id: uuid.UUID | None,
+    actor_id: uuid.UUID,
     create_only: bool,
 ) -> BulkImportReport:
     """Run every template row through the real create/update path on `db`
@@ -1171,7 +1171,7 @@ def _refused_names(report: BulkImportReport) -> set[str]:
 
 
 async def rehearse_import(
-    db: AsyncSession, raw: bytes, actor_id: uuid.UUID | None, actor_name: str | None
+    db: AsyncSession, raw: bytes, actor_id: uuid.UUID, actor_name: str | None
 ) -> BulkRehearsalReport:
     """What a create-only import of the document's templates, and then one of its devices,
     would report. Nothing is written, and there is no committing form of this function.
