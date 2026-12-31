@@ -9,6 +9,7 @@ compared with what it held before.
 
 import io
 import json
+import logging
 import random
 import threading
 from collections import Counter
@@ -210,6 +211,21 @@ async def test_a_row_refused_for_its_template_leaves_its_name_free(client):
     ]
 
 
+async def test_the_imports_give_the_name_to_the_row_the_rehearsal_refused(client):
+    """The other half of the one difference: the device import creates the refused row on
+    the stored template, so the row that reads `create` in the rehearsal finds its name
+    taken. The generated comparison does not show this: it sends the refused rows under a
+    template nobody has."""
+    templates = [_template("Stored"), _template("New")]
+    devices = [_device("dev", "Stored"), _device("dev", "New"), _device(" dev", "New")]
+    joint = await rehearsed(client, templates, devices)
+    assert [row["action"] for row in joint["devices"]["rows"]] == ["reject", "create", "reject"]
+    await imported(client, "templates", templates)
+    second = await imported(client, "devices", devices)
+    assert [row["action"] for row in second["rows"]] == ["create", "reject", "reject"]
+    assert second["rows"][1]["reason"] == "Device with name 'dev' already exists"
+
+
 @pytest.mark.parametrize("dry_run", ["true", "false"])
 async def test_the_device_import_still_takes_the_stored_template(client, dry_run):
     """Only the rehearsal knows of rejected templates. The same rows sent to the two
@@ -386,6 +402,48 @@ async def test_the_document_and_its_cells_are_read_off_the_loop(client, monkeypa
         resp = await client.post(PATH, files=_file(document))
     assert [resp.json()[part]["created"] for part in ("templates", "devices")] == [1, 1]
     assert len(threads) == 3 and here not in threads
+
+
+async def test_no_connection_is_held_while_the_document_is_read(client, monkeypatch):
+    """The read can wait for a bulk slot without a bound, so it comes before the first
+    use of the database."""
+    order = []
+    read, session = bulk_service.run_bulk_work, bulk_service.rehearsal_session
+
+    async def reading(*args):
+        order.append("read")
+        return await read(*args)
+
+    def rehearsing(db):
+        order.append("rehearsal")
+        assert not db.in_transaction()
+        return session(db)
+
+    monkeypatch.setattr(bulk_service, "run_bulk_work", reading)
+    monkeypatch.setattr(bulk_service, "rehearsal_session", rehearsing)
+    await rehearsed(client, [_template("New")], [_device("dev", "New")])
+    assert order == ["read", "rehearsal"]
+
+
+async def test_no_log_line_holds_a_value_of_the_document(client, caplog):
+    """Field data can hold credentials, in a row that creates and in one that does not."""
+    caplog.set_level(logging.DEBUG)
+    value = "s3cr3t-of-a-row"
+    joint = await rehearsed(
+        client,
+        [_template("New"), _template("Bad", vendor="V" * 256, description=value)],
+        [
+            _device("a", "New", field_data={"ip": value}),
+            _device("b", "New", field_data={"ip": value, "slots": value}),
+            _device("c", "New", field_data=f'{{"ip": "{value}'),
+            _device("d", "Bad", field_data={"ip": value}),
+        ],
+    )
+    actions = [row["action"] for part in joint.values() for row in part["rows"]]
+    assert actions == ["create", "reject", "create", "reject", "reject", "reject"]
+    assert value not in json.dumps(joint)
+    service = [record for record in caplog.records if record.name.startswith(("app", "herd"))]
+    assert not [record for record in service if value in f"{record.getMessage()} {vars(record)}"]
 
 
 # What it costs --------------------------------------------------------------------------
