@@ -176,13 +176,14 @@ def _check_failures(caplog) -> list:
     return [r for r in caplog.records if getattr(r, "action", "") == action]
 
 
-async def test_what_one_allocation_raises_keeps_no_other_from_its_release(stage, caplog):
+@pytest.mark.parametrize("error", [KeyError, RuntimeError])
+async def test_what_one_allocation_raises_keeps_no_other_from_its_release(stage, caplog, error):
     ids = [await stage.new_allocation(700 + n, age=n) for n in range(3)]
     real = nats_consumer._run_vlan_definition_op
 
     async def _broken(switch, op, vlan, *args, **kwargs):
         if vlan == 700:
-            raise KeyError("a password")
+            raise error("a password")
         return await real(switch, op, vlan, *args, **kwargs)
 
     with patch.object(nats_consumer, "_run_vlan_definition_op", _broken):
@@ -192,7 +193,7 @@ async def test_what_one_allocation_raises_keeps_no_other_from_its_release(stage,
     (line,) = [
         r for r in caplog.records if getattr(r, "action", "") == owes_nothing.CHECK_FAILED_ACTION
     ]
-    assert (line.error_class, line.vlan_assignment_id) == ("KeyError", str(ids[0]))
+    assert (line.error_class, line.vlan_assignment_id) == (error.__name__, str(ids[0]))
     assert "a password" not in caplog.text
 
 
