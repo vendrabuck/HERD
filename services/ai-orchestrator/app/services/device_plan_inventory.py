@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import uuid
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -29,8 +30,8 @@ from app.services.device_plan_results import FoundDevice, found_device, refusal_
 logger = logging.getLogger(__name__)
 
 READ_TIMEOUT_SECONDS = 15.0
-# The most one import request, dry run or not, may take from first byte to last: 50 rows
-# are written one by one, and a row may wait for another request that holds its name.
+# The most one import request, dry run or not, may take from first byte to last: its rows, at
+# most 500, are written one by one, and a row may wait for another request that holds its name.
 IMPORT_TIMEOUT_SECONDS = 120.0
 DEVICES_PAGE_SIZE = 500
 
@@ -106,23 +107,48 @@ async def send_import(
         return exc
 
 
+async def _devices_page(
+    client: httpx.AsyncClient, token: str, page: int, **asked: str
+) -> list[dict[str, Any]]:
+    """One page of inventory's list of devices, which is newest first. A page shorter than
+    DEVICES_PAGE_SIZE is the last."""
+    resp = await client.get(
+        _url("/devices"),
+        params={**asked, "skip": page * DEVICES_PAGE_SIZE, "limit": DEVICES_PAGE_SIZE},
+        headers=_headers(token),
+    )
+    resp.raise_for_status()
+    items = read_json_body(resp, expect=dict).get("items")
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    return items
+
+
+async def devices_since(
+    client: httpx.AsyncClient, token: str, template_id: uuid.UUID, since: datetime
+) -> dict[str, FoundDevice]:
+    """The template's devices created from `since` on, by name. A device that is not here may
+    still exist. Raises as `find_device` does."""
+    found: dict[str, FoundDevice] = {}
+    for page in list_walk_pages():
+        items = await _devices_page(client, token, page, template_id=str(template_id))
+        for item in items:
+            device = found_device(item)
+            if device.created_at < since:
+                return found
+            if not isinstance(item.get("name"), str):
+                raise UpstreamBodyUnusable(WRONG_FIELD)
+            found[item["name"]] = device
+        if len(items) < DEVICES_PAGE_SIZE:
+            return found
+    raise UpstreamBodyUnusable(LIST_UNENDED)
+
+
 async def find_device(client: httpx.AsyncClient, token: str, name: str) -> FoundDevice | None:
     """The device of exactly this name, or None when the whole list of names that hold it
     has none. Raises httpx.HTTPError or UpstreamBodyUnusable when that cannot be said."""
     for page in list_walk_pages():
-        resp = await client.get(
-            _url("/devices"),
-            params={
-                "search": name,
-                "skip": page * DEVICES_PAGE_SIZE,
-                "limit": DEVICES_PAGE_SIZE,
-            },
-            headers=_headers(token),
-        )
-        resp.raise_for_status()
-        items = read_json_body(resp, expect=dict).get("items")
-        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
-            raise UpstreamBodyUnusable(WRONG_FIELD)
+        items = await _devices_page(client, token, page, search=name)
         for item in items:
             if item.get("name") == name:
                 return found_device(item)

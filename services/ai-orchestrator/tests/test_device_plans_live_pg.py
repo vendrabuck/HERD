@@ -1,7 +1,9 @@
-"""Postgres-live proofs of the device plans (ADR 0020, issue #2592): one plan is written
+"""Postgres-live proofs of the device plans (ADR 0020, issues #2592, #2608): one plan is written
 once however many confirm it at the same moment, a reader that settles a plan and the
 confirm that wrote it can end in either order, a stored plan reads back exactly as it was
-shown, and no pooled connection is held while the model or inventory is waited for.
+shown, and no pooled connection is held while the model or inventory is waited for. The
+same holds for a plan of 500 rows from a table, and migration 0008 leaves the plans stored
+before it as they were, with the counts the list reads.
 
 SQLite, which the unit suites run on, has no row lock and no pool to show these with. The
 routes run as they are, each request with a session of its own from a small pool, in a
@@ -14,27 +16,45 @@ HERD_TEST_PG_REQUIRED).
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import httpx
 import pytest
 import respx
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from app.config import settings
 from app.database import Base, get_db
 from app.main import app
 from app.models.device_plan import DevicePlan
 from app.services import device_plan_store as store
+from app.services import device_plan_table_flow
 from app.services.device_plan_results import (
     DATABASE_UNAVAILABLE_REASON,
     LOST_ANSWER_TEXT,
     NOT_LOOKED_UP_TEXT,
 )
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
-from sqlalchemy import select, text, update
+from sqlalchemy import event, select, text, update
+from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from tests._plan_world import ADMIN, OTHER_ADMIN, TYPED, device, headers, make_world, outcomes
+from tests._plan_world import (
+    ADMIN,
+    FROM_A_TEXT,
+    FROM_A_TEXT_FINGERPRINT,
+    OTHER_ADMIN,
+    TYPED,
+    device,
+    headers,
+    make_world,
+    outcomes,
+)
+from tests._tables import form, mapped
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -164,7 +184,7 @@ async def test_no_connection_is_held_while_the_model_or_inventory_is_waited_for(
     world.model.during = during
     world.inventory.on_rehearsal = seen("check")
     world.inventory.on_import = seen("write", httpx.ReadTimeout("slow"))
-    world.inventory.on_search = seen("search")
+    world.inventory.on_list = world.inventory.on_search = seen("search")
     # The third row is refused by the rehearsal, so there is a rest to plan again.
     world.model.answer["devices"].append(device("leaf-03"))
     plan = await world.plan()
@@ -266,10 +286,10 @@ async def test_a_reader_and_the_confirm_settle_one_plan_in_either_order(world, f
             await look_on.wait()
             return honest
 
-        world.inventory.on_search = held_search
+        world.inventory.on_list = held_search
         reading = asyncio.create_task(world.get(plan))
         await asyncio.wait_for(looked.wait(), 10)
-        world.inventory.on_search = None
+        world.inventory.on_list = None
         answer_now.set()
         written = (await confirming).json()
         look_on.set()
@@ -280,7 +300,7 @@ async def test_a_reader_and_the_confirm_settle_one_plan_in_either_order(world, f
 
 async def test_inventorys_reason_for_an_unknown_row_outlives_a_reader_that_knows_less(world):
     plan = await world.plan()
-    world.inventory.on_search = lambda *_: httpx.Response(500)
+    world.inventory.on_list = world.inventory.on_search = lambda *_: httpx.Response(500)
 
     def rejected(_sent, honest):
         world.inventory.devices.pop("leaf-02")
@@ -292,7 +312,7 @@ async def test_inventorys_reason_for_an_unknown_row_outlives_a_reader_that_knows
     async with world.factory() as db:
         lost = store.RowResult(store.RowOutcome.NOT_KNOWN, LOST_ANSWER_TEXT)
         await store.store_results(db, uuid.UUID(plan["id"]), {1: lost, 2: lost})
-    world.inventory.on_search = None
+    world.inventory.on_list = world.inventory.on_search = None
     read = (await world.get(plan)).json()
     assert outcomes(read) == [CREATED, ("refused", DATABASE_UNAVAILABLE_REASON)]
 
@@ -333,3 +353,210 @@ async def test_the_list_is_newest_first_and_pages(world):
     assert await ids() == newest
     assert await ids(skip=1, limit=1) == newest[1:2]
     assert await ids(OTHER_ADMIN) == [plans[1]["id"]]
+
+
+# --- Plans from a table ------------------------------------------------------------------
+
+
+async def _from_table(world, rows: int = 2, start: str = "t", **parts):
+    lines = "".join(f"{start}-{n:03},10.0.{n // 250}.{n % 250}\n" for n in range(rows))
+    parts = {"mapping": mapped(1, ip=2), **parts}
+    return await world.client.post("/admin/plans/table", **form(f"name,ip\n{lines}", **parts))
+
+
+async def test_two_confirms_of_one_table_at_the_same_moment_send_one_import(world):
+    async def slowly(_sent, honest):
+        await asyncio.sleep(0.001)
+        return honest
+
+    world.inventory.on_import = slowly
+    for number in range(ROUNDS):
+        made = await _from_table(world, 500 if number == 0 else 2, f"r{number}")
+        plan = made.json()
+        answers = await asyncio.gather(*(world.confirm(plan) for _ in range(2)))
+        assert [resp.status_code for resp in answers] == [200, 200]
+        assert len(world.inventory.writes) == number + 1
+        assert (await world.get(plan)).json()["outcomes"] == {"created": plan["devices"]}
+
+
+async def test_a_plan_of_500_rows_reads_back_exactly_as_it_was_shown(world):
+    plan = (await _from_table(world, 500)).json()
+    assert (await world.get(plan)).json() == plan
+    done = (await world.confirm(plan)).json()
+    assert done["outcomes"] == {"created": 500} and done["fingerprint"] == plan["fingerprint"]
+
+
+@pytest.mark.parametrize("asks_the_model", [True, False])
+async def test_no_connection_is_held_while_a_table_is_read_mapped_and_checked(
+    world, monkeypatch, asks_the_model
+):
+    monkeypatch.setattr(settings, "ai_daily_token_quota", 10**9)
+    world.model.answer = {**mapped(1, ip=2), "explanation": "x"}
+    held: dict[str, set[int]] = {}
+
+    def seen(what):
+        held.setdefault(what, set()).add(world.held())
+
+    async def before():
+        seen("template")
+
+    async def during():
+        seen("model")
+
+    async def on_a_thread(func, *args):
+        seen(func.__name__)
+        return func(*args)
+
+    def check(_sent, honest):
+        seen("check")
+        return honest
+
+    world.inventory.before_template = before
+    world.model.during = during
+    world.inventory.on_rehearsal = check
+    monkeypatch.setattr(device_plan_table_flow, "run_bulk_work", on_a_thread)
+    resp = await _from_table(world, **({"mapping": None} if asks_the_model else {}))
+    assert resp.status_code == 201
+    waits = {"read_table", "template", "table_rows", "check"} | (
+        {"model"} if asks_the_model else set()
+    )
+    assert held == {what: {0} for what in waits}
+
+
+async def test_the_rest_of_a_plan_is_made_again_beside_its_confirm(world):
+    """`again` waits for nobody: during the import it is refused, and after it the new plan
+    holds the row that was left, once."""
+    world.inventory.store("t-001", OTHER_ADMIN)
+    plan = (await _from_table(world)).json()
+    sent, answer_now = asyncio.Event(), asyncio.Event()
+
+    async def held_import(_sent, honest):
+        sent.set()
+        await answer_now.wait()
+        return honest
+
+    async def again():
+        return await world.client.post(f"/admin/plans/{plan['id']}/again", headers=headers())
+
+    world.inventory.on_import = held_import
+    confirming = asyncio.create_task(world.confirm(plan))
+    await asyncio.wait_for(sent.wait(), 10)
+    early = await again()
+    assert (early.status_code, early.json()["detail"]["code"]) == (409, "plan_not_finished")
+    answer_now.set()
+    assert (await confirming).json()["outcomes"] == {"created": 1, "not_tried": 1}
+    late = (await again()).json()
+    assert [row["name"] for row in late["rows"]] == ["t-001"]
+    assert late["source_table"] == plan["source_table"]
+    assert len(world.inventory.writes) == 1
+
+
+async def test_the_list_never_reads_the_rows_or_the_results(world):
+    plan = (await _from_table(world)).json()
+    await world.confirm(plan)
+    statements = []
+    async with world.factory() as db:
+        engine = db.get_bind()
+        event.listen(engine, "before_cursor_execute", lambda *args: statements.append(args[2]))
+        [stored], total = await store.page(db, ADMIN, skip=0, limit=100)
+        with pytest.raises(InvalidRequestError, match="raiseload"):
+            _ = stored.rows
+    assert total == 1 and store.outcomes_now(stored) == {"created": 2}
+    read = " ".join(statements)
+    for column in ("rows", "results", "fields", "source_table", "explanation", "masked_lines"):
+        assert f"device_plans.{column}" not in read, column
+
+
+# --- The migration -------------------------------------------------------------------------
+
+
+def _migration():
+    path = Path(__file__).resolve().parents[1] / "migrations/versions"
+    spec = importlib.util.spec_from_file_location(
+        "migration_0008", path / "0008_device_plans_from_a_table.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module._schema, module._table = None, "device_plans"
+    return module
+
+
+async def _run(world, step) -> None:
+    def on(connection):
+        with Operations.context(MigrationContext.configure(connection)):
+            step()
+
+    async with world.factory() as db:
+        await (await db.connection()).run_sync(on)
+        await db.commit()
+
+
+OUTCOMES = ("created", "refused", "not_known", "not_tried", "changed_existing")
+
+
+async def test_the_migration_keeps_every_stored_plan_and_counts_it(world):
+    """The downgrade gives the table as main had it; the plans are written into that with the
+    fingerprint main stored, and the upgrade runs on them."""
+    migration = _migration()
+    await _run(world, migration.downgrade)
+    now, ids = datetime.now(UTC), {}
+    kinds = {
+        "open": ("open", None, None),
+        "stopped": ("confirmed", now - timedelta(days=9), None),
+        "running": ("confirmed", now, None),
+        "empty": ("done", now, {}),
+        "done": (
+            "done",
+            now,
+            {
+                str(n): {"outcome": outcome, "reason": None, "rejected_with": None}
+                for n, outcome in enumerate([*OUTCOMES, "created"], start=1)
+            },
+        ),
+    }
+    insert = text(
+        "INSERT INTO device_plans (id, person_id, person_name, template_id, template_name, "
+        "template_updated_at, topology_type, fields, rows, explanation, masked_lines, "
+        "fingerprint, state, confirmed_by, confirmed_by_name, confirmed_at, results) VALUES "
+        "(:id, :person, 'ada', :template_id, :template_name, :template_updated_at, "
+        ":topology_type, CAST(:fields AS json), CAST(:rows AS json), '', "
+        "CAST(:masked_lines AS json), :fingerprint, :state, :person, 'ada', :at, "
+        "CAST(:results AS json))"
+    )
+    async with world.factory() as db:
+        for kind, (state, at, ended) in kinds.items():
+            ids[kind] = uuid.uuid4()
+            stored = {
+                key: json.dumps(value) if key in ("fields", "rows", "masked_lines") else value
+                for key, value in FROM_A_TEXT.items()
+                if key != "from_plan_id"
+            }
+            stored["template_id"] = uuid.UUID(stored["template_id"])
+            stored |= {"id": ids[kind], "person": ADMIN, "state": state, "at": at}
+            stored |= {"fingerprint": FROM_A_TEXT_FINGERPRINT}
+            stored |= {"results": None if ended is None else json.dumps(ended)}
+            await db.execute(insert, stored)
+        await db.commit()
+        before = await db.execute(text("SELECT id, rows::text, results::text FROM device_plans"))
+        before = {row.id: tuple(row) for row in before}
+    await _run(world, migration.upgrade)
+    async with world.factory() as db:
+        after = await db.execute(text("SELECT id, rows::text, results::text FROM device_plans"))
+        assert {row.id: tuple(row) for row in after} == before
+        stored = {plan.id: plan for plan in (await db.execute(select(DevicePlan))).scalars()}
+    for plan in stored.values():
+        assert (plan.device_count, plan.refused_count, plan.looked_up_to) == (3, 1, 0)
+        assert plan.source_table is None
+    counts = {kind: stored[key].outcome_counts for kind, key in ids.items()}
+    assert counts["done"] == dict.fromkeys(OUTCOMES, 1) | {"created": 2}
+    assert (counts["empty"], counts["open"], counts["running"]) == ({}, None, None)
+    resp = await world.client.get("/admin/plans", headers=headers())
+    listed = {item["id"]: item for item in resp.json()["items"]}
+    assert listed[str(ids["stopped"])]["outcomes"] == {"not_known": 2, "not_tried": 1}
+    assert listed[str(ids["done"])]["outcomes"] == counts["done"]
+    # The open plan is confirmed by the fingerprint it was stored with.
+    plan = {"id": str(ids["open"]), "fingerprint": FROM_A_TEXT_FINGERPRINT}
+    done = await world.confirm(plan)
+    assert done.status_code == 200, done.text
+    assert done.json()["outcomes"] == {"created": 2, "not_tried": 1}
+    assert "source_table" not in done.json()

@@ -1,5 +1,5 @@
 """The steps of drafting, refining, confirming, and reading a plan of devices, in their
-order (ADR 0020, issue #2592).
+order (ADR 0020, issue #2592). Drafting one from a table is in `device_plan_table_flow.py`.
 
 Each step that waits on the model or on inventory starts after `end_read_transaction`, so
 no pooled database connection is held while it waits. Nothing the model answers is acted
@@ -13,8 +13,9 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import asdict, dataclass, fields
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -58,6 +59,7 @@ from app.services.device_plan import (
 from app.services.device_plan_bodies import confirmed_items, rehearsal_items
 from app.services.device_plan_results import (
     NOT_REHEARSED_TEXT,
+    FoundDevice,
     Results,
     RowOutcome,
     changed_names,
@@ -68,6 +70,7 @@ from app.services.device_plan_results import (
     results_of_import,
     settled,
 )
+from app.services.llm_provider import Usage
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +99,8 @@ class Basis:
     fields: list[PlanField]
     topology_type: str
     from_plan_id: uuid.UUID | None = None
+    # How the table was read and mapped, for a plan from one.
+    source_table: dict[str, Any] | None = None
 
 
 # --- Drafting ------------------------------------------------------------------------
@@ -112,15 +117,20 @@ async def draft(
 ) -> DevicePlan:
     await usage_repo.enforce_quota(db, person.id)
     await end_read_transaction(db)
-    template = await inventory.read_template(person.token, template_id)
-    if template is None:
-        raise PlanRefused(404, "template_not_found", "This template does not exist any more.")
+    template = await template_to_draft_on(person, template_id)
     basis = Basis(template_id, template, usable_template_fields(template), topology_type)
     shown, cut = masked_text(text)
     message = user_message(template["name"], basis.fields, shown)
     devices, explanation = await _ask_for_rows(db, ai, person, basis.fields, message)
     rows = plan_rows(devices, basis.fields, KnownText(text))
-    return await _rehearse_and_store(db, person, basis, rows, explanation, cut)
+    return await rehearse_and_store(db, person, basis, rows, explanation, cut)
+
+
+async def template_to_draft_on(person: Person, template_id: uuid.UUID) -> dict[str, Any]:
+    template = await inventory.read_template(person.token, template_id)
+    if template is None:
+        raise PlanRefused(404, "template_not_found", "This template does not exist any more.")
+    return template
 
 
 async def refine(
@@ -128,6 +138,12 @@ async def refine(
 ) -> DevicePlan:
     """A new plan from a stored one and a remark. The stored one stays as it was."""
     plan = await _own_plan(db, plan_id, person)
+    if plan.source_table is not None:
+        raise PlanRefused(
+            409,
+            "made_from_a_table",
+            "This plan was made from a table. Change the mapping or the table and draft it again.",
+        )
     await usage_repo.enforce_quota(db, person.id)
     await end_read_transaction(db)
     basis, earlier = await _basis_of(person, plan), plan.rows
@@ -135,7 +151,7 @@ async def refine(
     message = user_message(basis.template["name"], basis.fields, shown, current_rows=earlier)
     devices, explanation = await _ask_for_rows(db, ai, person, basis.fields, message)
     rows = plan_rows(devices, basis.fields, KnownText(remark, earlier))
-    return await _rehearse_and_store(db, person, basis, rows, explanation, cut)
+    return await rehearse_and_store(db, person, basis, rows, explanation, cut)
 
 
 async def again(db: AsyncSession, person: Person, plan_id: uuid.UUID) -> DevicePlan:
@@ -150,25 +166,43 @@ async def again(db: AsyncSession, person: Person, plan_id: uuid.UUID) -> DeviceP
             "This plan is not confirmed, or its devices are still being written.",
         )
     left = [
-        DraftedDevice(name=row["name"], values=row["values"])
+        row
         for row in plan.rows
         if results[row["number"]].outcome in (RowOutcome.REFUSED, RowOutcome.NOT_TRIED)
     ]
     if not left:
         raise PlanRefused(409, "nothing_left", "No device of this plan was refused or not tried.")
+    # A line of a table with too many cells holds no value to plan again.
+    left = [row for row in left if not row.get("source", {}).get("long_line")]
+    if not left:
+        raise PlanRefused(
+            409,
+            "nothing_left",
+            "All that is left of this plan are lines with more cells than their table has "
+            "columns. Correct them and draft the table again.",
+        )
     await end_read_transaction(db)
     basis = await _basis_of(person, plan)
     known = {field.key for field in model_fields(basis.fields)}
-    if not all(set(device.values) <= known for device in left):
+    if not all(set(row["values"]) <= known for row in left):
         raise _template_changed(plan)
-    rows = plan_rows(left, basis.fields, KnownText("", plan.rows))
-    return await _rehearse_and_store(db, person, basis, rows, "", [])
+    devices = [DraftedDevice(name=row["name"], values=row["values"]) for row in left]
+    rows = plan_rows(devices, basis.fields, KnownText("", plan.rows))
+    for row, before in zip(rows, left, strict=True):
+        if "source" in before:
+            row["source"] = before["source"]
+    return await rehearse_and_store(db, person, basis, rows, "", [])
 
 
 async def _basis_of(person: Person, plan: DevicePlan) -> Basis:
     template = await _template_of(person, plan)
     return Basis(
-        plan.template_id, template, usable_template_fields(template), plan.topology_type, plan.id
+        plan.template_id,
+        template,
+        usable_template_fields(template),
+        plan.topology_type,
+        plan.id,
+        plan.source_table,
     )
 
 
@@ -179,36 +213,51 @@ async def _ask_for_rows(
     template_fields: list[PlanField],
     message: str,
 ) -> tuple[list[DraftedDevice], str]:
-    """One structured call and its rows. The tokens are booked as soon as the model has
-    answered, before anything that can still refuse the plan. Provider text goes nowhere:
-    it can quote the person's."""
-    try:
-        answer, usage = await ai.draft_devices(
-            message=message, tool=build_draft_tool(template_fields)
-        )
-    except AIError as exc:
-        logger.error("ai_devices_draft_failed", extra={"error_class": type(exc).__name__})
-        await usage_repo.record_failed_usage(db, person.id, usage_repo.usage_of(exc))
-        raise _model_failure(exc) from exc
-    await usage_repo.record_usage(
-        db, person.id, usage, fallback_text=message + json.dumps(answer, default=str)
+    """One structured call and its rows."""
+    answer = await answer_of_the_model(
+        db,
+        person,
+        ai.draft_devices(message=message, tool=build_draft_tool(template_fields)),
+        message,
+        cut="The assistant's answer was too long and was cut off, so no plan was made. "
+        f"Draft a shorter list: {MAX_DEVICES} devices with many fields may not fit in one "
+        "answer.",
+        not_whole=answer_unreadable(),
     )
     return read_answer(answer, template_fields)
 
 
-def _model_failure(exc: AIError) -> Exception:
+async def answer_of_the_model(
+    db: AsyncSession,
+    person: Person,
+    asking: Awaitable[tuple[Any, Usage]],
+    message: str,
+    *,
+    cut: str,
+    not_whole: PlanRefused,
+) -> Any:
+    """What the model answered `asking`, still to be judged. The tokens are booked as soon as
+    it has answered, before anything that can still refuse the plan. Provider text goes
+    nowhere: it can quote the person's."""
+    try:
+        answer, usage = await asking
+    except AIError as exc:
+        logger.error("ai_devices_draft_failed", extra={"error_class": type(exc).__name__})
+        await usage_repo.record_failed_usage(db, person.id, usage_repo.usage_of(exc))
+        raise _model_failure(exc, cut, not_whole) from exc
+    await usage_repo.record_usage(
+        db, person.id, usage, fallback_text=message + json.dumps(answer, default=str)
+    )
+    return answer
+
+
+def _model_failure(exc: AIError, cut: str, not_whole: PlanRefused) -> Exception:
     if isinstance(exc, AIProviderUnavailableError):
         return HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, AI_PROVIDER_UNREACHABLE_DETAIL)
     if isinstance(exc, AIReplyCutError):
-        return PlanRefused(
-            502,
-            "answer_cut",
-            "The assistant's answer was too long and was cut off, so no plan was made. "
-            f"Draft a shorter list: {MAX_DEVICES} devices with many fields may not fit in one "
-            "answer.",
-        )
+        return PlanRefused(502, "answer_cut", cut)
     if isinstance(exc, AIReplyNotWholeError):
-        return answer_unreadable()
+        return not_whole
     return PlanRefused(
         502, "assistant_failed", "The assistant did not answer, so no plan was made. Try again."
     )
@@ -217,7 +266,7 @@ def _model_failure(exc: AIError) -> Exception:
 # --- The rehearsal ----------------------------------------------------------------------
 
 
-async def _rehearse_and_store(
+async def rehearse_and_store(
     db: AsyncSession,
     person: Person,
     basis: Basis,
@@ -226,7 +275,10 @@ async def _rehearse_and_store(
     masked_lines: list[int],
 ) -> DevicePlan:
     await end_read_transaction(db)
-    reasons = await _rehearse(person, rows, basis.template["name"], basis.topology_type)
+    reasons = await _rehearse(
+        person, accepted_rows(rows), basis.template["name"], basis.topology_type
+    )
+    rows = with_refusals(rows, reasons)
     plan = DevicePlan(
         person_id=person.id,
         person_name=person.name,
@@ -236,9 +288,12 @@ async def _rehearse_and_store(
         template_updated_at=basis.template["updated_at"],
         topology_type=basis.topology_type,
         fields=[asdict(field) for field in basis.fields],
-        rows=with_refusals(rows, reasons),
+        rows=rows,
         explanation=explanation,
         masked_lines=masked_lines,
+        source_table=basis.source_table,
+        device_count=len(rows),
+        refused_count=len(rows) - len(accepted_rows(rows)),
         state=OPEN,
     )
     plan.fingerprint = fingerprint(content_of(plan))
@@ -399,7 +454,7 @@ def _template_changed(plan: DevicePlan) -> PlanRefused:
         409,
         "template_changed",
         f"The template '{plan.template_name}' was changed since this plan was made. Nothing "
-        "was created. Refine the plan or draft it again.",
+        f"was created. {'Draft' if plan.source_table else 'Refine the plan or draft'} it again.",
     )
 
 
@@ -423,30 +478,61 @@ async def settle(db: AsyncSession, plan: DevicePlan, person: Person) -> Results 
     ):
         return results
     await end_read_transaction(db)
-    learned = await _look_up(plan, results, person)
-    if learned != results or plan.results is None:
-        plan = await store.store_results(db, plan.id, learned)
+    learned, looked_up_to = await _look_up(plan, results, person)
+    if learned != results or looked_up_to != plan.looked_up_to or plan.results is None:
+        plan = await store.store_results(db, plan.id, learned, looked_up_to=looked_up_to)
     return store.results_now(plan)
 
 
-async def _look_up(plan: DevicePlan, results: Results, person: Person) -> Results:
-    """The results with each row that is not known read again, one name after the other. The
-    first read that fails ends it: the rows after it stay as they are."""
+async def _look_up(plan: DevicePlan, results: Results, person: Person) -> tuple[Results, int]:
+    """The results with the rows that are not known read again, and the number of the row it
+    stopped at, 0 when it reached the end.
+
+    First the template's devices created since the confirm, which finds all the plan made in
+    a request or two; then one name after the other, from the row after the one the last
+    opening stopped at, so every row is reached in the end. The first name that cannot be
+    read ends it: the rows after it stay as they are.
+    """
     learned = dict(results)
     confirmed_at = in_utc(plan.confirmed_at)
+    unknown = [r for r in plan.rows if results[r["number"]].outcome is RowOutcome.NOT_KNOWN]
+    begin = stopped_at = plan.looked_up_to
+    in_turn = [r for r in unknown if r["number"] > begin]
+    in_turn += [r for r in unknown if r["number"] <= begin]
+
+    def learn(row: dict[str, Any], found: FoundDevice | None) -> None:
+        number = row["number"]
+        learned[number] = settled(
+            row["name"], results[number], found, plan.confirmed_by, confirmed_at
+        )
+
     try:
         async with (
             asyncio.timeout(SETTLE_DEADLINE_SECONDS),
             httpx.AsyncClient(timeout=inventory.READ_TIMEOUT_SECONDS) as client,
         ):
-            for row in plan.rows:
-                before = learned[row["number"]]
-                if before.outcome is not RowOutcome.NOT_KNOWN:
+            listed = await _created_since(client, plan, person, confirmed_at)
+            for row in unknown:
+                if row["name"] in listed:
+                    learn(row, listed[row["name"]])
+            for row in in_turn:
+                if row["name"] in listed:
                     continue
-                found = await inventory.find_device(client, person.token, row["name"])
-                learned[row["number"]] = settled(
-                    row["name"], before, found, plan.confirmed_by, confirmed_at
-                )
+                stopped_at = row["number"]
+                learn(row, await inventory.find_device(client, person.token, row["name"]))
+            stopped_at = 0
     except (httpx.HTTPError, UpstreamBodyUnusable, TimeoutError) as exc:
         logger.warning("device_plan_not_settled", extra={"error_class": type(exc).__name__})
-    return learned
+    return learned, stopped_at
+
+
+async def _created_since(
+    client: httpx.AsyncClient, plan: DevicePlan, person: Person, confirmed_at: datetime
+) -> dict[str, FoundDevice]:
+    """The template's devices since the confirm, or none when they cannot be listed: each
+    name is then read by itself."""
+    try:
+        return await inventory.devices_since(client, person.token, plan.template_id, confirmed_at)
+    except (httpx.HTTPError, UpstreamBodyUnusable) as exc:
+        logger.warning("device_plan_devices_not_listed", extra={"error_class": type(exc).__name__})
+        return {}

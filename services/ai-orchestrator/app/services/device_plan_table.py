@@ -1,0 +1,229 @@
+"""An administrator's table, read by HERD alone (ADR 0020, issue #2608).
+
+`read_table` turns the bytes of a CSV file, or of pasted text, into columns known by their
+number and rows of cells, or raises PlanRefused. What it cannot know for certain it does not
+guess: a row with more cells than the header keeps none of them, since no cell is sure of
+its place, and nothing is left out without a count. Which columns the model hears of is in
+`device_plan_columns.py`, how a cell becomes a value in `device_plan_cells.py`. Nothing here
+logs or stores.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+from herd_common.csv_import import CsvRow, CsvRowUnreadable, CsvSpaceBeforeMark, read_csv_table
+
+from app.services.device_plan import PlanRefused, is_address
+
+TABLE_MAX_BYTES = 1024 * 1024
+MAX_TABLE_ROWS = 500
+MAX_TABLE_COLUMNS = 60
+
+SeparatorName = Literal["comma", "tab", "semicolon"]
+SEPARATORS: dict[SeparatorName, str] = {"comma": ",", "tab": "\t", "semicolon": ";"}
+
+
+@dataclass(frozen=True)
+class Column:
+    number: int
+    # "Column 4" where the table gives none.
+    header: str
+    # How many of its cells, the header among them, lost spaces at an end.
+    trimmed: int
+
+
+@dataclass(frozen=True)
+class TableRow:
+    """One line of the table. `cells` has one text for each column, without the spaces at its
+    ends; it is empty for a line with more cells than there are columns (`is_long`)."""
+
+    line: int
+    cells: list[str]
+    # How many cells the line has; for a long one, up to its last that is not empty.
+    count: int
+    is_short: bool
+    is_long: bool
+
+
+@dataclass(frozen=True)
+class Table:
+    separator: SeparatorName
+    # 0 when the table has no header.
+    header_line: int
+    header_looks_like_device: bool
+    # Lines with nothing in them, and lines with something above the header: neither is a row.
+    empty_lines: int
+    lines_above: int
+    columns: list[Column]
+    rows: list[TableRow]
+
+
+def read_table(raw: bytes, separator: SeparatorName | None, header_line: int | None) -> Table:
+    """The table in `raw`. An absent `separator` is found (`_find_separator`), an absent
+    `header_line` is the first line that is not empty, and 0 says that there is none."""
+    text = _text_of(raw)
+    first = header_line or 1
+    if separator is None:
+        separator = _find_separator(text, first)
+    lines = _read(text, separator)
+    filled = [line for line in lines if not _is_empty(line)]
+    body = [line for line in filled if line.line >= first]
+    if not body:
+        raise _no_rows()
+    header = None if header_line == 0 else body.pop(0)
+    if header and header_line and header.line != header_line:
+        raise PlanRefused(
+            422,
+            "no_header_line",
+            f"No row of the table begins on line {header_line}, so it cannot be the header. "
+            "No plan was made. Choose the line that holds the headers.",
+        )
+    if not body:
+        raise _no_rows()
+    width = _width(header, body)
+    if width > MAX_TABLE_COLUMNS:
+        raise PlanRefused(
+            422,
+            "too_many_columns",
+            f"The table has {width} columns, and HERD reads at most {MAX_TABLE_COLUMNS}. No plan "
+            "was made. Remove the ones that are not needed.",
+        )
+    if len(body) > MAX_TABLE_ROWS:
+        raise PlanRefused(
+            422,
+            "too_many_rows",
+            f"The table has {len(body)} devices, and one plan holds at most {MAX_TABLE_ROWS}. No "
+            "plan was made. Split the table.",
+        )
+    return Table(
+        separator=separator,
+        header_line=header.line if header else 0,
+        header_looks_like_device=any(is_address(cell.strip()) for cell in header.cells)
+        if header
+        else False,
+        empty_lines=len(lines) - len(filled),
+        lines_above=len(filled) - len(body) - (1 if header else 0),
+        columns=_columns(header, body, width),
+        rows=[_row(line, width) for line in body],
+    )
+
+
+def _text_of(raw: bytes) -> str:
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = None
+    # UTF-16 without its mark decodes, with a NUL beside each letter.
+    if text is None or "\x00" in text:
+        raise PlanRefused(
+            422,
+            "table_not_text",
+            "This is not UTF-8 text, so no plan was made. In a spreadsheet program, save the "
+            'table as "CSV UTF-8" and choose that file.',
+        )
+    return text
+
+
+def _find_separator(text: str, first: int) -> SeparatorName:
+    """The one separator that gives every row from line `first` on the same count of cells,
+    at least two. A text that holds none of them is a table of one column."""
+    occurring = [name for name, char in SEPARATORS.items() if char in text]
+    if not occurring:
+        return "comma"
+    fitting: list[SeparatorName] = []
+    unreadable: list[PlanRefused] = []
+    for name in occurring:
+        try:
+            lines = _read(text, name)
+        except PlanRefused as exc:
+            unreadable.append(exc)
+            continue
+        counts = {len(line.cells) for line in lines if line.line >= first and not _is_empty(line)}
+        if not counts:
+            # No row there, whatever splits it: the caller says so.
+            return name
+        if len(counts) == 1 and min(counts) >= 2:
+            fitting.append(name)
+    if len(fitting) == 1:
+        return fitting[0]
+    if len(unreadable) == len(occurring):
+        raise unreadable[0]
+    raise PlanRefused(
+        422,
+        "separator_unclear",
+        "HERD cannot tell which character separates the columns, so no plan was made. Choose "
+        "comma, tab, or semicolon.",
+    )
+
+
+def _read(text: str, separator: SeparatorName) -> list[CsvRow]:
+    try:
+        return read_csv_table(text, SEPARATORS[separator])
+    except CsvRowUnreadable as exc:
+        line, why = exc.line, "a quotation mark is not closed, or text follows one"
+        if isinstance(exc, CsvSpaceBeforeMark):
+            why = "a space stands before a quotation mark. Remove the space"
+    raise PlanRefused(
+        422,
+        "table_not_read",
+        f"The row that begins on line {line} could not be read: {why}. No plan was made.",
+    )
+
+
+def _no_rows() -> PlanRefused:
+    return PlanRefused(
+        422, "no_rows", "The table has no row under its header, so no plan was made."
+    )
+
+
+def _is_empty(line: CsvRow) -> bool:
+    return not any(cell.strip() for cell in line.cells)
+
+
+def _last(line: CsvRow) -> int:
+    """How many cells the line has up to its last that is not empty."""
+    return max((n for n, cell in enumerate(line.cells, start=1) if cell.strip()), default=0)
+
+
+def _width(header: CsvRow | None, body: Sequence[CsvRow]) -> int:
+    """How many columns the table has: the header's count of cells, or without a header the
+    count most lines have, the smaller of two as frequent. Columns at the end with no header
+    and no cell do not count."""
+    if header:
+        count = len(header.cells)
+    else:
+        times = Counter(len(line.cells) for line in body)
+        count = min(times, key=lambda cells: (-times[cells], cells))
+    lines = [header, *body] if header else body
+    return max((last for line in lines if (last := _last(line)) <= count), default=count)
+
+
+def _columns(header: CsvRow | None, body: Sequence[CsvRow], width: int) -> list[Column]:
+    counted = [line for line in body if _last(line) <= width]
+    if header:
+        counted.append(header)
+    columns = []
+    for index in range(width):
+        cells = [line.cells[index] for line in counted if index < len(line.cells)]
+        given = header.cells[index].strip() if header and index < len(header.cells) else ""
+        columns.append(
+            Column(
+                number=index + 1,
+                header=given or f"Column {index + 1}",
+                trimmed=sum(cell != cell.strip() for cell in cells),
+            )
+        )
+    return columns
+
+
+def _row(line: CsvRow, width: int) -> TableRow:
+    last = _last(line)
+    if last > width:
+        return TableRow(line.line, [], last, is_short=False, is_long=True)
+    count = len(line.cells)
+    cells = [cell.strip() for cell in line.cells[:width]] + [""] * (width - count)
+    return TableRow(line.line, cells, count, is_short=count < width, is_long=False)

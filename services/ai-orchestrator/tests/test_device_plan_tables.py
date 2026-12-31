@@ -1,0 +1,588 @@
+"""A table becomes a plan, piece by piece: reading it, the columns held back, the question
+the model gets, the judgment of a mapping, and the cells as values (ADR 0020, issue #2608)."""
+
+import dataclasses
+import json
+import random
+import re
+
+import pytest
+from app.services import device_plan as plans
+from app.services import device_plan_cells as cells
+from app.services import device_plan_columns as columns
+from app.services.device_plan import PlanRefused
+from app.services.device_plan_columns import ColumnMapping
+from app.services.device_plan_table import (
+    MAX_TABLE_COLUMNS,
+    MAX_TABLE_ROWS,
+    SEPARATORS,
+    read_table,
+)
+from herd_common import config_redaction
+
+from tests._tables import FIELDS, PLAIN_KEYS, random_cell, written
+
+TYPE_OF = {field.key: field.type for field in FIELDS}
+
+
+def _read(text, separator=None, header_line=None):
+    return read_table(text.encode() if isinstance(text, str) else text, separator, header_line)
+
+
+def _refused(*args) -> PlanRefused:
+    with pytest.raises(PlanRefused) as raised:
+        _read(*args)
+    assert raised.value.status_code == 422
+    return raised.value
+
+
+def _rows(table):
+    return [(row.line, row.cells) for row in table.rows]
+
+
+# --- Every value is the cell of its line and column ------------------------------------
+
+
+def _generated(chosen: random.Random):
+    """A table as bytes, and for each line that is a row the cells a person sees in it:
+    `(line, cells)`, more of them than there are columns in a long line."""
+    separator = chosen.choice(list(SEPARATORS))
+    width = chosen.randrange(2, 9)
+    kinds = ["name", *chosen.choices(["number", "boolean", "text"], k=width - 1)]
+    has_header = chosen.random() < 0.7
+    # Equal headers, empty ones, and ones with spaces at the ends.
+    header = [chosen.choice(["Name", "IP", "IP", "", " Site ", "Rack\nrow"]) for _ in kinds]
+    header[0] = "Name"
+    ending = chosen.choice(["\n", "\r\n", "\r"])
+    lines, body = [], []
+    if has_header:
+        lines.append(header)
+    for _ in range(chosen.randrange(1, 12)):
+        row = [random_cell(chosen, kind) for kind in kinds]
+        row[0] = f"leaf-{chosen.randrange(99)}{chosen.choice(['', ' ', '  x'])}"
+        cut = chosen.random()
+        if cut < 0.15:
+            row = row[: chosen.randrange(1, width)]
+        elif cut < 0.25:
+            row += ["more"]
+        elif cut < 0.35:
+            row += ["", " "]
+        lines.append(row)
+        body.append(row)
+        if chosen.random() < 0.2:
+            lines.append([""] * chosen.randrange(2))
+    text, at, begun = "", 1, []
+    for row in lines:
+        line = written(row, SEPARATORS[separator], chosen.random() < 0.3)
+        begun.append(at)
+        text += line + ending
+        at += len(re.findall(r"\r\n|\r|\n", line)) + 1
+    if chosen.random() < 0.3:
+        text = text.removesuffix(ending)
+    raw = (b"\xef\xbb\xbf" if chosen.random() < 0.3 else b"") + text.encode()
+    seen = [
+        (line, row)
+        for line, row in zip(begun, lines, strict=True)
+        if any(cell.strip() for cell in row) and not (has_header and row is header)
+    ]
+    return raw, separator, 0 if not has_header else None, seen, width
+
+
+def _same_width(seen, width):
+    """Without a header the count most lines have stands in its place."""
+    counts = [len(row) for _, row in seen]
+    return max(counts, key=lambda count: (counts.count(count), -count)) == width
+
+
+def test_every_value_of_a_generated_table_is_its_cell_or_is_kept_beside_it():
+    chosen = random.Random(2608)
+    judged = values = changed = 0
+    while judged < 1500:
+        raw, separator, header_line, seen, width = _generated(chosen)
+        if header_line == 0 and not _same_width(seen, width):
+            continue
+        table = read_table(raw, separator, header_line)
+        # Columns at the end with no header and no cell are not there.
+        assert len(table.columns) <= width
+        keys = chosen.sample(PLAIN_KEYS, k=min(len(PLAIN_KEYS), len(table.columns)))
+        mapping = ColumnMapping(1, {key: n for n, key in enumerate(keys, start=1)})
+        rows = cells.table_rows(table, mapping, FIELDS, {})
+        # No row is dropped, none is added, and each knows its line.
+        assert [row["source"]["line"] for row in rows] == [line for line, _ in seen]
+        for row, (_, row_cells) in zip(rows, seen, strict=True):
+            source = row["source"]
+            last = max(n for n, cell in enumerate(row_cells, start=1) if cell.strip())
+            assert source["long_line"] == (last > len(table.columns))
+            assert source["short_line"] == (len(row_cells) < len(table.columns))
+            if source["long_line"]:
+                assert (row["name"], row["values"], source["written"]) == ("", {}, {})
+                assert f"Line {source['line']} " in row["refused"]
+                continue
+            assert row["refused"] is None
+            cell_of = {
+                key: row_cells[n - 1].strip() if n <= len(row_cells) else ""
+                for key, n in mapping.column_of.items()
+            }
+            assert row["name"] == row_cells[0].strip()
+            assert set(row["values"]) == {key for key, cell in cell_of.items() if cell}
+            for key, value in row["values"].items():
+                if key in source["written"]:
+                    assert source["written"][key] == cell_of[key]
+                    assert TYPE_OF[key] in ("number", "boolean")
+                    assert value == _meant(cell_of[key], TYPE_OF[key])
+                    changed += 1
+                else:
+                    assert plans.text_form(value) == cell_of[key]
+                values += 1
+        judged += 1
+    assert values > 10000 and changed > 300
+
+
+def _meant(cell: str, kind: str):
+    """What a person reads in a cell that was changed, worked out another way."""
+    if kind == "boolean":
+        return {"yes": True, "y": True, "1": True, "true": True}.get(cell.casefold(), False)
+    return json.loads(re.sub(r"^(-?)0+(?=[0-9])", r"\1", cell))
+
+
+# --- Reading, case by case ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "name,ip\nleaf-é,1\n".encode("windows-1252"),
+        "name,ip\nleaf,1\n".encode("utf-16"),
+        "name,ip\nleaf,1\n".encode("utf-16-le"),
+        b"name,ip\nle\x00af,1\n",
+    ],
+)
+def test_a_file_that_is_not_utf_8_text_is_refused(raw):
+    refused = _refused(raw)
+    assert refused.code == "table_not_text"
+    assert "CSV UTF-8" in refused.message
+
+
+@pytest.mark.parametrize("name", SEPARATORS)
+def test_the_separator_that_fits_every_row_is_found(name):
+    char = SEPARATORS[name]
+    table = _read(f"name{char}ip\nleaf{char}1\n\n{char}\nspine{char}\n")
+    assert (table.separator, len(table.columns), len(table.rows)) == (name, 2, 2)
+    # A line of separators alone is an empty line.
+    assert table.empty_lines == 2
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a,b;c\n1,2;3\n",  # two fit
+        "a,b\n1,2,3\n",  # none does: a row is longer
+        "a,b,c\n1,2\n",  # and one shorter
+        'note\n"a, b"\n',  # one cell a row is no table of two columns
+    ],
+)
+def test_where_none_or_more_than_one_separator_fits_the_person_is_asked(text):
+    assert _refused(text).code == "separator_unclear"
+    assert _read(text, "comma").rows
+
+
+def test_a_table_without_any_separator_has_one_column():
+    table = _read("name\nleaf-01\nleaf-02")
+    assert _rows(table) == [(2, ["leaf-01"]), (3, ["leaf-02"])]
+
+
+def test_a_title_above_the_header_is_counted_and_does_not_hide_the_separator():
+    table = _read("Rack 4\n\nname;ip\nleaf;1\n", None, 3)
+    assert (table.separator, table.header_line, table.lines_above) == ("semicolon", 3, 1)
+    assert (table.empty_lines, _rows(table)) == (1, [(4, ["leaf", "1"])])
+
+
+@pytest.mark.parametrize("header_line", [2, 4, 99])
+def test_a_header_line_no_row_begins_on_is_refused(header_line):
+    text = 'name,ip\n\n"le\naf",1\nspine,2\n'
+    assert _refused(text, None, header_line).code in ("no_header_line", "no_rows")
+
+
+@pytest.mark.parametrize(
+    ("text", "line", "why"),
+    [
+        ('name,ip\nleaf,1\n"spine,2\nx,3\n', 3, "a quotation mark is not closed"),
+        ('name,ip\n"le\naf",1\n"spine"x,2\n', 4, "or text follows one"),
+        ('name, "ip"\nleaf, "1"\n', 1, "a space stands before a quotation mark"),
+        ('name,ip\nleaf, "1"\n', 2, "a space stands before a quotation mark"),
+    ],
+)
+def test_a_row_against_the_rules_of_quotation_marks_is_named_by_its_line(text, line, why):
+    for separator in (None, "comma"):
+        refused = _refused(text, separator)
+        assert refused.code == "table_not_read"
+        assert f"The row that begins on line {line} could not be read" in refused.message
+        assert why in refused.message
+
+
+@pytest.mark.parametrize("text", ["", "\n\n", "name,ip\n", "\ufeff", "name,ip\n,\n \n"])
+def test_a_table_with_no_row_is_refused(text):
+    assert _refused(text).code == "no_rows"
+
+
+def test_the_limits_are_counted_and_nothing_is_left_out():
+    row = "leaf,1\n"
+    assert len(_read("name,ip\n" + row * MAX_TABLE_ROWS).rows) == 500
+    refused = _refused("name,ip\n" + row * 612)
+    assert (refused.code, "612 devices" in refused.message) == ("too_many_rows", True)
+    wide = ",".join(["x"] * MAX_TABLE_COLUMNS)
+    assert len(_read(f"{wide}\n{wide}\n").columns) == 60
+    refused = _refused(f"{wide},x\n{wide},x\n")
+    assert (refused.code, "61 columns" in refused.message) == ("too_many_columns", True)
+
+
+def test_spaces_at_the_ends_are_removed_and_counted_for_each_column():
+    table = _read("name, ip\nleaf , 1\nspine, 2 \n\u00a0x,3\n")
+    assert _rows(table) == [(2, ["leaf", "1"]), (3, ["spine", "2"]), (4, ["x", "3"])]
+    assert [(c.header, c.trimmed) for c in table.columns] == [("name", 2), ("ip", 3)]
+
+
+def test_a_column_without_a_header_is_called_by_its_number():
+    table = _read("name,,ip,,\nleaf,x,1,,\n")
+    assert [column.header for column in table.columns] == ["name", "Column 2", "ip"]
+    bare = _read("leaf,1\nspine,2\n", None, 0)
+    assert [column.header for column in bare.columns] == ["Column 1", "Column 2"]
+    assert (bare.header_line, len(bare.rows)) == (0, 2)
+
+
+def test_a_cell_under_no_header_keeps_its_column():
+    table = _read("name,ip,,\nleaf,1,,x\n")
+    assert [column.header for column in table.columns] == ["name", "ip", "Column 3", "Column 4"]
+
+
+@pytest.mark.parametrize(
+    ("first", "looks"),
+    [("leaf,10.0.0.1", True), ("leaf, fe80::1", True), ("name,ip", False), ("n,10.0.0", False)],
+)
+def test_a_first_line_with_an_address_looks_like_a_device(first, looks):
+    assert _read(f"{first}\nspine,10.0.0.2\n").header_looks_like_device is looks
+
+
+def test_a_longer_row_loses_its_cells_and_a_shorter_one_is_marked():
+    table = _read("name,ip,note\na,1\nb,2,x,\nc,3,x,S3cret\nd,4,x, ,\n", "comma")
+    assert [(r.is_short, r.is_long, r.count) for r in table.rows] == [
+        (True, False, 2),
+        (False, False, 4),
+        (False, True, 4),
+        (False, False, 5),
+    ]
+    assert _rows(table)[0] == (2, ["a", "1", ""])
+    assert table.rows[2].cells == []
+
+
+def test_without_a_header_the_count_most_lines_have_is_the_width():
+    table = _read("a,1,x,y\nb,2\nc,3\nd,4\n", "comma", 0)
+    assert [row.is_long for row in table.rows] == [True, False, False, False]
+    rows = cells.table_rows(table, ColumnMapping(1, {"ip": 2}), FIELDS, {})
+    assert "has 4 cells and most lines have 2" in rows[0]["refused"]
+
+
+# --- The columns held back --------------------------------------------------------------
+
+
+# What the key rule of the shared masking knows, and what this feature adds to it.
+KNOWN_HEADERS = sorted(config_redaction._KEY_PARTS | columns.CREDENTIAL_HEADER_WORDS)
+
+
+@pytest.mark.parametrize("word", KNOWN_HEADERS)
+@pytest.mark.parametrize("shape", ["{}", "Login {}", "{}_1", "ssh-{}", "{} (old)", "\u200b{}"])
+def test_every_word_of_the_lists_holds_its_column_back_in_any_case_and_company(word, shape):
+    for header in (shape.format(word), shape.format(word.upper()), shape.format(word.title())):
+        assert columns.held_back_by_header(header, []) == "credential_name", header
+
+
+def test_the_words_this_feature_adds_are_the_ones_the_issue_names():
+    assert columns.CREDENTIAL_HEADER_WORDS == {
+        *("pw", "pwd", "pass", "cred", "creds", "credential", "pin", "passwort", "kennwort")
+    }
+
+
+@pytest.mark.parametrize("header", ["\uff30\uff37", "ApiKey", "SNMP community", "enable secret"])
+def test_other_spellings_of_a_credential_are_held_back(header):
+    assert columns.held_back_by_header(header, []) == "credential_name"
+
+
+@pytest.mark.parametrize("header", ["Name", "Passage", "Pinnacle", "Column 4", "IP", "Keyboard"])
+def test_an_honest_header_is_not_held_back(header):
+    assert columns.held_back_by_header(header, FIELDS) is None
+
+
+@pytest.mark.parametrize("header", ["enable", "ENABLE", "Enable Password", " password "])
+def test_the_key_and_the_label_of_a_password_field_hold_a_column_back(header):
+    assert columns.held_back_by_header(header, FIELDS) == "password_field"
+
+
+TABLE = _read(
+    "Name,Where,Asset key,Col,PW\n"
+    "short,S-short\n"
+    "leaf-01,10.0.0.1,K-1,password: S-cell,S-1\n"
+    "long,10.0.0.9,x,y,z,S-long\n"
+    + "".join(f"leaf-{n},10.0.0.{n},K-{n},{'x' * 100},S-{n}\n" for n in range(2, 9)),
+    "comma",
+)
+
+
+def test_the_model_gets_five_whole_rows_of_the_open_columns_masked_and_cut():
+    shown = columns.shown_columns(TABLE, FIELDS, {2})
+    assert [(c.number, c.held_back) for c in shown] == [
+        (1, None),
+        (2, "marked"),
+        (3, "credential_name"),
+        (4, None),
+        (5, "credential_name"),
+    ]
+    assert shown[0].sample == ["leaf-01", "leaf-2", "leaf-3", "leaf-4", "leaf-5"]
+    assert shown[3].sample[0] == "password: [redacted]"
+    assert [len(cell) for cell in shown[3].sample[1:]] == [80] * 4
+    assert all(column.sample == [] for column in shown if column.held_back)
+
+
+def _asked(marked=(), filled=()):
+    shown = columns.shown_columns(TABLE, FIELDS, marked)
+    offered = [column for column in shown if column.held_back is None]
+    open_fields = [field for field in FIELDS if field.key not in filled]
+    message = columns.mapping_message("Leaf Switch", open_fields, offered)
+    return message, columns.build_mapping_tool(offered, open_fields)
+
+
+def test_the_model_never_hears_of_a_column_held_back_or_of_a_password_field():
+    message, tool = _asked(marked={2}, filled={"note"})
+    whole = message + json.dumps(tool.input_schema)
+    for hidden in ("S-", "K-", "10.0.0.", "Asset", "PW", "Where", "Password", "enable", "note"):
+        assert hidden not in whole
+    shape = tool.input_schema["properties"]
+    assert shape["name_column"]["enum"] == [1, 4, None]
+    entry = shape["fields"]["items"]["properties"]
+    assert entry["column"]["enum"] == [1, 4]
+    assert entry["field"]["enum"] == ["ip", "port", "role", "managed"]
+    assert set(shape) == {"name_column", "fields", "explanation"}
+
+
+# --- The judgment of a mapping ----------------------------------------------------------
+
+SHOWN = columns.shown_columns(TABLE, FIELDS, {2})
+
+
+def _answer(**changes):
+    honest = {"name_column": 1, "fields": [{"column": 4, "field": "note"}], "explanation": "x"}
+    return {**honest, **changes}
+
+
+def _entry(column=4, field="note", **more):
+    return [{"column": column, "field": field, **more}]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,
+        [],
+        "text",
+        _answer(devices=["leaf-99"]),
+        _answer(values={"ip": "10.9.9.9"}),
+        {"name_column": 1},
+        _answer(fields=None),
+        _answer(fields={"note": 4}),
+        _answer(fields=["note"]),
+        _answer(fields=_entry(value="10.9.9.9")),
+        _answer(fields=[{"column": 4}]),
+        _answer(fields=_entry(column="4")),
+        _answer(fields=_entry(column=True)),
+        _answer(fields=_entry(column=4.0)),
+        _answer(fields=_entry(column=0)),
+        _answer(fields=_entry(column=6)),
+        _answer(fields=_entry(column=2)),  # the person marked it
+        _answer(fields=_entry(column=5)),  # its header held it back
+        _answer(fields=_entry(field=None)),
+        _answer(fields=_entry(field="rack")),
+        _answer(fields=_entry(field="Note")),
+        _answer(fields=_entry(field="password")),
+        _answer(fields=_entry(field="enable")),
+        _answer(fields=_entry(field="role")),  # given one value for every row
+        _answer(fields=_entry(1) + _entry(4)),
+        _answer(fields=_entry(4) + _entry(4)),
+        _answer(name_column="1"),
+        _answer(name_column=True),
+        _answer(name_column=2),
+        _answer(name_column=5),
+        _answer(name_column=9),
+        _answer(name_column=None, fields=_entry(field="password")),
+        _answer(explanation="a\x00b"),
+        _answer(explanation="a\ud800b"),
+    ],
+)
+def test_an_answer_that_is_not_one_whole_mapping_is_refused(answer):
+    with pytest.raises(PlanRefused) as raised:
+        columns.read_mapping(answer, SHOWN, FIELDS, {"role": "leaf"})
+    assert (raised.value.status_code, raised.value.code) == (502, "mapping_unreadable")
+
+
+def test_an_answer_may_use_a_column_twice_and_leave_others_out():
+    entries = _entry(1, "ip") + _entry(4, "note") + _entry(4, "role")
+    mapping, words = columns.read_mapping(
+        _answer(fields=entries, explanation=" y" * 9000), SHOWN, FIELDS, {}
+    )
+    assert mapping == ColumnMapping(1, {"ip": 1, "note": 4, "role": 4})
+    assert len(words) == plans.EXPLANATION_MAX_LENGTH
+    assert columns.read_mapping(_answer(fields=[]), SHOWN, FIELDS, {})[0].column_of == {}
+
+
+@pytest.mark.parametrize("answer", [_answer(name_column=None), {"fields": []}])
+def test_an_honest_none_for_the_name_asks_the_person(answer):
+    with pytest.raises(PlanRefused) as raised:
+        columns.read_mapping(answer, SHOWN, FIELDS, {})
+    assert raised.value.code == "no_name_column"
+
+
+def _choices(name_column, pairs):
+    fields = [{"column": column, "field": key} for column, key in pairs]
+    return columns.MappingAnswer(name_column=name_column, fields=fields)
+
+
+@pytest.mark.parametrize(
+    ("name_column", "pairs", "says"),
+    [
+        (9, [], "There is no column 9 in this table."),
+        (0, [], "There is no column 0"),
+        (2, [], "Column 2 is held back"),
+        (1, [(2, "ip")], "Column 2 is held back"),
+        (1, [(7, "ip")], "There is no column 7"),
+        (1, [(4, "rack")], "no field 'rack' for column 4"),
+        (1, [(4, "x" * 200)], "..."),
+        (1, [(5, "password")], "Column 5 cannot fill the field 'password'"),
+        (1, [(4, "role")], "one value for every row"),
+        (1, [(3, "ip"), (4, "ip")], "Columns 3 and 4 are both mapped to the field 'ip'"),
+    ],
+)
+def test_the_persons_mapping_is_refused_with_the_column_and_the_field(name_column, pairs, says):
+    with pytest.raises(PlanRefused) as raised:
+        columns.requested_mapping(
+            _choices(name_column, pairs), TABLE.columns, {2}, FIELDS, {"role": "leaf"}
+        )
+    assert (raised.value.status_code, raised.value.code) == (422, "mapping_not_usable")
+    assert says in raised.value.message and len(raised.value.message) < 250
+
+
+def test_the_person_may_use_a_column_its_header_held_back():
+    mapping = columns.requested_mapping(_choices(3, [(3, "note")]), TABLE.columns, {2}, FIELDS, {})
+    kept = cells.source_table(TABLE, SHOWN, mapping, {}, "person")
+    assert kept["columns"][2] == {
+        "number": 3,
+        "use": "used",
+        "header": "Asset key",
+        "is_name": True,
+        "fields": ["note"],
+        "trimmed": 0,
+    }
+    # Of a column held back the plan keeps its number alone.
+    assert kept["columns"][1] == {"number": 2, "use": "held_back"}
+    assert kept["columns"][4] == {"number": 5, "use": "held_back"}
+    assert kept["columns"][3]["use"] == "not_used"
+
+
+@pytest.mark.parametrize("key", ["password", "enable", "rack"])
+def test_one_value_for_every_row_goes_to_a_plain_field_alone(key):
+    with pytest.raises(PlanRefused) as raised:
+        columns.filled_values({key: "S3cret"}, FIELDS)
+    assert raised.value.code == "mapping_not_usable" and "S3cret" not in raised.value.message
+    assert columns.filled_values({"note": "x", key: ""}, FIELDS) == {"note": "x"}
+
+
+# --- Cells as values ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("cell", "kind", "value"),
+    [
+        ("22", "number", 22),
+        ("0022", "number", 22),
+        ("-5", "number", -5),
+        ("1.10", "number", 1.1),
+        ("9" * 300, "number", int("9" * 300)),
+        ("9" * 301, "number", "9" * 301),
+        *((text, "number", text) for text in ("1,500", "1e3", "9_0", "+4", ".5", "7.", "- 5")),
+        *((text, "number", text) for text in ("\u0665", "inf", "nan", "0x10", "22\n", "1.2.3")),
+        *((text, "boolean", True) for text in ("1", "true", "YES", "Y")),
+        *((text, "boolean", False) for text in ("0", "False", "no", "N")),
+        *((text, "boolean", text) for text in ("on", "ja", "t", "2")),
+        ("0022", "string", "0022"),
+        ("Leaf", "dropdown", "Leaf"),
+        ("yes", "string", "yes"),
+    ],
+)
+def test_a_cell_becomes_the_value_its_field_asks_for_or_stays_as_it_is(cell, kind, value):
+    read = cells.value_of(cell, kind)
+    assert (read, type(read)) == (value, type(value))
+
+
+def test_what_was_read_differently_is_kept_and_what_looks_like_a_credential_is_named():
+    table = _read(
+        "name;port;managed;note;ip\n"
+        "a;0022;YES;password X;auth server 10.0.0.1\n"
+        "b;22;true;1.10;10.0.0.2\n"
+    )
+    mapping = ColumnMapping(1, {"port": 2, "managed": 3, "note": 4, "ip": 5})
+    first, second = cells.table_rows(table, mapping, FIELDS, {"role": "leaf"})
+    assert first["values"] == {
+        "ip": "auth server 10.0.0.1",
+        "port": 22,
+        "role": "leaf",
+        "note": "password X",
+        "managed": True,
+    }
+    assert first["source"] == {
+        "line": 2,
+        "written": {"port": "0022", "managed": "YES"},
+        "looks_like_credential": ["ip", "note"],
+        "short_line": False,
+        "long_line": False,
+    }
+    assert second["source"]["written"] == {} == second["marks"]["values"]
+    assert second["source"]["looks_like_credential"] == []
+
+
+def test_characters_that_do_not_show_are_marked_and_no_cell_is_called_a_stranger():
+    table = _read("name,note\nle\u200baf,a\u2028b\nspine,x\n")
+    rows = cells.table_rows(table, ColumnMapping(1, {"note": 2}), FIELDS, {})
+    assert rows[0]["marks"]["name"] == ["hidden_characters"]
+    assert rows[0]["marks"]["values"] == {"note": ["hidden_characters"]}
+    assert rows[1]["marks"] == {
+        "name": [],
+        "values": {},
+        "from_template": ["port", "enable"],
+        "missing": ["ip"],
+    }
+
+
+# --- The fingerprint ------------------------------------------------------------------------
+
+
+def test_the_fingerprint_covers_where_a_plan_came_from():
+    table = _read("name,ip\na,1\n")
+    mapping = ColumnMapping(1, {"ip": 2})
+    shown = columns.shown_columns(table, FIELDS)
+    content = plans.PlanContent(
+        template_id="t",
+        template_name="n",
+        template_updated_at="u",
+        topology_type="CLOUD",
+        fields=[],
+        rows=cells.table_rows(table, mapping, FIELDS, {}),
+        masked_lines=[],
+        from_plan_id=None,
+        source_table=cells.source_table(table, shown, mapping, {}, "person"),
+    )
+    [row], kept = content.rows, content.source_table
+    others = [{**kept, key: "other"} for key in kept] + [None, {}]
+    changed = [dataclasses.replace(content, source_table=other) for other in others]
+    changed += [
+        dataclasses.replace(content, rows=[{**row, "source": {**row["source"], key: "other"}}])
+        for key in row["source"]
+    ]
+    prints = {plans.fingerprint(each) for each in (content, *changed)}
+    assert len(prints) == len(changed) + 1

@@ -1,19 +1,22 @@
-"""Requests and answers of the plans of devices (ADR 0020, issue #2592).
+"""Requests and answers of the plans of devices (ADR 0020, issues #2592 and #2608).
 
 No answer holds a password or a template's password default: a row names the fields that
-wait for one, and a password field says only that the template fills it.
+wait for one, and a password field says only that the template fills it. What only a plan
+from a table has (`source_table`, a row's `source`) is left out of the answer of any other.
 """
 
 import uuid
+from dataclasses import asdict
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from herd_common.column_text import refuse_nul_deep
-from pydantic import AfterValidator, BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field, StrictStr
 
 from app.models.device_plan import DevicePlan
-from app.services.device_plan import MAX_DEVICES
-from app.services.device_plan_results import Results, RowOutcome, in_utc
+from app.services.device_plan_columns import HeldBack, ShownColumn
+from app.services.device_plan_results import Results, RowOutcome, in_utc, outcome_counts
+from app.services.device_plan_table import MAX_TABLE_ROWS, SeparatorName, Table
 
 TEXT_MAX_LENGTH = 20000
 REMARK_MAX_LENGTH = 4000
@@ -54,10 +57,47 @@ class ConfirmPlanRequest(BaseModel):
         dict[Annotated[str, Field(max_length=3)], TypedPasswords], AfterValidator(refuse_nul_deep)
     ] = Field(
         default={},
-        max_length=MAX_DEVICES,
+        max_length=MAX_TABLE_ROWS,
         repr=False,
         description="Row number to the passwords of that row alone.",
     )
+
+
+FILL_MAX_LENGTH = 1024
+
+
+# The `fill` part: field key to the one value every row gets.
+FillRequest = Annotated[
+    dict[
+        Annotated[StrictStr, Field(max_length=FIELD_KEY_MAX_LENGTH)],
+        Annotated[StrictStr, Field(max_length=FILL_MAX_LENGTH)],
+    ],
+    AfterValidator(refuse_nul_deep),
+]
+
+
+class TableColumnResponse(BaseModel):
+    number: int
+    header: str = Field(description='"Column 4" where the table gives none.')
+    held_back: HeldBack | None = Field(description="Why the assistant would not get the column.")
+    sample: list[str] = Field(
+        description="Its cells as the assistant would get them; none for a column held back."
+    )
+    trimmed: int = Field(description="How many cells, the header among them, lost spaces.")
+
+
+class TableColumnsResponse(BaseModel):
+    separator: SeparatorName
+    header_line: int = Field(description="The line taken for the headers, 0 for none.")
+    header_looks_like_device: bool = Field(
+        description="A cell of that line is an address: the table may have no header."
+    )
+    rows: int
+    empty_lines: int
+    lines_above: int = Field(description="Lines above the header that are not read.")
+    short_lines: list[int] = Field(description="Lines with fewer cells than there are columns.")
+    long_lines: list[int] = Field(description="Lines with more, whose rows HERD will refuse.")
+    columns: list[TableColumnResponse]
 
 
 class PlanFieldResponse(BaseModel):
@@ -82,15 +122,60 @@ class RowMarks(BaseModel):
     missing: list[str]
 
 
+def _is_none(value: Any) -> bool:
+    return value is None
+
+
+class RowSource(BaseModel):
+    """Where a row of a table came from, and what a person should look at."""
+
+    line: int
+    written: dict[str, str] = Field(
+        description="Field key to the cell, where the value is not that cell letter for letter."
+    )
+    looks_like_credential: list[str] = Field(
+        description="Fields whose cell looks as if it holds a password; copied all the same."
+    )
+    short_line: bool
+    long_line: bool
+
+
+class SourceColumn(BaseModel):
+    number: int
+    use: Literal["used", "not_used", "held_back"]
+    header: str | None = Field(default=None, description="Null for a column held back.")
+    is_name: bool = False
+    fields: list[str] = []
+    trimmed: int = 0
+
+
+class SourceTable(BaseModel):
+    """How the table of a plan was read, and where each column went."""
+
+    separator: SeparatorName
+    header_line: int
+    empty_lines: int
+    lines_above: int
+    mapped_by: Literal["assistant", "person"]
+    filled: dict[str, str] = Field(description="Field key to the value every row was given.")
+    columns: list[SourceColumn]
+
+
 class PlanRowResponse(BaseModel):
     number: int
     name: str
     values: dict[str, Any]
     waits_for: list[str]
     marks: RowMarks
-    refused: str | None = Field(description="Inventory's reason in the rehearsal, or null.")
+    refused: str | None = Field(
+        description="Why the row is never sent: inventory's reason in the rehearsal, or HERD's "
+        "for a line of a table with too many cells. Null for a row a confirm sends."
+    )
     result: RowOutcome | None = None
     reason: str | None = None
+    source: RowSource | None = Field(
+        default=None, exclude_if=_is_none, description="Only in a plan made from a table."
+    )
 
 
 class PlanSummary(BaseModel):
@@ -124,6 +209,9 @@ class PlanResponse(PlanSummary):
     )
     masked_lines: list[int]
     problem: str | None
+    source_table: SourceTable | None = Field(
+        default=None, exclude_if=_is_none, description="Only in a plan made from a table."
+    )
 
 
 class PlanPage(BaseModel):
@@ -133,19 +221,20 @@ class PlanPage(BaseModel):
     limit: int
 
 
-def _summary(plan: DevicePlan, results: Results | None, reader: uuid.UUID) -> dict[str, Any]:
-    ended = [result.outcome for result in (results or {}).values()]
+def _summary(
+    plan: DevicePlan, outcomes: dict[str, int] | None, reader: uuid.UUID
+) -> dict[str, Any]:
     return {
         "id": plan.id,
         # A confirm that stopped reads as done, with its rows not known.
-        "state": plan.state if results is None else "done",
+        "state": plan.state if outcomes is None else "done",
         "mine": plan.person_id == reader,
         "person": plan.person_name,
         "template_name": plan.template_name,
         "topology_type": plan.topology_type,
-        "devices": len(plan.rows),
-        "refused": sum(row["refused"] is not None for row in plan.rows),
-        "outcomes": {outcome: ended.count(outcome) for outcome in RowOutcome if outcome in ended},
+        "devices": plan.device_count,
+        "refused": plan.refused_count,
+        "outcomes": outcomes or {},
         "created_at": in_utc(plan.created_at),
         "confirmed_by": plan.confirmed_by_name,
         "confirmed_at": plan.confirmed_at and in_utc(plan.confirmed_at),
@@ -154,8 +243,11 @@ def _summary(plan: DevicePlan, results: Results | None, reader: uuid.UUID) -> di
     }
 
 
-def plan_summary(plan: DevicePlan, results: Results | None, reader: uuid.UUID) -> PlanSummary:
-    return PlanSummary(**_summary(plan, results, reader))
+def plan_summary(
+    plan: DevicePlan, outcomes: dict[str, int] | None, reader: uuid.UUID
+) -> PlanSummary:
+    """A plan of the list, from its counts (`device_plan_store.outcomes_now`)."""
+    return PlanSummary(**_summary(plan, outcomes, reader))
 
 
 def plan_response(plan: DevicePlan, results: Results | None, reader: uuid.UUID) -> PlanResponse:
@@ -169,12 +261,28 @@ def plan_response(plan: DevicePlan, results: Results | None, reader: uuid.UUID) 
                 reason=ended.reason if ended else None,
             )
         )
+    ends = None if results is None else outcome_counts(r.outcome for r in results.values())
     return PlanResponse(
-        **_summary(plan, results, reader),
+        **_summary(plan, ends, reader),
         fingerprint=plan.fingerprint,
         fields=plan.fields,
         rows=rows,
         explanation=plan.explanation,
         masked_lines=plan.masked_lines,
         problem=plan.problem,
+        source_table=plan.source_table,
+    )
+
+
+def columns_response(table: Table, columns: list[ShownColumn]) -> TableColumnsResponse:
+    return TableColumnsResponse(
+        separator=table.separator,
+        header_line=table.header_line,
+        header_looks_like_device=table.header_looks_like_device,
+        rows=len(table.rows),
+        empty_lines=table.empty_lines,
+        lines_above=table.lines_above,
+        short_lines=[row.line for row in table.rows if row.is_short],
+        long_lines=[row.line for row in table.rows if row.is_long],
+        columns=[TableColumnResponse(**asdict(column)) for column in columns],
     )

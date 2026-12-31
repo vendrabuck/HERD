@@ -26,6 +26,7 @@ from herd_common.column_text import (
     FORWARDED_TEXT,
     JSONB_COLUMN,
     NOT_STORED,
+    OWN_RULE,
     THROUGH_A_DRIVER,
     classification_problems,
     column_coverage_problems,
@@ -39,6 +40,7 @@ SECRET_KEY = "3fcbb4bf16b0e162be24d2eb59065316c1e84194669ebf9270203280b18e18f7"
 
 _CANVAS = (CANVAS, "built into the topology canvas cabling stores (TOPO-SHAPE)")
 _TO_THE_MODEL = (NOT_STORED, "sent to the model only")
+_TABLE = (FILE, "read by `read_table`, which refuses a NUL; to inventory, devices.field_data")
 _TYPED = (FORWARDED_TEXT, "to inventory, devices.field_data")
 CLASSIFICATION = {
     "AssistantRequest.question": (
@@ -84,6 +86,13 @@ CLASSIFICATION = {
     "ConfirmPlanRequest.row_passwords{key}": (NOT_STORED, "names a row of the plan"),
     "ConfirmPlanRequest.row_passwords{value}{key}": _TYPED,
     "ConfirmPlanRequest.row_passwords{value}{value}": _TYPED,
+    "POST /admin/plans/table body file": _TABLE,
+    "POST /admin/plans/table/columns body file": _TABLE,
+    "POST /admin/plans/table body mapping": (OWN_RULE, "JSON: numbers, and keys the template has"),
+    "POST /admin/plans/table body fill": (
+        OWN_RULE,
+        "JSON, read by FillRequest, which refuses a NUL; to inventory, devices.field_data",
+    ),
     "SuggestIdentityRequest.name": _TO_THE_MODEL,
     "SuggestIdentityRequest.description": _TO_THE_MODEL,
     "SuggestIdentityRequest.sections[]{key}": _TO_THE_MODEL,

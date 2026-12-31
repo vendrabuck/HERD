@@ -722,7 +722,7 @@ WRONG_FIELDS = {
 async def test_a_report_with_a_field_of_the_wrong_shape_is_never_read_as_created(world, field):
     """Each wrong shape of each field, in a report of the rehearsal and of the write: no
     plan of the one, and rows not known, never a 500, after the other."""
-    world.inventory.on_search = lambda *_: httpx.ReadTimeout("slow")
+    world.inventory.on_list = world.inventory.on_search = lambda *_: httpx.ReadTimeout("slow")
     for value in WRONG_FIELDS[field]:
         wrong = _report(lambda body, value=value: body["rows"][0].update({field: value}))
         world.inventory.devices.clear()
@@ -736,7 +736,7 @@ async def test_a_report_with_a_field_of_the_wrong_shape_is_never_read_as_created
 
 @pytest.mark.parametrize("reason", [None, "", " \n"])
 async def test_a_row_refused_without_a_reason_is_never_shown_with_an_empty_one(world, reason):
-    world.inventory.on_search = lambda *_: httpx.ReadTimeout("slow")
+    world.inventory.on_list = world.inventory.on_search = lambda *_: httpx.ReadTimeout("slow")
     plan = await world.plan()
     world.inventory.on_import = _report(
         lambda body: body["rows"][0].update(action="reject", reason=reason)
@@ -780,7 +780,9 @@ async def test_a_name_taken_after_the_review_is_a_refused_row_and_that_device_st
 async def test_a_write_refused_whole_or_never_sent_was_not_tried(world, end, reason):
     plan = await world.plan()
     world.inventory.on_import = lambda *_: end
-    world.inventory.on_search = lambda *_: pytest.fail("nothing to look up")
+    world.inventory.on_list = world.inventory.on_search = lambda *_: pytest.fail(
+        "nothing to look up"
+    )
     done = (await world.confirm(plan)).json()
     assert done["state"] == "done"
     assert outcomes(done) == [("not_tried", reason)] * 2
@@ -877,16 +879,17 @@ async def test_a_name_that_cannot_be_read_leaves_the_row_not_known_until_it_can(
         return httpx.Response(200, json=body)
 
     world.inventory.on_import = rejected
-    world.inventory.on_search = lambda *_: unread
+    world.inventory.on_list = world.inventory.on_search = lambda *_: unread
     done = (await world.confirm(plan)).json()
     assert outcomes(done) == [("not_known", NOT_LOOKED_UP_TEXT), CREATED]
-    world.inventory.on_search = None
+    world.inventory.on_list = world.inventory.on_search = None
     settled = (await world.get(plan)).json()
     assert outcomes(settled) == [("refused", DATABASE_UNAVAILABLE_REASON), CREATED]
 
 
 async def test_the_name_is_looked_for_page_by_page_until_the_list_ends(world):
     plan = await world.plan()
+    world.inventory.on_list = lambda *_: httpx.Response(500)
 
     def lost(*_):
         # Newest first: 600 devices whose names hold the plan's came after it.
@@ -899,7 +902,7 @@ async def test_the_name_is_looked_for_page_by_page_until_the_list_ends(world):
     pages = [
         (request.url.params["skip"], request.url.params["limit"])
         for request in world.inventory.requests
-        if request.url.path == "/devices" and request.url.params["search"] == "leaf-01"
+        if request.url.path == "/devices" and request.url.params.get("search") == "leaf-01"
     ]
     assert pages == [("0", "500"), ("500", "500")]
 
@@ -924,10 +927,10 @@ async def test_a_problem_outlives_the_reader_that_settles_the_rest(world):
         return httpx.Response(200, json=body)
 
     world.inventory.on_import = answer
-    world.inventory.on_search = lambda *_: httpx.ReadTimeout("slow")
+    world.inventory.on_list = world.inventory.on_search = lambda *_: httpx.ReadTimeout("slow")
     done = (await world.confirm(plan)).json()
     assert done["outcomes"] == {"changed_existing": 1, "not_known": 1} and done["problem"]
-    world.inventory.on_search = None
+    world.inventory.on_list = world.inventory.on_search = None
     read = (await world.get(plan)).json()
     assert read["outcomes"] == {"changed_existing": 1, "created": 1}
     assert read["problem"] == done["problem"]

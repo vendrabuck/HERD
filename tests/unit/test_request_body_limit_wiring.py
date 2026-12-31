@@ -203,10 +203,13 @@ PROBE_UPLOAD_FILES = 3
 PROBE_UPLOAD_FILE_BYTES = 100_003
 PROBE_PACKAGE_BYTES = 300_001
 IMPORT_UPLOAD_BYTES = 10 * 1024 * 1024
+TABLE_UPLOAD_BYTES = 1024 * 1024
 
 # Every upload route in HERD and the bytes it may hold beyond the default limit.
 UPLOAD_ROUTES = {
     ("ai-orchestrator", "POST", "/generate"): PROBE_UPLOAD_FILES * PROBE_UPLOAD_FILE_BYTES,
+    ("ai-orchestrator", "POST", "/admin/plans/table"): TABLE_UPLOAD_BYTES,
+    ("ai-orchestrator", "POST", "/admin/plans/table/columns"): TABLE_UPLOAD_BYTES,
     ("cabling", "POST", "/topologies/import"): IMPORT_UPLOAD_BYTES,
     ("inventory", "POST", "/devices/import"): IMPORT_UPLOAD_BYTES,
     ("inventory", "POST", "/templates/import"): IMPORT_UPLOAD_BYTES,
@@ -293,8 +296,8 @@ UNBOUNDED_AT_THE_DEFAULT = {
         " create takes them (a form's fields)"
     ),
     ("ai-orchestrator", "POST", "/admin/plans/{plan_id}/confirm"): (
-        "a fingerprint, and the passwords of at most 50 rows for the few password fields"
-        " of one template, each at most 1,024 characters"
+        "a fingerprint, and the passwords of at most 500 rows for the few password fields of"
+        " one template: about 65 KB with one of 100 characters for each row"
     ),
     ("ai-orchestrator", "POST", "/classify-purpose/preview"): (
         "a 2,000-character purpose, at most 64 category names, 200 device ids, and the"

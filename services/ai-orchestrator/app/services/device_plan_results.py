@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import enum
 import uuid
-from collections.abc import Mapping, Sequence
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -29,9 +30,10 @@ from app.services.refusal_text import SENTENCE_MAX_LENGTH, bounded, refusal_sent
 
 # Inventory's words for a row its database refused or could not finish, copies of the
 # constants of the same names in services/inventory/app/services/bulk_service.py
-# (tests/unit/test_import_database_reasons_parity.py keeps them equal). A create commits
-# the device before its default group, so a row rejected with one of these may be stored
-# all the same (issue #2599), and in a dry run it says nothing about the row.
+# (tests/unit/test_import_database_reasons_parity.py keeps them equal). A device and its
+# default group are one transaction there, so a row rejected with one of these is stored only
+# when the connection was lost while that transaction was committed: rare, and this side
+# cannot tell, so the name is read again. In a dry run it says nothing about the row.
 DATABASE_REFUSED_REASON = "the database refused the row"
 DATABASE_UNAVAILABLE_REASON = "the database was unavailable or busy; run the import again"
 ROW_UNEXPECTED_REASON = "the row could not be imported"
@@ -197,6 +199,12 @@ def _reported(answer: ReportRow) -> RowResult:
     if is_database_failure(answer.reason):
         return RowResult(RowOutcome.NOT_KNOWN, NOT_LOOKED_UP_TEXT, rejected_with=reason)
     return RowResult(RowOutcome.REFUSED, reason)
+
+
+def outcome_counts(outcomes: Iterable[RowOutcome]) -> dict[str, int]:
+    """How many rows ended each way, in the order of `RowOutcome`, without the zeros."""
+    times = Counter(outcomes)
+    return {outcome.value: times[outcome] for outcome in RowOutcome if times[outcome]}
 
 
 def changed_names(rows: Sequence[Mapping[str, Any]], results: Results) -> list[str]:

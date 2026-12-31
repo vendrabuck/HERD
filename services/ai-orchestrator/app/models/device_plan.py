@@ -1,11 +1,15 @@
-"""A plan of devices an administrator's text was drafted into (ADR 0020, issue #2592).
+"""A plan of devices an administrator's text or table became (ADR 0020, issues #2592, #2608).
 
 One row per plan. What the review shows (`fields`, `rows`, `explanation`, `masked_lines`,
-the template, the topology type) is written once, with the plan's `fingerprint`, and never
-changes, but that the confirmation empties `explanation`; a refinement is another row that
-names this one in `from_plan_id`. Only the confirmation (`state`, `confirmed_*`) and the
-results (`results`, `problem`, `finished_at`) are added later. No column is for a
-password: a row names the fields that wait for one.
+`source_table`, the template, the topology type) is written once, with the plan's
+`fingerprint`, and never changes, but that the confirmation empties `explanation`; a
+refinement is another row that names this one in `from_plan_id`. Only the confirmation
+(`state`, `confirmed_*`) and the results (`results`, `outcome_counts`, `problem`,
+`looked_up_to`, `finished_at`) are added later. No column is for a password: a row names the
+fields that wait for one.
+
+The list of plans reads `device_count`, `refused_count`, and `outcome_counts`, never the rows
+or the results they count: those of 500 devices are hundreds of KiB a plan.
 
 The JSON columns are `json`, not `jsonb`: a plan is read back exactly as it was stored, so
 its fingerprint can be computed again from it.
@@ -17,7 +21,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, Index, Text, Uuid, func
+from sqlalchemy import JSON, DateTime, Index, Integer, Text, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.config import settings
@@ -51,6 +55,13 @@ class DevicePlan(Base):
     rows: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
     explanation: Mapped[str] = mapped_column(Text, nullable=False)
     masked_lines: Mapped[list[int]] = mapped_column(JSON, nullable=False)
+    # How the table was read and mapped (`device_plan_cells.source_table`); null for a plan
+    # from a text.
+    source_table: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
+    device_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    refused_count: Mapped[int] = mapped_column(Integer, nullable=False)
     fingerprint: Mapped[str] = mapped_column(Text, nullable=False)
     state: Mapped[str] = mapped_column(Text, nullable=False, default=OPEN)
     created_at: Mapped[datetime] = mapped_column(
@@ -62,4 +73,11 @@ class DevicePlan(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Row number (as text) to `RowResult`, or null until the import ended.
     results: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    # Outcome to the number of `results` with it, written with them.
+    outcome_counts: Mapped[dict[str, int] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
     problem: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The number of the row the last search for devices of unknown outcome stopped at, 0 when
+    # it reached the end: the next one begins after it.
+    looked_up_to: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

@@ -1,0 +1,139 @@
+"""A plan of devices from a table: the two routes (ADR 0020, issue #2608).
+
+Both take the table as a file part, read it, and store none of it; `POST /table/columns`
+answers its columns and asks nobody, `POST /table` makes the plan. The model, the provider,
+and the caller's daily tokens are needed only when the request brings no `mapping`.
+"""
+
+import uuid
+from collections.abc import Callable
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from herd_common.validation_errors import body_too_large_error, extends_body_limit
+from pydantic import TypeAdapter, ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.database import get_db
+from app.routes.device_plans import (
+    refusal_of,
+    require_admin_assistant,
+    require_provider,
+    the_person,
+)
+from app.schemas.device_plan import (
+    FillRequest,
+    PlanResponse,
+    TableColumnsResponse,
+    TopologyType,
+    columns_response,
+    plan_response,
+)
+from app.services import device_plan_table_flow as flow
+from app.services.ai_client import AIClient, get_ai_client
+from app.services.device_plan import PlanRefused
+from app.services.device_plan_columns import MappingAnswer, mapping_not_usable
+from app.services.device_plan_flow import Person
+from app.services.device_plan_table import TABLE_MAX_BYTES, SeparatorName
+
+router = APIRouter(
+    prefix="/admin/plans/table",
+    tags=["admin-plans"],
+    dependencies=[Depends(require_admin_assistant)],
+)
+
+_MAPPING = TypeAdapter(MappingAnswer)
+_FILL = TypeAdapter(FillRequest)
+
+
+async def the_table(
+    file: Annotated[UploadFile, File(description="The table, as CSV in UTF-8.")],
+    separator: Annotated[SeparatorName | None, Form(description="Absent: found by HERD.")] = None,
+    header_line: Annotated[
+        int | None,
+        Form(ge=0, description="Absent: the first line that is not empty. 0: no header."),
+    ] = None,
+) -> flow.GivenTable:
+    """The table of the form. One byte past the limit is read, so a longer file is refused
+    exactly at it, whatever the request body limit is."""
+    raw = await file.read(TABLE_MAX_BYTES + 1)
+    if len(raw) > TABLE_MAX_BYTES:
+        raise HTTPException(
+            status.HTTP_413_CONTENT_TOO_LARGE, [body_too_large_error(TABLE_MAX_BYTES)]
+        )
+    return flow.GivenTable(raw, separator, header_line)
+
+
+def ai_client_maker() -> Callable[[], AIClient]:
+    """Makes the client only when the model is asked: `get_ai_client` as a dependency would
+    refuse a request that brings its own mapping where no provider can be built."""
+    return get_ai_client
+
+
+def _read_json(part: str, shape: TypeAdapter, what: str) -> Any:
+    try:
+        return shape.validate_json(part)
+    except ValidationError:
+        raise mapping_not_usable(f"The {what} of this request could not be read.") from None
+
+
+@router.post("/columns", response_model=TableColumnsResponse)
+@extends_body_limit(lambda: TABLE_MAX_BYTES)
+async def read_table_columns(
+    template_id: Annotated[uuid.UUID, Form()],
+    given: flow.GivenTable = Depends(the_table),
+    person: Person = Depends(the_person),
+) -> TableColumnsResponse:
+    """Show the columns of a table, which of them are held back, and exactly the cells the
+    assistant would get. Asks no model, stores nothing, and reads only the template."""
+    try:
+        table, columns = await flow.read_columns(person, template_id, given)
+    except PlanRefused as exc:
+        raise refusal_of(exc) from exc
+    return columns_response(table, columns)
+
+
+@router.post("", response_model=PlanResponse, status_code=status.HTTP_201_CREATED)
+@extends_body_limit(lambda: TABLE_MAX_BYTES)
+async def draft_plan_from_table(
+    template_id: Annotated[uuid.UUID, Form()],
+    topology_type: Annotated[TopologyType, Form()],
+    held_back: Annotated[
+        list[int], Form(description="The columns to hold back; repeat the part for each.")
+    ] = [],  # noqa: B006
+    mapping: Annotated[
+        str | None,
+        Form(
+            description='JSON: `{"name_column": 1, "fields": [{"column": 2, "field": "ip"}]}`. '
+            "With it no model is asked."
+        ),
+    ] = None,
+    fill: Annotated[
+        str | None, Form(description="JSON: field key to one plain value for every row.")
+    ] = None,
+    given: flow.GivenTable = Depends(the_table),
+    person: Person = Depends(the_person),
+    make_ai: Callable[[], AIClient] = Depends(ai_client_maker),
+    db: AsyncSession = Depends(get_db),
+) -> PlanResponse:
+    """Make a plan of up to 500 devices from a table. The assistant, or the request's own
+    mapping, says which column is which field; every value is copied from the table. Checks
+    the rows against the inventory without storing anything there. Creates no device."""
+    if mapping is None:
+        require_provider()
+    try:
+        asked = None if mapping is None else _read_json(mapping, _MAPPING, "mapping")
+        plan = await flow.draft_from_table(
+            db,
+            make_ai() if asked is None else None,
+            person,
+            template_id=template_id,
+            topology_type=topology_type,
+            given=given,
+            marked=held_back,
+            asked=asked,
+            fill=_read_json(fill, _FILL, "values for every row") if fill is not None else {},
+        )
+    except PlanRefused as exc:
+        raise refusal_of(exc) from exc
+    return plan_response(plan, None, person.id)
