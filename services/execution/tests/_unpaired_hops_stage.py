@@ -11,8 +11,11 @@ reservation, and lets one tick settle what is left. After every step of it:
 - a hop's row that stays FAILED has a run of its key, so one that never had a call is settled;
 - a pair that is on the switch has a row that is not RELEASED, where it had one when it was
   connected (a connect with no row before it is issue #2619).
+
+`a_save_that_lost_its_slot` is a save that a newer one overtook during its Layer 1 apply.
 """
 
+import asyncio
 import uuid
 from collections import Counter
 from contextlib import contextmanager
@@ -257,3 +260,29 @@ async def a_save_cut_at_every_step(
             return ends
         ends[end] += 1
     raise AssertionError("the save never ran to its end")
+
+
+async def a_save_that_lost_its_slot(stage, lose) -> None:
+    """A save that drops every line is overtaken: `lose()` takes its pass slot after its Layer 1
+    apply, and a newer save, as of another process, records four hops it cannot pair. The older
+    one stops at its next question and settles none of them."""
+    real, overtaken = nats_consumer._apply_wiring_pairs, []
+
+    async def _then_overtaken(*args, **kwargs):
+        await real(*args, **kwargs)
+        if overtaken:
+            return
+        overtaken.append(True)
+        await lose()
+        with patch.object(nats_consumer, "_wiring_pass_lock", lambda _res: asyncio.Lock()):
+            newer = Lines(stage)
+            newer.version = 1
+            await newer.save(UNTAGGED)
+
+    older = Lines(stage)
+    with (
+        patch.object(nats_consumer, "_apply_wiring_pairs", _then_overtaken),
+        pytest.raises(nats_consumer.WiringPassLockLost),
+    ):
+        await older.save([])
+    assert await older.failed() == [nats_consumer.WIRING_NOT_SIMPLE_CHAIN_REASON] * 4

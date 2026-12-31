@@ -60,6 +60,7 @@ from tests._unpaired_hops_stage import (
     CutLines,
     Lines,
     a_save_cut_at_every_step,
+    a_save_that_lost_its_slot,
 )
 
 SOON = timedelta(minutes=5)
@@ -73,6 +74,21 @@ async def stage():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield EndedStage(async_sessionmaker(engine, expire_on_commit=False))
+    await engine.dispose()
+
+
+@pytest.fixture
+async def on_disk(tmp_path):
+    """A stage whose database outlives the connection of a process that ended."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/ledger.db")
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _no_wait_for_the_disk(connection, _record):
+        connection.execute("PRAGMA synchronous = OFF")
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     yield EndedStage(async_sessionmaker(engine, expire_on_commit=False))
@@ -169,6 +185,11 @@ async def test_a_backlog_is_released_oldest_first_one_batch_a_tick(stage, monkey
     assert asked == [3, 3, 1, 0]
     assert len(stage.deletes) == len(set(stage.deletes)) == 7
     assert (await stage.stored(live))[0] == "ACTIVE"
+
+
+async def _settled(stage, limit: int) -> int | None:
+    stats = await owes_nothing.settle_ended_reservations(stage.factory(), limit)
+    return stats["settled_owing_nothing"]
 
 
 def _check_failures(caplog) -> list:
@@ -278,7 +299,7 @@ async def test_a_step_that_raises_is_logged_by_class_and_the_tick_goes_on(stage,
     await stage.end()
     broken = AsyncMock(side_effect=RuntimeError("secret-text"))
     with (
-        patch.object(owes_nothing, "settle_rows_of_the_ended", broken),
+        patch.object(owes_nothing, "_settle", broken),
         patch.object(owes_nothing, "ended_orphaned_allocations", broken),
     ):
         await stage.tick()
@@ -287,9 +308,38 @@ async def test_a_step_that_raises_is_logged_by_class_and_the_tick_goes_on(stage,
     lines = [
         r for r in caplog.records if getattr(r, "action", "") == owes_nothing.CHECK_FAILED_ACTION
     ]
-    assert [r.error_class for r in lines] == ["RuntimeError"] * 2
+    assert [r.error_class for r in lines] == ["RuntimeError"] * 3
     assert "secret-text" not in caplog.text
     assert (await stage.row(owed))[0] == "RELEASED"
+
+
+@pytest.mark.parametrize("broken", [L1ConnectionAssignment, L2PortAssignment])
+async def test_a_ledger_that_raises_keeps_no_other_from_its_turn(stage, broken, caplog):
+    """The other ledger's row is settled in the same tick, and the count says it is not whole."""
+    rows = {
+        "l1": await stage.layer_row("l1", **L1_HOP),
+        "l2": await stage.layer_row("l2", **L2_JOIN),
+    }
+    await stage.end()
+    real = owes_nothing._settle
+
+    async def _one_raises(db, model, *args, **kwargs):
+        if model is broken:
+            raise RuntimeError("secret-text")
+        return await real(db, model, *args, **kwargs)
+
+    with patch.object(owes_nothing, "_settle", _one_raises):
+        await stage.tick()
+    kept = "l1" if broken is L1ConnectionAssignment else "l2"
+    for layer, rid in rows.items():
+        status = (await stage.read(layer, rid)).status
+        assert status == ("FAILED" if layer == kept else "RELEASED")
+    assert stage.stats["settled_owing_nothing"] is None
+    (line,) = _check_failures(caplog)
+    assert line.error_class == "RuntimeError" and broken.__tablename__ in line.getMessage()
+    assert "secret-text" not in caplog.text
+    await stage.tick()
+    assert stage.stats["settled_owing_nothing"] == 1
 
 
 # --- which rows are settled ---
@@ -334,7 +384,7 @@ async def test_the_rows_that_owe_nothing_are_settled_once_the_reservation_ended(
         await stage.end()
     before = await stage.read(layer, rid)
 
-    settled = await owes_nothing.settle_rows_of_the_ended(stage.factory(), limit=5)
+    settled = await _settled(stage, 5)
 
     row = await stage.read(layer, rid)
     if not (ended and owes_none):
@@ -397,7 +447,7 @@ async def test_the_oldest_rows_are_settled_first(stage, layer):
         values = {**kind, **port, "created_at": LONG_AGO + timedelta(minutes=age)}
         ids[age] = await stage.layer_row(layer, **values)
     for age in range(3):
-        assert await owes_nothing.settle_rows_of_the_ended(stage.factory(), limit=1) == 1
+        assert await _settled(stage, 1) == 1
         assert (await stage.read(layer, ids[age])).status == "RELEASED", age
 
 
@@ -683,8 +733,9 @@ async def test_the_run_history_says_whether_a_call_was_sent_for_a_hops_key(stage
     assert (await stage.read("l1", rid)).status == ("RELEASED" if settled else "FAILED")
 
 
-async def test_the_run_of_a_connect_is_stored_before_the_switch_is_asked(lines):
-    """What makes a missing run a proof: another session reads the run while the call is sent."""
+async def test_the_run_of_a_connect_is_stored_before_the_switch_is_asked(on_disk):
+    """What makes a missing run a proof: another connection reads the run when the call is sent."""
+    lines = Lines(on_disk)
     seen, real = [], nats_consumer._run_driver_with_retry
 
     async def _asked(driver_path, action, *args, **kwargs):
@@ -715,21 +766,6 @@ def test_no_code_deletes_a_run():
     assert [f.name for f in files if deletes.search(f.read_text())] == []
 
 
-@pytest.fixture
-async def on_disk(tmp_path):
-    """A stage whose database outlives the connection of a process that ended."""
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/ledger.db")
-
-    @event.listens_for(engine.sync_engine, "connect")
-    def _no_wait_for_the_disk(connection, _record):
-        connection.execute("PRAGMA synchronous = OFF")
-
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    yield EndedStage(async_sessionmaker(engine, expire_on_commit=False))
-    await engine.dispose()
-
-
 @pytest.mark.parametrize(("scene", "then"), CUT_SCENES)
 async def test_a_save_cut_at_every_step_writes_off_no_call_and_keeps_no_undriven_hop(
     on_disk, scene, then
@@ -737,6 +773,20 @@ async def test_a_save_cut_at_every_step_writes_off_no_call_and_keeps_no_undriven
     ends = await a_save_cut_at_every_step(on_disk, scene, then)
     # Cuts before and after the connect's run was stored.
     assert ends["settled"] and ends["left"]
+
+
+async def test_a_save_that_lost_its_slot_settles_no_hop_a_newer_save_recorded(stage):
+    asked, real = [], nats_consumer.WiringPassSlot.ensure_held
+
+    async def _ensure_held(slot, *args):
+        asked.append(slot)
+        await real(slot, *args)
+
+    async def _lose():
+        asked[0].held = False
+
+    with patch.object(nats_consumer.WiringPassSlot, "ensure_held", _ensure_held):
+        await a_save_that_lost_its_slot(stage, _lose)
 
 
 async def test_a_hop_whose_key_was_connected_before_keeps_its_row_and_its_reason_is_current(

@@ -229,22 +229,36 @@ async def settle_paired_hops(
         )
 
 
-async def settle_rows_of_the_ended(
-    get_db_session, *, reservation_id: uuid.UUID | str | None = None, limit: int | None = None
-) -> int:
-    """Settle the rows owing nothing of ended reservations, or of the one named, at most
-    `limit` a ledger; how many. The write asks whether the wiring is frozen, and a freeze is
-    never undone (WIRE-FREEZE-1)."""
-    settled = 0
-    for model, owes_nothing, because in (
+def _kinds_of_row() -> tuple[tuple, ...]:
+    """Each kind of row that can owe nothing: its ledger, its predicate, and what a row settled
+    after the end says."""
+    return (
         (L1ConnectionAssignment, undriven_hop(), HOP_ENDED),
         (L2PortAssignment, join_on_no_allocation(), JOIN_ENDED),
-    ):
-        ended = and_(owes_nothing, reservation_frozen(model))
-        if reservation_id is not None:
-            ended = and_(model.reservation_id == as_uuid(reservation_id), ended)
-        async with get_db_session() as db:
-            settled += await _settle(db, model, ended, because, limit=limit)
+    )
+
+
+async def _settle_kind_of_the_ended(
+    get_db_session, kind: tuple, *, reservation_id: str | None = None, limit: int | None = None
+) -> int:
+    """Settle one kind of row of ended reservations, or of the one named; how many. The write
+    asks whether the wiring is frozen, and a freeze is never undone (WIRE-FREEZE-1)."""
+    model, owes_nothing, because = kind
+    ended = and_(owes_nothing, reservation_frozen(model))
+    if reservation_id is not None:
+        ended = and_(model.reservation_id == as_uuid(reservation_id), ended)
+    async with get_db_session() as db:
+        return await _settle(db, model, ended, because, limit=limit)
+
+
+async def settle_rows_of_the_ended(get_db_session, *, reservation_id: str) -> int:
+    """The teardown's: settle every row owing nothing of its reservation, once it has ended; how
+    many."""
+    settled = 0
+    for kind in _kinds_of_row():
+        settled += await _settle_kind_of_the_ended(
+            get_db_session, kind, reservation_id=reservation_id
+        )
     return settled
 
 
@@ -288,13 +302,18 @@ async def settle_ended_reservations(
     get_db_session, limit: int, reader: UpstreamReader | None = None
 ) -> dict[str, int | None]:
     """One tick's share of what ended reservations hold and owe nothing for: at most `limit`
-    rows of a ledger and `limit` allocations. A count is None when its step raised, which is
-    logged by class name and never fails the tick."""
+    rows of a ledger and `limit` allocations. Each ledger and the allocations are asked alone, so
+    what one raises keeps no other from its turn. It is logged by class name and never fails the
+    tick; a count that would miss what raised is None."""
     stats: dict[str, int | None] = {"settled_owing_nothing": None, "ended_allocations": None}
-    try:
-        stats["settled_owing_nothing"] = await settle_rows_of_the_ended(get_db_session, limit=limit)
-    except Exception as exc:  # noqa: BLE001 - the tick goes on to drive what is owed
-        _log_failed("settling the rows that owe nothing", exc)
+    settled: list[int | None] = []
+    for kind in _kinds_of_row():
+        try:
+            settled.append(await _settle_kind_of_the_ended(get_db_session, kind, limit=limit))
+        except Exception as exc:  # noqa: BLE001 - the tick goes on to drive what is owed
+            _log_failed(f"settling the rows of {kind[0].__tablename__} that owe nothing", exc)
+            settled.append(None)
+    stats["settled_owing_nothing"] = None if None in settled else sum(settled)
     try:
         stats["ended_allocations"] = await _release_allocations_of_the_ended(
             get_db_session, limit, reader

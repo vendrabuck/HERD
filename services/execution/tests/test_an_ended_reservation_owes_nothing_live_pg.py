@@ -26,11 +26,13 @@ HERD_TEST_PG_REQUIRED, herd_common.pg_live_suite).
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import random
 import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -52,11 +54,17 @@ from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, s
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests import test_nats_consumer_wiring_changed as l1
 from tests._ended_stage import CUTS, LONG_AGO, NIL, EndedStage
 from tests._held_allocation_stage import P1
 from tests._save_at_the_end_stage import ORDERS, STEPS, SaveAtTheEndStage, a_save_beside_the_end
 from tests._settle_stage import REASON
-from tests._unpaired_hops_stage import CUT_SCENES, a_save_cut_at_every_step
+from tests._unpaired_hops_stage import (
+    CUT_SCENES,
+    a_save_cut_at_every_step,
+    a_save_that_lost_its_slot,
+)
+from tests.test_wiring_lag_sweep_live_pg import _terminate_lock_backend
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -333,6 +341,11 @@ async def test_a_save_cut_at_every_step_writes_off_no_call_and_keeps_no_undriven
     assert ends["settled"] and ends["left"]
 
 
+async def _settled(stage) -> int | None:
+    stats = await owes_nothing.settle_ended_reservations(stage.factory(), 9)
+    return stats["settled_owing_nothing"]
+
+
 @pytest.mark.parametrize("layer", ["l1", "l2"])
 async def test_a_locked_row_is_passed_over_and_settled_by_the_next_tick(stage, layer):
     await stage.end()
@@ -344,13 +357,19 @@ async def test_a_locked_row_is_passed_over_and_settled_by_the_next_tick(stage, l
     ids = [await stage.layer_row(layer, **values, **port) for port in ports]
     async with stage.sessions() as holder:
         await holder.execute(select(model).where(model.id == ids[1]).with_for_update())
-        counted = await asyncio.wait_for(
-            owes_nothing.settle_rows_of_the_ended(stage.factory(), limit=9), 5
-        )
+        counted = await asyncio.wait_for(_settled(stage), 5)
         assert counted == 2
         await holder.rollback()
     assert [(await stage.read(layer, i)).status for i in ids] == ["RELEASED", "FAILED", "RELEASED"]
-    assert await owes_nothing.settle_rows_of_the_ended(stage.factory(), limit=9) == 1
+    assert await _settled(stage) == 1
+
+
+async def test_a_save_that_lost_its_slot_settles_no_hop_a_newer_save_recorded(stage):
+    """The older save's lock connection is ended while it drives Layer 1."""
+    lab = SimpleNamespace(res=l1.RES_ID)
+    await a_save_that_lost_its_slot(
+        stage, functools.partial(_terminate_lock_backend, stage.sessions, lab)
+    )
 
 
 async def test_a_claim_taken_while_the_settle_waits_to_write_is_respected(stage):
@@ -361,6 +380,6 @@ async def test_a_claim_taken_while_the_settle_waits_to_write_is_respected(stage)
     values = {"intended": "ACTIVE", "vlan_assignment_id": NIL, "last_error": "boom"}
     held = await stage.layer_row("l2", port="held", claimed_until=soon, **values)
     ended = await stage.layer_row("l2", port="ended", claimed_until=LONG_AGO, **values)
-    assert await owes_nothing.settle_rows_of_the_ended(stage.factory()) == 1
+    assert await _settled(stage) == 1
     assert [(await stage.read("l2", i)).status for i in (held, ended)] == ["FAILED", "RELEASED"]
     assert (await stage.read("l2", held)).claimed_until == soon

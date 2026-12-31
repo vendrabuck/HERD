@@ -6497,9 +6497,10 @@ async def _apply_wiring_changed(
             get_db_session,
             parks=l1_parks,
         )
+        await slot.ensure_held(reservation_id, "l2")
+        # Asked first: a pass that lost its slot would settle a hop a newer save recorded.
         await settle_paired_hops(reservation_id, unresolvable, get_db_session)
 
-        await slot.ensure_held(reservation_id, "l2")
         # L2 membership reconcile runs AFTER the L1 pass (Decision 4 ordering: L2 removes
         # land after L1 builds), always as a full reconcile against the intended wires.
         await _reconcile_l2_memberships(
