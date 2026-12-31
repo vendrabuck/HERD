@@ -1077,9 +1077,10 @@ change (the total, a ledger's rows, or the listed ids), and at most once an hour
 otherwise, until every such row is `RELEASED`. That is per replica that runs the retry
 tick, and a restart of execution logs the line again on its first tick, because the
 record of the last line is kept in the process. The tick reports these rows and never
-drives them for the warning. What owes a switch nothing is not among them: the same tick has
-released the allocations no row names, a batch a tick, and settled the Layer 1 hops that were
-never connected and the joins that were given no number (WIRE-RETRY-33). The switch may still carry what the row names: a
+drives them for the warning. What owes a switch nothing is settled earlier in the same tick,
+a batch at a time, and is then not counted: an allocation that no row names is released, and a
+Layer 1 hop that was never connected or a join that was given no number is settled
+(WIRE-RETRY-33). The switch may still carry what the row names: a
 cross-connect, a port in the VLAN, the VLAN definition, or routes, which the next
 reservation of that switch would inherit. `frozen_unsettled_reservations` on the
 `wiring_retry_tick` line is the same count on every tick, `null` when it could not be

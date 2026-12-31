@@ -542,6 +542,18 @@ async def test_a_hop_recorded_again_takes_the_new_reason_on_its_row(lines, caplo
     }
 
 
+async def test_a_hop_that_was_settled_is_recorded_when_it_cannot_be_paired_again(lines):
+    """A RELEASED row of the key, a settled hop's or a port pair's, keeps no hop from its row."""
+    stage, hop = lines.stage, l1._wire(l1.DUT1, "eth0", l1.SWITCH_ID, "0/0/1")
+    recorded = (uuid.UUID(stage.a), [(hop, GONE)], stage.factory())
+    await owes_nothing.record_unpaired_hops(*recorded)
+    await owes_nothing.settle_paired_hops(uuid.UUID(stage.a), [], stage.factory())
+    ((status, _intended, reason),) = await stage.l1_rows()
+    assert (status, reason) == ("RELEASED", f"{owes_nothing.HOP_PAIRED}; it was: {GONE}")
+    await owes_nothing.record_unpaired_hops(*recorded)
+    assert [row[0] for row in await stage.l1_rows()] == ["RELEASED", "FAILED"]
+
+
 async def test_a_failed_connect_whose_line_was_dropped_is_still_disconnected(lines):
     """A connect that failed may have landed: the switch is asked, no row is written off."""
     lines.fail_pairs = {frozenset({"0/0/1", "0/0/2"})}
