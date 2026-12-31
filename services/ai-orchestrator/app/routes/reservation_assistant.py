@@ -253,8 +253,14 @@ def _closing_incomplete_text(*, segments: list[TurnSegment], dispatcher: ToolDis
     """
     stored = sum(len(segment.tool_result_blocks) for segment in segments)
     cut = dispatcher.call_log[stored:]
-    landed = [f"- {call.name}" for call in cut if call.side_effect is not None]
-    parts = [INCOMPLETE_AFTER_TOOLS_ANSWER]
+    return _with_writes(INCOMPLETE_AFTER_TOOLS_ANSWER, cut, dispatcher)
+
+
+def _with_writes(text: str, calls: list[ToolCallRecord], dispatcher: ToolDispatcher) -> str:
+    """`text`, then the writes of `calls` that landed and every write of the turn whose
+    outcome is not known."""
+    parts = [text]
+    landed = [f"- {call.name}" for call in calls if call.side_effect is not None]
     if landed:
         parts.append("\n".join([INCOMPLETE_LANDED_ACTIONS_HEADER, *landed]))
     if dispatcher.unknown_writes:
@@ -371,6 +377,13 @@ class _TurnFailure:
 
 
 _CALL_FAILED = _TurnFailure(status.HTTP_502_BAD_GATEWAY, ASSISTANT_CALL_FAILED_DETAIL)
+
+
+def _not_saved(dispatcher: ToolDispatcher) -> _TurnFailure:
+    """The answer of a turn that could not be stored. Its writes stand all the same, and
+    no stored turn tells of any of them, so each is named (AI-TURN-13)."""
+    detail = _with_writes(ASSISTANT_CALL_FAILED_DETAIL, dispatcher.call_log, dispatcher)
+    return _TurnFailure(_CALL_FAILED.status_code, detail)
 
 
 def _read_failure(exc: BaseException) -> tuple[str, _TurnFailure]:
@@ -500,7 +513,7 @@ async def _finish_turn(
                 "unknown_writes": [c.name for c in calls if c.outcome_unknown],
             },
         )
-        stored, failure = None, _CALL_FAILED
+        stored, failure = None, _not_saved(turn.dispatcher)
     if isinstance(outcome, BaseException):
         _log_failure(turn, outcome, stored=stored is not None)
     if stored is None:

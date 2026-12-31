@@ -664,7 +664,8 @@ async def test_a_turn_that_cannot_be_saved_is_rolled_back_logged_and_told_as_fai
     end,
 ):
     """AI-TURN-11, issue #2514: the same answer on both routes, no row, the tokens booked,
-    and one line that names the writes no stored turn tells of."""
+    and the writes no stored turn tells of named in the answer (AI-TURN-13) and on one
+    line."""
     monkeypatch.setattr(settings, "ai_daily_token_quota", 1000)
     caplog.set_level(logging.INFO, logger=ROUTE_LOG)
     real_commit, real_touch = AsyncSession.commit, conversation_repo.touch
@@ -689,7 +690,8 @@ async def test_a_turn_that_cannot_be_saved_is_rolled_back_logged_and_told_as_fai
         monkeypatch.setattr(conversation_repo, breaks, fail)
     script = _Script(["schedule_config_apply", "get_device"], end=end)
     code, body = await turn(path, script, _Inventory(clock))
-    assert (code, body) == (502, {"detail": "Assistant call failed"})
+    told = "Assistant call failed\n\nActions that landed before the failure:\n"
+    assert (code, body) == (502, {"detail": f"{told}- schedule_config_apply"})
     assert await _messages_stored() == 0
     assert await _booked() == [(5, 5) if end else (10, 10)]
 

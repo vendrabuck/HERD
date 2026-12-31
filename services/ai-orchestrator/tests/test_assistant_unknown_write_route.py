@@ -276,7 +276,7 @@ def turn(monkeypatch, clock):
         if event == "done":
             return 200, data
         assert event == "error"
-        failed = data["message"] == ASSISTANT_CALL_FAILED_DETAIL
+        failed = data["message"].startswith(ASSISTANT_CALL_FAILED_DETAIL)
         return 502 if failed else 504, {"detail": data["message"]}
 
     return run
