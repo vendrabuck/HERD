@@ -1851,6 +1851,14 @@ async def redrive_pinned_releases(
 
 # The outcomes the tick totals; each is a key of its stats.
 _TALLIED = ("reconnected", "released", "superseded", "still_failed", "in_progress")
+# The stats of which one above zero puts the tick's line at INFO; it is DEBUG otherwise.
+_NOTEWORTHY = (
+    "rows_due",
+    "excluded_not_retryable",
+    "excluded_frozen",
+    "settled_owing_nothing",
+    "ended_allocations",
+)
 
 
 async def _standing_counts(
@@ -2115,10 +2123,9 @@ async def run_wiring_retry_tick(
     # (issue #1204, any layer), and on any other exception (issue #2232, L2 only).
     stats.update(skipped_upstream=len(upstream_skips), skipped_error=len(claims.left_by_error))
 
-    # INFO while there is anything to see: rows selected, or rows the selects exclude.
+    # INFO while there is anything to see: rows selected, excluded, or settled, or numbers freed.
     # A stack whose ledgers hold only stale rows selects nothing, and must not go quiet.
-    noteworthy = stats["rows_due"] or stats["excluded_not_retryable"] or stats["excluded_frozen"]
-    log = logger.info if noteworthy else logger.debug
+    log = logger.info if any(stats.get(key) for key in _NOTEWORTHY) else logger.debug
     log("wiring_retry_tick", extra={"action": "wiring_retry_tick", **stats})
     return stats
 

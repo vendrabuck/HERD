@@ -104,7 +104,7 @@ services/execution/app/services/wiring_retry_service.py::reattempt_reservation 7
 
 services/execution/app/services/wiring_retry_service.py::redrive_pinned_releases 52 32 f76caeb8
 
-services/execution/app/services/wiring_retry_service.py::run_wiring_retry_tick 111 24 21c57ed6
+services/execution/app/services/wiring_retry_service.py::run_wiring_retry_tick 110 23 70010c07
 
 services/integration/app/services/delivery.py::deliver_one 129 7 176448d7
 

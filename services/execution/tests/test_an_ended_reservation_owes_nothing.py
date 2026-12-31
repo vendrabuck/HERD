@@ -15,6 +15,7 @@ The races are in test_an_ended_reservation_owes_nothing_live_pg.py.
 """
 
 import functools
+import logging
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -364,6 +365,25 @@ async def test_a_tick_settles_a_batch_of_rows_and_drives_nothing_for_them(stage,
             (stage.stats["settled_owing_nothing"], stage.stats["frozen_unsettled_reservations"])
         )
     assert counts == [(4, 1), (2, 0), (0, 0)]
+
+
+@pytest.mark.parametrize("left", ["allocation", "join", "nothing"])
+async def test_the_ticks_line_is_logged_when_it_only_settled(stage, left, caplog):
+    """The line carries both counts, and is INFO when either is above zero."""
+    if left == "allocation":
+        await stage.new_allocation(700)
+    if left == "join":
+        await stage.layer_row("l2", **L2_JOIN)
+        await stage.end()
+    with caplog.at_level(logging.DEBUG, logger="app.services.wiring_retry_service"):
+        await stage.tick()
+    (line,) = [r for r in caplog.records if getattr(r, "action", "") == "wiring_retry_tick"]
+    assert (line.rows_due, line.excluded_not_retryable, line.excluded_frozen) == (0, 0, 0)
+    assert (line.ended_allocations, line.settled_owing_nothing) == (
+        int(left == "allocation"),
+        int(left == "join"),
+    )
+    assert line.levelno == (logging.DEBUG if left == "nothing" else logging.INFO)
 
 
 @pytest.mark.parametrize("layer", ["l1", "l2"])
