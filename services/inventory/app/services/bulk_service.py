@@ -1178,7 +1178,8 @@ async def rehearse_import(
 
     The one difference to the two imports: a device row whose template's own row was
     rejected is rejected for that, where the import would find a stored template of the
-    name, or none."""
+    name, or none. It then creates nothing, so a later row can take its device name, which it
+    could not where the import created the refused row."""
     templates, devices = await run_bulk_work(_read_rehearsal, raw)
     async with rehearsal_session(db) as rehearsal:
         template_report = await _import_template_rows(

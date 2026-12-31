@@ -327,7 +327,11 @@ A device whose template was rejected in the same document is rejected too, with 
 template 'Arista 7050' was refused in the same file`. That holds also when a stored
 template has the name, where the device import itself would create the device on the stored
 one (see [Creating only](#creating-only)). Every other row reads as it would in the two
-imports, as long as nothing changes in between.
+imports, as long as nothing changes in between, with one consequence of that rule: when a
+later device row has the name of a device that was rejected with its template, it can read
+`create`, while the device import would create the first of the two and reject the later
+one. So when a template was rejected, correct the document and rehearse it again before you
+import anything.
 
 The route never writes, and no parameter makes it: send the two lists to the two imports,
 the templates first, with `create_only=true`. It takes no CSV. While it runs, a request that

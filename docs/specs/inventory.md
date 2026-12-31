@@ -2468,17 +2468,25 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   as rejected only when no template row of the document created it, so one that is created
   and then repeated does not. A device row is judged by its own name first (INV-BULK-31), so
   a taken device name keeps its own reason; and since a row rejected for its template
-  creates nothing, a later row may still take its device name.
+  creates nothing, a later row may still take its device name. The device import, where it
+  creates the refused row on a stored template, refuses such a later row for its name
+  instead (the same name, or one that only outer blanks keep apart, INV-BULK-8). These are
+  the only other rows on which the two can differ.
   Until it ends, the rehearsal holds what a dry run holds: the new template and device
   names, and a share lock on each stored row its rows refer to. Another request for one of
   the names waits for it to end and then gets the answer it would have got alone. So does a
   delete or a rename of one of those stored rows, as far as its own lock wait allows; a read,
-  or an edit that keeps the name, does not wait. A client that leaves does not end it. When
-  it ends, however it ends, the locks are gone with its transaction and it has stored no
-  row. Two rehearsals of the same new names in one order run one after the other; two that
-  meet names of each other in different orders refuse each other's rows, as two dry runs
-  do, and the devices of a template refused this way are refused with it. Known gap, see
-  #2600. \
+  or an edit that keeps the name, does not wait. One request can meet it both ways: a rename
+  of a stored template that a later device row uses to a new template name of the document.
+  Each then waits for the other until PostgreSQL's deadlock timeout (one second by default)
+  refuses one of them: the rename, which answers 500 and changes nothing, or, when the
+  rename had already waited that long, each such device row in turn, as `the database was
+  unavailable or busy`. Two dry runs do not meet this, as neither holds both. A client that
+  leaves does not end it. When it ends, however it ends, the locks are gone with its
+  transaction and it has stored no row. Two rehearsals of the same new names in one order
+  run one after the other; two that meet names of each other in different orders refuse
+  each other's rows, as two dry runs do, and the devices of a template refused this way are
+  refused with it. Known gap, see #2600. \
   Enforced in: `services/inventory/app/routers/bulk.py` (`rehearse_import_endpoint`); `services/inventory/app/services/bulk_service.py` (`rehearse_import`, `_read_rehearsal`, `_refused_names`, `_no_template_reason`, `_import_template_rows`, `_import_device_rows`, `TEMPLATE_REFUSED_REASON`, `REHEARSAL_SHAPE_DETAIL`); `services/inventory/app/schemas/bulk.py` (`BulkRehearsalReport`); `services/common/herd_common/rehearsal.py` (`rehearsal_session`) \
   Pinned by: `services/inventory/tests/test_bulk_rehearsal.py` (`test_a_device_row_follows_the_end_of_its_templates_row`, `test_the_answer_is_two_import_reports`, `test_a_device_row_is_judged_by_its_name_before_its_template`, `test_a_row_refused_for_its_template_leaves_its_name_free`, `test_the_imports_give_the_name_to_the_row_the_rehearsal_refused`, `test_the_device_import_still_takes_the_stored_template`, `test_a_rehearsal_says_of_each_row_what_the_two_imports_say`, `test_nothing_a_caller_can_send_makes_it_write`, `test_the_route_declares_its_file_and_nothing_else`, `test_a_request_that_fails_half_way_leaves_nothing`, `test_a_document_of_another_shape_is_refused`, `test_a_file_the_imports_cannot_read_is_refused_with_their_words`, `test_a_file_one_byte_over_the_bound_is_refused`, `test_a_user_who_is_no_admin_is_refused`, `test_the_document_and_its_cells_are_read_off_the_loop`, `test_no_connection_is_held_while_the_document_is_read`, `test_no_log_line_holds_a_value_of_the_document`, `test_it_asks_the_database_what_the_two_dry_runs_ask`, `test_the_refused_names_are_those_no_row_created`); `services/inventory/tests/test_bulk_rehearsal_live_pg.py` (`test_a_rehearsal_says_of_each_row_what_the_two_imports_say`, `test_a_row_the_database_refuses_ends_alone_in_either_list`, `test_beside_another_request_on_its_names`, `test_a_canceled_rehearsal_leaves_nothing`, `test_a_rehearsal_whose_connection_is_lost_leaves_nothing`); `tests/integration/test_bulk_import_export.py` (`test_a_rehearsal_says_what_the_two_imports_then_say`)
 - **INV-BULK-13.** A template row resolves its driver by name (rejected when the name is
