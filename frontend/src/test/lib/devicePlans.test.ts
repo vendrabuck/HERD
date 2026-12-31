@@ -1,15 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
+  COPIED_TEXT,
+  givenText,
+  LOST_MARK_TEXT,
   cellOf,
   confirmBody,
   CREATE_WITH_AI_PATH,
   isDevicePlan,
   isDevicePlanPage,
   isSendable,
-  lostMark,
   missingPasswords,
   NO_PASSWORDS,
   outcomeSummary,
+  remarkNote,
   planChanges,
   planColumns,
   planFailureText,
@@ -169,7 +172,19 @@ const written = (text: string): DevicePlan =>
     }),
   });
 
-describe("which values lost their mark to a remark, over every plan before (AI-PLAN-20)", () => {
+describe("which values a remark has, over every plan before (AI-PLAN-20)", () => {
+  /** Every note of a plan's rows, by row name or `name.ip`. */
+  const notesOf = (plans: readonly DevicePlan[]) => {
+    const [last, ...before] = [...plans].reverse();
+    const changes = planChanges(before, last);
+    return last.rows.flatMap((each) =>
+      ([[each.name, null], [`${each.name}.ip`, "ip"]] as const).flatMap(([place, key]) => {
+        const note = remarkNote(changes, each, key);
+        return note === null ? [] : [[place, note] as const];
+      }),
+    );
+  };
+
   // The plans from the draft on, and the places of the last one that carry the note.
   it.each([
     ["the refinement that took it off", ["a=9? b=1", "a=9 b=9"], ["a.ip"]],
@@ -189,16 +204,27 @@ describe("which values lost their mark to a remark, over every plan before (AI-P
     ["a mark that is still there", ["a=9? b=1", "a=9? b=1", "a=9? b=2"], []],
     ["two rows of one name", ["a=9? a=1", "a=9 a=9", "a=9 a=9"], ["a.ip"]],
   ])("%s", (_what, texts, told) => {
-    const plans = texts.map(written).reverse();
-    const changes = planChanges(plans.slice(1), plans[0]);
-    const places = plans[0].rows.flatMap((each) => [
-      ...(lostMark(changes, each, null) ? [each.name] : []),
-      ...(lostMark(changes, each, "ip") ? [`${each.name}.ip`] : []),
-    ]);
-    expect(places.sort()).toEqual(told);
+    const lost = notesOf(texts.map(written)).filter(([, note]) => note === LOST_MARK_TEXT);
+    expect(lost.map(([place]) => place).sort()).toEqual(told);
   });
 
-  it("an unmarked value that was marked in any plan before is told, or was given to its device by the remark that took the mark off", () => {
+  // Both notes that say that the assistant put a value on a row, by place.
+  it.each([
+    ["the row whose value it is now, at once", ["a=1 b=9?", "a=9 b=9"], { "a.ip": givenText(1), "b.ip": LOST_MARK_TEXT }],
+    ["and on every later plan", ["a=1 b=9?", "a=9 b=9", "a=9 b=9", "a=9 b=9"], { "a.ip": givenText(1), "b.ip": LOST_MARK_TEXT }],
+    ["two rows got it, and the remark named one", ["a=1 b=2 c=9?", "a=9 b=9 c=9"], { "a.ip": givenText(2), "b.ip": givenText(2), "c.ip": LOST_MARK_TEXT }],
+    ["two rows got a value no plan had marked", ["a=1 b=2", "a=9 b=9"], { "a.ip": givenText(2), "b.ip": givenText(2) }],
+    ["a new row and its name", ["a=1", "a=1 b=9"], { b: givenText(1), "b.ip": givenText(1) }],
+    ["one row has it as its name and its value", ["a=1", "a=1 9=9"], { "9": givenText(1), "9.ip": givenText(1) }],
+    ["a later refinement put it on another row", ["a=1 b=2", "a=9 b=2", "a=9 b=9"], { "a.ip": givenText(1), "b.ip": COPIED_TEXT }],
+    ["it left the plan and a later remark has it", ["a=9 b=2", "a=1 b=2", "a=1 b=9"], { "a.ip": givenText(1), "b.ip": givenText(1) }],
+    ["the draft had it, so it is the person's", ["a=9 b=2", "a=9 b=9"], {}],
+    ["a value with a mark says that alone", ["a=1 b=2", "a=9? b=2"], {}],
+  ])("%s", (_what, texts, told) => {
+    expect(Object.fromEntries(notesOf(texts.map(written)))).toEqual(told);
+  });
+
+  it("an unmarked value that was marked in any plan before is told, and so is every other one that was not in the first text all along", () => {
     // Every history of three plans of two rows over two values, marked by the service's own rule:
     // a value is marked until a remark holds it, or it stands unmarked in the plan before.
     const values = ["8", "9"];
@@ -218,11 +244,14 @@ describe("which values lost their mark to a remark, over every plan before (AI-P
         last.rows.forEach((each, at) => {
           const value = String(each.values.ip);
           const isMarked = (one: DevicePlan) => one.rows.some((r) => r.values.ip === value && r.marks.values.ip !== undefined);
-          if (isMarked(last)) return expect(lostMark(changes, each, "ip")).toBe(false);
+          const note = remarkNote(changes, each, "ip");
+          if (isMarked(last)) return expect(note).toBeNull();
+          // Its own from the draft on, or with a note: never without both a mark and a note.
+          expect(note === null).toBe((text as string[]).includes(value) && one.includes(value) && two.includes(value));
           const step = isMarked(plans[1]) ? 2 : isMarked(plans[0]) ? 1 : 0;
           const lists3 = [one, two, three];
           const isGiven = step > 0 && lists3.slice(step).every((list) => list[at] === value) && lists3[step - 1][at] !== value;
-          expect(lostMark(changes, each, "ip")).toBe(step > 0 && !isGiven);
+          expect(note === LOST_MARK_TEXT).toBe(step > 0 && !isGiven);
           told += step > 0 && !isGiven ? 1 : 0;
         });
       }

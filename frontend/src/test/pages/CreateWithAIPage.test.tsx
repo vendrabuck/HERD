@@ -9,7 +9,7 @@ vi.mock("react-hot-toast", () => {
 });
 
 import { PASSWORD_MANAGER_OPT_OUT } from "@/components/admin/secretFieldGuards";
-import { LOST_MARK_TEXT, NO_SECRETS_TEXT } from "@/lib/devicePlans";
+import { givenText, LOST_MARK_TEXT, NO_SECRETS_TEXT } from "@/lib/devicePlans";
 import { useAuthStore } from "@/stores/authStore";
 import { flushPending } from "../flushPending";
 import { server } from "../mocks/server";
@@ -334,7 +334,7 @@ describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () =>
 });
 
 describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
-  const OPS_FOR_ADMIN = `${stored("ops")}changed, was ${stored("admin")}`;
+  const OPS_FOR_ADMIN = `${stored("ops")}changed, was ${stored("admin")}${givenText(3)}`;
   const earlier = plan({ rows: [row(1), row(2), row(3)] });
   const refined = plan({
     id: PLAN_B,
@@ -351,7 +351,7 @@ describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
     // A value every row holds alike stays in the list when it is a change.
     expect((await cellsOf(1)).slice(1, 4)).toEqual([stored("leaf-01"), stored("10.0.0.1"), OPS_FOR_ADMIN]);
     expect((await cellsOf(2)).slice(1, 4)).toEqual([stored("leaf-02"), `not givenchanged, was ${stored("10.0.0.2")}`, OPS_FOR_ADMIN]);
-    expect((await cellsOf(3)).slice(1, 4)).toEqual([`${stored("spine-01")}new row`, stored("10.0.0.3"), stored("ops")]);
+    expect((await cellsOf(3)).slice(1, 4)).toEqual([`${stored("spine-01")}${givenText(1)}new row`, stored("10.0.0.3"), `${stored("ops")}${givenText(3)}`]);
   });
 
   it("says of an unchanged value that lost its mark that only the remark holds it", async () => {
@@ -368,7 +368,7 @@ describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
     await screen.findByText(/^Made from the plan of/);
     // The login is the same on every row and still stands in the list, where the note can be read.
     expect((await cellsOf(1)).slice(1, 4)).toEqual([`${stored("leaf-01")}starts or ends with a space${LOST_MARK_TEXT}`, `${stored("10.0.0.1")}not found in the text`, `${stored("admin")}${LOST_MARK_TEXT}`]);
-    expect((await cellsOf(2)).slice(1, 4)).toEqual([stored("leaf-02"), `${stored("10.9.9.9")}changed, was ${stored("10.0.0.2")}`, `${stored("admin")}${LOST_MARK_TEXT}`]);
+    expect((await cellsOf(2)).slice(1, 4)).toEqual([stored("leaf-02"), `${stored("10.9.9.9")}changed, was ${stored("10.0.0.2")}${givenText(1)}`, `${stored("admin")}${LOST_MARK_TEXT}`]);
     unmount();
     // With the plan before gone, nothing is known of its marks and nothing is said.
     service.stored.delete(PLAN_A);
@@ -381,7 +381,7 @@ describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
     fakeService(refined);
     const { user } = renderCreateWithAI(PLAN_B);
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      /Could not load the plan this one was made from\. There is no such plan\. *What this plan changed in it is not marked, nor is a value whose mark a remark took off\./,
+      /Could not load the plan this one was made from\. There is no such plan\. *What this plan changed in it is not marked, nor is a value that a remark of yours has\./,
     );
     expect(screen.queryByText(/^Made from the plan of/)).toBeNull();
     await user.type(await passwordBox(), "typed");

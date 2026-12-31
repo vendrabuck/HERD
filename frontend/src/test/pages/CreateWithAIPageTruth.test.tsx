@@ -3,7 +3,7 @@ import { http, HttpResponse } from "msw";
 import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EARLIER_PLANS_MAX } from "@/api/devicePlans";
-import { LOST_MARK_TEXT, MARK_LABELS, OUTCOME_LABELS, PAGE_WORDS } from "@/lib/devicePlans";
+import { COPIED_TEXT, givenText, LOST_MARK_TEXT, MARK_LABELS, OUTCOME_LABELS, PAGE_WORDS } from "@/lib/devicePlans";
 import { useAuthStore } from "@/stores/authStore";
 import type { DevicePlan } from "@/types/devicePlan.types";
 import { flushPending } from "../flushPending";
@@ -138,7 +138,7 @@ function saidByThePage(element: Element): string[] {
 }
 
 describe("Create with AI: a stored text and a word of the page are never one another (AI-PLAN-20)", () => {
-  const WORDS = [...Object.values(PAGE_WORDS), ...Object.values(MARK_LABELS), ...Object.values(OUTCOME_LABELS), LOST_MARK_TEXT];
+  const WORDS = [...Object.values(PAGE_WORDS), ...Object.values(MARK_LABELS), ...Object.values(OUTCOME_LABELS), LOST_MARK_TEXT, givenText(1), givenText(2), COPIED_TEXT];
 
   /** Everywhere the review shows a stored text, with `text` in each place. */
   async function reviewOf(text: string) {
@@ -249,7 +249,7 @@ describe("Create with AI: the plans a plan came from (AI-PLAN-20)", () => {
     fakeService(...plans.slice(2));
     renderCreateWithAI(id(4));
     expect(await screen.findByText(/are gone or too far back to be read\./)).toHaveTextContent(
-      `The plans before the one of ${new Date(plans[2].created_at).toLocaleString()} are gone or too far back to be read. If a remark took the mark off a value before then, the list does not say so.`,
+      `The plans before the one of ${new Date(plans[2].created_at).toLocaleString()} are gone or too far back to be read. If a value came in with a remark before then, the list does not say so.`,
     );
     expect(await screen.findByText(/^Made from the plan of/)).toBeVisible();
     expect((await cellsOf(1))[2]).not.toContain(LOST_MARK_TEXT);

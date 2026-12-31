@@ -246,8 +246,16 @@ export const MARK_LABELS: Record<DevicePlanMark, string> = {
   hidden_characters: "holds characters that do not show",
 };
 
-/** On a value whose mark a remark took off, in this refinement or an earlier one (`lostMark`). */
+/**
+ * On a value with no mark that a remark has, of this refinement or an earlier one
+ * (`remarkNote`). First, one whose mark the remark took off.
+ */
 export const LOST_MARK_TEXT = "not found in your earlier text, but a remark of yours has the same value";
+/** One that the assistant put on `rows` rows in the refinement whose remark has it. */
+export const givenText = (rows: number) =>
+  `a remark of yours has this value; the assistant put it on ${rows === 1 ? "this row" : `${rows} rows, this one among them`}`;
+/** One that was first on another row, by a remark that has it, and later on this one. */
+export const COPIED_TEXT = "a remark of yours has this value; a later refinement put it on this row";
 
 /**
  * Every other word the review puts where a value or a name could stand, or beside one. A
@@ -337,8 +345,8 @@ export interface PlanChanges {
   before: ReadonlyMap<number, DevicePlanRow>;
   /** The names the earlier plan had and this one has not, but for rows it wrote or may have. */
   removed: string[];
-  /** The names and values that carry `LOST_MARK_TEXT`, by `placeOf`. */
-  lostMarks: ReadonlySet<string>;
+  /** What the names and values say that a remark of the person's has, by `placeOf`. */
+  remarkNotes: ReadonlyMap<string, string>;
 }
 
 /** The plans before one, for what changed and which marks a remark took off (AI-PLAN-20). */
@@ -351,7 +359,7 @@ export interface EarlierPlans {
 
 /** `earlier` holds the plans before `plan`, the one it was made from first. */
 export function planChanges(earlier: readonly DevicePlan[], plan: DevicePlan): PlanChanges {
-  return { ...rowsBefore(earlier[0], plan), lostMarks: lostMarks(earlier, plan) };
+  return { ...rowsBefore(earlier[0], plan), remarkNotes: remarkNotes(earlier, plan) };
 }
 
 function rowsBefore(earlier: DevicePlan, plan: DevicePlan): Pick<PlanChanges, "before" | "removed"> {
@@ -389,55 +397,73 @@ const textAt = (row: DevicePlanRow, key: string | null) => {
 const isMarkedAt = ({ marks }: DevicePlanRow, key: string | null) =>
   (key === null ? marks.name : ownValue(marks.values, key))?.includes("not_in_text") === true;
 
-/**
- * The places whose value HERD once did not find in the person's text, and that carry no mark
- * now. Since a plan marks a value by the value alone, one that lost its mark stands in the
- * remark of that refinement (AI-PLAN-7), maybe for another device. The service forgets it
- * then, so the marks of every plan before are read here, the newest first.
- *
- * One place is left out: a row that was there before that refinement, held another value, and
- * got this one from it, which is what a remark that gives a device a value does. A new row is
- * not: the assistant may have renamed the one it invented the value for.
- */
-function lostMarks(earlier: readonly DevicePlan[], plan: DevicePlan): Set<string> {
-  // For each text, the refinement that took its mark off: 0 is `plan`, 1 the plan before.
-  const takenOffIn = new Map<string, number>();
-  earlier.forEach((each, index) => {
-    for (const row of each.rows) {
-      for (const key of placesOf(row)) {
-        const text = textAt(row, key);
-        if (text !== undefined && isMarkedAt(row, key) && !takenOffIn.has(text)) takenOffIn.set(text, index);
-      }
-    }
-  });
-  const lost = new Set<string>();
-  if (takenOffIn.size === 0) return lost;
-  const plans = [plan, ...earlier];
-  const steps = earlier.map((each, index) => rowsBefore(each, plans[index]).before);
-  /** The refinement that gave a row that was there the text it has now, or null. */
-  const givenIn = (row: DevicePlanRow, key: string | null): number | null => {
-    const text = textAt(row, key);
-    let now = row;
-    for (const [index, before] of steps.entries()) {
-      const was = before.get(now.number);
-      if (was === undefined) return null;
-      if (textAt(was, key) !== text) return index;
-      now = was;
-    }
-    return null;
-  };
-  for (const row of plan.rows) {
-    for (const key of placesOf(row)) {
-      const step = takenOffIn.get(textAt(row, key) ?? "");
-      if (step !== undefined && !isMarkedAt(row, key) && givenIn(row, key) !== step) lost.add(placeOf(row, key));
-    }
-  }
-  return lost;
+/** Which refinement put on a row the text it has at `key`: 0 is the last one. */
+interface Got {
+  step: number;
+  /** The row itself was new then; the assistant may have renamed one. */
+  isNew: boolean;
 }
 
-/** Whether the name (`key` null) or value of a row stands without the mark it once had (`lostMarks`). */
-export const lostMark = (changes: PlanChanges | null, row: DevicePlanRow, key: string | null): boolean =>
-  changes?.lostMarks.has(placeOf(row, key)) === true;
+/**
+ * What to say beside each name and value with no mark that is not the person's own from the
+ * draft on. A plan marks a value by the value alone, so a remark that has a value takes the
+ * mark off every row that holds it, or never lets one appear (AI-PLAN-7), and the service
+ * keeps no remark. But a value that stands unmarked in a plan, and did not in the plan before,
+ * is in the remark between them; so the marks of every plan before are read here, the newest
+ * first. Which row or field the remark meant is not known, so every row that holds such a
+ * value says so (AI-PLAN-20): that its mark was taken off, that this refinement put it there,
+ * or that a later one did.
+ */
+function remarkNotes(earlier: readonly DevicePlan[], plan: DevicePlan): Map<string, string> {
+  const plans = [plan, ...earlier];
+  const marked = earlier.map((each) => textsOf(each, true));
+  const unmarked = earlier.map((each) => textsOf(each, false));
+  const steps = earlier.map((each, index) => rowsBefore(each, plans[index]).before);
+  const notes = new Map<string, string>();
+  const given: { row: number; place: string; text: string }[] = [];
+  for (const row of plan.rows) {
+    for (const key of placesOf(row)) {
+      const text = textAt(row, key) ?? "";
+      // The last refinement whose earlier plan did not hold it unmarked: its remark has it.
+      const remark = unmarked.findIndex((texts) => !texts.has(text));
+      const takenOffIn = marked.findIndex((texts) => texts.has(text));
+      if (isMarkedAt(row, key) || (remark === -1 && takenOffIn === -1)) continue;
+      const got = gotIn(steps, row, key);
+      const place = placeOf(row, key);
+      if (got === null || (takenOffIn !== -1 && (got.isNew || got.step !== takenOffIn))) notes.set(place, LOST_MARK_TEXT);
+      else if (got.step !== remark) notes.set(place, COPIED_TEXT);
+      else given.push({ row: row.number, place, text });
+    }
+  }
+  const rowsGiven = new Map<string, Set<number>>();
+  for (const { row, text } of given) rowsGiven.set(text, (rowsGiven.get(text) ?? new Set()).add(row));
+  for (const { place, text } of given) notes.set(place, givenText(rowsGiven.get(text)?.size ?? 1));
+  return notes;
+}
+
+/** Every text a plan holds with the mark "not found in the text", or without it. */
+function textsOf(plan: DevicePlan, isMarked: boolean): Set<string> {
+  return new Set(
+    plan.rows.flatMap((row) => placesOf(row).filter((key) => isMarkedAt(row, key) === isMarked).map((key) => textAt(row, key) ?? "")),
+  );
+}
+
+/** Null when the row had it in the oldest plan already. `steps` holds each plan's rows in the one before it. */
+function gotIn(steps: readonly PlanChanges["before"][], row: DevicePlanRow, key: string | null): Got | null {
+  const text = textAt(row, key);
+  let now = row;
+  for (const [step, before] of steps.entries()) {
+    const was = before.get(now.number);
+    if (was === undefined) return { step, isNew: true };
+    if (textAt(was, key) !== text) return { step, isNew: false };
+    now = was;
+  }
+  return null;
+}
+
+/** What is said of the name (`key` null) or a value of a row that a remark has, or null (`remarkNotes`). */
+export const remarkNote = (changes: PlanChanges | null, row: DevicePlanRow, key: string | null): string | null =>
+  changes?.remarkNotes.get(placeOf(row, key)) ?? null;
 
 /**
  * The plan's fields but its password fields, in the template's order, in two parts: the
@@ -463,7 +489,7 @@ export function planColumns(plan: DevicePlan, changes: PlanChanges | null = null
     // Two whole numbers can read alike here and be stored apart.
     if (plan.rows.some((row) => !isExact(ownValue(row.values, column.key)))) return false;
     const isChanged = plan.rows.some(
-      (row) => valueBefore(changes, row, column.key) !== null || lostMark(changes, row, column.key),
+      (row) => valueBefore(changes, row, column.key) !== null || remarkNote(changes, row, column.key) !== null,
     );
     return cells.length > 1 && !isChanged && cells.every((cell) => cell === cells[0]);
   };

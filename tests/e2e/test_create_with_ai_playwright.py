@@ -46,6 +46,7 @@ WAIT_MS = 30_000
 # What the mock's `invent-value` fills in (`INVENTED_VALUE` in `infra/ai-mock/ai_mock.py`).
 INVENTED_VALUE = "203.0.113.99"
 LOST_MARK = "not found in your earlier text, but a remark of yours has the same value"
+PUT_ON_THIS_ROW = "a remark of yours has this value; the assistant put it on this row"
 PAGE = f"{HOST_BASE_URL}/admin/create-with-ai"
 STORED_JS = "() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, history.state])"
 
@@ -232,6 +233,7 @@ def test_a_draft_that_makes_no_plan_says_why_and_an_invented_value_is_marked(pw_
     expect(_row(page, first)).to_contain_text(INVENTED_VALUE)
     expect(_row(page, first)).not_to_contain_text("not found in the text")
     expect(_row(page, second)).to_contain_text("changed, was no value")
+    expect(_row(page, second)).to_contain_text(PUT_ON_THIS_ROW)
     expect(_row(page, second)).not_to_contain_text("not found")
 
     # A second remark, about something else, does not take the note away.
@@ -241,6 +243,7 @@ def test_a_draft_that_makes_no_plan_says_why_and_an_invented_value_is_marked(pw_
     expect(_row(page, third)).to_contain_text("new row", timeout=WAIT_MS)
     assert page.url != address
     expect(_row(page, first)).to_contain_text(LOST_MARK)
+    expect(_row(page, second)).to_contain_text(PUT_ON_THIS_ROW)
     expect(_row(page, second)).not_to_contain_text("not found")
 
 

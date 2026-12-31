@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { useEarlierDevicePlans } from "@/api/devicePlans";
 import { useHeldFailure } from "@/hooks/useHeldFailure";
 import { planChanges } from "@/lib/devicePlans";
@@ -14,10 +15,11 @@ export function useEarlierPlans(plan: DevicePlan, isAsked: boolean) {
   const query = useEarlierDevicePlans(from);
   const state = loadState(useHeldFailure(query));
   const earlier = from !== null && state === "loaded" ? (query.data ?? null) : null;
+  const changes = useMemo(() => (earlier === null ? null : planChanges(earlier.plans, plan)), [earlier, plan]);
   return {
     query,
     earlier,
     isLoading: from !== null && state === "loading",
-    changes: earlier === null ? null : planChanges(earlier.plans, plan),
+    changes,
   };
 }

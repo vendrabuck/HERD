@@ -6,12 +6,11 @@ import {
   cellOf,
   countedDevices,
   isPasswordField,
-  LOST_MARK_TEXT,
-  lostMark,
   MARK_LABELS,
   OUTCOME_LABELS,
   PAGE_WORDS,
   planColumns,
+  remarkNote,
   valueBefore,
   type PlanCell,
   type PlanChanges,
@@ -24,8 +23,8 @@ import type { DevicePlan, DevicePlanField, DevicePlanRow } from "@/types/deviceP
  * Every row and every value of a stored plan, as text and never cut (AI-PLAN-20): the
  * values all rows hold alike once above the list, the rest in it, each with its marks, and
  * for each row what the rehearsal said or, after the confirm, what became of it. With
- * `changes`, each value and row that the plan before had not is marked, and each value whose
- * mark a remark took off.
+ * `changes`, each value and row that the plan before had not is marked, and each value with no
+ * mark that a remark of the person's has says so.
  *
  * Nothing scrolls sideways, whatever the template holds: a row's own values stand in one cell,
  * each under its label, in as many lines as they need, and its name and what inventory said of
@@ -45,6 +44,8 @@ export function PlanRows({ plan, changes }: { plan: DevicePlan; changes: PlanCha
           Compare every row with your list. &quot;{MARK_LABELS.not_in_text}&quot; asks you to look at a value: HERD did
           not find it as a word of its own in what you wrote. You may have typed it all the same, inside a longer entry
           such as 10,20. A value without this mark can still be wrong or belong to another device.
+          {changes !== null &&
+            " A value that came in with a remark of yours carries no such mark, whatever row the assistant put it on. A note says so on each row that holds it, since HERD cannot tell which row you meant."}
         </p>
       )}
       {(shared.length > 0 || passwords.length > 0) && (
@@ -117,7 +118,7 @@ function PlanRow({
             {row.marks.name.map((mark) => (
               <Note key={mark} tone="look">{MARK_LABELS[mark]}</Note>
             ))}
-            {lostMark(changes, row, null) && <Note tone="look">{LOST_MARK_TEXT}</Note>}
+            {remarkNote(changes, row, null) !== null && <Note tone="look">{remarkNote(changes, row, null)}</Note>}
             {changes !== null && !changes.before.has(row.number) && <Note tone="change">{PAGE_WORDS.newRow}</Note>}
           </Notes>
         </div>
@@ -136,7 +137,7 @@ function PlanRow({
                   <bdi>{containedText(column.label)}</bdi>
                 </dt>
                 <dd className="text-gray-900">
-                  <Cell cell={cellOf(row, column)} was={valueBefore(changes, row, column.key)} isMarkLost={lostMark(changes, row, column.key)} />
+                  <Cell cell={cellOf(row, column)} was={valueBefore(changes, row, column.key)} note={remarkNote(changes, row, column.key)} />
                 </dd>
               </div>
             ))}
@@ -155,7 +156,7 @@ function passwordText(plan: DevicePlan, field: DevicePlanField): string {
 }
 
 /** What a device holds under one field, and what the page says of it. */
-function Cell({ cell, was = null, isMarkLost = false }: { cell: PlanCell; was?: { text: string | null } | null; isMarkLost?: boolean }) {
+function Cell({ cell, was = null, note = null }: { cell: PlanCell; was?: { text: string | null } | null; note?: string | null }) {
   return (
     <>
       <Held cell={cell} />
@@ -170,7 +171,7 @@ function Cell({ cell, was = null, isMarkLost = false }: { cell: PlanCell; was?: 
             {PAGE_WORDS.changed} {was.text === null ? PAGE_WORDS.noValue : <StoredText>{was.text}</StoredText>}
           </Note>
         )}
-        {isMarkLost && <Note tone="look">{LOST_MARK_TEXT}</Note>}
+        {note !== null && <Note tone="look">{note}</Note>}
       </Notes>
     </>
   );

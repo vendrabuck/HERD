@@ -20,7 +20,7 @@ export function EarlierPlans({ query, earlier, isLoading, changes }: ReturnType<
       <ReadFailure
         what="the plan this one was made from"
         query={query}
-        note="What this plan changed in it is not marked, nor is a value whose mark a remark took off."
+        note="What this plan changed in it is not marked, nor is a value that a remark of yours has."
       />
       {earlier !== null && changes !== null && (
         <>
@@ -43,7 +43,7 @@ export function EarlierPlans({ query, earlier, isLoading, changes }: ReturnType<
           {!earlier.isWhole && (
             <PlanNotice tone="warning">
               The plans before the one of {new Date(earlier.plans[earlier.plans.length - 1].created_at).toLocaleString()} are gone or
-              too far back to be read. If a remark took the mark off a value before then, the list does not say so.
+              too far back to be read. If a value came in with a remark before then, the list does not say so.
             </PlanNotice>
           )}
         </>
