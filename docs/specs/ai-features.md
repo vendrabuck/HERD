@@ -3325,20 +3325,29 @@ page yet.
   A value occurs only as whole words, in the same case. White space, `; | = < >`, brackets,
   quotation marks, commas, colons, and apostrophes end a word; `.`, `!`, and `?` do at its
   end. A comma does not in a number, whatever sign or unit stands beside it (`1,000`,
-  `-1,500`, `0,5mm`, `1,000.50`, `1,500-9,000`), nor a space that does not break between
-  groups of three digits; nor a colon between two numbers (`10:22`, `10:22pm`), before a
-  number after a date or a word with a slash (`2026-12-31T10:22`, `Ethernet1/1:3`), or where
-  a word has several (`00:11:22`, `fe80::1`); nor an apostrophe, or a backtick, between two
-  letters or digits; nor the brackets of a pattern of names (`leaf[01-40]`). So two numbers
-  with a comma alone between them (`10,20`) carry the mark, and digits grouped by a plain
-  space (`1 000`) are read as two numbers. Every other character joins: 22 is not in
-  `leaf-22` or `eth1/22`, `leaf-01` not in `leaf-01-old`, and neither end is in
-  `10.0.0.1-10.0.0.9`. The one exception is an address before its prefix length
-  (`10.0.0.1/24`). \
+  `-1,500`, `0,5mm`, `1,000.50`, `1,500-9,000`, `1,500,VLAN 20`), nor a thin space or one
+  that does not break between groups of three digits; nor a colon between two numbers
+  (`10:22`, `10:22pm`), before a number after a date or a word with a slash
+  (`2026-12-31T10:22`, `Ethernet1/1:3`), or where a word has several (`00:11:22`,
+  `fe80::1`); nor an apostrophe, or a backtick, between two letters or digits; nor the
+  brackets of a pattern of names (`leaf[01-40]`, `10.0.0.[1-5]`) or of a version (`9.3(10)`,
+  `15.2(7)E3`). Every other character joins: 22 is not in `leaf-22` or `eth1/22`, `leaf-01`
+  not in `leaf-01-old`, and neither end is in `10.0.0.1-10.0.0.9`. The one exception is an
+  address before its prefix length (`10.0.0.1/24`). \
+  In doubt a value is marked, though the person wrote it: two numbers with a comma alone
+  between them (`10,20`), or a row that starts `10,200,leaf-01`. Some parts of a longer
+  whole the rule cannot tell, and they carry no mark: digits grouped by a plain space
+  (`1 000`) are read as two numbers, `USD1,500` and `0,5,rack 4` as cells of a list,
+  `31Dec10:22` as a name and a port, and `10.0.0.(1-5)` as an address and a remark. \
+  A value with no mark that the text or remark holds is there as one run of characters, with
+  no letter or digit right before or right after it. That bound is necessary and not
+  sufficient: 1 stands so in `1,500`. The pairs in
+  `services/ai-orchestrator/tests/data/values_in_a_text.json` hold the cases it cannot see. \
   A refinement marks a value that is in neither the remark nor, by the earlier plan's marks,
-  the text before it. The mark says nothing of the row or the field the person meant. \
+  the text before it. So a value the remark writes for one device loses its mark on every
+  row that holds it. The mark says nothing of the row or the field the person meant. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`plan_rows`, `value_marks`, `KnownText`, `word_ends`, `occurs_in`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_value_is_in_the_text_only_as_it_is_written`, `test_a_refinement_knows_what_either_text_held`, `test_a_value_the_text_held_anywhere_stays_known`, `test_spaces_at_the_ends_and_characters_that_do_not_show_are_marked`, `test_a_row_names_what_the_template_fills_what_is_missing_and_what_waits`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_value_is_in_the_text_only_as_it_is_written`, `test_a_value_shown_as_the_persons_own_stands_alone_in_the_text`, `test_a_refinement_knows_what_either_text_held`, `test_a_value_the_text_held_anywhere_stays_known`, `test_spaces_at_the_ends_and_characters_that_do_not_show_are_marked`, `test_a_row_names_what_the_template_fills_what_is_missing_and_what_waits`)
 - **AI-PLAN-8.** Every plan is rehearsed before it is stored, by inventory's own dry run of
   its device import with `create_only=true` (INV-BULK-31), carrying a fixed stand-in for each
   password nobody has typed; only the function that builds that body knows the stand-in. A

@@ -5,6 +5,7 @@ issue #2592)."""
 import ast
 import dataclasses
 import json
+import random
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -123,130 +124,63 @@ def test_a_long_explanation_is_cut_and_a_value_of_the_wrong_kind_is_kept():
 # --- The marks -------------------------------------------------------------------------
 
 
-HELD = [
-    # White space, signs, brackets, and quotation marks end a word.
-    *((text, 22) for text in ("22", "a 22 b", "a\t22\tb", "a\r\n22\r\nb", "a\u00a022", "a,22,b")),
-    *((text, 22) for text in ("a;22;b", "a|22|b", "port=22", "port:22", "port: 22", "<22>")),
-    *((text, 22) for text in ("(22)", "[22]", "{22}", "'22'", '"22"', "`22`", "\u201c22\u201d")),
-    # So does the end of a sentence.
-    *((text, 22) for text in ("x 22.", "is it 22?", "22!", "22...", "22, 23", "22: ssh")),
-    ("port 22", 22.0),
-    ("port 22.5", 22.5),
-    ("offset -1", -1),
-    ("say true", True),
-    # A value may hold any of them itself.
-    ("cfg /etc/herd/x.conf", "/etc/herd/x.conf"),
-    ("name leaf_01.lab-2", "leaf_01.lab-2"),
-    ("rack A 12 here", "rack A 12"),
-    ("Ethernet1/1", "Ethernet1/1"),
-    ("a (b) c", "(b)"),
-    ("leaf(1", "leaf(1"),
-    ("a(1)b", "(1)"),
-    ("O'Brien", "O'Brien"),
-    ("caf\u00e9 x", "caf\u00e9"),
-    ("at 10.0.0.1:22", "10.0.0.1:22"),
-    ("00:11:22:33:44:55", "00:11:22:33:44:55"),
-    ("leaf-01,10.0.0.1,22,admin", "leaf-01"),
-    ("leaf-01,10.0.0.1,22,admin", 22),
-    ("- leaf-01 - 10.0.0.1 -", "leaf-01"),
-    ("leaf-01(10.0.0.1)", "10.0.0.1"),
-    ("leaf-01:10.0.0.1", "leaf-01"),
-    # An address stands before a port, and before the length of its prefix.
-    ("leaf-01: 10.0.0.1:22", "10.0.0.1"),
-    ("leaf-01: 10.0.0.1:22", 22),
-    ("[fe80::1]:22", "fe80::1"),
-    ("[fe80::1]:22", 22),
-    ("leaf-01 10.0.0.1/24.", "10.0.0.1"),
-    ("leaf-01 fe80::1/64, up", "fe80::1"),
-    # A list of cells, though digits stand on both sides of a comma or a colon.
-    ("10,200,leaf-01", 200),
-    ("1,192.168.0.1", "192.168.0.1"),
-    ("1,00:11:22:33:44:55", "00:11:22:33:44:55"),
-    ("1,0a:11:22:33:44:55", "0a:11:22:33:44:55"),
-    ("22,1/1", 22),
-    ("10.100.200.100,22", 22),
-    ("vlans 5,10,15-20", 10),
-    ("22:10.0.0.1", "10.0.0.1"),
-    ("eth1/1:leaf-02", "leaf-02"),
-    ("vlan:22,port:23", 22),
-    # A number, a time, and a quoted word as a whole.
-    ("mtu 1,500, vlan 20", "1,500"),
-    ("at 10:22, then", "10:22"),
-    ("'10:22'", "10:22"),
-    ("leaf[22]", 22),
-    # The first place is a part of a word and a later one is not.
-    ("leaf-22 port 22", 22),
-]
-NOT_HELD = [
-    # A part of a longer word, number, or range.
-    *((text, 22) for text in ("leaf-22", "sw_22", "leaf.22", "22-leaf", "eth1/22", "tcp/22")),
-    *((text, 22) for text in ("22/tcp", "122", "221", "022", "22.0", "0.22", "-22", "+22", "22%")),
-    *((text, 22) for text in ("22ms", "#22", "*22*", "22-24", "22..24", "22,000", "22\u0662")),
-    *((text, "leaf-01") for text in ("leaf-01-old", "old-leaf-01", "leaf-01x", "leaf-01.lab")),
-    *((text, "leaf") for text in ("leaf_01", "\u00e9leaf", "leaf\u00e9", "\u4e2dleaf", "leaf@lab")),
-    ("vlan-10", 10),
-    ("1,000 of them", 1),
-    # A part of a number with a sign, a unit, or a mark beside it.
-    *((text, 1) for text in ("mtu 1,500, vlan 20", "1,500: mtu", "1,500.50", "1,500MB", "1,500%")),
-    *(
-        (text, 1)
-        for text in ("1,500-byte", "1,500-9,000", "1,500/9,000", "1,500\u2019s", "'1,500'")
-    ),
-    *((text, 1) for text in ("1\u00a0500", "1\u202f500")),
-    *((text, 500) for text in ("$1,500", "-1,500", "~1,500", "mtu:1,500", "(1,500)", "1,500*")),
-    *((text, "000") for text in ("1,500-9,000", "1,500/9,000", "1,500\u20139,000")),
-    ("0,5mm", 0),
-    ("1.500,50", 50),
-    ("rack 4,000, row 2", "rack 4"),
-    ("/etc/herd/conf", "herd"),
-    ("O'Brien", "Brien"),
-    ("O`Brien", "Brien"),
-    ("leaf[01-40]", "leaf"),
-    ("leaf[01:40]", "leaf"),
-    ("spine{1..4}", "spine"),
-    ("spine-[1,2]", "spine-"),
-    ("cafe\u0301", "cafe"),
-    ("leaf\u200b-01", "leaf"),
-    # A part of an address, a hardware address, or a time.
-    *((text, 22) for text in ("10.0.22.1", "00:11:22:33:44:55", "mac:00:11:22:33:44:55")),
-    *((text, 22) for text in ("a,00:11:22:33:44:55,b", "fe80::22", "fe80::22,up", "at 10:22")),
-    *((text, 10) for text in ("10:22pm", "'10:22'", "10:22/tcp", "10:22-11:30", "1:10.5")),
-    ("10:22-11:30", 30),
-    ("2026-12-31T10:22", 22),
-    ("2026-12-31T10:22Z", "2026-12-31T10"),
-    ("Ethernet1/1:3", 3),
-    ("Ethernet1/1:3", "Ethernet1/1"),
-    ("10.0.0.1/24:22", "10.0.0.1"),
-    *((text, "10.0.0.1") for text in ("10.0.0.12", "110.0.0.1", "10.0.0.1.5", "::ffff:10.0.0.1")),
-    ("10.0.0.1-10.0.0.9", "10.0.0.1"),
-    ("10.0.0.1-10.0.0.9", "10.0.0.9"),
-    ("10.0.0.1", "10.0.0"),
-    ("10.0.0.1/24", 24),
-    ("22/24", 22),
-    ("fe80::1:5", "fe80::1"),
-    ("fe80::1", "::1"),
-    ("fe80:: x", "fe80"),
-    # Another case, another form, another spacing, and nothing.
-    ("Leaf-01", "leaf-01"),
-    ("cafe\u0301", "caf\u00e9"),
-    ("10-0-0-1", "10.0.0.1"),
-    ("a.b", "a+b"),
-    ("leaf-\n01", "leaf-01"),
-    ("rack  A", "rack A"),
-    ("leaf-01", "-01"),
-    ("say 1", True),
-    ("untrue", True),
-    ("", "leaf-01"),
-    ("leaf-01", ""),
-]
+# Each pair is a value, a text, one of the kinds below, and why.
+PAIRS = json.loads((Path(__file__).parent / "data" / "values_in_a_text.json").read_text())
+# The person wrote the value; they did, and a mark asks them to look all the same; they did
+# not; they did not, and the rule cannot tell (AI-PLAN-7 names these limits).
+MARKED = {"own": False, "look": True, "not_own": True, "limit": False}
 
 
-@pytest.mark.parametrize(
-    ("text", "value", "held"),
-    [(*pair, True) for pair in HELD] + [(*pair, False) for pair in NOT_HELD],
+def test_a_value_is_in_the_text_only_as_it_is_written():
+    """Every pair of the data file. A `not_own` pair with no mark shows an invented value as
+    the person's: the rule is wrong, not the pair."""
+    wrong = [
+        (kind, value, text, why)
+        for value, text, kind, why in PAIRS
+        if KnownText(text).holds(value) is MARKED[kind]
+    ]
+    assert wrong == []
+    assert {kind for _, _, kind, _ in PAIRS} == set(MARKED)
+
+
+_PIECES = (
+    *("22", "1", "500", "000", "7", "leaf-01", "leaf", "T", "pm", "a", "E3", "caf\u00e9", "\u0662"),
+    *("10.0.0.1", "fe80::1", "00:11:22:33:44:55", "Ethernet1/1", "9.3(10)", "1,500", "10:22"),
+    *("2026-12-31", "10-20", "/24", "0,5", " ", "\t", "\n", "\u00a0", "\u2019", "\u201c"),
+    *",.:/-_=@#$%+()[]{}<>|;\"'`",
 )
-def test_a_value_is_in_the_text_only_as_it_is_written(text, value, held):
-    assert KnownText(text).holds(value) is held
+
+
+def _stands_alone(value: str, text: str) -> bool:
+    """Whether `value` is in `text` with no letter or digit right before or right after it."""
+    return any(
+        text.startswith(value, at)
+        and not text[max(at - 1, 0) : at].isalnum()
+        and not text[at + len(value) :][:1].isalnum()
+        for at in range(len(text))
+    )
+
+
+def test_a_value_shown_as_the_persons_own_stands_alone_in_the_text():
+    """The bound any correct rule keeps, however it is written: a value with no mark is in the
+    text as one run of characters, and never the middle of a word or a number.
+
+    It is necessary and not sufficient: 1 stands alone in `1,500`, and 22 in `10:22`. The
+    pairs of the data file hold the cases this bound cannot see.
+    """
+    draw = random.Random(2592)
+    own = marked = 0
+    for _ in range(1500):
+        text = "".join(draw.choices(_PIECES, k=draw.randint(1, 8)))
+        known = KnownText(text)
+        runs = {text[at : at + draw.randint(1, 6)] for at in range(len(text))}
+        for value in sorted(runs | set(draw.choices(_PIECES, k=4))):
+            if known.holds(value):
+                own += 1
+                assert _stands_alone(value, text), (value, text)
+            else:
+                marked += 1
+    assert own > 1000 and marked > 5000
 
 
 def test_a_refinement_knows_what_either_text_held():
