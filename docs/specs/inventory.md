@@ -249,7 +249,7 @@ in the same order (INV-STATUS-11).
 | GET | `/device-groups/visible-devices?user_id` | the user themself, or any admin | 200 | INV-VIS-8, INV-VIS-9 |
 | GET | `/device-groups/device/{id}` | any signed-in user (non-admins: visible devices only) | 200 | INV-GRP-10 to INV-GRP-13, INV-VIS-6 |
 | GET | `/devices/export`, `/templates/export` | admin | 200 | INV-BULK-1 to INV-BULK-3, INV-BULK-19, INV-BULK-21, INV-BULK-29, INV-CSV-1, INV-CSV-2 |
-| POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-TPL-32, INV-TPL-35, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-BULK-30, INV-BULK-31 (`create_only`, the device import), INV-CSV-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-COL-8 |
+| POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-TPL-32, INV-TPL-35, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-BULK-30, INV-BULK-31 (`create_only`), INV-CSV-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-COL-8 |
 | `/devices/{id}/config-versions...`, `/devices/{id}/apply-jobs`, `/apply-jobs/...` | | see `device-configuration.md` | | none here |
 
 `GET /devices` takes `template_id`, `topology_type`, `status`, `dut_only`, `search`,
@@ -457,7 +457,7 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
 - **INV-TPL-30.** A template has no creator field. Create leaves `modified_by` null; an
   update, through `PUT /templates/{id}` or a bulk import, records the caller's id as
   `modified_by`, and an update that changes a stored value advances `updated_at`. \
-  Enforced in: `services/inventory/app/routers/templates.py` (`update_template_by_id`); `services/inventory/app/services/template_service.py` (`create_template`, `update_template`); `services/inventory/app/services/bulk_service.py` (`_import_template_rows`); `services/inventory/app/models/template.py` (`DeviceTemplate`) \
+  Enforced in: `services/inventory/app/routers/templates.py` (`update_template_by_id`); `services/inventory/app/services/template_service.py` (`create_template`, `update_template`); `services/inventory/app/services/bulk_service.py` (`_import_template_row`); `services/inventory/app/models/template.py` (`DeviceTemplate`) \
   Pinned by: `services/inventory/tests/test_device_audit.py` (`test_template_driver_and_hypervisor_updates_stamp_the_editor`, `test_bulk_import_stamps_the_importing_user`)
 - **INV-TPL-16.** An update whose body names `driver_id` or `hypervisor_id` re-runs the
   create-time requirements of INV-TPL-9, INV-TPL-11, and INV-TPL-12 and the
@@ -632,7 +632,7 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   device create and a device import row refuse a dynamic template before inserting);
   a template import updates each row through `update_template` and commits it on its
   own, while a dry run holds every row it updated until the rehearsal ends. \
-  Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_lock_template_row`, `_refuse_password_field_change_with_instances`, `PASSWORD_FIELD_IN_USE_DETAIL`); `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`, `_dynamic_template_and_field_data`); `services/common/herd_common/field_masking.py` (`password_keys_not_kept`); `services/inventory/app/services/bulk_service.py` (`_import_template_rows`) \
+  Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_lock_template_row`, `_refuse_password_field_change_with_instances`, `PASSWORD_FIELD_IN_USE_DETAIL`); `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`, `_dynamic_template_and_field_data`); `services/common/herd_common/field_masking.py` (`password_keys_not_kept`); `services/inventory/app/services/bulk_service.py` (`_import_template_row`) \
   Pinned by: `services/inventory/tests/test_dynamic_template_instance_lock_live_pg.py` (`test_an_open_instance_create_makes_the_update_wait_and_then_refuse_it`, `test_an_open_update_makes_the_instance_create_wait_and_store_the_new_fields`, `test_a_generated_name_retry_reads_the_template_again_after_its_rollback`, `test_an_update_that_waited_judges_the_sections_stored_while_it_waited`); `services/common/tests/test_field_masking.py` (`test_each_change_to_a_templates_fields_keeps_or_drops_its_password_keys`, `test_a_duplicate_stored_key_is_one_password_key`, `test_a_stored_template_with_no_password_field_keeps_everything`); `services/inventory/tests/test_dynamic_template_password_fields.py` (`test_a_password_field_change_is_refused_while_an_instance_exists`, `test_a_password_field_change_is_allowed_with_no_instance`, `test_a_password_field_change_is_allowed_once_the_instances_are_torn_down`, `test_an_edit_that_keeps_every_password_field_is_allowed_with_an_instance`, `test_an_update_without_sections_is_allowed_with_an_instance`, `test_a_device_templates_password_field_change_is_not_refused`, `test_a_template_import_row_that_renames_a_password_field_is_rejected`, `test_the_refusal_text_is_the_one_the_service_raises`)
 - **INV-TPL-32.** A `device` or `dynamic` template may not hold two different field
   keys that differ only in case (`ip` and `IP`), in one section or in two: the sandbox
@@ -716,7 +716,7 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   its insert sees it and stops before any recipe step. A template import rejects the
   row with the same words. What the rule does not hold: the template's sections, and a
   driver package's file replaced in place (INV-DRV-12). \
-  Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_lock_template_row`, `_refuse_recipe_change_with_instances`, `_instance_device_count`, `DRIVER_IN_USE_DETAIL`, `HYPERVISOR_IN_USE_DETAIL`); `services/inventory/app/services/live_ledger.py` (`refuse_while_live_rows`, `live_rows`, `set_lock_timeout`, `refuse_lock_timeout`, `DRIVER_LIVE_ROWS_DETAIL`, `HYPERVISOR_LIVE_ROWS_DETAIL`, `ROW_BUSY_DETAIL`); `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`, `_dynamic_template_and_field_data`); `services/inventory/app/services/bulk_service.py` (`_import_template_rows`) \
+  Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_lock_template_row`, `_refuse_recipe_change_with_instances`, `_instance_device_count`, `DRIVER_IN_USE_DETAIL`, `HYPERVISOR_IN_USE_DETAIL`); `services/inventory/app/services/live_ledger.py` (`refuse_while_live_rows`, `live_rows`, `set_lock_timeout`, `refuse_lock_timeout`, `DRIVER_LIVE_ROWS_DETAIL`, `HYPERVISOR_LIVE_ROWS_DETAIL`, `ROW_BUSY_DETAIL`); `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`, `_dynamic_template_and_field_data`); `services/inventory/app/services/bulk_service.py` (`_import_template_row`) \
   Pinned by: `services/inventory/tests/test_dynamic_template_recipe_held_by_instances.py` (`test_a_recipe_change_is_refused_exactly_while_an_instance_of_the_template_exists`, `test_the_change_is_allowed_once_the_instances_are_torn_down`, `test_the_hypervisor_of_a_template_with_an_instance_cannot_be_deleted`, `test_the_refusals_come_after_the_body_checks_and_before_the_password_rule`, `test_a_template_import_row_that_moves_the_recipe_is_rejected`, `test_the_refusal_texts_are_the_ones_the_service_raises`); `services/inventory/tests/test_dynamic_template_instance_lock_live_pg.py` (`test_an_open_instance_create_makes_a_recipe_change_wait_and_then_refuse_it`, `test_an_open_recipe_change_makes_the_instance_create_wait_and_commits_first`, `test_a_recipe_change_that_waited_judges_the_value_stored_while_it_waited`); `services/inventory/tests/test_live_ledger_rows.py` (`test_the_texts_are_the_ones_the_specification_states`, `test_a_recipe_change_is_refused_while_execution_counts_a_live_row`, `test_a_recipe_change_goes_through_when_execution_counts_no_live_row`, `test_a_recipe_change_fails_closed_when_execution_cannot_answer`, `test_a_write_that_changes_no_recipe_makes_no_call`, `test_an_instance_device_answers_first_with_no_call`, `test_a_template_import_row_that_changes_the_driver_is_rejected`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_a_write_holding_its_row_makes_the_hold_read_wait_and_see_it`, `test_an_open_hold_read_makes_the_write_wait_then_count_the_row`, `test_a_second_write_on_a_held_row_answers_busy_while_the_first_asks`); `tests/integration/test_dynamic_resources.py` (`test_a_live_instance_holds_its_templates_driver_and_hypervisor`, `test_a_live_row_with_no_device_holds_its_templates_recipe`)
 - **INV-TPL-34.** A stored template names its fields when its `sections` is a list of at
   least one object, each with a list of `fields`, each an object with a non-empty text
@@ -763,7 +763,7 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   the template there is no key to define. An update of a template that names its
   fields, or one without `sections`, does not read the rows. The rows are read 500 at
   a time and only their keys are kept. \
-  Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_row_field_keys`, `_refuse_undefined_row_fields`, `_refuse_added_field_keys`, `UNDEFINED_ROW_FIELDS_DETAIL_PREFIX`, `ROW_FIELD_KEYS_BATCH`); `services/inventory/app/services/bulk_service.py` (`_import_template_rows`) \
+  Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_row_field_keys`, `_refuse_undefined_row_fields`, `_refuse_added_field_keys`, `UNDEFINED_ROW_FIELDS_DETAIL_PREFIX`, `ROW_FIELD_KEYS_BATCH`); `services/inventory/app/services/bulk_service.py` (`_import_template_row`) \
   Pinned by: `services/inventory/tests/test_unnamed_template_fields.py` (`test_the_missing_fields_text_is_the_one_the_service_raises`, `test_a_save_must_define_every_field_the_templates_rows_store`, `test_a_stored_password_field_left_out_beside_an_instance_answers_the_password_refusal`, `test_a_stored_key_is_defined_by_its_spelling_in_another_case`, `test_a_key_counts_when_a_row_stores_a_value_under_it`, `test_the_keys_of_every_row_of_the_template_count_and_no_other_templates`, `test_a_template_with_no_row_is_saved_with_any_sections`, `test_a_save_that_lists_every_stored_key_is_accepted`, `test_a_missing_key_that_ends_in_a_newline_is_named_quoted`, `test_a_key_no_template_can_define_is_not_asked_for`, `test_a_template_import_row_that_leaves_a_stored_field_out_is_rejected`, `test_an_edit_of_a_template_that_names_its_fields_never_reads_its_rows`, `test_an_update_without_sections_never_reads_the_rows`); `services/inventory/tests/test_unnamed_template_fields_live_pg.py` (`test_a_save_must_define_every_field_the_rows_store`, `test_a_stored_value_holding_an_escaped_nul_does_not_stop_the_save`); `frontend/src/test/pages/TemplateEditorPage.editflow.test.tsx` (`shows which stored fields the sections of a template opened without any still miss, and keeps the form`)
 
 **Out of scope.** The AI identity suggestion in the editor (`ai-features.md`). What a
@@ -2348,7 +2348,7 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_one_bad_row_does_not_abort_batch`, `test_a_device_import_report_is_exact_and_each_row_names_its_device`, `test_a_template_import_report_is_exact_and_each_cell_lands`, `test_a_refused_update_row_leaves_no_trace_once_a_later_row_commits`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_devices_failing_row_before_valid_row_still_creates`, `test_import_templates_failing_row_before_valid_row_still_creates`, `test_a_row_refused_after_a_write_leaves_nothing_once_the_next_row_commits`); `services/inventory/tests/test_device_stored_with_its_group.py` (`test_a_rejected_rows_device_is_not_stored_by_the_rows_after_it`); `services/inventory/tests/test_device_stored_with_its_group_live_pg.py` (`test_a_membership_that_cannot_be_written_leaves_no_device`, `test_a_row_whose_membership_is_refused_leaves_the_rows_around_it`, `test_the_rows_after_a_failed_read_back_are_imported`, `test_a_connection_lost_in_a_file_ends_a_dry_run_and_not_an_import`, `test_a_file_beside_single_creates_of_its_names_stores_each_name_once`)
 - **INV-BULK-8.** A row matches the stored device or template whose name is the row's
   name exactly as the file writes it, spaces at its ends and upper and lower case
-  included, and updates it in place (in a create-only device import it is refused instead,
+  included, and updates it in place (in a create-only import it is refused instead,
   INV-BULK-31); no other stored row is ever written (issue #2377).
   A CSV cell is read by INV-CSV-3 first. A row whose name no stored row has as written,
   while one has it with the blanks at its ends removed (spaces, tabs, line breaks,
@@ -2409,33 +2409,39 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   value that can move, from absent, null, or empty to that default. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_device_json_reimport_omitting_columns_keeps_stored_values`, `test_device_csv_export_drop_columns_reimport_keeps_omitted_values`, `test_device_csv_name_and_template_only_is_a_no_op_update`, `test_import_existing_device_is_update`, `test_a_device_row_that_names_another_template_is_rejected`, `test_a_two_column_csv_that_names_another_template_is_rejected`, `test_every_device_column_an_update_row_carries_is_what_the_device_then_holds`, `test_a_json_key_that_is_no_device_column_is_not_read`, `test_an_update_rows_null_or_empty_key_takes_its_fields_default`, `test_an_export_imported_back_unchanged_changes_nothing_stored`, `test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`); `services/inventory/tests/test_bulk_round_trip_live_pg.py` (`test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_device_deleted_around_its_import_update_is_a_rejected_row`, `test_a_device_deleted_between_an_updates_two_reads_is_the_unknown_device`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_deleted_between_an_updates_two_reads_is_the_unknown_device`); `tests/integration/test_bulk_import_export.py` (`test_device_import_row_that_names_another_template_is_rejected`)
-- **INV-BULK-31.** The device import takes a query parameter `create_only`, a boolean,
-  false when it is not sent (issue #2591). With `create_only=true` a row whose name a
-  stored device has, by INV-BULK-8's reading of the name, changes nothing: no column of
-  the device, no group membership, and no other row. It is rejected with the create
-  route's own detail (INV-DEV-1), `Device with name '<name>' already exists`, and its name
-  as the `identity`. The name is judged after the item's shape (INV-BULK-26), a NUL in the
-  name (INV-BULK-28), and INV-BULK-8's refusals, and before the template and every other
-  column, so a stored name gets this one reason whatever else its row gets wrong. A device
+- **INV-BULK-31.** The device import (issue #2591) and the template import (issue #2609)
+  each take a query parameter `create_only`, a boolean, false when it is not sent. With
+  `create_only=true` a row whose name a stored device, or in a template import a stored
+  template, has, by INV-BULK-8's reading of the name, changes nothing: no column of the
+  device or template, `modified_by` and `updated_at` included, no group membership, and no
+  other row. It is rejected with the create route's own detail, `Device with name '<name>'
+  already exists` (INV-DEV-1) or `Template with name '<name>' already exists` (INV-TPL-3),
+  and its name as the `identity`. The name is judged after the item's shape (INV-BULK-26),
+  a NUL in the name (INV-BULK-28), and INV-BULK-8's refusals, and before every other
+  column, a device row's template and a template row's driver and hypervisor included, so a
+  stored name gets this one reason whatever else its row gets wrong. A device or template
   created by an earlier row of the file counts as stored. A name that no device has as
   written, while one has it without the blanks at its ends, is rejected as INV-BULK-8 says
   with a sentence that speaks of no update: `no device is named '<the row's>', but one is
   named '<the stored>', and the names differ only by a space at the start or end; give a
-  new device another name`. Every other row has the outcome it has without the mode. The
-  mode never looks for a device to update, so a device that another request creates under
+  new device another name` (`template` for a template row). Every other row has the outcome
+  it has without the mode. One function judges the name for both imports. The mode never
+  looks for a row to update, so a device or template that another request creates under
   the name, or renames into it, after the judgment is met by the insert, which refuses the
   row with the same reason; of two requests for one name exactly one gets it. An import
-  without the mode that comes after the create finds the device and updates it
+  without the mode that comes after the create finds the row and updates it
   (INV-BULK-8). In the mode `updated` is therefore 0 in every report, and a dry run
-  equals the commit as INV-BULK-18 says.
+  equals the commit as INV-BULK-18 says. A template has no creator field (INV-TPL-30), and
+  a template that was created can be reported as rejected (INV-BULK-7, #2606), so a caller
+  that lost the answer cannot tell from the stored template whether its import created it.
   Without the parameter, and with `create_only=false`, every answer and every write is the
   one of an import without the mode, and the report has no key for it. A value that is not
   a boolean, an empty one included, answers 422 naming `create_only`, and nothing is
   written; of a parameter sent twice the last value counts, as for `dry_run`. No other
-  route reads it: the template import, the topology import, and the exports ignore it like
-  any query parameter they do not know. The import dialog does not send it. \
-  Enforced in: `services/inventory/app/routers/bulk.py` (`import_devices_endpoint`); `services/inventory/app/services/bulk_service.py` (`import_devices`, `_import_device_row`, `_create_only_refusal`, `CREATE_ONLY_NAME_DIFFERS_REASON`); `services/inventory/app/services/inventory_service.py` (`device_name_taken_detail`) \
-  Pinned by: `services/inventory/tests/test_bulk_create_only.py` (`test_each_kind_of_row_has_its_exact_answer_and_leaves_exactly_its_writes`, `test_a_create_only_dry_run_reports_what_the_commit_then_does`, `test_a_file_that_is_no_list_of_rows_gets_the_answer_it_always_had`, `test_items_that_are_not_rows_keep_their_reasons_in_the_mode`, `test_a_value_that_is_no_boolean_is_a_422_that_names_the_parameter`, `test_of_two_values_the_last_one_counts`, `test_the_parameter_on_the_export_changes_nothing`, `test_a_device_that_takes_the_name_after_the_judgment_is_never_updated`, `test_the_mode_asks_the_database_no_more_than_an_import_without_it`); `services/inventory/tests/test_bulk_service_unit.py` (`test_create_only_refuses_exactly_a_stored_name`, `test_the_sentence_for_an_outer_space_is_the_callers`, `test_create_only_is_asked_for_and_never_the_default`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_name_taken_after_a_create_only_judgment_leaves_its_device_as_it_was`, `test_of_two_requests_for_one_name_exactly_one_gets_it`); `tests/integration/test_bulk_import_export.py` (`test_a_create_only_import_leaves_a_stored_device_as_it_was`)
+  route reads it: the topology import and the exports ignore it like any query parameter
+  they do not know. The import dialog does not send it. \
+  Enforced in: `services/inventory/app/routers/bulk.py` (`import_devices_endpoint`, `import_templates_endpoint`); `services/inventory/app/services/bulk_service.py` (`import_devices`, `import_templates`, `_refused_for_its_name`, `_create_only_refusal`, `_import_device_row`, `_import_template_row`, `CREATE_ONLY_NAME_DIFFERS_REASON`); `services/inventory/app/services/inventory_service.py` (`device_name_taken_detail`); `services/inventory/app/services/template_service.py` (`template_name_taken_detail`) \
+  Pinned by: `services/inventory/tests/test_bulk_create_only.py` (`test_each_kind_of_row_has_its_exact_answer_and_leaves_exactly_its_writes`, `test_the_mode_leaves_every_column_of_a_template_that_an_import_writes`, `test_the_judgment_of_a_name_and_its_insert_agree`, `test_a_create_only_dry_run_reports_what_the_commit_then_does`, `test_a_file_that_is_no_list_of_rows_gets_the_answer_it_always_had`, `test_items_that_are_not_rows_keep_their_reasons_in_the_mode`, `test_a_value_that_is_no_boolean_is_a_422_that_names_the_parameter`, `test_of_two_values_the_last_one_counts`, `test_the_parameter_on_the_export_changes_nothing`, `test_the_mode_is_read_from_the_query_under_its_exact_name_only`, `test_a_name_taken_after_the_judgment_is_never_updated`, `test_the_mode_asks_the_database_no_more_than_an_import_without_it`); `services/inventory/tests/test_bulk_service_unit.py` (`test_create_only_refuses_exactly_a_stored_name`, `test_a_name_of_the_other_kind_is_not_taken`, `test_a_row_is_judged_by_its_name_before_the_rest_of_it`, `test_the_sentence_for_an_outer_space_is_the_callers`, `test_create_only_is_asked_for_and_never_the_default`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_name_taken_after_a_create_only_judgment_leaves_its_row_as_it_was`, `test_a_create_only_import_refuses_a_nul_before_it_asks_the_database`, `test_a_create_only_judgment_takes_the_names_the_unique_index_refuses`, `test_of_two_requests_for_one_name_exactly_one_gets_it`, `test_beside_an_update_of_the_stored_row_only_the_update_is_stored`); `tests/integration/test_bulk_import_export.py` (`test_a_create_only_import_leaves_a_stored_device_as_it_was`, `test_a_create_only_import_leaves_a_stored_template_as_it_was`)
 - **INV-BULK-13.** A template row resolves its driver by name (rejected when the name is
   unknown) and goes through the template create or update functions. The driver's name is
   looked up as INV-BULK-9 looks up a template's: as written first, and trimmed only when
@@ -2443,7 +2449,8 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   as its name is therefore an empty one: it names no driver, and is not an unknown name. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_templates`, `_reference_cell`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_template_import_resolves_driver_by_name`, `test_template_import_rejects_unknown_driver`, `test_a_template_import_report_is_exact_and_each_cell_lands`, `test_a_template_row_names_its_driver_and_hypervisor_as_written_then_trimmed`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_templates_hypervisor_driver_on_device_rejects_via_http_exception`)
-- **INV-BULK-14.** A template update row leaves out every column it does not carry or
+- **INV-BULK-14.** A template update row, which only an import without `create_only` has
+  (INV-BULK-31), leaves out every column it does not carry or
   leaves empty, so
   an omitted driver, vendor, model, exclusive flag, or other field keeps its stored
   value; an empty `sections` list is left out too (INV-BULK-30). HERD's own export, imported back unchanged, therefore writes to each template
@@ -2454,7 +2461,8 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   of white space are updated. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_templates`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_template_reimport_omitting_vendor_model_preserves_them`, `test_an_export_imported_back_unchanged_changes_nothing_stored`, `test_an_export_of_names_an_import_could_confuse_changes_nothing_stored`, `test_an_export_of_every_kind_of_template_imported_back_changes_nothing_stored`, `test_a_template_import_report_is_exact_and_each_cell_lands`); `services/inventory/tests/test_bulk_service_unit.py` (`test_import_templates_omitting_exclusive_preserves_existing`, `test_import_templates_omitting_driver_preserves_existing`); `services/inventory/tests/test_not_blank.py` (`test_what_an_export_of_rows_stored_blank_does_when_it_is_imported_back`)
-- **INV-BULK-30.** A template row is reported `update` only when the template then holds
+- **INV-BULK-30.** A template row, which only an import without `create_only` can report
+  `update` (INV-BULK-31), is reported so only when the template then holds
   every value the row carries in the import's columns (issue #2397), as INV-BULK-12 says
   of a device row. The value is the cell's as the import reads it, which is not always the
   cell's own characters: `name`, `driver_name`, and `hypervisor_name` are read by
@@ -2479,7 +2487,7 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   update row and rejects a new template, which needs a section. An export writes an empty
   list for a template that has none, and so its file imports back. As for a device row, a
   JSON key that is none of the columns is not read, and the row does not say so. \
-  Enforced in: `services/inventory/app/services/bulk_service.py` (`_import_template_rows`, `_template_update`, `_given_cell`, `_RowTemplateType`, `TEMPLATE_OF_ANOTHER_TYPE_REASON`) \
+  Enforced in: `services/inventory/app/services/bulk_service.py` (`_import_template_row`, `_template_update`, `_given_cell`, `_RowTemplateType`, `TEMPLATE_OF_ANOTHER_TYPE_REASON`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_a_template_row_and_the_template_then_stored_agree_for_every_column`, `test_a_template_row_that_carries_another_type_is_rejected`, `test_a_template_cell_that_is_not_of_its_columns_type_rejects_the_row`, `test_an_empty_sections_list_is_not_given`, `test_an_export_of_every_kind_of_template_imported_back_changes_nothing_stored`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_template_deleted_around_its_import_update_is_a_rejected_row`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_template_deleted_around_its_import_update_is_a_rejected_row`); `tests/integration/test_bulk_import_export.py` (`test_template_rows_update_only_what_they_then_hold`)
 - **INV-BULK-15.** A template row resolves its hypervisor by `hypervisor_name` the way it
   resolves its driver (as written first, then trimmed, and rejected `hypervisor not found
@@ -2535,7 +2543,7 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
 - **INV-BULK-18.** A dry run is a full rehearsal: every row goes through the same create
   and update functions as a committed import (INV-BULK-10, INV-BULK-13), a later row
   sees an earlier row's create (a name repeated in one file reports `create` then
-  `update`, and in a create-only device import `create` then `reject`, INV-BULK-31), and a
+  `update`, and in a create-only import `create` then `reject`, INV-BULK-31), and a
   rejected row is rolled back to its savepoint, so the dry-run report
   equals the committed report row for row on the same starting data. Two dry runs of the
   same new names at once can refuse each other's rows. Known gap, see #2600. \

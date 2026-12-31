@@ -42,14 +42,14 @@ cabling service. There is no cross-schema bulk path.
 | `GET /api/inventory/devices/export?format=csv\|json` | devices | admin |
 | `POST /api/inventory/devices/import?format=csv\|json&dry_run=true\|false&create_only=true\|false` | devices | admin |
 | `GET /api/inventory/templates/export?format=csv\|json` | templates | admin |
-| `POST /api/inventory/templates/import?format=csv\|json&dry_run=true\|false` | templates | admin |
+| `POST /api/inventory/templates/import?format=csv\|json&dry_run=true\|false&create_only=true\|false` | templates | admin |
 | `GET /api/cabling/topologies/export?format=csv\|json` | topologies | any authenticated user |
 | `POST /api/cabling/topologies/import?format=csv\|json&dry_run=true\|false` | topologies | any authenticated user (create); creator or admin, per row (update) |
 
 Admin means the admin or superadmin role throughout. Import endpoints accept a
 single multipart file field named `file`. `format` defaults to `json`. `dry_run`
-defaults to `false`, and so does `create_only`, which only the device import reads: see
-[Creating devices only](#creating-devices-only).
+defaults to `false`, and so does `create_only`, which the device and template imports
+read: see [Creating only](#creating-only).
 
 The web UI offers the same on three pages: **Inventory** and **Templates** (admin only)
 and **Topology** (every signed-in user), each with **Export JSON**, **Export CSV**, and
@@ -128,9 +128,8 @@ Every import returns a `BulkImportReport`:
   template's (see [Templates](#templates)).
 - `skip`: reserved for byte-identical matches; not currently emitted by any
   importer, which all report `update` on an identity match, except a
-  [create-only](#creating-devices-only) device import, which reports `reject` (the topology
-  importer treats a re-import that changes nothing as a no-op update rather than a
-  `skip`).
+  [create-only](#creating-only) import, which reports `reject` (the topology importer
+  treats a re-import that changes nothing as a no-op update rather than a `skip`).
 - `reject`: no change was saved for this row. The `reason` explains why. A device row
   that would have created a device has created none: a device is saved together with its
   place in the `No Pool` group, or not at all. (One case cannot be told: the database
@@ -138,12 +137,14 @@ Every import returns a `BulkImportReport`:
   `the database was unavailable or busy; run the import again`, and the device may be there,
   in its group. Running the file again settles it. If the device was not saved, the row
   creates it. If it was, the row reads `update`, or, in a
-  [create-only](#creating-devices-only) import, `reject` with `Device with name '<name>'
+  [create-only](#creating-only) import, `reject` with `Device with name '<name>'
   already exists`: that device is then the one the first run saved, unless somebody else
   made one of that name in the meantime.)
   A known defect (issue #2606): a row that updates a device, or creates or updates a
   template, can read `reject` although its change was saved, when the saved row cannot be
-  read back. Running the file again then reports `update` for it.
+  read back. Running the file again then reports `update` for it, or, for a template in a
+  [create-only](#creating-only) import, `reject` with `Template with name '<name>' already
+  exists`.
   The import continues after a rejection. Each row commits on its
   own except in a topology CSV, where records with exactly the same name commit
   together. If one is rejected, none of that name's changes are saved. Other
@@ -182,7 +183,7 @@ version write), inside a database transaction that is rolled back when the
 import ends. A later
 row sees an earlier row's write, so a device or template name repeated in one file
 reports `create` and then `update`, exactly as the committing import does (`create` and
-then `reject` in a [create-only](#creating-devices-only) device import). (Two
+then `reject` in a [create-only](#creating-only) import). (Two
 topologies of one name in one file are told apart by their ids, or rejected.) On the same starting
 data, the dry-run report equals the committing report row for row. Run a dry run
 first to preview a migration; a committing import can still differ only when the
@@ -236,10 +237,10 @@ and the names differ only by a space at the start or end; correct the name to up
 'led', or give a new device another name`. A tab, a line break, or a no-break space counts
 as a space here. A device or template that an earlier row of the same file created counts
 as stored, so a file that holds `led` and then `led ` creates the first and rejects the
-second on an instance that has neither. In a [create-only](#creating-devices-only) device
-import the first two rows of the table are both rejected: the first with `Device with name
-'led ' already exists`, the second with the sentence above, which then ends `give a new
-device another name`. A new name with a stray space is kept, and the
+second on an instance that has neither. In a [create-only](#creating-only) import the
+first two rows of the table are both rejected: the first with `Device with name 'led '
+already exists` (`Template with name ...` in a template import), the second with the
+sentence above, which then ends `give a new device another name`. A new name with a stray space is kept, and the
 report does not point it out: before you import a file written by hand, read the
 `identity` of the rows a dry run would create (the web dialog only counts them).
 
@@ -251,16 +252,18 @@ the template import creates `Twin` and rejects `Twin `, and a device row that na
 `Twin ` is then created on `Twin`, with no word of it in the report. Correct the rejected
 template's name, and the device rows that name it, before you import the devices.
 
-### Creating devices only
+### Creating only
 
-With `create_only=true` a device import creates devices and never changes one. A row
-whose `name` a stored device has, character for character, is a `reject` with the reason
-`Device with name 'switch-01' already exists`, whatever else the row holds, and that
-device keeps every value; the other rows are imported as usual. A device that an earlier
+With `create_only=true` a device import creates devices and never changes one, and a
+template import does the same with templates. A row whose `name` a stored device has,
+character for character, is a `reject` with the reason `Device with name 'switch-01'
+already exists` (in a template import `Template with name 'Arista 7050' already exists`,
+when a stored template has it), whatever else the row holds, and what is stored keeps
+every value; the other rows are imported as usual. A device or template that an earlier
 row of the same file created counts as stored. `updated` is 0 in every report. Use it in
-a script that means "add these" and must not overwrite a device that somebody created in
-the meantime. It works for CSV and JSON, and with `dry_run=true`, which reports the same
-rows and writes nothing:
+a script that means "add these" and must not overwrite what somebody created in the
+meantime. It works for CSV and JSON, and with `dry_run=true`, which reports the same rows
+and writes nothing:
 
 ```bash
 curl -sS -X POST "https://<your HERD host>/api/inventory/devices/import?format=json&dry_run=true&create_only=true" \
@@ -269,12 +272,15 @@ curl -sS -X POST "https://<your HERD host>/api/inventory/devices/import?format=j
 
 Send the parameter in the address, spelled exactly `create_only`. Another spelling, or a
 form field of that name beside `file`, is ignored like anything else the route does not
-know, and the import then updates devices as usual. The report does not say whether the
+know, and the import then updates as usual. The report does not say whether the
 mode was on.
 
 A value that is not a boolean answers 422 and imports nothing. The import dialog of the
-web UI does not offer the mode, and the template and topology imports do not read the
-parameter.
+web UI does not offer the mode, and the topology import does not read the parameter.
+
+If the answer to a create-only template import is lost, the stored templates do not say
+whether that import created them: a template records who last updated it, not who created
+it. Sending the same file again is safe, and rejects every name that is stored by then.
 
 ### Devices
 
@@ -306,7 +312,7 @@ single cell. `topology_type` is `PHYSICAL` or `CLOUD`; `status` is one of
 with a fraction rejects the row.
 
 A row whose `name` matches an existing device updates it in place (unless the import is
-[create-only](#creating-devices-only)), and only the
+[create-only](#creating-only)), and only the
 columns the row carries with a value are written: an omitted or empty
 `topology_type`, `status`, `field_data`, or `poll_interval_seconds` keeps the
 stored value, so a file with only `name, template_name, status` changes the
@@ -363,7 +369,8 @@ icon, description, vendor, model, part_number, sections, poll_interval_seconds`.
 `driver_name` is empty for a port template; a device template must resolve a
 driver and supply `vendor` and `model`. A new template needs at least one section.
 
-A row whose `name` matches an existing template updates it, and only the columns the
+A row whose `name` matches an existing template updates it (unless the import is
+[create-only](#creating-only)), and only the columns the
 row carries with a value are written, as for devices: an empty column keeps the stored
 value, so an import cannot clear one. An empty `sections` list, `[]`, counts as empty: it
 keeps the stored sections. A `driver_name` or `hypervisor_name` of nothing but white
