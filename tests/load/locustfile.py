@@ -1906,6 +1906,7 @@ class DevicePlanner(HerdUser):
             "data": {
                 "template_id": self._template_id,
                 "topology_type": "PHYSICAL",
+                "header_line": "1",
                 "mapping": json.dumps(mapping),
             },
         }

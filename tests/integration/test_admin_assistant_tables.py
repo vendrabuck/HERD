@@ -99,7 +99,7 @@ async def _confirm(admin_client, plan) -> dict:
 
 async def test_a_user_reads_no_table(user_client, template):
     table = "name,ip\nx,1\n"
-    drafted = await user_client.post(TABLES, **_sent(template, table))
+    drafted = await user_client.post(TABLES, **_sent(template, table, header_line="1"))
     for resp in (drafted, await _columns(user_client, template, table)):
         assert resp.status_code == 403, resp.text
 
@@ -196,6 +196,7 @@ async def test_a_name_taken_between_the_review_and_the_confirm_keeps_its_device(
         admin_client,
         template,
         f"n\ti\n{taken}\t192.0.2.1\n{free}\t192.0.2.2\n",
+        header_line="1",
         mapping=json.dumps(mapping),
         fill=json.dumps({"note": "new"}),
     )
@@ -240,7 +241,7 @@ async def test_an_answer_outside_the_rules_makes_no_plan(admin_client, template,
     assert await _devices(admin_client, template) == []
 
 
-async def test_no_model_is_asked_until_the_person_names_the_line_of_the_headers(
+async def test_no_plan_is_made_until_the_person_names_the_line_of_the_headers(
     admin_client, template
 ):
     name = f"int-table-{uuid.uuid4().hex[:8]}"
@@ -248,10 +249,13 @@ async def test_no_model_is_asked_until_the_person_names_the_line_of_the_headers(
     shown = await _columns(admin_client, template, table)
     assert (shown.json()["header_line"], shown.json()["lines_like_headers"]) == (1, [2])
     assert IN_THE_TABLE not in shown.text
-    # Neither about this table nor about one whose first line does hold the headers.
+    # Neither of this table nor of one whose first line does hold the headers, whoever maps it.
+    by_hand = {"mapping": json.dumps({"name_column": 1, "fields": []})}
     for open_line in (table, table.split("\n", 1)[1]):
-        asked = await admin_client.post(TABLES, **_sent(template, open_line))
-        assert (asked.status_code, asked.json()["detail"]["code"]) == (422, "header_line_needed")
+        for parts in ({}, by_hand):
+            asked = await admin_client.post(TABLES, **_sent(template, open_line, **parts))
+            assert asked.status_code == 422, asked.text
+            assert asked.json()["detail"]["code"] == "header_line_needed"
     opened = await _columns(admin_client, template, table, header_line="2")
     assert name not in opened.text
     assert [(c["header"], c["held_back"], c["shapes"]) for c in opened.json()["columns"]] == [
@@ -271,7 +275,7 @@ async def test_no_model_is_asked_until_the_person_names_the_line_of_the_headers(
 
 
 async def test_two_files_in_one_request_are_refused(admin_client, template):
-    sent = _sent(template, "name,ip\nint-table-x,192.0.2.1\n")
+    sent = _sent(template, "name,ip\nint-table-x,192.0.2.1\n", header_line="1")
     sent["files"] = [("file", sent["files"]["file"])] * 2
     drafted = await admin_client.post(TABLES, **sent)
     del sent["data"]["topology_type"]
