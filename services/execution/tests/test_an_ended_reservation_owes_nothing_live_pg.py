@@ -68,8 +68,10 @@ def _fail_when_pg_live_cannot_run():
 @pytest.fixture
 async def stage():
     async with scratch_schema(PG_DSN, Base.metadata, "ended_owes_nothing") as schema:
-        settings = {"search_path": schema, "lock_timeout": "15s"}
-        engine = create_async_engine(PG_DSN, connect_args={"server_settings": settings})
+        engine = create_async_engine(
+            PG_DSN,
+            connect_args={"server_settings": {"search_path": schema, "lock_timeout": "15s"}},
+        )
         try:
             await assert_connected_schema(engine, schema)
             live = EndedStage(async_sessionmaker(engine, expire_on_commit=False))
