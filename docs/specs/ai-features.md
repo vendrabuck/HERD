@@ -3491,9 +3491,10 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   (`too_many_columns`); a table past a limit is refused with the count found, never cut. It
   is read and copied on a bulk worker thread with no database connection held, and neither
   the file, its name, nor a column that is not mapped is stored or logged, but for the
-  headers AI-TABLE-11 names. \
-  Enforced in: `services/ai-orchestrator/app/routes/device_plan_tables.py` (`the_table`); `services/ai-orchestrator/app/services/device_plan_table.py` (`read_table`, `TABLE_MAX_BYTES`, `MAX_TABLE_ROWS`, `MAX_TABLE_COLUMNS`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`draft_from_table`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_the_limits_are_counted_and_nothing_is_left_out`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_file_of_one_byte_more_than_the_limit_is_refused`, `test_a_table_that_cannot_be_read_is_refused_by_both_routes_before_anything`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_no_connection_is_held_while_a_table_is_read_mapped_and_checked`)
+  headers AI-TABLE-11 names. A part sent twice, but for `held_back` and `released`, is 422
+  `part_repeated`: only the last would be read. \
+  Enforced in: `services/ai-orchestrator/app/routes/device_plan_tables.py` (`the_table`, `one_of_each_part`); `services/ai-orchestrator/app/services/device_plan_table.py` (`read_table`, `TABLE_MAX_BYTES`, `MAX_TABLE_ROWS`, `MAX_TABLE_COLUMNS`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`draft_from_table`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_the_limits_are_counted_and_nothing_is_left_out`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_file_of_one_byte_more_than_the_limit_is_refused`, `test_a_part_sent_twice_is_refused_and_neither_is_read`, `test_a_table_that_cannot_be_read_is_refused_by_both_routes_before_anything`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_no_connection_is_held_while_a_table_is_read_mapped_and_checked`)
 - **AI-TABLE-4.** The table is UTF-8, a byte order mark dropped; anything else, and a NUL, is
   422 `table_not_text`. Quotation marks are read as in CSV. One that is not closed, text
   after a closing one, and a space before an opening one are 422 `table_not_read` with the
@@ -3544,11 +3545,12 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   Enforced in: `services/ai-orchestrator/app/services/device_plan_columns.py` (`read_mapping`, `_fault`); `services/ai-orchestrator/app/services/ai_client.py` (`map_columns`, `_one_whole_call`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_an_answer_that_is_not_one_whole_mapping_is_refused`, `test_an_answer_may_use_a_column_twice_and_leave_others_out`, `test_an_honest_none_for_the_name_asks_the_person`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_no_answer_puts_a_value_into_a_plan_or_causes_a_write`); `tests/integration/test_admin_assistant_tables.py` (`test_an_answer_outside_the_rules_makes_no_plan`)
 - **AI-TABLE-8.** With a `mapping` in the request no model is asked. It is held to the same
-  rules, and 422 `mapping_not_usable` names the column and the field. `fill` gives a plain
+  rules, and 422 `mapping_not_usable` names the column and the field. An empty `mapping` part
+  is refused the same way, never taken for none. `fill` gives a plain
   field that no column fills one text for every row, read as a cell is; an empty text gives
   nothing. Neither reaches a password field: HERD takes no password from a table. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_columns.py` (`requested_mapping`, `filled_values`, `_fault`); `services/ai-orchestrator/app/schemas/device_plan.py` (`FillRequest`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_the_persons_mapping_is_refused_with_the_column_and_the_field`, `test_the_person_may_use_a_column_its_header_held_back`, `test_one_value_for_every_row_goes_to_a_plain_field_alone`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_mapping_that_cannot_be_used_makes_no_plan`, `test_a_column_the_person_maps_by_hand_is_copied_and_the_model_never_hears_of_it`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_the_persons_mapping_is_refused_with_the_column_and_the_field`, `test_the_person_may_use_a_column_its_header_held_back`, `test_one_value_for_every_row_goes_to_a_plain_field_alone`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_mapping_that_cannot_be_used_makes_no_plan`, `test_an_empty_mapping_is_refused_and_not_taken_for_none`, `test_a_column_the_person_maps_by_hand_is_copied_and_the_model_never_hears_of_it`)
 - **AI-TABLE-9.** For a number field, digits with an optional minus sign and an optional point
   and digits are read as a number; for a yes-or-no field, the words inventory's import reads
   for `exclusive`, in any case. Any other cell stays the text it is, and the rehearsal
@@ -3690,7 +3692,7 @@ stream opens are `error` frames, listed at the end.
 | 504 | `Reservation seed gather exceeded its deadline` | seed read past 30 seconds | AI-CONV-1 |
 | 403 | `The AI assistant for administrators is disabled` | a device plan route with the setting off | AI-PLAN-1 |
 | 422 | `{code, message}`: `template_not_usable`, `no_devices`, `too_many_devices`, `password_missing`, `unknown_password_field` | a device plan that cannot be made, or a confirm without the right passwords | AI-PLAN-4, AI-PLAN-6, AI-PLAN-12 |
-| 422 | `{code, message}`: `table_not_text`, `table_not_read`, `separator_unclear`, `no_header_line`, `no_rows`, `too_many_rows`, `too_many_columns`, `no_name_column`, `headers_unclear`, `mapping_not_usable`, `no_row_to_check` | a table that cannot be read, or a mapping that cannot be used | AI-TABLE-3, AI-TABLE-4, AI-TABLE-7, AI-TABLE-8, AI-TABLE-10, AI-TABLE-13 |
+| 422 | `{code, message}`: `part_repeated`, `table_not_text`, `table_not_read`, `separator_unclear`, `no_header_line`, `no_rows`, `too_many_rows`, `too_many_columns`, `no_name_column`, `headers_unclear`, `mapping_not_usable`, `no_row_to_check` | a table that cannot be read, or a mapping that cannot be used | AI-TABLE-3, AI-TABLE-4, AI-TABLE-7, AI-TABLE-8, AI-TABLE-10, AI-TABLE-13 |
 | 413 | the shared `body_too_large` list | a table over 1 MiB | AI-TABLE-3 |
 | 502 | `{code, message}`: `mapping_unreadable` | the assistant's answer is no whole mapping of the offered columns | AI-TABLE-7 |
 | 409 | `{code, message}`: `made_from_a_table` | the refinement of a plan made from a table | AI-TABLE-12 |

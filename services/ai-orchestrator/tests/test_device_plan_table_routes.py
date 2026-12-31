@@ -578,6 +578,47 @@ async def test_a_part_outside_its_choices_is_a_422(world, parts):
     assert not world.inventory.requests
 
 
+def _twice(part, *values):
+    """A request whose form has one part of this name for each value."""
+    sent = form(LEAVES)
+    if part == "file":
+        sent["files"] = [
+            ("file", (f"{n}.csv", v.encode(), "text/csv")) for n, v in enumerate(values)
+        ]
+    else:
+        sent["data"][part] = list(values)
+    return sent
+
+
+@pytest.mark.parametrize("path", ["", "/columns"])
+@pytest.mark.parametrize(
+    ("part", "values"),
+    [
+        ("file", ["name\nfirst\n", "name\nsecond\n"]),
+        ("mapping", [json.dumps(mapped(1)), json.dumps(mapped(2))]),
+        ("fill", ["{}", '{"note": "x"}']),
+        ("separator", ["comma", "tab"]),
+        ("header_line", ["1", "0"]),
+        ("topology_type", ["PHYSICAL", "CLOUD"]),
+        ("template_id", [str(uuid.uuid4()), str(uuid.uuid4())]),
+    ],
+)
+async def test_a_part_sent_twice_is_refused_and_neither_is_read(world, path, part, values):
+    resp = await world.client.post(URL + path, **_twice(part, *values))
+    assert _refusal(resp) == (422, "part_repeated")
+    assert f"The part '{part}' was sent 2 times." in resp.json()["detail"]["message"]
+    assert not world.inventory.requests and not world.model.calls and not await _stored()
+
+
+async def test_an_empty_mapping_is_refused_and_not_taken_for_none(world):
+    resp = await _draft(world, mapping="")
+    assert _refusal(resp) == (422, "mapping_not_usable")
+    assert "Leave it out to ask the assistant." in resp.json()["detail"]["message"]
+    for given in (" ", "null"):
+        assert _refusal(await _draft(world, mapping=given)) == (422, "mapping_not_usable")
+    assert not world.model.calls and not world.inventory.requests
+
+
 async def test_every_line_longer_than_the_header_leaves_nothing_to_check(world):
     resp = await _draft(world, "n,i\na,1,2\nb,1,2\n", separator="comma", mapping=mapped(1, ip=2))
     assert _refusal(resp) == (422, "no_row_to_check")

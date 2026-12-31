@@ -6,10 +6,11 @@ and the caller's daily tokens are needed only when the request brings no `mappin
 """
 
 import uuid
+from collections import Counter
 from collections.abc import Callable
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from herd_common.validation_errors import body_too_large_error, extends_body_limit
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,14 +33,36 @@ from app.schemas.device_plan import (
 from app.services import device_plan_table_flow as flow
 from app.services.ai_client import AIClient, get_ai_client
 from app.services.device_plan import PlanRefused
-from app.services.device_plan_columns import MappingAnswer, mapping_not_usable
+from app.services.device_plan_columns import SHOWN_MAX_LENGTH, MappingAnswer, mapping_not_usable
 from app.services.device_plan_flow import Person
 from app.services.device_plan_table import TABLE_MAX_BYTES, SeparatorName
+from app.services.refusal_text import bounded
+
+# The parts that hold one number each and come once for every column.
+PARTS_THAT_REPEAT = frozenset({"held_back", "released"})
+
+
+async def one_of_each_part(request: Request) -> None:
+    """Refuse a form HERD would read otherwise than it was sent: of two parts of one name only
+    the last is read, and an empty `mapping` counts as none, which would ask the model."""
+    form = await request.form()
+    for part, times in Counter(name for name, _ in form.multi_items()).items():
+        if times > 1 and part not in PARTS_THAT_REPEAT:
+            shown = bounded(part, SHOWN_MAX_LENGTH)
+            why = f"The part '{shown}' was sent {times} times. Send it once. No plan was made."
+            raise refusal_of(PlanRefused(422, "part_repeated", why))
+    if form.get("mapping") == "":
+        raise refusal_of(
+            mapping_not_usable(
+                "The mapping of this request is empty. Leave it out to ask the assistant."
+            )
+        )
+
 
 router = APIRouter(
     prefix="/admin/plans/table",
     tags=["admin-plans"],
-    dependencies=[Depends(require_admin_assistant)],
+    dependencies=[Depends(require_admin_assistant), Depends(one_of_each_part)],
 )
 
 _MAPPING = TypeAdapter(MappingAnswer)
