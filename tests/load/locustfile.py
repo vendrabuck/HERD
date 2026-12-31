@@ -1,6 +1,7 @@
 """Locust load test definitions for HERD.
 
-Twelve user classes, selected by default:
+Twelve user classes, selected by default (SlowDriverCaller and DevicePlanner run alone, each
+under a make target of its own):
 - ReservationUser: creates, lists, queries calendar, releases reservations
 - ReservationEditor: exactly one user that books three devices, edits the booking's
   device set and end time several times, and releases it (issue #2230)
@@ -1752,6 +1753,175 @@ def _slow_drivers_quitting(environment, **kwargs):
     problem = slow_drivers_problem(environment.stats)
     if problem is not None:
         logger.error("Slow driver load failed: %s", problem)
+        environment.process_exit_code = 1
+
+
+# --- device plans (issue #2592) ----------------------------------------------------
+#
+# A run of its own, `make test-load-device-plans`, for the reason of the section above: each
+# round creates and deletes 50 devices, which would move the times the p95 budgets of
+# `make test-load` were derived from. Its rows have no budget; `_device_plans_quitting`
+# judges three of them against fixed limits. It needs a stack on the AI mock, whose
+# `herd-ai-mock:slow` directive holds an answer back.
+
+DEVICE_PLANS_SELECTOR_ENV = "HERD_LOAD_DEVICE_PLANS"
+DEVICE_PLANS_LOAD = os.getenv(DEVICE_PLANS_SELECTOR_ENV) == "1"
+# More at once than ai-orchestrator's pool holds (DB_POOL_SIZE 5 + DB_MAX_OVERFLOW 10).
+SLOW_DRAFTS_AT_ONCE = 30
+SLOW_DRAFT_SECONDS = 3
+PLANNED_DEVICES = 50
+PLANS_PATH = "/api/ai/admin/plans"
+PLAN_SETUP_ROW = "/api/inventory [device plan setup]"
+SLOW_DRAFT_ROW = "/api/ai/admin/plans [slow draft]"
+BESIDE_DRAFTS_ROW = "/api/ai/quota [beside slow drafts]"
+DRAFT_50_ROW = "/api/ai/admin/plans [50 devices]"
+CONFIRM_50_ROW = "/api/ai/admin/plans/[id]/confirm [50 devices]"
+BESIDE_CONFIRM_ROW = "/api/inventory/devices [beside a plan confirm]"
+# (method, row): the p95 the run fails above, in ms.
+DEVICE_PLAN_LIMITS_MS = {
+    ("GET", BESIDE_DRAFTS_ROW): 1000,
+    ("POST", CONFIRM_50_ROW): 5000,
+    ("GET", BESIDE_CONFIRM_ROW): 1000,
+}
+
+
+class DevicePlanner(HerdUser):
+    """Sends SLOW_DRAFTS_AT_ONCE drafts whose model answers after SLOW_DRAFT_SECONDS and
+    reads the caller's quota until all are done; then drafts PLANNED_DEVICES devices and
+    confirms them, listing devices meanwhile, and deletes them.
+
+    Abstract unless HERD_LOAD_DEVICE_PLANS=1 (see the section comment above). on_start
+    creates a driver and a template with no password field; on_stop deletes them.
+    """
+
+    abstract = not DEVICE_PLANS_LOAD
+    fixed_count = 1
+    wait_time = constant(0)
+
+    def on_start(self):
+        self._made = []
+        self._template_id = None
+        self._login(ADMIN_EMAIL, ADMIN_PASSWORD)
+        suffix = uuid.uuid4().hex[:8]
+        driver = self._auth_post(
+            "/api/inventory/drivers",
+            name=PLAN_SETUP_ROW,
+            files={"file": ("plans.tar.gz", _slow_driver_package(), "application/gzip")},
+            data={"name": f"load-plans-{suffix}", "connection_type": "Management"},
+        )
+        if driver.status_code != 201:
+            return
+        self._made.append(f"/api/inventory/drivers/{driver.json()['id']}")
+        field = {"key": "ip", "label": "IP", "type": "string", "required": True}
+        template = self._auth_post(
+            "/api/inventory/templates",
+            name=PLAN_SETUP_ROW,
+            json={
+                "name": f"load-plans-tpl-{suffix}",
+                "template_type": "device",
+                "driver_id": driver.json()["id"],
+                "vendor": "Load",
+                "model": "Plan",
+                "sections": [{"name": "General", "fields": [field]}],
+            },
+        )
+        if template.status_code == 201:
+            self._template_id = template.json()["id"]
+            self._made.append(f"/api/inventory/templates/{self._template_id}")
+
+    def on_stop(self):
+        if self._template_id:
+            self._delete_devices()
+        for path in reversed(self._made):
+            self._auth_delete(path, name=PLAN_SETUP_ROW)
+
+    def _delete_devices(self):
+        params = {"template_id": self._template_id, "limit": 500}
+        listed = self._auth_get("/api/inventory/devices", params=params, name=PLAN_SETUP_ROW)
+        for device in listed.json()["items"] if listed.status_code == 200 else []:
+            self._auth_delete(f"/api/inventory/devices/{device['id']}", name=PLAN_SETUP_ROW)
+
+    def _drafting(self, text: str) -> dict:
+        return {"template_id": self._template_id, "topology_type": "PHYSICAL", "text": text}
+
+    @staticmethod
+    def _planned(resp) -> dict | None:
+        """The plan, or None; one in which inventory refused a row is a failure."""
+        if resp.status_code == 201 and resp.json()["refused"] == 0:
+            resp.success()
+            return resp.json()
+        resp.failure(f"HTTP {resp.status_code}, expected 201 with no refused row")
+        return None
+
+    def _slow_draft(self, name: str):
+        body = self._drafting(f"{name} 192.0.2.1\nherd-ai-mock:slow {SLOW_DRAFT_SECONDS}")
+        with self._auth_post(
+            PLANS_PATH, name=SLOW_DRAFT_ROW, json=body, catch_response=True
+        ) as resp:
+            self._planned(resp)
+
+    def _long_draft(self, text: str) -> dict | None:
+        body = self._drafting(text)
+        with self._auth_post(PLANS_PATH, name=DRAFT_50_ROW, json=body, catch_response=True) as resp:
+            return self._planned(resp)
+
+    def _confirm(self, plan: dict):
+        with self._auth_post(
+            f"{PLANS_PATH}/{plan['id']}/confirm",
+            name=CONFIRM_50_ROW,
+            json={"fingerprint": plan["fingerprint"]},
+            catch_response=True,
+        ) as resp:
+            if resp.status_code == 200 and resp.json()["outcomes"] == {"created": PLANNED_DEVICES}:
+                resp.success()
+            else:
+                resp.failure(f"HTTP {resp.status_code}, expected {PLANNED_DEVICES} created")
+
+    @task
+    @finish_when_stopped
+    def plan_devices(self):
+        if self._template_id is None:
+            gevent.sleep(1)
+            return
+        run = uuid.uuid4().hex[:8]
+        drafts = [
+            gevent.spawn(self._slow_draft, f"load-{run}-s{n}") for n in range(SLOW_DRAFTS_AT_ONCE)
+        ]
+        while not all(draft.ready() for draft in drafts):
+            self._auth_get("/api/ai/quota", name=BESIDE_DRAFTS_ROW)
+            gevent.sleep(0.1)
+        lines = [f"load-{run}-d{n} 192.0.2.{n}" for n in range(PLANNED_DEVICES)]
+        plan = self._long_draft("\n".join(lines))
+        if plan is None:
+            return
+        confirm = gevent.spawn(self._confirm, plan)
+        while not confirm.ready():
+            self._auth_get("/api/inventory/devices", name=BESIDE_CONFIRM_ROW)
+            gevent.sleep(0.1)
+        self._delete_devices()
+
+
+def device_plans_problem(stats) -> str | None:
+    """Why a device plan run failed beyond its request failures, or None."""
+    if stats.get(SLOW_DRAFT_ROW, "POST").num_requests < SLOW_DRAFTS_AT_ONCE:
+        return f"fewer than {SLOW_DRAFTS_AT_ONCE} slow drafts: none judged"
+    for (method, row), limit in DEVICE_PLAN_LIMITS_MS.items():
+        entry = stats.get(row, method)
+        if not entry.num_requests:
+            return f"{row}: no request, none judged"
+        p95 = entry.get_response_time_percentile(0.95)
+        if p95 > limit:
+            return f"{row}: p95 {p95:.0f} ms over {entry.num_requests} requests, limit {limit} ms"
+    return None
+
+
+@events.quitting.add_listener
+def _device_plans_quitting(environment, **kwargs):
+    if not DEVICE_PLANS_LOAD:
+        return
+    problem = device_plans_problem(environment.stats)
+    if problem is not None:
+        logger.error("Device plan load failed: %s", problem)
         environment.process_exit_code = 1
 
 

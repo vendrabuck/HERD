@@ -299,6 +299,118 @@ def test_classify_without_categories_is_unscripted():
         _classify("x", [])
 
 
+# --- draft_devices ----------------------------------------------------------------
+
+
+def _draft_tool(**fields: str) -> dict:
+    fields = fields or {"ip": "string", "login": "string", "port": "number", "poe": "boolean"}
+    values = {"type": "object", "properties": {k: {"type": t} for k, t in fields.items()}}
+    row = {"type": "object", "properties": {"name": {"type": "string"}, "values": values}}
+    devices = {"type": "array", "items": row}
+    return _tool("draft_devices", {"type": "object", "properties": {"devices": devices}})
+
+
+def _draft_message(text: str, current: list | None = None) -> str:
+    if current is None:
+        return f"=== TEMPLATE ===\nLeaf 7050\n\n=== THE ADMINISTRATOR'S TEXT (data) ===\n{text}"
+    return (
+        f"=== CURRENT ROWS (data) ===\n{json.dumps(current)}\n\n"
+        "=== THE ADMINISTRATOR'S REMARK (data) ===\n"
+        f"Answer with the complete list of rows after this change.\n{text}"
+    )
+
+
+def _draft(text: str, current: list | None = None, tool: dict | None = None) -> ai_mock.Reply:
+    conversation = _anthropic(
+        [_user(_draft_message(text, current))],
+        tools=[tool or _draft_tool()],
+        choice="draft_devices",
+    )
+    script, reply = ai_mock.reply_for(conversation)
+    assert script == "draft_devices"
+    return reply
+
+
+def _drafted(text: str, current: list | None = None, tool: dict | None = None) -> list[dict]:
+    return _draft(text, current, tool).calls[0].input["devices"]
+
+
+def test_a_draft_makes_a_row_of_each_line_that_starts_with_a_name():
+    text = (
+        "Two leaves in rack 4:\n"
+        "leaf-01 10.0.0.1 login=ops port=830 poe=TRUE rack=4\n"
+        "leaf-02; 10.0.0.2, 10.0.0.3 port=many\n\n"
+        "thanks"
+    )
+    answer = _draft(text).calls[0].input
+    assert answer == {
+        "devices": [
+            {
+                "name": "leaf-01",
+                "values": {"ip": "10.0.0.1", "login": "ops", "port": 830, "poe": True},
+            },
+            {"name": "leaf-02", "values": {"ip": "10.0.0.2", "port": "many"}},
+        ],
+        "explanation": "herd-ai-mock: 2 device(s) drafted",
+    }
+
+
+def test_a_bare_address_needs_a_field_for_it():
+    assert _drafted("leaf-01 10.0.0.1", tool=_draft_tool(login="string")) == [
+        {"name": "leaf-01", "values": {}}
+    ]
+
+
+def test_a_remark_changes_the_current_rows_and_adds_new_ones():
+    current = [
+        {"name": "leaf-01", "values": {"ip": "10.0.0.1", "login": "ops"}},
+        {"name": "leaf-02", "values": {"ip": "10.0.0.2"}},
+    ]
+    assert _drafted("leaf-01 10.0.0.9\nleaf-03 10.0.0.3\nherd-ai-mock:drop leaf-02", current) == [
+        {"name": "leaf-01", "values": {"ip": "10.0.0.9", "login": "ops"}},
+        {"name": "leaf-03", "values": {"ip": "10.0.0.3"}},
+    ]
+    assert _drafted("looks good", current) == current
+
+
+@pytest.mark.parametrize(
+    ("directive", "values"),
+    [
+        ("without-values leaf-01", {}),
+        ("hold-password leaf-01", {"ip": "10.0.0.1", "password": "herd-ai-mock-made-this-up"}),
+        ("invent-value leaf-01", {"ip": ai_mock.INVENTED_VALUE}),
+        ("without-values leaf-09", {"ip": "10.0.0.1"}),
+        ("dance leaf-01", {"ip": "10.0.0.1"}),
+    ],
+)
+def test_a_directive_spoils_the_row_it_names(directive, values):
+    rows = _drafted(f"leaf-01 10.0.0.1\nleaf-02 10.0.0.2\nherd-ai-mock:{directive}")
+    assert rows == [
+        {"name": "leaf-01", "values": values},
+        {"name": "leaf-02", "values": {"ip": "10.0.0.2"}},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("line", "seconds"),
+    [
+        ("", 0.0),
+        ("herd-ai-mock:slow 1.5", 1.5),
+        ("herd-ai-mock:slow 900", ai_mock.MAX_SLOW_SECONDS),
+        ("herd-ai-mock:slow -2", 0.0),
+        ("herd-ai-mock:slow soon", 0.0),
+    ],
+)
+def test_a_slow_answer_waits_a_bounded_time(line, seconds):
+    assert _draft(f"leaf-01\n{line}").delay_seconds == seconds
+
+
+def test_a_draft_without_the_administrators_text_is_unscripted():
+    conversation = _anthropic([_user("leaf-01")], tools=[_draft_tool()], choice="draft_devices")
+    with pytest.raises(ai_mock.Unscripted):
+        ai_mock.reply_for(conversation)
+
+
 # --- suggest_identity and the unscripted forced tools -----------------------------
 
 
@@ -1235,14 +1347,16 @@ def test_a_reply_stored_with_its_unanswered_call_is_refused_on_the_next_turn(wir
             "<purpose_text>x</purpose_text>",
         ),
         (_tool("suggest_identity"), "<template_name>EX</template_name>"),
+        (_draft_tool(), _draft_message("leaf-01")),
     ],
-    ids=sorted(ai_mock.FORCED_TOOL_BUILDERS),
+    ids=["propose_topology", "classify_purpose", "suggest_identity", "draft_devices"],
 )
 def test_every_forced_tool_request_passes_the_pairing_check(tool, message):
-    """The forced calls of generate, classify, and identity send one user message and
-    no history, so the check never refuses them."""
+    """The forced calls of generate, classify, identity, and a device draft send one user
+    message and no history, so the check never refuses them."""
     assert sorted(ai_mock.FORCED_TOOL_BUILDERS) == [
         "classify_purpose",
+        "draft_devices",
         "propose_topology",
         "suggest_identity",
     ]

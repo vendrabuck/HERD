@@ -1,0 +1,272 @@
+"""What inventory's answers say of a plan's rows (ADR 0020, ADM-6, issue #2592).
+
+One reader of an import report (`read_report`), used for the rehearsal and for the
+confirmed write; the judgment of each row after a confirm (`results_of_import`); and the
+one way a row that is not known is settled by a later read (`settled`) and added to what is
+stored (`merged`). Nothing here reads or writes.
+"""
+
+from __future__ import annotations
+
+import enum
+import uuid
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx
+from herd_common.upstream_body import (
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    is_uuid_text,
+    read_json_body,
+)
+
+from app.services.committer import Outcome, outcome_of
+from app.services.device_plan import accepted_rows
+from app.services.refusal_text import SENTENCE_MAX_LENGTH, bounded, refusal_sentence
+
+# Inventory's words for a row its database refused or could not finish, copies of the
+# constants of the same names in services/inventory/app/services/bulk_service.py
+# (tests/unit/test_import_database_reasons_parity.py keeps them equal). A create commits
+# the device before its default group, so a row rejected with one of these may be stored
+# all the same (issue #2599), and in a dry run it says nothing about the row.
+DATABASE_REFUSED_REASON = "the database refused the row"
+DATABASE_UNAVAILABLE_REASON = "the database was unavailable or busy; run the import again"
+ROW_UNEXPECTED_REASON = "the row could not be imported"
+
+REASON_NOT_READ_TEXT = "The inventory gave no reason HERD can show (HTTP {status})."
+NAME_TAKEN_TEXT = "Device with name '{name}' already exists"
+
+
+class RowOutcome(enum.StrEnum):
+    CREATED = "created"
+    REFUSED = "refused"
+    NOT_KNOWN = "not_known"
+    NOT_TRIED = "not_tried"
+    # The create-only mode was not honored: a device that was there before was changed.
+    CHANGED_EXISTING = "changed_existing"
+
+
+LOST_ANSWER_TEXT = (
+    "The inventory's answer did not arrive, so HERD does not know whether this device was "
+    "created. HERD looks for it again each time this plan is opened."
+)
+NOT_LOOKED_UP_TEXT = (
+    "The inventory's database failed on this device, and HERD could not look whether it was "
+    "created all the same. HERD looks again each time this plan is opened."
+)
+NOT_SENT_TEXT = "The inventory could not be reached, so nothing was sent."
+CHANGED_EXISTING_TEXT = (
+    "The inventory changed the device that already had this name, which this page never "
+    "asks for. Check that device."
+)
+NOT_REHEARSED_TEXT = (
+    "This device could not be checked: the inventory's database was busy, as it is while "
+    "somebody else checks the same names. It is not created from this plan. Draft or refine "
+    "again in a moment."
+)
+
+
+@dataclass(frozen=True)
+class RowResult:
+    outcome: RowOutcome
+    reason: str | None = None
+    # Inventory's reason for a row that is not known because its database failed on it:
+    # what the row is refused with once no device of the name is found. Never shown before.
+    rejected_with: str | None = None
+
+    def stored(self) -> dict[str, Any]:
+        return {
+            "outcome": self.outcome.value,
+            "reason": self.reason,
+            "rejected_with": self.rejected_with,
+        }
+
+    @classmethod
+    def read(cls, stored: Mapping[str, Any]) -> RowResult:
+        return cls(RowOutcome(stored["outcome"]), stored["reason"], stored["rejected_with"])
+
+
+# By row number.
+Results = dict[int, RowResult]
+
+
+@dataclass(frozen=True)
+class ReportRow:
+    action: str
+    reason: str
+
+
+_ACTIONS = frozenset({"create", "update", "skip", "reject"})
+
+
+def read_report(resp: httpx.Response, names: Sequence[str], *, dry_run: bool) -> list[ReportRow]:
+    """The rows of an import report that answers exactly the rows sent, in their order, or
+    UpstreamBodyUnusable. A report with another number of rows, a row out of its place or
+    under another name, or of the other kind of run answers some other request: none of it
+    is used."""
+    body = read_json_body(resp, expect=dict)
+    rows = body.get("rows")
+    if body.get("dry_run") is not dry_run or not isinstance(rows, list) or len(rows) != len(names):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    report = []
+    for index, (row, name) in enumerate(zip(rows, names, strict=True)):
+        if (
+            not isinstance(row, dict)
+            or type(row.get("row")) is not int
+            or row["row"] != index
+            or not isinstance(row.get("action"), str)
+            or row["action"] not in _ACTIONS
+            or row.get("identity") not in (name, None)
+            or (row["action"] != "reject" and row.get("identity") is None)
+            or not isinstance(row.get("reason"), str | None)
+        ):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+        reason = row.get("reason") or ""
+        if row["action"] == "reject" and not reason.strip():
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+        report.append(ReportRow(row["action"], reason))
+    return report
+
+
+def is_database_failure(reason: str) -> bool:
+    """Whether a rejected row's reason is a failure of inventory's database, or of no kind
+    inventory could name, rather than a judgment of the row."""
+    return (
+        reason in (DATABASE_UNAVAILABLE_REASON, DATABASE_REFUSED_REASON, ROW_UNEXPECTED_REASON)
+    ) or reason.startswith(f"{DATABASE_REFUSED_REASON}: ")
+
+
+def refusal_reason(resp: httpx.Response) -> str:
+    """The sentence of a request inventory refused whole, never more than its limit."""
+    try:
+        sentence = refusal_sentence(read_json_body(resp, expect=dict).get("detail"))
+    except UpstreamBodyUnusable:
+        sentence = None
+    if sentence is None:
+        return REASON_NOT_READ_TEXT.format(status=resp.status_code)
+    return bounded(*sentence)
+
+
+def _of_every_row(rows: Sequence[Mapping[str, Any]], result: RowResult) -> Results:
+    return {row["number"]: result for row in rows}
+
+
+def not_sent_rows(rows: Sequence[dict[str, Any]]) -> Results:
+    """The rows the rehearsal refused: never sent, with its reason."""
+    return {
+        row["number"]: RowResult(RowOutcome.NOT_TRIED, row["refused"])
+        for row in rows
+        if row["refused"] is not None
+    }
+
+
+def results_of_import(rows: list[dict[str, Any]], end: httpx.Response | Exception) -> Results:
+    """What became of each row of a confirmed plan, from the end of its one import request.
+
+    `outcome_of` judges the request; the report judges its rows, but for a row rejected for
+    a failure of the database, which is not known until its name was read again.
+    """
+    sent = accepted_rows(rows)
+    unsent = not_sent_rows(rows)
+    lost = _of_every_row(sent, RowResult(RowOutcome.NOT_KNOWN, LOST_ANSWER_TEXT))
+    outcome = outcome_of(end)
+    if outcome is Outcome.NOT_SENT:
+        return unsent | _of_every_row(sent, RowResult(RowOutcome.NOT_TRIED, NOT_SENT_TEXT))
+    if outcome is Outcome.NOT_KNOWN or isinstance(end, Exception):
+        return unsent | lost
+    if outcome is Outcome.REFUSED:
+        reason = f"The inventory refused the request: {refusal_reason(end)}"
+        return unsent | _of_every_row(sent, RowResult(RowOutcome.NOT_TRIED, reason))
+    try:
+        report = read_report(end, [row["name"] for row in sent], dry_run=False)
+    except UpstreamBodyUnusable:
+        return unsent | lost
+    judged = zip(sent, report, strict=True)
+    return unsent | {row["number"]: _reported(answer) for row, answer in judged}
+
+
+def _reported(answer: ReportRow) -> RowResult:
+    if answer.action == "create":
+        return RowResult(RowOutcome.CREATED)
+    if answer.action != "reject":
+        return RowResult(RowOutcome.CHANGED_EXISTING, CHANGED_EXISTING_TEXT)
+    reason = bounded(answer.reason, SENTENCE_MAX_LENGTH)
+    if is_database_failure(answer.reason):
+        return RowResult(RowOutcome.NOT_KNOWN, NOT_LOOKED_UP_TEXT, rejected_with=reason)
+    return RowResult(RowOutcome.REFUSED, reason)
+
+
+def changed_names(rows: Sequence[Mapping[str, Any]], results: Results) -> list[str]:
+    return [
+        row["name"] for row in rows if results[row["number"]].outcome is RowOutcome.CHANGED_EXISTING
+    ]
+
+
+# --- Settling a row that is not known --------------------------------------------------
+
+
+def in_utc(value: datetime) -> datetime:
+    """SQLite, in the tests, gives a stored time back without its zone."""
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+@dataclass(frozen=True)
+class FoundDevice:
+    """A device of exactly a row's name, as inventory answered it."""
+
+    created_by: uuid.UUID | None
+    created_at: datetime
+
+
+def found_device(item: Mapping[str, Any]) -> FoundDevice:
+    """The two fields of a device answer that say whose it is, or UpstreamBodyUnusable."""
+    created_by, created_at = item.get("created_by"), item.get("created_at")
+    if not (created_by is None or is_uuid_text(created_by)) or not isinstance(created_at, str):
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    try:
+        at = datetime.fromisoformat(created_at)
+    except ValueError:
+        at = None
+    if at is None or at.tzinfo is None:
+        raise UpstreamBodyUnusable(WRONG_FIELD)
+    return FoundDevice(uuid.UUID(created_by) if created_by else None, at)
+
+
+def settled(
+    name: str,
+    before: RowResult,
+    found: FoundDevice | None,
+    confirmed_by: uuid.UUID,
+    confirmed_at: datetime,
+) -> RowResult:
+    """A row that was not known, after its name was read: `found` is the device of exactly
+    that name, or None when there is none.
+
+    A device counts as this plan's only when the person who confirmed made it, and after
+    the confirm. With no device, a row the report rejected is refused with its reason; one
+    whose answer was lost stays not known, since inventory may still be working on it.
+    """
+    if found is not None:
+        if found.created_by == confirmed_by and found.created_at >= confirmed_at:
+            return RowResult(RowOutcome.CREATED)
+        return RowResult(RowOutcome.REFUSED, NAME_TAKEN_TEXT.format(name=name))
+    if before.rejected_with is not None:
+        return RowResult(RowOutcome.REFUSED, before.rejected_with)
+    return before
+
+
+def merged(stored: Results, new: Results) -> Results:
+    """What is stored and what was learned since, whichever of two writers of one plan ends
+    first: a row that is known keeps its result, and one that is not known keeps
+    inventory's reason for it once there is one."""
+    kept = {
+        number: result
+        for number, result in stored.items()
+        if number not in new
+        or result.outcome is not RowOutcome.NOT_KNOWN
+        or (result.rejected_with is not None and new[number].outcome is RowOutcome.NOT_KNOWN)
+    }
+    return new | kept

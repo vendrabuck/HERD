@@ -40,7 +40,7 @@ from app.database import Base, engine
 from app.main import app
 from app.routes.generate import _inventory_provider, _window_inventory_provider
 from app.schemas.generate import GenerateResponse
-from app.services import docs_sources, purpose_signals
+from app.services import device_plan, docs_sources, purpose_signals
 from app.services import generator as generator_module
 from app.services.ai_client import (
     IDENTITY_SUGGEST_TOOL,
@@ -63,6 +63,7 @@ from app.services.tools import ToolDispatcher
 from tests import _path_world as path_world
 from tests import _run_world as run_world
 from tests._pdf_builders import pages_pdf, text_page
+from tests._plan_world import SECTIONS
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _MOCK_PATH = _REPO_ROOT / "infra" / "ai-mock" / "ai_mock.py"
@@ -164,6 +165,29 @@ async def test_identity_gets_the_fixed_identity(ai):
         "confidence": "low",
         "reasoning": "herd-ai-mock: a fixed identity for every template",
     }
+
+
+async def test_a_device_draft_and_its_refinement_come_back_as_rows(ai):
+    """The message and the tool the product builds are what the mock's builder reads."""
+    fields = device_plan.template_fields(SECTIONS)
+    tool = device_plan.build_draft_tool(fields)
+    text = "Two leaves:\nleaf-01 10.0.0.1 port=830\nleaf-02 10.0.0.2"
+    answer, usage = await ai.draft_devices(
+        message=device_plan.user_message("Leaf Switch 7050", fields, text), tool=tool
+    )
+    drafted, explanation = device_plan.read_answer(answer, fields)
+    assert [(d.name, d.values) for d in drafted] == [
+        ("leaf-01", {"ip": "10.0.0.1", "port": 830}),
+        ("leaf-02", {"ip": "10.0.0.2"}),
+    ]
+    assert explanation == "herd-ai-mock: 2 device(s) drafted" and usage.input_tokens > 0
+
+    rows = device_plan.plan_rows(drafted, fields, device_plan.KnownText(text))
+    remark = "leaf-02 10.0.0.9\nherd-ai-mock:drop leaf-01"
+    answer, _usage = await ai.draft_devices(
+        message=device_plan.user_message("Leaf Switch 7050", fields, remark, rows), tool=tool
+    )
+    assert answer["devices"] == [{"name": "leaf-02", "values": {"ip": "10.0.0.9"}}]
 
 
 async def test_the_assistant_loop_dispatches_the_scripted_call_and_answers_from_its_result(ai):
@@ -404,6 +428,7 @@ async def test_stack_twin_status_reports_the_configured_provider_exactly(stack_s
         "provider": environment["AI_PROVIDER"],
         "model": environment["AI_MODEL"],
         "recipe_authoring": environment["AI_RECIPE_AUTHORING_ENABLED"] == "true",
+        "admin_assistant": environment["AI_ADMIN_ASSISTANT_ENABLED"] == "true",
         "degraded": False,
         "reason": None,
         "purpose_classification": environment["AI_PURPOSE_CLASSIFICATION_ENABLED"] == "true",

@@ -1,6 +1,7 @@
 # Decision: An AI Assistant for Administrators
 
-Status: Accepted 2026-12-30; nothing is built. The owner decided D1 to D9 that day, all as
+Status: Accepted 2026-12-30. Slice 0 is built, and of slice 1 the service half, without its
+page (section 8.15 of `docs/specs/ai-features.md`). The owner decided D1 to D9 that day, all as
 recommended. "What this record adds to the decisions" lists what the owner was not asked. Two
 questions beside the nine were not answered; "Open questions" holds the working answer to
 each. No code in this document. Tracking issue: #2589.

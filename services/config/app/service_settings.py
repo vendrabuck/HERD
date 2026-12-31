@@ -20,6 +20,7 @@ SERVICE_SETTING_FIELDS = frozenset(
     {
         "access_token_expire_minutes",
         "acl_service_url",
+        "ai_admin_assistant_enabled",
         "ai_api_key",
         "ai_base_url",
         "ai_ca_cert",
