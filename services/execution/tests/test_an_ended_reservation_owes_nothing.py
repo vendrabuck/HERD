@@ -53,6 +53,7 @@ from tests._held_allocation_stage import P1
 from tests._save_at_the_end_stage import ORDERS, STEPS, SaveAtTheEndStage, a_save_beside_the_end
 from tests._settle_stage import PACKAGE_PIN
 from tests._unpaired_hops_stage import (
+    BEFORE_THE_CONNECT,
     CUT_SCENES,
     PAIR,
     SAME_KEY,
@@ -61,8 +62,10 @@ from tests._unpaired_hops_stage import (
     UNTAGGED,
     CutLines,
     Lines,
+    a_connect_whose_save_outlives_its_reservation,
     a_save_cut_at_every_step,
     a_save_that_lost_its_slot,
+    a_save_that_outlives_its_reservation,
 )
 
 SOON = timedelta(minutes=5)
@@ -796,6 +799,17 @@ async def test_a_save_cut_at_every_step_writes_off_no_call_and_keeps_no_undriven
     ends = await a_save_cut_at_every_step(on_disk, scene, then)
     # Cuts before and after the connect's run was stored.
     assert ends["settled"] and ends["left"]
+
+
+@pytest.mark.parametrize("step", BEFORE_THE_CONNECT)
+async def test_a_save_connects_no_pair_once_its_reservation_has_ended(on_disk, step):
+    await a_save_that_outlives_its_reservation(on_disk, step)
+
+
+@pytest.mark.parametrize("earlier", ["failed", "cut_off"])
+@pytest.mark.parametrize("step", BEFORE_THE_CONNECT)
+async def test_a_connect_a_save_holds_at_the_end_is_disconnected(on_disk, step, earlier):
+    await a_connect_whose_save_outlives_its_reservation(on_disk, step, earlier)
 
 
 async def test_a_save_that_lost_its_slot_settles_no_hop_a_newer_save_recorded(stage):

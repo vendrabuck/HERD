@@ -12,20 +12,22 @@ reservation, and lets one tick settle what is left. After every step of it:
 - a pair that is on the switch has a row that is not RELEASED, where it had one when it was
   connected (a connect with no row before it is issue #2619).
 
+`a_save_that_outlives_its_reservation` is a save whose reservation ends, and is ticked, before
+the save asks for the pair, and whose process ends before it records a connect.
 `a_save_that_lost_its_slot` is a save that a newer one overtook during its Layer 1 apply.
 """
 
 import asyncio
 import uuid
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from unittest.mock import patch
 
 import pytest
 from app.models.execution_run import ExecutionRun
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
-from app.services import nats_consumer, owes_nothing
+from app.services import l1_assignment_service, nats_consumer, owes_nothing
 from app.services.nats_consumer import handle_reservation_event
 from sqlalchemy import delete, event, select, update
 
@@ -286,3 +288,88 @@ async def a_save_that_lost_its_slot(stage, lose) -> None:
     ):
         await older.save([])
     assert await older.failed() == [nats_consumer.WIRING_NOT_SIMPLE_CHAIN_REASON] * 4
+
+
+# Where the save stands when its reservation ends: before it takes the pair's row, and between
+# that and the run of its connect, for longer than its claim.
+BEFORE_THE_CONNECT = ("hold_l1_build", "is_pair_active")
+
+
+@contextmanager
+def _cut_before_the_record():
+    """End the process after the switch has answered the pair's connect, before its record."""
+    recorded = l1_assignment_service.record_l1_connect
+
+    async def _cut(db, res, switch, port_a, port_b, *args, **kwargs):
+        if {port_a, port_b} == PAIR:
+            raise Cut
+        return await recorded(db, res, switch, port_a, port_b, *args, **kwargs)
+
+    with patch.object(l1_assignment_service, "record_l1_connect", _cut), suppress(Cut):
+        yield
+
+
+async def a_save_that_outlives_its_reservation(stage, step: str) -> None:
+    """The hop's row is settled as undriven while the save runs, so the save sends no connect of
+    its key afterwards: ended before the record, that connect would have no row."""
+    lines = CutLines(stage)
+    await lines.save(SAME_KEY)
+    asked, ended = getattr(l1_assignment_service, step), []
+
+    async def _the_end_comes_first(db, res, switch, port_a, port_b, *args):
+        if {port_a, port_b} == PAIR and step == "hold_l1_build":
+            await _ends(db)
+        answer = await asked(db, res, switch, port_a, port_b, *args)
+        if {port_a, port_b} == PAIR and step != "hold_l1_build":
+            await _ends(db)
+        return answer
+
+    async def _ends(db) -> None:
+        if not ended:
+            ended.append(True)
+            await db.commit()
+            await lines.end()
+            await lines.claims_end()
+            await owes_nothing.settle_ended_reservations(stage.factory(), 50)
+            await lines.judge()
+
+    with (
+        patch.object(l1_assignment_service, step, _the_end_comes_first),
+        _cut_before_the_record(),
+    ):
+        await lines.save(SAME_KEY_TAGGED)
+    assert ended and lines.judged, "the hop's row was not settled while the save ran"
+    assert PAIR not in lines.on_switch, "connected after its row was settled as undriven"
+
+
+async def a_connect_whose_save_outlives_its_reservation(stage, step: str, earlier: str) -> None:
+    """The other direction: an `earlier` connect of the pair failed, or was cut off on a hop's
+    row before its record, so it may have landed. The teardown leaves the row to the save that
+    holds it, and the save drives it on, so the pair is disconnected in the end."""
+    lines = CutLines(stage)
+    if earlier == "failed":
+        lines.fail_pairs = {PAIR}
+        await lines.save(SAME_KEY_TAGGED)
+    else:
+        await lines.save(SAME_KEY)
+        with _cut_before_the_record():
+            await lines.save(SAME_KEY_TAGGED)
+        await lines.claims_end()
+        lines.version -= 1
+    assert PAIR in lines.on_switch
+    asked, ended = getattr(l1_assignment_service, step), []
+
+    async def _then_the_end(db, res, switch, port_a, port_b, *args):
+        answer = await asked(db, res, switch, port_a, port_b, *args)
+        if {port_a, port_b} == PAIR and not ended:
+            ended.append(True)
+            await db.commit()
+            await lines.end()
+        return answer
+
+    with patch.object(l1_assignment_service, step, _then_the_end):
+        await lines.save(SAME_KEY_TAGGED)
+    lines.fail_pairs = set()
+    assert ended
+    owed = [row.intended for row in await lines.rows() if row.status == "FAILED"]
+    assert owed == ["RELEASED"], "nothing drives the disconnect of a connect that may have landed"

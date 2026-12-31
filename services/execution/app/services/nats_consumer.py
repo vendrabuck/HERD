@@ -62,6 +62,7 @@ from app.services.execution_service import device_field_data_withheld, driver_re
 from app.services.health_scheduler import apply_reservation_event_tiers
 from app.services.l2_port_drive import another_pass_drives, live_rows_of_port, membership_key
 from app.services.owes_nothing import (
+    may_have_been_driven,
     record_unpaired_hops,
     settle_paired_hops,
     settle_rows_of_the_ended,
@@ -2889,8 +2890,13 @@ async def _port_action_may_start(
     """Whether `_apply_one_port_action` may store its run and ask the switch.
 
     A retry pass (`claims`) takes its row, and a removal is checked under that claim. A save's
-    connect starts."""
-    from app.services.l1_assignment_service import settle_release_if_port_held
+    connect is not started once the reservation has ended, since a hop's row of the key may be
+    settled by then as never driven (WIRE-RETRY-33), unless the key has a live row that may have
+    been driven: that connect may have landed, so the save drives it on, and the record parks it
+    for its disconnect (WIRE-LEDGER-4, WIRE-LEDGER-17). True for a save's connect leaves the
+    wiring state held, and the caller's commit of the run ends that, so a freeze comes after the
+    run is stored."""
+    from app.services.l1_assignment_service import hold_wiring_state, settle_release_if_port_held
 
     if claims is not None and not await claims.claim(
         db, L1ConnectionAssignment, retry_row_id, intended=intended
@@ -2904,7 +2910,12 @@ async def _port_action_may_start(
             claims,
             lambda: settle_release_if_port_held(db, res_uuid, switch_uuid, port_a, port_b),
         )
-    return True
+    if claims is not None or not await hold_wiring_state(db, res_uuid):
+        return True
+    if await may_have_been_driven(db, res_uuid, switch_uuid, port_a, port_b):
+        return True
+    await db.commit()
+    return False
 
 
 async def _apply_one_port_action(

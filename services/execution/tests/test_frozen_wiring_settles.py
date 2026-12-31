@@ -680,9 +680,12 @@ async def test_a_reconcile_delta_failure_not_frozen_is_unchanged():
 # --- The issue's interleaving through the real applies -----------------------------
 
 
-async def _reconcile_build_that_fails(layer: str, allocation=None) -> None:
+async def _reconcile_build_that_fails(layer: str, allocation=None, *, ends_with=None) -> bool:
     """A reconcile pass that passed its frozen gate before the freeze and whose build
-    fails after the teardown ran: the shared apply's key-based failure write."""
+    fails after the teardown ran: the shared apply's key-based failure write. With
+    `ends_with` (the terminal event's recorder) the reservation ends while the build is sent.
+    Whether the switch was asked for the build."""
+    from app.services import nats_consumer
     from app.services.nats_consumer import (
         _apply_l2_memberships,
         _apply_l3_adjacency,
@@ -690,8 +693,16 @@ async def _reconcile_build_that_fails(layer: str, allocation=None) -> None:
     )
 
     failing, calls = _recorder(fail={BUILD_ACTION[layer]})
+    drive = nats_consumer._run_driver_with_retry
+
+    async def _ended_meanwhile(driver_path, action, *args, **kwargs):
+        if ends_with is not None and action == BUILD_ACTION[layer]:
+            await _terminal_event(ends_with)
+        return await drive(driver_path, action, *args, **kwargs)
+
     with ExitStack() as stack:
         reader = _patches(failing, stack)
+        stack.enter_context(patch.object(nats_consumer, "_run_driver_with_retry", _ended_meanwhile))
         ctx = reader
         if layer == "l1":
             await _apply_wiring_pairs(
@@ -718,7 +729,7 @@ async def _reconcile_build_that_fails(layer: str, allocation=None) -> None:
                 ctx,
                 _db_session_factory(),
             )
-    assert (BUILD_ACTION[layer] in calls) is (layer != "l2")
+    return BUILD_ACTION[layer] in calls
 
 
 async def test_an_l2_join_reached_after_the_freeze_is_not_driven():
@@ -728,23 +739,33 @@ async def test_an_l2_join_reached_after_the_freeze_is_not_driven():
     allocation = await _allocation()
     nothing, _calls = _recorder()
     await _terminal_event(nothing)
-    await _reconcile_build_that_fails("l2", allocation)
+    assert not await _reconcile_build_that_fails("l2", allocation)
     assert await _rows("l2") == []
+
+
+async def test_an_l1_connect_reached_after_the_freeze_is_not_driven():
+    """The same on L1, where the key has no row (WIRE-RETRY-33)."""
+    nothing, _calls = _recorder()
+    await _terminal_event(nothing)
+    assert not await _reconcile_build_that_fails("l1")
+    assert await _rows("l1") == []
 
 
 @pytest.mark.parametrize("layer", ["l1", "l3"])
 async def test_a_build_failure_landing_after_the_teardown_is_released_by_the_next_tick(layer):
     """The issue's case 2 on L1 and L3: the reservation ends (freeze, teardown with
-    nothing to release), then a reconcile's build fails and records by key. The row is
+    nothing to release), then a reconcile's build fails and records by key. An L1 connect is
+    started only before the freeze, so there the end comes while the switch is asked. The row is
     a pending release, and the next tick removes it: every row ends RELEASED. Before
     #1501 the row was FAILED intended ACTIVE and the tick left it out as a frozen build."""
     await _seed_foreign()
     foreign_before = await _foreign_snapshot()
     nothing, calls = _recorder()
-    await _terminal_event(nothing)
+    if layer == "l3":
+        await _terminal_event(nothing)
+    assert await _reconcile_build_that_fails(layer, ends_with=nothing if layer == "l1" else None)
     assert calls == []
 
-    await _reconcile_build_that_fails(layer)
     assert [r[1:4] for r in await _rows(layer)] == [("FAILED", "RELEASED", 0)]
 
     execute_fn, calls = _recorder()

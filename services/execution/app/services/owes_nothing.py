@@ -111,6 +111,26 @@ def _a_run_may_be_its_call():
     )
 
 
+async def may_have_been_driven(
+    db: AsyncSession, reservation_id: uuid.UUID, switch: uuid.UUID, port_a: str, port_b: str
+) -> bool:
+    """Whether the key has a live row that a driver may have been asked for: any but an undriven
+    hop's."""
+    model = L1ConnectionAssignment
+    ports = canonical_port_pair(port_a, port_b)
+    found = await db.scalar(
+        select(model.id).where(
+            model.reservation_id == reservation_id,
+            model.switch_device_id == switch,
+            model.port_a == ports[0],
+            model.port_b == ports[1],
+            model.status != "RELEASED",
+            not_(undriven_hop()),
+        )
+    )
+    return found is not None
+
+
 def join_on_no_allocation():
     """SQL for a pending join whose allocation column names no stored allocation (the nil id):
     a join names its allocation before a switch is asked for the port (WIRE-L2-9)."""
