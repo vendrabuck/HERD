@@ -33,6 +33,7 @@ export interface DeviceTemplate {
   sections: SectionDefinition[];
   created_at: string;
   updated_at: string;
+  created_by: string | null;
   modified_by: string | null;
   poll_interval_seconds: number | null;
 }

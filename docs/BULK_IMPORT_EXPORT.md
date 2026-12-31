@@ -281,9 +281,16 @@ mode was on.
 A value that is not a boolean answers 422 and imports nothing. The import dialog of the
 web UI does not offer the mode, and the topology import does not read the parameter.
 
-If the answer to a create-only template import is lost, the stored templates do not say
-whether that import created them: a template records who last updated it, not who created
-it. Sending the same file again is safe, and rejects every name that is stored by then.
+If the answer to a create-only template import is lost, read the stored templates: each
+one names the account that created it (`created_by`) and the time (`created_at`). One that
+names another account, or a time before your request, is not from your import. One that
+names your account and a later time is from your import or from another request of that
+account. The time is the one of HERD's database, so allow for a difference to your own
+clock. Neither says what the template holds now: `modified_by` is null until somebody
+changes it. A template stored before HERD recorded the creator has a null `created_by`,
+which does not mean that it is yours. The export file does not hold the two,
+`GET /api/inventory/templates` does. Sending the same file again is safe, and rejects every
+name that is stored by then.
 
 A device row finds its template by name, whatever became of that template's own row. When
 a create-only template import rejects a template because the name is stored, a device

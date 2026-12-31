@@ -72,7 +72,7 @@ These parts are ready to use again:
 | A conversation must name a reservation | `AssistantConversation` in `services/ai-orchestrator/app/models/conversation.py` | The same |
 | A question holds at most 4000 characters, a reply 4096 tokens by default, and a loop call 20 seconds by default | AI-CONV-11, `services/ai-orchestrator/app/config.py` | Forty rows written out by the model are roughly 1500 to 3000 tokens, so 20 seconds is short, and fifty rows can come near the reply's limit |
 | An administrator reads stored passwords in clear, a template's password default among them | `services/inventory/app/services/field_redaction.py`, AI-IDENT-5 | The administrator's token shows the service more than a user's does |
-| Templates and ports do not store who created them | INV-TPL-30, `services/inventory/app/models/port.py` | The stored rows alone cannot say who confirmed what |
+| Ports do not store who created them; a template does since issue #2621, and one stored before names nobody | INV-TPL-30, `services/inventory/app/models/port.py` | The stored rows alone cannot say who confirmed what |
 | HERD has no audit log | `PLANNED_FEATURES.md`, "Audit logging" | The same |
 | Cabling does not refuse a duplicate cable and does not check that a port exists | TOPO-CONN-4 | A cable write of unknown outcome cannot simply be sent again |
 | A grant is stored without a check that its group or resource exists | IAM-ACL-3 | A wrong id would be stored without a word |
