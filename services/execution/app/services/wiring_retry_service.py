@@ -1848,6 +1848,10 @@ async def redrive_pinned_releases(
 # --- Background auto-retry channel (Decision 6 item 2) -----------------------
 
 
+# The outcomes the tick totals; each is a key of its stats.
+_TALLIED = ("reconnected", "released", "superseded", "still_failed", "in_progress")
+
+
 async def _standing_counts(
     get_db_session, max_attempts: int, reporter: FrozenUnsettledReporter | None
 ) -> dict[str, int | None]:
@@ -1896,6 +1900,13 @@ async def _standing_counts(
             exc_info=True,
         )
     return stats
+
+
+def _tally(stats: dict, outcomes: list[dict]) -> None:
+    """Add a layer's outcomes to the tick's totals, each under its own name."""
+    for outcome in outcomes:
+        if outcome["outcome"] in _TALLIED:
+            stats[outcome["outcome"]] += 1
 
 
 async def run_wiring_retry_tick(
@@ -2047,19 +2058,6 @@ async def run_wiring_retry_tick(
             continue
         to_retry_l3.append(row)
 
-    def _tally(outcomes: list[dict]) -> None:
-        for o in outcomes:
-            if o["outcome"] == "reconnected":
-                stats["reconnected"] += 1
-            elif o["outcome"] == "released":
-                stats["released"] += 1
-            elif o["outcome"] == "superseded":
-                stats["superseded"] += 1
-            elif o["outcome"] == "still_failed":
-                stats["still_failed"] += 1
-            elif o["outcome"] == "in_progress":
-                stats["in_progress"] += 1
-
     if to_retry:
         try:
             async with open_reader(reader) as ctx:
@@ -2077,7 +2075,7 @@ async def run_wiring_retry_tick(
             )
             outcomes = []
         stats["l1_rows_retried"] = len(outcomes)
-        _tally(outcomes)
+        _tally(stats, outcomes)
 
     if to_retry_l2:
         try:
@@ -2091,7 +2089,7 @@ async def run_wiring_retry_tick(
             )
             outcomes_l2 = []
         stats["l2_rows_retried"] = len(outcomes_l2)
-        _tally(outcomes_l2)
+        _tally(stats, outcomes_l2)
 
     if to_retry_l3:
         try:
@@ -2105,7 +2103,7 @@ async def run_wiring_retry_tick(
             )
             outcomes_l3 = []
         stats["l3_rows_retried"] = len(outcomes_l3)
-        _tally(outcomes_l3)
+        _tally(stats, outcomes_l3)
 
     stats["rows_retried"] = (
         stats["l1_rows_retried"] + stats["l2_rows_retried"] + stats["l3_rows_retried"]
