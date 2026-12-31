@@ -3452,6 +3452,9 @@ INV-PORT-6, by a throwaway script against the service on SQLite with foreign key
 - Issue #2600: two dry runs of a device import at once that hold the same new names wait on
   each other, and a row one of them would create can read `reject` as refused by a busy
   database (INV-BULK-18).
+- Issue #2611: in a CSV import a quotation mark that is never closed takes the rest of the
+  file into one cell, so the rows after it are not read as rows, and the report does not say
+  so (INV-BULK-25).
 
 (#1279 is resolved by INV-DRV-7.)
 
