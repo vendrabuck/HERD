@@ -549,9 +549,11 @@ async def test_a_mapping_by_hand_needs_no_header_line_and_a_doubted_one_leaves_n
     ):
         plan = await _plan(world, table, mapping=hand)
         assert plan["source_table"]["columns"][2] == alone
+        assert [c["use"] for c in plan["source_table"]["columns"][:2]] == ["used", "used"]
         assert text_of_3 not in json.dumps(plan)
-        plan = await _plan(world, table, mapping=hand, header_line="1")
-        assert plan["source_table"]["columns"][2] == {**_used(3, text_of_3), "use": "not_used"}
+        for line, kept in (("1", text_of_3), ("0", "Column 3")):
+            plan = await _plan(world, table, mapping=hand, header_line=line)
+            assert plan["source_table"]["columns"][2] == {**_used(3, kept), "use": "not_used"}
     assert not world.model.calls
 
 
