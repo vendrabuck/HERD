@@ -585,6 +585,22 @@ async def test_the_end_of_the_reservation_settles_its_unpaired_hops(lines):
     assert settled == [f"{owes_nothing.HOP_ENDED}; it was: {CHAIN}"] * 4
 
 
+async def test_a_hop_between_two_ports_of_one_name_is_settled_after_its_port_was_driven(lines):
+    """The switch's port 0/0/1 goes to a port the device calls 0/0/1 too. A connect of that switch
+    port and another is no call for the hop, so the hop owes nothing."""
+    same_name = [
+        l1._wire(l1.SWITCH_ID, "0/0/1", l1.DUT1, "0/0/1"),
+        l1._wire(l1.SWITCH_ID, "0/0/2", l1.DUT2, "0/0/2"),
+    ]
+    line = [{**wire, "edge_key": "edge-0"} for wire in same_name]
+    await lines.save(line)
+    assert await lines.active() == 1
+    await lines.save([{**line[0], "device_b_id": l1.GONE_ID}, line[1]])
+    assert await lines.failed() == [GONE]
+    await lines.end()
+    assert await lines.failed() == []
+
+
 async def test_an_apply_that_raises_settles_no_hop_until_it_is_applied_again(lines):
     await lines.save(UNTAGGED)
     with (
@@ -776,6 +792,7 @@ DRIVEN_ON = {
     "a_hop": (L1_HOP, None, False),
     "a_hop_and_a_connect_by_hand": (L1_HOP, BY_HAND, True),
     "a_failed_connect": ({"intended": "ACTIVE", "last_error": "boom"}, None, True),
+    "a_pair_that_is_connected": ({"status": "ACTIVE", "intended": "ACTIVE"}, None, True),
     "a_failed_connect_of_another_reservation": ({"reservation_id": uuid.uuid4()}, None, False),
     "a_failed_connect_on_another_switch": ({"switch_device_id": uuid.uuid4()}, None, False),
     "a_connect": (None, A_CONNECT, True),
@@ -784,9 +801,12 @@ DRIVEN_ON = {
         {"port_a": "0/0/2", "port_b": "0/0/1"},
         True,
     ),
+    "a_connect_by_hand": (None, {"initiator": "user"}, True),
+    "a_connect_by_hand_with_its_ports_in_the_arguments": (None, BY_HAND, False),
     "a_disconnect": (None, {"action": "disconnect_ports"}, False),
     "a_connect_of_its_first_port_alone": (None, {"port_b": "0/0/3"}, False),
     "a_connect_of_its_second_port_alone": (None, {"port_a": "0/0/3"}, False),
+    "a_connect_of_one_of_its_ports_twice": (None, {"port_b": "0/0/1"}, False),
     "a_connect_on_another_switch": (None, {"device_id": uuid.uuid4()}, False),
     "a_connect_of_another_reservation": (None, {"reservation_id": uuid.uuid4()}, False),
     "released_since_the_connect": (NOW_RELEASED, A_CONNECT, False),
@@ -796,6 +816,11 @@ DRIVEN_ON = {
         True,
     ),
     "another_pair_released_since": ({**NOW_RELEASED, "port_b": "0/0/3"}, A_CONNECT, True),
+    "another_pair_of_its_second_port_released_since": (
+        {**NOW_RELEASED, "port_a": "0/0/0"},
+        A_CONNECT,
+        True,
+    ),
 }
 
 

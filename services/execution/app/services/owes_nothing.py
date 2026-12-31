@@ -90,13 +90,21 @@ def undriven_hop():
     return and_(unpaired_hop(), not_(_a_run_may_be_its_call()))
 
 
+def _run_names(port_a, port_b):
+    """SQL for a run whose two port columns are exactly these two ports, in either order. A hop
+    can have one port name at both its ends; a run of that port and another is not its call."""
+    return or_(
+        and_(ExecutionRun.port_a == port_a, ExecutionRun.port_b == port_b),
+        and_(ExecutionRun.port_a == port_b, ExecutionRun.port_b == port_a),
+    )
+
+
 def _a_run_may_be_its_call():
     """SQL: the reservation has a run on the row's switch that names both its ports, in either
     order, or a connect or disconnect there that a person started. Such a run can name its ports
     in its arguments, or spell them another way, so any of them counts; so does a run that was
     cut off before its call."""
     model = L1ConnectionAssignment
-    named = (ExecutionRun.port_a, ExecutionRun.port_b)
     by_hand = and_(
         ExecutionRun.initiator != RunInitiator.WIRING, ExecutionRun.action.in_(PAIR_ACTIONS)
     )
@@ -105,7 +113,7 @@ def _a_run_may_be_its_call():
         .where(
             ExecutionRun.reservation_id == model.reservation_id,
             ExecutionRun.device_id == model.switch_device_id,
-            or_(and_(model.port_a.in_(named), model.port_b.in_(named)), by_hand),
+            or_(_run_names(model.port_a, model.port_b), by_hand),
         )
         .exists()
     )
@@ -132,8 +140,7 @@ async def may_have_been_driven(
         ExecutionRun.reservation_id == reservation_id,
         ExecutionRun.device_id == switch,
         ExecutionRun.action == "connect_ports",
-        ExecutionRun.port_a.in_(ports),
-        ExecutionRun.port_b.in_(ports),
+        _run_names(*ports),
         not_(released_since.exists()),
     )
     return bool(await db.scalar(select(or_(live.exists(), connect.exists()))))
