@@ -13,6 +13,7 @@
 The races are in test_an_ended_reservation_owes_nothing_live_pg.py.
 """
 
+import functools
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
@@ -345,6 +346,30 @@ async def test_a_tick_settles_a_batch_of_rows_and_drives_nothing_for_them(stage,
     assert counts == [(4, 1), (2, 0), (0, 0)]
 
 
+@pytest.mark.parametrize("layer", ["l1", "l2"])
+async def test_the_oldest_rows_are_settled_first(stage, layer):
+    await stage.end()
+    kind = L1_HOP if layer == "l1" else L2_JOIN
+    ids = {}
+    for age in (2, 0, 1):
+        port = {"port_a": f"0/9/{age}"} if layer == "l1" else {"port": f"0/9/{age}"}
+        values = {**kind, **port, "created_at": LONG_AGO + timedelta(minutes=age)}
+        ids[age] = await stage.layer_row(layer, **values)
+    for age in range(3):
+        assert await owes_nothing.settle_rows_of_the_ended(stage.factory(), limit=1) == 1
+        assert (await stage.read(layer, ids[age])).status == "RELEASED", age
+
+
+async def test_the_rows_of_a_named_reservation_that_has_not_ended_stay(stage):
+    ids = [await stage.layer_row("l2", **L2_JOIN), await stage.layer_row("l1", **L1_HOP)]
+    named = functools.partial(
+        owes_nothing.settle_rows_of_the_ended, stage.factory(), reservation_id=stage.a
+    )
+    assert await named() == 0
+    await stage.end()
+    assert await named() == len(ids)
+
+
 async def test_a_join_claimed_when_the_reservation_ended_is_settled_once_the_claim_ends(stage):
     """#2527: the teardown leaves the claimed row, no retry drives it, and the first tick
     after the claim settles it."""
@@ -551,7 +576,22 @@ async def test_a_hop_that_was_settled_is_recorded_when_it_cannot_be_paired_again
     ((status, _intended, reason),) = await stage.l1_rows()
     assert (status, reason) == ("RELEASED", f"{owes_nothing.HOP_PAIRED}; it was: {GONE}")
     await owes_nothing.record_unpaired_hops(*recorded)
-    assert [row[0] for row in await stage.l1_rows()] == ["RELEASED", "FAILED"]
+    assert sorted(row[0] for row in await stage.l1_rows()) == ["FAILED", "RELEASED"]
+
+
+async def test_a_key_that_is_taken_keeps_no_other_hop_from_its_row(lines):
+    """The hop after it is recorded, and a reservation's hops are held to its own rows alone."""
+    stage = lines.stage
+    key = {"switch_device_id": uuid.UUID(l1.SWITCH_ID), "port_a": "0/0/1", "port_b": "0/0/2"}
+    await stage.layer_row("l1", **key, **PAIR_ROWS["owes_a_disconnect"])
+    taken = l1._wire(l1.SWITCH_ID, "0/0/1", str(uuid.uuid4()), "0/0/2")
+    free = l1._wire(l1.SWITCH_ID, "0/0/3", str(uuid.uuid4()), "0/0/4")
+    for res in (stage.a, stage.e):
+        args = (uuid.UUID(res), [(taken, GONE), (free, GONE)], stage.factory())
+        await owes_nothing.record_unpaired_hops(*args)
+    assert sorted(await lines.failed()) == ["boom", GONE]
+    stage.a = stage.e
+    assert await lines.failed() == [GONE, GONE]
 
 
 async def test_a_failed_connect_whose_line_was_dropped_is_still_disconnected(lines):
