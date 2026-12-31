@@ -56,16 +56,17 @@ the intended-wires read are patched; everything from the ledger down is real.
 Used ledger (issue #819 and docs/specs/TESTING.md): this suite runs in the gate's
 `_gate-pg-live-tests` phase against the gate's already-migrated, already-used execution
 schema. Every test runs on random reservation ids, seeds FOREIGN rows under another
-random reservation (an ACTIVE allocation with an ACTIVE membership on the switch under
-test, a RELEASED allocation, and a RELEASED membership row pointing at the allocation
-under test), snapshots every vlan_assignments and l2_port_assignments row it does not
-own before and after and asserts nothing changed, asserts it wrote no execution_runs row
-for the foreign reservation, and deletes its own and its seeded rows in a finally. Every
-FAILED row a test leaves has at least 1,000,000 attempts, far above the default retry cap
-of 10, so the gate stack's own retry tick does not select it (the suite drives its one
-retry through `_reattempt_l2_rows` directly). The fabric lookup answers a fresh fabric id
-for every switch it was not told about, so no allocation already in the ledger reaches
-this test's component.
+random reservation (an ACTIVE allocation of the same number out of reach, an ACTIVE
+membership on the switch under test, in another number unless a test asks for the same one, a
+RELEASED allocation, and a RELEASED membership row pointing at the allocation under
+test), snapshots every vlan_assignments and l2_port_assignments row it does not own
+before and after and asserts nothing changed, asserts it wrote no execution_runs row for
+the foreign reservation, and deletes its own and its seeded rows in a finally. Every
+FAILED row a test leaves has at least 1,000,000 attempts, far above the default retry
+cap of 10, so the gate stack's own retry tick does not select it (the suite drives its
+one retry through `_reattempt_l2_rows` directly). The fabric lookup answers a fresh
+fabric id for every switch it was not told about, so no allocation already in the ledger
+reaches this test's component.
 
 Connections set search_path to the execution schema and a 5 s lock_timeout, so a party
 that waits on a lock nobody releases fails in seconds.
@@ -335,10 +336,20 @@ async def _free_vlan_numbers(session_factory, count: int) -> list[int]:
 
 
 async def _seed(
-    session_factory, h: _Harness, vlan_id: int, *, scope, defined, created=None, status="ACTIVE"
+    session_factory,
+    h: _Harness,
+    vlan_id: int,
+    *,
+    scope,
+    defined,
+    created=None,
+    status="ACTIVE",
+    member_in_the_number=False,
 ):
     """The allocation under test (no ACTIVE member) plus the foreign rows, committed.
-    `created` (issue #1769) defaults to every switch in `defined`."""
+    `created` (issue #1769) defaults to every switch in `defined`. The foreign live member on
+    the first switch is in another number, or with `member_in_the_number` in this one, which
+    keeps the VLAN on that switch (WIRE-VLAN-11)."""
     async with session_factory() as s:
         mine = VlanAssignment(
             reservation_id=h.reservation,
@@ -365,7 +376,15 @@ async def _seed(
             defined_switch_ids=[],
             status="RELEASED",
         )
-        s.add_all([mine, rival, old])
+        beside = VlanAssignment(
+            reservation_id=h.foreign,
+            fabric_id=uuid.uuid4(),
+            vlan_id=vlan_id - 7,
+            switch_device_ids=[str(uuid.uuid4())],
+            defined_switch_ids=[],
+            status="ACTIVE",
+        )
+        s.add_all([mine, rival, old, beside])
         await s.flush()
         s.add_all(
             [
@@ -373,7 +392,7 @@ async def _seed(
                 # allocation: neither holds nor is touched by the allocation under test.
                 L2PortAssignment(
                     reservation_id=h.foreign,
-                    vlan_assignment_id=rival.id,
+                    vlan_assignment_id=(rival if member_in_the_number else beside).id,
                     switch_device_id=uuid.UUID(h.switches[0]),
                     port="9/9/1",
                     intended="ACTIVE",
@@ -1806,7 +1825,13 @@ async def test_the_teardown_keeps_a_number_a_foreign_membership_holds_live_on_a_
     (vlan,) = await _free_vlan_numbers(session_factory, 1)
     try:
         released = await _seed(
-            session_factory, h, vlan, scope=h.switches, defined=[], status="RELEASED"
+            session_factory,
+            h,
+            vlan,
+            scope=h.switches,
+            defined=[],
+            status="RELEASED",
+            member_in_the_number=True,
         )
         held = await _seed_teardown_row(session_factory, h, released, h.switches[0], "9/9/1", kind)
         free = await _seed_teardown_row(session_factory, h, released, h.switches[1], "9/9/1", kind)
@@ -1960,7 +1985,13 @@ async def test_the_reconcile_keeps_a_number_a_foreign_membership_holds_live_on_a
     (vlan,) = await _free_vlan_numbers(session_factory, 1)
     try:
         released = await _seed(
-            session_factory, h, vlan, scope=h.switches, defined=[], status="RELEASED"
+            session_factory,
+            h,
+            vlan,
+            scope=h.switches,
+            defined=[],
+            status="RELEASED",
+            member_in_the_number=True,
         )
         held = await _seed_teardown_row(session_factory, h, released, h.switches[0], "9/9/1", kind)
         free = await _seed_teardown_row(session_factory, h, released, h.switches[1], "9/9/1", kind)
