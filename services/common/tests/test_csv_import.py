@@ -7,12 +7,20 @@ raised `csv.Error`, and the route answered 500.
 """
 
 import csv
+import io
+import random
 import threading
 
 import pytest
 from fastapi import HTTPException
 from herd_common import csv_import
-from herd_common.csv_import import CSV_UNREADABLE_DETAIL, read_csv_rows
+from herd_common.csv_import import (
+    CSV_UNREADABLE_DETAIL,
+    CsvRowUnreadable,
+    CsvSpaceBeforeMark,
+    read_csv_rows,
+    read_csv_table,
+)
 
 _DEFAULT_FIELD_LIMIT = 131_072
 
@@ -263,3 +271,98 @@ def test_two_overlapping_reads_never_put_the_limit_back_under_each_other(monkeyp
 )
 def test_input_the_csv_module_reads_leniently(text, rows):
     assert read_csv_rows(text) == rows
+
+
+# --- The reader of a table whose layout is not known (issue #2608) ------------------------
+
+
+@pytest.mark.parametrize("separator", [",", "\t", ";"])
+def test_a_table_written_with_any_quoting_and_line_end_reads_back_as_it_was(separator):
+    """400 random tables a separator: rows of any length, cells of any of the characters that
+    mean something to CSV, each row on the line it really begins on."""
+    chosen = random.Random(f"tables {separator}")
+    letters = "ab ,;\t\"'\n\r\u00e9"
+    for _ in range(400):
+        rows = [
+            ["".join(chosen.choices(letters, k=chosen.randrange(5))) for _ in range(n)]
+            for n in chosen.choices(range(1, 6), k=chosen.randrange(1, 8))
+        ]
+        out = io.StringIO(newline="")
+        ending = chosen.choice(["\n", "\r\n", "\r"])
+        quoting = chosen.choice([csv.QUOTE_MINIMAL, csv.QUOTE_ALL])
+        writer = csv.writer(out, delimiter=separator, lineterminator=ending, quoting=quoting)
+        begins = []
+        for row in rows:
+            begins.append(len(io.StringIO(out.getvalue(), newline="").readlines()) + 1)
+            writer.writerow(row)
+        text = out.getvalue()
+        if chosen.random() < 0.5:
+            text = text.removesuffix(ending)
+        read = read_csv_table(text, separator)
+        assert [(row.line, row.cells) for row in read] == list(zip(begins, rows, strict=True))
+
+
+def test_an_empty_line_is_a_row_of_no_cells_and_keeps_the_count():
+    rows = read_csv_table('a,b\n\n"x\ny",1\n\nc,d\n', ",")
+    assert [(row.line, row.cells) for row in rows] == [
+        (1, ["a", "b"]),
+        (2, []),
+        (3, ["x\ny", "1"]),
+        (5, []),
+        (6, ["c", "d"]),
+    ]
+    assert read_csv_table("", ",") == []
+
+
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        ('a,b\n"c,d\ne,f\n', 2),
+        ('a,b\nc,"', 2),
+        ('"a\nb",c\n"d"e,f\n', 3),
+        ('"a" ,b', 1),
+    ],
+)
+def test_a_quotation_mark_against_the_rules_names_the_line_the_row_began_on(text, line):
+    with pytest.raises(CsvRowUnreadable) as raised:
+        read_csv_table(text, ",")
+    assert raised.value.line == line
+
+
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        ('a,b\nc, "d"', 2),
+        (' "a",b', 1),
+        ('a,b\n" ""c""",d\ne,  "f, g"\n', 3),
+        ('a, "b', 1),
+        ('a\n" ""b""",x, "c', 2),
+    ],
+)
+def test_a_space_before_the_mark_that_opens_a_cell_is_told_from_a_quoted_space(text, line):
+    with pytest.raises(CsvSpaceBeforeMark) as raised:
+        read_csv_table(text, ",")
+    assert raised.value.line == line
+    assert read_csv_table('a," ""b"" c"', ",")[0].cells == ["a", ' "b" c']
+
+
+def test_a_mark_inside_a_cell_that_does_not_begin_with_one_is_a_character():
+    assert read_csv_table('19" rack,b"c"d', ",")[0].cells == ['19" rack', 'b"c"d']
+
+
+def test_a_long_cell_is_read_whole_and_the_limit_is_put_back_after_an_error_too():
+    long = "x" * (_DEFAULT_FIELD_LIMIT + 10)
+    assert read_csv_table(f"a,{long}", ",")[0].cells == ["a", long]
+    with pytest.raises(CsvRowUnreadable):
+        read_csv_table(f'a,"{long}', ",")
+    assert csv.field_size_limit() == _DEFAULT_FIELD_LIMIT
+
+
+def test_both_readers_hold_the_one_lock_while_they_read():
+    with csv_import._FIELD_LIMIT_LOCK:
+        reading = threading.Thread(target=read_csv_table, args=("a,b", ","))
+        reading.start()
+        reading.join(0.1)
+        assert reading.is_alive()
+    reading.join(5)
+    assert not reading.is_alive()
