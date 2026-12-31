@@ -221,6 +221,13 @@ export const LOST_PLAN_LATE_TEXT =
 export const CONFIRM_LOST_TEXT =
   "No usable answer came back, so the devices may have been created. This page keeps reading the plan and shows what was recorded. Confirming again is safe: a plan is written once.";
 
+/**
+ * In place of a plan that was read and that the service has no more (AI-PLAN-16). It says
+ * nothing of the devices: a confirm that was on its way when the day ended can still be marked.
+ */
+export const PLAN_GONE_TEXT =
+  "This plan is gone: a plan nobody confirms is deleted 24 hours after it was made. If you sent a confirm of it just before, look for its devices in the inventory before you draft them again.";
+
 /** Beside a failed read of something the page goes on reading by itself (`pollUntilKnown`). */
 export const READ_AGAIN_TEXT = "This page tries again by itself, after a longer wait each time.";
 

@@ -1,6 +1,6 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { isDevicePlan, isDevicePlanPage, planInFlightSince, type EarlierPlans } from "@/lib/devicePlans";
-import { responseStatus } from "@/lib/errors";
+import { hasFields, responseDetail, responseStatus } from "@/lib/errors";
 import { usableAnswer } from "@/lib/removalOutcome";
 import { pollUntilKnown } from "@/lib/statusPolling";
 import type {
@@ -75,18 +75,25 @@ export function useNewestPlans(waitingSince: number | null) {
   });
 }
 
+const isPlanGone = (err: unknown) =>
+  responseStatus(err) === 404 && hasFields(responseDetail(err), { code: (code) => code === "plan_not_found" });
+
 /**
  * One plan, read again whenever it is opened, since reading it is what looks for its
  * devices that are not known (AI-PLAN-14), and by itself while it is being written.
- * `confirmLostAt` is when a confirm of this page got no usable answer, or null.
+ * `confirmLostAt` is when a confirm of this page got no usable answer, or null. `isGone` once
+ * the service says that there is no such plan (AI-PLAN-16): it never comes back, so it is not
+ * read by itself any more. A 404 of the gateway, which has no such code, says nothing of the plan.
  */
 export function useDevicePlan(id: string, confirmLostAt: number | null) {
-  return useQuery({
+  const whileInFlight = pollUntilKnown<DevicePlan>((plan) => planInFlightSince(plan, confirmLostAt));
+  const query = useQuery({
     queryKey: devicePlanKey(id),
     queryFn: () => fetchDevicePlan(id),
     staleTime: 0,
-    refetchInterval: pollUntilKnown<DevicePlan>((plan) => planInFlightSince(plan, confirmLostAt)),
+    refetchInterval: (query) => (isPlanGone(query.state.error) ? false : whileInFlight(query)),
   });
+  return { query, isGone: isPlanGone(query.error) };
 }
 
 /** How many plans back the page reads. */
@@ -99,8 +106,8 @@ async function fetchEarlierPlans(from: string, signal: AbortSignal): Promise<Ear
     try {
       plans.push(await fetchDevicePlan(next, signal));
     } catch (err: unknown) {
-      // Deleted 24 hours after it was made (AI-PLAN-16); any other failure can be tried again.
-      if (plans.length > 0 && responseStatus(err) === 404) break;
+      // Any other failure can be tried again.
+      if (plans.length > 0 && isPlanGone(err)) break;
       throw err;
     }
     next = plans[plans.length - 1].from_plan_id;
@@ -108,13 +115,15 @@ async function fetchEarlierPlans(from: string, signal: AbortSignal): Promise<Ear
   return { plans, isWhole: next === null };
 }
 
+export const EARLIER_PLANS_KEY = ["ai", "device-plans-before"] as const;
+
 /**
  * The plans `plan` came from, back to the first draft; `null` reads nothing. They are read
  * once: what a plan shows never changes (AI-PLAN-9), so no write of this page has them read again.
  */
 export function useEarlierDevicePlans(from: string | null) {
   return useQuery({
-    queryKey: ["ai", "device-plans-before", from ?? "none"],
+    queryKey: [...EARLIER_PLANS_KEY, from ?? "none"],
     queryFn: () => withClientTimeout(PLAN_READ_LIMIT_MS, (signal) => fetchEarlierPlans(from ?? "", signal)),
     staleTime: Infinity,
     enabled: from !== null,
