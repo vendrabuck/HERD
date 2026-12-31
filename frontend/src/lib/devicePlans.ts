@@ -173,6 +173,9 @@ export const MARK_LABELS: Record<DevicePlanMark, string> = {
   hidden_characters: "holds characters that do not show",
 };
 
+/** On an unchanged value whose mark a refinement took off (`lostMark`). */
+export const LOST_MARK_TEXT = "not found in your earlier text, but your remark has the same value";
+
 export const OUTCOME_LABELS: Record<DevicePlanOutcome, string> = {
   created: "Created",
   refused: "Refused",
@@ -261,9 +264,22 @@ export function valueBefore(changes: PlanChanges | null, row: DevicePlanRow, key
 }
 
 /**
+ * Whether a refinement took `not_in_text` off a value it did not change: the remark holds the
+ * same value, maybe for another device (AI-PLAN-7). `key` is a field's, or null for the name.
+ */
+export function lostMark(changes: PlanChanges | null, row: DevicePlanRow, key: string | null): boolean {
+  const earlier = changes?.before.get(row.number);
+  if (earlier === undefined) return false;
+  if (key !== null && valueBefore(changes, row, key) !== null) return false;
+  const isMarked = ({ marks }: DevicePlanRow) =>
+    (key === null ? marks.name : ownValue(marks.values, key))?.includes("not_in_text") === true;
+  return isMarked(earlier) && !isMarked(row);
+}
+
+/**
  * The plan's fields but its password fields, in the template's order, in two parts: the
- * ones every row holds alike, marks included, and that no row changed, which are shown once
- * above the list, and the list's own columns. A plan of one row has no shared part.
+ * ones every row holds alike, marks included, and that differ in no row from the plan
+ * before, which are shown once above the list, and the list's own columns. A plan of one row has no shared part.
  */
 export function planColumns(plan: DevicePlan, changes: PlanChanges | null = null): { shared: PlanColumn[]; own: PlanColumn[] } {
   const columns: PlanColumn[] = plan.fields
@@ -280,7 +296,9 @@ export function planColumns(plan: DevicePlan, changes: PlanChanges | null = null
   }
   const isShared = (column: PlanColumn) => {
     const cells = plan.rows.map((row) => JSON.stringify(cellOf(row, column)));
-    const isChanged = plan.rows.some((row) => valueBefore(changes, row, column.key) !== null);
+    const isChanged = plan.rows.some(
+      (row) => valueBefore(changes, row, column.key) !== null || lostMark(changes, row, column.key),
+    );
     return cells.length > 1 && !isChanged && cells.every((cell) => cell === cells[0]);
   };
   return { shared: columns.filter(isShared), own: columns.filter((column) => !isShared(column)) };

@@ -3454,15 +3454,18 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
 - **AI-PLAN-20.** The page shows every row and every value of the stored plan, as text and
   never shortened, by name and never by id: the values all rows hold alike, marks included,
   once above the list, the rest in it. It words each mark of AI-PLAN-7, what the template
-  fills, what is missing, a whole number the browser rounds, and the rehearsal's reason; it
-  never says that a value without a mark is right. The assistant's explanation stands apart,
-  labeled as its words, to its person while the plan is open. Names that differ only in case
-  are pointed at. A refined plan names the plan it was made from by its time and marks
-  each value and row that plan had not, and names the rows gone; when that plan cannot be
-  read, it says that nothing is marked. In the list, an open plan that a plan of the same page
-  of the list came from reads `replaced by a later plan`. \
-  Enforced in: `frontend/src/components/admin/device-plans/PlanRows.tsx` (`PlanRows`); `frontend/src/components/admin/device-plans/PlanReview.tsx` (`PlanReview`, `MadeFrom`); `frontend/src/components/admin/device-plans/PlanList.tsx` (`PlanList`); `frontend/src/lib/devicePlans.ts` (`planColumns`, `cellOf`, `planChanges`, `valueBefore`) \
-  Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`shows every row, every value, and every mark, the values all rows share once`, `shares a value only when every row has it with the same marks, and never in a plan of one row`, `says what the template fills, with its default, and of a password only that it does`, `renders nothing the model or inventory wrote as markup, and reads odd keys as keys`, `shows names and never an id, in the list, on a plan, and in a failed read`, `a confirmed plan of another person is read, with who made it, and offers nothing`, `marks each value and row the plan before had not, names the rows gone, and the plan by its time`, `says that nothing is marked when the plan before is gone, and the plan can still be confirmed`, `a plan of the rest names no created device as gone`, `a whole number the browser rounds is said not to be shown exactly`, `names that differ only in case are pointed at`, `the list tells an open plan from the one that replaced it, and calls no confirmed one replaced`, `shows the assistant's words to the person who reviews the plan, and to nobody after`); `frontend/src/test/lib/devicePlans.test.ts` (`every value of every row is in exactly one of the two parts`)
+  fills, what is missing, a whole number the browser rounds, and the rehearsal's reason. The
+  text above an open plan's list says that `not found in the text` asks for a look, that the
+  person may have typed the value all the same, and that a value without the mark can still
+  be wrong; no mark holds the button. The assistant's explanation stands apart, labeled as
+  its words, to its person while the plan is open. Names that differ only in case are
+  pointed at. A refined plan names the plan it was made from by its time and marks each
+  value and row that plan had not, and names the rows gone. A name or value it left as it
+  was, and whose mark the remark took off (AI-PLAN-7), says so. When that plan cannot be
+  read, the page says that nothing is marked. In the list, an open plan that a plan of the
+  same page of the list came from reads `replaced by a later plan`. \
+  Enforced in: `frontend/src/components/admin/device-plans/PlanRows.tsx` (`PlanRows`); `frontend/src/components/admin/device-plans/PlanReview.tsx` (`PlanReview`, `MadeFrom`); `frontend/src/components/admin/device-plans/PlanList.tsx` (`PlanList`); `frontend/src/lib/devicePlans.ts` (`planColumns`, `cellOf`, `planChanges`, `valueBefore`, `lostMark`) \
+  Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`shows every row, every value, and every mark, the values all rows share once`, `shares a value only when every row has it with the same marks, and never in a plan of one row`, `says what the template fills, with its default, and of a password only that it does`, `renders nothing the model or inventory wrote as markup, and reads odd keys as keys`, `shows names and never an id, in the list, on a plan, and in a failed read`, `a confirmed plan of another person is read, with who made it, and offers nothing`, `marks each value and row the plan before had not, names the rows gone, and the plan by its time`, `says of an unchanged value that lost its mark that only the remark holds it`, `says that nothing is marked when the plan before is gone, and the plan can still be confirmed`, `a plan of the rest names no created device as gone`, `a whole number the browser rounds is said not to be shown exactly`, `names that differ only in case are pointed at`, `the list tells an open plan from the one that replaced it, and calls no confirmed one replaced`, `shows the assistant's words to the person who reviews the plan, and to nobody after`); `frontend/src/test/lib/devicePlans.test.ts` (`every value of every row is in exactly one of the two parts`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_draft_that_makes_no_plan_says_why_and_an_invented_value_is_marked`)
 - **AI-PLAN-21.** Only the button `Create <n> devices` sends a confirm, for the plan on
   screen, by its id and fingerprint, once for a double click; Enter in a password box sends
   nothing. `<n>` leaves out the rows the rehearsal refused, and at 0 there is no button. While
@@ -3883,8 +3886,8 @@ written.
   (AI-PLAN-11), and a device the same person made by hand under a planned name, after the
   confirm, counts as the plan's when the import's answer was lost (AI-PLAN-14).
 - The page cannot tell that a value was given to the wrong device: a value that stands
-  anywhere in the text carries no mark (AI-PLAN-7), and the page says so above the list
-  (AI-PLAN-20).
+  as a word anywhere in the text carries no mark (AI-PLAN-7), and the page says above the
+  list that a value without the mark can belong to another device (AI-PLAN-20).
 - No evaluation suite scores how well a real model fills a plan; the tests marked `ai_model`
   in `tests/integration/test_admin_assistant_devices.py` ask one, outside every gate.
 

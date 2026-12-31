@@ -6,6 +6,8 @@ import {
   cellOf,
   countedDevices,
   isPasswordField,
+  LOST_MARK_TEXT,
+  lostMark,
   MARK_LABELS,
   OUTCOME_LABELS,
   planColumns,
@@ -20,7 +22,8 @@ import type { DevicePlan, DevicePlanField, DevicePlanMark, DevicePlanRow } from 
  * Every row and every value of a stored plan, as text and never cut (AI-PLAN-20): the
  * values all rows hold alike once above the list, the rest in it, each with its marks, and
  * for each row what the rehearsal said or, after the confirm, what became of it. With
- * `changes`, each value and row that the plan before had not is marked.
+ * `changes`, each value and row that the plan before had not is marked, and each value whose
+ * mark the refinement took off.
  */
 export function PlanRows({ plan, changes }: { plan: DevicePlan; changes: PlanChanges | null }) {
   const { shared, own } = planColumns(plan, changes);
@@ -31,8 +34,9 @@ export function PlanRows({ plan, changes }: { plan: DevicePlan; changes: PlanCha
       <CardHeader title={countedDevices(plan.devices)} />
       {plan.state === "open" && (
         <p className="px-4 py-3 border-b border-gray-200 text-sm text-gray-700">
-          Compare every row with your list: a value given to the wrong device carries no mark. &quot;
-          {MARK_LABELS.not_in_text}&quot; marks what does not stand word for word in what you wrote.
+          Compare every row with your list. &quot;{MARK_LABELS.not_in_text}&quot; asks you to look at a value: HERD did
+          not find it as a word of its own in what you wrote. You may have typed it all the same, inside a longer entry
+          such as 10,20. A value without this mark can still be wrong or belong to another device.
         </p>
       )}
       {(shared.length > 0 || passwords.length > 0) && (
@@ -90,12 +94,14 @@ export function PlanRows({ plan, changes }: { plan: DevicePlan; changes: PlanCha
                   ) : (
                     <Value text={row.name} marks={row.marks.name} />
                   )}
+                  {lostMark(changes, row, null) && <Mark>{LOST_MARK_TEXT}</Mark>}
                   {changes !== null && !changes.before.has(row.number) && <Changed>new row</Changed>}
                 </th>
                 {own.map((column) => (
                   <td key={column.key} className="px-4 py-3 text-gray-900 min-w-32 max-w-md">
                     <Cell cell={cellOf(row, column)} />
                     <ChangedValue was={valueBefore(changes, row, column.key)} />
+                    {lostMark(changes, row, column.key) && <Mark>{LOST_MARK_TEXT}</Mark>}
                   </td>
                 ))}
                 <td className="px-4 py-3 text-gray-700 min-w-48 max-w-md">

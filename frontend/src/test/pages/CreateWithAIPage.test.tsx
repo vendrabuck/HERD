@@ -8,7 +8,7 @@ vi.mock("react-hot-toast", () => {
   return { default: Object.assign(told, { success: told, error: told, dismiss: vi.fn(), remove: vi.fn() }) };
 });
 
-import { NO_SECRETS_TEXT } from "@/lib/devicePlans";
+import { LOST_MARK_TEXT, NO_SECRETS_TEXT } from "@/lib/devicePlans";
 import { useAuthStore } from "@/stores/authStore";
 import { flushPending } from "../flushPending";
 import { server } from "../mocks/server";
@@ -188,7 +188,10 @@ describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () =>
         ],
       }),
     );
-    renderCreateWithAI(PLAN_A);
+    const { user } = renderCreateWithAI(PLAN_A);
+    expect(await screen.findByText(/^Compare every row with your list/)).toHaveTextContent(
+      'Compare every row with your list. "not found in the text" asks you to look at a value: HERD did not find it as a word of its own in what you wrote. You may have typed it all the same, inside a longer entry such as 10,20. A value without this mark can still be wrong or belong to another device.',
+    );
     expect(await cellsOf(1)).toEqual(["1", "leaf-01not found in the text", "10.0.0.1not found in the textstarts or ends with a space", "missing", "Ready"]);
     expect(await cellsOf(2)).toEqual(["2", " leaf starts or ends with a spaceholds characters that do not show", "missing", long, "Ready"]);
     expect(await cellsOf(3)).toEqual(["3", "no name", "10.0.0.3", "n", "Left outDevice name is required"]);
@@ -197,6 +200,9 @@ describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () =>
     expect(within(shared).getByText("Password").closest("div")).toHaveTextContent("Passwordyou type it below");
     expect(button("Create 2 devices")).toBeInTheDocument();
     expect(screen.getByText(/1 device left out|Type the missing/)).toBeVisible();
+    // A mark asks for a look and holds nothing: only the missing password held the button.
+    await user.type(await passwordBox(), "typed");
+    expect(button("Create 2 devices")).toBeEnabled();
   });
 
   it("shares a value only when every row has it with the same marks, and never in a plan of one row", async () => {
@@ -311,6 +317,29 @@ describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
     expect((await cellsOf(1)).slice(1, 4)).toEqual(["leaf-01", "10.0.0.1", "opschanged, was admin"]);
     expect((await cellsOf(2)).slice(1, 4)).toEqual(["leaf-02", "not givenchanged, was 10.0.0.2", "opschanged, was admin"]);
     expect((await cellsOf(3)).slice(1, 4)).toEqual(["spine-01new row", "10.0.0.3", "ops"]);
+  });
+
+  it("says of an unchanged value that lost its mark that only the remark holds it", async () => {
+    const marked = { name: ["not_in_text" as const], values: { login: ["not_in_text" as const], ip: ["not_in_text" as const] }, from_template: [], missing: [] };
+    const none = { name: [], values: {}, from_template: [], missing: [] };
+    const before = plan({ rows: [row(1, { marks: marked }), row(2, { marks: { ...marked, name: [] } })] });
+    const after = plan({
+      id: PLAN_B,
+      from_plan_id: PLAN_A,
+      rows: [row(1, { marks: { ...none, values: { ip: ["not_in_text"] } } }), row(2, { values: { ip: "10.9.9.9", login: "admin" }, marks: none })],
+    });
+    const service = fakeService(before, after);
+    const { unmount } = renderCreateWithAI(PLAN_B);
+    await screen.findByText(/^Made from the plan of/);
+    // The login is the same on every row and still stands in the list, where the note can be read.
+    expect((await cellsOf(1)).slice(1, 4)).toEqual([`leaf-01${LOST_MARK_TEXT}`, "10.0.0.1not found in the text", `admin${LOST_MARK_TEXT}`]);
+    expect((await cellsOf(2)).slice(1, 4)).toEqual(["leaf-02", "10.9.9.9changed, was 10.0.0.2", `admin${LOST_MARK_TEXT}`]);
+    unmount();
+    // With the plan before gone, nothing is known of its marks and nothing is said.
+    service.stored.delete(PLAN_A);
+    renderCreateWithAI(PLAN_B);
+    await cellsOf(1);
+    expect(screen.queryByText(LOST_MARK_TEXT)).toBeNull();
   });
 
   it("says that nothing is marked when the plan before is gone, and the plan can still be confirmed", async () => {

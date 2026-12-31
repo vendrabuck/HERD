@@ -7,7 +7,7 @@ In a real browser, against the real services and the scripted AI mock, whose
   what became of it, the devices are stored, and the row that was left out is planned and
   created again; the typed password is nowhere in the page, its storage, or an answer;
 - a draft that makes no plan says why in the service's words, and a value the text did not
-  hold is marked;
+  hold is marked, and stays pointed at when a remark's words take the mark off;
 - a confirm whose answer is cut is never called failed: the page shows what was recorded;
 - the page is not there for a regular user, and says that it is off while it is.
 
@@ -35,6 +35,8 @@ pytestmark = [
 ]
 
 WAIT_MS = 30_000
+# What the mock's `invent-value` fills in (`INVENTED_VALUE` in `infra/ai-mock/ai_mock.py`).
+INVENTED_VALUE = "203.0.113.99"
 PAGE = f"{HOST_BASE_URL}/admin/create-with-ai"
 STORED_JS = "() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, history.state])"
 
@@ -212,6 +214,18 @@ def test_a_draft_that_makes_no_plan_says_why_and_an_invented_value_is_marked(pw_
     expect(_row(page, second)).to_contain_text("missing")
     expect(page.get_by_text(re.compile(r"line 2 of the text"))).to_be_visible()
     expect(page.get_by_text(cut)).to_be_visible()
+
+    # The remark gives the invented value to the other device. The first one's is as it was
+    # and has lost its mark, and the page says why.
+    page.get_by_label("What should change", exact=True).fill(f"{second} ip={INVENTED_VALUE}")
+    page.get_by_role("button", name="Refine plan", exact=True).click()
+    expect(_row(page, first)).to_contain_text(
+        "not found in your earlier text, but your remark has the same value", timeout=WAIT_MS
+    )
+    expect(_row(page, first)).to_contain_text(INVENTED_VALUE)
+    expect(_row(page, first)).not_to_contain_text("not found in the text")
+    expect(_row(page, second)).to_contain_text("changed, was no value")
+    expect(_row(page, second)).not_to_contain_text("not found")
 
 
 def test_a_confirm_whose_answer_is_cut_shows_what_was_recorded(pw_page, lab):
