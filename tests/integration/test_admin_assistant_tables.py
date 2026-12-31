@@ -143,7 +143,7 @@ async def test_five_hundred_rows_are_stored_as_the_table_wrote_them(admin_client
         {},
     ]
 
-    plan = await _planned(admin_client, template, table)
+    plan = await _planned(admin_client, template, table, header_line="1")
     assert (plan["devices"], plan["refused"]) == (500, 0), plan["rows"][0]["refused"]
     assert plan["source_table"]["mapped_by"] == "assistant"
     assert IN_THE_TABLE not in json.dumps(plan)
@@ -173,9 +173,10 @@ async def test_a_semicolon_file_with_a_mark_at_its_start_and_an_odd_row(admin_cl
         f"\ufeffhostname; ip address;port;note\n{first};192.0.2.1;0022; r1 \n"
         f"{long};192.0.2.2;22;a;b\n\n{short};192.0.2.3\n"
     )
-    asked = await admin_client.post(TABLES, **_sent(template, table))
+    asked = await admin_client.post(TABLES, **_sent(template, table, header_line="1"))
     assert asked.json()["detail"]["code"] == "separator_unclear"
-    plan = await _planned(admin_client, template, table, separator="semicolon")
+    parts = {"separator": "semicolon", "header_line": "1"}
+    plan = await _planned(admin_client, template, table, **parts)
     values = [row["values"] for row in plan["rows"]]
     assert values == [{"ip": "192.0.2.1", "port": 22, "note": "r1"}, {}, {"ip": "192.0.2.3"}]
     assert plan["rows"][0]["source"]["written"] == {"port": "0022"}
@@ -234,21 +235,23 @@ async def test_a_name_taken_between_the_review_and_the_confirm_keeps_its_device(
 )
 async def test_an_answer_outside_the_rules_makes_no_plan(admin_client, template, directive, code):
     table = f"name,ip,herd-ai-mock:{directive}\nint-table-x,192.0.2.1,x\n"
-    resp = await admin_client.post(TABLES, **_sent(template, table))
+    resp = await admin_client.post(TABLES, **_sent(template, table, header_line="1"))
     assert resp.json()["detail"]["code"] == code, resp.text
     assert await _devices(admin_client, template) == []
 
 
-async def test_a_title_above_the_headers_asks_no_model_until_the_person_names_the_line(
+async def test_no_model_is_asked_until_the_person_names_the_line_of_the_headers(
     admin_client, template
 ):
     name = f"int-table-{uuid.uuid4().hex[:8]}"
     table = f"Inventory export,,,\nname,ip,password,note\n{name},192.0.2.1,{IN_THE_TABLE},x\n"
     shown = await _columns(admin_client, template, table)
-    assert [c["held_back"] for c in shown.json()["columns"]] == ["header_unclear"] * 4
+    assert (shown.json()["header_line"], shown.json()["lines_like_headers"]) == (1, [2])
     assert IN_THE_TABLE not in shown.text
-    asked = await admin_client.post(TABLES, **_sent(template, table))
-    assert (asked.status_code, asked.json()["detail"]["code"]) == (422, "headers_unclear")
+    # Neither about this table nor about one whose first line does hold the headers.
+    for open_line in (table, table.split("\n", 1)[1]):
+        asked = await admin_client.post(TABLES, **_sent(template, open_line))
+        assert (asked.status_code, asked.json()["detail"]["code"]) == (422, "header_line_needed")
     opened = await _columns(admin_client, template, table, header_line="2")
     assert name not in opened.text
     assert [(c["header"], c["held_back"], c["shapes"]) for c in opened.json()["columns"]] == [
@@ -278,6 +281,7 @@ async def test_two_files_in_one_request_are_refused(admin_client, template):
 
 async def test_a_misspelt_part_is_refused_and_no_column_is_left_open(admin_client, template):
     table = "name,ip,zone\nint-table-x,192.0.2.1,x\n"
-    resp = await admin_client.post(TABLES, **_sent(template, table, **{"held-back": "3"}))
+    parts = {"held-back": "3", "header_line": "1"}
+    resp = await admin_client.post(TABLES, **_sent(template, table, **parts))
     assert (resp.status_code, resp.json()["detail"]["code"]) == (422, "part_unknown")
     assert "'held-back'" in resp.json()["detail"]["message"]
