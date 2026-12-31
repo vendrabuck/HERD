@@ -54,7 +54,7 @@ AI-PURPOSE-1, AI-PLAN-1).
 | Write of unknown outcome | A write tool's POST that was sent, or may have been sent, and whose outcome is not known; never also a side effect | ai-orchestrator (in memory per turn) | `ToolCallRecord.outcome_unknown`, on the record of the call, not persisted |
 | Daily usage | Input and output tokens one user spent on one UTC day, plus cache counters | ai-orchestrator | `ai_usage` (`AIUsage` in `services/ai-orchestrator/app/models/ai_usage.py`) |
 | Recipe draft | An AI-drafted hypervisor driver package awaiting admin review, with its validation report | ai-orchestrator | `recipe_drafts` (`RecipeDraft` in `services/ai-orchestrator/app/models/recipe_draft.py`) |
-| Device plan | The rows of devices drafted from an administrator's text, as inventory's rehearsal judged them, and, once confirmed, by whom, when, and what became of each row (AI-PLAN-9, AI-PLAN-13). The template and the person are bare ids with their names beside them | ai-orchestrator | `device_plans` (`DevicePlan` in `services/ai-orchestrator/app/models/device_plan.py`) |
+| Device plan | The rows of devices drafted from an administrator's text or copied from their table, as inventory's rehearsal judged them, and, once confirmed, by whom, when, and what became of each row (AI-PLAN-9, AI-PLAN-13). The template and the person are bare ids with their names beside them | ai-orchestrator | `device_plans` (`DevicePlan` in `services/ai-orchestrator/app/models/device_plan.py`) |
 | Documentation source | A named read-only corpus (`herd-manual` or an operator directory) or the allowlisted web | ai-orchestrator | files on disk; an in-memory index |
 | Purpose classification | A probability distribution over the caller's purpose categories plus a rationale | reservations stores it (`reservations.md`) | `reservations.purpose_suggestion` |
 
@@ -91,6 +91,8 @@ to `reservations.md`.
 | POST | `/recipes/draft/{id}/refine` | admin or superadmin, feature on | 200 | AI-RECIPE-1 to AI-RECIPE-4, AI-RECIPE-8 to AI-RECIPE-11, AI-RECIPE-13, AI-RECIPE-14 |
 | GET | `/recipes/draft/{id}` | admin or superadmin, feature on | 200 | AI-RECIPE-1 to AI-RECIPE-3, AI-RECIPE-10, AI-RECIPE-11, AI-RECIPE-12 |
 | POST | `/admin/plans` | admin or superadmin, feature on | 201 | AI-PLAN-1 to AI-PLAN-8, AI-PLAN-10, AI-PLAN-17, AI-QUOTA-2 |
+| POST | `/admin/plans/table/columns` | admin or superadmin, feature on | 200 | AI-TABLE-1, AI-TABLE-3 to AI-TABLE-6, AI-TABLE-13, AI-PLAN-1, AI-PLAN-2, AI-PLAN-4 |
+| POST | `/admin/plans/table` | admin or superadmin, feature on | 201 | AI-TABLE-1 to AI-TABLE-11, AI-TABLE-13, AI-PLAN-1 to AI-PLAN-4, AI-PLAN-8 to AI-PLAN-10, AI-PLAN-17, AI-QUOTA-2 |
 | POST | `/admin/plans/{id}/refine` | the plan's person, feature on | 201 | AI-PLAN-1 to AI-PLAN-10, AI-PLAN-16, AI-PLAN-17, AI-QUOTA-2 |
 | POST | `/admin/plans/{id}/again` | the plan's person, feature on | 201 | AI-PLAN-1, AI-PLAN-2, AI-PLAN-4, AI-PLAN-8, AI-PLAN-10, AI-PLAN-14 to AI-PLAN-17 |
 | POST | `/admin/plans/{id}/confirm` | the plan's person, feature on | 200 | AI-PLAN-1, AI-PLAN-2, AI-PLAN-9 to AI-PLAN-14, AI-PLAN-16, AI-PLAN-17 |
@@ -138,7 +140,8 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`ai_is_configured`) \
   Pinned by: `services/ai-orchestrator/tests/test_ai_is_configured.py` (`test_anthropic_configured_with_key_only`, `test_anthropic_configured_with_base_url_only`, `test_anthropic_unconfigured_when_key_and_base_url_blank`, `test_openai_compat_configured_with_base_url_only`, `test_openai_compat_unconfigured_without_base_url`); `services/ai-orchestrator/tests/test_status.py` (`test_status_disabled_for_unknown_provider`)
 - **AI-PROV-2.** Every route that calls the model (generate, both assistant routes,
-  suggest-identity, recipe draft and refine, device plan draft and refine, both purpose routes) answers 503
+  suggest-identity, recipe draft and refine, device plan draft and refine, the draft from a table
+  unless it brings its own mapping (AI-TABLE-1), both purpose routes) answers 503
   `AI orchestrator is not configured` when the provider is unconfigured, before any
   provider call. \
   Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`generate`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_begin_turn`); `services/ai-orchestrator/app/routes/template_identity.py` (`suggest_identity`); `services/ai-orchestrator/app/routes/recipes.py` (`_run_authoring`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`_gate_before_gather`) \
@@ -240,8 +243,8 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   endpoint named by `AI_BASE_URL`); it hands the SDK the placeholder `EMPTY`. \
   Enforced in: `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`AnthropicProvider`) \
   Pinned by: `services/ai-orchestrator/tests/test_anthropic_provider.py` (`test_init_blank_key_hands_the_sdk_the_empty_placeholder`)
-- **AI-PROV-21.** The five structured calls (topology proposal, template identity,
-  recipe draft, device plan, purpose classification) each offer one tool and make their requests in
+- **AI-PROV-21.** The six structured calls (topology proposal, template identity,
+  recipe draft, device plan, mapping of a table's columns, purpose classification) each offer one tool and make their requests in
   one place, `AIClient._structured_call`. The first request forces that tool (Anthropic
   `tool_choice` `{"type": "tool", "name": ...}`, OpenAI-compatible
   `{"type": "function", ...}`), the only request an endpoint that accepts it gets, and its reply is read as
@@ -270,10 +273,10 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   and `ai_structured_call_retry` (tool), and a reply under auto that stopped on
   `max_tokens` without calling the tool as `ai_structured_call_stopped_at_max_tokens`
   (tool), never with provider text. \
-  Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`_structured_call`, `PROVIDER_REFUSED_ERRORS`, `STRUCTURED_CALL_INSTRUCTION`, `STRUCTURED_CALL_REMINDER`, `propose_topology`, `suggest_template_identity`, `draft_recipe`, `draft_devices`, `classify_purpose`) \
+  Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`_structured_call`, `PROVIDER_REFUSED_ERRORS`, `STRUCTURED_CALL_INSTRUCTION`, `STRUCTURED_CALL_REMINDER`, `propose_topology`, `suggest_template_identity`, `draft_recipe`, `draft_devices`, `map_columns`, `classify_purpose`) \
   Pinned by: `services/ai-orchestrator/tests/test_structured_call.py` (`test_an_endpoint_that_accepts_a_forced_choice_gets_the_one_forced_request`, `test_a_forced_reply_without_the_call_is_not_retried`, `test_a_refused_forced_choice_is_asked_again_under_auto`, `test_an_auto_reply_without_the_call_gets_one_retry_with_the_reminder`, `test_any_auto_reply_without_a_call_of_the_tool_is_retried`, `test_two_auto_replies_without_the_call_end_in_the_existing_error`, `test_a_forced_request_failing_any_other_way_is_not_asked_again`, `test_the_refusal_classes_are_exactly_each_sdks_400_and_422`, `test_a_failing_auto_request_after_a_refusal_raises_with_the_answered_tokens`, `test_a_client_that_saw_a_refusal_answered_under_auto_asks_under_auto_next`, `test_a_refusal_whose_auto_request_also_failed_leaves_the_client_forced`, `test_the_refusal_and_the_retry_are_logged_by_name_without_provider_text`, `test_a_refused_auto_request_after_a_refusal_raises_the_forced_requests_error`, `test_an_auto_request_failing_any_other_way_raises_its_own_error`, `test_a_client_already_under_auto_raises_its_auto_refusal_as_itself`, `test_an_auto_reply_stopped_at_max_tokens_is_not_retried`, `test_every_other_stop_reason_gets_its_one_retry`, `test_a_retry_stopped_at_max_tokens_still_makes_three_requests_at_most`, `test_an_auto_reply_stopped_at_max_tokens_is_logged_by_name`, `test_a_reply_with_the_call_that_stopped_at_max_tokens_logs_no_stop`, `test_a_retry_stopped_at_max_tokens_is_logged_by_name`, `test_a_reply_stopped_at_max_tokens_still_moves_the_client_to_auto`, `test_the_reminder_stands_alone`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_model_that_accepts_a_forced_choice_gets_one_forced_request`, `test_a_model_that_refuses_a_forced_choice_answers_under_auto`, `test_a_text_answer_under_auto_is_retried_once`, `test_text_answers_under_auto_end_in_the_routes_existing_502`, `test_a_forced_reply_in_text_answers_the_same_502_as_before`, `test_an_auto_answer_cut_at_the_token_cap_gets_no_retry`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_a_refused_forced_choice_is_answered_under_auto_through_the_real_sdks`, `test_the_anthropic_sdk_raises_its_bad_request_class_with_the_documented_text`); `tests/integration/test_ai_generate_uploads.py` (`test_a_generate_on_a_model_that_refuses_a_forced_choice_gets_the_proposal`); `tests/integration/test_template_identity.py` (`test_template_identity_on_a_model_that_refuses_a_forced_choice`)
 
-- **AI-PROV-22.** Every model request of the five structured calls has two bounds of
+- **AI-PROV-22.** Every model request of the six structured calls has two bounds of
   HERD's own (issue #2034); before it they passed no timeout, so the SDK's client timeout
   (1800 seconds on the anthropic provider) was the only one. The first is
   `AI_STRUCTURED_CALL_TIMEOUT_S` (300) per request, passed to the provider as `timeout_s`
@@ -287,10 +290,10 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   not sent. Running out of either raises `AICallTimeoutError` (from the provider
   `AI call exceeded <N>s`, at the deadline `AI structured-call deadline of <N>s reached`),
   which is not a refusal of AI-PROV-21, so no further request follows it, and which the
-  five callers raise as they raise any provider failure: `POST /generate` answers
+  six callers raise as they raise any provider failure: `POST /generate` answers
   AI-GEN-22's 504, suggest-identity 502 `AI suggestion failed` (AI-IDENT-3), recipe draft
-  and refine 502 `AI recipe drafting failed` (AI-RECIPE-13), device plan draft and refine
-  502 `assistant_failed` (AI-PLAN-6), and both purpose routes 502
+  and refine 502 `AI recipe drafting failed` (AI-RECIPE-13), device plan draft, refine,
+  and draft from a table 502 `assistant_failed` (AI-PLAN-6), and both purpose routes 502
   `AI classification failed` (AI-PURPOSE-12). A request that ran out reports no tokens;
   what the route's earlier answered requests spent is metered as for any failure
   (AI-QUOTA-5). The assistant's calls are not structured calls and keep their own
@@ -2825,7 +2828,8 @@ and `GET /usage`.
   Enforced in: `services/ai-orchestrator/app/services/usage_repo.py` (`enforce_quota`, `record_usage`) \
   Pinned by: `services/ai-orchestrator/tests/test_usage_repo.py` (`test_enforce_quota_disabled_is_noop_even_over_usage`, `test_record_usage_disabled_writes_no_row`)
 - **AI-QUOTA-2.** With a positive quota, a billable call (generate, both assistant routes,
-  suggest-identity, recipe draft and refine, device plan draft and refine, both purpose
+  suggest-identity, recipe draft and refine, device plan draft and refine, the draft from a
+  table unless it brings its own mapping, both purpose
   routes) is refused with 429
   `{limit, used, remaining: 0, reset_at}` before the model is called once the user's input
   plus output tokens for the UTC day reach the limit; a call below the limit is allowed
@@ -2851,7 +2855,7 @@ and `GET /usage`.
   identity or other single call whose answer had no usable tool call. Unlike AI-QUOTA-3
   there is no characters estimate: nothing known spent books nothing (an unreachable
   provider, for example). A failure to record them is AI-QUOTA-9. \
-  Enforced in: `services/ai-orchestrator/app/services/usage_repo.py` (`record_failed_usage`, `usage_of`); `services/ai-orchestrator/app/services/llm_provider.py` (`AIError`); `services/ai-orchestrator/app/routes/generate.py` (`generate`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_discard_turn`); `services/ai-orchestrator/app/routes/recipes.py` (`_run_authoring`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`_run_classification`); `services/ai-orchestrator/app/routes/template_identity.py` (`suggest_identity`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`_ask_for_rows`) \
+  Enforced in: `services/ai-orchestrator/app/services/usage_repo.py` (`record_failed_usage`, `usage_of`); `services/ai-orchestrator/app/services/llm_provider.py` (`AIError`); `services/ai-orchestrator/app/routes/generate.py` (`generate`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_discard_turn`); `services/ai-orchestrator/app/routes/recipes.py` (`_run_authoring`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`_run_classification`); `services/ai-orchestrator/app/routes/template_identity.py` (`suggest_identity`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`answer_of_the_model`) \
   Pinned by: `services/ai-orchestrator/tests/test_usage_repo.py` (`test_record_failed_usage_books_reported_tokens`, `test_record_failed_usage_zero_or_none_books_nothing`, `test_record_failed_usage_disabled_quota_writes_no_row`, `test_tokens_that_cannot_be_booked_are_logged_and_the_session_goes_on`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_failed_after_repairs_meters_every_attempt`, `test_generate_ai_error_with_reported_usage_is_metered`, `test_generate_unreachable_provider_meters_nothing`); `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_rolled_back_turn_meters_tokens_spent`, `test_stream_rolled_back_turn_meters_tokens_spent`); `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_failed_draft_validator_unreachable_meters_the_attempt`, `test_failed_draft_ai_error_on_a_later_attempt_meters_earlier_attempts`); `services/ai-orchestrator/tests/test_purpose_classification_routes.py` (`test_preview_no_usable_distribution_meters_both_attempts`); `services/ai-orchestrator/tests/test_template_identity_route.py` (`test_suggest_identity_ai_error_with_reported_usage_is_metered`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_a_failed_turn_leaves_no_row_books_its_tokens_and_logs_one_line`)
 - **AI-QUOTA-6.** `GET /quota` answers the caller's own `{enabled, limit, used, remaining, reset_at}`
   for any signed-in user, also when over the limit, and is not gated on the provider. \
@@ -3335,7 +3339,7 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   quota (429) before anything else is read; reading, confirming, and planning the rest again
   need neither. The tokens are booked as soon as the model has answered, so a draft that
   makes no plan is booked too. \
-  Enforced in: `services/ai-orchestrator/app/routes/device_plans.py` (`require_provider`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`draft`, `refine`, `_ask_for_rows`) \
+  Enforced in: `services/ai-orchestrator/app/routes/device_plans.py` (`require_provider`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`draft`, `refine`, `answer_of_the_model`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_only_drafting_and_refining_need_a_provider`, `test_a_draft_books_its_tokens_whatever_became_of_the_plan`, `test_a_booking_that_fails_does_not_fail_a_refinement`)
 - **AI-PLAN-4.** A plan is made only on a template a device can be created from: type
   `device`, neither vendor nor model `unknown`, and sections that name their fields.
@@ -3361,7 +3365,7 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   another name, and one whose stop reason is neither `tool_use` nor `end_turn`
   (`answer_unreadable`). Text beside the one call is not read. A value of the wrong kind for
   its field stays, and the rehearsal refuses its row. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`read_answer`); `services/ai-orchestrator/app/services/ai_client.py` (`draft_devices`) \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`read_answer`); `services/ai-orchestrator/app/services/ai_client.py` (`draft_devices`, `_one_whole_call`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_an_answer_that_is_no_list_of_devices_makes_no_plan`, `test_fifty_devices_fit_and_a_reply_cut_at_the_token_limit_is_never_a_shorter_plan`, `test_a_reply_that_is_not_one_whole_list_is_never_a_shorter_plan`, `test_only_a_reply_that_ended_by_itself_is_a_whole_list`, `test_an_odd_row_is_shown_whole_with_inventorys_judgment`, `test_no_text_the_model_wrote_or_read_can_cause_a_write`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_long_explanation_is_cut_and_a_value_of_the_wrong_kind_is_kept`)
 - **AI-PLAN-7.** Each row marks a name or value that does not occur in the person's own text
   as it is written, one with a space at an end, and one with characters that do not show; it
@@ -3408,14 +3412,16 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   removes the explanation (AI-PLAN-16). A refinement is a new plan that names the one it
   came from in `from_plan_id`, in the list too. The fingerprint covers everything the review
   shows and the write sends but the typed passwords and the explanation, which inventory is
-  never sent; so it can be computed again from a confirmed plan too. A confirm computes it
+  never sent; so it can be computed again from a confirmed plan too. Where a plan from a table
+  came from is covered (AI-TABLE-11); a plan from a text has no `source_table`, which its
+  fingerprint leaves out, so the plans stored before tables existed keep theirs. A confirm computes it
   from the stored plan, and one that names another is 409 `another_plan`. A plan that was
   refined since can still be confirmed, and writes itself. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`PlanContent`, `fingerprint`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`, `content_of`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan.py` (`test_the_fingerprint_changes_with_every_part_of_the_content_and_every_part_of_a_row`); `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_refinement_is_a_new_plan_and_the_old_one_stays_as_it_was`, `test_a_plan_that_was_refined_writes_only_itself`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_a_plan_reads_back_exactly_as_it_was_shown`, `test_a_plan_altered_in_the_database_is_not_written`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan.py` (`test_the_fingerprint_changes_with_every_part_of_the_content_and_every_part_of_a_row`, `test_a_plan_from_a_text_keeps_the_fingerprint_it_was_stored_with`); `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_refinement_is_a_new_plan_and_the_old_one_stays_as_it_was`, `test_a_plan_that_was_refined_writes_only_itself`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_a_plan_reads_back_exactly_as_it_was_shown`, `test_a_plan_altered_in_the_database_is_not_written`, `test_the_migration_keeps_every_stored_plan_and_counts_it`)
 - **AI-PLAN-10.** A route ends its database transaction before it waits for the model or for
   inventory, so no pooled connection is held meanwhile. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`draft`, `refine`, `again`, `_rehearse_and_store`, `confirm`, `settle`); `services/common/herd_common/read_transaction.py` (`end_read_transaction`) \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`draft`, `refine`, `again`, `rehearse_and_store`, `confirm`, `settle`); `services/common/herd_common/read_transaction.py` (`end_read_transaction`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_no_connection_is_held_while_the_model_or_inventory_is_waited_for`, `test_many_drafts_at_once_leave_the_pool_to_others`)
 - **AI-PLAN-11.** A confirm goes in this order: the fingerprint; the template again, refused
   with 409 `template_changed` when its name or `updated_at` is another and `template_gone`
@@ -3443,20 +3449,27 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   Enforced in: `services/ai-orchestrator/app/services/device_plan_results.py` (`results_of_import`, `read_report`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_write_refused_whole_or_never_sent_was_not_tried`, `test_a_report_with_a_field_of_the_wrong_shape_is_never_read_as_created`, `test_a_report_under_a_failure_status_is_not_believed`, `test_a_lost_answer_is_settled_by_reading_the_names`, `test_a_name_taken_after_the_review_is_a_refused_row_and_that_device_stays`); `tests/integration/test_admin_assistant_devices.py` (`test_a_name_taken_between_the_review_and_the_confirm_keeps_its_device`)
 - **AI-PLAN-14.** ai-orchestrator settles a row that is `not_known`, at the end of the
-  confirm and again each time the plan is opened, by reading in inventory the device of
-  exactly its name. A device the confirming person created from the confirm on is this
+  confirm and again each time the plan is opened, for at most 30 seconds each time. It first
+  lists the template's devices, newest first, until one is older than the confirm, which finds
+  what the plan created in a request or two, and then reads the device of exactly each name
+  left, one after the other. A name that cannot be read ends that opening, and the next one
+  begins after it, so every row is reached in the end; a list that cannot be read leaves every
+  name to be read by itself. A device the confirming person created from the confirm on is this
   plan's; any other device of the name refuses the row. With none, a row the report rejected
-  for a failure of inventory's database is refused with that reason (such a row can be stored
-  all the same, issue #2599), and a row whose answer was lost stays `not_known`. A plan that
+  for a failure of inventory's database is refused with that reason (such a row is stored only
+  when inventory's connection was lost while it committed, since a device and its default group
+  are one transaction there), and a row whose answer was lost stays `not_known`. A plan that
   is `confirmed` for longer than the import's own 120 seconds reads as `done` with its rows
   `not_known`; until then it reads as `confirmed`. A row that is known is never overwritten,
-  so a reader and the confirm can end in either order. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_results.py` (`settled`, `merged`, `is_database_failure`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`settle`); `services/ai-orchestrator/app/services/device_plan_store.py` (`results_now`, `store_results`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_device_of_another_person_or_an_earlier_time_is_never_called_this_plans`, `test_a_row_rejected_for_the_database_is_read_again_before_it_is_called_refused`, `test_a_name_that_cannot_be_read_leaves_the_row_not_known_until_it_can`, `test_the_name_is_looked_for_page_by_page_until_the_list_ends`, `test_a_confirm_that_stopped_reads_as_not_known_after_the_imports_own_timeout`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_a_reader_and_the_confirm_settle_one_plan_in_either_order`, `test_two_writers_of_one_plans_results_take_turns`, `test_inventorys_reason_for_an_unknown_row_outlives_a_reader_that_knows_less`); `tests/unit/test_import_database_reasons_parity.py` (`test_both_services_hold_the_same_three_texts`)
+  so a reader and the confirm can end in either order. The list of plans settles nothing and
+  reads the counts stored with each plan, never its rows or results. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_results.py` (`settled`, `merged`, `is_database_failure`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`settle`, `_look_up`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`devices_since`, `find_device`); `services/ai-orchestrator/app/services/device_plan_store.py` (`results_now`, `outcomes_now`, `store_results`, `page`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_device_of_another_person_or_an_earlier_time_is_never_called_this_plans`, `test_a_row_rejected_for_the_database_is_read_again_before_it_is_called_refused`, `test_a_name_that_cannot_be_read_leaves_the_row_not_known_until_it_can`, `test_the_name_is_looked_for_page_by_page_until_the_list_ends`, `test_a_confirm_that_stopped_reads_as_not_known_after_the_imports_own_timeout`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_lost_answer_of_500_rows_is_settled_by_the_list_of_the_template`, `test_rows_one_opening_did_not_reach_are_reached_by_a_later_one`, `test_a_plan_that_stopped_between_the_mark_and_the_results_is_settled`, `test_a_list_that_cannot_be_read_leaves_each_name_to_be_read_by_itself`, `test_the_list_counts_as_the_plan_does_in_every_state`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_the_list_never_reads_the_rows_or_the_results`, `test_a_reader_and_the_confirm_settle_one_plan_in_either_order`, `test_two_writers_of_one_plans_results_take_turns`, `test_inventorys_reason_for_an_unknown_row_outlives_a_reader_that_knows_less`); `tests/unit/test_import_database_reasons_parity.py` (`test_both_services_hold_the_same_three_texts`)
 - **AI-PLAN-15.** `POST /admin/plans/{id}/again` makes a new plan of the rows that ended
   `refused` or `not_tried`, without the model and without tokens, on the template as it is
   now, and rehearses it. It is 409 while the plan is not done, when no such row is left, and
-  when a value's field is no longer a plain field of the template. \
+  when a value's field is no longer a plain field of the template. A line of a table HERD
+  refused for its count of cells is no such row (AI-TABLE-12). \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`again`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_the_devices_not_created_make_a_new_plan_without_the_model`, `test_a_plan_with_nothing_left_or_of_another_person_makes_no_other`, `test_a_value_whose_field_is_gone_is_not_planned_again`)
 - **AI-PLAN-16.** Only the person who made a plan refines it, confirms it, or plans its rest
@@ -3593,9 +3606,10 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   Enforced in: `frontend/src/hooks/useLostAnswers.ts` (`useLostAnswers`); `frontend/src/hooks/usePlansRead.ts` (`usePlansRead`); `frontend/src/lib/lostPlans.ts` (`withFoundPlans`, `lostPlans`, `listReadBackTo`); `frontend/src/lib/statusPolling.ts` (`pollUntilKnown`); `frontend/src/lib/devicePlans.ts` (`isDevicePlan`, `isDevicePlanPage`, `planInFlightSince`, `PLAN_GONE_TEXT`, `NEW_PLAN_LOST_TEXT`, `CONFIRM_LOST_TEXT`); `frontend/src/hooks/useNewPlan.ts` (`useNewPlan`); `frontend/src/api/devicePlans.ts` (`useNewestPlans`, `readPlansBeforeARequest`, `useDevicePlan`); `frontend/src/components/admin/device-plans/LostAnswers.tsx` (`LostPlans`, `LostConfirm`, `ReadAgainNote`); `frontend/src/components/admin/device-plans/PlanView.tsx` (`PlanView`); `frontend/src/components/admin/device-plans/PlanList.tsx` (`PlanList`) \
   Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`%s with %s is said to be not known, never to have failed, and is not sent again`, `a confirm answered with another plan is no answer`, `a confirm whose answer was lost shows what the service recorded`, `a draft whose answer was lost shows in the list when the service has made it, until the next draft`, `the list with %s is said not to be read, never to be empty, and Retry brings it`, `a plan with %s is said not to be read, offers nothing to confirm, and Retry brings it`, `%s %s after the person left the page is told in a toast and moves nobody`, `a draft that ends while another plan is on screen leaves that plan there, and holds a second draft until then`, `a plan with %s is said not to be read, and offers nothing to confirm`); `frontend/src/test/pages/CreateWithAIPageTruth.test.tsx` (`does not end the reading after a lost answer`, `when %s after it fail too`, `waits longer after each failed read, and at most 30 seconds`, `reads nothing behind a hidden tab, and goes on when it is shown again`, `when the sign-in ends and is %s`, `reads nothing once the page is left`, `a lost confirm is still followed after a look at the list`, `a confirm that is lost after the person went to the list is followed when the plan is opened again`, `a lost refinement is told on the plan it was asked from, and on no other`, `a failed read of a plan that nothing waits for is not said to be tried again`, `one read runs at a time when a refinement and then a confirm of one plan were lost`, `a draft that was answered is not taken for the lost one before it, which is still looked for`, `finds the plan while another page of the list is on screen`, `says after 15 minutes of reading that it was probably not made, and reads on`); `frontend/src/test/pages/CreateWithAIPageLost.test.tsx` (`a refinement from before the page was reloaded, and the lost one is still found`, `a refinement this page showed, left with the browser's Back more than five minutes before`, `an old draft of the list, which could not be read when the draft was sent`, `two lost drafts and one plan: neither is said to be probably not made, since the page cannot tell whose it is`, `is shown with its own time where the list could not be read before, opens as itself, and is still told of then`, `is told on the plan it was asked from too, where the page does not say that it reads`, `a request that was refused made no plan, so one after it is the lost one's`, `while it is, the button is held, a second click sends nothing, and nothing can be confirmed`, `a read that is not answered holds the request up for ten seconds, and then it is sent`, `is read no more, the page says that it is gone, and offers nothing to confirm`, `is read no more either when it is opened again and nothing of it is held`, `a 404 of the gateway is no word of the plan: it is still shown, and read on`, `by $way: the plan of the first $route is not said to be made for the second, whose answer was lost`, `a plan opened and left again is the same opening: the first one's plan is not taken for the second's`); `frontend/src/test/hooks/useLostAnswers.test.tsx` (`the page knows every plan it has read, in any page of the list or alone (AI-PLAN-25)`, `and keeps each when the cache has another read in its place, or none`, `$kind; read before: $before; list just before: $list; lost: $lost; then made: $holds`, `a plan that was there before the second request was sent is the first one's, and the next is the second's`, `while another request from the same plan is out, a new plan may be that one's, and its end decides`, `two plans that came at once, for one request, are both shown and neither is picked`, `a plan older than what the list showed then may have been on a later page of it`, `a browser whose clock is %s of the service's says the same`, `a request sent before the page was left and opened again may have made the plan, unless it had ended before the next was sent`, `after a $kind of $source that was out when the page was left, a lost $next is certain only when it was asked from another plan`, `nor is it certain when that request still waited for its own read of the list, or when the page was opened in between`, `one that was answered while the list was read for the next leaves no doubt`, `one that was lost leaves the doubt after its own plan was found too`, `a plan that the read before an earlier request held, and that is deleted since, is not a new one`, `a request lost now is looked for every few seconds, however long another has been`, `another person's plan, and one from another plan, is never it`); `frontend/src/test/lib/statusPolling.test.ts` (`a start that is not known counts as recent, and does not stop the reading`); `frontend/src/test/lib/devicePlans.test.ts` (`a plan whose %s is %s is not`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_draft_whose_answer_is_cut_shows_in_the_list_once_it_is_made`, `test_an_earlier_refinement_is_not_taken_for_one_whose_answer_was_cut`, `test_a_confirm_whose_answer_is_cut_shows_what_was_recorded`, `test_a_confirm_and_the_reads_after_it_are_lost_and_its_end_is_shown_all_the_same`)
 
-**Out of scope.** More than 50 devices and file uploads, templates, device groups, access,
-ports, cables, a conversation, and changing or deleting a device (ADR 0020). The import
-itself is inventory's (`inventory.md`, INV-BULK-31).
+**Out of scope.** More than 50 devices from a text and a file of any kind (a table or a CSV
+file of up to 500 devices is section 8.17), templates, device groups, access, ports, cables,
+a conversation, and changing or deleting a device (ADR 0020). The import itself is inventory's
+(`inventory.md`, INV-BULK-31).
 
 ### 8.16 Database connections
 
@@ -3624,8 +3638,205 @@ that wait for it and no others.
   read, a `yield`. `services/ai-orchestrator/tests/conftest.py` fails every test of the
   suite in which a request to another service, or AIClient's call to its provider, starts
   while a session begun in the same context is in a transaction. \
-  Enforced in: `services/common/herd_common/read_transaction.py` (`end_read_transaction`); `services/ai-orchestrator/app/services/conversation_turn.py` (`open_later`); `services/ai-orchestrator/app/services/conversation_repo.py` (`expire_idle`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_prepare_turn`, `_run_turn`); `services/ai-orchestrator/app/routes/generate.py` (`generate`); `services/ai-orchestrator/app/routes/template_identity.py` (`suggest_identity`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`classify_purpose_preview`, `_run_classification`); `services/ai-orchestrator/app/services/purpose_signals.py` (`gather_internal_signals`); `services/ai-orchestrator/app/services/recipe_author.py` (`author_recipe`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`draft`, `refine`, `again`, `confirm`, `settle`, `_ask_for_rows`, `_rehearse_and_store`) \
+  Enforced in: `services/common/herd_common/read_transaction.py` (`end_read_transaction`); `services/ai-orchestrator/app/services/conversation_turn.py` (`open_later`); `services/ai-orchestrator/app/services/conversation_repo.py` (`expire_idle`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_prepare_turn`, `_run_turn`); `services/ai-orchestrator/app/routes/generate.py` (`generate`); `services/ai-orchestrator/app/routes/template_identity.py` (`suggest_identity`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`classify_purpose_preview`, `_run_classification`); `services/ai-orchestrator/app/services/purpose_signals.py` (`gather_internal_signals`); `services/ai-orchestrator/app/services/recipe_author.py` (`author_recipe`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`draft`, `refine`, `again`, `confirm`, `settle`, `answer_of_the_model`, `rehearse_and_store`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`draft_from_table`) \
   Pinned by: `services/ai-orchestrator/tests/test_no_connection_held_while_the_model_works.py` (`test_the_pools_one_connection_is_free_while_the_model_works`); `services/ai-orchestrator/tests/test_assistant_turn_hold_live_pg.py` (`test_no_session_is_in_a_transaction_while_a_turn_waits`, `test_no_session_is_in_a_transaction_while_the_first_question_waits_for_its_seed`, `test_a_transcript_read_that_loses_its_connection_costs_only_its_signal`); `tests/unit/test_ai_no_wait_in_a_transaction.py` (`test_no_function_of_the_service_waits_with_a_transaction_open`, `test_every_function_that_has_a_session_is_judged`, `test_the_scan_refuses_a_wait_that_may_be_in_a_transaction`, `test_the_scan_accepts_a_wait_after_the_transaction_has_ended`); `tests/integration/test_ai_assistant_tools.py` (`test_a_turn_that_waits_on_the_mock_holds_its_conversation_and_no_connection`)
+
+### 8.17 A device plan from a table
+
+**What it does.** An administrator pastes a table or sends a CSV file of up to 500 devices of
+one existing template. The model, or the person, says which column is which field, and HERD
+copies every value from the table itself. The rest is section 8.15: the rehearsal, the
+review, the passwords, the one confirm (ADR 0020, issue #2608).
+
+**Surfaces.** Routes `POST /admin/plans/table/columns` and `POST /admin/plans/table`
+(`services/ai-orchestrator/app/routes/device_plan_tables.py`). The order of the steps is in
+`services/ai-orchestrator/app/services/device_plan_table_flow.py`. No page reaches them yet.
+Create with AI (section 8.15) lists, opens, and confirms a plan made here like any other, and
+shows neither its `source_table` nor a row's `source`, so none of the marks of this section.
+
+**Rules.**
+
+- **AI-TABLE-1.** Both routes are gated and sent as AI-PLAN-1 and AI-PLAN-2 say.
+  `table/columns` reads the table and the template and answers the columns: it asks no
+  model and stores nothing. `table` reads the same table again and makes the plan. It needs
+  a configured provider (503), checks the daily quota (429), and books tokens (AI-PLAN-3)
+  only when the request brings no `mapping`. Either way it has to name the `header_line`
+  (AI-TABLE-13). \
+  Enforced in: `services/ai-orchestrator/app/routes/device_plan_tables.py` (`read_table_columns`, `draft_plan_from_table`, `ai_client_maker`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`read_columns`, `draft_from_table`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_both_routes_need_the_setting_and_an_admin`, `test_only_a_request_without_a_mapping_needs_a_provider_and_tokens`, `test_the_quota_is_checked_before_the_model_and_booked_after_it`, `test_the_columns_are_shown_as_the_assistant_would_get_them_and_nothing_else_happens`, `test_every_request_of_a_table_carries_the_callers_token_alone`); `tests/integration/test_admin_assistant_tables.py` (`test_a_user_reads_no_table`)
+- **AI-TABLE-2.** No value of a plan made from a table comes from the model. Every name and
+  value is the cell of its line and column without the spaces at its ends, or that cell read
+  as AI-TABLE-9 says, or the one value the person gave a field for every row (AI-TABLE-8).
+  Every line below the header that is not empty is one row of the plan. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_cells.py` (`table_rows`); `services/ai-orchestrator/app/services/device_plan_columns.py` (`read_mapping`, `MappingAnswer`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_every_value_of_a_generated_table_is_its_cell_or_is_kept_beside_it`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_table_becomes_a_plan_and_the_plan_the_devices`, `test_no_answer_puts_a_value_into_a_plan_or_causes_a_write`, `test_a_model_that_obeys_the_table_still_only_maps`); `tests/integration/test_admin_assistant_tables.py` (`test_five_hundred_rows_are_stored_as_the_table_wrote_them`)
+- **AI-TABLE-3.** The table is the `file` part of a multipart form, pasted text too. It holds
+  at most 1 MiB (413 `body_too_large`), 500 rows (`too_many_rows`), and 60 columns
+  (`too_many_columns`); a table past a limit is refused with the count found, never cut. It
+  is read, judged, and copied on a bulk worker thread with no database connection held, and
+  neither the file, its name, nor a column that is not mapped is stored or logged, but for the
+  headers AI-TABLE-11 names. A part whose name the route does not have is 422 `part_unknown`,
+  which names it: ignored, a misspelt `held_back` would leave its column open. A part sent
+  twice, but for `held_back`, is 422 `part_repeated`: only the last would be read. Both are
+  judged after the role and before the table is read. \
+  Enforced in: `services/ai-orchestrator/app/routes/device_plan_tables.py` (`the_table`, `the_form`, `COLUMNS_PARTS`, `DRAFT_PARTS`); `services/ai-orchestrator/app/services/device_plan_table.py` (`read_table`, `TABLE_MAX_BYTES`, `MAX_TABLE_ROWS`, `MAX_TABLE_COLUMNS`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`draft_from_table`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_the_limits_are_counted_and_nothing_is_left_out`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_file_of_one_byte_more_than_the_limit_is_refused`, `test_a_part_sent_twice_is_refused_and_neither_is_read`, `test_a_part_of_another_name_is_refused_before_anything_else`, `test_the_parts_a_form_may_have_are_the_ones_its_route_reads`, `test_a_table_that_cannot_be_read_is_refused_by_both_routes_before_anything`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_no_connection_is_held_while_a_table_is_read_mapped_and_checked`)
+- **AI-TABLE-4.** The table is UTF-8, a byte order mark dropped; anything else, and a NUL, is
+  422 `table_not_text`. Quotation marks are read as in CSV. One that is not closed, text
+  after a closing one, and white space before an opening one are 422 `table_not_read` with the
+  line the row began on, never a shorter table. Without a named `separator` it is the one of
+  comma, tab, and semicolon that gives every row that is not empty the same count of cells,
+  at least two; where none or more than one does the answer is 422 `separator_unclear`, and a
+  table that holds none of the three has one column. The headers are on the `header_line` the
+  person names (AI-TABLE-13); 0 says that there are none, and a line no row begins on is
+  422 `no_header_line`. A line ends at a line feed, a carriage return, or both, and at no other
+  character, inside quotation marks too; a row is known by the line it begins on. A row of
+  headers that a quotation mark carries over the next line is 422 `header_over_lines`, in both
+  routes: a mark left open by mistake would take the devices under it into the headers. A header
+  with a line break of its own is refused with it, since nothing tells the two apart. So the
+  headers are text of the one line named, and no part of a row that began above it. An empty
+  header reads "Column 4". Columns at the end with neither a header nor a cell do not count.
+  Lines that are empty, lines above the header, and for each column the cells that lost spaces
+  are counted in the answer. A header line that reads like a
+  line of data is reported (`header_looks_like_device`), since the table may have none: a cell
+  of it is an IP or MAC address or has one among its words, more than half of its cells that
+  are not empty are addresses, numbers, dates, or a yes or no, or a cell of it stands again,
+  letter for letter, in its column below. That is a warning for the person and holds nothing
+  back (AI-TABLE-13). A table with no row is 422 `no_rows`. \
+  Enforced in: `services/common/herd_common/csv_import.py` (`read_csv_table`); `services/ai-orchestrator/app/services/device_plan_table.py` (`read_table`, `_judge_header`, `_find_separator`, `_width`, `_stands_again`); `services/ai-orchestrator/app/services/device_plan_shapes.py` (`looks_like_data`) \
+  Pinned by: `services/common/tests/test_csv_import.py` (`test_a_table_written_with_any_quoting_and_line_end_reads_back_as_it_was`, `test_a_quotation_mark_against_the_rules_names_the_line_the_row_began_on`, `test_a_space_before_the_mark_that_opens_a_cell_is_told_from_a_quoted_space`, `test_white_space_and_a_mark_inside_a_quoted_cell_are_its_own`, `test_both_readers_hold_the_one_lock_while_they_read`); `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_a_file_that_is_not_utf_8_text_is_refused`, `test_the_separator_that_fits_every_row_is_found`, `test_where_none_or_more_than_one_separator_fits_the_person_is_asked`, `test_a_title_above_the_header_is_counted_and_does_not_hide_the_separator`, `test_spaces_at_the_ends_are_removed_and_counted_for_each_column`, `test_a_first_line_that_reads_like_a_device_is_reported`, `test_headers_that_go_on_over_the_next_line_are_refused`, `test_a_line_end_at_either_end_of_a_header_is_not_lost_with_its_spaces`, `test_a_named_line_inside_a_quoted_cell_is_never_read_as_the_headers`, `test_a_line_end_in_a_cell_above_or_below_the_headers_refuses_nothing`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_table_with_no_header_says_so_and_loses_no_device`)
+- **AI-TABLE-5.** A column is held back from the model, its header and the shapes of its cells,
+  when its header is a credential's name by the key rule of `config_redaction`, holds a word of
+  `CREDENTIAL_HEADER_WORDS` or one with an ending of `CREDENTIAL_WORD_ENDINGS` that is none of
+  `HONEST_WORDS`, or is the key or the label of a password field of the template, or when the
+  person marked it (`held_back`). A header is split into words at signs, spaces, digits, and
+  changes of case, and a plural counts as its singular (`loginPw`, `pwd1`, `API Keys`); a
+  password field's key and label are compared by their letters and digits alone, in any case. A
+  header that merely begins with or holds the letters of such a word (`Pinout`, `Compass`) is
+  not held back. No cell and no header of such a column is in a request to the model, a stored
+  row, the plan's answer, a log line, or an import, unless the person mapped the column by
+  hand, which they may not do with one they marked; `table/columns` names it by its header, so
+  that the person can tell which one it is. That a cell stays from the model does not depend
+  on this rule (AI-TABLE-6): the rule keeps the model from mapping such a column, and its
+  header from the plan. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_columns.py` (`held_back_by_header`, `CREDENTIAL_HEADER_WORDS`, `CREDENTIAL_WORD_ENDINGS`, `HONEST_WORDS`, `shown_columns`); `services/common/herd_common/config_redaction.py` (`key_is_credential`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_every_word_of_the_lists_holds_its_column_back_in_any_case_and_company`, `test_a_word_is_found_whatever_ends_it_and_begins_the_next`, `test_a_password_field_is_known_by_its_key_and_its_label_however_they_are_written`, `test_the_key_and_the_label_of_a_password_field_hold_a_column_back`, `test_an_honest_header_is_not_held_back`, `test_an_honest_word_that_ends_like_a_credential_is_open_and_covers_no_other`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_no_cell_and_no_header_of_a_held_back_column_goes_anywhere`, `test_no_model_is_asked_when_every_column_is_held_back`)
+- **AI-TABLE-6.** No text of a line of data is in any request to the model. The model gets the
+  template as AI-PLAN-5 says, without the fields given one value for every row, and for each
+  column that is not held back its number, its header, and the shapes of its cells in the first
+  5 rows that keep their cells (AI-TABLE-10): how many of them have each of the words below.
+  The header line, which the request names (AI-TABLE-13), is the only text of the table in the
+  question; each header goes through `redact_command_text` by itself and is cut to 80
+  characters. `table/columns` answers the same headers and shapes, made by the same function,
+  for the same table read the same way.
+
+  The reason: which column a cell belongs to cannot always be told. An unquoted separator in
+  a value, or a cell left out, moves a password under a neighbour of its column, and where the
+  counts of cells agree nothing in the text says so. So no judgment of a cell or of its place
+  has to be right for a password to stay from the model.
+
+  A shape is the first of these that fits the cell, chosen from the set and never built from
+  the cell. What each tells of a password that stands in a column not held back:
+
+  | Shape | What has it | What it tells |
+  |---|---|---|
+  | `empty` | Nothing, or white space alone | That there is none |
+  | `IPv4 address`, `IPv6 address` | An address, also with the length or mask of its network | That it is written as an address |
+  | `MAC address` | Six pairs with `:` or `-`, or three groups of four with points | The same |
+  | `whole number`, `number with a point` | ASCII digits, a minus sign, one point | That it is digits alone, as a PIN is, and not how many |
+  | `yes or no` | A word inventory's import reads for `exclusive`, but `1` and `0`, which are numbers | That it is one of six words |
+  | `date` | Year first or last, with `-`, `/`, or points, and a time or none | That it is written as a date |
+  | `host name` | Three or more names of letters, digits, and hyphens with points between, the last of letters | That it is written so |
+  | `one word` | Any other text without white space | That it has no white space |
+  | `several words` | Any other text with white space inside | That it has some |
+
+  There is no shape for letters, signs, or length, and none for "anything else": such a word
+  would tell what a password is made of. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_shapes.py` (`CellShape`, `shape_of`, `shapes_of`); `services/ai-orchestrator/app/services/device_plan_columns.py` (`_shown`, `shown_columns`, `shown_text`, `mapping_message`, `build_mapping_tool`, `COLUMN_MAPPING_SYSTEM_PROMPT`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_shapes.py` (`test_the_set_is_closed_and_small`, `test_each_shape_and_what_does_not_have_it`, `test_the_answer_is_always_a_member_of_the_set_and_never_made_of_the_cell`, `test_the_question_is_built_from_the_header_line_and_the_closed_set_alone`, `test_two_tables_of_the_same_headers_and_shapes_are_the_same_question`, `test_a_column_has_no_place_for_a_cell`); `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_the_model_gets_the_shapes_of_the_first_five_rows_that_keep_their_cells`, `test_a_header_is_masked_too_and_the_mask_comes_before_the_cut`, `test_the_model_never_hears_of_a_column_held_back_or_of_a_password_field`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_no_cell_of_a_line_of_data_is_in_any_request_to_the_model`, `test_the_columns_are_shown_as_the_assistant_would_get_them_and_nothing_else_happens`)
+- **AI-TABLE-7.** The one tool, `map_columns`, takes `name_column`, `fields` (pairs of a column
+  and a field), and `explanation`. The answer is taken whole or not at all: a further key, a
+  column or a field that was not offered (a password field among them), a field used twice, a
+  second call, or a stop reason AI-PLAN-6 refuses is 502 `mapping_unreadable`; a cut reply is
+  `answer_cut`; no name column is 422 `no_name_column`. One column may be the name and fill
+  several fields, and one mapped to nothing is listed as not used. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_columns.py` (`read_mapping`, `_fault`); `services/ai-orchestrator/app/services/ai_client.py` (`map_columns`, `_one_whole_call`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_an_answer_that_is_not_one_whole_mapping_is_refused`, `test_an_answer_may_use_a_column_twice_and_leave_others_out`, `test_an_honest_none_for_the_name_asks_the_person`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_no_answer_puts_a_value_into_a_plan_or_causes_a_write`); `tests/integration/test_admin_assistant_tables.py` (`test_an_answer_outside_the_rules_makes_no_plan`)
+- **AI-TABLE-8.** With a `mapping` in the request no model is asked. It is held to the same
+  rules, and 422 `mapping_not_usable` names the column and the field. An empty `mapping` part
+  is refused the same way, never taken for none. `fill` gives a plain
+  field that no column fills one text for every row, read as a cell is; an empty text gives
+  nothing. Neither reaches a password field: HERD takes no password from a table. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_columns.py` (`requested_mapping`, `filled_values`, `_fault`); `services/ai-orchestrator/app/schemas/device_plan.py` (`FillRequest`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_the_persons_mapping_is_refused_with_the_column_and_the_field`, `test_the_person_may_use_a_column_its_header_held_back`, `test_one_value_for_every_row_goes_to_a_plain_field_alone`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_mapping_that_cannot_be_used_makes_no_plan`, `test_an_empty_mapping_is_refused_and_not_taken_for_none`, `test_a_column_the_person_maps_by_hand_is_copied_and_the_model_never_hears_of_it`)
+- **AI-TABLE-9.** For a number field, digits with an optional minus sign and an optional point
+  and digits are read as a number; for a yes-or-no field, the words inventory's import reads
+  for `exclusive`, in any case. Any other cell stays the text it is, and the rehearsal
+  refuses its row. An empty cell is no value. The row's `source` holds its line number and,
+  under `written`, the cell of each value that, written out, is not that cell letter for
+  letter (`0022` read as 22), and of each whole number past 2 to the 53rd less one, which is
+  stored exactly but which a browser rounds. A cell the credential mask would cut is copied, and its field is
+  named in `looks_like_credential`. No value of these plans is marked `not_in_text`; the
+  other marks of AI-PLAN-7 stay. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_cells.py` (`value_of`, `table_rows`); `services/ai-orchestrator/app/services/device_plan_shapes.py` (`TRUE_WORDS`, `FALSE_WORDS`, `NUMBER`); `services/ai-orchestrator/app/services/device_plan.py` (`EveryValueKnown`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_a_cell_becomes_the_value_its_field_asks_for_or_stays_as_it_is`, `test_what_was_read_differently_is_kept_and_what_looks_like_a_credential_is_named`, `test_a_whole_number_a_browser_would_round_keeps_its_cell_beside_it`, `test_characters_that_do_not_show_are_marked_and_no_cell_is_called_a_stranger`); `tests/unit/test_import_boolean_words_parity.py` (`test_both_services_read_the_same_words`)
+- **AI-TABLE-10.** A line with more cells than the header, empty ones at the end not counted,
+  is a row HERD refuses itself: `refused` names the line and both counts, and the row holds no
+  name and no value, since no cell is sure of its place. It is neither rehearsed nor sent. A
+  line with fewer cells is kept, its last cells empty, and marked (`short_line`). One with
+  more, those past the header's count empty, is kept and marked too (`extra_cells`): a
+  separator inside a value may have moved the ones after it. A line is held against the
+  count most lines have in the same way (the header's, where as many have that): where most
+  lines have another count than the header, a line that has the header's is the odd one, with
+  a cell left out or one too many, and is marked too. The header's count is its own
+  whole one, its empty cells at the end counted, also where they are no column (AI-TABLE-4).
+  So when the header and every line end in the same number of separators more, no line is
+  marked. When only the lines do, every line is: an unquoted `Rack 1, Row 2` in every line
+  above an empty last column gives the same counts. A row that runs over more than one line is
+  kept as it is, since a value may hold a line break, and its `source` has beside `line` the
+  line it ends on, `last_line`, otherwise the same number; `table/columns` lists the first line
+  of each such row in `rows_over_lines`. Where a mark left open made the row, the devices on the
+  lines after its first have no row, and their cells are part of its cells. The marks tell the
+  person where to look. No cell stays from the model because of one. Without a header the count most lines have stands for the header's. When every line
+  is too long the answer is 422 `no_row_to_check`, and no model is asked. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_table.py` (`_row`, `_count`, `_usual`); `services/common/herd_common/csv_import.py` (`read_csv_table`); `services/ai-orchestrator/app/schemas/device_plan.py` (`RowSource`, `columns_response`); `services/ai-orchestrator/app/services/device_plan_cells.py` (`table_rows`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`draft_from_table`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`rehearse_and_store`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_a_longer_row_loses_its_cells_and_a_shorter_one_is_marked`, `test_a_line_with_another_count_of_cells_is_marked`, `test_lines_that_all_end_in_one_separator_more_are_whole_only_where_the_header_does_too`, `test_one_defect_never_passes_for_a_whole_line_where_the_others_end_otherwise`, `test_where_as_many_lines_have_the_headers_count_the_header_decides`, `test_every_value_of_a_generated_table_is_its_cell_or_is_kept_beside_it`, `test_a_line_too_long_is_told_the_whole_count_of_the_header`, `test_without_a_header_the_count_most_lines_have_is_the_width`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_empty_cells_at_the_end_hide_no_line_whose_cells_may_have_moved`, `test_the_one_line_with_the_headers_count_is_marked_where_most_have_another`, `test_a_row_that_runs_over_several_lines_is_kept_and_marked_with_its_last_line`, `test_every_line_longer_than_the_header_leaves_nothing_to_check`, `test_a_row_inventory_refuses_and_one_it_would_not_read_as_a_number`); `tests/integration/test_admin_assistant_tables.py` (`test_a_row_over_two_lines_is_no_header_and_is_marked_as_a_device`)
+- **AI-TABLE-11.** The plan keeps under `source_table` the separator, the header line, the
+  counts of AI-TABLE-4, who made the mapping, the values given for every row, and each column
+  with its number, its header, and its use. A column held back is kept by its number alone.
+  The fingerprint covers `source_table` and each row's `source`. The answer of a plan from a
+  text has neither key. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_cells.py` (`source_table`); `services/ai-orchestrator/app/services/device_plan.py` (`PlanContent`, `fingerprint`); `services/ai-orchestrator/app/schemas/device_plan.py` (`PlanResponse`, `PlanRowResponse`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_the_fingerprint_covers_where_a_plan_came_from`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_another_mapping_of_one_table_is_another_plan`, `test_a_plan_whose_kept_source_was_altered_is_not_written`, `test_the_answer_of_a_plan_from_a_text_has_no_new_key`, `test_the_record_holds_the_mapping_before_the_write_is_sent`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_a_plan_of_500_rows_reads_back_exactly_as_it_was_shown`, `test_two_confirms_of_one_table_at_the_same_moment_send_one_import`)
+- **AI-TABLE-12.** A plan made from a table, and every plan `again` makes from it, is not
+  refined: 409 `made_from_a_table`. The model would write the rows. `again` carries
+  `source_table` and each row's `source` over and leaves out the lines of AI-TABLE-10. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`refine`, `again`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_plan_from_a_table_is_not_refined_and_the_rest_of_it_is_planned_again`, `test_lines_with_too_many_cells_are_never_planned_again`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_the_rest_of_a_plan_is_made_again_beside_its_confirm`)
+- **AI-TABLE-13.** Every draft of a table names its header line, whoever maps the columns:
+  `header_line` is the number of the line that holds the headers, or 0 for a table without any.
+  A draft without it is 422 `header_line_needed`, whatever else the request carries: only the
+  caller's role and the form's own parts (AI-TABLE-3) are judged before it, no provider, quota,
+  table, or inventory is read, and nothing is stored. So a header in a request to the model, and
+  one the plan keeps (AI-TABLE-11), is a cell of the line the request names and holds no text of
+  any other (AI-TABLE-4), and with 0 it is "Column 1", "Column 2", and so on. No judgment of what a line looks like has a
+  part in this. \
+  Without a `header_line`, `table/columns` answers the line HERD would take, the first that is
+  not empty, with its number and its cells as the headers of the columns, for the person to say
+  yes or to name another. That line is a guess on which nothing acts, and two warnings beside it
+  say what speaks against it, whoever named the line: `header_looks_like_device` (AI-TABLE-4),
+  and `lines_like_headers`, the lines below it, down to the last of the 5 rows of AI-TABLE-6,
+  that may be the real headers under a title. Such a line does not read like a line of data and
+  holds a credential's name (AI-TABLE-5; one word with two digits in a row, such as `auth-01`,
+  is taken for the name of a thing) in a column whose own header is none; one with too many
+  cells counts too, unless they are more than a table may have columns. A warning decides
+  nothing. \
+  Enforced in: `services/ai-orchestrator/app/routes/device_plan_tables.py` (`the_named_line`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`draft_from_table`, `read_columns`); `services/ai-orchestrator/app/services/device_plan_table.py` (`read_table`, `header_line_needed`); `services/ai-orchestrator/app/services/device_plan_columns.py` (`lines_like_headers`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_no_plan_is_made_of_a_table_whose_header_line_the_request_leaves_open`, `test_a_header_sent_or_kept_is_a_cell_of_the_line_the_person_named`, `test_no_quotation_mark_brings_another_line_into_the_headers`, `test_what_speaks_against_the_named_line_decides_nothing_of_the_plan`, `test_the_real_header_line_under_a_title_holds_the_passwords_back`, `test_the_model_gets_the_columns_as_they_were_shown_for_the_line_the_person_named`, `test_a_mark_on_a_column_holds_it_back_whatever_line_is_named`); `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_the_real_header_under_a_title_is_pointed_at_and_named_holds_the_passwords_back`, `test_a_real_header_longer_than_the_title_above_it_is_pointed_at`, `test_a_credentials_name_in_a_line_under_a_title_is_a_name_whatever_stands_beside_it`, `test_the_lines_that_may_be_the_real_headers_are_told_and_hold_nothing_back`, `test_a_line_that_reads_like_a_device_holds_no_column_back`); `tests/integration/test_admin_assistant_tables.py` (`test_no_plan_is_made_until_the_person_names_the_line_of_the_headers`)
+
+**Out of scope.** Excel files, a table fetched from an address, rows of more than one
+template or topology type, columns split or joined into a value, changing a device that
+exists, and any change to inventory's import or its dialog.
 
 ## 9. Errors
 
@@ -3714,6 +3925,10 @@ stream opens are `error` frames, listed at the end.
 | 504 | `Reservation seed gather exceeded its deadline` | seed read past 30 seconds | AI-CONV-1 |
 | 403 | `The AI assistant for administrators is disabled` | a device plan route with the setting off | AI-PLAN-1 |
 | 422 | `{code, message}`: `template_not_usable`, `no_devices`, `too_many_devices`, `password_missing`, `unknown_password_field` | a device plan that cannot be made, or a confirm without the right passwords | AI-PLAN-4, AI-PLAN-6, AI-PLAN-12 |
+| 422 | `{code, message}`: `part_unknown`, `part_repeated`, `table_not_text`, `table_not_read`, `separator_unclear`, `no_header_line`, `header_over_lines`, `no_rows`, `too_many_rows`, `too_many_columns`, `no_name_column`, `header_line_needed`, `mapping_not_usable`, `no_row_to_check` | a table that cannot be read, or a mapping that cannot be used | AI-TABLE-3, AI-TABLE-4, AI-TABLE-7, AI-TABLE-8, AI-TABLE-10, AI-TABLE-13 |
+| 413 | the shared `body_too_large` list | a table over 1 MiB | AI-TABLE-3 |
+| 502 | `{code, message}`: `mapping_unreadable` | the assistant's answer is no whole mapping of the offered columns | AI-TABLE-7 |
+| 409 | `{code, message}`: `made_from_a_table` | the refinement of a plan made from a table | AI-TABLE-12 |
 | 404 | `{code, message}`: `template_not_found`, `plan_not_found` | a device plan's template or the plan itself | AI-PLAN-11, AI-PLAN-16 |
 | 409 | `{code, message}`: `another_plan`, `template_changed`, `template_gone`, `nothing_to_create`, `plan_not_finished`, `nothing_left` | a confirm, a refinement, or a plan of the rest that no longer fits | AI-PLAN-9, AI-PLAN-11, AI-PLAN-15 |
 | 502 | `{code, message}`: `assistant_failed`, `answer_cut`, `answer_unreadable`, `answer_held_a_password`, `list_not_checked`, `create_only_not_honored` | a draft with no usable answer, or a list inventory did not check | AI-PLAN-6, AI-PLAN-8, AI-PLAN-17 |
@@ -3757,6 +3972,7 @@ Calls into this area are in section 7. All user-path calls forward the caller's 
 | Out | cabling | `GET /topologies?id` (JWT, one per conversation) | the assistant seed's topology name | Fail open: described in words, the seed answers (AI-CONV-2) |
 | Out | inventory | `GET /templates/{id}` (JWT, 15 s) | a device plan's template, at the draft and again at the confirm | Fail closed: 401 and 403 relayed, else 503; nothing is written (AI-PLAN-4, AI-PLAN-11) |
 | Out | inventory | `POST /devices/import?create_only=true` (JWT, 120 s, one per rehearsal with `dry_run=true` and one per confirm) | a device plan's rehearsal and its one write | Rehearsal: no plan (AI-PLAN-8). Write: judged by `outcome_of`, never sent again (AI-PLAN-13) |
+| Out | inventory | `GET /devices?template_id&skip&limit=500` (JWT, within the same 30 s) | the devices a plan with rows that are not known created | Each name is read by itself (AI-PLAN-14) |
 | Out | inventory | `GET /devices?search&skip&limit=500` (JWT, 30 s for all of one plan's names) | the device of a row that is not known | The row stays not known until the plan is opened again (AI-PLAN-14) |
 | Out | allowlisted web host | `GET` (no credentials) | `read_doc` web source | `is_error` tool result (AI-DOCS-10 to AI-DOCS-13) |
 | Out | execution | `POST /internal/validate-package` (internal token) | recipe validation | Fail closed: 503, no draft stored (AI-RECIPE-8) |
@@ -3812,7 +4028,7 @@ has the full list.
 
 Fixed in code, not configurable: the status probe cache (30 s); the inventory and seed HTTP
 timeouts (15 s); the seed gather deadline (30 s); the pathfind chunk (200) and timeout
-(20 s); the commit HTTP timeout (15 s); the validate-package timeout (120 s); a device plan's import timeout (120 s), its devices (50), and the 24 hours an unconfirmed one is kept; the
+(20 s); the commit HTTP timeout (15 s); the validate-package timeout (120 s); a device plan's import timeout (120 s), its devices (50 from a text, 500 from a table of at most 60 columns and 1 MiB), the 5 rows of it the assistant sees, the 30 seconds an opening looks for devices, and the 24 hours an unconfirmed one is kept; the
 classifier retry (one) and rationale cap (500); the transcript budget (200 rows, 12000
 characters); the search hit cap (10); the corpus file cap (2 MiB); the redirect cap (3);
 the upload read chunk (64 KiB); a generate window's device scan per template (500) and
@@ -3823,9 +4039,9 @@ availability chunk (200) and timeout (15 s).
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/ai-orchestrator/tests/` (providers, client, resolver, generator, extractor, committer helpers, tools, docs, recipes, device plans, purpose, usage, conversation repo, all with stub providers and mocked HTTP); `tests/unit/test_ai_eval_scoring.py`, `tests/unit/test_compose_settings_wiring.py`, `tests/unit/test_no_yield_inside_cancel_scope.py`, `tests/unit/test_ai_no_wait_in_a_transaction.py`; frontend `frontend/src/test/components/AIDialog.test.tsx`, `AICommitDialog.test.tsx`, `AIAssistantTab.test.tsx`, `AIApplyConfirmModal.test.tsx`, `RecipeDraftPanel.test.tsx`, `frontend/src/test/pages/CreateWithAIPage.test.tsx`, `CreateWithAIPageTruth.test.tsx`, `frontend/src/test/lib/devicePlans.test.ts`, `frontend/src/test/lib/errors.test.ts`, `frontend/src/test/hooks/usePurposeSuggestion.test.tsx` | No unit test calls a real provider |
-| Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_device_plan_routes.py`, `test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_assistant_turn_ends_once.py`, `test_assistant_deep_tool_input_route.py`, `test_assistant_loop_ending_tool_call_route.py`, `test_assistant_run_names_route.py`, `test_assistant_unreadable_answers_route.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
-| Integration (running stack) | `tests/integration/test_admin_assistant_devices.py`, `test_ai_status.py`, `test_ai_provider_wiring.py`, `test_ai_commit_route.py`, `test_ai_commit_outcomes_live.py`, `test_ai_assistant_multi_turn.py`, `test_ai_assistant_tools.py`, `test_ai_assistant_path_names.py`, `test_ai_assistant_run_names.py`, `test_ai_generate_uploads.py`, `test_ai_generate_window.py`, `test_template_identity.py`, `test_recipe_authoring_gate.py`, `test_execution_configure_gate.py`, `test_purpose_review_flow.py` | The gates, CI's integration job, and the nightly run the stack on the scripted AI mock (issue #1408; `docker-compose.ai-mock.yml`, `infra/ai-mock/ai_mock.py`, docs/specs/TESTING.md): every AI path runs there against fixed answers, and the tests named `*_on_the_mock` and the upload tests assert those answers exactly; the unconfigured 503 tests skip there. The tests that judge a real model's own tool-call choices carry `@pytest.mark.ai_model`, skip on the mock, and run only in the opt-in `make test-integration-ai` against a stack whose `.env` names a real provider; no gate runs them (`tests/unit/test_ai_model_marker_wiring.py`, `tests/unit/test_ai_mock_wiring.py`) |
-| Stress and load | `tests/load/locustfile.py` (`DevicePlanner`, `make test-load-device-plans`, and `AssistantCrowd`, `make test-load-assistant-turns`, both in no gate) | Thirty slow device drafts at once beside a quota read, and a confirmed plan of 50 devices beside device lists (AI-PLAN-10); thirty slow assistant turns at once beside a quota read (AI-POOL-1). No other AI route is called and no archive uploaded. `find_path`'s hop names cost one inventory batch read per call, whatever the hop count, pinned at unit level (`test_a_path_with_many_hops_is_named_in_one_read_of_at_most_the_batch_cap`, AI-TOOL-16); a run list costs one such read and one driver read per distinct driver, at most 8 at once (`test_the_name_reads_are_few_and_carry_the_callers_own_token`, `test_many_distinct_drivers_are_read_once_each_and_a_few_at_a_time`, AI-TOOL-17), and a conversation's seed one topology read. A windowed generation's upstream calls are bounded instead, at unit level: one inventory read and at most three availability requests per template (`test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, AI-GEN-18). The PDF and tgz readers' concurrency caps (AI-UPLOAD-22) are exercised at unit level only (`test_at_most_the_cap_of_children_run_at_once`, `test_at_most_the_cap_of_tgz_children_run_at_once`); a locust scenario of concurrent uploads against the mock (issue #1408's optional item) was left out |
+| Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_device_plan_routes.py`, `test_device_plan_table_routes.py`, `test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_assistant_turn_ends_once.py`, `test_assistant_deep_tool_input_route.py`, `test_assistant_loop_ending_tool_call_route.py`, `test_assistant_run_names_route.py`, `test_assistant_unreadable_answers_route.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
+| Integration (running stack) | `tests/integration/test_admin_assistant_devices.py`, `test_admin_assistant_tables.py`, `test_ai_status.py`, `test_ai_provider_wiring.py`, `test_ai_commit_route.py`, `test_ai_commit_outcomes_live.py`, `test_ai_assistant_multi_turn.py`, `test_ai_assistant_tools.py`, `test_ai_assistant_path_names.py`, `test_ai_assistant_run_names.py`, `test_ai_generate_uploads.py`, `test_ai_generate_window.py`, `test_template_identity.py`, `test_recipe_authoring_gate.py`, `test_execution_configure_gate.py`, `test_purpose_review_flow.py` | The gates, CI's integration job, and the nightly run the stack on the scripted AI mock (issue #1408; `docker-compose.ai-mock.yml`, `infra/ai-mock/ai_mock.py`, docs/specs/TESTING.md): every AI path runs there against fixed answers, and the tests named `*_on_the_mock` and the upload tests assert those answers exactly; the unconfigured 503 tests skip there. The tests that judge a real model's own tool-call choices carry `@pytest.mark.ai_model`, skip on the mock, and run only in the opt-in `make test-integration-ai` against a stack whose `.env` names a real provider; no gate runs them (`tests/unit/test_ai_model_marker_wiring.py`, `tests/unit/test_ai_mock_wiring.py`) |
+| Stress and load | `tests/load/locustfile.py` (`DevicePlanner`, `make test-load-device-plans`, and `AssistantCrowd`, `make test-load-assistant-turns`, both in no gate) | Thirty slow device drafts at once beside a quota read, a confirmed plan of 50 devices, and one of 500 from a table, beside device lists, and the list of 100 plans of 500 (AI-PLAN-10, AI-PLAN-14); thirty slow assistant turns at once beside a quota read (AI-POOL-1). No other AI route is called and no archive uploaded. `find_path`'s hop names cost one inventory batch read per call, whatever the hop count, pinned at unit level (`test_a_path_with_many_hops_is_named_in_one_read_of_at_most_the_batch_cap`, AI-TOOL-16); a run list costs one such read and one driver read per distinct driver, at most 8 at once (`test_the_name_reads_are_few_and_carry_the_callers_own_token`, `test_many_distinct_drivers_are_read_once_each_and_a_few_at_a_time`, AI-TOOL-17), and a conversation's seed one topology read. A windowed generation's upstream calls are bounded instead, at unit level: one inventory read and at most three availability requests per template (`test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, AI-GEN-18). The PDF and tgz readers' concurrency caps (AI-UPLOAD-22) are exercised at unit level only (`test_at_most_the_cap_of_children_run_at_once`, `test_at_most_the_cap_of_tgz_children_run_at_once`); a locust scenario of concurrent uploads against the mock (issue #1408's optional item) was left out |
 | Browser end-to-end | `tests/e2e/test_create_with_ai_playwright.py`, `test_ai_feature_gate.py`, `test_ai_generate_dialog.py`, `test_ai_generate_window_playwright.py`, `test_ai_commit_outcome_playwright.py`, `test_recipe_panel_gate.py`, `test_purpose_classify_playwright.py`, `test_tier2_playwright.py` (`test_assistant_stream_token_by_token`), `test_ai_chat_multi_turn.py` | On the AI mock stack all of them run (each skips only on a stack with no AI provider): the classify test asserts the mock's category exactly, and the chat and stream tests assert the mock's `DEFAULT_ANSWER` in each assistant bubble. `tests/e2e/test_device_config_apply_playwright.py` also opens the tab, with both assistant routes answered in the page |
 | Measurement | `tests/ai_eval/` (`make ai-eval`) | Opt-in, in no gate (AI-EVAL-1) |
 
@@ -4030,6 +4246,24 @@ written.
   a table separated by commas or tabs, reaches the model, and could come back in a value,
   which is stored and which every admin reads once the plan is confirmed, or in the
   explanation, which is stored until then. A value under a password field's key never does.
+- A person can name the wrong line as the header line. The cells of that line then go to the
+  model as headers, unless the person maps the columns, and stay in the plan, a password in it
+  included when it is a device's. `table/columns` shows them those cells, with its warnings,
+  before they name it; HERD cannot tell whether they looked, nor whether a program sent the
+  number without asking. Where the line is a title, the real header line becomes a row the
+  person sees in the plan.
+- A value can stand in the wrong field of a stored row with no mark, a password too. A line
+  with one separator too many inside a value and one cell left out has the usual count of
+  cells. So has a line with one of the two alone, where the lines do not all end in the same
+  number of separators, or where as many lines have the header's count as have another. A
+  column of passwords under a header neither HERD nor the person holds back can be mapped to a
+  plain field like any other. In a line with fewer cells than the header a cell left out in the
+  middle moves the ones after it into the field before; that row is marked (`short_line`).
+- A quotation mark left open in a line of devices, and closed by a mark further down that stands
+  at the end of a cell, makes one row of the lines between, as in any CSV file. The cells of the
+  devices under the first, passwords too, are then part of one value of the first, and those
+  devices have no row. The row is marked with its last line (`last_line`), as one whose value
+  holds an honest line break is: HERD cannot tell the two apart.
 - Nothing in an import's report says that inventory honored `create_only`: one that ignored
   it is seen only when a name was taken, by an `update` in the report (AI-PLAN-17).
 - A template changed between a confirm's read of it and the import is not seen

@@ -1,8 +1,9 @@
 """Static pin: ai-orchestrator reads inventory's words for a failed database as they are.
 
 The device import reports a row its database failed on only by the wording of the row's
-`reason` (INV-BULK-28), and such a row may be stored all the same (issue #2599), so the
-device plans read its name again before they call it refused (AI-PLAN-14). ai-orchestrator
+`reason` (INV-BULK-28), and such a row may be stored all the same, when the connection was
+lost while it was committed, so the device plans read its name again before they call it
+refused (AI-PLAN-14). ai-orchestrator
 holds its own copy of the three texts, in
 services/ai-orchestrator/app/services/device_plan_results.py; they must stay equal to those
 of services/inventory/app/services/bulk_service.py.

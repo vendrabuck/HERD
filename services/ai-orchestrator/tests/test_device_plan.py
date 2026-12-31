@@ -20,7 +20,12 @@ from app.services.device_plan_results import RowOutcome, RowResult
 from app.tasks import conversation_sweeper
 from herd_common.upstream_body import UpstreamBodyUnusable
 
-from tests._plan_world import SECTIONS, TEMPLATE_CREDENTIAL
+from tests._plan_world import (
+    FROM_A_TEXT,
+    FROM_A_TEXT_FINGERPRINT,
+    SECTIONS,
+    TEMPLATE_CREDENTIAL,
+)
 
 FIELDS = plans.template_fields(SECTIONS)
 APP = Path(__file__).resolve().parents[1] / "app"
@@ -259,6 +264,15 @@ def test_the_fingerprint_changes_with_every_part_of_the_content_and_every_part_o
     prints = {plans.fingerprint(content) for content in (CONTENT, *changed)}
     assert len(prints) == len(changed) + 1
     assert plans.fingerprint(dataclasses.replace(CONTENT)) == plans.fingerprint(CONTENT)
+
+
+def test_a_plan_from_a_text_keeps_the_fingerprint_it_was_stored_with():
+    """`FROM_A_TEXT` and its fingerprint as the service computed it before a plan could come
+    from a table: an open plan stored then can still be confirmed."""
+    content = plans.PlanContent(**FROM_A_TEXT)
+    assert plans.fingerprint(content) == FROM_A_TEXT_FINGERPRINT
+    tabled = dataclasses.replace(content, source_table={})
+    assert plans.fingerprint(tabled) != FROM_A_TEXT_FINGERPRINT
 
 
 # --- The two bodies ----------------------------------------------------------------------

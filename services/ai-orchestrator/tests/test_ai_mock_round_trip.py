@@ -40,7 +40,7 @@ from app.database import Base, engine
 from app.main import app
 from app.routes.generate import _inventory_provider, _window_inventory_provider
 from app.schemas.generate import GenerateResponse
-from app.services import device_plan, docs_sources, purpose_signals
+from app.services import device_plan, device_plan_columns, docs_sources, purpose_signals
 from app.services import generator as generator_module
 from app.services.ai_client import (
     IDENTITY_SUGGEST_TOOL,
@@ -52,6 +52,7 @@ from app.services.ai_client import (
     _provider_construction_cache,
     get_ai_client,
 )
+from app.services.device_plan_table import read_table
 from app.services.inventory_client import InventorySummary
 from app.services.llm_provider import Message, TextBlock, ToolChoiceTool, ToolUseBlock
 from app.services.providers.anthropic_provider import AnthropicProvider
@@ -189,6 +190,20 @@ async def test_a_device_draft_and_its_refinement_come_back_as_rows(ai):
         message=device_plan.user_message("Leaf Switch 7050", fields, remark, rows), tool=tool
     )
     assert answer["devices"] == [{"name": "leaf-02", "values": {"ip": "10.0.0.9"}}]
+
+
+async def test_a_table_comes_back_as_a_mapping_of_its_columns(ai):
+    fields = device_plan.template_fields(SECTIONS)
+    raw = b"Hostname,ip address,PW,SSH port,Rack\nleaf-01,10.0.0.1,S3cret,830,r1\n"
+    shown = device_plan_columns.shown_columns(read_table(raw, None, 1), fields)
+    offered = [column for column in shown if column.held_back is None]
+    answer, _usage = await ai.map_columns(
+        message=device_plan_columns.mapping_message("Leaf Switch 7050", fields, offered),
+        tool=device_plan_columns.build_mapping_tool(offered, fields),
+    )
+    mapping, explanation = device_plan_columns.read_mapping(answer, shown, fields, {})
+    assert (mapping.name_column, mapping.column_of) == (1, {"ip": 2, "port": 4})
+    assert explanation == "herd-ai-mock: 2 column(s) mapped"
 
 
 async def test_the_assistant_loop_dispatches_the_scripted_call_and_answers_from_its_result(ai):

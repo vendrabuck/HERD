@@ -23,6 +23,7 @@ import jwt
 import respx
 from app import config as config_module
 from app.main import app
+from app.routes.device_plan_tables import ai_client_maker
 from app.services.ai_client import AIClient, get_ai_client
 from app.services.llm_provider import ProviderResponse, ToolUseBlock, Usage
 from httpx import ASGITransport, AsyncClient
@@ -57,6 +58,52 @@ SECTIONS = [
         ],
     }
 ]
+
+
+def _stored_row(number: int, name: str, refused: str | None = None, marks: tuple = ()):
+    return {
+        "number": number,
+        "name": name,
+        "values": {"ip": f"10.0.0.{number}"},
+        "waits_for": ["password"],
+        "marks": {"name": list(marks), "values": {}, "from_template": ["port"], "missing": []},
+        "refused": refused,
+    }
+
+
+def _stored_field(key: str, label: str, kind: str, required: bool, default: Any = None):
+    return {
+        "key": key,
+        "label": label,
+        "type": kind,
+        "required": required,
+        "options": None,
+        "default": default,
+        "has_default": default is not None,
+    }
+
+
+# What a plan from a text held, and its fingerprint, both taken from the service as it was
+# before a plan could come from a table (issue #2608). Never compute the second one here.
+FROM_A_TEXT = {
+    "template_id": TEMPLATE_ID,
+    "template_name": "Leaf Switch",
+    "template_updated_at": "2026-12-01T10:00:00.123456Z",
+    "topology_type": "PHYSICAL",
+    "fields": [
+        _stored_field("ip", "IP Address", "string", True),
+        _stored_field("port", "SSH Port", "number", False, 22),
+        _stored_field("password", "Password", "password", True),
+    ],
+    "rows": [
+        _stored_row(1, "leaf-01"),
+        _stored_row(2, "leaf-02", "Device with name 'leaf-02' already exists"),
+        _stored_row(3, "leaf-\u00e9", None, ("not_in_text",)),
+    ],
+    "masked_lines": [2],
+    "from_plan_id": None,
+}
+FROM_A_TEXT_FINGERPRINT = "86e4d54642300bbd1d8c1ebf804745a0f03b346dafb0e4118c3951e161bb8678"
 
 
 def template(**changes: Any) -> dict[str, Any]:
@@ -105,17 +152,20 @@ class Model:
     )
     stop_reason: str = "tool_use"
     during: Callable[[], Any] | None = None
+    # What the first calls get before `answer`, one each.
+    first: list[Any] = field(default_factory=list)
     calls: list[dict[str, Any]] = field(default_factory=list)
 
     async def call(self, **kwargs: Any) -> ProviderResponse:
         self.calls.append(kwargs)
         if self.during is not None:
             await self.during()
-        if isinstance(self.answer, Exception):
-            raise self.answer
-        if isinstance(self.answer, ProviderResponse):
-            return self.answer
-        block = ToolUseBlock(id="t1", name="draft_devices", input=self.answer)
+        answer = self.first.pop(0) if self.first else self.answer
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, ProviderResponse):
+            return answer
+        block = ToolUseBlock(id="t1", name=kwargs["tools"][0].name, input=answer)
         return ProviderResponse(
             content=[block],
             stop_reason=self.stop_reason,
@@ -124,11 +174,13 @@ class Model:
         )
 
     def sent(self) -> str:
-        """Everything the model was ever sent, as one text."""
+        """Everything the model was ever sent, as one text: the parts as they are, and each
+        whole request beside them, so that no part of one is left out here."""
         return "\n".join(
             call["system"]
             + json.dumps([tool.input_schema for tool in call["tools"]])
             + "\n".join(block.text for message in call["messages"] for block in message.content)
+            + repr(call)
             for call in self.calls
         )
 
@@ -161,15 +213,24 @@ class Inventory:
     on_rehearsal: Callable[[Import, httpx.Response], Any] | None = None
     on_import: Callable[[Import, httpx.Response], Any] | None = None
     on_search: Callable[[httpx.Request, httpx.Response], Any] | None = None
+    # The same for the list of one template's devices.
+    on_list: Callable[[httpx.Request, httpx.Response], Any] | None = None
 
     @property
     def writes(self) -> list[Import]:
         return [sent for sent in self.imports if not sent.dry_run]
 
-    def store(self, name: str, person: uuid.UUID | None = ADMIN, at: datetime | None = None):
+    def store(
+        self,
+        name: str,
+        person: uuid.UUID | None = ADMIN,
+        at: datetime | None = None,
+        template_id: str = TEMPLATE_ID,
+    ):
         self.devices[name] = {
             "id": str(uuid.uuid4()),
             "name": name,
+            "template_id": template_id,
             "created_by": str(person) if person else None,
             "created_at": (at or datetime.now(UTC) + timedelta(seconds=1)).isoformat(),
         }
@@ -229,12 +290,20 @@ class Inventory:
         return None
 
     def _search(self, request: httpx.Request) -> Any:
+        """Newest first, by a text in the name or by the template."""
         self.requests.append(request)
-        term = request.url.params["search"].strip().lower()
-        skip, limit = int(request.url.params["skip"]), int(request.url.params["limit"])
-        found = [d for d in reversed(self.devices.values()) if term in d["name"].lower()]
+        params = request.url.params
+        skip, limit = int(params["skip"]), int(params["limit"])
+        term, wanted = params.get("search", "").strip().lower(), params.get("template_id")
+        newest = sorted(
+            reversed(self.devices.values()), key=lambda d: d["created_at"], reverse=True
+        )
+        found = [
+            d for d in newest if term in d["name"].lower() and wanted in (None, d["template_id"])
+        ]
         honest = httpx.Response(200, json={"items": found[skip : skip + limit]})
-        return self._end(self.on_search(request, honest) if self.on_search else honest)
+        change = self.on_list if wanted else self.on_search
+        return self._end(change(request, honest) if change else honest)
 
     def mount(self, router: respx.MockRouter) -> None:
         router.get(url__startswith=f"{INVENTORY}/templates/").mock(side_effect=self._get_template)
@@ -272,7 +341,12 @@ def make_world(monkeypatch, router: respx.MockRouter) -> World:
     monkeypatch.setattr(config_module.settings, "ai_admin_assistant_enabled", True)
     model, inventory = Model(), Inventory()
     inventory.mount(router)
-    app.dependency_overrides[get_ai_client] = lambda: AIClient(provider=model, max_tokens=4096)
+
+    def made() -> AIClient:
+        return AIClient(provider=model, max_tokens=4096)
+
+    app.dependency_overrides[get_ai_client] = made
+    app.dependency_overrides[ai_client_maker] = lambda: made
     client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
     return World(model, inventory, client)
 

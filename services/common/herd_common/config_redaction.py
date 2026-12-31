@@ -176,8 +176,9 @@ def is_keyword_token(text: str) -> bool:
     return _KEYWORD_TOKEN.fullmatch(text) is not None
 
 
-def _key_is_credential(key: Any) -> bool:
-    """The key rule: the log pattern, or any normalized part is a keyword."""
+def key_is_credential(key: Any) -> bool:
+    """The key rule: the log pattern, or any normalized part is a keyword. Also asked of a
+    table's column headers (AI-TABLE-5)."""
     name = key if isinstance(key, str) else str(key)
     if _REDACT_KEY_PATTERN.search(name):
         return True
@@ -258,7 +259,7 @@ def _redact(value: Any, depth: int) -> tuple[Any, bool]:
         changed = False
         result: dict[Any, Any] = {}
         for key, item in value.items():
-            if _key_is_credential(key):
+            if key_is_credential(key):
                 result[key] = REDACTED_VALUE
                 changed = True
                 continue

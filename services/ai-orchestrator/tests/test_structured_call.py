@@ -1,6 +1,6 @@
 """Issue #1950, unit: how the five structured calls ask for their tool (AI-PROV-21).
 
-propose_topology, suggest_template_identity, draft_recipe, draft_devices, and
+propose_topology, suggest_template_identity, draft_recipe, draft_devices, map_columns, and
 classify_purpose each offer one tool and read its call. AIClient._structured_call is the
 one place that decides how they ask: a forced choice of that tool first, exactly the request
 every endpoint that accepts one got before; when the endpoint refuses it as a bad request
@@ -29,6 +29,7 @@ from app.services.ai_client import (
     AIProviderUnavailableError,
 )
 from app.services.device_plan import build_draft_tool
+from app.services.device_plan_columns import build_mapping_tool
 from app.services.llm_provider import (
     ProviderResponse,
     TextBlock,
@@ -122,6 +123,13 @@ METHODS = {
         {"devices": [{"name": "leaf-01", "values": {}}], "explanation": "e"},
         "AI did not return a draft_devices tool_use block",
     ),
+    "map_columns": (
+        lambda ai: ai.map_columns(message="=== COLUMNS", tool=build_mapping_tool([], [])),
+        "=== COLUMNS",
+        {"name_column": 1, "fields": [], "explanation": "e"},
+        {"name_column": 1, "fields": [], "explanation": "e"},
+        "AI did not return a map_columns tool_use block",
+    ),
     "classify_purpose": (
         lambda ai: ai.classify_purpose(
             categories=CATEGORIES, signals_block="<purpose_text>x</purpose_text>"
@@ -132,6 +140,8 @@ METHODS = {
         "AI did not return a classify_purpose tool_use block",
     ),
 }
+# The methods that refuse a reply which is not one whole call.
+ONE_WHOLE_CALL = {"draft_devices", "map_columns"}
 SDKS = {"anthropic": anthropic, "openai": openai}
 
 
@@ -427,9 +437,9 @@ async def test_an_auto_reply_stopped_at_max_tokens_is_not_retried(name):
     with pytest.raises(AIError) as raised:
         await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
     assert len(provider.calls) == 2
-    # A device draft says of every cut reply that it was cut (AI-PLAN-6).
+    # These say of every cut reply that it was cut (AI-PLAN-6, AI-TABLE-7).
     cut = "AI reply cut at the token limit"
-    assert str(raised.value) == (cut if name == "draft_devices" else METHODS[name][4])
+    assert str(raised.value) == (cut if name in ONE_WHOLE_CALL else METHODS[name][4])
     assert (raised.value.usage.input_tokens, raised.value.usage.output_tokens) == _usage([9])
 
 
@@ -519,10 +529,10 @@ async def test_an_auto_reply_stopped_at_max_tokens_is_logged_by_name(name, caplo
     assert "cut short" not in str(records[1].__dict__)
 
 
-@pytest.mark.parametrize("name", sorted(METHODS.keys() - {"draft_devices"}))
+@pytest.mark.parametrize("name", sorted(METHODS.keys() - ONE_WHOLE_CALL))
 async def test_a_reply_with_the_call_that_stopped_at_max_tokens_logs_no_stop(name, caplog):
     """The max_tokens rule is for a reply without the call: a reply that holds the call
-    is read as it is, whatever its stop reason, and logs no stop. A device draft refuses a
+    is read as it is, whatever its stop reason, and logs no stop. `ONE_WHOLE_CALL` refuse a
     cut reply whatever it holds (AI-PLAN-6, test_device_plan_routes.py)."""
     caplog.set_level("WARNING", logger="app.services.ai_client")
     call = _call(name)
