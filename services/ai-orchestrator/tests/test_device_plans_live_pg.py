@@ -419,7 +419,7 @@ async def test_no_connection_is_held_while_a_table_is_read_mapped_and_checked(
     monkeypatch.setattr(device_plan_table_flow, "run_bulk_work", on_a_thread)
     resp = await _from_table(world, **({"mapping": None} if asks_the_model else {}))
     assert resp.status_code == 201
-    waits = {"read_table", "template", "table_rows", "check"} | (
+    waits = {"read_table", "template", "shown_columns", "table_rows", "check"} | (
         {"model"} if asks_the_model else set()
     )
     assert held == {what: {0} for what in waits}

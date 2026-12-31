@@ -55,6 +55,10 @@ _CASE_BOUNDARY = re.compile(
 )
 _DIGIT_BOUNDARY = re.compile(r"(?<=[^\W\d_])(?=\d)|(?<=\d)(?=[^\W\d_])")
 
+# What tells a credential in a cell (`password: x`, `auth server 10.0.0.1`) from the name of
+# one (`Auth password`). The mask cuts the first.
+_GIVES_A_VALUE = re.compile(r"[:=]\s*\S|\d\d")
+
 COLUMN_MAPPING_SYSTEM_PROMPT = f"""\
 An administrator gave HERD, a hardware lab inventory, a table of devices. You only say
 which column of the table holds which field. HERD copies every value from the table itself,
@@ -160,11 +164,6 @@ def _unclear_columns(
         for number, cell in enumerate(row.cells, start=1)
         if held_back_by_header(cell, fields) and not _GIVES_A_VALUE.search(cell)
     }
-
-
-# What tells a credential in a cell (`password: x`, `auth server 10.0.0.1`) from the name of
-# one (`Auth password`). The mask cuts the first.
-_GIVES_A_VALUE = re.compile(r"[:=]\s*\S|\d\d")
 
 
 def _held_back(
