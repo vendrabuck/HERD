@@ -33,11 +33,12 @@ _CHILD = textwrap.dedent(
     sys.modules["locustfile"] = locustfile
     module_spec.loader.exec_module(locustfile)
 
-    def judged(turns=locustfile.SLOW_TURNS_AT_ONCE, reads=20, ms=locustfile.BESIDE_TURNS_P95_MS):
+    def judged(turns=locustfile.SLOW_TURNS_AT_ONCE, reads=20, slowest=None):
         stats = RequestStats()
         for _ in range(turns):
             stats.log_request("POST", locustfile.SLOW_TURN_ROW, 5000, 1)
-        for _ in range(reads):
+        for n in range(reads):
+            ms = 4 if n else slowest or locustfile.BESIDE_TURNS_MAX_MS
             stats.log_request("GET", locustfile.BESIDE_TURNS_ROW, ms, 1)
         return locustfile.assistant_turns_problem(stats)
 
@@ -46,9 +47,9 @@ _CHILD = textwrap.dedent(
         "at_once": locustfile.SLOW_TURNS_AT_ONCE,
         "per_person": locustfile.TURNS_PER_PERSON,
         "limit_under_a_turn":
-            locustfile.BESIDE_TURNS_P95_MS < 1000 * locustfile.SLOW_TURN_SECONDS,
+            locustfile.BESIDE_TURNS_MAX_MS < 1000 * locustfile.SLOW_TURN_SECONDS,
         "at_the_limit": judged(),
-        "slow": judged(ms=9000),
+        "one_waited": judged(slowest=5000, reads=200),
         "too_few_turns": judged(turns=locustfile.SLOW_TURNS_AT_ONCE - 1),
         "no_reads": judged(reads=0),
     }))
@@ -80,7 +81,7 @@ def test_the_run_is_judged_by_the_reads_beside_its_turns():
     answers = _child(True)
     assert answers["at_once"] > 15 and answers["limit_under_a_turn"]
     assert answers["at_the_limit"] is None
-    assert "p95 9000 ms over 20 requests" in answers["slow"]
+    assert "slowest 5000 ms of 200 requests" in answers["one_waited"]
     assert answers["too_few_turns"].endswith("none judged")
     assert answers["no_reads"].endswith("none judged")
 

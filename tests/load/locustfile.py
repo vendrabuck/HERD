@@ -1944,7 +1944,9 @@ SLOW_TURN_PASSWORD = "load-turns-password"
 TURN_SETUP_ROW = "/api [assistant turn setup]"
 SLOW_TURN_ROW = "/api/ai/reservations/[id]/assistant [slow answer]"
 BESIDE_TURNS_ROW = "/api/ai/quota [beside slow turns]"
-BESIDE_TURNS_P95_MS = 1000
+# Of the slowest read, not the p95: the reads come one after the other, so one that waits
+# for a connection keeps the next from being sent, and few of them are slow.
+BESIDE_TURNS_MAX_MS = 2500
 
 
 class AssistantCrowd(HerdUser):
@@ -2062,11 +2064,11 @@ def assistant_turns_problem(stats) -> str | None:
     turns, reads = stats.get(SLOW_TURN_ROW, "POST"), stats.get(BESIDE_TURNS_ROW, "GET")
     if turns.num_requests < SLOW_TURNS_AT_ONCE or not reads.num_requests:
         return f"{turns.num_requests} slow turns and {reads.num_requests} reads: none judged"
-    p95 = reads.get_response_time_percentile(0.95)
-    if p95 > BESIDE_TURNS_P95_MS:
+    slowest = reads.max_response_time
+    if slowest > BESIDE_TURNS_MAX_MS:
         return (
-            f"{BESIDE_TURNS_ROW}: p95 {p95:.0f} ms over {reads.num_requests} requests, "
-            f"limit {BESIDE_TURNS_P95_MS} ms"
+            f"{BESIDE_TURNS_ROW}: slowest {slowest:.0f} ms of {reads.num_requests} requests, "
+            f"limit {BESIDE_TURNS_MAX_MS} ms"
         )
     return None
 
