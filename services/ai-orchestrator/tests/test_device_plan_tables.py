@@ -431,8 +431,23 @@ def test_a_password_field_is_known_by_its_key_and_its_label_however_they_are_wri
 @pytest.mark.parametrize(
     "header",
     [
-        *("\uff30\uff37", "P\u200bW", "Pass\u00adwort", "ApiKey", "SNMP community"),
-        *("enable secret", "P/W", "O.T.P.", "Admin/rootpw", "loginpwd", "Zugang\u00e9PW"),
+        *(
+            "\uff30\uff37",
+            "P\u200bW",
+            "Login P\u200bW old",
+            "Pass\u00adwort",
+            "ApiKey",
+            "SNMP community",
+        ),
+        *(
+            "enable secret",
+            "P/W",
+            "Old PiN",
+            "O.T.P.",
+            "Admin/rootpw",
+            "loginpwd",
+            "Zugang\u00e9PW",
+        ),
         *("AdminPwd", "loginPw", "sshPass", "SSHPass", "pwd1", "PW2", "PINs", "API Keys"),
     ],
 )
