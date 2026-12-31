@@ -22,6 +22,7 @@ from app.services.ai_client import get_ai_client
 from app.services.generator import INVENTORY_UNAVAILABLE_DETAIL
 from app.services.inventory_client import InventoryUnavailableError
 from app.services.llm_provider import Usage
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from tests._window_upstream import WindowUpstream, template_id
 from tests.test_generate import _ExplodingAI, _user_token
@@ -113,7 +114,7 @@ async def _end():
     end = datetime.now(timezone.utc)
 
     return await purpose_signals.gather_internal_signals(
-        None,
+        AsyncSession(),
         reservation_id=A,
         purpose="p",
         device_ids=[A],
