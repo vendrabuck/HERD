@@ -203,6 +203,12 @@ describe("Create with AI: a stored text and a word of the page are never one ano
     expect(screen.getByRole("table", { name: "Devices of this plan" })).not.toHaveTextContent(/\b(ready|correct|valid|ok|checked)\b/i);
   });
 
+  it("an empty stored text is said, since its box would show nothing", async () => {
+    fakeService(plan({ rows: [row(1, { values: { ip: "", login: "a" } }), row(2)] }));
+    renderCreateWithAI(PLAN_A);
+    expect((await cellsOf(1))[2]).toBe("an empty text");
+  });
+
   it("a device named like the words of the box for all has a box of its own that reads otherwise", async () => {
     fakeService(plan({ rows: [row(1, { name: "every other device" }), row(2)] }));
     const { user } = renderCreateWithAI(PLAN_A);
@@ -298,6 +304,36 @@ const pass = (ms: number, step = 1_000) =>
       await new Promise((resolve) => realTimeout(resolve, 8));
     }
   });
+
+describe("Create with AI: a read that is never answered (AI-PLAN-21, AI-PLAN-25)", () => {
+  const never = () => new Promise<Response>(() => undefined);
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+
+  it("does not hold the button for good", async () => {
+    const refined = plan({ id: PLAN_B, from_plan_id: PLAN_A, rows: [row(1, { waits_for: [] })] });
+    const service = fakeService(refined);
+    service.answers.read = () => (service.sent.at(-1)?.path.endsWith(PLAN_A) ? never() : HttpResponse.json(refined));
+    renderCreateWithAI(PLAN_B);
+    await screen.findByText(/^Reading the plans/);
+    await pass(55_000);
+    expect(button("Create 1 device")).toBeDisabled();
+    await pass(7_000);
+    expect(screen.getByText(/Could not load the plan this one was made from/)).toBeVisible();
+    expect(button("Create 1 device")).toBeEnabled();
+  });
+
+  it("does not end the reading after a lost answer", async () => {
+    const { service } = await loses("draft");
+    service.answers.list = never;
+    await pass(5_000);
+    delete service.answers.list;
+    isMade.draft(service);
+    await pass(95_000);
+    expect(endIsShown("draft")).toBe(true);
+  });
+});
 
 type Lost = "draft" | "refine" | "again" | "confirm";
 const planBefore = (route: Lost) => (route === "again" ? plan({ rows: [row(1, { result: "refused", reason: "x" })] }) : plan());
@@ -459,6 +495,19 @@ describe("Create with AI: what is told of lost answers (AI-PLAN-25)", () => {
   });
   const back = () => screen.getByRole("link", { name: "Back to all plans" });
 
+  it("a failed read of a plan that nothing waits for is not said to be tried again", async () => {
+    const service = fakeService(plan());
+    const { client } = renderCreateWithAI(PLAN_A);
+    await cellsOf(1);
+    service.answers.read = () => HttpResponse.error();
+    await act(() => client.invalidateQueries());
+    expect(await screen.findByText(/Could not refresh the plan\./)).toBeVisible();
+    expect(screen.queryByText(/tries again by itself/)).toBeNull();
+    const before = service.bodiesOf("read").length;
+    await pass(40_000);
+    expect(service.bodiesOf("read")).toHaveLength(before);
+  });
+
   it("a lost confirm is still followed after a look at the list", async () => {
     const { service, user } = await loses("confirm");
     await user.click(back());
@@ -467,6 +516,39 @@ describe("Create with AI: what is told of lost answers (AI-PLAN-25)", () => {
     isMade.confirm(service);
     await pass(4_500);
     expect(await screen.findByText("2 created.")).toBeVisible();
+  });
+
+  it("a confirm that is lost after the person went to the list is followed when the plan is opened again", async () => {
+    const service = fakeService(plan());
+    let arrive: () => void = () => undefined;
+    const arrived = new Promise<void>((resolve) => (arrive = resolve));
+    service.answers.confirm = async () => {
+      await arrived;
+      return HttpResponse.error();
+    };
+    const { user } = renderCreateWithAI(PLAN_A);
+    await user.type(await passwordBox(), "typed");
+    await user.click(button("Create 2 devices"));
+    await user.click(back());
+    arrive();
+    await flushPending();
+    await user.click(await screen.findByRole("link", { name: "2 devices from Leaf switch" }));
+    expect(await screen.findByText(/This page keeps reading the plan/)).toBeVisible();
+    isMade.confirm(service);
+    await pass(5_000);
+    expect(await screen.findByText("2 created.")).toBeVisible();
+  });
+
+  it("a lost refinement is told on the plan it was asked from, and on no other", async () => {
+    const { service, user } = await loses("refine");
+    service.stored.set(PLAN_C, plan({ id: PLAN_C, rows: [row(1)] }));
+    await pass(5_000);
+    await user.click(await screen.findByRole("link", { name: "1 device from Leaf switch" }));
+    await cellsOf(1);
+    expect(screen.queryByText(/^Refinement of/)).toBeNull();
+    await user.click(back());
+    await user.click(await screen.findByRole("link", { name: "2 devices from Leaf switch" }));
+    expect(await screen.findByText(/^Refinement of/)).toBeVisible();
   });
 
   it("one read runs at a time when a refinement and then a confirm of one plan were lost", async () => {
@@ -492,8 +574,12 @@ describe("Create with AI: what is told of lost answers (AI-PLAN-25)", () => {
 
   it("a draft that was answered is not taken for the lost one before it, which is still looked for", async () => {
     const { service, user } = await loses("draft");
+    // A plan the page had not seen before, as every new one is.
     service.stored.clear();
-    delete service.answers.draft;
+    service.answers.draft = () => {
+      service.stored.set(PLAN_C, plan({ id: PLAN_C }));
+      return HttpResponse.json(plan({ id: PLAN_C }), { status: 201 });
+    };
     await user.click(button("Draft plan"));
     await screen.findByRole("heading", { name: /Plan of 2 devices/ });
     await user.click(back());

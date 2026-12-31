@@ -4,7 +4,7 @@ import { PlanReview, type HeldText } from "@/components/admin/device-plans/PlanR
 import { ReadFailure } from "@/components/ui/ReadFailure";
 import { useHeldFailure } from "@/hooks/useHeldFailure";
 import type { LostAnswers } from "@/hooks/useLostAnswers";
-import { isDevicePlan, planInFlightSince } from "@/lib/devicePlans";
+import { planInFlightSince } from "@/lib/devicePlans";
 import { loadState } from "@/lib/loadState";
 import type { DevicePlan } from "@/types/devicePlan.types";
 
@@ -24,10 +24,10 @@ export function PlanView({
 }) {
   const confirmLostAt = lost.confirms.get(id) ?? null;
   const query = useDevicePlan(id, confirmLostAt);
-  const state = loadState(useHeldFailure(query, isDevicePlan), undefined, isDevicePlan);
+  const state = loadState(useHeldFailure(query));
   return (
     <div className="space-y-4">
-      <ReadFailure what="the plan" query={query} isValid={isDevicePlan} />
+      <ReadFailure what="the plan" query={query} />
       {planInFlightSince(query.data, confirmLostAt) !== null && <ReadAgainNote reading={query} />}
       {state === "loading" && <p className="text-sm text-gray-600">Loading the plan...</p>}
       {state === "loaded" && query.data && (

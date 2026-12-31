@@ -8,7 +8,7 @@ import { ReadFailure } from "@/components/ui/ReadFailure";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { TopoBadge } from "@/components/ui/TopoBadge";
 import { useHeldFailure } from "@/hooks/useHeldFailure";
-import { CREATE_WITH_AI_PATH, countedDevices, isDevicePlanPage, outcomeSummary, STATE_LABELS } from "@/lib/devicePlans";
+import { CREATE_WITH_AI_PATH, countedDevices, outcomeSummary, STATE_LABELS } from "@/lib/devicePlans";
 import { loadState, noItems } from "@/lib/loadState";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import type { DevicePlanSummary } from "@/types/devicePlan.types";
@@ -17,7 +17,7 @@ import type { DevicePlanSummary } from "@/types/devicePlan.types";
 export function PlanList() {
   const [skip, setSkip] = useState(0);
   const query = useDevicePlans(skip);
-  const state = loadState(useHeldFailure(query, isDevicePlanPage), noItems, isDevicePlanPage);
+  const state = loadState(useHeldFailure(query), noItems);
   const items = state === "loaded" ? (query.data?.items ?? []) : [];
   // An open plan that a newer one came from looks like it and can still be confirmed.
   const replaced = new Set(items.map((plan) => plan.from_plan_id));
@@ -27,7 +27,7 @@ export function PlanList() {
       <p className="px-4 pt-3 text-sm text-gray-600">
         Your own plans and every confirmed one. A plan nobody confirms is deleted 24 hours after it was made.
       </p>
-      <ReadFailure what="the plans" query={query} isValid={isDevicePlanPage} className="m-4" />
+      <ReadFailure what="the plans" query={query} className="m-4" />
       {state === "loading" && <EmptyState>Loading plans...</EmptyState>}
       {state === "empty" && <EmptyState>No plans yet</EmptyState>}
       {state === "loaded" && (

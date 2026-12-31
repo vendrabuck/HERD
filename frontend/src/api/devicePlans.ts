@@ -40,9 +40,11 @@ async function fetchDevicePlans(skip: number, limit: number): Promise<DevicePlan
   return usableAnswer(resp.data, (answer) => isDevicePlanPage(answer as DevicePlanPage));
 }
 
-async function fetchDevicePlan(id: string): Promise<DevicePlan> {
-  const resp = await withClientTimeout(PLAN_READ_LIMIT_MS, (signal) =>
-    apiClient.get<DevicePlan>(planPath(id), { signal }),
+async function fetchDevicePlan(id: string, outer?: AbortSignal): Promise<DevicePlan> {
+  const resp = await withClientTimeout(
+    PLAN_READ_LIMIT_MS,
+    (signal) => apiClient.get<DevicePlan>(planPath(id), { signal }),
+    outer,
   );
   return usableAnswer(resp.data, isDevicePlan);
 }
@@ -98,12 +100,12 @@ export interface EarlierPlans {
 /** How many plans back the page reads. */
 export const EARLIER_PLANS_MAX = 50;
 
-async function fetchEarlierPlans(from: string): Promise<EarlierPlans> {
+async function fetchEarlierPlans(from: string, signal: AbortSignal): Promise<EarlierPlans> {
   const plans: DevicePlan[] = [];
   let next: string | null = from;
   while (next !== null && plans.length < EARLIER_PLANS_MAX) {
     try {
-      plans.push(await fetchDevicePlan(next));
+      plans.push(await fetchDevicePlan(next, signal));
     } catch (err: unknown) {
       // Deleted 24 hours after it was made (AI-PLAN-16); any other failure can be tried again.
       if (plans.length > 0 && responseStatus(err) === 404) break;
@@ -121,7 +123,7 @@ async function fetchEarlierPlans(from: string): Promise<EarlierPlans> {
 export function useEarlierDevicePlans(from: string | null) {
   return useQuery({
     queryKey: ["ai", "device-plans-before", from ?? "none"],
-    queryFn: () => withClientTimeout(PLAN_READ_LIMIT_MS, () => fetchEarlierPlans(from ?? "")),
+    queryFn: () => withClientTimeout(PLAN_READ_LIMIT_MS, (signal) => fetchEarlierPlans(from ?? "", signal)),
     staleTime: Infinity,
     enabled: from !== null,
   });
