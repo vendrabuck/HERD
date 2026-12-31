@@ -4,7 +4,7 @@ HERD's load tests drive the HTTP API with [Locust](https://locust.io/), a Python
 
 ## What the tests do
 
-The locustfile lives at `tests/load/locustfile.py`. It defines one abstract base class and twelve concrete user classes in the default mix (plus the opt-in `OidcLoginUser`, which runs only in the OIDC-mode stack phase, `SlowDriverCaller`, which runs only under `make test-load-slow-drivers`, and `DevicePlanner`, which runs only under `make test-load-device-plans`):
+The locustfile lives at `tests/load/locustfile.py`. It defines one abstract base class and twelve concrete user classes in the default mix (plus the opt-in `OidcLoginUser`, which runs only in the OIDC-mode stack phase, `SlowDriverCaller`, which runs only under `make test-load-slow-drivers`, `DevicePlanner`, which runs only under `make test-load-device-plans`, and `ImportRehearser`, which runs only under `make test-load-import-rehearsals`):
 
 ### `HerdUser` (base)
 
@@ -245,6 +245,14 @@ make test-load-device-plans
 ```
 
 A run of its own (issue #2592), in no gate and not in the default mix; it needs a stack on the AI mock with the administrators' assistant on. `DevicePlanner` creates a driver and a template, then repeats: 30 drafts at once whose model answers after three seconds (row `/api/ai/admin/plans [slow draft]`), more than ai-orchestrator's pool has connections, with quota reads beside them; a plan of 50 devices, drafted and confirmed, with device lists beside the confirm; and the deletion of those devices. The run fails when a draft or a confirm does not end as it should, or when a p95 is over its limit: 1000 ms for `/api/ai/quota [beside slow drafts]` (a read that waited for a connection would take as long as a draft), 5000 ms for `/api/ai/admin/plans/[id]/confirm [50 devices]`, and 1000 ms for `/api/inventory/devices [beside a plan confirm]`. These rows have no budget in `p95_budgets.json`. Its stats go to `device_plans_stats.csv` beside the others. The class is abstract unless `HERD_LOAD_DEVICE_PLANS=1`, which the target sets.
+
+### Import rehearsals
+
+```bash
+make test-load-import-rehearsals
+```
+
+A run of its own (issue #2610), in no gate and not in the default mix. Two `ImportRehearser` users each create a driver, then repeat: one rehearsal of a new template and 50 devices on it (row `/api/inventory/import/rehearsal [50 devices]`), with device lists beside it, and a read that none of the devices is stored. The run fails when a rehearsal does not report `create` for every row, when a device was stored, or when a p95 is over its limit: 3000 ms for the rehearsal and 1000 ms for `/api/inventory/devices [beside a rehearsal]`. These rows have no budget in `p95_budgets.json`. Its stats go to `import_rehearsals_stats.csv` beside the others. The class is abstract unless `HERD_LOAD_IMPORT_REHEARSALS=1`, which the target sets.
 
 ### Custom parameters
 

@@ -250,6 +250,7 @@ in the same order (INV-STATUS-11).
 | GET | `/device-groups/device/{id}` | any signed-in user (non-admins: visible devices only) | 200 | INV-GRP-10 to INV-GRP-13, INV-VIS-6 |
 | GET | `/devices/export`, `/templates/export` | admin | 200 | INV-BULK-1 to INV-BULK-3, INV-BULK-19, INV-BULK-21, INV-BULK-29, INV-CSV-1, INV-CSV-2 |
 | POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-TPL-32, INV-TPL-35, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-BULK-30, INV-BULK-31 (`create_only`), INV-CSV-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-COL-8 |
+| POST | `/import/rehearsal` (multipart) | admin | 200 (writes nothing) | INV-BULK-23, INV-BULK-32 |
 | `/devices/{id}/config-versions...`, `/devices/{id}/apply-jobs`, `/apply-jobs/...` | | see `device-configuration.md` | | none here |
 
 `GET /devices` takes `template_id`, `topology_type`, `status`, `dut_only`, `search`,
@@ -2293,14 +2294,14 @@ that only reports what would happen row by row.
 
 **Surfaces.** User interface `frontend/src/components/ui/BulkImportExport.tsx` on the
 inventory and templates pages; routes `GET /devices/export`, `POST /devices/import`,
-`GET /templates/export`, `POST /templates/import`. Formats are in
+`GET /templates/export`, `POST /templates/import`, `POST /import/rehearsal`. Formats are in
 [BULK_IMPORT_EXPORT.md](../BULK_IMPORT_EXPORT.md).
 
 **Rules.**
 
 - **INV-BULK-1.** Export and import are admin-only. \
-  Enforced in: `services/inventory/app/routers/bulk.py` (`export_devices`, `import_devices_endpoint`, `export_templates`, `import_templates_endpoint`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_export_requires_admin`, `test_import_requires_admin`)
+  Enforced in: `services/inventory/app/routers/bulk.py` (`export_devices`, `import_devices_endpoint`, `export_templates`, `import_templates_endpoint`, `rehearse_import_endpoint`) \
+  Pinned by: `services/inventory/tests/test_bulk.py` (`test_export_requires_admin`, `test_import_requires_admin`); `services/inventory/tests/test_bulk_rehearsal.py` (`test_a_user_who_is_no_admin_is_refused`)
 - **INV-BULK-2.** A device record carries `template_name` instead of the template id,
   and a template record carries `driver_name` instead of the driver id and
   `hypervisor_name` instead of the hypervisor id (null when the template has none);
@@ -2442,6 +2443,43 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   they do not know. The import dialog does not send it. \
   Enforced in: `services/inventory/app/routers/bulk.py` (`import_devices_endpoint`, `import_templates_endpoint`); `services/inventory/app/services/bulk_service.py` (`import_devices`, `import_templates`, `_refused_for_its_name`, `_create_only_refusal`, `_import_device_row`, `_import_template_row`, `CREATE_ONLY_NAME_DIFFERS_REASON`); `services/inventory/app/services/inventory_service.py` (`device_name_taken_detail`); `services/inventory/app/services/template_service.py` (`template_name_taken_detail`) \
   Pinned by: `services/inventory/tests/test_bulk_create_only.py` (`test_each_kind_of_row_has_its_exact_answer_and_leaves_exactly_its_writes`, `test_the_mode_leaves_every_column_of_a_template_that_an_import_writes`, `test_the_judgment_of_a_name_and_its_insert_agree`, `test_a_create_only_dry_run_reports_what_the_commit_then_does`, `test_a_file_that_is_no_list_of_rows_gets_the_answer_it_always_had`, `test_items_that_are_not_rows_keep_their_reasons_in_the_mode`, `test_a_value_that_is_no_boolean_is_a_422_that_names_the_parameter`, `test_of_two_values_the_last_one_counts`, `test_the_parameter_on_the_export_changes_nothing`, `test_the_mode_is_read_from_the_query_under_its_exact_name_only`, `test_a_name_taken_after_the_judgment_is_never_updated`, `test_the_mode_asks_the_database_no_more_than_an_import_without_it`); `services/inventory/tests/test_bulk_service_unit.py` (`test_create_only_refuses_exactly_a_stored_name`, `test_a_name_of_the_other_kind_is_not_taken`, `test_a_row_is_judged_by_its_name_before_the_rest_of_it`, `test_a_nul_in_a_name_is_refused_before_the_database_is_asked`, `test_the_sentence_for_an_outer_space_is_the_callers`, `test_create_only_is_asked_for_and_never_the_default`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_a_name_taken_after_a_create_only_judgment_leaves_its_row_as_it_was`, `test_a_create_only_import_refuses_a_nul_before_it_asks_the_database`, `test_a_create_only_judgment_takes_the_names_the_unique_index_refuses`, `test_of_two_requests_for_one_name_exactly_one_gets_it`, `test_beside_an_update_of_the_stored_row_only_the_update_is_stored`); `tests/integration/test_bulk_import_export.py` (`test_a_create_only_import_leaves_a_stored_device_as_it_was`, `test_a_create_only_import_leaves_a_stored_template_as_it_was`)
+- **INV-BULK-32.** `POST /import/rehearsal` (issue #2610) rehearses templates and the devices
+  that use them in one request, so that devices can be judged on templates that are not
+  stored yet. It is admin-only and takes one multipart `file`, a JSON document
+  `{"templates": [...], "devices": [...]}`; each item is one the JSON import of its kind
+  takes. The document is read as an import file is, by the same functions, with the same
+  refusals (INV-BULK-4, INV-BULK-20, INV-BULK-22) and the same bound (INV-BULK-23); a
+  document that can be read but is not an object with both lists answers 422 `Rehearsal must
+  be an object with a 'templates' list and a 'devices' list`. Any other key of it is
+  ignored. A refusal of the document is one for both lists. The answer holds two import
+  reports (INV-BULK-7), `templates` and `devices`, each with `dry_run: true`.
+  It writes nothing (INV-BULK-11), and there is no form of it that writes: it takes no
+  query parameter and no form field but `file`, and ignores any that is sent.
+  The rows of both lists run in one rehearsal transaction, the templates first, through the
+  row functions of the two imports in the create-only mode (INV-BULK-31). The report
+  therefore says of each row what a create-only import of the templates, and after it one of
+  the devices, would say on the same starting data (INV-BULK-18), with one exception. A
+  device row that names a template whose own row was rejected is rejected with `its template
+  '<name>' was refused in the same file`, also when a stored template has the name: the
+  device import, which knows nothing of the template file, would create the device on that
+  stored template, whose fields can be others. The device row's `template_name` is read as
+  INV-BULK-9 reads it, with the rejected names beside the stored ones: as written when one
+  of them is exactly that, else without its outer blanks, compared with case. A name counts
+  as rejected only when no template row of the document created it, so one that is created
+  and then repeated does not. A device row is judged by its own name first (INV-BULK-31), so
+  a taken device name keeps its own reason; and since a row rejected for its template
+  creates nothing, a later row may still take its device name.
+  Until it answers, the rehearsal holds what a dry run holds: the new template and device
+  names, and a share lock on each stored row its rows refer to. Another request for one of
+  the names waits for it to end and then gets the answer it would have got alone; so does
+  a delete of one of those stored rows, as far as its own lock wait allows, while a read or
+  an edit of one does not wait. When it ends, however it ends, the locks are gone with its
+  transaction and nothing else of it stays. Two rehearsals of the same new names in one
+  order run one after the other; two that meet names of each other in different orders
+  refuse each other's rows, as two dry runs do, and the devices of a template refused this
+  way are refused with it. Known gap, see #2600. \
+  Enforced in: `services/inventory/app/routers/bulk.py` (`rehearse_import_endpoint`); `services/inventory/app/services/bulk_service.py` (`rehearse_import`, `_read_rehearsal`, `_refused_names`, `_no_template_reason`, `_import_template_rows`, `_import_device_rows`, `TEMPLATE_REFUSED_REASON`, `REHEARSAL_SHAPE_DETAIL`); `services/inventory/app/schemas/bulk.py` (`BulkRehearsalReport`); `services/common/herd_common/rehearsal.py` (`rehearsal_session`) \
+  Pinned by: `services/inventory/tests/test_bulk_rehearsal.py` (`test_a_device_row_follows_the_end_of_its_templates_row`, `test_the_answer_is_two_import_reports`, `test_a_device_row_is_judged_by_its_name_before_its_template`, `test_a_row_refused_for_its_template_leaves_its_name_free`, `test_the_device_import_still_takes_the_stored_template`, `test_a_rehearsal_says_of_each_row_what_the_two_imports_say`, `test_nothing_a_caller_can_send_makes_it_write`, `test_the_route_declares_its_file_and_nothing_else`, `test_a_request_that_fails_half_way_leaves_nothing`, `test_a_document_of_another_shape_is_refused`, `test_a_file_the_imports_cannot_read_is_refused_with_their_words`, `test_a_file_one_byte_over_the_bound_is_refused`, `test_a_user_who_is_no_admin_is_refused`, `test_the_document_and_its_cells_are_read_off_the_loop`, `test_it_asks_the_database_what_the_two_dry_runs_ask`, `test_the_refused_names_are_those_no_row_created`); `services/inventory/tests/test_bulk_rehearsal_live_pg.py` (`test_a_rehearsal_says_of_each_row_what_the_two_imports_say`, `test_a_row_the_database_refuses_ends_alone_in_either_list`, `test_beside_another_request_on_its_names`, `test_a_canceled_rehearsal_leaves_nothing`, `test_a_rehearsal_whose_connection_is_lost_leaves_nothing`); `tests/integration/test_bulk_import_export.py` (`test_a_rehearsal_says_what_the_two_imports_then_say`)
 - **INV-BULK-13.** A template row resolves its driver by name (rejected when the name is
   unknown) and goes through the template create or update functions. The driver's name is
   looked up as INV-BULK-9 looks up a template's: as written first, and trimmed only when
@@ -2546,7 +2584,9 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   `update`, and in a create-only import `create` then `reject`, INV-BULK-31), and a
   rejected row is rolled back to its savepoint, so the dry-run report
   equals the committed report row for row on the same starting data. Two dry runs of the
-  same new names at once can refuse each other's rows. Known gap, see #2600. \
+  same new names at once can refuse each other's rows. Known gap, see #2600. A dry run of
+  a device file knows only the stored templates; `POST /import/rehearsal` judges devices
+  together with the templates they are to be created on (INV-BULK-32). \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`import_devices`, `import_templates`, `_import_device_rows`, `_import_template_rows`); `services/common/herd_common/rehearsal.py` (`rehearsal_session`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_dry_run_rejects_unknown_field_data_key_like_the_commit`, `test_dry_run_rejects_hypervisor_driver_on_device_template_like_the_commit`, `test_device_dry_run_report_matches_commit_row_for_row_and_writes_nothing`, `test_template_dry_run_duplicate_name_in_file_matches_commit`)
 - **INV-BULK-19.** `format` is `csv` or `json` (default `json`); any other value answers
@@ -3333,9 +3373,9 @@ The calls other services make to inventory are section 7.
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/inventory/tests/` (`test_*_unit.py`, `test_db_refusal.py`, `test_template_schema_validators.py`, `test_schema_bounds.py`, `test_update_explicit_null.py`, `test_storage.py`, `test_storage_atomic_write.py`, `test_storage_constraints.py`, `test_device_delete_guard.py`); `services/common/tests/test_csv_safety.py`, `services/common/tests/test_csv_import.py`; `tests/unit/test_poll_floor_parity.py`; frontend `frontend/src/test/api/deleteDeviceErrorMessage.test.ts` | SQLite in memory; `test_storage_constraints.py` turns on SQLite foreign keys, no other inventory suite does |
-| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_archive_ceilings.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_bulk_create_only.py`, `test_devices_internal.py`, `test_device_stored_with_its_group.py`, `test_field_data_depth.py`, `test_device_status_batch.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28), `test_bulk_round_trip_live_pg.py` imports HERD's own export back there (INV-BULK-8), and `test_device_status_batch_live_pg.py` proves the status batch all or nothing there (INV-STATUS-10, INV-STATUS-11), and `test_device_stored_with_its_group_live_pg.py` proves a device and its group stored together or not at all there (INV-DEV-4) |
+| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_archive_ceilings.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_bulk_create_only.py`, `test_bulk_rehearsal.py`, `test_devices_internal.py`, `test_device_stored_with_its_group.py`, `test_field_data_depth.py`, `test_device_status_batch.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28), `test_bulk_round_trip_live_pg.py` imports HERD's own export back there (INV-BULK-8), `test_bulk_rehearsal_live_pg.py` holds the rehearsal of templates and devices to the two imports there (INV-BULK-32), and `test_device_status_batch_live_pg.py` proves the status batch all or nothing there (INV-STATUS-10, INV-STATUS-11), and `test_device_stored_with_its_group_live_pg.py` proves a device and its group stored together or not at all there (INV-DEV-4) |
 | Integration (running stack) | `tests/integration/test_device_delete_guard.py`, `test_device_group_visibility.py`, `test_device_batch_fetch.py`, `test_bulk_import_export.py`, `test_driver_flow.py`, `test_driver_archive_ceilings.py`, `test_dynamic_resources.py`, `test_provisioning_failed.py`, `test_device_status_batch.py`, `test_template_description_clear.py` | Run by the required CI `integration` job and the gates |
-| Stress and load | `tests/load/locustfile.py` (`InventoryBrowser`, `BulkExporter`; `ReservationUser` writes status batches through its bookings) | Read and export load, and the status batches every booking and release sends, three devices at a time in `create_and_release_several` |
+| Stress and load | `tests/load/locustfile.py` (`InventoryBrowser`, `BulkExporter`; `ReservationUser` writes status batches through its bookings; `ImportRehearser`, `make test-load-import-rehearsals`, in no gate) | Read and export load, and the status batches every booking and release sends, three devices at a time in `create_and_release_several`; `ImportRehearser` rehearses a template with 50 devices beside device lists (INV-BULK-32) |
 | Browser end-to-end | `tests/e2e/test_inventory_filters_playwright.py`, `test_inventory_expanded_playwright.py`, `test_inventory_saved_search_late_load_playwright.py`, `test_inventory_effects_playwright.py`, `test_templates_playwright.py`, `test_dynamic_template_authoring_playwright.py`, `test_device_groups.py`, `test_drivers.py`, `test_bulk_import_export.py`, `test_add_device_ui.py` | Nightly and the gates, not per-PR CI |
 
 Run while writing this document: the inventory backend suite (876 passed), the cited

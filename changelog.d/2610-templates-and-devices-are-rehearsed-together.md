@@ -1,0 +1,2 @@
+- Added: `POST /api/inventory/import/rehearsal` reports, for an administrator, what a create-only import of templates and then one of the devices that use them would do, from one JSON document `{"templates": [...], "devices": [...]}`, before either is stored. It never writes. A device whose template was rejected in the same document is rejected too, also when a stored template has the name (#2610).
+- Tests: `make test-load-import-rehearsals` rehearses a template with 50 devices beside device lists; no gate calls it (#2610).
