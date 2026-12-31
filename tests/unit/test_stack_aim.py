@@ -768,7 +768,7 @@ def test_every_run_make_starts_is_allowed(tmp_path, dotenv, extra, args):
     # test-smoke, test-e2e, and test-e2e-seeded are the three e2e runs.
     expected = ["integration", "contract", "e2e", "e2e", "e2e", "load"]
     if "ai-eval" in args:
-        expected += ["integration", "ai_eval", "load", "load", "load"]
+        expected += ["integration", "ai_eval", "load", "load", "load", "load"]
     assert _judge_recorded(root, runs) == [(suite, "") for suite in expected]
 
 

@@ -29,8 +29,12 @@ HELD = ("held", "asked", "storing", "committing")
 async def main(dsn: str, schema: str, user: str, conversation: str, stop_at: str) -> None:
     settings.ai_api_key = "sk-ant-fake"
     settings.ai_daily_token_quota = 1_000_000
-    connect = {"server_settings": {"search_path": schema, "application_name": f"child-{schema}"}}
-    engine = create_async_engine(dsn, connect_args=connect)
+    engine = create_async_engine(
+        dsn,
+        connect_args={
+            "server_settings": {"search_path": schema, "application_name": f"child-{schema}"}
+        },
+    )
     sessions = async_sessionmaker(engine, expire_on_commit=False)
 
     async def own_session():
