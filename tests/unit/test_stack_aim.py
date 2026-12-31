@@ -718,6 +718,7 @@ PLAIN_GOALS = [
     "test-load-ui",
     "test-load-slow-drivers",
     "test-load-device-plans",
+    "test-load-assistant-turns",
 ]
 MOVED_DOTENV = "".join(f"{k}={v}\n" for k, v in MOVED.items())
 # What a `.env` line for a port can look like and make and compose still read: the text,
