@@ -3324,9 +3324,14 @@ page yet.
   fields that wait for the person. \
   A value occurs only as whole words, in the same case. White space, `; | = < >`, brackets,
   quotation marks, commas, colons, and apostrophes end a word; `.`, `!`, and `?` do at its
-  end. A comma does not where digits and commas stand alone (`1,000`), nor a colon between
-  two numbers (`10:22`) or where a word has several (`00:11:22`, `fe80::1`), nor an
-  apostrophe between two letters or digits. Every other character joins: 22 is not in
+  end. A comma does not in a number, whatever sign or unit stands beside it (`1,000`,
+  `-1,500`, `0,5mm`, `1,000.50`, `1,500-9,000`), nor a space that does not break between
+  groups of three digits; nor a colon between two numbers (`10:22`, `10:22pm`), before a
+  number after a date or a word with a slash (`2026-12-31T10:22`, `Ethernet1/1:3`), or where
+  a word has several (`00:11:22`, `fe80::1`); nor an apostrophe, or a backtick, between two
+  letters or digits; nor the brackets of a pattern of names (`leaf[01-40]`). So two numbers
+  with a comma alone between them (`10,20`) carry the mark, and digits grouped by a plain
+  space (`1 000`) are read as two numbers. Every other character joins: 22 is not in
   `leaf-22` or `eth1/22`, `leaf-01` not in `leaf-01-old`, and neither end is in
   `10.0.0.1-10.0.0.9`. The one exception is an address before its prefix length
   (`10.0.0.1/24`). \
