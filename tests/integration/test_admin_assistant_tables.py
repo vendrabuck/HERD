@@ -84,8 +84,12 @@ async def _columns(client, template, table, **parts):
     return await client.post(f"{TABLES}/columns", **sent)
 
 
+async def _drafted(client, template, table, **parts):
+    return await client.post(TABLES, **_sent(template, table, **parts))
+
+
 async def _planned(admin_client, template, table, **parts) -> dict:
-    resp = await admin_client.post(TABLES, **_sent(template, table, **parts))
+    resp = await _drafted(admin_client, template, table, **parts)
     assert resp.status_code == 201, resp.text
     return resp.json()
 
@@ -272,6 +276,27 @@ async def test_no_plan_is_made_until_the_person_names_the_line_of_the_headers(
         **{"number": 3, "use": "held_back", "header": None},
         **{"is_name": False, "fields": [], "trimmed": 0},
     }
+
+
+async def test_a_row_over_two_lines_is_no_header_and_is_marked_as_a_device(admin_client, template):
+    first, last = (f"int-table-{uuid.uuid4().hex[:8]}" for _ in range(2))
+    devices = f'{first},192.0.2.1,"upper\r\nhalf"\r\n{last},192.0.2.2,x\r\n'
+    # The inch mark of the first device closes a mark left open among the headers.
+    open_mark = f'name,ip,"note\r\n{first},192.0.2.1,19"\r\n{last},192.0.2.2,x\r\n'
+    for ask in (_columns, _drafted):
+        resp = await ask(admin_client, template, open_mark, header_line="1", separator="comma")
+        assert (resp.status_code, resp.json()["detail"]["code"]) == (422, "header_over_lines")
+        assert "192.0.2.1" not in resp.text and first not in resp.text
+    table = f"name,ip,note\r\n{devices}"
+    shown = await _columns(admin_client, template, table, header_line="1")
+    assert (shown.json()["rows_over_lines"], shown.json()["rows"]) == ([2], 2)
+    plan = await _planned(admin_client, template, table, header_line="1")
+    assert [(row["source"]["line"], row["source"]["last_line"]) for row in plan["rows"]] == [
+        *((2, 3), (4, 4)),
+    ]
+    assert (await _confirm(admin_client, plan))["outcomes"] == {"created": 2}
+    stored = {d["name"]: d["field_data"]["note"] for d in await _devices(admin_client, template)}
+    assert stored == {first: "upper\r\nhalf", last: "x"}
 
 
 async def test_two_files_in_one_request_are_refused(admin_client, template):
