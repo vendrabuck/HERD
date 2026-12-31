@@ -290,6 +290,7 @@ describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () =>
     const { unmount } = renderCreateWithAI(PLAN_A);
     expect(await screen.findByText(/Made by/)).toHaveTextContent("Made by bob");
     expect(await cellsOf(1)).toEqual(["1", "leaf-01", "10.0.0.1", "admin", "Refusedtaken"]);
+    expect(screen.queryByText(/^Compare every row/)).toBeNull();
     expect(screen.queryByRole("button", { name: /Refine|Create|Plan the rest/ })).toBeNull();
     unmount();
     fakeService(plan({ mine: false, person: "bob" }));
@@ -320,19 +321,19 @@ describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
   });
 
   it("says of an unchanged value that lost its mark that only the remark holds it", async () => {
-    const marked = { name: ["not_in_text" as const], values: { login: ["not_in_text" as const], ip: ["not_in_text" as const] }, from_template: [], missing: [] };
+    const marked = { name: ["not_in_text" as const, "outer_space" as const], values: { login: ["not_in_text" as const], ip: ["not_in_text" as const] }, from_template: [], missing: [] };
     const none = { name: [], values: {}, from_template: [], missing: [] };
     const before = plan({ rows: [row(1, { marks: marked }), row(2, { marks: { ...marked, name: [] } })] });
     const after = plan({
       id: PLAN_B,
       from_plan_id: PLAN_A,
-      rows: [row(1, { marks: { ...none, values: { ip: ["not_in_text"] } } }), row(2, { values: { ip: "10.9.9.9", login: "admin" }, marks: none })],
+      rows: [row(1, { marks: { ...none, name: ["outer_space"], values: { ip: ["not_in_text"] } } }), row(2, { values: { ip: "10.9.9.9", login: "admin" }, marks: none })],
     });
     const service = fakeService(before, after);
     const { unmount } = renderCreateWithAI(PLAN_B);
     await screen.findByText(/^Made from the plan of/);
     // The login is the same on every row and still stands in the list, where the note can be read.
-    expect((await cellsOf(1)).slice(1, 4)).toEqual([`leaf-01${LOST_MARK_TEXT}`, "10.0.0.1not found in the text", `admin${LOST_MARK_TEXT}`]);
+    expect((await cellsOf(1)).slice(1, 4)).toEqual([`leaf-01starts or ends with a space${LOST_MARK_TEXT}`, "10.0.0.1not found in the text", `admin${LOST_MARK_TEXT}`]);
     expect((await cellsOf(2)).slice(1, 4)).toEqual(["leaf-02", "10.9.9.9changed, was 10.0.0.2", `admin${LOST_MARK_TEXT}`]);
     unmount();
     // With the plan before gone, nothing is known of its marks and nothing is said.
@@ -886,6 +887,10 @@ describe("Create with AI: somebody else acts between two steps (AI-PLAN-21, AI-P
     expect(await screen.findByText("2 created.")).toBeVisible();
     expect(screen.queryByRole("button", { name: /Create \d/ })).toBeNull();
     expect(screen.queryByPlaceholderText("password")).toBeNull();
+    // A late answer from before that confirm brings the boxes back, and they are empty.
+    service.stored.set(PLAN_A, plan());
+    await client.invalidateQueries();
+    expect(await passwordBox()).toHaveValue("");
   });
 
   it("the plan was refined in another tab: this tab still confirms what it shows and nothing else", async () => {
