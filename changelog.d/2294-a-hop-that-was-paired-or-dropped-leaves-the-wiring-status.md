@@ -1,0 +1,1 @@
+- Fixed: a Layer 1 line that could not be connected because its hops could not be paired no longer stays `FAILED` on the Wiring tab after a later save connects it or takes it off, or after the reservation ends. HERD never asked a switch for such a hop, so it settles the row with no driver call. A hop that still cannot be paired keeps its row (WIRE-RETRY-33, issue #2294).

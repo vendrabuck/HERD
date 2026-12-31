@@ -1,0 +1,1 @@
+- Fixed: a VLAN join that was never given a number, and that a retry was holding when its reservation ended, no longer stays `FAILED` on the Wiring tab for good. The wiring retry settles it, with no driver call, on the first tick after the hold has ended (WIRE-RETRY-33, issue #2527).
