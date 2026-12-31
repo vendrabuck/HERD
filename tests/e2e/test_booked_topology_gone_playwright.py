@@ -2,10 +2,12 @@
 was being booked (issue #2553, RES-TOPO-9, RES-FORK-22).
 
 The reservation and its topology are real. The refusal is written into the answers the
-browser gets, in the shape the server gives it: the delete of a topology is refused as soon
-as a live reservation names it, so no order of requests leaves this state on a stack. That
-the server stores and answers it is pinned in
-`services/reservations/tests/test_booked_revision.py` and `test_booked_revision_live_pg.py`.
+browser gets, in the shape the server gives it: on a stack only a delete that asked
+reservations just before the booking was stored leaves this state, a moment a test cannot
+choose. That the server stores and answers it is pinned in
+`services/reservations/tests/test_booked_revision.py` and `test_booked_revision_live_pg.py`,
+and over the stack, with the topology's row deleted, in
+`tests/integration/test_dynamic_resources.py`.
 """
 
 from __future__ import annotations

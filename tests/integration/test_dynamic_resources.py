@@ -692,6 +692,79 @@ async def test_a_booking_with_an_instance_keeps_the_drawing_it_named(
         await delete_topology_checked(admin_client, topology_id)
 
 
+async def _wiring_refused_notifications(client, reservation_id: str) -> list[dict]:
+    resp = await client.get("/notifications/notifications", params={"limit": 50})
+    assert resp.status_code == 200, resp.text
+    return [
+        item
+        for item in resp.json()["items"]
+        if item.get("event_type") == "reservation.wiring_refused"
+        and (item.get("data") or {}).get("reservation_id") == reservation_id
+    ]
+
+
+@pytest.mark.timeout(180)
+async def test_a_booking_whose_topology_is_gone_when_its_instance_is_ready_has_no_drawing(
+    admin_client, slow_dynamic_template, fresh_device
+):
+    """Issue #2553, RES-TOPO-9, through the real services: the reservation is ACTIVE with no
+    drawing and the refusal `topology_gone`, a read makes none, and its owner is told once.
+
+    The delete route refuses while a live reservation names the topology, so its row is
+    deleted in Postgres, which is what is left by a delete whose question to reservations
+    was answered before the booking was stored."""
+    made = await admin_client.post(
+        "/cabling/topologies", json={"name": f"int-dyn-gone-{uuid.uuid4().hex[:8]}"}
+    )
+    made.raise_for_status()
+    topology_id = str(uuid.UUID(made.json()["id"]))
+    reservation = device_id = None
+    try:
+        data = {"device": {"id": fresh_device["id"]}, "label": "booked"}
+        node = {"id": "n", "data": data, "position": {"x": 0, "y": 0}}
+        saved = await admin_client.put(
+            f"/cabling/topologies/{topology_id}",
+            json={"canvas_data": {"nodes": [node], "edges": []}, "expected_revision": 0},
+        )
+        assert saved.status_code == 200, saved.text
+        reservation = await _reserve_dynamic(
+            admin_client,
+            fresh_device["id"],
+            slow_dynamic_template["id"],
+            topology_id=topology_id,
+            topology_revision=1,
+        )
+        path = f"/reservations/{reservation['id']}"
+        gone = _psql(f"DELETE FROM cabling.topologies WHERE id = '{topology_id}'")
+        assert (gone.returncode, gone.stdout.strip()) == (0, "DELETE 1"), gone.stderr
+        waiting = (await admin_client.get(path)).json()
+        assert waiting["status"] == "PENDING_PROVISION", "the delete came after the instance"
+
+        active = await _poll_reservation_status(admin_client, reservation["id"], "ACTIVE")
+        assert active is not None, "reservation never became ACTIVE"
+        device_id = _dynamic_device_id(active, fresh_device["id"])
+        # The status is committed before cabling is asked for the drawing.
+        deadline = asyncio.get_event_loop().time() + 20
+        while active["wiring_refusal"] is None and asyncio.get_event_loop().time() < deadline:
+            await asyncio.sleep(0.5)
+            active = (await admin_client.get(path)).json()
+        refusal = active["wiring_refusal"]
+        assert refusal is not None, "no refusal was stored"
+        assert (refusal["reason"], refusal["retrying"]) == ("topology_gone", False)
+
+        # A read asks once more and is refused as the step was. Three sweeps (5 s each on
+        # this stack) after it, the owner has still been told once.
+        assert (await admin_client.get(f"{path}/fork")).status_code == 503
+        await asyncio.sleep(16)
+        after = (await admin_client.get(path)).json()
+        assert (after["status"], after["wiring_refusal"]) == ("ACTIVE", refusal)
+        assert len(await _wiring_refused_notifications(admin_client, reservation["id"])) == 1
+    finally:
+        if reservation is not None:
+            await _cancel_and_drain(admin_client, reservation["id"], device_id)
+        await delete_topology_checked(admin_client, topology_id)
+
+
 @pytest.mark.timeout(180)
 async def test_a_create_run_follows_the_template_field_types(
     admin_client, console_pin_template, fresh_device
