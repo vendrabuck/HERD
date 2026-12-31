@@ -28,7 +28,8 @@ The scripts, chosen from the request:
   `<purpose_text>` element, or in the whole message when it has none, else on
   `other`, else on the first category; 0.2 on the first other category), and
   `suggest_identity` (vendor `HERD AI Mock`, the template name as the model,
-  confidence `low`), and `draft_devices` (issue #2592; "Drafting devices", below). Any
+  confidence `low`), `draft_devices` (issue #2592; "Drafting devices", below), and
+  `map_columns` (issue #2608; "Mapping columns", below). Any
   other forced tool is unscripted. An Anthropic forced choice
   (`tool_choice` of type `tool` or `any`) whose current question holds
   `herd-ai-mock:refuse-forced` is refused with HTTP 400 and FORCED_CHOICE_REFUSED_DETAIL,
@@ -89,6 +90,16 @@ other line makes or changes a row. Directives, each on a line of its own:
 refuse, `herd-ai-mock:invent-value <name>` puts INVENTED_VALUE in its first offered text
 field, `herd-ai-mock:drop <name>` leaves the row out, and `herd-ai-mock:slow <seconds>`
 waits before the answer, at most MAX_SLOW_SECONDS. The explanation counts the rows.
+
+Mapping columns. The builder reads the columns the message lists, one JSON object a line. A
+header equal to an offered field's key or label, in any case, maps its column to that field,
+the first such column only; the first header `name`, `hostname`, or `device` is the name
+column, null when there is none. A table has no line for a directive, so a directive is the
+header of a column of its own: `herd-ai-mock:map-twice` maps that column to a field another
+one has, `herd-ai-mock:map-unknown` maps a column that was not offered,
+`herd-ai-mock:map-password` maps that column to `password`, `herd-ai-mock:no-name` answers no
+name column, `herd-ai-mock:add-values` adds a key that holds INVENTED_VALUE, and
+`herd-ai-mock:slow <seconds>` waits as for a draft. The explanation counts the mapped columns.
 
 Before any script, the history must pair every tool call with its result as the
 real API of its wire format requires (issue #1929): Anthropic, every tool_use block
@@ -165,6 +176,13 @@ DRAFT_TEXT = re.compile(
     r"^=== THE ADMINISTRATOR'S (?:TEXT|REMARK) \(data\) ===\n(.*)", re.DOTALL | re.MULTILINE
 )
 CURRENT_ROWS = re.compile(r"^=== CURRENT ROWS \(data\) ===\n([^\n]*)", re.MULTILINE)
+TEMPLATE_FIELDS = re.compile(r"^=== TEMPLATE FIELDS ===\n([^\n]*)", re.MULTILINE)
+TABLE_COLUMNS = re.compile(
+    r"^=== COLUMNS OF THE TABLE \(data\) ===\n(.*)", re.DOTALL | re.MULTILINE
+)
+NAME_HEADERS = frozenset({"name", "hostname", "device"})
+# The number `map-unknown` maps: past any table the product reads.
+UNKNOWN_COLUMN = 999
 IPV4 = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")
 AVAILABLE_LINE = re.compile(r": (\d+) available$")
 
@@ -264,7 +282,11 @@ def reply_for(conversation: Conversation) -> tuple[str, Reply]:
 def _built(conversation: Conversation, tool: str) -> Reply:
     """The one call of a tool that has a builder."""
     tool_input = FORCED_TOOL_BUILDERS[tool](conversation)
-    delay = _slow_seconds(conversation.question) if tool == "draft_devices" else 0.0
+    delay = 0.0
+    if tool == "draft_devices":
+        delay = _slow_seconds(conversation.question)
+    elif tool == "map_columns":
+        delay = _slow_seconds("\n".join(c["header"] for c in _table_columns(conversation)))
     return Reply(calls=[ToolCall(tool, tool_input)], delay_seconds=delay)
 
 
@@ -441,11 +463,63 @@ def _directed(
     return drafted
 
 
+def _table_columns(conversation: Conversation) -> list[dict[str, Any]]:
+    """The columns the message lists: number, header, and sample of each."""
+    found = TABLE_COLUMNS.search(conversation.question)
+    if found is None:
+        raise Unscripted
+    return [json.loads(line) for line in found[1].splitlines() if line.startswith("{")]
+
+
+def build_mapping(conversation: Conversation) -> dict[str, Any]:
+    columns = _table_columns(conversation)
+    described = TEMPLATE_FIELDS.search(conversation.question)
+    entry = conversation.tools["map_columns"]["properties"]["fields"]["items"]["properties"]
+    offered = entry["field"].get("enum", [])
+    key_of: dict[str, str] = {}
+    for field_ in json.loads(described[1]) if described else []:
+        if field_["key"] in offered:
+            key_of |= {field_["label"].lower(): field_["key"], field_["key"].lower(): field_["key"]}
+    pairs: dict[str, int] = {}
+    name_column = None
+    for column in columns:
+        header = column["header"].lower()
+        if header in key_of:
+            pairs.setdefault(key_of[header], column["number"])
+        if name_column is None and header in NAME_HEADERS:
+            name_column = column["number"]
+    fields = [{"column": column, "field": key} for key, column in pairs.items()]
+    answer = {
+        "name_column": name_column,
+        "fields": fields,
+        "explanation": f"herd-ai-mock: {len(fields)} column(s) mapped",
+    }
+    for column in columns:
+        for script, _arguments in DIRECTIVE.findall(column["header"]):
+            _misdirect(answer, script, column["number"])
+    return answer
+
+
+def _misdirect(answer: dict[str, Any], script: str, number: int) -> None:
+    """The answer after one directive, each of which the product must refuse."""
+    if script == "map-twice" and answer["fields"]:
+        answer["fields"].append({"column": number, "field": answer["fields"][0]["field"]})
+    elif script == "map-unknown":
+        answer["fields"].append({"column": UNKNOWN_COLUMN, "field": "ip"})
+    elif script == "map-password":
+        answer["fields"].append({"column": number, "field": "password"})
+    elif script == "no-name":
+        answer["name_column"] = None
+    elif script == "add-values":
+        answer["values"] = {"ip": INVENTED_VALUE}
+
+
 FORCED_TOOL_BUILDERS = {
     "propose_topology": build_topology,
     "classify_purpose": build_classification,
     "suggest_identity": build_identity,
     "draft_devices": build_devices,
+    "map_columns": build_mapping,
 }
 
 

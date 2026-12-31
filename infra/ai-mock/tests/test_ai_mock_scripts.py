@@ -411,6 +411,79 @@ def test_a_draft_without_the_administrators_text_is_unscripted():
         ai_mock.reply_for(conversation)
 
 
+# --- map_columns --------------------------------------------------------------------
+
+_FIELDS = [{"key": "ip", "label": "IP Address"}, {"key": "login", "label": "User"}]
+
+
+def _map_tool(*keys: str) -> dict:
+    entry = {"column": {"type": "integer"}, "field": {"type": "string", "enum": list(keys)}}
+    fields = {"type": "array", "items": {"type": "object", "properties": entry}}
+    return _tool("map_columns", {"type": "object", "properties": {"fields": fields}})
+
+
+def _map(*headers: str, keys: tuple = ("ip", "login")) -> ai_mock.Reply:
+    columns = [
+        {"number": n, "header": header, "sample": ["x"]} for n, header in enumerate(headers, 1)
+    ]
+    message = (
+        f"=== TEMPLATE FIELDS ===\n{json.dumps(_FIELDS)}\n\n"
+        "=== COLUMNS OF THE TABLE (data) ===\nOne line for each column.\n"
+        + "\n".join(json.dumps(column) for column in columns)
+    )
+    conversation = _anthropic([_user(message)], tools=[_map_tool(*keys)], choice="map_columns")
+    script, reply = ai_mock.reply_for(conversation)
+    assert script == "map_columns"
+    return reply
+
+
+def _pairs(reply: ai_mock.Reply) -> list[tuple[int, str]]:
+    return [(entry["column"], entry["field"]) for entry in reply.calls[0].input["fields"]]
+
+
+def test_a_header_equal_to_a_key_or_a_label_maps_its_column():
+    reply = _map("Rack", "HOSTNAME", "ip address", "Login", "IP", "device")
+    assert reply.calls[0].input == {
+        "name_column": 2,
+        "fields": [{"column": 3, "field": "ip"}, {"column": 4, "field": "login"}],
+        "explanation": "herd-ai-mock: 2 column(s) mapped",
+    }
+    assert reply.delay_seconds == 0.0
+
+
+def test_a_field_that_is_not_offered_and_a_table_without_a_name_are_left_open():
+    reply = _map("IP", "Login", keys=("login",))
+    assert _pairs(reply) == [(2, "login")]
+    assert reply.calls[0].input["name_column"] is None
+
+
+@pytest.mark.parametrize(
+    ("directive", "pairs"),
+    [
+        ("map-twice", [(2, "ip"), (3, "ip")]),
+        ("map-unknown", [(2, "ip"), (999, "ip")]),
+        ("map-password", [(2, "ip"), (3, "password")]),
+        ("dance", [(2, "ip")]),
+    ],
+)
+def test_a_directive_in_a_header_spoils_the_mapping(directive, pairs):
+    reply = _map("name", "ip", f"herd-ai-mock:{directive}")
+    assert _pairs(reply) == pairs and reply.calls[0].input["name_column"] == 1
+
+
+def test_a_directive_drops_the_name_adds_a_value_or_waits():
+    assert _map("name", "herd-ai-mock:no-name").calls[0].input["name_column"] is None
+    answer = _map("name", "herd-ai-mock:add-values").calls[0].input
+    assert answer["values"] == {"ip": ai_mock.INVENTED_VALUE}
+    assert _map("name", "herd-ai-mock:slow 1.5", "ip").delay_seconds == 1.5
+
+
+def test_a_mapping_without_columns_is_unscripted():
+    conversation = _anthropic([_user("x")], tools=[_map_tool("ip")], choice="map_columns")
+    with pytest.raises(ai_mock.Unscripted):
+        ai_mock.reply_for(conversation)
+
+
 # --- suggest_identity and the unscripted forced tools -----------------------------
 
 
@@ -1348,15 +1421,20 @@ def test_a_reply_stored_with_its_unanswered_call_is_refused_on_the_next_turn(wir
         ),
         (_tool("suggest_identity"), "<template_name>EX</template_name>"),
         (_draft_tool(), _draft_message("leaf-01")),
+        (
+            _map_tool("ip"),
+            '=== COLUMNS OF THE TABLE (data) ===\n{"number": 1, "header": "x", "sample": []}',
+        ),
     ],
-    ids=["propose_topology", "classify_purpose", "suggest_identity", "draft_devices"],
+    ids=["propose_topology", "classify_purpose", "suggest_identity", "draft_devices", "map"],
 )
 def test_every_forced_tool_request_passes_the_pairing_check(tool, message):
-    """The forced calls of generate, classify, identity, and a device draft send one user
-    message and no history, so the check never refuses them."""
+    """The forced calls of generate, classify, identity, a device draft, and a mapping of
+    columns send one user message and no history, so the check never refuses them."""
     assert sorted(ai_mock.FORCED_TOOL_BUILDERS) == [
         "classify_purpose",
         "draft_devices",
+        "map_columns",
         "propose_topology",
         "suggest_identity",
     ]
