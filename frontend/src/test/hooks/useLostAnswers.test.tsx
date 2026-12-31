@@ -227,6 +227,37 @@ describe("which plan the page says a lost request made (AI-PLAN-25)", { timeout:
     },
   );
 
+  it("a request sent before the page was left and opened again may have made the plan, unless it had ended before the next was sent", async () => {
+    // After the second was sent it is answered with "x", is lost, or is still out; or it was refused before.
+    for (const [its, then] of [["answered", "may be x"], ["lost", "may be x"], ["out", "may be x"], ["refused before", "made x"]] as const) {
+      const service = fakeService();
+      const first = followed();
+      const sent = await first.ask("draft", null);
+      const other = await first.ask("refinement", "p");
+      cleanup();
+      if (its === "refused before") first.end(sent, null);
+      const { ask, lose } = followed(first.client);
+      lose(await ask("draft", null));
+      store(service, "x", null, 1);
+      if (its === "answered") first.end(sent, "x");
+      if (its === "lost") first.lose(sent);
+      first.end(other, null);
+      await pass(5_000);
+      expect(said()).toEqual([then]);
+      cleanup();
+    }
+  });
+
+  it("a plan that the read before an earlier request held, and that is deleted since, is not a new one", async () => {
+    const service = fakeService(plan({ id: "old", from_plan_id: "p", created_at: minute(1) }));
+    const { ask, lose, end } = followed();
+    end(await ask("rest", "p"), null);
+    service.stored.delete("old");
+    lose(await ask("rest", "p"));
+    await pass(5_000);
+    expect(said()).toEqual(["waiting"]);
+  });
+
   it("another person's plan, and one from another plan, is never it", async () => {
     const service = fakeService();
     const { ask, lose } = followed();

@@ -20,7 +20,8 @@ export interface PlanRequest {
   /**
    * How far back the list was read just before it was sent (`listReadBackTo`): a plan made
    * after this instant, of the service's clock, that is not in `known` was made since. Null
-   * when that read failed, so a plan the page does not know may be an older one.
+   * when that read failed, so a plan the page does not know may be an older one, or when a
+   * request sent before the page was left and opened again may still make one from the same plan.
    */
   readBackTo: number | null;
   /** When its answer was lost, by the browser's clock; null while it is out. */
