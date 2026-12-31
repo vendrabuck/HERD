@@ -39,6 +39,7 @@ from app.services.version_service import (
     TopologySaveRefused,
     commit_topology_save,
     read_stored_topology,
+    read_topology_version,
 )
 from app.services.visible_devices import resolve_caller_visibility
 
@@ -427,6 +428,7 @@ async def clone_topology(
 async def validate_topology_internal(
     topology_id: uuid.UUID,
     l3: bool = Query(True),
+    version_id: uuid.UUID | None = None,
     x_internal_token: str = Header(..., alias="X-Internal-Token"),
     db: AsyncSession = Depends(get_db),
 ):
@@ -447,10 +449,17 @@ async def validate_topology_internal(
 
     The answer says which stored state it judged: ``revision`` and ``version_id`` are read
     with the canvas, by one statement (TOPO-VAL-16).
+
+    ``version_id`` names a version to judge in place of what the topology holds now: the
+    one a reservation with no fork yet will have its fork made from (RES-PATCH-8). A version
+    the topology does not have is a 404.
     """
     if not internal_token_matches(x_internal_token, settings.internal_api_token):
         raise HTTPException(status_code=403, detail="Invalid internal token")
-    stored = await read_stored_topology(db, topology_id)
+    if version_id is None:
+        stored = await read_stored_topology(db, topology_id)
+    else:
+        stored = await read_topology_version(db, topology_id, version_id)
     if stored is None:
         raise HTTPException(status_code=404, detail="Topology not found")
     await require_readable_canvas(stored.canvas_data, kind="topology", row_id=topology_id)

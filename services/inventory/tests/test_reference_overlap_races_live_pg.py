@@ -8,7 +8,8 @@ nor the wait on a row lock happens there the way it does here. Through the real
 routes (and the dynamic instance create's service function), with each request's
 session on its own Postgres connection, each race is sequenced at a fixed point: the
 other side's row is committed from another connection just before the delete's
-DELETE statement, or the referenced row is deleted just before the write's commit.
+DELETE statement, or the referenced row is deleted just before the write's commit (a
+device create's insert).
 The pairs, one per foreign key that can refuse:
 
 - template delete and device create (`devices.template_id`): a device committed after
@@ -49,8 +50,9 @@ detail, in a dry run too. So does every other read-back after
 a commit: a config version create or restore, a schedule, or a dry-run confirm whose
 device is deleted (the route's 404), a template, hypervisor, device group, or driver
 deleted after its create committed, and a device deleted before or after an internal
-status write commits; a device deleted before a device or dynamic instance create's "No
-Pool" membership commits answers 404 (a "No Pool" group is made for the test); a job
+status write commits; a device deleted after a device or dynamic instance create commits it
+in "No Pool" answers 404, and before that commit no delete finds it (a "No Pool" group is
+made for the test); a job
 whose device is deleted after the scheduler's claim is not fired.
 
 Env contract identical to the other live suites (HERD_TEST_PG_DSN,
@@ -306,6 +308,22 @@ def _before_the_first_commit(step):
         yield pending
 
 
+@contextmanager
+def _before_the_first_flush(step):
+    """The device create awaits `step()` once, after its reads and checks and just before
+    the statement that inserts its device."""
+    pending = [step]
+    real = AsyncSession.flush
+
+    async def flush(self, *args, **kwargs):
+        if pending:
+            await pending.pop()()
+        await real(self, *args, **kwargs)
+
+    with patch.object(AsyncSession, "flush", flush):
+        yield pending
+
+
 @pytest.fixture
 async def device_template(session_factory, tag, ledger):
     (driver,) = await _add(session_factory, _driver(tag))
@@ -350,7 +368,7 @@ async def test_a_template_deleted_after_the_device_create_read_it_answers_409(
 ):
     step = lambda: _delete_row(session_factory, DeviceTemplate, device_template.id)  # noqa: E731
     name = f"pg-live-ref-dev-{tag}-late"
-    with _before_the_first_commit(step) as pending:
+    with _before_the_first_flush(step) as pending:
         refused = await client.post(
             "/devices",
             json={
@@ -1082,7 +1100,7 @@ async def test_a_job_deleted_between_its_claim_and_the_read_back_is_not_fired(
     )
 
 
-# ---- a device deleted before its "No Pool" membership is written (INV-DEV-4) ----
+# ---- a device deleted while its create is under way (INV-DEV-4, INV-DYN-6) ----
 
 
 @pytest.fixture
@@ -1103,14 +1121,15 @@ async def no_pool(session_factory, ledger):
         await _delete_row(session_factory, DeviceGroup, made.id)
 
 
+@pytest.mark.parametrize("when", ["before the commit", "after the commit"])
 @pytest.mark.parametrize("create", ["device create", "dynamic instance create"])
-async def test_a_device_deleted_before_its_no_pool_membership_answers_404(
-    client, session_factory, tag, device_template, no_pool, create
+async def test_a_device_deleted_before_its_create_commits_or_after_it(
+    client, session_factory, tag, device_template, no_pool, create, when
 ):
-    """The create committed the device, then another connection deleted it before the
-    "No Pool" membership was written: the foreign key refuses the membership, its
-    rollback expires the device the session held, and the read-back finds no row; the
-    answer is the unknown device's 404, never a 500."""
+    """Before the commit another connection cannot see the device: its delete changes
+    nothing, and the create answers the device, stored in "No Pool". After the commit the
+    delete takes the device and its membership, the read-back finds no row, and the answer
+    is the unknown device's 404, never a 500."""
     if create == "device create":
         template = device_template
         url = "/devices"
@@ -1134,14 +1153,26 @@ async def test_a_device_deleted_before_its_no_pool_membership_answers_404(
             "field_data": {},
         }
 
+    deleted: list[int] = []
+
     async def delete_the_new_device():
         async with session_factory() as s:
-            await s.execute(delete(Device).where(Device.template_id == template.id))
+            result = await s.execute(delete(Device).where(Device.template_id == template.id))
+            deleted.append(result.rowcount)
             await s.commit()
 
-    with _before_the_no_pool_lookup(delete_the_new_device) as pending:
+    before = when == "before the commit"
+    at = _before_the_first_commit if before else _after_the_first_commit
+    with at(delete_the_new_device):
         resp = await client.post(url, json=body, headers={"X-Internal-Token": "test-token"})
 
-    assert pending == []
+    assert deleted == [0 if before else 1]
+    members = DeviceGroupDevice.device_group_id == no_pool.id
+    if before:
+        assert resp.status_code == 201
+        assert await _count(session_factory, DeviceGroupDevice, members) == 1
+        await _delete_row(session_factory, Device, uuid.UUID(resp.json()["id"]))
+        return
     assert (resp.status_code, resp.json()) == (404, {"detail": "Device not found"})
+    assert await _count(session_factory, DeviceGroupDevice, members) == 0
     assert await _count(session_factory, Device, Device.template_id == template.id) == 0

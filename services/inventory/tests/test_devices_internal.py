@@ -535,15 +535,15 @@ async def test_internal_create_a_refusal_that_is_not_a_unique_violation_answers_
     from sqlalchemy.ext.asyncio import AsyncSession
 
     tid = await _create_dynamic_template(client, "Refused VM")
-    real_commit = AsyncSession.commit
+    real_flush = AsyncSession.flush
     inserts = 0
 
-    async def refuse_device_inserts(self):
+    async def refuse_device_inserts(self, *args, **kwargs):
         nonlocal inserts
         if any(isinstance(obj, Device) for obj in self.new):
             inserts += 1
             raise IntegrityError("INSERT INTO devices ...", {}, orig)
-        return await real_commit(self)
+        return await real_flush(self, *args, **kwargs)
 
     body = {
         "template_id": tid,
@@ -553,7 +553,7 @@ async def test_internal_create_a_refusal_that_is_not_a_unique_violation_answers_
     }
     if named:
         body["name"] = "refused-vm"
-    with patch.object(AsyncSession, "commit", refuse_device_inserts):
+    with patch.object(AsyncSession, "flush", refuse_device_inserts):
         resp = await client.post("/devices/internal", headers=_TOKEN, json=body)
     assert resp.status_code == 409
     assert resp.json() == {"detail": "Device violates a database constraint"}

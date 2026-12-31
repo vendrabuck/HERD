@@ -951,7 +951,7 @@ class _FakeCabling:
         self.port_holder: uuid.UUID | None = None
         self.on_create = None
 
-    async def create(self, reservation_id, topology_id, created_by=None, parent_version_id=None):
+    async def create(self, reservation_id, topology_id, created_by=None):
         if self.on_create is not None:
             await self.on_create(reservation_id)
         if self.port_holder not in (None, reservation_id):

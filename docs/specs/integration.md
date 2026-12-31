@@ -1040,7 +1040,8 @@ not set up.
   <next>`; in the app and in email the reservation is named by its purpose first
   (INTEG-ROUTE-10). The cause is `a port it needs is in use by another active booking.` for the
   reason `port_claimed`, `its topology uses a device that is not in the reservation.`
-  for `device_not_in_reservation`, and `its topology could not be wired as drawn.` for
+  for `device_not_in_reservation`, `the topology it was booked from was deleted.` for
+  `topology_gone`, and `its topology could not be wired as drawn.` for
   `other` and for any other value, a non-string included. The next sentences are `HERD
   keeps trying in the background. When the ports it needs are free, HERD starts setting
   up its wiring by itself and tells you. You have nothing to do.` (`WIRING_RETRYING_TEXT`;

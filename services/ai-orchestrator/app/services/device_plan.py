@@ -393,14 +393,47 @@ def text_form(value: Any) -> str:
 # White space, a few signs, brackets, and quotation marks: each ends a word wherever it is.
 _BREAK = r"\s;|=<>()\[\]{}\"`\u201c\u201d\u00ab\u00bb"
 _ENDS_A_WORD = re.compile(rf"[{_BREAK},:'\u2018\u2019]")
-# Where a comma, a colon, or an apostrophe ends none: in a number (`1,000`), between two
-# numbers (`10:22`), as one of several colons of a word (`00:11:22`, `fe80::1`), and between
-# two letters.
+# Where a comma, a colon, or an apostrophe ends none. A word whose reading is open counts as
+# one: a list of two numbers gets a mark too many, not half a number shown as the person's.
+_QUOTE = r"'\u2018\u2019"
+_NUMBER_STARTS = rf"(?<![^{_BREAK}:])(?:[^\w{_BREAK},:]|_)*"
+_NOT_AN_ADDRESS = r"(?!\.[0-9]+\.[0-9])"
 _ENDS_NO_WORD = (
-    re.compile(rf"(?<![^{_BREAK}])[0-9]+(?:,[0-9]+)+(?=[.!?]*(?:[{_BREAK}]|\Z))"),
-    re.compile(rf"(?<![^{_BREAK},])[0-9]+:[0-9]+(?=[.!?]*(?:[{_BREAK},]|\Z))"),
+    # Digits and commas, with signs around them or a unit after them (`-1,000`, `0,5mm`,
+    # `1.000,50`).
+    re.compile(
+        rf"{_NUMBER_STARTS}[0-9]+(?:\.[0-9]{{3}}){{0,2}}(?:,[0-9]+)+[^\W\d_]*"
+        rf"(?=[^\w{_BREAK}]*(?:[{_BREAK}]|\Z))"
+    ),
+    # Groups of three, by a comma, a thin space, or one that does not break, whatever joins them
+    # (`1,000.50`, `1,500-byte`, `1,500-9,000`, `1,500,VLAN 20`), but not where an address
+    # follows (`1,192.168.0.1`).
+    re.compile(
+        rf"(?:{_NUMBER_STARTS}|(?<=,[0-9]{{3}}[-/\u2013]))[0-9]{{1,3}}"
+        rf"(?:[,\xa0\u2007\u2009\u202f][0-9]{{3}})+(?![0-9]){_NOT_AN_ADDRESS}"
+    ),
+    # A number after a number, a date, or a word with a slash, whatever joins it (`10:22`,
+    # `10:22pm`, `T10:22`, `2026-12-31T10:22`, `Ethernet1/1:3`).
+    re.compile(
+        rf"(?<![^{_BREAK},{_QUOTE}])"
+        rf"(?:(?:[0-9-]*T)?[0-9]+"
+        rf"|[^{_BREAK},:/{_QUOTE}]*/[^{_BREAK},:{_QUOTE}]*)"
+        rf":[0-9]+(?![0-9]){_NOT_AN_ADDRESS}"
+    ),
+    # Each of several colons of a word (`00:11:22`, `fe80::1`).
     re.compile(rf"(?<![^{_BREAK},])(?:[^{_BREAK},:]*:){{2,}}[^{_BREAK},:]*"),
-    re.compile(r"(?<=[^\W_])['\u2018\u2019](?=[^\W_])"),
+    # A comma or a colon between two digits, the first of another script.
+    re.compile(r"(?<=[^\D0-9])[,:](?=\d)"),
+    # The brackets of a pattern of names (`leaf[01-40]`, `10.0.0.[1-5]`): no device is called
+    # `leaf`.
+    re.compile(r"(?<=[\w./-])[\[{]\w+(?:(?:[-:/]|\.\.|, ?)\w+)+[\]}]"),
+    # The brackets of a version (`9.3(10)`, `15.2(7)E3`).
+    re.compile(
+        r"(?<![0-9])(?<![0-9]\.)[0-9]+(?:\.[0-9]+){1,2}"
+        rf"(?:\([0-9][^{_BREAK}]*\)[^{_BREAK},:{_QUOTE}]*)+"
+    ),
+    # An apostrophe, or a sign typed for one, between two letters or digits.
+    re.compile(rf"(?<=[^\W_])[{_QUOTE}`](?=[^\W_])"),
 )
 # What may follow a value in its word: the end of a sentence, and after an address the
 # length of its prefix.
@@ -433,9 +466,7 @@ def occurs_in(text: str, ends: bytearray, value: str) -> bool:
     while start != -1:
         stop = start + len(value)
         rest = after.match(text, stop).end()
-        if (start == 0 or ends[start - 1] or ends[start]) and (
-            rest == len(text) or ends[rest] or ends[stop - 1]
-        ):
+        if (start == 0 or ends[start - 1]) and (rest == len(text) or ends[rest]):
             return True
         start = text.find(value, start + 1)
     return False

@@ -61,9 +61,9 @@ These parts are ready to use again:
 
 | Fact | Where | Why it matters |
 |---|---|---|
-| An import row whose name exists updates that device in place; a `field_data` cell replaces the whole object | INV-BULK-8, INV-BULK-12 | A row shown as "create" becomes an overwrite when somebody creates that name between the review and the write |
+| An import row whose name exists updates that device in place, unless the import is create-only (slice 0, issue #2591); a `field_data` cell replaces the whole object | INV-BULK-8, INV-BULK-12, INV-BULK-31 | A row shown as "create" becomes an overwrite when somebody creates that name between the review and the write |
 | The dry run answers create, update, or reject for each row, and no values | `RowResult` in `services/inventory/app/schemas/bulk.py` | It cannot show an administrator what an update changes |
-| A device create commits the device and then its `No Pool` membership; the import reports a failure of the second step as a rejected row, although the device is stored | `create_device` in `services/inventory/app/services/inventory_service.py`, INV-BULK-28 | "Rejected" is not always "not created": a row rejected for a failure of the database has to be read again. The report marks such a row only by the wording of its `reason`. |
+| A device and its `No Pool` membership are stored in one transaction (since issue #2599), so a rejected row has stored no device, except when the connection is lost while that commit is under way: the row is rejected and the device may be stored | `_store_new_device` in `services/inventory/app/services/inventory_service.py`, INV-DEV-4, INV-BULK-28 | "Rejected" is still not always "not created": a row rejected for a failure of the database has to be read again. The report marks such a row only by the wording of its `reason`. |
 | Inventory names one missing required field at a time, a password among them | `validate_field_data` in `services/inventory/app/services/inventory_service.py` | A rehearsal before the password is typed would refuse every row for it and hide what else is wrong |
 | A new device needs a topology type, physical or cloud | INV-BULK-9, INV-DEV-6 | A list from an email does not say it |
 | The device and the template import are two requests in two transactions | `services/inventory/app/routers/bulk.py` | Devices cannot be rehearsed on a template that does not exist yet |
@@ -353,8 +353,8 @@ Revisit when the audit log is built: the record of ADM-5 should move there.
 
 | Before | Change | Why |
 |---|---|---|
-| Slice 1 | Inventory's device import gains a create-only mode, in the dry run too, off by default | ADM-2: otherwise a planned create can overwrite a device |
-| Slice 1 | A rule for the new routes: end the database transaction before the model is called, with `end_read_transaction` of `services/common/herd_common/read_transaction.py` | Issue #2557 describes the harm for assistant turns. With a quota set, `suggest_identity` also keeps its transaction open across the call, so it is not a pattern to copy. |
+| Slice 1 | Inventory's device import gains a create-only mode, in the dry run too, off by default (built as slice 0, INV-BULK-31) | ADM-2: otherwise a planned create can overwrite a device |
+| Slice 1 | A rule for the new routes: end the database transaction before the model is called, with `end_read_transaction` of `services/common/herd_common/read_transaction.py` (built with slice 1, AI-PLAN-10) | Issue #2557 describes the harm for assistant turns. With a quota set, `suggest_identity` also keeps its transaction open across the call, so it is not a pattern to copy. |
 | Slice 3 | The template import gains the same mode, and inventory can rehearse templates and devices together | Devices on a new template cannot be rehearsed today |
 | Slice 4 | The loop takes its tools and prompt as inputs, the dispatcher takes a scope, and a conversation may have no reservation | D4 |
 | Slice 4 | Issues #2557, #2558, and #1951 | A chat adds turns to the pool; a person who leaves loses the conversation and with it the way to the plan; a second tool set makes the changed-tools case more common |

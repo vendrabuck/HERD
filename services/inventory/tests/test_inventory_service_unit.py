@@ -603,7 +603,7 @@ async def test_create_device_unique_violation_is_a_taken_name(orig):
             topology_type=TopologyType.PHYSICAL,
             field_data={"model": "M"},
         )
-        with patch.object(db, "commit", side_effect=_refusal(orig)):
+        with patch.object(db, "flush", side_effect=_refusal(orig)):
             with pytest.raises(HTTPException) as exc:
                 await create_device(db, data)
     assert exc.value.status_code == 409
@@ -632,7 +632,7 @@ async def test_create_device_other_integrity_error_is_not_a_name_clash(orig, cap
             topology_type=TopologyType.PHYSICAL,
             field_data={"model": "M"},
         )
-        with patch.object(db, "commit", side_effect=_refusal(orig)):
+        with patch.object(db, "flush", side_effect=_refusal(orig)):
             with pytest.raises(HTTPException) as exc:
                 await create_device(db, data)
     assert exc.value.status_code == 409

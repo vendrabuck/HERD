@@ -673,7 +673,7 @@ whose detail is an object with a non-empty `conflicts` list of well-formed entri
 
 **The record.** Every refusal is stored on the reservation (migration 0025):
 `wiring_refusal` holds a fixed reason (`port_claimed`, `device_not_in_reservation`,
-`other`) and, for a port claim, the conflicting ports as validated
+`topology_gone` since issue #2553, `other`) and, for a port claim, the conflicting ports as validated
 `{device_id, port}` pairs, at most 50, the rest counted, never cabling's message and
 never the id of the booking that holds the port; `wiring_refused_at` is when the value
 last changed. The row is written only while `ACTIVE` and only when the value changes,

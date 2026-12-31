@@ -42,6 +42,8 @@ import copy
 import logging
 import uuid
 
+from fastapi import HTTPException
+from herd_common.fork_parent import FORK_PARENT_VERSION_GONE_ERROR
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -83,8 +85,9 @@ async def _resolve_parent_canvas(
     Decision 3 Case B pins the parent TopologyVersion at activation, not at create.
     Two ways in:
 
-    - The caller supplied an explicit parent_version_id: fork from that immutable
-      snapshot and pin it.
+    - The caller supplied an explicit parent_version_id, the version a booking was judged
+      by: fork from that immutable snapshot and pin it. A version that is not stored is a
+      409, never another one's canvas.
     - The caller supplied only parent_topology_id (the design's "cabling resolves
       'current' itself" branch): resolve the parent's current max TopologyVersion,
       fork from that snapshot, and pin it. This closes the create-to-activation
@@ -96,8 +99,15 @@ async def _resolve_parent_canvas(
     """
     if parent_version_id is not None:
         version = await db.get(TopologyVersion, parent_version_id)
-        if version is not None:
-            return version.canvas_data, version.id
+        if version is None:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": FORK_PARENT_VERSION_GONE_ERROR,
+                    "message": "The topology version this reservation was booked from is gone",
+                },
+            )
+        return version.canvas_data, version.id
 
     if parent_topology_id is not None:
         current = (
@@ -148,6 +158,15 @@ async def _snapshot_connections(
         )
 
 
+async def _fork_of(db: AsyncSession, reservation_id: uuid.UUID) -> ReservationFork | None:
+    """The reservation's fork, or None while it has none."""
+    return (
+        await db.execute(
+            select(ReservationFork).where(ReservationFork.reservation_id == reservation_id)
+        )
+    ).scalar_one_or_none()
+
+
 async def create_fork(
     db: AsyncSession,
     reservation_id: uuid.UUID,
@@ -194,11 +213,7 @@ async def create_fork(
     ``device_set_number`` is that of the set ``member_device_ids`` is; a lower one than
     cabling was told refuses the create (``fork_device_set``), also of a first fork.
     """
-    existing = (
-        await db.execute(
-            select(ReservationFork).where(ReservationFork.reservation_id == reservation_id)
-        )
-    ).scalar_one_or_none()
+    existing = await _fork_of(db, reservation_id)
     if existing is not None:
         return existing
 
@@ -241,6 +256,11 @@ async def create_fork(
         # Before the port locks, in the order a save takes the two, and in each round, since
         # the rollback below gives it up.
         await take_device_set(db, reservation_id, device_set_number)
+        # Another create of this reservation's fork that committed since the read above. The
+        # row just taken makes the two take turns, and its ports are no other booking's.
+        existing = await _fork_of(db, reservation_id)
+        if existing is not None:
+            return existing
         await lock_port_claims(db, specs)
         try:
             await check_claims_after_choice(db, fork_id, specs, path_context)
@@ -309,11 +329,7 @@ async def create_fork(
         # call create_fork. The DB unique constraint on (reservation_id) serializes
         # them; the loser rolls back and fetches the winner's fork.
         await db.rollback()
-        existing = (
-            await db.execute(
-                select(ReservationFork).where(ReservationFork.reservation_id == reservation_id)
-            )
-        ).scalar_one_or_none()
+        existing = await _fork_of(db, reservation_id)
         if existing is None:
             raise
         return existing

@@ -734,6 +734,17 @@ async def test_a_report_with_a_field_of_the_wrong_shape_is_never_read_as_created
         assert outcomes(ended.json()) == [("not_known", LOST_ANSWER_TEXT)] * 2, value
 
 
+@pytest.mark.parametrize("reason", [None, "", " \n"])
+async def test_a_row_refused_without_a_reason_is_never_shown_with_an_empty_one(world, reason):
+    world.inventory.on_search = lambda *_: httpx.ReadTimeout("slow")
+    plan = await world.plan()
+    world.inventory.on_import = _report(
+        lambda body: body["rows"][0].update(action="reject", reason=reason)
+    )
+    done = (await world.confirm(plan)).json()
+    assert outcomes(done) == [("not_known", LOST_ANSWER_TEXT)] * 2
+
+
 async def test_a_name_taken_after_the_review_is_a_refused_row_and_that_device_stays(world):
     plan = await world.plan()
     world.inventory.store("leaf-02", OTHER_ADMIN)

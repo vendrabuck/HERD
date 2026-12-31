@@ -1,5 +1,5 @@
 """A booking that names revision N of a topology beside a save that makes N + 1, over both
-services' real routes and one Postgres (RES-TOPO-7, RES-TOPO-9; issue #2427).
+services' real routes and one Postgres (RES-TOPO-7, RES-TOPO-9; issues #2427 and #2553).
 
 Reservations runs here, on a scratch ledger; cabling is a process of its own on a scratch
 schema (`_cabling_process.py`). Each round has a topology, three devices, and two cables of
@@ -15,7 +15,7 @@ import time
 import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import jwt
@@ -27,11 +27,12 @@ from app.main import app
 from app.models.reservation import Reservation, ReservationStatus
 from app.routers.reservations import bearer_scheme
 from app.services import reservation_service as svc
+from app.tasks import expiration
+from fastapi.security import HTTPAuthorizationCredentials
 from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import select, text
 
 from tests._cabling_process import CABLING_SECRET_KEY, cabling_process
-from tests._harness import override_bearer
 from tests._scratch_ledger import scratch_ledger
 
 _PG = pg_live_target()
@@ -171,15 +172,19 @@ async def bench(monkeypatch, tmp_path):
                 yield session
 
         app.dependency_overrides[get_db] = _get_db
-        app.dependency_overrides[bearer_scheme] = override_bearer
         who = {"sub": OWNER, "username": "u", "role": "admin"}
         app.dependency_overrides[get_current_user_payload] = lambda: who
         claims = {**who, "type": "access", "exp": int(time.time()) + 3600}
         token = jwt.encode(claims, CABLING_SECRET_KEY, algorithm="HS256")
+        # The first read of a fork passes it on to cabling, which verifies it.
+        bearer = HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+        app.dependency_overrides[bearer_scheme] = lambda: bearer
         with (
             patch(f"{SVC}._fetch_devices", new=fetch),
             patch(f"{SVC}.AsyncSessionLocal", new=ledger.sessions),
             patch("app.services.fork_device_set.AsyncSessionLocal", new=ledger.sessions),
+            patch("app.tasks.expiration.AsyncSessionLocal", new=ledger.sessions),
+            patch(f"{SVC}._validate_dynamic_requests", new=AsyncMock()),
         ):
             async with (
                 httpx.AsyncClient(
@@ -251,3 +256,194 @@ async def test_a_save_and_a_booking_at_the_same_moment(bench):
         seen[await made.outcome(answer)] += 1
     print(json.dumps({"rounds": ROUNDS, **seen}))
     assert seen["booked"] and seen["refused"], seen
+
+
+# --- every step that makes a fork takes the revision booked (issue #2553) ---------------------
+
+
+async def _by_the_provision_result(bench, rid):
+    answer = await bench.booker.post(
+        f"/internal/{rid}/provision-result",
+        json={"succeeded": True, "device_ids": []},
+        headers={"X-Internal-Token": settings.internal_api_token},
+    )
+    assert (answer.status_code, answer.json()["applied"]) == (200, True), answer.text
+
+
+async def _by_the_sweep(bench, rid):
+    async with bench.ledger.sessions() as db:
+        others = await db.execute(select(Reservation.id).where(Reservation.id != rid))
+        known = set(others.scalars())
+    await expiration._backstop_missing_forks(known)
+
+
+async def _by_the_first_read(bench, rid, answer: int = 200):
+    read = await bench.booker.get(f"/{rid}/fork")
+    assert read.status_code == answer, read.text
+
+
+STEPS = {
+    "provision result": _by_the_provision_result,
+    "sweep": _by_the_sweep,
+    "first read": _by_the_first_read,
+}
+
+
+async def _book_without_a_fork(made: Round, step: str, **fields) -> uuid.UUID:
+    """A booking of revision 1 whose fork the named step will make: it waits for an instance,
+    or its own tries at the fork made none."""
+    if step == "provision result":
+        fields["dynamic_requests"] = [{"template_id": str(uuid.uuid4())}]
+    with patch(f"{SVC}._make_fork_of_started_booking", new=AsyncMock()):
+        answer = await made.book(**fields)
+    assert answer.status_code == 201, answer.text
+    return uuid.UUID(answer.json()["id"])
+
+
+async def _saved(made: Round):
+    assert (await made.save(1, "ac")).status_code == 200
+
+
+async def _saved_by_an_admin(made: Round):
+    other = {"sub": str(uuid.uuid4()), "username": "admin", "role": "admin", "type": "access"}
+    token = jwt.encode(
+        {**other, "exp": int(time.time()) + 3600}, CABLING_SECRET_KEY, algorithm="HS256"
+    )
+    made.bench.editor.headers["Authorization"] = f"Bearer {token}"
+    await _saved(made)
+
+
+async def _saved_and_renamed(made: Round):
+    await _saved(made)
+    path = f"/topologies/{made.topology_id}"
+    renamed = await made.bench.editor.put(path, json={"name": "Rack 5", "expected_revision": 2})
+    assert renamed.status_code == 200, renamed.text
+
+
+async def _saved_and_the_booked_one_restored(made: Round):
+    """The booked canvas is the newest again, under a version of its own."""
+    await _saved(made)
+    await _restore(made, 1)
+
+
+async def _restore(made: Round, number: int):
+    path = f"/topologies/{made.topology_id}/versions"
+    versions = (await made.bench.editor.get(path)).json()["items"]
+    (version_id,) = [v["id"] for v in versions if v["version_number"] == number]
+    restored = await made.bench.editor.post(f"{path}/{version_id}/restore", json={})
+    assert restored.status_code == 200, restored.text
+
+
+async def _taken_away(made: Round, table: str, column: str):
+    """What a delete leaves whose guard asked reservations before the booking was stored."""
+    async with made.bench.cabling.engine.begin() as conn:
+        await conn.execute(
+            text(f"DELETE FROM {table} WHERE {column} = :t"), {"t": made.topology_id}
+        )
+
+
+async def _deleted(made: Round):
+    await _saved(made)
+    await _taken_away(made, "topologies", "id")
+
+
+async def _its_versions_deleted(made: Round):
+    """No route does this; the topology still holds its newest canvas."""
+    await _saved(made)
+    await _taken_away(made, "topology_versions", "topology_id")
+
+
+SECOND_ACTORS = {
+    "nobody": (AsyncMock(), "ab", "ab"),
+    "a save by the owner": (_saved, "ab", "ac"),
+    "a save by an admin": (_saved_by_an_admin, "ab", "ac"),
+    "a save and a rename": (_saved_and_renamed, "ab", "ac"),
+    "a restore of the booked one": (_saved_and_the_booked_one_restored, "ab", "ab"),
+    "a delete of the topology": (_deleted, None, "empty"),
+    "a delete of its versions": (_its_versions_deleted, None, "ac"),
+}
+
+
+async def _is_drawn(bench, rid, line: str | None):
+    """`line` alone is drawn and wired; "empty" is a fork of nothing; None is no fork at all,
+    and a refusal the owner reads."""
+    async with bench.cabling.engine.connect() as conn:
+        rows = await conn.execute(
+            text("SELECT canvas_data FROM reservation_fork WHERE reservation_id = :r"), {"r": rid}
+        )
+        canvases = list(rows.scalars())
+    shown = (await bench.booker.get(f"/{rid}")).json()
+    assert shown["status"] == ReservationStatus.ACTIVE.value
+    if line is None:
+        assert canvases == []
+        assert shown["wiring_refusal"]["reason"] == "topology_gone"
+        return
+    assert shown["wiring_refusal"] is None
+    if line == "empty":
+        assert canvases == [None]
+        return
+    assert len(canvases) == 1
+    assert (await Round(bench).drawn(rid)) == ([line], [line])
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["named", "not named"])
+@pytest.mark.parametrize("second", SECOND_ACTORS)
+@pytest.mark.parametrize("step", STEPS)
+async def test_a_second_actor_between_the_booking_and_the_step_that_makes_its_fork(
+    bench, step, second, named
+):
+    acts, line_booked, line_newest = SECOND_ACTORS[second]
+    made = await Round(bench).make()
+    rid = await _book_without_a_fork(made, step, **({"topology_revision": 1} if named else {}))
+    await acts(made)
+    # A first read of a reservation whose version is gone is the 503 of a refused create.
+    expected = 503 if named and line_booked is None else 200
+    await STEPS[step](bench, rid, **({"answer": expected} if step == "first read" else {}))
+    await _is_drawn(bench, rid, line_booked if named else line_newest)
+
+
+async def test_an_older_version_restored_after_the_booking_is_not_its_drawing(bench):
+    """The booked revision is the second one; the restore makes the first the newest."""
+    made = await Round(bench).make()
+    await _saved(made)
+    rid = await _book_without_a_fork(made, "provision result", topology_revision=2)
+    await _restore(made, 1)
+    await _by_the_provision_result(bench, rid)
+    await _is_drawn(bench, rid, "ac")
+
+
+async def test_the_steps_race_for_one_reservation_beside_a_save(bench):
+    """The provision result, two sweeps, and two first reads at the same moment, and a save of
+    the topology among them: one fork, of the revision booked, with one version."""
+    dice = random.Random(2553)
+
+    async def after(seconds: float, call):
+        await asyncio.sleep(seconds)
+        return await call
+
+    makers: Counter[str] = Counter()
+    for _ in range(ROUNDS):
+        made = await Round(bench).make()
+        rid = await _book_without_a_fork(made, "provision result", topology_revision=1)
+        reads = [after(dice.uniform(0, 0.05), bench.booker.get(f"/{rid}/fork")) for _ in range(2)]
+        sweeps = [after(dice.uniform(0, 0.05), _by_the_sweep(bench, rid)) for _ in range(2)]
+        result = after(dice.uniform(0, 0.02), _by_the_provision_result(bench, rid))
+        first, second, *_ = await asyncio.gather(
+            *reads, *sweeps, result, after(dice.uniform(0, 0.05), made.save(1, "ac"))
+        )
+        # 404 is a read that came before the reservation was ACTIVE.
+        for read in (first, second):
+            assert read.status_code in (200, 404), read.text
+            makers[f"read {read.status_code}"] += 1
+        await _is_drawn(bench, rid, "ab")
+        async with bench.cabling.engine.connect() as conn:
+            versions = await conn.execute(
+                text(
+                    "SELECT count(*) FROM fork_versions v JOIN reservation_fork f"
+                    " ON f.id = v.fork_id WHERE f.reservation_id = :r"
+                ),
+                {"r": rid},
+            )
+            assert versions.scalar_one() == 1
+    print(json.dumps({"rounds": ROUNDS, **makers}))
+    assert makers["read 200"], makers

@@ -2017,7 +2017,7 @@ async def test_update_reservation_changed_end_time_is_flagged_and_carried():
 @pytest.fixture
 def device_set_read(monkeypatch):
     """The set each create below is sent for: its reservation is not stored."""
-    found = DeviceSet(3, (uuid.uuid4(), uuid.uuid4()), ReservationStatus.ACTIVE)
+    found = DeviceSet(3, (uuid.uuid4(), uuid.uuid4()), ReservationStatus.ACTIVE, None)
     monkeypatch.setattr(
         "app.services.fork_device_set.device_set_to_send", AsyncMock(return_value=found)
     )
@@ -2361,7 +2361,7 @@ async def test_create_reservation_invokes_fork_when_topology_present():
             ),
             patch(
                 "app.services.reservation_service._validate_topology_connectivity",
-                new=AsyncMock(),
+                new=AsyncMock(return_value=None),
             ),
             patch("app.services.reservation_service._update_device_statuses", new=AsyncMock()),
             patch(

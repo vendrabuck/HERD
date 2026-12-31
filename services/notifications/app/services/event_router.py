@@ -123,6 +123,7 @@ def _render_failed(event: dict, purpose: str | None = None) -> tuple[str, str]:
 _WIRING_REFUSAL_CAUSES = {
     "port_claimed": "a port it needs is in use by another active booking.",
     "device_not_in_reservation": "its topology uses a device that is not in the reservation.",
+    "topology_gone": "the topology it was booked from was deleted.",
     "other": "its topology could not be wired as drawn.",
 }
 WIRING_REFUSED_TITLE = "Wiring not set up"
@@ -140,7 +141,7 @@ def _render_wiring_refused(event: dict, purpose: str | None = None) -> tuple[str
     """Tell the owner their ACTIVE reservation's wiring was refused (RES-FORK-23).
 
     Built only from the reservation's purpose and short id, the payload's fixed `reason` (one of
-    the three causes; any other value, a non-string included, reads as `other`), and
+    the four causes; any other value, a non-string included, reads as `other`), and
     `retrying`, which says HERD keeps trying, and what happens once the ports are
     free, only for a port claim whose `retrying` is the JSON boolean true, so no port,
     device, other booking, or upstream text can reach any channel.
