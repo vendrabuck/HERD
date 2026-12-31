@@ -34,15 +34,23 @@ from app.database import Base
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
+from app.schemas.wiring_settle import WiringRowSettleRequest
 from app.services import owes_nothing, vlan_service
 from app.services.nats_consumer import WIRING_UNRESOLVABLE_REASON, _teardown_from_ledgers
 from app.services.wiring_retry_service import run_wiring_retry_tick
+from app.services.wiring_settle import (
+    SettleRefused,
+    is_settled_by_hand,
+    settle_token,
+    settle_wiring_row,
+)
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._ended_stage import CUTS, LONG_AGO, NIL, EndedStage
 from tests._held_allocation_stage import P1
+from tests._settle_stage import REASON
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -116,7 +124,25 @@ def _teardown(stage, reader):
     return _teardown_from_ledgers(stage.a, reader.fresh(), stage.factory())
 
 
+async def _with_a_row_of_a_gone_switch(stage) -> uuid.UUID:
+    va = await _left_behind(stage)
+    gone = f"recorded hop unresolvable: L2 switch {stage.s1} not found"
+    await stage.seed_row(P1, status="FAILED", intended="RELEASED", last_error=gone)
+    return va
+
+
+async def _admin(stage, reader) -> dict:
+    """An admin settles the reservation's one row by hand."""
+    async with stage.sessions() as s:
+        of_a = L2PortAssignment.reservation_id == uuid.UUID(stage.a)
+        row = (await s.scalars(select(L2PortAssignment).where(of_a))).one()
+    body = WiringRowSettleRequest(reason=REASON, settle_token=settle_token("l2", row))
+    args = (uuid.UUID(stage.a), "l2", row.id, uuid.uuid4(), body, stage.factory())
+    return await settle_wiring_row(*args, reader=reader)
+
+
 OTHERS = {
+    "an_admins_settle": (_with_a_row_of_a_gone_switch, _admin),
     "a_second_tick": (_left_behind, _tick),
     "a_second_tick_and_an_owed_row": (_with_an_owed_row, _tick),
     "the_teardown": (_left_behind, _teardown),
@@ -185,6 +211,36 @@ async def test_passes_at_the_same_moment_release_once(stage, other):
 
         await stage._run([], _both)
         await _released_once(stage, va, f"round {n}")
+
+
+async def test_an_admin_and_the_tick_settle_one_row_once(stage):
+    """One of them writes the row, and the other changes nothing of it."""
+    rng, by = random.Random(2527), Counter()
+    for n in range(ROUNDS):
+        stage.a = str(uuid.uuid4())
+        await stage.end()
+        rid = await stage.seed_row(P1, status="FAILED", vlan_assignment_id=NIL, last_error="b")
+
+        async def _ticks(reader):
+            await asyncio.sleep(rng.uniform(0, 0.01))
+            await _tick(stage, reader)
+
+        async def _hand(reader):
+            try:
+                return (await _admin(stage, reader))["outcome"]
+            except SettleRefused as refused:
+                return refused.status_code
+
+        async def _both(reader):
+            answer, _ = await asyncio.gather(_hand(reader), _ticks(reader))
+            row = await stage.read("l2", rid)
+            assert (row.status, row.revision) == ("RELEASED", 1), f"round {n}"
+            assert is_settled_by_hand(row) is (answer == "settled"), f"round {n}: {answer}"
+            by[answer] += 1
+
+        await stage._run([], _both)
+    assert set(by) <= {"settled", 409}
+    print("the admin's answers:", dict(by))
 
 
 async def test_a_retry_that_numbers_a_join_as_its_reservation_ends_leaves_no_number(stage):
