@@ -25,11 +25,13 @@ routes, with the request session on Postgres:
 - a driver deleted, or a device name taken, by another connection between the
   import's lookup and the insert is answered by the create functions' own fixed
   details (INV-TPL-14, INV-DEV-1), which the importer keeps;
-- a create-only import (INV-BULK-31) never changes a device that took the row's name
-  between the judgment of the name and the insert, and of two requests for one name at
-  the same moment (two create-only imports, one beside a plain create, one beside a
-  rename into the name) exactly one gets it, the device holds that one's values, and the
-  import's row is refused with the fixed reason;
+- a create-only import of devices or of templates (INV-BULK-31) never changes a row that
+  took its row's name between the judgment of the name and the insert; of two requests for
+  one name at the same moment (two create-only imports, one beside a plain create, one
+  beside a rename into the name) exactly one gets it, the stored row holds that one's
+  values, and the import's row is refused with the fixed reason; beside an update of the
+  stored row itself, it is refused and the update alone is stored; and the judgment calls
+  taken exactly the names the unique index refuses;
 - a generated dynamic-instance name is stored whole by the real column whatever the
   template name's length (INV-DYN-2);
 - a `field_data` at the depth bound is stored by the real `json` column through the
@@ -828,67 +830,148 @@ async def test_a_device_name_taken_before_its_insert_gets_the_fixed_reason(
 # Create only: a name is taken once ------------------------------------------------
 
 
+class _Named:
+    """What the create-only tests need of one importer: its model, its create function in
+    `bulk_service`, and a row of it whose `mark` shows in one column."""
+
+    def __init__(self, resource: str, lab: dict):
+        self.resource = resource
+        self.devices = resource == "devices"
+        self.model = Device if self.devices else DeviceTemplate
+        self.creator = "create_device" if self.devices else "create_template"
+        self.lab = lab
+
+    def taken(self, name: str) -> str:
+        return f"{'Device' if self.devices else 'Template'} with name '{name}' already exists"
+
+    def item(self, name: str, mark: str) -> dict:
+        """A row of an import file."""
+        if self.devices:
+            refs = {"template_name": self.lab["template"], "topology_type": "CLOUD"}
+            return {"name": name, **refs, "field_data": {"pw": mark}}
+        return {
+            "name": name,
+            "driver_name": self.lab["driver"],
+            "vendor": "V",
+            "model": "M",
+            "description": mark,
+            "sections": _SECTIONS,
+        }
+
+    def body(self, name: str, mark: str) -> dict:
+        """The same row for the create route."""
+        item = self.item(name, mark)
+        if self.devices:
+            return {**item, "template_id": str(self.lab["template_id"]), "template_name": None}
+        return {**item, "driver_id": str(self.lab["driver_id"]), "driver_name": None}
+
+    def marked(self, mark: str) -> dict:
+        """An update that changes the mark alone."""
+        return {"field_data": {"pw": mark}} if self.devices else {"description": mark}
+
+    async def stored(self, session_factory, name: str) -> dict:
+        """Every column of the one row of that name."""
+        async with session_factory() as s:
+            row = await s.execute(select(self.model.__table__).where(self.model.name == name))
+            return dict(row.mappings().one())
+
+    def mark_of(self, row: dict) -> str:
+        return row["field_data"]["pw"] if self.devices else row["description"]
+
+
+@pytest.fixture(params=["devices", "templates"])
+def named(request, lab) -> _Named:
+    return _Named(request.param, lab)
+
+
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
-async def test_a_name_taken_after_a_create_only_judgment_leaves_its_device_as_it_was(
-    client, session_factory, lab, tag, monkeypatch, dry_run
+async def test_a_name_taken_after_a_create_only_judgment_leaves_its_row_as_it_was(
+    client, session_factory, named, tag, monkeypatch, dry_run
 ):
-    """Another connection commits a device of the row's name after the import judged the
-    name free and before it writes the row: it is refused, never updated."""
+    """Another request creates a row of the file's name after the import judged the name
+    free and before it writes the row: the file's row is refused, never an update."""
     judge = bulk_service._create_only_refusal
     raced = f"raced-{tag}"
 
-    async def taken_after(db, name):
-        refusal = await judge(db, name)
+    async def taken_after(db, model, name, taken_detail):
+        refusal = await judge(db, model, name, taken_detail)
         if name == raced and refusal is None:
-            async with session_factory() as other:
-                other.add(
-                    Device(
-                        name=raced,
-                        template_id=lab["template_id"],
-                        topology_type="PHYSICAL",
-                        field_data={"pw": "first"},
-                    )
-                )
-                await other.commit()
+            first = await client.post(f"/{named.resource}", json=named.body(raced, "first"))
+            assert first.status_code == 201, first.text
         return refusal
 
-    async def stored() -> dict:
-        async with session_factory() as s:
-            row = await s.execute(select(Device.__table__).where(Device.name == raced))
-            return dict(row.mappings().one())
-
     monkeypatch.setattr(bulk_service, "_create_only_refusal", taken_after)
-    base = {"template_name": lab["template"], "topology_type": "CLOUD"}
-    items = [
-        {**base, "name": raced, "field_data": {"pw": "second"}},
-        {**base, "name": f"after-{tag}"},
-    ]
-    resp = await _import(client, "devices", items, dry_run=dry_run, create_only=True)
+    items = [named.item(raced, "second"), named.item(f"after-{tag}", "x")]
+    resp = await _import(client, named.resource, items, dry_run=dry_run, create_only=True)
     assert _outcomes(resp) == [
-        (raced, "reject", f"Device with name '{raced}' already exists"),
+        (raced, "reject", named.taken(raced)),
         (f"after-{tag}", "create", None),
     ]
-    first = await stored()
-    assert (first["field_data"], first["topology_type"].value) == ({"pw": "first"}, "PHYSICAL")
+    first = await named.stored(session_factory, raced)
+    assert named.mark_of(first) == "first"
     assert first["modified_by"] is None and first["updated_at"] == first["created_at"]
     # The name is stored now: the same file again is refused by the judgment itself.
-    again = await _import(client, "devices", items[:1], dry_run=dry_run, create_only=True)
+    again = await _import(client, named.resource, items[:1], dry_run=dry_run, create_only=True)
     assert _outcomes(again) == _outcomes(resp)[:1]
-    assert await stored() == first
+    assert await named.stored(session_factory, raced) == first
 
 
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
 async def test_a_create_only_import_refuses_a_nul_before_it_asks_the_database(
-    client, lab, tag, dry_run
+    client, named, tag, dry_run
 ):
     """Postgres refuses to look such a name up, so it is judged first (INV-BULK-28)."""
-    base = {"template_name": lab["template"], "topology_type": "CLOUD"}
-    items = [{**base, "name": f"{lab['device']}\0"}, {**base, "name": f"after-{tag}"}]
-    resp = await _import(client, "devices", items, dry_run=dry_run, create_only=True)
+    stored = named.lab["device" if named.devices else "template"]
+    items = [named.item(f"{stored}\0", "x"), named.item(f"after-{tag}", "x")]
+    resp = await _import(client, named.resource, items, dry_run=dry_run, create_only=True)
     assert _outcomes(resp) == [
-        (f"{lab['device']}\0", "reject", f"name: {NUL_TEXT_MESSAGE}"),
+        (f"{stored}\0", "reject", f"name: {NUL_TEXT_MESSAGE}"),
         (f"after-{tag}", "create", None),
     ]
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "commit"])
+async def test_a_create_only_judgment_takes_the_names_the_unique_index_refuses(
+    client, session_factory, named, tag, monkeypatch, dry_run
+):
+    """Names a looser or a stricter comparison would take for the stored one, and a name
+    twice in the file: with the judgments of a name taken out, the insert alone gives the
+    same report."""
+    long = f"{tag}-".ljust(255, "L")
+    stored = [f"T{tag}", f"{tag}caf\u00e9", long]
+    for name in stored:
+        made = await client.post(f"/{named.resource}", json=named.body(name, "stored"))
+        assert made.status_code == 201, made.text
+    before = [await named.stored(session_factory, name) for name in stored]
+    others = [
+        f"t{tag}",
+        f" T{tag}",
+        f"T{tag}\u00a0",
+        f"\u200bT{tag}",
+        f"{tag}cafe\u0301",
+        long[:-1],
+        f"T{tag}\n",
+    ]
+    names = [*stored, *others, others[0]]
+
+    async def no_refusal(*_args):
+        return None
+
+    monkeypatch.setattr(bulk_service, "_name_refusal", no_refusal)
+    items = [named.item(name, "file") for name in names]
+    judged = await _import(client, named.resource, items, dry_run=True, create_only=True)
+    monkeypatch.setattr(bulk_service, "_create_only_refusal", no_refusal)
+    inserted = await _import(client, named.resource, items, dry_run=dry_run, create_only=True)
+    assert (
+        _outcomes(judged)
+        == _outcomes(inserted)
+        == [
+            *((name, "reject", named.taken(name)) for name in stored),
+            *((name, "create", None) for name in others),
+            (others[0], "reject", named.taken(others[0])),
+        ]
+    )
+    assert [await named.stored(session_factory, name) for name in stored] == before
 
 
 # Rounds of each race below, few enough for the gate.
@@ -927,12 +1010,13 @@ class _Race:
 
 @pytest.mark.parametrize("rival", ["create-only import", "create", "rename"])
 async def test_of_two_requests_for_one_name_exactly_one_gets_it(
-    client, session_factory, lab, tag, monkeypatch, rival
+    client, session_factory, named, tag, monkeypatch, rival
 ):
-    judge, create = bulk_service._create_only_refusal, bulk_service.create_device
+    judge, create = bulk_service._create_only_refusal, getattr(bulk_service, named.creator)
+    path = f"/{named.resource}"
 
-    async def judged(db, name):
-        refusal = await judge(db, name)
+    async def judged(*args):
+        refusal = await judge(*args)
         if race.reach("at the judgment"):
             await asyncio.wait_for(race.answered.wait(), 20)
         return refusal
@@ -945,57 +1029,71 @@ async def test_of_two_requests_for_one_name_exactly_one_gets_it(
         return await create(db, data, **kwargs)
 
     monkeypatch.setattr(bulk_service, "_create_only_refusal", judged)
-    monkeypatch.setattr(bulk_service, "create_device", created)
-
-    by_rival = {
-        "template_id": str(lab["template_id"]),
-        "topology_type": "CLOUD",
-        "field_data": {"pw": "rival"},
-    }
+    monkeypatch.setattr(bulk_service, named.creator, created)
 
     async def send_rival() -> tuple[bool, str | None]:
         """Whether the rival got the name, and its refusal when it did not."""
         if rival == "create-only import":
-            item = {**base, "name": name, "field_data": {"pw": "rival"}}
-            resp = await _import(client, "devices", [item], dry_run=False, create_only=True)
+            item = named.item(name, "rival")
+            resp = await _import(client, named.resource, [item], dry_run=False, create_only=True)
             [(_, action, reason)] = _outcomes(resp)
             assert action in ("create", "reject")
             return action == "create", reason
         if rival == "create":
-            resp = await client.post("/devices", json={**by_rival, "name": name})
+            resp = await client.post(path, json=named.body(name, "rival"))
         else:
-            resp = await client.put(f"/devices/{renamed}", json={"name": name})
+            resp = await client.put(f"{path}/{renamed}", json={"name": name})
         assert resp.status_code in (200, 201, 409), resp.text
         won = resp.status_code != 409
         return won, None if won else resp.json()["detail"]
 
-    base = {"template_name": lab["template"], "topology_type": "PHYSICAL"}
     for n in range(RACE_ROUNDS):
         name = f"race-{n}-{tag}"
-        taken = f"Device with name '{name}' already exists"
         if rival == "rename":
-            resp = await client.post("/devices", json={**by_rival, "name": f"{name}-old"})
+            resp = await client.post(path, json=named.body(f"{name}-old", "rival"))
             assert resp.status_code == 201, resp.text
             renamed = resp.json()["id"]
-        item = {**base, "name": name, "field_data": {"pw": "import"}}
+        item = named.item(name, "import")
         race = _Race(RACE_STARTS[n % len(RACE_STARTS)])
 
         report, (rival_won, rival_reason) = await asyncio.gather(
-            _import(client, "devices", [item], dry_run=False, create_only=True),
+            _import(client, named.resource, [item], dry_run=False, create_only=True),
             race.rival(send_rival),
         )
 
         if race.start == "at the judgment":
             assert rival_won
         if rival_won:
-            assert _outcomes(report) == [(name, "reject", taken)]
+            assert _outcomes(report) == [(name, "reject", named.taken(name))]
         else:
             assert _outcomes(report) == [(name, "create", None)]
-            assert rival_reason == taken
+            assert rival_reason == named.taken(name)
         assert report.json()["updated"] == 0
-        async with session_factory() as s:
-            [device] = (await s.execute(select(Device).where(Device.name == name))).scalars()
-            assert device.field_data == {"pw": "rival" if rival_won else "import"}
+        row = await named.stored(session_factory, name)
+        assert named.mark_of(row) == ("rival" if rival_won else "import")
+
+
+async def test_beside_an_update_of_the_stored_row_only_the_update_is_stored(
+    client, session_factory, named, tag
+):
+    """A create-only import and the update route, for one stored row at one moment."""
+    made = await client.post(f"/{named.resource}", json=named.body(f"held-{tag}", "at first"))
+    assert made.status_code == 201, made.text
+    name, path = made.json()["name"], f"/{named.resource}/{made.json()['id']}"
+    before = await named.stored(session_factory, name)
+    column = "field_data" if named.devices else "description"
+    for n in range(RACE_ROUNDS):
+        requests = [
+            _import(client, named.resource, [named.item(name, "file")], False, create_only=True),
+            client.put(path, json=named.marked(f"update {n}")),
+        ]
+        report, updated = await asyncio.gather(*requests)
+        assert updated.status_code == 200, updated.text
+        assert _outcomes(report) == [(name, "reject", named.taken(name))]
+        after = await named.stored(session_factory, name)
+        assert named.mark_of(after) == f"update {n}"
+        moved = {c for c in after if after[c] != before[c]}
+        assert moved <= {column, "updated_at", "modified_by", "modified_by_name"}
 
 
 # A generated device name always fits its column -----------------------------------

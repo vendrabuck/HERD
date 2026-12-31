@@ -34,7 +34,7 @@ import io
 import json
 import logging
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from fastapi import HTTPException
@@ -63,7 +63,11 @@ from app.services.inventory_service import (
     device_name_taken_detail,
     update_device,
 )
-from app.services.template_service import create_template, update_template
+from app.services.template_service import (
+    create_template,
+    template_name_taken_detail,
+    update_template,
+)
 
 # Column order for device CSV export/import. field_data is JSON-encoded into a
 # single cell so the CSV round-trips a nested object.
@@ -329,6 +333,10 @@ def _row_shape_reason(raw_row: Any) -> str | None:
     return None
 
 
+def _rejected(index: int, identity: str | None, reason: str) -> RowResult:
+    return RowResult(row=index, action="reject", identity=identity, reason=reason)
+
+
 async def _name_refusal(
     db: AsyncSession,
     model: type[Device] | type[DeviceTemplate],
@@ -355,12 +363,42 @@ async def _name_refusal(
     return None
 
 
-async def _create_only_refusal(db: AsyncSession, name: str) -> str | None:
-    """Why a create-only import may not create a device under `name`, or None when no
-    stored device has it. A device that takes the name after this read is the insert's
-    to refuse, with the same sentence."""
-    taken = await db.scalar(select(Device.id).where(Device.name == name))
-    return None if taken is None else device_name_taken_detail(name)
+async def _create_only_refusal(
+    db: AsyncSession,
+    model: type[Device] | type[DeviceTemplate],
+    name: str,
+    taken_detail: Callable[[str], str],
+) -> str | None:
+    """Why a create-only import may not create a `model` row under `name`, or None when
+    no stored one has it: `taken_detail` is the sentence of the create route. A row that
+    takes the name after this read is the insert's to refuse, with the same sentence."""
+    taken = await db.scalar(select(model.id).where(model.name == name))
+    return None if taken is None else taken_detail(name)
+
+
+async def _refused_for_its_name(
+    db: AsyncSession,
+    index: int,
+    name: str,
+    model: type[Device] | type[DeviceTemplate],
+    kind: str,
+    taken_detail: Callable[[str], str],
+    create_only: bool,
+) -> RowResult | None:
+    """The row rejected for its own `name`, or None when it may be written under it. The
+    one place where the create-only mode judges a row, for devices and templates alike.
+    It runs before the rest of the row is read, so in the mode a taken name gets one
+    reason whatever else the row gets wrong."""
+    _RowName(name=name)
+    differs = CREATE_ONLY_NAME_DIFFERS_REASON if create_only else NAME_DIFFERS_BY_OUTER_SPACE_REASON
+    refusal = await _name_refusal(db, model, kind, name, differs)
+    if refusal is not None:
+        return _rejected(index, name if name.strip() else None, refusal)
+    if create_only:
+        taken = await _create_only_refusal(db, model, name, taken_detail)
+        if taken is not None:
+            return _rejected(index, name, taken)
+    return None
 
 
 def _empty_report(dry_run: bool) -> BulkImportReport:
@@ -725,10 +763,6 @@ async def import_devices(
     return report
 
 
-def _rejected(index: int, identity: str | None, reason: str) -> RowResult:
-    return RowResult(row=index, action="reject", identity=identity, reason=reason)
-
-
 def _device_create(
     raw_row: dict[str, Any], name: str, template_id: uuid.UUID, field_data: Any, poll: int | None
 ) -> DeviceCreate:
@@ -783,17 +817,11 @@ async def _import_device_row(
 ) -> RowResult:
     """One device row's outcome. A row that fails in the schema, in the create or update
     function, or in the database raises, and the row loop rolls it back and names it."""
-    _RowName(name=name)
-    differs = CREATE_ONLY_NAME_DIFFERS_REASON if create_only else NAME_DIFFERS_BY_OUTER_SPACE_REASON
-    refusal = await _name_refusal(db, Device, "device", name, differs)
-    if refusal is not None:
-        return _rejected(index, name if name.strip() else None, refusal)
-    if create_only:
-        # Judged before the rest of the row, so a taken name gets one reason whatever
-        # else the row gets wrong.
-        taken = await _create_only_refusal(db, name)
-        if taken is not None:
-            return _rejected(index, name, taken)
+    refused = await _refused_for_its_name(
+        db, index, name, Device, "device", device_name_taken_detail, create_only
+    )
+    if refused is not None:
+        return refused
 
     template_name = _reference_cell(raw_row, "template_name", template_ids_by_name)
     if not template_name:
@@ -897,13 +925,16 @@ async def import_templates(
     fmt: str,
     dry_run: bool,
     actor_id: uuid.UUID | None,
+    create_only: bool = False,
 ) -> BulkImportReport:
+    """Import a template file. With `create_only` a row whose name a stored template has is
+    rejected and changes nothing, where it would otherwise update that template."""
     rows = await run_bulk_work(_read_template_import, raw, fmt)
     if dry_run:
         async with rehearsal_session(db) as rehearsal:
-            report = await _import_template_rows(rehearsal, rows, actor_id)
+            report = await _import_template_rows(rehearsal, rows, actor_id, create_only)
     else:
-        report = await _import_template_rows(db, rows, actor_id)
+        report = await _import_template_rows(db, rows, actor_id, create_only)
     report.dry_run = dry_run
     return report
 
@@ -953,6 +984,11 @@ def _template_update(
     return TemplateUpdate(**update_kwargs)
 
 
+async def _template_named(db: AsyncSession, name: str) -> DeviceTemplate | None:
+    stmt = select(DeviceTemplate).where(DeviceTemplate.name == name)
+    return (await db.execute(stmt)).scalar_one_or_none()
+
+
 async def _import_template_row(
     db: AsyncSession,
     index: int,
@@ -961,13 +997,15 @@ async def _import_template_row(
     driver_ids_by_name: Mapping[str, uuid.UUID],
     hypervisor_ids_by_name: Mapping[str, uuid.UUID],
     actor_id: uuid.UUID | None,
+    create_only: bool,
 ) -> RowResult:
     """One template row's outcome. A row that fails in the schema, in the create or update
     function, or in the database raises, and the row loop rolls it back and names it."""
-    _RowName(name=name)
-    refusal = await _name_refusal(db, DeviceTemplate, "template", name)
-    if refusal is not None:
-        return _rejected(index, name if name.strip() else None, refusal)
+    refused = await _refused_for_its_name(
+        db, index, name, DeviceTemplate, "template", template_name_taken_detail, create_only
+    )
+    if refused is not None:
+        return refused
 
     driver_name = _reference_cell(raw_row, "driver_name", driver_ids_by_name)
     driver_id = driver_ids_by_name.get(driver_name) if driver_name else None
@@ -983,9 +1021,8 @@ async def _import_template_row(
     template_type = _given_cell(raw_row, "template_type")
     exclusive = _coerce_bool(raw_row.get("exclusive"), True)
 
-    existing = (
-        await db.execute(select(DeviceTemplate).where(DeviceTemplate.name == name))
-    ).scalar_one_or_none()
+    # A create-only row never looks for a template to update, as a device row does not.
+    existing = None if create_only else await _template_named(db, name)
 
     if existing is None:
         create = TemplateCreate(
@@ -1020,6 +1057,7 @@ async def _import_template_rows(
     db: AsyncSession,
     rows: list[dict[str, Any]],
     actor_id: uuid.UUID | None,
+    create_only: bool,
 ) -> BulkImportReport:
     """Run every template row through the real create/update path on `db`
     (the request session, or a rehearsal session for a dry run)."""
@@ -1043,7 +1081,14 @@ async def _import_template_rows(
         name = raw_row.get("name") or ""
         try:
             result = await _import_template_row(
-                db, index, raw_row, name, driver_ids_by_name, hypervisor_ids_by_name, actor_id
+                db,
+                index,
+                raw_row,
+                name,
+                driver_ids_by_name,
+                hypervisor_ids_by_name,
+                actor_id,
+                create_only,
             )
         except HTTPException as exc:
             await db.rollback()

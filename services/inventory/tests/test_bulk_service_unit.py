@@ -35,6 +35,7 @@ from app.services.bulk_service import (
     _name_refusal,
     _parse_csv,
     _parse_json,
+    _refused_for_its_name,
     _row_shape_reason,
     _RowReasonError,
     import_devices,
@@ -42,6 +43,8 @@ from app.services.bulk_service import (
     parse_import,
     records_to_csv,
 )
+from app.services.inventory_service import device_name_taken_detail
+from app.services.template_service import template_name_taken_detail
 from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import update
@@ -341,17 +344,28 @@ async def test_import_devices_missing_template_name_rejected(db_setup):
     assert "template_name" in row.reason
 
 
-# --- the create-only mode (issue #2591) -------------------------------------
+# --- the create-only mode (issues #2591 and #2609) ---------------------------
 
-_DIFFERS = (
-    "no device is named 'X ', but one is named 'X', and the names differ only by a space "
-    "at the start or end; "
-)
+_KINDS = {
+    "device": (Device, "Device", device_name_taken_detail),
+    "template": (DeviceTemplate, "Template", template_name_taken_detail),
+}
 # As long as a name may be, with the character the sentence quotes it in.
 _LONG_NAME = "it's " + "L" * 250
 
 
-async def _seed_devices(db, *names: str) -> None:
+def _differs(kind: str) -> str:
+    return (
+        f"no {kind} is named 'X ', but one is named 'X', and the names differ only by a "
+        "space at the start or end; "
+    )
+
+
+async def _seed_named(db, kind: str, *names: str) -> None:
+    if kind == "template":
+        for name in names:
+            await _seed_template(db, name)
+        return
     template = await _seed_template(db, "Tpl")
     db.add_all(Device(name=n, template_id=template.id, topology_type="PHYSICAL") for n in names)
     await db.commit()
@@ -363,33 +377,76 @@ async def _seed_devices(db, *names: str) -> None:
         ("X", True),
         ("  ", True),
         (_LONG_NAME, True),
-        ("instance", True),
+        ("other", True),
         ("x", False),
         ("X ", False),
         ("N", False),
     ],
 )
-async def test_create_only_refuses_exactly_a_stored_name(db_setup, name, taken):
-    """Whatever the stored device is: one that a reservation's dynamic request created too."""
+@pytest.mark.parametrize("kind", _KINDS)
+async def test_create_only_refuses_exactly_a_stored_name(db_setup, kind, name, taken):
+    """Whatever the stored row is: a device that a reservation's dynamic request created,
+    and a template of another type, too."""
+    model, noun, taken_detail = _KINDS[kind]
+    other = {
+        "device": {"topology_type": "CLOUD", "status": "RESERVED", "request_id": uuid.uuid4()},
+        "template": {"template_type": "dynamic", "exclusive": False},
+    }
     async with TestSessionLocal() as db:
-        await _seed_devices(db, "X", "  ", _LONG_NAME, "instance")
-        await db.execute(
-            update(Device)
-            .where(Device.name == "instance")
-            .values(topology_type="CLOUD", status="RESERVED", request_id=uuid.uuid4())
-        )
+        await _seed_named(db, kind, "X", "  ", _LONG_NAME, "other")
+        await db.execute(update(model).where(model.name == "other").values(**other[kind]))
         await db.commit()
-        reason = await _create_only_refusal(db, name)
-    assert reason == (f"Device with name '{name}' already exists" if taken else None)
+        reason = await _create_only_refusal(db, model, name, taken_detail)
+    assert reason == (f"{noun} with name '{name}' already exists" if taken else None)
 
 
-async def test_the_sentence_for_an_outer_space_is_the_callers(db_setup):
+@pytest.mark.parametrize("stored_as, judged_as", [("device", "template"), ("template", "device")])
+async def test_a_name_of_the_other_kind_is_not_taken(db_setup, stored_as, judged_as):
+    model, _, taken_detail = _KINDS[judged_as]
     async with TestSessionLocal() as db:
-        await _seed_devices(db, "X")
-        today = await _name_refusal(db, Device, "device", "X ")
-        mode = await _name_refusal(db, Device, "device", "X ", CREATE_ONLY_NAME_DIFFERS_REASON)
-    assert today == (_DIFFERS + "correct the name to update 'X', or give a new device another name")
-    assert mode == _DIFFERS + "give a new device another name"
+        await _seed_named(db, stored_as, "X")
+        assert await _create_only_refusal(db, model, "X", taken_detail) is None
+
+
+@pytest.mark.parametrize("kind", _KINDS)
+async def test_the_sentence_for_an_outer_space_is_the_callers(db_setup, kind):
+    model = _KINDS[kind][0]
+    async with TestSessionLocal() as db:
+        await _seed_named(db, kind, "X")
+        today = await _name_refusal(db, model, kind, "X ")
+        mode = await _name_refusal(db, model, kind, "X ", CREATE_ONLY_NAME_DIFFERS_REASON)
+    advice = f"correct the name to update 'X', or give a new {kind} another name"
+    assert today == _differs(kind) + advice
+    assert mode == _differs(kind) + f"give a new {kind} another name"
+
+
+@pytest.mark.parametrize("create_only", [False, True], ids=["no-mode", "create-only"])
+@pytest.mark.parametrize("kind", _KINDS)
+async def test_a_row_is_judged_by_its_name_before_the_rest_of_it(db_setup, kind, create_only):
+    """The one judgment both imports make: the row, the name it answers with, the reason."""
+    model, noun, taken_detail = _KINDS[kind]
+    advice = "" if create_only else "correct the name to update 'X', or "
+    spaced = _differs(kind) + advice + f"give a new {kind} another name"
+    missing = "missing required field: name"
+    expected = {
+        "N": None,
+        "X": ("X", f"{noun} with name 'X' already exists") if create_only else None,
+        "  ": ("  ", f"{noun} with name '  ' already exists") if create_only else None,
+        "X ": ("X ", spaced),
+        "   ": (None, missing),
+        "": (None, missing),
+    }
+    async with TestSessionLocal() as db:
+        await _seed_named(db, kind, "X", "  ")
+        for row, (name, refusal) in enumerate(expected.items()):
+            refused = await _refused_for_its_name(
+                db, row, name, model, kind, taken_detail, create_only
+            )
+            if refusal is None:
+                assert refused is None
+            else:
+                assert (refused.row, refused.action) == (row, "reject")
+                assert (refused.identity, refused.reason) == refusal
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
@@ -398,15 +455,31 @@ async def test_the_sentence_for_an_outer_space_is_the_callers(db_setup):
     [({}, "update", "update"), ({"create_only": True}, "reject", "reject")],
     ids=["no-mode", "create-only"],
 )
+@pytest.mark.parametrize("kind", _KINDS)
 async def test_create_only_is_asked_for_and_never_the_default(
-    db_setup, mode, stored_row, repeated_row, dry_run
+    db_setup, kind, mode, stored_row, repeated_row, dry_run
 ):
-    rows = [{"name": n, "template_name": "Tpl", "topology_type": "CLOUD"} for n in ("X", "N", "N")]
+    actor = uuid.uuid4()
+    row, importer, who = {
+        "device": (
+            {"template_name": "Tpl", "topology_type": "CLOUD"},
+            import_devices,
+            (actor, "admin"),
+        ),
+        "template": (
+            {"template_type": "port", "sections": [{"name": "S", "fields": []}]},
+            import_templates,
+            (actor,),
+        ),
+    }[kind]
+    body = _json_bytes([{"name": name, **row} for name in ("X", "N", "N")])
     async with TestSessionLocal() as db:
-        await _seed_devices(db, "X")
-        report = await import_devices(
-            db, _json_bytes(rows), "json", dry_run, uuid.uuid4(), "admin", **mode
-        )
+        await _seed_named(db, kind, "X")
+        # Only the template a row names may be of the rows' own type: `Tpl` holds devices.
+        to_port = update(DeviceTemplate).where(DeviceTemplate.name == "X")
+        await db.execute(to_port.values(template_type="port"))
+        await db.commit()
+        report = await importer(db, body, "json", dry_run, *who, **mode)
     assert [r.action for r in report.rows] == [stored_row, "create", repeated_row]
     assert (report.created, report.updated, report.dry_run) == (1, 0 if mode else 2, dry_run)
 
