@@ -20,7 +20,7 @@ from app.models.conversation import AssistantConversation, AssistantMessage, Mes
 from app.schemas.purpose import DynamicRequestItem
 from app.services import purpose_signals as sig_module
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 TestSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
@@ -215,7 +215,7 @@ async def test_internal_signals_include_all_structured_signals(monkeypatch):
     _patch_httpx(monkeypatch, handler)
 
     block, used = await sig_module.gather_internal_signals(
-        db=None,  # not touched: transcripts disabled below
+        db=AsyncSession(),  # not read: transcripts disabled below
         reservation_id=RESERVATION_ID,
         purpose="support case replication",
         device_ids=[DEVICE_A],
@@ -273,7 +273,7 @@ async def test_internal_config_apply_jobs_never_include_config_contents(monkeypa
     _patch_httpx(monkeypatch, handler)
 
     block, used = await sig_module.gather_internal_signals(
-        db=None,
+        db=AsyncSession(),
         reservation_id=RESERVATION_ID,
         purpose=None,
         device_ids=[DEVICE_A],
@@ -298,7 +298,7 @@ async def test_internal_signal_fetch_failure_is_tolerated(monkeypatch):
     _patch_httpx(monkeypatch, handler)
 
     block, used = await sig_module.gather_internal_signals(
-        db=None,
+        db=AsyncSession(),
         reservation_id=RESERVATION_ID,
         purpose="demo",
         device_ids=[DEVICE_A],
@@ -353,7 +353,7 @@ async def test_an_apply_job_count_that_is_not_a_count_leaves_only_that_signal_ou
     _patch_httpx(monkeypatch, handler)
 
     block, used = await sig_module.gather_internal_signals(
-        db=None,
+        db=AsyncSession(),
         reservation_id=RESERVATION_ID,
         purpose=None,
         device_ids=[DEVICE_A],
@@ -391,7 +391,7 @@ async def test_an_apply_job_count_at_or_above_zero_is_used(monkeypatch, count, l
     _patch_httpx(monkeypatch, handler)
 
     block, used = await sig_module.gather_internal_signals(
-        db=None,
+        db=AsyncSession(),
         reservation_id=RESERVATION_ID,
         purpose=None,
         device_ids=[DEVICE_A],
@@ -425,7 +425,7 @@ async def test_an_apply_job_summary_without_names_is_used_unnamed(monkeypatch, n
     _patch_httpx(monkeypatch, handler)
 
     block, used = await sig_module.gather_internal_signals(
-        db=None,
+        db=AsyncSession(),
         reservation_id=RESERVATION_ID,
         purpose=None,
         device_ids=[DEVICE_A],
@@ -649,7 +649,7 @@ async def test_internal_device_fanout_is_bounded_and_order_preserving(monkeypatc
     _patch_httpx(monkeypatch, handler)
 
     block, used = await sig_module.gather_internal_signals(
-        db=None,
+        db=AsyncSession(),
         reservation_id=RESERVATION_ID,
         purpose=None,
         device_ids=device_ids,
@@ -825,7 +825,7 @@ async def _internal_block(monkeypatch, handler, dynamic_requests=None) -> str:
     monkeypatch.setattr(config_module.settings, "internal_api_token", "internal-secret")
     _patch_httpx(monkeypatch, handler)
     block, _used = await sig_module.gather_internal_signals(
-        db=None,
+        db=AsyncSession(),
         reservation_id=RESERVATION_ID,
         purpose=None,
         device_ids=[DEVICE_A, DEVICE_B],

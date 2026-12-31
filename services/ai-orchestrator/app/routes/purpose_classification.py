@@ -35,6 +35,7 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from herd_common.auth import make_auth_dependencies
 from herd_common.internal_auth import internal_token_matches
+from herd_common.read_transaction import end_read_transaction
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -120,6 +121,7 @@ async def _run_classification(
     signals_used: list[str],
     classification_pass: str,
 ) -> PurposeClassification:
+    await end_read_transaction(db)
     try:
         result, usage = await classify_purpose(
             ai, categories=categories, signals_block=signals_block
@@ -165,6 +167,7 @@ async def classify_purpose_preview(
 ) -> PurposeClassification:
     user_id = uuid.UUID(user["sub"])
     await _gate_before_gather(db, user_id)
+    await end_read_transaction(db)
 
     signals_block, signals_used = await purpose_signals.gather_preview_signals(
         token=token,

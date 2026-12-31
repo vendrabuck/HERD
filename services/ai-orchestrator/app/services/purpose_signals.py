@@ -38,6 +38,7 @@ from datetime import datetime
 from typing import Any, TypeVar
 
 import httpx
+from herd_common.read_transaction import end_read_transaction
 from herd_common.upstream_body import (
     WRONG_FIELD,
     UpstreamBodyUnusable,
@@ -624,6 +625,7 @@ async def gather_internal_signals(
     if purpose:
         builder.add(SIGNAL_PURPOSE_TEXT, f"<purpose_text>{purpose}</purpose_text>")
 
+    await end_read_transaction(db)
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
         devices = await _read_devices_internal(client, device_ids)
         builder.add(SIGNAL_TOPOLOGY, _topology_block_internal(devices))
@@ -648,6 +650,8 @@ async def gather_internal_signals(
         except Exception as exc:  # pragma: no cover - defensive, DB errors are rare
             logger.warning("purpose_signal_transcripts_fetch_failed: %s", exc)
             transcripts_block = None
+            # A lost connection leaves a transaction that cannot be committed.
+            await db.rollback()
         builder.add(SIGNAL_TRANSCRIPTS, transcripts_block)
 
     return builder.render(), builder.used
