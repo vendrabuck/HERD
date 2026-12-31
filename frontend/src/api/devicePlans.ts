@@ -65,7 +65,7 @@ export function useDevicePlans(skip: number) {
 
 /**
  * The newest plans, read again by itself until every plan of a lost request is there to find.
- * `waitingSince` is when the oldest one still looked for was lost; null reads nothing.
+ * `waitingSince` is when the last one still looked for was lost; null reads nothing.
  */
 export function useNewestPlans(waitingSince: number | null) {
   return useQuery({

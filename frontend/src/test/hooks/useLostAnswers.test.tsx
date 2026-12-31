@@ -269,6 +269,19 @@ describe("which plan the page says a lost request made (AI-PLAN-25)", { timeout:
     expect(said()).toEqual(["waiting"]);
   });
 
+  it("a request lost now is looked for every few seconds, however long another has been", async () => {
+    const service = fakeService();
+    const { ask, lose } = followed();
+    lose(await ask("draft", null));
+    vi.setSystemTime(Date.now() + 16 * 60_000);
+    await pass(5_000);
+    lose(await ask("refinement", "p"));
+    await pass(30_000);
+    const reads = service.bodiesOf("list").length;
+    await pass(12_000);
+    expect(service.bodiesOf("list").length - reads).toBeGreaterThanOrEqual(2);
+  });
+
   it("the read before a request holds it up for ten seconds at most", async () => {
     const service = fakeService(plan({ id: "old" }));
     service.answers.list = () => new Promise<Response>(() => undefined);
