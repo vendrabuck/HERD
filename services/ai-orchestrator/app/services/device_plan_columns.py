@@ -38,10 +38,22 @@ SHOWN_MAX_LENGTH = 80
 
 # Words that name a credential in a header and that `key_is_credential` leaves out, since a
 # configuration uses some of them as plain words. One of them anywhere in a header holds its
-# column back.
+# column back. English and a little German: a header in another language is not known.
 CREDENTIAL_HEADER_WORDS = frozenset(
-    {"pw", "pwd", "pass", "cred", "creds", "credential", "pin", "passwort", "kennwort"}
+    {
+        *("pw", "pwd", "pass", "cred", "creds", "credential", "pin", "passwort", "kennwort"),
+        *("passcode", "passkey", "pswd", "otp", "authkey", "privkey"),
+        *("adminpass", "loginpass", "rootpass", "sshpass", "userpass"),
+    }
 )
+# A word that ends in one of these names a credential too: `rootpw`. Not `pass`: `bypass`.
+CREDENTIAL_WORD_ENDINGS = ("pw", "pwd")
+# Where a word of a header ends though no sign stands there: `loginPw`, `SSHPass`, `pwd1`.
+# The `Ns` of `adminPINs` begins no word.
+_CASE_BOUNDARY = re.compile(
+    r"(?<=[^\W_A-Z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])(?![A-Z]e?s(?![a-z]))"
+)
+_DIGIT_BOUNDARY = re.compile(r"(?<=[^\W\d_])(?=\d)|(?<=\d)(?=[^\W\d_])")
 
 COLUMN_MAPPING_SYSTEM_PROMPT = f"""\
 An administrator gave HERD, a hardware lab inventory, a table of devices. You only say
@@ -85,19 +97,43 @@ def _plain(text: str) -> str:
     return "".join(char for char in folded if unicodedata.category(char) != "Cf").strip()
 
 
+def _letters(name: str) -> str:
+    """A name without what stands between its words, in one case: `SNMP-RO` is `snmp_ro`."""
+    return re.sub(r"[\W_]+", "", _plain(name)).casefold()
+
+
+def _words(header: str) -> set[str]:
+    """THE splitting of a header into words, in lower case: at every sign and space, and also
+    where only the letters say that a word ends. A plural is there as its singular too. The
+    header is split in all three ways at once, since `md5` is one word and `pwd1` is two."""
+    by_case = _CASE_BOUNDARY.sub(" ", header)
+    spaced = " ".join((header, by_case, _DIGIT_BOUNDARY.sub(" ", by_case))).casefold()
+    words = {*re.split(r"[\W_]+", spaced)} - {""}
+    return words | {_singular(word) for word in words}
+
+
+def _singular(word: str) -> str:
+    return re.sub(r"(?<=ss)es$|(?<!s)s$", "", re.sub(r"ies$", "y", word))
+
+
 def held_back_by_header(header: str, fields: Iterable[PlanField]) -> HeldBack | None:
     """THE judgment of a header: why its column is kept from the model, or None."""
     header = _plain(header)
     of_passwords = {
-        _plain(name).casefold()
+        _letters(name)
         for field in fields
         if is_password_type(field.type)
         for name in (field.key, field.label)
     }
-    if header.casefold() in of_passwords:
+    if _letters(header) in of_passwords - {""}:
         return "password_field"
-    words = set(re.split(r"[\W_]+", header.casefold()))
-    if key_is_credential(header) or words & CREDENTIAL_HEADER_WORDS:
+    words = _words(header)
+    if (
+        any(map(key_is_credential, (header, *words)))
+        # The whole header as one word too: `P/W`.
+        or CREDENTIAL_HEADER_WORDS & {*words, _letters(header)}
+        or any(word.endswith(CREDENTIAL_WORD_ENDINGS) for word in words)
+    ):
         return "credential_name"
     return None
 

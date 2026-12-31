@@ -3511,16 +3511,21 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   Pinned by: `services/common/tests/test_csv_import.py` (`test_a_table_written_with_any_quoting_and_line_end_reads_back_as_it_was`, `test_a_quotation_mark_against_the_rules_names_the_line_the_row_began_on`, `test_a_space_before_the_mark_that_opens_a_cell_is_told_from_a_quoted_space`, `test_both_readers_hold_the_one_lock_while_they_read`); `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_a_file_that_is_not_utf_8_text_is_refused`, `test_the_separator_that_fits_every_row_is_found`, `test_where_none_or_more_than_one_separator_fits_the_person_is_asked`, `test_a_title_above_the_header_is_counted_and_does_not_hide_the_separator`, `test_spaces_at_the_ends_are_removed_and_counted_for_each_column`, `test_a_first_line_with_an_address_looks_like_a_device`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_table_with_no_header_says_so_and_loses_no_device`)
 - **AI-TABLE-5.** A column is held back from the model, header and cells, when its header is a
   credential's name by the key rule of `config_redaction`, holds a word of
-  `CREDENTIAL_HEADER_WORDS`, or is the key or the label of a password field of the template,
-  in any case, or when the person marked it (`held_back`). No cell and no header of such a
+  `CREDENTIAL_HEADER_WORDS` or one with an ending of `CREDENTIAL_WORD_ENDINGS`, or is the key
+  or the label of a password field of the template, or when the person marked it
+  (`held_back`). A header is split into words at signs, spaces, digits, and changes of case,
+  and a plural counts as its singular (`loginPw`, `pwd1`, `API Keys`); a password field's key
+  and label are compared by their letters and digits alone, in any case. A header that merely
+  begins with or holds the letters of such a word (`Pinout`, `Compass`) is not held back. No
+  cell and no header of such a
   column is in a request to the model, a stored row, the plan's answer, a log line, or an
   import, unless the person mapped the column by hand, which they may not do with one they
   marked; `table/columns` names it by its header, so that the person can tell which one it
   is, and shows no cell of it. A column of passwords under a header none of these knows is
   seen only by the person: `table/columns` shows exactly the cells the assistant would get
   before it gets them. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_columns.py` (`held_back_by_header`, `CREDENTIAL_HEADER_WORDS`, `shown_columns`); `services/common/herd_common/config_redaction.py` (`key_is_credential`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_every_word_of_the_lists_holds_its_column_back_in_any_case_and_company`, `test_the_key_and_the_label_of_a_password_field_hold_a_column_back`, `test_an_honest_header_is_not_held_back`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_no_cell_and_no_header_of_a_held_back_column_goes_anywhere`, `test_no_model_is_asked_when_every_column_is_held_back`)
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_columns.py` (`held_back_by_header`, `CREDENTIAL_HEADER_WORDS`, `CREDENTIAL_WORD_ENDINGS`, `shown_columns`); `services/common/herd_common/config_redaction.py` (`key_is_credential`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_every_word_of_the_lists_holds_its_column_back_in_any_case_and_company`, `test_a_word_is_found_whatever_ends_it_and_begins_the_next`, `test_a_password_field_is_known_by_its_key_and_its_label_however_they_are_written`, `test_the_key_and_the_label_of_a_password_field_hold_a_column_back`, `test_an_honest_header_is_not_held_back`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_no_cell_and_no_header_of_a_held_back_column_goes_anywhere`, `test_no_model_is_asked_when_every_column_is_held_back`)
 - **AI-TABLE-6.** The model gets the template as AI-PLAN-5 says, without the fields given one
   value for every row, and for each column that is not held back its number, its header, and
   its cells from the first 5 rows that have the header's count of cells: in a longer or a

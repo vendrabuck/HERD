@@ -364,21 +364,94 @@ def test_every_word_of_the_lists_holds_its_column_back_in_any_case_and_company(w
         assert columns.held_back_by_header(header, []) == "credential_name", header
 
 
-def test_the_words_this_feature_adds_are_the_ones_the_issue_names():
+def test_the_words_this_feature_adds_are_the_ones_the_issue_names_and_a_few_joined_ones():
     assert columns.CREDENTIAL_HEADER_WORDS == {
-        *("pw", "pwd", "pass", "cred", "creds", "credential", "pin", "passwort", "kennwort")
+        *("pw", "pwd", "pass", "cred", "creds", "credential", "pin", "passwort", "kennwort"),
+        *("passcode", "passkey", "pswd", "otp", "authkey", "privkey"),
+        *("adminpass", "loginpass", "rootpass", "sshpass", "userpass"),
     }
+    assert columns.CREDENTIAL_WORD_ENDINGS == ("pw", "pwd")
+
+
+SIGNS = [" ", "_", "-", ".", "  ", "/", ": ", "\n"]
+
+
+def _plural(word):
+    if word == "creds":
+        return [word]
+    if word == "community":
+        return [word, "communities"]
+    return [word, word + ("es" if word.endswith("ss") else "s")]
+
+
+@pytest.mark.parametrize("word", KNOWN_HEADERS)
+def test_a_word_is_found_whatever_ends_it_and_begins_the_next(word):
+    """Alone and as a plural, in every case, beside another word, after any sign or where only
+    a capital letter or a digit says that a word begins."""
+    for one in _plural(word):
+        capital = one[0].upper() + one[1:]
+        # `PINs`: the letters of the word are capitals, the plural is not.
+        loud = word.upper() + one[len(word) :] if one.startswith(word) else one.upper()
+        headers = {one, capital, loud, one.upper()}
+        for each in (one, capital, loud, one.upper()):
+            headers |= {f"Login{sign}{each}{sign}old" for sign in SIGNS}
+        for each in (capital, loud):
+            headers |= {f"login{each}", f"{each}Login", f"login{each}Old", f"my{each}2"}
+        for each in (one, capital, loud, one.upper()):
+            headers |= {f"{each}1", f"{each}_1", f"2{each}", f"{each}(2)"}
+        if word == "md5":  # which ends in a digit of its own
+            headers = {
+                header for header in headers if not re.search(r"5s?[12]|[2]md5", header, re.I)
+            }
+        for header in headers:
+            assert columns.held_back_by_header(header, []) == "credential_name", header
+
+
+@pytest.mark.parametrize("key", ["snmp-ro", "snmpRo", "SNMP_RO", "snmp.ro"])
+def test_a_password_field_is_known_by_its_key_and_its_label_however_they_are_written(key):
+    field = plans.PlanField(key, "Read only: string", "password", True, None, None, False)
+    plain = dataclasses.replace(field, type="string")
+    for name in (("snmp", "ro"), ("read", "only", "string")):
+        for sign in ("", *SIGNS):
+            joined = sign.join(name)
+            for header in (joined, joined.upper(), joined.title(), f" {joined}: "):
+                assert columns.held_back_by_header(header, [field]) == "password_field", header
+                assert columns.held_back_by_header(header, [plain]) is None, header
+    assert columns.held_back_by_header("snmp", [field]) is None
+    # A field named by signs alone is not every header without a letter.
+    signs = dataclasses.replace(field, key="--", label="??")
+    assert columns.held_back_by_header("#", [signs]) is None
 
 
 @pytest.mark.parametrize(
     "header",
-    ["\uff30\uff37", "P\u200bW", "Pass\u00adwort", "ApiKey", "SNMP community", "enable secret"],
+    [
+        *("\uff30\uff37", "P\u200bW", "Pass\u00adwort", "ApiKey", "SNMP community"),
+        *("enable secret", "P/W", "O.T.P.", "Admin/rootpw", "loginpwd", "Zugang\u00e9PW"),
+        *("AdminPwd", "loginPw", "sshPass", "SSHPass", "pwd1", "PW2", "PINs", "API Keys"),
+    ],
 )
 def test_other_spellings_of_a_credential_are_held_back(header):
     assert columns.held_back_by_header(header, []) == "credential_name"
 
 
-@pytest.mark.parametrize("header", ["Name", "Passage", "Pinnacle", "Column 4", "IP", "Keyboard"])
+@pytest.mark.parametrize(
+    "header",
+    [
+        *("Name", "Passage", "Pinnacle", "Column 4", "IP", "Keyboard", "Compass", "Pinout"),
+        *(
+            "PINout",
+            "Passenger",
+            "Spin rate",
+            "Bypass",
+            "bypassMode",
+            "Monkeys",
+            "Group W",
+            "Stop w",
+        ),
+        *("Hotpot", "Spins", "Credit", "Author", "Mb/s", "10GE ports", "Rack-Unit", "Series"),
+    ],
+)
 def test_an_honest_header_is_not_held_back(header):
     assert columns.held_back_by_header(header, FIELDS) is None
 
