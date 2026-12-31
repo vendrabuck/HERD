@@ -194,7 +194,7 @@ def _read(text: str, separator: SeparatorName) -> list[CsvRow]:
     except CsvRowUnreadable as exc:
         line, why = exc.line, "a quotation mark is not closed, or text follows one"
         if isinstance(exc, CsvSpaceBeforeMark):
-            why = "a space stands before a quotation mark. Remove the space"
+            why = "a space or a tab stands before a quotation mark. Remove it"
     raise PlanRefused(
         422,
         "table_not_read",

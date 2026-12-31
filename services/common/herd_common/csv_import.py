@@ -96,18 +96,25 @@ class CsvRowUnreadable(Exception):
 
 
 class CsvSpaceBeforeMark(CsvRowUnreadable):
-    """A cell of the row that began on ``line`` has a space before the quotation mark that was
-    meant to open it, so the marks would become a part of the cell, and a separator between
-    them would split it."""
+    """A cell of the row that began on ``line`` has a space, a tab, or other white space before
+    the quotation mark that was meant to open it, so the marks would become a part of the cell,
+    and a separator between them would split it."""
 
 
 def _refuse_a_space_before_a_mark(rows: list[CsvRow], text: str, separator: str) -> None:
     """A quoted cell may itself hold a space and then a mark. The two are told apart by a
-    second reading that skips the spaces: it changes only a cell that was not quoted."""
+    second reading that skips the spaces: it changes only a cell that was not quoted. The csv
+    module skips spaces alone, so the other white space inside a line is read as spaces."""
     if not any(_space_then_mark(cell) for row in rows for cell in row.cells):
         return
+    as_spaces = {
+        ord(char): " " for char in set(text) if char.isspace() and char not in f"\r\n{separator}"
+    }
     reader = csv.reader(
-        io.StringIO(text, newline=""), delimiter=separator, strict=True, skipinitialspace=True
+        io.StringIO(text.translate(as_spaces), newline=""),
+        delimiter=separator,
+        strict=True,
+        skipinitialspace=True,
     )
     for row in rows:
         try:
@@ -115,19 +122,19 @@ def _refuse_a_space_before_a_mark(rows: list[CsvRow], text: str, separator: str)
         except csv.Error:
             raise CsvSpaceBeforeMark(row.line) from None
         for index, cell in enumerate(row.cells):
-            if _space_then_mark(cell) and again[index : index + 1] != [cell]:
+            if _space_then_mark(cell) and again[index : index + 1] != [cell.translate(as_spaces)]:
                 raise CsvSpaceBeforeMark(row.line)
 
 
 def _space_then_mark(cell: str) -> bool:
-    return cell.startswith(" ") and cell.lstrip(" ").startswith('"')
+    return cell[:1].isspace() and cell.lstrip().startswith('"')
 
 
 def read_csv_table(text: str, separator: str) -> list[CsvRow]:
     """Every row of ``text``, the empty lines among them, split at ``separator``.
 
     A quotation mark that is never closed, or text after a closing one, raises
-    ``CsvRowUnreadable``, and a space before the mark that opens a cell its
+    ``CsvRowUnreadable``, and white space before the mark that opens a cell its
     ``CsvSpaceBeforeMark``. A mark inside any other cell that does not begin with one is a
     character of the cell. No header is assumed and nothing is judged: how many cells a row should
     have is the caller's to say.

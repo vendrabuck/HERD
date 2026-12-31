@@ -337,6 +337,9 @@ def test_a_quotation_mark_against_the_rules_names_the_line_the_row_began_on(text
         ('a,b\n" ""c""",d\ne,  "f, g"\n', 3),
         ('a, "b', 1),
         ('a\n" ""b""",x, "c', 2),
+        ('a,b\nc,\t"d"', 2),
+        ('a,b\nc,\u00a0"d, e"', 2),
+        ('a," \t""q"""\nc, \t "d"', 2),
     ],
 )
 def test_a_space_before_the_mark_that_opens_a_cell_is_told_from_a_quoted_space(text, line):
@@ -344,6 +347,14 @@ def test_a_space_before_the_mark_that_opens_a_cell_is_told_from_a_quoted_space(t
         read_csv_table(text, ",")
     assert raised.value.line == line
     assert read_csv_table('a," ""b"" c"', ",")[0].cells == ["a", ' "b" c']
+
+
+@pytest.mark.parametrize("space", [" ", "\t", "\u00a0", "\u2003", "\x0b", "\n", " \t\n "])
+def test_white_space_and_a_mark_inside_a_quoted_cell_are_its_own(space):
+    first, second = read_csv_table(f'a,"{space}""b"", c"\nd,e\n', ",")
+    assert (first.cells, second.cells) == (["a", f'{space}"b", c'], ["d", "e"])
+    # As a separator the tab before a mark opens the cell and is no part of it.
+    assert read_csv_table('a\t"b"', "\t")[0].cells == ["a", "b"]
 
 
 def test_a_mark_inside_a_cell_that_does_not_begin_with_one_is_a_character():

@@ -217,8 +217,8 @@ def test_a_header_line_no_row_begins_on_is_refused(header_line):
     [
         ('name,ip\nleaf,1\n"spine,2\nx,3\n', 3, "a quotation mark is not closed"),
         ('name,ip\n"le\naf",1\n"spine"x,2\n', 4, "or text follows one"),
-        ('name, "ip"\nleaf, "1"\n', 1, "a space stands before a quotation mark"),
-        ('name,ip\nleaf, "1"\n', 2, "a space stands before a quotation mark"),
+        ('name, "ip"\nleaf, "1"\n', 1, "a space or a tab stands before a quotation mark"),
+        ('name,ip\nleaf, "1"\n', 2, "a space or a tab stands before a quotation mark"),
     ],
 )
 def test_a_row_against_the_rules_of_quotation_marks_is_named_by_its_line(text, line, why):
