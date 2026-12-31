@@ -45,6 +45,7 @@ NAMED = {
     # bulk
     ("post", "/devices/import"): ("200", "BulkImportReport", False),
     ("post", "/templates/import"): ("200", "BulkImportReport", False),
+    ("post", "/import/rehearsal"): ("200", "BulkRehearsalReport", False),
     # config versions
     ("get", "/devices/{device_id}/config-versions"): (
         "200",

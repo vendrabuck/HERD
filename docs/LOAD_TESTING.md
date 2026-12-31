@@ -4,7 +4,7 @@ HERD's load tests drive the HTTP API with [Locust](https://locust.io/), a Python
 
 ## What the tests do
 
-The locustfile lives at `tests/load/locustfile.py`. It defines one abstract base class and twelve concrete user classes in the default mix (plus the opt-in `OidcLoginUser`, which runs only in the OIDC-mode stack phase, `SlowDriverCaller`, which runs only under `make test-load-slow-drivers`, `DevicePlanner`, which runs only under `make test-load-device-plans`, and `AssistantCrowd`, which runs only under `make test-load-assistant-turns`):
+The locustfile lives at `tests/load/locustfile.py`. It defines one abstract base class and twelve concrete user classes in the default mix (plus the opt-in `OidcLoginUser`, which runs only in the OIDC-mode stack phase, `SlowDriverCaller`, which runs only under `make test-load-slow-drivers`, `DevicePlanner`, which runs only under `make test-load-device-plans`, `AssistantCrowd`, which runs only under `make test-load-assistant-turns`, and `ImportRehearser`, which runs only under `make test-load-import-rehearsals`):
 
 ### `HerdUser` (base)
 
@@ -253,6 +253,14 @@ make test-load-assistant-turns
 ```
 
 A run of its own (issue #2557), in no gate and not in the default mix; it needs a seeded stack on the AI mock. `AssistantCrowd` registers ten persons as administrators (or finds them from an earlier run) and books one device for each, one hour after the other. Then it repeats: three questions of each person at once, thirty in all, whose answer takes five seconds (row `/api/ai/reservations/[id]/assistant [slow answer]`), more than ai-orchestrator's pool has connections, with quota reads beside them. The first round starts the conversations, and each round after it continues them. The run fails when a question is not answered, or when the slowest `/api/ai/quota [beside slow turns]` takes over 2500 ms: a read that waited for a connection would take as long as an answer. (Not the p95: the reads come one after the other, so a read that waits keeps the next from being sent, and few of them are slow.) These rows have no budget in `p95_budgets.json`. Its stats go to `assistant_turns_stats.csv` beside the others. The bookings are cancelled at the end; the ten accounts stay. The class is abstract unless `HERD_LOAD_ASSISTANT_TURNS=1`, which the target sets.
+
+### Import rehearsals
+
+```bash
+make test-load-import-rehearsals
+```
+
+A run of its own (issue #2610), in no gate and not in the default mix. Two `ImportRehearser` users each create a driver, then repeat: one rehearsal of a new template and 50 devices on it (row `/api/inventory/import/rehearsal [50 devices]`), with device lists beside it, and a read that none of the devices is stored. The run fails when a rehearsal does not report `create` for every row, when a device was stored, or when a p95 is over its limit: 1200 ms for the rehearsal, about three and a half times the 340 ms of two runs on a 32-core host, and 1000 ms for `/api/inventory/devices [beside a rehearsal]`. These rows have no budget in `p95_budgets.json`. Its stats go to `import_rehearsals_stats.csv` beside the others. The class is abstract unless `HERD_LOAD_IMPORT_REHEARSALS=1`, which the target sets.
 
 ### Custom parameters
 

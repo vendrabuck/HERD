@@ -136,7 +136,7 @@ The `admin` role is granted by the superadmin. An admin has all user capabilitie
 - Add new devices to the inventory (`POST /api/inventory/devices`)
 - Update device details or status (`PUT /api/inventory/devices/{id}`)
 - Remove devices from the inventory (`DELETE /api/inventory/devices/{id}`)
-- Bulk export and import devices and templates (`GET /api/inventory/devices/export`, `POST /api/inventory/devices/import`, `GET /api/inventory/templates/export`, `POST /api/inventory/templates/import`)
+- Bulk export and import devices and templates (`GET /api/inventory/devices/export`, `POST /api/inventory/devices/import`, `GET /api/inventory/templates/export`, `POST /api/inventory/templates/import`), and rehearse an import of both without writing (`POST /api/inventory/import/rehearsal`)
 - Create backend connections between device ports (`POST /api/cabling/connections`)
 - Remove backend connections (`DELETE /api/cabling/connections/{id}`)
 - Share a chain of switch-to-switch connections, or make it exclusive again (`PATCH /api/cabling/connections/{id}`), and read the chain a change would act on (`GET /api/cabling/connections/{id}/sharing-chain`)
@@ -2375,6 +2375,7 @@ Every route of every service is in the table, with three exceptions: the per-ser
 | `/api/inventory/devices/{id}` | DELETE | | yes | yes |
 | `/api/inventory/devices/export` | GET | | yes | yes |
 | `/api/inventory/devices/import` | POST | | yes | yes |
+| `/api/inventory/import/rehearsal` | POST | | yes | yes |
 | `/api/inventory/devices/{id}/internal` | GET | internal | internal | internal |
 | `/api/inventory/internal/devices/batch` | POST | internal | internal | internal |
 | `/api/inventory/devices/resolve-by-name` | POST | internal | internal | internal |

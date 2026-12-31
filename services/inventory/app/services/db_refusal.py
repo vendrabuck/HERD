@@ -20,19 +20,50 @@ version, and apply job creates, the template, hypervisor, device, device group,
 driver, and port updates, the internal status write, and the scheduler's claim
 (INV-DEV-2, INV-DEV-4, INV-DYN-6, INV-PORT-3, INV-PORT-7, INV-TPL-3, INV-TPL-15,
 INV-HYP-2, INV-HYP-5, INV-DEV-8, INV-GRP-2, INV-GRP-18, INV-DRV-8, INV-DRV-10,
-INV-STATUS-5, CFG-VER-5, CFG-JOB-7, CFG-JOB-12, CFG-STATE-2).
+INV-STATUS-5, CFG-VER-5, CFG-JOB-7, CFG-JOB-12, CFG-STATE-2). ``answer_deadlock``
+answers, for every route but the immediate apply of a configuration, the request
+PostgreSQL refused to end a deadlock (INV-ERR-1).
 """
 
+import logging
 import uuid
 from typing import TypeVar
 
+from fastapi import Request
+from fastapi.responses import JSONResponse
 from herd_common.db_refusal import SQLITE_SQLSTATES, UNIQUE_VIOLATION, sqlstate_of
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
 # A foreign key refused the row.
 FOREIGN_KEY_VIOLATION = "23503"
+
+# Two transactions each waited for a lock of the other, and PostgreSQL ended this one.
+DEADLOCK_DETECTED = "40P01"
+
+DEADLOCK_DETAIL = "Another request held what this one needed; nothing was stored. Send it again"
+
+
+async def answer_deadlock(request: Request, exc: DBAPIError) -> JSONResponse:
+    """The app's handler of a database error no route answered itself (INV-ERR-1): a
+    deadlock is 409 `DEADLOCK_DETAIL`, and 503 with the same text for a call that carries
+    `X-Internal-Token`, since execution gives up a dynamic device on any 4xx and tries
+    again after a 5xx. PostgreSQL has already undone the transaction. Any other error is
+    raised again and stays the 500 it was, and so is a deadlock of an immediate apply, whose
+    device may have the configuration already: "nothing was stored" would not be true."""
+    if sqlstate_of(exc) != DEADLOCK_DETECTED or request.url.path.endswith("/apply"):
+        raise exc
+    logger.warning(
+        "request refused: PostgreSQL ended a deadlock (%s)",
+        type(exc).__name__,
+        extra={"action": "deadlock_refused"},
+    )
+    status_code = 503 if "x-internal-token" in request.headers else 409
+    return JSONResponse(status_code=status_code, content={"detail": DEADLOCK_DETAIL})
 
 
 async def read_committed(db: AsyncSession, model: type[T], row_id: uuid.UUID) -> T | None:
@@ -46,9 +77,12 @@ async def read_committed(db: AsyncSession, model: type[T], row_id: uuid.UUID) ->
 
 
 __all__ = [
+    "DEADLOCK_DETAIL",
+    "DEADLOCK_DETECTED",
     "FOREIGN_KEY_VIOLATION",
     "SQLITE_SQLSTATES",
     "UNIQUE_VIOLATION",
+    "answer_deadlock",
     "read_committed",
     "sqlstate_of",
 ]
