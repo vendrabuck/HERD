@@ -2,8 +2,8 @@
 once however many confirm it at the same moment, a reader that settles a plan and the
 confirm that wrote it can end in either order, a stored plan reads back exactly as it was
 shown, and no pooled connection is held while the model or inventory is waited for. The
-same holds for a plan of 500 rows from a table, and migration 0008 leaves the plans stored
-before it as they were, with the counts the list reads.
+same holds for a plan of 500 rows from a table, and the migration that made
+room for tables leaves the plans stored before it as they were, with the counts the list reads.
 
 SQLite, which the unit suites run on, has no row lock and no pool to show these with. The
 routes run as they are, each request with a session of its own from a small pool, in a
@@ -473,10 +473,9 @@ async def test_the_list_never_reads_the_rows_or_the_results(world):
 
 
 def _migration():
-    path = Path(__file__).resolve().parents[1] / "migrations/versions"
-    spec = importlib.util.spec_from_file_location(
-        "migration_0008", path / "0008_device_plans_from_a_table.py"
-    )
+    versions = Path(__file__).resolve().parents[1] / "migrations/versions"
+    [path] = versions.glob("*_device_plans_from_a_table.py")
+    spec = importlib.util.spec_from_file_location("device_plans_from_a_table", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     module._schema, module._table = None, "device_plans"

@@ -239,6 +239,7 @@ async def answer_of_the_model(
     """What the model answered `asking`, still to be judged. The tokens are booked as soon as
     it has answered, before anything that can still refuse the plan. Provider text goes
     nowhere: it can quote the person's."""
+    await end_read_transaction(db)
     try:
         answer, usage = await asking
     except AIError as exc:
