@@ -1,8 +1,8 @@
-"""Issue #2034, unit: the bounds on the four structured calls' model requests
+"""Issue #2034, unit: the bounds on the five structured calls' model requests
 (AI-PROV-22).
 
-Every request of propose_topology, suggest_template_identity, draft_recipe, and
-classify_purpose goes through AIClient._structured_request, which gives the provider
+Every request of propose_topology, suggest_template_identity, draft_recipe, draft_devices,
+and classify_purpose goes through AIClient._structured_request, which gives the provider
 AI_STRUCTURED_CALL_TIMEOUT_S (cut to what is left of the deadline) and runs the request
 under one deadline per client, AI_STRUCTURED_DEADLINE_S from the first request. A
 request that would start after the deadline is never sent.

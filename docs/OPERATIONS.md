@@ -224,6 +224,14 @@ numbers need no care: a write that meets an older, higher number is made again a
 `RESERVED` and that no such reservation has, because the restored schema is from before the
 booking or before its end, stays so. The query of "Devices left RESERVED with no reservation"
 below lists those devices; set each `AVAILABLE` as that step says.
+`make migrate-reservations` revision 0030 (issue #2553) adds
+`reservations.booked_topology_version_id`, nullable with no default, so Postgres adds it
+without rewriting any row: the topology version a booking that names a revision and starts at
+once was judged by, which its drawing is made from (RES-TOPO-9). Earlier rows read NULL, and a
+reservation that still waits for its drawing then takes the topology's newest version, as
+before. Upgrade cabling before reservations: an older cabling makes an empty drawing where the
+new one refuses because the topology was deleted. With `DB_MIGRATE_ON_START=false` run it
+right after the recreate, as for revision 0020.
 `make migrate-secrets` revision 0003 (issue #1650) adds `secrets.managed_by` and sets it
 to `integration` on every existing secret whose name starts with `webhook-signing-key-`
 (exactly and case sensitively). The secrets service runs it when it starts on the new

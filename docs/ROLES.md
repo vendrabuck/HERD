@@ -48,6 +48,7 @@ own, `CONFIG_ADMIN_PASSWORD`, and no HERD role opens it or is needed for it (see
 | Create, update, delete templates | | yes | yes |
 | Upload, update, delete drivers | | yes | yes |
 | Draft recipes with AI (gated by AI_RECIPE_AUTHORING_ENABLED) | | yes | yes |
+| Draft, confirm, and read plans of new devices with AI (gated by AI_ADMIN_ASSISTANT_ENABLED) | | yes | yes |
 | Register, update, delete hypervisors | | yes | yes |
 | Add devices to inventory | | yes | yes |
 | Update devices in inventory | | yes | yes |
@@ -1692,6 +1693,12 @@ GET  /api/ai/usage                                     # admin or superadmin
 POST /api/ai/recipes/draft                             # admin or superadmin
 GET  /api/ai/recipes/draft/{draft_id}                  # admin or superadmin
 POST /api/ai/recipes/draft/{draft_id}/refine           # admin or superadmin
+POST /api/ai/admin/plans                               # admin or superadmin
+GET  /api/ai/admin/plans                               # admin or superadmin, own and confirmed plans
+GET  /api/ai/admin/plans/{plan_id}                     # admin or superadmin, own or confirmed plan
+POST /api/ai/admin/plans/{plan_id}/refine              # the admin who made the plan
+POST /api/ai/admin/plans/{plan_id}/confirm             # the admin who made the plan
+POST /api/ai/admin/plans/{plan_id}/again               # the admin who made the plan
 ```
 
 For a proposal, a commit, and a conversation the AI service has no right of its own: it
@@ -1700,12 +1707,15 @@ the caller can see and a commit is judged as the caller's own booking. A device 
 `POST /api/execution/execute`, so a user who holds no `manage` grant on the device gets
 that device's push refused; the topology and the reservation stay.
 
+A plan of devices is written through inventory's own import with the token of the admin who
+confirms it, so inventory judges the role again and records that admin as the devices' creator.
+
 A conversation with the assistant belongs to the reservation's owner, for every role: it
 opens with a read of the reservation that answers only its owner, so an admin gets 404 on
 another user's reservation, and a conversation id that is not the caller's own is 404 too.
 
-The recipe routes answer 403 unless `AI_RECIPE_AUTHORING_ENABLED` is on, for admins too,
-and the classification routes answer 403 unless `AI_PURPOSE_CLASSIFICATION_ENABLED` is on.
+The recipe routes answer 403 unless `AI_RECIPE_AUTHORING_ENABLED` is on, for admins too, the
+plan routes unless `AI_ADMIN_ASSISTANT_ENABLED` is on, and the classification routes answer 403 unless `AI_PURPOSE_CLASSIFICATION_ENABLED` is on.
 Every route that calls the model answers 503 while no provider is configured, and 429 once
 the caller's daily token quota (`AI_DAILY_TOKEN_QUOTA`, when one is set) is spent.
 

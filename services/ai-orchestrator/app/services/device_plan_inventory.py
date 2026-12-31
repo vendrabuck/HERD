@@ -1,0 +1,131 @@
+"""Every request the plans of devices send (ADR 0020, ADM-1, issue #2592).
+
+Each goes to inventory with the bearer token of the person whose request is being served,
+so inventory judges their role again; no other credential is read or sent here. The import
+is the one route that can write, and `send_import` its one caller.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import uuid
+from typing import Any
+
+import httpx
+from herd_common.upstream_body import (
+    LIST_UNENDED,
+    WRONG_FIELD,
+    UpstreamBodyUnusable,
+    list_walk_pages,
+    read_json_body,
+)
+
+from app.config import settings
+from app.services.device_plan import PlanRefused
+from app.services.device_plan_results import FoundDevice, found_device, refusal_reason
+
+logger = logging.getLogger(__name__)
+
+READ_TIMEOUT_SECONDS = 15.0
+# The most one import request, dry run or not, may take from first byte to last: 50 rows
+# are written one by one, and a row may wait for another request that holds its name.
+IMPORT_TIMEOUT_SECONDS = 120.0
+DEVICES_PAGE_SIZE = 500
+
+
+def _url(path: str) -> str:
+    return settings.inventory_service_url.rstrip("/") + path
+
+
+def _headers(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _log_failure(operation: str, exc: Exception) -> None:
+    logger.warning(
+        "device_plan_inventory_call_failed",
+        extra={"operation": operation, "error_class": type(exc).__name__},
+    )
+
+
+def _template_unreachable() -> PlanRefused:
+    return PlanRefused(
+        503,
+        "inventory_unreachable",
+        "The template could not be read from the inventory. Nothing was created. Try again.",
+    )
+
+
+async def read_template(token: str, template_id: uuid.UUID) -> dict[str, Any] | None:
+    """The template as inventory answers it to the person, or None when there is none.
+    PlanRefused when it cannot be read: with inventory's own 401 or 403, since the page
+    signs in again on the first, else 503."""
+    try:
+        async with httpx.AsyncClient(timeout=READ_TIMEOUT_SECONDS) as client:
+            resp = await client.get(_url(f"/templates/{template_id}"), headers=_headers(token))
+        if resp.status_code == 404:
+            return None
+        if resp.status_code in (401, 403):
+            raise PlanRefused(
+                resp.status_code,
+                "inventory_refused",
+                f"The inventory refused to show the template: {refusal_reason(resp)}",
+            )
+        resp.raise_for_status()
+        template = read_json_body(resp, expect=dict)
+        if not all(isinstance(template.get(key), str) for key in ("name", "updated_at")):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except (httpx.HTTPError, UpstreamBodyUnusable) as exc:
+        _log_failure("template_read", exc)
+        raise _template_unreachable() from exc
+    return template
+
+
+async def send_import(
+    token: str, items: list[dict[str, Any]], *, dry_run: bool
+) -> httpx.Response | Exception:
+    """THE one import request: how it ended, never raised, for `outcome_of` to judge. It
+    is sent once. Always create-only: a name inventory has is a refused row."""
+    try:
+        async with asyncio.timeout(IMPORT_TIMEOUT_SECONDS):
+            async with httpx.AsyncClient(timeout=IMPORT_TIMEOUT_SECONDS) as client:
+                return await client.post(
+                    _url("/devices/import"),
+                    params={
+                        "format": "json",
+                        "dry_run": "true" if dry_run else "false",
+                        "create_only": "true",
+                    },
+                    files={"file": ("devices.json", json.dumps(items), "application/json")},
+                    headers=_headers(token),
+                )
+    except (httpx.HTTPError, TimeoutError) as exc:
+        _log_failure("import_dry_run" if dry_run else "import", exc)
+        return exc
+
+
+async def find_device(client: httpx.AsyncClient, token: str, name: str) -> FoundDevice | None:
+    """The device of exactly this name, or None when the whole list of names that hold it
+    has none. Raises httpx.HTTPError or UpstreamBodyUnusable when that cannot be said."""
+    for page in list_walk_pages():
+        resp = await client.get(
+            _url("/devices"),
+            params={
+                "search": name,
+                "skip": page * DEVICES_PAGE_SIZE,
+                "limit": DEVICES_PAGE_SIZE,
+            },
+            headers=_headers(token),
+        )
+        resp.raise_for_status()
+        items = read_json_body(resp, expect=dict).get("items")
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+        for item in items:
+            if item.get("name") == name:
+                return found_device(item)
+        if len(items) < DEVICES_PAGE_SIZE:
+            return None
+    raise UpstreamBodyUnusable(LIST_UNENDED)

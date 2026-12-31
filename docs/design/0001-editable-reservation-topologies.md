@@ -223,7 +223,9 @@ after activation. The only window is create to activation, which this pin closes
 
 Amended by issue #2427: a create that names the topology revision its caller saw and
 starts at once is its own activation, and sends the version it was judged by, so a save in
-the moment between the judgment and the fork is not in the fork. Every other fork is
+the moment between the judgment and the fork is not in the fork. Amended by issue #2553:
+that version is stored with the booking, and every step that makes its fork, minutes later
+or after a failed try, sends it. Every other fork is
 pinned as above (RES-TOPO-9 in `docs/specs/reservations.md`).
 
 ## Reuse of existing machinery

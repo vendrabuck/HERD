@@ -214,6 +214,10 @@ _SLOW_DRIVERS_ONLY = (
     "SlowDriverCaller runs alone, only under `make test-load-slow-drivers` (issue #2386), which "
     "judges itself; no nightly records it"
 )
+_DEVICE_PLANS_ONLY = (
+    "DevicePlanner runs alone, only under `make test-load-device-plans` (issue #2592), which "
+    "judges itself; no nightly records it"
+)
 
 # Rows the locustfile can send that no run in the store recorded, each with the reason.
 # tests/unit/test_load_p95_budgets.py fails on a row the locustfile sends that is
@@ -273,6 +277,14 @@ NOT_IN_THE_DATA = {
     "DELETE /api/inventory [slow driver setup]": _SLOW_DRIVERS_ONLY,
     "POST /api/execution/execute [slow driver call]": _SLOW_DRIVERS_ONLY,
     "GET /api/execution/runs [beside slow driver calls]": _SLOW_DRIVERS_ONLY,
+    "POST /api/inventory [device plan setup]": _DEVICE_PLANS_ONLY,
+    "GET /api/inventory [device plan setup]": _DEVICE_PLANS_ONLY,
+    "DELETE /api/inventory [device plan setup]": _DEVICE_PLANS_ONLY,
+    "POST /api/ai/admin/plans [slow draft]": _DEVICE_PLANS_ONLY,
+    "GET /api/ai/quota [beside slow drafts]": _DEVICE_PLANS_ONLY,
+    "POST /api/ai/admin/plans [50 devices]": _DEVICE_PLANS_ONLY,
+    "POST /api/ai/admin/plans/[id]/confirm [50 devices]": _DEVICE_PLANS_ONLY,
+    "GET /api/inventory/devices [beside a plan confirm]": _DEVICE_PLANS_ONLY,
 }
 
 # Rows that stored runs recorded and whose request was removed on purpose, each with why

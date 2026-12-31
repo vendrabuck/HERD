@@ -2002,24 +2002,6 @@ async def test_fork_resolve_unknown_topology_returns_none():
     assert pinned is None
 
 
-@pytest.mark.asyncio
-async def test_fork_resolve_missing_explicit_version_falls_through():
-    """An explicit parent_version_id that does not exist falls through to the
-    topology branch rather than returning the missing version."""
-    from app.services.fork_service import _resolve_parent_canvas
-
-    canvas = {"nodes": [{"id": "n1"}], "edges": []}
-    async with TestSession() as db:
-        topo_id, _ = await _make_parent_topology(db, canvas, with_version=False)
-        resolved_canvas, pinned = await _resolve_parent_canvas(
-            db, parent_topology_id=topo_id, parent_version_id=uuid.uuid4()
-        )
-    # The bogus version id resolved to nothing, so resolution used the topology's
-    # current canvas instead (unpinned, since the topology has no versions).
-    assert resolved_canvas == canvas
-    assert pinned is None
-
-
 def test_fork_node_to_device_map_skips_malformed_nodes():
     """node_to_device_map drops nodes missing an id or device id and nodes whose
     device id is not a UUID. The shared resolver moved to fork_save_service in P3a."""

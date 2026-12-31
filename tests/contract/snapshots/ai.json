@@ -1,6 +1,30 @@
 {
   "paths": [
     [
+      "GET",
+      "/admin/plans"
+    ],
+    [
+      "POST",
+      "/admin/plans"
+    ],
+    [
+      "GET",
+      "/admin/plans/{plan_id}"
+    ],
+    [
+      "POST",
+      "/admin/plans/{plan_id}/again"
+    ],
+    [
+      "POST",
+      "/admin/plans/{plan_id}/confirm"
+    ],
+    [
+      "POST",
+      "/admin/plans/{plan_id}/refine"
+    ],
+    [
       "POST",
       "/classify-purpose/preview"
     ],
@@ -177,6 +201,17 @@
       ],
       "type": "object"
     },
+    "ConfirmPlanRequest": {
+      "properties": {
+        "fingerprint": "string",
+        "passwords": "object",
+        "row_passwords": "object"
+      },
+      "required": [
+        "fingerprint"
+      ],
+      "type": "object"
+    },
     "DeviceConfigResult": {
       "properties": {
         "device_id": "string",
@@ -189,6 +224,19 @@
         "device_id",
         "role",
         "status"
+      ],
+      "type": "object"
+    },
+    "DraftPlanRequest": {
+      "properties": {
+        "template_id": "string",
+        "text": "string",
+        "topology_type": "string"
+      },
+      "required": [
+        "template_id",
+        "text",
+        "topology_type"
       ],
       "type": "object"
     },
@@ -315,6 +363,145 @@
       ],
       "type": "object"
     },
+    "PlanFieldResponse": {
+      "properties": {
+        "default": "anyOf",
+        "has_default": "boolean",
+        "key": "string",
+        "label": "string",
+        "options": "anyOf",
+        "required": "boolean",
+        "type": "string"
+      },
+      "required": [
+        "default",
+        "has_default",
+        "key",
+        "label",
+        "options",
+        "required",
+        "type"
+      ],
+      "type": "object"
+    },
+    "PlanPage": {
+      "properties": {
+        "items": "array",
+        "limit": "integer",
+        "skip": "integer",
+        "total": "integer"
+      },
+      "required": [
+        "items",
+        "limit",
+        "skip",
+        "total"
+      ],
+      "type": "object"
+    },
+    "PlanResponse": {
+      "properties": {
+        "confirmed_at": "anyOf",
+        "confirmed_by": "anyOf",
+        "created_at": "string",
+        "devices": "integer",
+        "explanation": "string",
+        "fields": "array",
+        "fingerprint": "string",
+        "finished_at": "anyOf",
+        "from_plan_id": "anyOf",
+        "id": "string",
+        "masked_lines": "array",
+        "mine": "boolean",
+        "outcomes": "object",
+        "person": "string",
+        "problem": "anyOf",
+        "refused": "integer",
+        "rows": "array",
+        "state": "string",
+        "template_name": "string",
+        "topology_type": "string"
+      },
+      "required": [
+        "confirmed_at",
+        "confirmed_by",
+        "created_at",
+        "devices",
+        "explanation",
+        "fields",
+        "fingerprint",
+        "finished_at",
+        "from_plan_id",
+        "id",
+        "masked_lines",
+        "mine",
+        "outcomes",
+        "person",
+        "problem",
+        "refused",
+        "rows",
+        "state",
+        "template_name",
+        "topology_type"
+      ],
+      "type": "object"
+    },
+    "PlanRowResponse": {
+      "properties": {
+        "marks": "#/components/schemas/RowMarks",
+        "name": "string",
+        "number": "integer",
+        "reason": "anyOf",
+        "refused": "anyOf",
+        "result": "anyOf",
+        "values": "object",
+        "waits_for": "array"
+      },
+      "required": [
+        "marks",
+        "name",
+        "number",
+        "refused",
+        "values",
+        "waits_for"
+      ],
+      "type": "object"
+    },
+    "PlanSummary": {
+      "properties": {
+        "confirmed_at": "anyOf",
+        "confirmed_by": "anyOf",
+        "created_at": "string",
+        "devices": "integer",
+        "finished_at": "anyOf",
+        "from_plan_id": "anyOf",
+        "id": "string",
+        "mine": "boolean",
+        "outcomes": "object",
+        "person": "string",
+        "refused": "integer",
+        "state": "string",
+        "template_name": "string",
+        "topology_type": "string"
+      },
+      "required": [
+        "confirmed_at",
+        "confirmed_by",
+        "created_at",
+        "devices",
+        "finished_at",
+        "from_plan_id",
+        "id",
+        "mine",
+        "outcomes",
+        "person",
+        "refused",
+        "state",
+        "template_name",
+        "topology_type"
+      ],
+      "type": "object"
+    },
     "PreviewClassifyRequest": {
       "properties": {
         "categories": "array",
@@ -399,6 +586,15 @@
       ],
       "type": "object"
     },
+    "RefinePlanRequest": {
+      "properties": {
+        "remark": "string"
+      },
+      "required": [
+        "remark"
+      ],
+      "type": "object"
+    },
     "RefineRequest": {
       "properties": {
         "feedback": "string"
@@ -407,6 +603,26 @@
         "feedback"
       ],
       "type": "object"
+    },
+    "RowMarks": {
+      "properties": {
+        "from_template": "array",
+        "missing": "array",
+        "name": "array",
+        "values": "object"
+      },
+      "required": [
+        "from_template",
+        "missing",
+        "name",
+        "values"
+      ],
+      "type": "object"
+    },
+    "RowOutcome": {
+      "properties": {},
+      "required": [],
+      "type": "string"
     },
     "SuggestIdentityRequest": {
       "properties": {

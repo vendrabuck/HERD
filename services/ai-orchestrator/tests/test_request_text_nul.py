@@ -39,6 +39,7 @@ SECRET_KEY = "3fcbb4bf16b0e162be24d2eb59065316c1e84194669ebf9270203280b18e18f7"
 
 _CANVAS = (CANVAS, "built into the topology canvas cabling stores (TOPO-SHAPE)")
 _TO_THE_MODEL = (NOT_STORED, "sent to the model only")
+_TYPED = (FORWARDED_TEXT, "to inventory, devices.field_data")
 CLASSIFICATION = {
     "AssistantRequest.question": (
         JSONB_COLUMN,
@@ -75,6 +76,14 @@ CLASSIFICATION = {
     "InternalClassifyRequest.categories[]": _TO_THE_MODEL,
     "InternalClassifyRequest.purpose": _TO_THE_MODEL,
     "InternalClassifyRequest.status": _TO_THE_MODEL,
+    "DraftPlanRequest.text": _TO_THE_MODEL,
+    "RefinePlanRequest.remark": _TO_THE_MODEL,
+    "ConfirmPlanRequest.fingerprint": (NOT_STORED, "compared with the plan's own"),
+    "ConfirmPlanRequest.passwords{key}": _TYPED,
+    "ConfirmPlanRequest.passwords{value}": _TYPED,
+    "ConfirmPlanRequest.row_passwords{key}": (NOT_STORED, "names a row of the plan"),
+    "ConfirmPlanRequest.row_passwords{value}{key}": _TYPED,
+    "ConfirmPlanRequest.row_passwords{value}{value}": _TYPED,
     "SuggestIdentityRequest.name": _TO_THE_MODEL,
     "SuggestIdentityRequest.description": _TO_THE_MODEL,
     "SuggestIdentityRequest.sections[]{key}": _TO_THE_MODEL,

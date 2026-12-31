@@ -86,6 +86,16 @@ class Reservation(Base):
     topology_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), nullable=True, index=True
     )
+    # The topology version a booking that starts at once was judged by when it named the
+    # revision its caller saw (RES-TOPO-9, migration 0030). Written in the INSERT of the
+    # booking and never again; `reservation_service._version_to_book` decides it. The
+    # reservation's fork is made from it whichever step makes the fork, and a fork create
+    # reads it with the device set (`fork_device_set.DeviceSet`), so no step passes one on.
+    # NULL for every other booking and every row from before the column: the fork is then
+    # made from the topology as it is stored at that moment. A bare UUID, like topology_id.
+    booked_topology_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), nullable=True
+    )
     topology_type: Mapped[TopologyType] = mapped_column(
         Enum(TopologyType, schema=_schema), nullable=False
     )
@@ -362,10 +372,14 @@ class Reservation(Base):
 # `port_claimed` is retried by the sweep (RES-FORK-2).
 WIRING_REFUSAL_PORT_CLAIMED = "port_claimed"
 WIRING_REFUSAL_DEVICE_NOT_IN_RESERVATION = "device_not_in_reservation"
+# Cabling no longer stores the version the reservation was booked from, which only the delete
+# of its topology takes away.
+WIRING_REFUSAL_TOPOLOGY_GONE = "topology_gone"
 WIRING_REFUSAL_OTHER = "other"
 WIRING_REFUSAL_REASONS = (
     WIRING_REFUSAL_PORT_CLAIMED,
     WIRING_REFUSAL_DEVICE_NOT_IN_RESERVATION,
+    WIRING_REFUSAL_TOPOLOGY_GONE,
     WIRING_REFUSAL_OTHER,
 )
 

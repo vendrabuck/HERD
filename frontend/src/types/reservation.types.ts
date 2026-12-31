@@ -146,7 +146,7 @@ export interface WiringRefusalPort {
 // equipment in between, which are never named. While `retrying` is true the
 // server keeps trying, and the field turns null once it succeeds.
 export interface WiringRefusal {
-  reason: "port_claimed" | "device_not_in_reservation" | "other";
+  reason: "port_claimed" | "device_not_in_reservation" | "topology_gone" | "other";
   retrying: boolean;
   ports: WiringRefusalPort[];
   other_ports: number;

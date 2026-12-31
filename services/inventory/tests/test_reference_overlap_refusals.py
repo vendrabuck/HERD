@@ -27,10 +27,9 @@ the resource's 404 (issue #1829), and so does a device update that carries `fiel
 when the device goes between its read of the device and its read of the template. So do
 every other read-back after a commit (a config version create or restore, a schedule, a
 dry-run confirm, a template, hypervisor, device group, or driver create, the internal
-status write) and a device deleted before its "No Pool" membership commits; a job whose
-device is deleted after the scheduler's claim is not fired. Each write that tells a
-duplicate apart (a device group create or update, a driver upload or update, a grant
-add, the "No Pool" membership, the startup seed) answers a duplicate only for a unique
+status write); a job whose device is deleted after the scheduler's claim is not fired.
+Each write that tells a duplicate apart (a device group create or update, a driver upload
+or update, a grant add, the startup seed) answers a duplicate only for a unique
 violation, and a grant add whose group is deleted answers the group's 404.
 
 The races here run through the real routes on a file-backed SQLite with foreign keys
@@ -1199,22 +1198,7 @@ async def test_a_job_deleted_between_its_claim_and_the_read_back_is_not_fired(
     assert await _count(sessions, DeviceConfigApplyJob) == 0
 
 
-# ---- a device deleted before its "No Pool" membership is written (INV-DEV-4) ----
-
-
-@contextmanager
-def _before_the_no_pool_lookup(step):
-    """The write awaits `step()` once, just before it looks up the "No Pool" group."""
-    real = device_group_service.get_no_pool_group
-    pending = [step]
-
-    async def lookup(db):
-        if pending:
-            await pending.pop()()
-        return await real(db)
-
-    with patch.object(device_group_service, "get_no_pool_group", lookup):
-        yield pending
+# ---- a device or dynamic instance create and its "No Pool" membership (INV-DEV-4, INV-DYN-6) ----
 
 
 @pytest.fixture
@@ -1253,22 +1237,21 @@ async def dynamic_template(sessions, hypervisor):
 
 
 @pytest.mark.parametrize("create", ["device create", "dynamic instance create"])
-async def test_a_device_deleted_before_its_no_pool_membership_answers_404(
+async def test_a_device_deleted_once_it_is_stored_in_its_group_answers_404(
     client, sessions, no_pool, device_template, dynamic_template, create
 ):
-    """The create committed the device, then another request deleted it before the
-    "No Pool" membership was written: the foreign key refuses the membership
-    (SQLSTATE 23503), its rollback expires the device the session held, and the
-    read-back that follows finds no row; the answer is the unknown device's 404,
-    never a 500, and nothing is stored."""
+    """The create committed the device with its "No Pool" membership, then another request
+    deleted it: the read-back finds no row, the answer is the unknown device's 404, never a
+    500, and nothing is stored."""
     template = device_template if create == "device create" else dynamic_template
 
     async def delete_the_new_device():
         async with sessions() as s:
-            await s.execute(delete(Device).where(Device.template_id == template.id))
+            deleted = await s.execute(delete(Device).where(Device.template_id == template.id))
+            assert deleted.rowcount == 1
             await s.commit()
 
-    with _before_the_no_pool_lookup(delete_the_new_device) as pending:
+    with _after_the_first_commit(delete_the_new_device) as pending:
         resp = await _post_device_create(client, sessions, create, template)
 
     assert pending == []
@@ -1325,12 +1308,6 @@ async def _refusable_write(sessions, write: str, device_template):
         return lambda: _in_session(
             sessions, lambda db: driver_service.update_driver(db, driver.id, "drv-renamed", None)
         )
-    if write == "no pool membership":
-        await _add(sessions, DeviceGroup(name="No Pool"))
-        (device,) = await _add(sessions, _device(device_template.id))
-        return lambda: _in_session(
-            sessions, lambda db: device_group_service.add_device_to_no_pool(db, device.id)
-        )
     if write == "user group grant":
         (group,) = await _add(sessions, DeviceGroup(name=f"grp-{uuid.uuid4().hex[:8]}"))
         return lambda: _in_session(
@@ -1355,7 +1332,6 @@ REFUSABLE = [
     "device group update",
     "driver create",
     "driver update",
-    "no pool membership",
     "user group grant",
     "no pool seed",
 ]
@@ -1365,8 +1341,8 @@ REFUSABLE = [
 async def test_a_refusal_that_is_not_a_unique_violation_is_never_answered_as_one(
     sessions, device_template, write
 ):
-    """A refusal of another class (here 23514) is not a taken name, an existing
-    membership, or a concurrent duplicate: it propagates as raised (a 500 on a route),
+    """A refusal of another class (here 23514) is not a taken name or a
+    concurrent duplicate: it propagates as raised (a 500 on a route),
     never the duplicate answer (issue #1829)."""
     refusal = _refusal("23514")
     run = await _refusable_write(sessions, write, device_template)
@@ -1384,15 +1360,14 @@ async def test_a_refusal_that_is_not_a_unique_violation_is_never_answered_as_one
 @pytest.mark.parametrize("write", REFUSABLE)
 async def test_a_unique_violation_keeps_its_documented_answer(sessions, device_template, write):
     """The other half: a unique violation (23505) still answers what it always did, a
-    taken name's 409, or, for a membership, a grant, and the startup seed, nothing
-    raised at all."""
+    taken name's 409, or, for a grant and the startup seed, nothing raised at all."""
     run = await _refusable_write(sessions, write, device_template)
     with (
         patch.object(driver_service, "upload_object", new=_upload_stored),
         patch.object(driver_service, "delete_object", new=_upload_stored),
         _commit_refused(_refusal("23505")) as done,
     ):
-        if write in ("no pool membership", "user group grant", "no pool seed"):
+        if write in ("user group grant", "no pool seed"):
             await run()
         else:
             with pytest.raises(HTTPException) as refused:

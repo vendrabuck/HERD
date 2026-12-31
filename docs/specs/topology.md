@@ -986,9 +986,14 @@ PUT and restore (TOPO-FORK-11, TOPO-FORK-12), and over a fork's wired lines on
   it asks for the edit lock cannot leave the newest version with another canvas than the row.
   The physical cables and the device types the judgment reads are of their own moments. The
   person's validate answers none of the three. Reservations holds a booking to the revision
-  and makes its fork from the version (RES-TOPO-7, RES-TOPO-9 in `reservations.md`). \
-  Enforced in: `services/cabling/app/services/version_service.py` (`read_stored_topology`); `services/cabling/app/routes/topologies.py` (`validate_topology_internal`); `services/cabling/app/routes/versions.py` (`restore_version`); `services/cabling/app/schemas/topology.py` (`StoredTopologyValidationResponse`) \
-  Pinned by: `services/cabling/tests/test_validate_says_what_it_judged.py` (`test_it_names_the_state_each_kind_of_write_leaves`, `test_the_newest_version_is_the_topologys_own`, `test_canvas_and_revision_come_from_one_statement`, `test_a_save_during_the_judgment_changes_nothing_it_answers`, `test_a_save_under_a_restore_leaves_the_newest_version_the_stored_canvas`, `test_a_topology_deleted_under_a_restore_is_a_404`, `test_a_topology_that_is_not_stored_is_a_404_reservations_knows_by_its_detail`, `test_the_answer_only_adds_to_what_an_older_reservations_reads`); `services/cabling/tests/test_topology_save_precondition_live_pg.py` (`test_a_save_beside_a_restore_waits_and_the_newest_version_stays_the_stored_canvas`)
+  and makes its fork from the version (RES-TOPO-7, RES-TOPO-9 in `reservations.md`).
+  A caller may name a `version_id` to be judged in place of what the topology holds now, for
+  a reservation whose fork is still to be made from it (RES-PATCH-8): the answer's `name` and
+  `version_id` are then that version's, and its `revision` is null, since a version does not
+  keep the count it was made at. A version the topology does not have is the 404 of a
+  topology that is not stored. \
+  Enforced in: `services/cabling/app/services/version_service.py` (`read_stored_topology`, `read_topology_version`); `services/cabling/app/routes/topologies.py` (`validate_topology_internal`); `services/cabling/app/routes/versions.py` (`restore_version`); `services/cabling/app/schemas/topology.py` (`StoredTopologyValidationResponse`) \
+  Pinned by: `services/cabling/tests/test_validate_says_what_it_judged.py` (`test_it_names_the_state_each_kind_of_write_leaves`, `test_the_newest_version_is_the_topologys_own`, `test_canvas_and_revision_come_from_one_statement`, `test_a_save_during_the_judgment_changes_nothing_it_answers`, `test_a_save_under_a_restore_leaves_the_newest_version_the_stored_canvas`, `test_a_topology_deleted_under_a_restore_is_a_404`, `test_a_topology_that_is_not_stored_is_a_404_reservations_knows_by_its_detail`, `test_the_answer_only_adds_to_what_an_older_reservations_reads`); `services/cabling/tests/test_the_version_a_fork_is_made_from.py` (`test_the_validation_judges_the_version_named_and_answers_no_revision_for_it`, `test_a_version_the_topology_does_not_have_is_a_404_not_the_newest`); `services/cabling/tests/test_topology_save_precondition_live_pg.py` (`test_a_save_beside_a_restore_waits_and_the_newest_version_stays_the_stored_canvas`)
 
 **Out of scope.** What reservations does with the answer is `reservations.md`
 (RES-TOPO-1 to RES-TOPO-6, RES-PATCH-8). The AI commit flow's use of the user-facing
@@ -1162,11 +1167,13 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   header is 422. \
   Enforced in: `services/cabling/app/routes/forks.py` (`_check_internal_token`); `services/common/herd_common/internal_auth.py` (`internal_token_matches`) \
   Pinned by: `services/cabling/tests/test_forks.py` (`test_create_fork_requires_internal_token`, `test_save_fork_requires_internal_token`); `services/cabling/tests/test_fork_by_device.py` (`test_wrong_token_is_403`, `test_missing_token_is_422`)
-- **TOPO-FORK-2.** Create forks from the explicit `parent_version_id` when it exists and
-  pins it; otherwise from the parent topology's latest version, pinned; otherwise from
+- **TOPO-FORK-2.** Create forks from the explicit `parent_version_id` and pins it. A named
+  version that is not stored is 409 `{"error": "fork_parent_version_gone", "message": "The
+  topology version this reservation was booked from is gone"}` and writes nothing, whatever
+  the topology holds now (RES-TOPO-9 in `reservations.md`). With none named it forks from the parent topology's latest version, pinned; otherwise from
   the topology's live canvas, unpinned; with no topology at all, from a null canvas. \
   Enforced in: `services/cabling/app/services/fork_service.py` (`_resolve_parent_canvas`) \
-  Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_fork_resolve_explicit_version_pins_it`, `test_fork_resolve_missing_explicit_version_falls_through`, `test_fork_resolve_topology_without_versions_uses_live_canvas`, `test_fork_resolve_unknown_topology_returns_none`); `services/cabling/tests/test_forks.py` (`test_create_fork_no_topology_creates_empty_fork`)
+  Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_fork_resolve_explicit_version_pins_it`, `test_fork_resolve_topology_without_versions_uses_live_canvas`, `test_fork_resolve_unknown_topology_returns_none`); `services/cabling/tests/test_forks.py` (`test_create_fork_no_topology_creates_empty_fork`); `services/cabling/tests/test_the_version_a_fork_is_made_from.py` (`test_the_fork_is_made_of_the_version_named_and_pins_it`, `test_a_version_that_is_gone_makes_no_fork_of_another`)
 - **TOPO-FORK-3.** Create requires `member_device_ids` (422 without it); a forked canvas
   naming a device node outside it is 409 `{"error": "fork_device_not_member",
   "device_ids": [...]}` and writes nothing. Transit devices are not checked and admins
@@ -1189,9 +1196,13 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   Enforced in: `services/cabling/app/services/fork_service.py` (`create_fork`); `services/cabling/app/services/l3_intent.py` (`parse_l3_intent_tolerant`) \
   Pinned by: `services/cabling/tests/test_fork_l3_routes.py` (`test_create_fork_inserts_l3_routes`, `test_create_fork_drops_malformed_node_with_warning_writes_other_routes`, `test_create_fork_makes_no_inventory_call`, `test_create_fork_leaves_validated_config_version_id_null`)
 - **TOPO-FORK-7.** Create answers 201 with the fork id and its highest version number,
-  also when it returned an existing fork. \
-  Enforced in: `services/cabling/app/routes/forks.py` (`create_fork_internal`) \
-  Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_forks_route_handler_returns_version_number`)
+  also when it returned an existing fork, whose parent version may be gone by then. Creates
+  of one reservation at the same moment make one fork: the second reads again once it has
+  the row of the device set number (TOPO-ORDER-3), which each takes and holds to its commit,
+  so it answers the first one's fork and never refuses its own reservation's ports as another
+  booking's. \
+  Enforced in: `services/cabling/app/routes/forks.py` (`create_fork_internal`); `services/cabling/app/services/fork_service.py` (`create_fork`) \
+  Pinned by: `services/cabling/tests/test_route_handlers_direct.py` (`test_forks_route_handler_returns_version_number`); `services/cabling/tests/test_the_version_a_fork_is_made_from.py` (`test_a_create_sent_again_answers_the_fork_there_is_though_its_version_is_gone`, `test_two_creates_of_one_reservation_at_once_make_one_fork_and_refuse_neither`); `services/reservations/tests/test_booked_revision_live_pg.py` (`test_the_steps_race_for_one_reservation_beside_a_save`)
 - **TOPO-FORK-8.** Fork create records the request's `created_by` on the rows it writes,
   `system` when absent. \
   Enforced in: `services/cabling/app/routes/forks.py` (`create_fork_internal`) \

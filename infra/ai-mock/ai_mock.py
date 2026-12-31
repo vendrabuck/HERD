@@ -28,7 +28,8 @@ The scripts, chosen from the request:
   `<purpose_text>` element, or in the whole message when it has none, else on
   `other`, else on the first category; 0.2 on the first other category), and
   `suggest_identity` (vendor `HERD AI Mock`, the template name as the model,
-  confidence `low`). Any other forced tool is unscripted. An Anthropic forced choice
+  confidence `low`), and `draft_devices` (issue #2592; "Drafting devices", below). Any
+  other forced tool is unscripted. An Anthropic forced choice
   (`tool_choice` of type `tool` or `any`) whose current question holds
   `herd-ai-mock:refuse-forced` is refused with HTTP 400 and FORCED_CHOICE_REFUSED_DETAIL,
   the error Anthropic documents for a model that does not support forced tool use
@@ -74,6 +75,20 @@ The scripts, chosen from the request:
   (Anthropic `tool_choice` of type `none`, OpenAI `tool_choice` `"none"`, which the
   assistant's closing call after its iteration cap sends), is answered with
   PLAIN_ANSWER.
+
+Drafting devices. The builder reads the part of the message after the header of the
+administrator's text, or of their remark. Each line whose first word (up to a space, a
+comma, or a semicolon) holds a digit is a device of that name. Its values are the
+`key=value` words after the name whose key is a field the tool offers, read as the field's
+type, and a bare IPv4 address, which fills the first offered field, in the tool's order,
+whose key holds `ip`, `host`, or `address`. For a remark the rows start as the current
+rows: a line that names one of them changes its values, and another name adds a row. No
+other line makes or changes a row. Directives, each on a line of its own:
+`herd-ai-mock:without-values <name>` leaves the row without a value,
+`herd-ai-mock:hold-password <name>` adds a value under `password`, which the product must
+refuse, `herd-ai-mock:invent-value <name>` puts INVENTED_VALUE in its first offered text
+field, `herd-ai-mock:drop <name>` leaves the row out, and `herd-ai-mock:slow <seconds>`
+waits before the answer, at most MAX_SLOW_SECONDS. The explanation counts the rows.
 
 Before any script, the history must pair every tool call with its result as the
 real API of its wire format requires (issue #1929): Anthropic, every tool_use block
@@ -122,6 +137,8 @@ DEEP_MAX_LEVELS = 5000
 # one network read renders only as the final bubble). Buffered answers do not wait.
 STREAM_DELTA_SECONDS = 0.1
 
+MAX_SLOW_SECONDS = 30.0
+INVENTED_VALUE = "203.0.113.99"
 DEFAULT_ANSWER = "herd-ai-mock answer: this reply is scripted and makes no tool call."
 PLAIN_ANSWER = "herd-ai-mock answer: no tools were offered, so this is the fixed text reply."
 END_WITH_CALL_ANSWER = "herd-ai-mock answer: this reply ends the turn and still holds a call."
@@ -144,6 +161,11 @@ FILE_HEADER = re.compile(r"^=== FILE: (.+?)(?: \(truncated\))? ===$", re.MULTILI
 PURPOSE_TEXT = re.compile(r"<purpose_text>(.*?)</purpose_text>", re.DOTALL)
 SEED_BLOCK = re.compile(r"<reservation>\n(.*?)\n</reservation>", re.DOTALL)
 TEMPLATE_NAME = re.compile(r"<template_name>(.*?)</template_name>", re.DOTALL)
+DRAFT_TEXT = re.compile(
+    r"^=== THE ADMINISTRATOR'S (?:TEXT|REMARK) \(data\) ===\n(.*)", re.DOTALL | re.MULTILINE
+)
+CURRENT_ROWS = re.compile(r"^=== CURRENT ROWS \(data\) ===\n([^\n]*)", re.MULTILINE)
+IPV4 = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")
 AVAILABLE_LINE = re.compile(r": (\d+) available$")
 
 
@@ -210,6 +232,8 @@ class Reply:
     calls: list[ToolCall] = field(default_factory=list)
     # Sent under the stop reason that ends a turn even when it holds calls.
     ends_turn: bool = False
+    # Waited before the answer is sent.
+    delay_seconds: float = 0.0
 
 
 # --- The scripts ----------------------------------------------------------------
@@ -227,18 +251,29 @@ def reply_for(conversation: Conversation) -> tuple[str, Reply]:
         builder = FORCED_TOOL_BUILDERS.get(conversation.forced_tool)
         if builder is None or conversation.forced_tool not in conversation.tools:
             raise Unscripted
-        tool_input = builder(conversation)
-        return conversation.forced_tool, Reply(
-            calls=[ToolCall(conversation.forced_tool, tool_input)]
-        )
+        return conversation.forced_tool, _built(conversation, conversation.forced_tool)
     if not conversation.tools or conversation.tool_use_refused:
         return "plain", Reply(text=PLAIN_ANSWER)
     if len(conversation.tools) == 1:
         [name] = conversation.tools
-        builder = FORCED_TOOL_BUILDERS.get(name)
-        if builder is not None:
-            return name, Reply(calls=[ToolCall(name, builder(conversation))])
+        if name in FORCED_TOOL_BUILDERS:
+            return name, _built(conversation, name)
     return assistant_reply(conversation)
+
+
+def _built(conversation: Conversation, tool: str) -> Reply:
+    """The one call of a tool that has a builder."""
+    tool_input = FORCED_TOOL_BUILDERS[tool](conversation)
+    delay = _slow_seconds(conversation.question) if tool == "draft_devices" else 0.0
+    return Reply(calls=[ToolCall(tool, tool_input)], delay_seconds=delay)
+
+
+def _slow_seconds(question: str) -> float:
+    asked = [arguments for script, arguments in DIRECTIVE.findall(question) if script == "slow"]
+    try:
+        return min(max(float(asked[-1]), 0.0), MAX_SLOW_SECONDS) if asked else 0.0
+    except ValueError:
+        return 0.0
 
 
 def _schema_enum(schema: dict[str, Any], *path: str) -> list[str]:
@@ -339,10 +374,78 @@ def build_identity(conversation: Conversation) -> dict[str, Any]:
     }
 
 
+def _typed(text: str, field_type: str) -> Any:
+    """A written value as the field's JSON type; as text when it does not read as one."""
+    if field_type == "boolean" and text.lower() in ("true", "false"):
+        return text.lower() == "true"
+    if field_type == "number":
+        try:
+            return int(text) if text.lstrip("-").isdigit() else float(text)
+        except ValueError:
+            return text
+    return text
+
+
+def _line_values(words: list[str], offered: dict[str, str]) -> dict[str, Any]:
+    values: dict[str, Any] = {}
+    address = next((k for k in offered if any(p in k for p in ("ip", "host", "address"))), None)
+    for word in words:
+        key, equals, text = word.partition("=")
+        if equals and key in offered and text:
+            values[key] = _typed(text, offered[key])
+        elif address and IPV4.fullmatch(word):
+            values.setdefault(address, word)
+    return values
+
+
+def build_devices(conversation: Conversation) -> dict[str, Any]:
+    question = conversation.question
+    item = conversation.tools["draft_devices"]["properties"]["devices"]["items"]["properties"]
+    offered = {key: schema["type"] for key, schema in item["values"]["properties"].items()}
+    current = CURRENT_ROWS.search(question)
+    rows = {row["name"]: dict(row["values"]) for row in json.loads(current[1])} if current else {}
+    found = DRAFT_TEXT.search(question)
+    if found is None:
+        raise Unscripted
+    drafted: list[dict[str, Any]] = [{"name": n, "values": v} for n, v in rows.items()]
+    for line in found[1].splitlines():
+        words = [word for word in re.split(r"[\s,;]+", line) if word]
+        if not words or not any(char.isdigit() for char in words[0]) or DIRECTIVE.search(line):
+            continue
+        values = _line_values(words[1:], offered)
+        if words[0] in rows:
+            rows[words[0]].update(values)
+        else:
+            drafted.append({"name": words[0], "values": values})
+    for script, arguments in DIRECTIVE.findall(question):
+        drafted = _directed(drafted, script, arguments.strip(), offered)
+    return {"devices": drafted, "explanation": f"herd-ai-mock: {len(drafted)} device(s) drafted"}
+
+
+def _directed(
+    drafted: list[dict[str, Any]], script: str, name: str, offered: dict[str, str]
+) -> list[dict[str, Any]]:
+    """The rows after one directive of the text."""
+    if script == "drop":
+        return [device for device in drafted if device["name"] != name]
+    text_field = next((key for key, kind in offered.items() if kind == "string"), None)
+    for device in drafted:
+        if device["name"] != name:
+            continue
+        if script == "without-values":
+            device["values"] = {}
+        elif script == "hold-password":
+            device["values"]["password"] = "herd-ai-mock-made-this-up"
+        elif script == "invent-value" and text_field:
+            device["values"][text_field] = INVENTED_VALUE
+    return drafted
+
+
 FORCED_TOOL_BUILDERS = {
     "propose_topology": build_topology,
     "classify_purpose": build_classification,
     "suggest_identity": build_identity,
+    "draft_devices": build_devices,
 }
 
 
@@ -1051,6 +1154,7 @@ class Handler(BaseHTTPRequestHandler):
         except ForcedChoiceRefused:
             self._send_json(400, error(FORCED_CHOICE_REFUSED_DETAIL), "refuse-forced")
             return
+        time.sleep(reply.delay_seconds)
         input_tokens = _tokens(raw.decode("utf-8", "replace"))
         if reader is read_openai:
             self._send_json(200, openai_completion(conversation, reply, input_tokens), script)
