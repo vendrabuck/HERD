@@ -207,7 +207,8 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   cap keeps `max_tokens` and an unknown reason keeps `other`, whatever they hold. So the
   assistant loop runs such a call (AI-LOOP-2), whatever tool choice the request sent;
   the closing call, which has no loop after it, does not (AI-LOOP-9). The anthropic
-  provider maps the endpoint's own value and corrects nothing. \
+  provider maps the endpoint's own value and corrects nothing.
+  Known gap, see #2221. \
   Enforced in: `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`_stop_reason_from_anthropic`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_stop_reason_from_openai`, `_stop_reason_of_reply`) \
   Pinned by: `services/ai-orchestrator/tests/test_anthropic_provider.py` (`test_stop_reason_normalization`); `services/ai-orchestrator/tests/test_openai_provider.py` (`test_stop_reason_normalization`, `test_a_reply_holding_a_call_stops_on_tool_use_only_over_end_turn`, `test_a_reply_holding_no_call_keeps_the_mapped_reason`, `test_a_forced_call_over_the_wire`); `services/ai-orchestrator/tests/test_assistant_loop_ending_tool_call_route.py` (`test_calls_an_openai_reply_holds_under_stop_are_dispatched`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_a_call_the_mock_sends_under_stop_is_dispatched_on_openai_compat`)
 - **AI-PROV-15.** The anthropic stream forwards only non-empty text deltas (a reasoning
@@ -1313,7 +1314,8 @@ route `POST /commit` (body `CommitRequest`); the flow in
   `unknown`) (issue #2220, before
   which the commit sent the same delete and answered AI-COMMIT-12's 502 whatever became of
   it). A create that timed out or lost its connection is not this case: it is
-  AI-COMMIT-12's. \
+  AI-COMMIT-12's.
+  Known gap, see #2554. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`commit_proposal`, `_create_reservation`, `_booking_refusal`, `_booked_id`, `_refused`, `_unreachable_lines`, `_unreadable_refusal`, `_delete_topology`, `_reservation_holds_topology`, `BOOKED_TEXT`, `NOT_BOOKED_TEXT`, `MAYBE_BOOKED_TEXT`, `BOOKING_ANSWER_UNREADABLE`, `BOOKING_ANSWER_ERROR`, `NO_CONFIG_APPLIED_TEXT`, `LINES_NOT_WIREABLE_TEXT`, `_window_conflicts`, `_roles_not_found`, `_as_uuid`, `RESERVATION_WINDOW_CONFLICT_ERROR`) \
   Pinned by: `services/ai-orchestrator/tests/test_commit.py` (`test_commit_names_a_device_reservations_did_not_find_by_its_role`, `test_commit_keeps_the_text_relay_for_missing_ids_it_cannot_read`, `test_commit_names_lines_the_booking_found_unwireable_as_its_own_check_does`, `test_commit_answers_fixed_words_for_unreachable_edges_it_cannot_read`, `test_commit_answers_fixed_words_for_a_422_body_it_cannot_read`, `test_commit_takes_unreachable_edges_only_from_a_422`, `test_commit_rolls_back_topology_when_canvas_save_fails`, `test_commit_rolls_back_topology_when_reservation_fails`, `test_commit_rejects_unwireable_topology_with_structured_detail`, `test_commit_relays_a_window_conflict_as_its_structured_list`, `test_commit_relays_an_entry_of_the_device_id_alone_beside_one_with_times`, `test_commit_relays_every_conflict_in_reservations_order`, `test_commit_matches_a_device_spelled_another_way_as_the_same_uuid`, `test_commit_keeps_the_text_relay_for_a_409_it_cannot_read`, `test_commit_keeps_the_text_relay_for_another_status_with_a_conflicts_list`, `test_commit_reads_a_conflicts_list_only_beside_a_sentence`); `services/ai-orchestrator/tests/test_commit_peer_answers.py` (`test_an_unreadable_booking_is_told_by_what_became_of_the_delete`, `test_every_success_status_with_no_usable_body_is_judged_by_the_delete`, `test_a_booked_answer_it_cannot_read_keeps_the_booking_and_says_so`, `test_a_redirect_is_neither_a_success_nor_a_status_to_relay`); `services/ai-orchestrator/tests/test_commit_unknown_outcome.py` (`test_a_booking_that_ended_in_a_500_is_told_by_what_became_of_the_delete`, `test_a_refused_booking_is_rolled_back_with_its_own_status`); `tests/integration/test_ai_commit_route.py` (`test_commit_refused_for_a_booked_window_relays_the_conflict_list`)
 - **AI-COMMIT-12.** The topology is deleted only when no live reservation holds it or will be
@@ -1431,7 +1433,8 @@ route `POST /commit` (body `CommitRequest`); the flow in
   outcome and counts as `unknown`, with no run id and the error `not confirmed: execution's
   answer could not be read, and the configure may have been applied; check the device`; one
   warning `ai_commit_config_push_answer_unreadable` logs the device id, the status, and the
-  reason code. The commit answers 200 with the reservation's id all the same (issue #2220). \
+  reason code. The commit answers 200 with the reservation's id all the same (issue #2220).
+  Known gap, see #2562. \
   Enforced in: `services/ai-orchestrator/app/services/committer.py` (`_push_result`, `PUSH_ANSWER_UNREADABLE_TEXT`) \
   Pinned by: `services/ai-orchestrator/tests/test_committer_error_paths.py` (`test_apply_configs_handles_non_json_success_body`, `test_apply_configs_non_success_status_marks_failed`); `services/ai-orchestrator/tests/test_commit_peer_answers.py` (`test_a_push_answer_it_cannot_read_is_reported_as_not_confirmed`, `test_a_push_answer_with_a_status_and_no_run_id_is_its_outcome`); `services/ai-orchestrator/tests/test_commit_refusal_text.py` (`test_the_error_of_a_failed_run_is_shown_by_the_same_rule`)
 - **AI-COMMIT-18.** Commit makes no model call and is not gated on provider configuration
@@ -1616,7 +1619,8 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_later_turn_reads_neither_the_reservation_nor_its_devices`)
 - **AI-CONV-6.** A turn is one transaction: the new user message is only flushed, and is
   committed together with the reply; a turn that fails without a side effect leaves no
-  conversation row or trailing user message behind. \
+  conversation row or trailing user message behind.
+  Known gap, see #2557. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_prepare_turn`, `_store_turn`, `_discard_turn`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant.py` (`test_buffered_failure_leaves_no_orphan_and_next_turn_succeeds`, `test_stream_failure_leaves_no_orphan_and_next_turn_succeeds`, `test_stream_no_answer_leaves_no_orphan`)
 - **AI-CONV-7.** Each loop iteration is stored as an `ASSISTANT` message with every block
@@ -1937,7 +1941,8 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   exactly one frame: `error` `Assistant call failed` after a rollback, with the exception
   logged and never sent. An exception from the loop after a write landed, or may have,
   keeps the turn and
-  ends in `done` with `incomplete: "ai_error"` (AI-TURN-6). \
+  ends in `done` with `incomplete: "ai_error"` (AI-TURN-6).
+  Known gap, see #2559. \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_finish_turn`, `_read_failure`, `ASSISTANT_CALL_FAILED_DETAIL`) \
   Pinned by: `services/ai-orchestrator/tests/test_reservation_assistant_stream_terminal.py` (`test_unexpected_exception_mid_stream_ends_in_one_error_frame`, `test_unexpected_exception_rolls_back_and_next_turn_succeeds`, `test_unexpected_exception_after_a_landed_write_keeps_the_turn`, `test_persist_failure_after_a_finished_answer_ends_in_one_error_frame`, `test_failure_to_save_an_incomplete_turn_still_ends_in_one_error_frame`); `services/ai-orchestrator/tests/test_assistant_unknown_write_route.py` (`test_an_unnamed_exception_after_a_write_nobody_confirmed_keeps_the_turn`); `services/ai-orchestrator/tests/test_assistant_one_loop.py` (`test_a_turn_that_cannot_be_saved_is_rolled_back_logged_and_told_as_failed`)
 - **AI-STREAM-7.** The turn is saved before its `done` frame is sent, so a streamed
@@ -2664,7 +2669,8 @@ preview (section 8.12), and the reservations sweep and Classify now route
   device makes no further inventory call); a device that read gave no name (an empty
   name, a 404, a failed read) is `unknown`, and no line carries a device id (issue
   #2149; before, each line read `device <id>: ...`). A template with no name is
-  `unknown` too, never its id. \
+  `unknown` too, never its id.
+  Known gap, see #2339. \
   Enforced in: `services/ai-orchestrator/app/services/purpose_signals.py` (`gather_internal_signals`, `_read_devices_internal`, `_topology_block_internal`, `_gather_config_apply_jobs_block`, `_device_name`, `UNNAMED_DEVICE`, `_gather_fork_block`) \
   Pinned by: `services/ai-orchestrator/tests/test_purpose_signals.py` (`test_internal_signals_include_all_structured_signals`, `test_internal_config_apply_jobs_never_include_config_contents`, `test_transcripts_included_when_flag_on`, `test_transcripts_omitted_when_flag_off`, `test_a_config_apply_job_line_names_its_device_never_its_id`, `test_the_job_lines_reuse_the_topology_reads`)
 - **AI-PURPOSE-7.** A signal fetch that fails with an HTTP error or a malformed body is
@@ -2933,7 +2939,8 @@ plain sentences.
   an object's `message`, or a validation list; `Failed to generate topology` is only for an answer with no usable
   reason, and for no answer (issue #2338).
   Each unwireable connection reads `<role> to <role>`, each role through `isolated`
-  (`formatUnconnectableDetail`), and the toast takes `BREAK_ANYWHERE_CLASS` (issue #1854). \
+  (`formatUnconnectableDetail`), and the toast takes `BREAK_ANYWHERE_CLASS` (issue #1854).
+  Known gap, see #2491. \
   Enforced in: `frontend/src/components/topology-editor/AIDialog.tsx` (`AIDialog`); `frontend/src/lib/errors.ts` (`formatUnconnectableDetail`, `dailyAiLimitText`, `errorDetail`); `frontend/src/lib/operatorText.ts` (`isolated`, `BREAK_ANYWHERE_CLASS`) \
   Pinned by: `frontend/src/test/components/AIDialog.test.tsx` (`disables Generate when the prompt is empty`, `surfaces the server detail on a 503 and never names ANTHROPIC_API_KEY`, `falls back to a provider-agnostic 503 message when the body has no detail`, `names each unwireable connection on the structured 422`, `prefixes a 400 with Upload rejected (#1040)`, `says when the daily AI limit resets, in the person's own time zone, on a 429 (issue #2338)`, `says the daily AI limit is reached, with no time, on a 429 with %s (issue #2338)`, `shows the server's reason on %s (issue #2338)`, `keeps the fixed sentence for %s (issue #2338)`, `toasts the 502 upstream detail`, `toasts the service's 504 sentence when the model did not answer in time (issue #2034)`, `names the timeout when a 504 carries no detail, as a gateway's does (issue #2034)`); `frontend/src/test/lib/errors.test.ts` (`renders one 'source to target' line per pair under the message`, `holds a role name with a stray U+2069, an open isolate, or a separator inside its isolate (issue #1854)`, `dailyAiLimitText (issue #2338)`)
 - **AI-UI-3.** `topologyUnconnectableDetail` narrows only a 422 whose detail has
@@ -2966,7 +2973,8 @@ plain sentences.
   name, `Unknown device` for a missing one, never an id). With no answer in hand nothing
   is marked, so every device is placed and the draft's save decides (RES-FORK-4). A
   proposal is not judged when it arrives, nor on Accept, which books a reservation of the
-  caller's own. \
+  caller's own.
+  Known gap, see #2244. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`handleProposalAccept`, `handleProposalModify`, `handleProposalReject`); `frontend/src/stores/topologyStore.ts` (`acceptProposalNodes`); `frontend/src/lib/ownerDeviceAccess.ts` (`ownerCannotSeeProposedText`); `frontend/src/components/topology-editor/AIProposalBar.tsx` (`AIProposalBar`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorOwnerDeviceAccess.test.tsx` (`Modify leaves a proposal's marked devices out, names them, and places the rest`, `Modify places a proposal whose devices the owner can see, with no refusal`, `Modify places every device of a proposal while %s`); `frontend/src/test/lib/ownerDeviceAccess.test.ts` (`names every device left out of a proposal, with words for a name it lacks`); `frontend/src/test/pages/TopologyEditorPage.AIProposal.test.tsx` (`accept opens the AI commit dialog with the pending proposal`, `modify accepts the ghost nodes for editing, shows a toast, and clears the proposal bar`, `reject removes the ghost nodes and clears the proposal bar`, `committing the AI proposal clears the proposal, rejects the ghost nodes, and navigates to the new topology`); `frontend/src/test/pages/TopologyEditorProposalNotSaved.test.tsx` (`Modify makes the next draft hold the items, without the mark`, `a line drawn to a proposed device is not sent, and Reject takes it off with the device`)
 - **AI-UI-6.** The commit dialog defaults the name to `AI: <purpose> (<time>)`, refuses an
@@ -2974,7 +2982,8 @@ plain sentences.
   attachment edges. The name input takes at most 100 UTF-16 units (`maxLength`), so never
   more characters than AI-COMMIT-2 allows, and the default fits in them: a long purpose
   is cut from its end, never inside a surrogate pair, and the prefix and the time are
-  kept whole. \
+  kept whole.
+  Known gap, see #2347. Known gap, see #2404. \
   Enforced in: `frontend/src/components/topology-editor/AICommitDialog.tsx` (`CommitForm`, `defaultTopologyName`, `TOPOLOGY_NAME_MAX_LENGTH`) \
   Pinned by: `tests/unit/test_topology_name_bound_parity.py` (`test_ai_commit_dialog_holds_a_topology_name_to_cablings_bound`); `frontend/src/test/components/AICommitDialog.test.tsx` (`renders the commit form with a default topology name and device summary`, `keeps a short purpose whole`, `cuts a long purpose so the name fits in 100, keeping the prefix and the time`, `never splits a surrogate pair at the cut`, `limits the name input to 100 characters`, `toasts an error when end time is not after start time`, `forwards elements and their attachment edges in the commit body`)
 - **AI-UI-7.** `aiCommitTopologyUnwireableDetail` narrows only a 422 with
@@ -3039,7 +3048,8 @@ plain sentences.
   earlier dialog's turn stored after the reopened tab mounted is resent too; the label
   under the input and Start new conversation use the same choice, read at each render, so
   until the tab next renders (a keystroke, or showing the tab) the label can still say a
-  new conversation will start. \
+  new conversation will start.
+  Known gap, see #2558. \
   Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `sessionStorageKey`, `storedConversationId`, `resetCountKey`, `storedResetCount`, `markReset`, `resetConversation`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`assistant-panel`); `frontend/src/api/ai.ts` (`streamReservationAssistant`) \
   Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`streams tokens then appends the final assistant message on send`, `captures conversation_id and resends it on the second turn`, `Start new conversation resets the thread and the conversation id`, `shows a tool status while tools run and discards interim tokens`, `shows an error bubble and toasts on an error event mid-stream`, `keeps the conversation id per reservation across a remount and resends it`, `sends no conversation_id on the first turn or on the turn after Start new conversation`, `starts a fresh conversation after a 404 that names the conversation`, `continues a conversation whose id was stored after this tab mounted`, `keeps a reset conversation reset when an earlier mount's turn ends after Start new conversation`, `keeps the conversation a reopened tab started when an earlier mount's turn ends later`, `keeps Start new conversation when an earlier mount's turn sent with nothing stored ends after it`, `hands an earlier mount's turn sent with nothing stored to a reopened tab that never reset`, `a turn sent before a Start new conversation never stores its id after it, whatever was stored and whichever mount is open`, `keeps the reset after an expired conversation when an earlier mount's turn ends after it`, `keeps one reservation's Start new conversation from blocking another reservation's turn`, `keeps the chat working in memory, with no uncaught error, when sessionStorage throws on read, on write, or on both`); `frontend/src/test/components/ReservationDetailModalAssistant.test.tsx` (`shows a turn that finished while another tab was active and continues its conversation`, `keeps the thread across a tab switch after an answer`, `hides the mounted assistant from keyboard and assistive technology until its tab is shown`, `never shows one reservation's thread on another`, `scrolls the thread to the latest message when the assistant tab is shown again`); `tests/e2e/test_ai_chat_multi_turn.py` (`test_chat_tab_renders_thread_and_input`); `tests/e2e/test_tier2_playwright.py` (`test_assistant_stream_token_by_token`)
 - **AI-UI-11.** A `pending_apply` in an answer, also on an incomplete turn, opens the
@@ -3121,7 +3131,8 @@ plain sentences.
   way the turn shows `Failed to ask the assistant`. The turn belongs to the account that
   asked, as every request does (IAM-UI-2 in `identity-and-access.md`): after a sign-out or
   a change of account its stream is closed, no further frame is shown or stored, and the
-  turn says nothing. \
+  turn says nothing.
+  Known gap, see #2595. \
   Enforced in: `frontend/src/components/reservations/AIAssistantTab.tsx` (`AIAssistantTab`, `pushErrorBubble`); `frontend/src/api/ai.ts` (`AssistantStreamError`, `streamReservationAssistant`, `streamSetupError`); `frontend/src/lib/errors.ts` (`dailyAiLimitText`); `frontend/src/api/client.ts` (`freshTokenOfSameAccount`) \
   Pinned by: `frontend/src/test/components/AIAssistantTab.test.tsx` (`maps each pre-stream refusal to its sentence in the error bubble and the toast`, `toasts a mapped message on a pre-stream 503`, `says the assistant could not be reached for a 503 with %s (issue #2337)`, `starts a fresh conversation after a 404 that names the conversation`, `refreshes an expired session once and shows the answer`); `frontend/src/test/api/aiStream.test.ts` (`refreshes once on a 401 and retries the stream with the new token`, `shares one refresh between two streams that both got a 401`, `signs the session out and fails the turn with the 401 when the refresh is refused`, `keeps the tokens and fails the turn when the refresh errors without a refusal`, `retries at most once: a second 401 fails the turn with no second refresh`, `does not refresh on any other refusal`, `to %s, the stream is closed and nothing more is passed on`, `by new tokens of the same account, the turn goes on to its end`, `a stream that breaks off after it says nothing; before it, the turn fails`, `a 401 whose refresh returns another account is not sent again, and the turn is dropped`, `an answer %i that arrives after it is dropped, with no refresh`, `the answer to the one retry is dropped too when the account changes while it is out`, `a finished turn no longer watches the signed-in account`, `a turn asked with nobody signed in fails with its 401 and asks for no refresh`)
 
@@ -3662,7 +3673,34 @@ integration, browser, and evaluation suites were read, not run. `test_vllm_live.
 
 ### Open defects
 
-None at present. (#1039 is resolved by AI-CONV-13; #1202 by AI-UPLOAD-19 to
+- Issue #2221: the anthropic provider reports the endpoint's own stop reason, so a reply
+  that holds a tool call under `end_turn` is reported as `end_turn`, where the
+  OpenAI-compatible provider answers `tool_use` (AI-PROV-14).
+- Issue #2244: after Restore, Reload, or Clear canvas has taken an AI proposal off the
+  canvas, its proposal bar stays (AI-UI-5).
+- Issue #2339: the end pass's config-apply signal counts every job of each device, not
+  only the jobs of the reservation being classified (AI-PURPOSE-6).
+- Issue #2347: the commit dialog's Purpose field has no length limit, and the server
+  refuses a purpose over 500 characters (AI-UI-6).
+- Issue #2404, its third part: the commit dialog writes `1 devices` and `1 edges`
+  (AI-UI-6).
+- Issue #2491: the generate dialog says that AI is not configured for a 503 with no usable
+  detail, whatever sent it (AI-UI-2).
+- Issue #2554: an AI commit books its new topology without naming the revision it wrote,
+  so a write of that topology made in between is not refused (AI-COMMIT-11).
+- Issue #2557: an assistant turn holds its database connection, in an open transaction,
+  from the question to the end of the turn, the model calls included (AI-CONV-6).
+- Issue #2558: the chat learns a new conversation's id only from the `done` frame, so a
+  person who leaves during the first answer starts a new conversation with the next
+  question (AI-UI-10).
+- Issue #2559: a turn whose tool calls wrote and that cannot be saved is answered
+  `Assistant call failed`, with no word of the write (AI-STREAM-6).
+- Issue #2562: a configuration push whose run ended `TIMEOUT` is reported `failed`, though
+  the device may have been configured (AI-COMMIT-17).
+- Issue #2595: when the assistant's stream breaks, the chat says `Failed to ask the
+  assistant`, though a write tool of that turn may have acted (AI-UI-20).
+
+(#1039 is resolved by AI-CONV-13; #1202 by AI-UPLOAD-19 to
 AI-UPLOAD-25; #1279 by AI-UPLOAD-8; #1280 by AI-TURN-9; #1409 by AI-UPLOAD-26 to
 AI-UPLOAD-28; #1648 by AI-UPLOAD-9 and AI-UPLOAD-18; #1741 by AI-UPLOAD-29; #2470 by AI-TURN-3.)
 
