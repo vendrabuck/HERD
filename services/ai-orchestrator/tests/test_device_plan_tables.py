@@ -643,6 +643,7 @@ def test_a_credentials_name_in_a_line_under_a_title_is_a_name_whatever_stands_be
         ("name,,ip\nleaf,x,1\nspine,,2\n", [None] * 3),
         (",name,ip,password\n0,leaf,r1,pass 1\n", [None] * 3 + ["password_field"]),
         (",name,note\n0,leaf,key contact\n", [None, None, UNCLEAR]),
+        ("name,,note\nleaf,,key contact\n", [None, None, UNCLEAR]),
         ("name,PW,\nleaf,my pass,x\n", [None, "credential_name", None]),
         # The line under the header may be the header.
         ("Lab,Site,May\nname,password,ip\nleaf,x,1\n", [None, UNCLEAR, None]),
