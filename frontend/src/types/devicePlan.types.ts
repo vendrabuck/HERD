@@ -145,8 +145,7 @@ export type DevicePlanCellShape =
 export interface DevicePlanTableColumn {
   number: number;
   header: string;
-  // `header_unclear` ends when the person names the header line, or says that there is none.
-  held_back: "password_field" | "credential_name" | "marked" | "header_unclear" | null;
+  held_back: "password_field" | "credential_name" | "marked" | null;
   // How many of the first cells have each shape. Empty for a column held back.
   shapes: Partial<Record<DevicePlanCellShape, number>>;
   trimmed: number;
@@ -154,8 +153,12 @@ export interface DevicePlanTableColumn {
 
 export interface DevicePlanTableColumns {
   separator: DevicePlanSeparator;
+  // The line taken for the headers. A guess until the person names one: a draft that asks the
+  // assistant has to send the person's answer, and never this number unasked.
   header_line: number;
+  // Two warnings to show beside the question. Neither holds anything back.
   header_looks_like_device: boolean;
+  lines_like_headers: number[];
   rows: number;
   empty_lines: number;
   lines_above: number;

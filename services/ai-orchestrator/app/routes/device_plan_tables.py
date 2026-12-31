@@ -2,7 +2,8 @@
 
 Both take the table as a file part, read it, and store none of it; `POST /table/columns`
 answers its columns and asks nobody, `POST /table` makes the plan. The model, the provider,
-and the caller's daily tokens are needed only when the request brings no `mapping`.
+and the caller's daily tokens are needed only when the request brings no `mapping`, and then
+it has to name the `header_line`.
 """
 
 import uuid
@@ -90,8 +91,8 @@ async def the_table(
         Form(
             ge=0,
             description="Only when the person says which line holds the headers; 0 says that "
-            "none does. Absent: HERD takes the first line that is not empty, and holds back "
-            "what it cannot be sure of.",
+            "none does. Absent: HERD takes the first line that is not empty, and the assistant "
+            "is not asked: a draft then needs a `mapping`.",
         ),
     ] = None,
 ) -> flow.GivenTable:
@@ -131,12 +132,13 @@ async def read_table_columns(
 ) -> TableColumnsResponse:
     """Show the columns of a table, which of them are held back, and exactly what the
     assistant would get of the others: the header and the shapes of the first cells, never a
-    cell. Asks no model, stores nothing, and reads only the template."""
+    cell. Without a `header_line` it shows the line HERD would take, and says what speaks
+    against it. Asks no model, stores nothing, and reads only the template."""
     try:
-        table, columns = await flow.read_columns(person, template_id, given)
+        shown = await flow.read_columns(person, template_id, given)
     except PlanRefused as exc:
         raise refusal_of(exc) from exc
-    return columns_response(table, columns)
+    return columns_response(*shown)
 
 
 @router.post(
@@ -167,9 +169,10 @@ async def draft_plan_from_table(
     make_ai: Callable[[], AIClient] = Depends(ai_client_maker),
     db: AsyncSession = Depends(get_db),
 ) -> PlanResponse:
-    """Make a plan of up to 500 devices from a table. The assistant, or the request's own
-    mapping, says which column is which field; every value is copied from the table. Checks
-    the rows against the inventory without storing anything there. Creates no device."""
+    """Make a plan of up to 500 devices from a table. The request's own mapping, or the
+    assistant when the request names the `header_line`, says which column is which field;
+    every value is copied from the table. Checks the rows against the inventory without
+    storing anything there. Creates no device."""
     if mapping is None:
         require_provider()
     try:

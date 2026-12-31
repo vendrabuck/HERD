@@ -195,7 +195,7 @@ async def test_a_device_draft_and_its_refinement_come_back_as_rows(ai):
 async def test_a_table_comes_back_as_a_mapping_of_its_columns(ai):
     fields = device_plan.template_fields(SECTIONS)
     raw = b"Hostname,ip address,PW,SSH port,Rack\nleaf-01,10.0.0.1,S3cret,830,r1\n"
-    shown = device_plan_columns.shown_columns(read_table(raw, None, None), fields)
+    shown = device_plan_columns.shown_columns(read_table(raw, None, 1), fields)
     offered = [column for column in shown if column.held_back is None]
     answer, _usage = await ai.map_columns(
         message=device_plan_columns.mapping_message("Leaf Switch 7050", fields, offered),

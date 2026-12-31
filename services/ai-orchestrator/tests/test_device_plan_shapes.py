@@ -114,7 +114,8 @@ def _spoiled_table(chosen: random.Random):
     if not any(header):
         header[0] = "Name"
     lines = [[""] * chosen.randrange(3) for _ in range(chosen.randrange(2))]
-    header_line = chosen.choice([None, len(lines) + 1])
+    # As the person names it: the model is asked about no other table.
+    header_line = len(lines) + 1
     if chosen.random() < 0.2:
         header, header_line = None, 0
     else:
@@ -204,15 +205,3 @@ def test_a_column_has_no_place_for_a_cell():
         "trimmed": "int",
     }
     assert columns.CellShape is shapes.CellShape
-
-
-def test_a_first_line_that_reads_like_headers_is_taken_for_them_until_the_person_says_no():
-    """The one way left for a cell of a device to be in the question, and what ends it."""
-    text = "leaf-01,Rack 1,MARK-1\nleaf-02,Rack 2,MARK-2\n"
-    _, message, _ = _question(read_table(text.encode(), None, None))
-    assert "MARK-1" in message and "MARK-2" not in message
-    _, message, _ = _question(read_table(text.encode(), None, 0))
-    assert "MARK" not in message and '"header": "Column 3", "shapes": {"one word": 2}' in message
-    # Two devices with one password, or one rack, give the line away.
-    shared = text.replace("Rack 2", "Rack 1")
-    assert not _question(read_table(shared.encode(), None, None))[0]

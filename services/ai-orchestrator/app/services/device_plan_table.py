@@ -3,9 +3,9 @@
 `read_table` turns the bytes of a CSV file, or of pasted text, into columns known by their
 number and rows of cells, or raises PlanRefused. What it cannot know for certain it does not
 guess: a row with more cells than the header keeps none of them, since no cell is sure of
-its place, and nothing is left out without a count. Which columns the model hears of, and
-whether the line taken for the headers can be one, is in `device_plan_columns.py`, how a cell
-becomes a value in `device_plan_cells.py`. Nothing here logs or stores.
+its place, and nothing is left out without a count. Which columns the model hears of is in
+`device_plan_columns.py`, how a cell becomes a value in `device_plan_cells.py`. Nothing here
+logs or stores.
 """
 
 from __future__ import annotations
@@ -31,9 +31,8 @@ SEPARATORS: dict[SeparatorName, str] = {"comma": ",", "tab": "\t", "semicolon": 
 @dataclass(frozen=True)
 class Column:
     number: int
-    # "Column 4" where the table gives none, and then not `is_named`.
+    # "Column 4" where the table gives none.
     header: str
-    is_named: bool
     # How many of its cells, the header among them, lost spaces at an end.
     trimmed: int
 
@@ -46,8 +45,8 @@ class TableRow:
     line: int
     cells: list[str]
     # The cells of a long line, which belong to no column; none where they are more than a
-    # table may have columns. Only the judgment of the headers reads them: under a title such
-    # a line may hold the real ones.
+    # table may have columns. Only the warning `lines_like_headers` reads them: under a title
+    # such a line may hold the real headers.
     unplaced: list[str]
     # How many cells the line has; for a long one, up to its last that is not empty.
     count: int
@@ -67,8 +66,10 @@ class Table:
     separator: SeparatorName
     # 0 when the table has no header.
     header_line: int
-    # The person said which line holds the headers, or that none does.
+    # The person said which line holds the headers, or that none does. Otherwise the line is
+    # a guess, and the model is asked nothing (`draft_from_table`).
     is_header_named: bool
+    # A warning for the person: the line reads like one of the devices.
     header_looks_like_device: bool
     # How many cells a line should have (`_count`): `columns` can be fewer.
     cells_in_a_line: int
@@ -244,7 +245,6 @@ def _columns(header: CsvRow | None, body: Sequence[CsvRow], width: int) -> list[
             Column(
                 number=index + 1,
                 header=given or f"Column {index + 1}",
-                is_named=bool(given),
                 trimmed=sum(cell != cell.strip() for cell in cells),
             )
         )

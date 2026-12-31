@@ -20,7 +20,7 @@ from app.services.device_plan import (
     plan_rows,
     text_form,
 )
-from app.services.device_plan_columns import ColumnMapping, ShownColumn
+from app.services.device_plan_columns import ColumnMapping, ShownColumn, lines_like_headers
 from app.services.device_plan_shapes import FALSE_WORDS, NUMBER, TRUE_WORDS
 from app.services.device_plan_table import Table, TableRow
 
@@ -116,11 +116,17 @@ def source_table(
     table: Table,
     columns: Sequence[ShownColumn],
     mapping: ColumnMapping,
+    fields: Sequence[PlanField],
     filled: Mapping[str, str],
     mapped_by: str,
 ) -> dict[str, Any]:
     """What the plan keeps of its table: how it was read and where each column went. Of a
-    column held back it keeps the number alone."""
+    column held back it keeps the number alone, and also of every column without a use where
+    the person mapped the table and left open a header line that a warning speaks against:
+    its text may be a device's."""
+    is_doubted = not table.is_header_named and (
+        table.header_looks_like_device or bool(lines_like_headers(table, fields))
+    )
     keys_of: dict[int, list[str]] = {}
     for key, column in mapping.column_of.items():
         keys_of.setdefault(column, []).append(key)
@@ -128,7 +134,7 @@ def source_table(
     for column in columns:
         is_name = column.number == mapping.name_column
         keys = keys_of.get(column.number, [])
-        if column.held_back and not is_name and not keys:
+        if (column.held_back or is_doubted) and not is_name and not keys:
             kept.append({"number": column.number, "use": "held_back"})
             continue
         kept.append(

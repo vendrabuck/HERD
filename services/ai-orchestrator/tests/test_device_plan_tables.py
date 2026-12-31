@@ -576,11 +576,12 @@ def _why(table, marked=()):
     return [c.held_back for c in columns.shown_columns(table, FIELDS, marked)]
 
 
-UNCLEAR = "header_unclear"
+def _like_headers(table):
+    return columns.lines_like_headers(table, FIELDS)
 
 
 @pytest.mark.parametrize("at", range(4))
-def test_a_title_taken_for_the_header_holds_the_column_of_passwords_back(at):
+def test_the_real_header_under_a_title_is_pointed_at_and_named_holds_the_passwords_back(at):
     """Every title, the one that names all the columns too, with up to two more lines of it,
     over a password column at every place."""
     names, cells_of = ["name", "ip", "note"], ["leaf-1", "10.0.0.1", "x"]
@@ -593,27 +594,22 @@ def test_a_title_taken_for_the_header_holds_the_column_of_passwords_back(at):
                 continue
             text = "\n".join(",".join(line) for line in (*above, names, cells_of, cells_of))
             table = _read(text, "comma")
-            assert table.header_line == 1
-            shown = columns.shown_columns(table, FIELDS)
-            assert shown[at].held_back == UNCLEAR and shown[at].shapes == {}
-            # The real header names a column the title leaves without a name.
-            if not all(given):
-                assert {column.held_back for column in shown} == {UNCLEAR}
-            # Named by its line, the real header holds the password back by its name.
+            assert (table.header_line, _like_headers(table)) == (1, [len(above) + 1])
             real = _read(text, "comma", len(above) + 1)
             assert [w for w in _why(real) if w] == ["password_field"]
+            assert _like_headers(real) == []
 
 
 @pytest.mark.parametrize("title", ["Export,Site 4", "Export,Site 4\nOwner,Bob", "Export"])
-def test_a_real_header_longer_than_the_title_above_it_holds_every_column_back(title):
-    """Such a line has too many cells, which belong to no column, so all are in doubt."""
+def test_a_real_header_longer_than_the_title_above_it_is_pointed_at(title):
+    """Such a line has too many cells, which belong to no column."""
     table = _read(title + "\nname,password,note\nleaf-01,S3cret\nleaf-02,S3cret\n", "comma")
-    assert set(_why(table)) == {UNCLEAR}
+    assert _like_headers(table) == [title.count("\n") + 2]
     # One that names no credential, is a device's, or has more cells than a table may have
-    # columns holds nothing back.
+    # columns is not.
     for line in ("spare,a,b", "10.0.0.1,auth server,b", "auth server," + "x," * 60 + "x"):
         table = _read(f"name,ip\n{line}\nleaf-02,2\n", "comma")
-        assert (table.rows[0].is_long, _why(table)) == (True, [None, None])
+        assert (table.rows[0].is_long, _like_headers(table)) == (True, [])
 
 
 @pytest.mark.parametrize(
@@ -625,50 +621,48 @@ def test_a_real_header_longer_than_the_title_above_it_holds_every_column_back(ti
 )
 def test_a_credentials_name_in_a_line_under_a_title_is_a_name_whatever_stands_beside_it(name):
     table = _read(f"Export,Site,Lab\nname,{name},rack\nleaf-01,S3cret,r1\n", "comma")
-    assert _why(table) == [None, UNCLEAR, None]
+    assert _like_headers(table) == [2]
 
 
 @pytest.mark.parametrize(
-    ("text", "why"),
+    ("text", "lines"),
     [
-        ("name,ip\nleaf,1\n", [None, None]),
-        # A device where the header should be.
-        ("leaf,10.0.0.1\nspine,10.0.0.2\n", [UNCLEAR, UNCLEAR]),
-        ("leaf,r1,S3cret\nspine,r2,S3cret\n", [UNCLEAR] * 3),
-        # What pandas and R write in front, a remark on the right, a column of marks: a column
-        # without a name holds none of the others back, nor is it held back itself.
-        (",name,ip\n0,leaf,1\n", [None] * 3),
-        (",name,ip\nrow one,leaf,1\n", [None] * 3),
-        ("name,ip,,\nleaf,1,,moved in May\nspine,2,,\n", [None] * 4),
-        ("name,,ip\nleaf,x,1\nspine,,2\n", [None] * 3),
-        (",name,ip,password\n0,leaf,r1,pass 1\n", [None] * 3 + ["password_field"]),
-        (",name,note\n0,leaf,key contact\n", [None, None, UNCLEAR]),
-        ("name,,note\nleaf,,key contact\n", [None, None, UNCLEAR]),
-        ("name,PW,\nleaf,my pass,x\n", [None, "credential_name", None]),
-        # The line under the header may be the header.
-        ("Lab,Site,May\nname,password,ip\nleaf,x,1\n", [None, UNCLEAR, None]),
-        ("Lab,Site,May\nIn,the,lab\nname,Auth password,ip\nleaf,x,1\n", [None, UNCLEAR, None]),
-        ("Lab,Site\nname,PW,\nleaf,x\n", [None, UNCLEAR]),
-        ("Lab,Site,May\nof,key contact,all\nname,rack,PW\n", [None, UNCLEAR, UNCLEAR]),
-        ("Lab,,\nname,PW,rack\nleaf,x,r1\n", [UNCLEAR] * 3),
+        ("name,ip\nleaf,1\n", []),
+        (",name,ip,password\n0,leaf,r1,pass 1\n", []),
+        ("name,PW,\nleaf,my pass,x\n", []),
+        # The line under the header may be the header, whatever the title leaves without a name.
+        ("Lab,Site,May\nname,password,ip\nleaf,x,1\n", [2]),
+        ("Lab,Site,May\nIn,the,lab\nname,Auth password,ip\nleaf,x,1\n", [3]),
+        ("Lab,,\nname,PW,rack\nleaf,x,r1\n", [2]),
+        ("Lab,Site,May\nof,key contact,all\nname,rack,PW\n", [2, 3]),
         # None after the last line of the sample is looked at.
-        ("n,i\n" + "leaf,1\n" * 5 + "name,PW\n", [None, None]),
-        ("n,i\n" + "leaf,1\n" * 4 + "name,PW\n", [None, UNCLEAR]),
+        ("n,i\n" + "leaf,1\n" * 5 + "name,PW\n", []),
+        ("n,i\n" + "leaf,1\n" * 4 + "name,PW\n", [6]),
         # A device whose name or note has a credential's word in it.
-        ("n,i\nauth-01,r1\nkey-0042,r2\n", [None, None]),
-        ("n,i,c\nleaf,10.0.0.1,key contact\n", [None] * 3),
-        ("n,i\nleaf,key contact\n", [None, UNCLEAR]),
-        ("n,i\nleaf,password: x\n", [None, UNCLEAR]),
+        ("n,i\nauth-01,r1\nkey-0042,r2\n", []),
+        ("n,i,c\nleaf,10.0.0.1,key contact\n", []),
+        ("n,i\nleaf,key contact\n", [2]),
+        ("n,i\nleaf,password: x\n", [2]),
     ],
 )
-def test_a_column_is_held_back_where_its_name_is_in_doubt_until_the_line_is_named(text, why):
-    table = _read(text, "comma")
-    assert _why(table) == why
-    named = [kept if kept != UNCLEAR else None for kept in why]
-    assert _why(_read(text, "comma", 1)) == named
-    assert _why(_read(text, "comma", 0)) == [None] * len(why)
-    # The person's own mark is the stronger one, and says so.
-    assert _why(table, marked={1, 2})[:2] == ["marked", "marked"]
+def test_the_lines_that_may_be_the_real_headers_are_told_and_hold_nothing_back(text, lines):
+    """A warning, the same for a line HERD took and for one the person named."""
+    for header_line in (None, 1):
+        table = _read(text, "comma", header_line)
+        assert _like_headers(table) == lines
+        assert _why(table) == [
+            columns.held_back_by_header(column.header, FIELDS) for column in table.columns
+        ]
+
+
+def test_a_line_that_reads_like_a_device_holds_no_column_back():
+    table = _read("leaf,10.0.0.1,S3cret\nspine,10.0.0.2,S3cret\n")
+    assert table.header_looks_like_device and _why(table) == [None] * 3
+
+
+def test_the_persons_mark_is_the_reason_shown():
+    table = _read("name,PW,note\nleaf,x,1\n")
+    assert _why(table, marked={1, 2}) == ["marked", "marked", None]
 
 
 @pytest.mark.parametrize("number", [0, 6, -1])
@@ -822,7 +816,7 @@ def test_the_persons_mapping_is_refused_with_the_column_and_the_field(name_colum
 
 def test_the_person_may_use_a_column_its_header_held_back():
     mapping = columns.requested_mapping(_choices(3, [(3, "note")]), TABLE.columns, {2}, FIELDS, {})
-    kept = cells.source_table(TABLE, SHOWN, mapping, {}, "person")
+    kept = cells.source_table(TABLE, SHOWN, mapping, FIELDS, {}, "person")
     assert kept["columns"][2] == {
         "number": 3,
         "use": "used",
@@ -832,7 +826,7 @@ def test_the_person_may_use_a_column_its_header_held_back():
         "trimmed": 0,
     }
     alone = columns.requested_mapping(_choices(3, []), TABLE.columns, {2}, FIELDS, {})
-    named = cells.source_table(TABLE, SHOWN, alone, {}, "person")["columns"][2]
+    named = cells.source_table(TABLE, SHOWN, alone, FIELDS, {}, "person")["columns"][2]
     assert (named["use"], named["is_name"], named["fields"]) == ("used", True, [])
     # Of a column held back the plan keeps its number alone.
     assert kept["columns"][1] == {"number": 2, "use": "held_back"}
@@ -946,7 +940,7 @@ def test_the_fingerprint_covers_where_a_plan_came_from():
         rows=cells.table_rows(table, mapping, FIELDS, {}),
         masked_lines=[],
         from_plan_id=None,
-        source_table=cells.source_table(table, shown, mapping, {}, "person"),
+        source_table=cells.source_table(table, shown, mapping, FIELDS, {}, "person"),
     )
     [row], kept = content.rows, content.source_table
     others = [{**kept, key: "other"} for key in kept] + [None, {}]

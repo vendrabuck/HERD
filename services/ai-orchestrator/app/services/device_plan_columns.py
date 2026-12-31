@@ -1,10 +1,10 @@
 """Which column of a table is which field (ADR 0020, ADM-2, ADM-4, issue #2608).
 
-The model is asked that one question and nothing else. Of the columns that are not held back
-it gets the headers, and of their cells only the shapes (`shown_columns`): no text of a line
-of data is in the question, so none has to be found and taken out. Its answer has no place
-for a value: `read_mapping` takes numbers of columns and keys of fields it was offered, or
-nothing.
+The model is asked that one question and nothing else, and only about a table whose header
+line the person named (`header_line_needed`). Of the columns that are not held back it gets the
+headers, and of their cells only the shapes (`shown_columns`): no text of a line of data is in
+the question, so none has to be found and taken out. Its answer has no place for a value:
+`read_mapping` takes numbers of columns and keys of fields it was offered, or nothing.
 A mapping the person made is held to the same judgment (`requested_mapping`). The values are
 copied from the table in `device_plan_cells.py`.
 """
@@ -30,7 +30,7 @@ from app.services.device_plan import (
     holds_unstorable_text,
     model_fields,
 )
-from app.services.device_plan_shapes import CellShape, is_data, looks_like_data, shapes_of
+from app.services.device_plan_shapes import CellShape, looks_like_data, shapes_of
 from app.services.device_plan_table import Column, Table, TableRow
 from app.services.llm_provider import ToolSchema
 from app.services.refusal_text import bounded
@@ -92,7 +92,7 @@ Rules:
 
 # --- What is held back, and what is shown ------------------------------------------------
 
-HeldBack = Literal["password_field", "credential_name", "marked", "header_unclear"]
+HeldBack = Literal["password_field", "credential_name", "marked"]
 
 
 @dataclass(frozen=True)
@@ -160,42 +160,32 @@ def shown_text(text: str) -> str:
     return bounded(redact_command_text(text)[0], SHOWN_MAX_LENGTH)
 
 
-def _unclear_columns(
-    table: Table,
-    fields: Sequence[PlanField],
-    sampled: Sequence[TableRow],
-    by_header: Mapping[int, HeldBack | None],
-) -> set[int]:
-    """THE judgment of the line HERD took for the headers: the columns whose name is in doubt
-    until the person names that line, or says that there is none. `by_header` says which
-    columns their header holds back; a credential's name among their cells says nothing.
+def _sampled(table: Table) -> list[TableRow]:
+    """The first lines that keep their cells."""
+    return [row for row in table.rows if not row.is_long][:SAMPLE_ROWS]
 
-    All of them when the line looks like a device, since its cells would go to the model as
-    headers. Below it, down to the last line of the sample, a line that is no device's and
-    holds a credential's name may be the real header under a title: then the column of that
-    name is in doubt, and all of them when the line has more cells than the one above or
-    names a column that one leaves without a name."""
-    every = set(by_header)
-    if table.is_header_named:
-        return set()
-    if table.header_looks_like_device:
-        return every
-    nameless = {column.number for column in table.columns if not column.is_named}
-    found: set[int] = set()
+
+def lines_like_headers(table: Table, fields: Sequence[PlanField]) -> list[int]:
+    """A warning for the person and nothing else: the lines under the header line, down to the
+    last one of the sample, that hold a credential's name and read like no device. One of them
+    may be the real header under a title. A name in a column whose own header is a
+    credential's says nothing; a line too long is looked at too, since the title can be
+    shorter than the header."""
+    sampled = _sampled(table)
+    known = {
+        column.number for column in table.columns if held_back_by_header(column.header, fields)
+    }
+    found = []
     for row in table.rows:
         if sampled and row.line > sampled[-1].line:
             break
         cells = row.unplaced if row.is_long else row.cells
-        naming = {
-            number
+        names_one = any(
+            number not in known and _names_a_credential(cell, fields)
             for number, cell in enumerate(cells, start=1)
-            if not by_header.get(number) and _names_a_credential(cell, fields)
-        }
-        if not naming or looks_like_data(cells):
-            continue
-        if row.is_long or any(cells[n - 1] and not is_data(cells[n - 1]) for n in nameless):
-            return every
-        found |= naming
+        )
+        if names_one and not looks_like_data(cells):
+            found.append(row.line)
     return found
 
 
@@ -223,18 +213,15 @@ def shown_columns(
     unknown = {*marked} - {column.number for column in table.columns}
     if unknown:
         raise mapping_not_usable(f"There is no column {min(unknown)} in this table.")
-    sampled = [row for row in table.rows if not row.is_long][:SAMPLE_ROWS]
-    by_header = {
-        column.number: held_back_by_header(column.header, fields) for column in table.columns
-    }
-    unclear = _unclear_columns(table, fields, sampled, by_header)
-
-    def why(number: int) -> HeldBack | None:
-        if number in marked:
-            return "marked"
-        return by_header[number] or ("header_unclear" if number in unclear else None)
-
-    return [_shown(column, why(column.number), sampled) for column in table.columns]
+    sampled = _sampled(table)
+    return [
+        _shown(
+            column,
+            "marked" if column.number in marked else held_back_by_header(column.header, fields),
+            sampled,
+        )
+        for column in table.columns
+    ]
 
 
 # --- What the model is asked ----------------------------------------------------------
@@ -332,13 +319,14 @@ def no_name_column() -> PlanRefused:
     )
 
 
-def headers_unclear(header_line: int) -> PlanRefused:
+def header_line_needed() -> PlanRefused:
     return PlanRefused(
         422,
-        "headers_unclear",
-        f"HERD cannot tell whether line {header_line} holds the headers, so the assistant was "
-        "shown nothing and no plan was made. Name the line that holds the headers, say that "
-        "there is none, or choose the columns yourself.",
+        "header_line_needed",
+        "The assistant gets the headers of a table only from a line you name, and this request "
+        "names none, so it was not asked and no plan was made. Look at the columns HERD reads "
+        "in this table and name the line that holds the headers (`header_line`, 0 when there "
+        "is none), or choose the columns yourself.",
     )
 
 

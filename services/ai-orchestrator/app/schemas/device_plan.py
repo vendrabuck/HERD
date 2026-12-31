@@ -80,10 +80,7 @@ FillRequest = Annotated[
 class TableColumnResponse(BaseModel):
     number: int
     header: str = Field(description='"Column 4" where the table gives none.')
-    held_back: HeldBack | None = Field(
-        description="Why the assistant would not get the column. `header_unclear` ends when "
-        "the person names the header line (`header_line`)."
-    )
+    held_back: HeldBack | None = Field(description="Why the assistant would not get the column.")
     shapes: dict[CellShape, int] = Field(
         description="How many of its first cells have each shape: all the assistant would get "
         "of them. Empty for a column held back."
@@ -93,9 +90,17 @@ class TableColumnResponse(BaseModel):
 
 class TableColumnsResponse(BaseModel):
     separator: SeparatorName
-    header_line: int = Field(description="The line taken for the headers, 0 for none.")
+    header_line: int = Field(
+        description="The line taken for the headers, 0 for none. A guess where the request names "
+        "none: the assistant is asked only when the person sends it."
+    )
     header_looks_like_device: bool = Field(
-        description="That line reads like one of the devices: the table may have no header."
+        description="A warning: that line reads like one of the devices, so the table may have "
+        "no header."
+    )
+    lines_like_headers: list[int] = Field(
+        description="A warning: lines under it, near the top, that hold a credential's name, so "
+        "the real headers may be on one of them."
     )
     rows: int
     empty_lines: int
@@ -290,11 +295,14 @@ def plan_response(plan: DevicePlan, results: Results | None, reader: uuid.UUID) 
     )
 
 
-def columns_response(table: Table, columns: list[ShownColumn]) -> TableColumnsResponse:
+def columns_response(
+    table: Table, columns: list[ShownColumn], like_headers: list[int]
+) -> TableColumnsResponse:
     return TableColumnsResponse(
         separator=table.separator,
         header_line=table.header_line,
         header_looks_like_device=table.header_looks_like_device,
+        lines_like_headers=like_headers,
         rows=len(table.rows),
         empty_lines=table.empty_lines,
         lines_above=table.lines_above,

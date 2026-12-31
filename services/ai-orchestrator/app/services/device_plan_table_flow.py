@@ -1,6 +1,7 @@
 """The steps of making a plan from a table, in their order (ADR 0020, issue #2608).
 
-`read_columns` shows what HERD read and what the assistant would get, and asks nobody.
+`read_columns` shows what HERD read, which line it took for the headers with what speaks
+against it, and what the assistant would get, and asks nobody.
 `draft_from_table` reads the same table again, gets the mapping from the person or from the
 model, copies the rows, and hands them to `rehearse_and_store`, the end every plan shares.
 The table is read, judged, and copied on a bulk worker thread, and no database connection is held
@@ -33,7 +34,8 @@ from app.services.device_plan_columns import (
     ShownColumn,
     build_mapping_tool,
     filled_values,
-    headers_unclear,
+    header_line_needed,
+    lines_like_headers,
     mapping_message,
     mapping_unreadable,
     no_name_column,
@@ -71,11 +73,13 @@ async def _read(given: GivenTable) -> Table:
 
 async def read_columns(
     person: Person, template_id: uuid.UUID, given: GivenTable
-) -> tuple[Table, list[ShownColumn]]:
+) -> tuple[Table, list[ShownColumn], list[int]]:
+    """The table, its columns, and the lines that may hold the real headers."""
     table = await _read(given)
     template = await template_to_draft_on(person, template_id)
     fields = usable_template_fields(template)
-    return table, await run_bulk_work(shown_columns, table, fields)
+    columns = await run_bulk_work(shown_columns, table, fields)
+    return table, columns, await run_bulk_work(lines_like_headers, table, fields)
 
 
 async def draft_from_table(
@@ -91,8 +95,14 @@ async def draft_from_table(
     fill: Mapping[str, str],
 ) -> DevicePlan:
     """A plan of the table's rows. `ai` is asked for the mapping when `asked` is None, and
-    only then is the caller's quota checked and booked."""
+    only then is the caller's quota checked and booked.
+
+    THE rule that keeps a device's cells from the model: it is asked only about a table whose
+    header line the person named, or said to be absent. The line HERD would take is never
+    sent as headers, however much it reads like them."""
     if asked is None:
+        if given.header_line is None:
+            raise header_line_needed()
         await usage_repo.enforce_quota(db, person.id)
     await end_read_transaction(db)
     table = await _read(given)
@@ -108,7 +118,7 @@ async def draft_from_table(
     columns = await run_bulk_work(shown_columns, table, fields, marked)
     if asked is None:
         mapping, explanation = await _ask_for_the_mapping(
-            db, ai, person, template["name"], fields, filled, columns, table.header_line
+            db, ai, person, template["name"], fields, filled, columns
         )
         mapped_by = "assistant"
     else:
@@ -116,7 +126,7 @@ async def draft_from_table(
         explanation, mapped_by = "", "person"
     await end_read_transaction(db)
     rows = await run_bulk_work(table_rows, table, mapping, fields, filled)
-    kept = source_table(table, columns, mapping, filled, mapped_by)
+    kept = await run_bulk_work(source_table, table, columns, mapping, fields, filled, mapped_by)
     basis = Basis(template_id, template, fields, topology_type, source_table=kept)
     return await rehearse_and_store(db, person, basis, rows, explanation, [])
 
@@ -129,12 +139,10 @@ async def _ask_for_the_mapping(
     fields: list[PlanField],
     filled: Mapping[str, Any],
     columns: list[ShownColumn],
-    header_line: int,
 ) -> tuple[ColumnMapping, str]:
     offered = [column for column in columns if column.held_back is None]
     if not offered:
-        unclear = any(column.held_back == "header_unclear" for column in columns)
-        raise headers_unclear(header_line) if unclear else no_name_column()
+        raise no_name_column()
     open_fields = [field for field in fields if field.key not in filled]
     message = mapping_message(template_name, open_fields, offered)
     answer = await answer_of_the_model(
