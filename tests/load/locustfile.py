@@ -1849,7 +1849,8 @@ class DevicePlanner(HerdUser):
 
     def _read_a_long_list(self):
         for n in range(LISTED_PLANS):
-            self._table_draft(f"load-list-{uuid.uuid4().hex[:8]}-{n}", PLAN_SETUP_ROW)
+            table = self._table(f"load-list-{uuid.uuid4().hex[:8]}-{n}")
+            self._auth_post(TABLE_PATH, name=PLAN_SETUP_ROW, **table)
         for _ in range(LIST_READS):
             with self._auth_get(
                 PLANS_PATH, name=LIST_100_ROW, params={"limit": LISTED_PLANS}, catch_response=True
@@ -1896,42 +1897,55 @@ class DevicePlanner(HerdUser):
         with self._auth_post(PLANS_PATH, name=DRAFT_50_ROW, json=body, catch_response=True) as resp:
             return self._planned(resp)
 
-    def _table_draft(self, name: str, row: str = DRAFT_500_ROW) -> dict | None:
+    def _table(self, name: str) -> dict:
+        """The form of a table of TABLE_DEVICES devices that brings its own mapping."""
         lines = [f"{name}-{n},192.0.{n // 250}.{n % 250}" for n in range(TABLE_DEVICES)]
         mapping = {"name_column": 1, "fields": [{"column": 2, "field": "ip"}]}
-        with self._auth_post(
-            TABLE_PATH,
-            name=row,
-            files={"file": ("devices.csv", "\n".join(["name,ip", *lines]), "text/csv")},
-            data={
+        return {
+            "files": {"file": ("devices.csv", "\n".join(["name,ip", *lines]), "text/csv")},
+            "data": {
                 "template_id": self._template_id,
                 "topology_type": "PHYSICAL",
                 "mapping": json.dumps(mapping),
             },
-            catch_response=True,
-        ) as resp:
+        }
+
+    def _table_draft(self, name: str) -> dict | None:
+        table = self._table(name)
+        with self._auth_post(TABLE_PATH, name=DRAFT_500_ROW, catch_response=True, **table) as resp:
             return self._planned(resp)
 
-    def _with_devices_listed(self, row: str, work, *args):
-        """What `work(*args)` answers, with the device list read until it does."""
+    @staticmethod
+    def _until_done(read, work, *args):
+        """What `work(*args)` answers, with `read` sent again and again until it does."""
         working = gevent.spawn(work, *args)
         while not working.ready():
-            self._auth_get("/api/inventory/devices", name=row)
+            read()
             gevent.sleep(0.1)
         return working.value
 
-    def _confirm(self, plan: dict, row: str = CONFIRM_50_ROW):
-        with self._auth_post(
-            f"{PLANS_PATH}/{plan['id']}/confirm",
-            name=row,
-            json={"fingerprint": plan["fingerprint"]},
-            catch_response=True,
-        ) as resp:
-            expected = plan["devices"]
-            if resp.status_code == 200 and resp.json()["outcomes"] == {"created": expected}:
-                resp.success()
-            else:
-                resp.failure(f"HTTP {resp.status_code}, expected {expected} created")
+    def _list_beside_the_confirm(self):
+        self._auth_get("/api/inventory/devices", name=BESIDE_CONFIRM_ROW)
+
+    def _list_beside_the_table(self):
+        self._auth_get("/api/inventory/devices", name=BESIDE_TABLE_ROW)
+
+    @staticmethod
+    def _created(resp, plan: dict):
+        if resp.status_code == 200 and resp.json()["outcomes"] == {"created": plan["devices"]}:
+            resp.success()
+        else:
+            resp.failure(f"HTTP {resp.status_code}, expected {plan['devices']} created")
+
+    def _confirm(self, plan: dict):
+        path, body = f"{PLANS_PATH}/{plan['id']}/confirm", {"fingerprint": plan["fingerprint"]}
+        with self._auth_post(path, name=CONFIRM_50_ROW, json=body, catch_response=True) as resp:
+            self._created(resp, plan)
+
+    def _confirm_table(self, plan: dict):
+        path, body = f"{PLANS_PATH}/{plan['id']}/confirm", {"fingerprint": plan["fingerprint"]}
+        with self._auth_post(path, name=CONFIRM_500_ROW, json=body, catch_response=True) as resp:
+            self._created(resp, plan)
 
     @task
     @finish_when_stopped
@@ -1950,11 +1964,11 @@ class DevicePlanner(HerdUser):
         plan = self._long_draft("\n".join(lines))
         if plan is None:
             return
-        self._with_devices_listed(BESIDE_CONFIRM_ROW, self._confirm, plan)
+        self._until_done(self._list_beside_the_confirm, self._confirm, plan)
         self._delete_devices()
-        plan = self._with_devices_listed(BESIDE_TABLE_ROW, self._table_draft, f"load-{run}-t")
+        plan = self._until_done(self._list_beside_the_table, self._table_draft, f"load-{run}-t")
         if plan is not None:
-            self._with_devices_listed(BESIDE_TABLE_ROW, self._confirm, plan, CONFIRM_500_ROW)
+            self._until_done(self._list_beside_the_table, self._confirm_table, plan)
         self._delete_devices()
 
 
