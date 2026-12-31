@@ -318,6 +318,15 @@ async def _end_the_hold(live, conversation: str) -> None:  # noqa: F811
         )
 
 
+async def test_a_question_that_meets_a_row_lock_waits_for_nothing(live):  # noqa: F811
+    """As beside the sweeper's delete: waiting would be done on a pooled connection."""
+    conversation = await _begun(live)
+    async with live.engine.begin() as conn:
+        await conn.execute(text("SELECT 1 FROM assistant_conversations FOR UPDATE"))
+        assert await asyncio.wait_for(live.ask("next", conversation), 5) == BUSY
+    assert (await live.ask("next", conversation))[0] == 200
+
+
 async def test_a_refused_question_leaves_no_lock_while_it_is_told(live):  # noqa: F811
     """The refusal is sent before the request's session is closed, and the turn that holds
     the conversation can end meanwhile."""
