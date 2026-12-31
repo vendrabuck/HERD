@@ -240,7 +240,7 @@ describe("Create with AI: the plans a plan came from (AI-PLAN-20)", () => {
     await screen.findByText(/^Made from the plan of/);
     expect((await cellsOf(1))[2]).toContain(LOST_MARK_TEXT);
     expect((await cellsOf(2))[2]).not.toContain(LOST_MARK_TEXT);
-    expect(screen.queryByText(/could not be read any more/)).toBeNull();
+    expect(screen.queryByText(/too far back to be read/)).toBeNull();
     expect(service.bodiesOf("read")).toHaveLength(7);
   });
 
@@ -248,8 +248,8 @@ describe("Create with AI: the plans a plan came from (AI-PLAN-20)", () => {
     const plans = chain(4);
     fakeService(...plans.slice(2));
     renderCreateWithAI(id(4));
-    expect(await screen.findByText(/could not be read any more\./)).toHaveTextContent(
-      `The plans before the one of ${new Date(plans[2].created_at).toLocaleString()} could not be read any more. If a remark took the mark off a value before then, the list does not say so.`,
+    expect(await screen.findByText(/are gone or too far back to be read\./)).toHaveTextContent(
+      `The plans before the one of ${new Date(plans[2].created_at).toLocaleString()} are gone or too far back to be read. If a remark took the mark off a value before then, the list does not say so.`,
     );
     expect(await screen.findByText(/^Made from the plan of/)).toBeVisible();
     expect((await cellsOf(1))[2]).not.toContain(LOST_MARK_TEXT);
@@ -258,7 +258,7 @@ describe("Create with AI: the plans a plan came from (AI-PLAN-20)", () => {
   it("reads no more than its bound, and says so", async () => {
     const service = fakeService(...chain(EARLIER_PLANS_MAX + 3));
     renderCreateWithAI(id(EARLIER_PLANS_MAX + 3));
-    expect(await screen.findByText(/could not be read any more\./, undefined, { timeout: 5000 })).toBeVisible();
+    expect(await screen.findByText(/are gone or too far back to be read\./, undefined, { timeout: 5000 })).toBeVisible();
     expect(service.bodiesOf("read")).toHaveLength(EARLIER_PLANS_MAX + 1);
   });
 

@@ -42,8 +42,8 @@ export function EarlierPlans({ query, earlier, isLoading, changes }: ReturnType<
           </p>
           {!earlier.isWhole && (
             <PlanNotice tone="warning">
-              The plans before the one of {new Date(earlier.plans[earlier.plans.length - 1].created_at).toLocaleString()} could not be
-              read any more. If a remark took the mark off a value before then, the list does not say so.
+              The plans before the one of {new Date(earlier.plans[earlier.plans.length - 1].created_at).toLocaleString()} are gone or
+              too far back to be read. If a remark took the mark off a value before then, the list does not say so.
             </PlanNotice>
           )}
         </>
