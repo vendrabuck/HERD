@@ -639,16 +639,43 @@ async def test_a_device_set_change_without_a_fork_is_judged_by_the_version_store
 # --- one place ----------------------------------------------------------------------------------
 
 
+def _bodies_of_fork_creates(tree: ast.AST) -> list[str | None]:
+    """What gives each POST to `/internal/forks` its body: the name of the function called
+    for it in the call itself, or None for anything else, a body left out included."""
+    bodies: list[str | None] = []
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call):
+            continue
+        # The last part of an f-string is the end of the address it builds.
+        ends = [a.values[-1] if isinstance(a, ast.JoinedStr) else a for a in call.args]
+        texts = [a.value for a in ends if isinstance(a, ast.Constant) and isinstance(a.value, str)]
+        posts = "POST" in texts or (
+            isinstance(call.func, ast.Attribute) and call.func.attr == "post"
+        )
+        if not posts or not any(text.endswith("/internal/forks") for text in texts):
+            continue
+        given = [k.value for k in call.keywords if k.arg in ("json", "json_body")]
+        made = given[0] if given else None
+        named = isinstance(made, ast.Call) and isinstance(made.func, ast.Name)
+        bodies.append(made.func.id if named else None)
+    return bodies
+
+
 def test_the_version_is_written_once_and_sent_from_one_place():
     """In the functions of `app/`: `create_reservation` alone gives the column a value, by
-    keyword; none assigns the attribute, keys a dict with it, or spells the column's name;
-    `_fork_create_body` alone spells `parent_version_id` or passes it by keyword. Not seen: a
-    name built at run time, and code outside a function."""
+    keyword; none assigns the attribute, keys a dict with it, or has the column's name as a
+    string of its own; `_fork_create_body` alone has `parent_version_id` as a string of its own
+    or passes it by keyword. Anywhere in `app/`, a call that posts to an address written in it
+    that ends in `/internal/forks` calls `_fork_create_body` for its body, so a sender that
+    leaves the version out is seen too. Not seen: a name or an address built at run time or
+    kept in a variable, a name inside a longer string (SQL text), and what is done to a body
+    or a `DeviceSet` before or after it is made."""
     app_dir = Path(reservation_service.__file__).resolve().parents[1]
     column, field = "booked_topology_version_id", "parent_version_id"
-    writes, sends = [], []
+    writes, sends, bodies = [], [], []
     for path in sorted(app_dir.rglob("*.py")):
         tree = ast.parse(path.read_text())
+        bodies += _bodies_of_fork_creates(tree)
         for function in ast.walk(tree):
             if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
@@ -669,3 +696,23 @@ def test_the_version_is_written_once_and_sent_from_one_place():
                     sends.append(function.name)
     assert writes == ["create_reservation"]
     assert sends == ["_fork_create_body"]
+    assert set(bodies) == {"_fork_create_body"}
+
+
+def test_the_scan_sees_a_fork_create_that_leaves_the_version_out():
+    """Both ways this service sends one, with a body of the sender's own, and no body."""
+    helper = "_fork_create_body(r, t, c, devices)"
+    own = '{"reservation_id": r, "parent_topology_id": t, **devices.as_fields()}'
+    direct = 'client.post(f"{url}/internal/forks", json=%s)'
+    through = '_cabling_fork_call("POST", "/internal/forks", json_body=%s)'
+    for sender in (direct, through):
+        assert _bodies_of_fork_creates(ast.parse(sender % helper)) == ["_fork_create_body"]
+        assert _bodies_of_fork_creates(ast.parse(sender % own)) == [None]
+    bare = '_cabling_fork_call("POST", "/internal/forks")'
+    assert _bodies_of_fork_creates(ast.parse(bare)) == [None]
+    for other in (
+        '_cabling_fork_call("GET", "/internal/forks")',
+        '_cabling_fork_call("POST", f"/internal/forks/{rid}/save", json_body={})',
+        'client.get(f"{url}/internal/forks", params=page)',
+    ):
+        assert _bodies_of_fork_creates(ast.parse(other)) == [], other
