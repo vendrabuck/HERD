@@ -1,11 +1,17 @@
 """What a person can see of a plan on the page Create with AI, measured in the browser
 (AI-PLAN-20): a plan as wide as asked for, and a script that finds every text of it that is
-cut, covered, beside the window, or behind a sideways scroll."""
+cut, covered, not painted, beside the window, behind a sideways scroll, or in a box of its own
+that scrolls."""
 
 PLAN_ID = "aaaaaaaa-1111-4111-8111-111111111111"
 MADE = "2030-01-02T03:04:05Z"
 SHARED = "shared" + "y" * 3000
 REASON = "Device with name 'x' already exists, says inventory of row"
+MARK_TEXTS = {
+    "not_in_text": "not found in the text",
+    "outer_space": "starts or ends with a space",
+    "hidden_characters": "holds characters that do not show",
+}
 
 
 def wide_plan(differing: int, rows: int) -> dict:
@@ -72,17 +78,23 @@ def wide_plan(differing: int, rows: int) -> dict:
 
 
 def texts_of(plan: dict) -> list[str]:
-    """Every text of the plan's devices that must be on the page, as `measure` reads them."""
-    texts = [SHARED]
+    """Every text of the plan's devices that must be on the page, as often as it must be there:
+    each value with its label and its marks, as `MEASURE_JS` reads them."""
+    labels = {field["key"]: field["label"] for field in plan["fields"]}
+    texts = [SHARED, labels["f0"]]
     for row in plan["rows"]:
+        texts += [labels[key] for key in row["values"] if key != "f0"]
+        for marks in [row["marks"]["name"], *row["marks"]["values"].values()]:
+            texts += [MARK_TEXTS[mark] for mark in marks]
         values = [value for value in row["values"].values() if value != SHARED]
         texts += [str(row["number"]), row["name"], *values]
         texts.append(row["refused"] or "Accepted by inventory")
     return texts
 
 
-# Scrolls the page alone, up and down, as a person does, and looks at each text of the list where
-# it is drawn then. Answers the texts it saw whole, and what is wrong with each other one.
+# Brings each text of the list into view and looks at it where it is drawn then. Only the page may
+# scroll for that, up and down: a text in a box that scrolls by itself is wrong, since a person can
+# miss that box. Answers the texts it saw whole, and what is wrong with each other one.
 MEASURE_JS = """() => {
   const table = document.querySelector('table[aria-label="Devices of this plan"]');
   const card = table.parentElement;
@@ -100,16 +112,31 @@ MEASURE_JS = """() => {
     range.selectNodeContents(node);
     return [...range.getClientRects()];
   };
+  const groundOf = (at) => {
+    const { backgroundColor } = getComputedStyle(at);
+    const isClear = backgroundColor === 'rgba(0, 0, 0, 0)';
+    return isClear && at.parentElement !== null ? groundOf(at.parentElement) : backgroundColor;
+  };
+  const scrolls = (at) =>
+    at.scrollHeight > at.clientHeight + 1 && getComputedStyle(at).overflowY !== 'visible';
+  const isInAScrollingBox = (at) =>
+    at !== card && (scrolls(at) || isInAScrollingBox(at.parentElement));
   while (walker.nextNode()) {
     const node = walker.currentNode;
     if (!isDrawn(node)) continue;
     const holder = node.parentElement;
     const problems = new Set();
+    const isPainted =
+      holder.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+      getComputedStyle(holder).color !== groundOf(holder);
+    if (!isPainted) problems.add('not painted');
+    if (isInAScrollingBox(holder)) problems.add('in a box that scrolls');
     // The first and the last line of a text; the lines between them are inside its box.
     for (const last of [false, true]) {
       holder.scrollIntoView({ block: last ? 'end' : 'start' });
       const rects = rectsOf(node);
       const rect = last ? rects[rects.length - 1] : rects[0];
+      if (rect === undefined) continue;
       const cell = holder.closest('td, th, dd, dt, p, h3, h4').getBoundingClientRect();
       for (const { left, right } of rects) {
         if (left < 0 || right > windowWidth) problems.add('beside the window');

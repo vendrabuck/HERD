@@ -23,6 +23,7 @@ end, in that order. Plans stay: a confirmed one is a record (AI-PLAN-16).
 
 import re
 import uuid
+from collections import Counter
 
 import pytest
 from playwright.sync_api import expect
@@ -357,7 +358,7 @@ def test_a_plan_is_seen_whole_at_every_width(pw_page, differing, rows):
         )
         measured = page.evaluate(MEASURE_JS)
         assert measured["wrong"] == [], width
-        assert set(texts_of(plan)) - set(measured["seen"]) == set(), width
+        assert Counter(texts_of(plan)) - Counter(measured["seen"]) == Counter(), width
         assert page.evaluate(HELD_JS) == [], width
 
 
