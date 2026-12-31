@@ -26,8 +26,8 @@ from app.services.wiring_retry_service import (
     reattempt_reservation,
     run_wiring_retry_tick,
 )
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy import Update, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from tests._driver_audit import FirstAttemptFails, failed_attempt_lines, no_retry_backoff
@@ -2458,10 +2458,10 @@ async def test_a_nil_expected_allocation_is_not_the_same_as_none_given(expected)
 @pytest.mark.parametrize("moved", ["owed_on_real_number", "active_on_another", "active_on_same"])
 @pytest.mark.parametrize("site", ["reconcile", "retry", "teardown"])
 async def test_a_settlement_with_no_driver_call_spares_a_row_moved_onto_a_real_number(site, moved):
-    """The three settlements of a nil-allocation build with no driver call (the
-    reconcile's stale build, the retry's build whose intent is gone, the teardown) read
-    the row, then release it by key, given the allocation they read and no driver call.
-    A write that lands in between is never released over:
+    """The three settlements of a nil-allocation build with no driver call read the row, then
+    write it: the reconcile's stale build and the retry's build whose intent is gone release
+    it by key, given the allocation they read and no driver call, and the teardown settles it
+    by id (WIRE-RETRY-33). A write that lands in between is never released over:
 
     - `owed_on_real_number`: a lost join's key-based owed write moves the row onto a
       real number N; the row is left owing the removal from N.
@@ -2477,6 +2477,7 @@ async def test_a_settlement_with_no_driver_call_spares_a_row_moved_onto_a_real_n
         _reconcile_l2_memberships,
         _teardown_from_ledgers,
     )
+    from app.services.owes_nothing import settle_rows_of_the_ended
     from app.services.wiring_retry_service import _reattempt_l2_rows
 
     released, _ = await _seed_released_alloc()
@@ -2517,6 +2518,16 @@ async def test_a_settlement_with_no_driver_call_spares_a_row_moved_onto_a_real_n
         await _move()
         return []
 
+    real_execute, moves = AsyncSession.execute, []
+
+    async def _execute(session, statement, *args, **kwargs):
+        """The row moves after the teardown's settle read it, right before its UPDATE."""
+        if isinstance(statement, Update) and statement.table.name == "l2_port_assignments":
+            if not moves:
+                moves.append(moved)
+                await _move()
+        return await real_execute(session, statement, *args, **kwargs)
+
     execute_fn, calls = _vlan_recorder()
     with (
         _patches(execute_fn, fork_wires=[]) as up,
@@ -2529,13 +2540,20 @@ async def test_a_settlement_with_no_driver_call_spares_a_row_moved_onto_a_real_n
                 rows, _db_session_factory(), ctx=up.reader.replace(fork_intents=_no_intent)
             )
         else:
-            with patch("app.services.nats_consumer._vlan_ids_for", new=_vlan_ids_for):
+            hook = (
+                patch("app.services.nats_consumer._vlan_ids_for", new=_vlan_ids_for)
+                if site == "reconcile"
+                else patch.object(AsyncSession, "execute", _execute)
+            )
+            with hook:
                 if site == "reconcile":
                     await _reconcile_l2_memberships(
                         RES_ID, [], up.reader.fresh(), _db_session_factory()
                     )
                 else:
-                    await _teardown_from_ledgers(RES_ID, up.reader.fresh(), _db_session_factory())
+                    # The teardown's first step.
+                    await settle_rows_of_the_ended(_db_session_factory(), reservation_id=RES_ID)
+                    assert moves == [moved]
     assert _membership_ops(calls) == []
     row = await _l2_row(rid)
     expected = {
@@ -2544,6 +2562,12 @@ async def test_a_settlement_with_no_driver_call_spares_a_row_moved_onto_a_real_n
         "active_on_same": ("ACTIVE", "ACTIVE", uuid.UUID(int=0), None),
     }[moved]
     assert (row.status, row.intended, row.vlan_assignment_id, row.last_error) == expected
+    if (site, moved) == ("teardown", "active_on_another"):
+        # The rest of the teardown reads the row where it is now and removes the port.
+        with _patches(execute_fn, fork_wires=[]) as up:
+            await _teardown_from_ledgers(RES_ID, up.reader.fresh(), _db_session_factory())
+        assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", 300)]
+        assert (await _l2_row(rid)).status == "RELEASED"
 
 
 # --- a failed removal keeps a landed add's reason and its own-number rule (#1413) ---

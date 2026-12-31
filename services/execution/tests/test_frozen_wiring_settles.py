@@ -449,9 +449,13 @@ async def test_teardown_releases_an_unresolvable_allocation_join_without_a_drive
     """An L2 build row whose allocation is the nil placeholder or no longer exists has no
     VLAN number to remove and never reached add_to_vlan: released with no driver call,
     whatever its reason (WIRE-STALE-2's rule)."""
+    from app.services.l1_assignment_service import freeze_reservation_wiring
+
     alloc = NIL if allocation == "nil" else uuid.uuid4()
     reason = f"{WIRING_UNRESOLVABLE_REASON}: no VLAN allocation for fabric"
     row_id = await _seed("l2", "FAILED", "ACTIVE", allocation=alloc, last_error=reason)
+    async with TestSessionLocal() as s:
+        await freeze_reservation_wiring(s, RES)
     execute_fn, calls = _recorder()
     await _teardown(execute_fn)
     assert calls == []
