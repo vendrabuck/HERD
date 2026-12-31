@@ -84,6 +84,13 @@ def read_table(raw: bytes, separator: SeparatorName | None, header_line: int | N
         )
     if not body:
         raise _no_rows()
+    if len(body) > MAX_TABLE_ROWS:
+        raise PlanRefused(
+            422,
+            "too_many_rows",
+            f"The table has {len(body)} devices, and one plan holds at most {MAX_TABLE_ROWS}. No "
+            "plan was made. Split the table.",
+        )
     width = _width(header, body)
     if width > MAX_TABLE_COLUMNS:
         raise PlanRefused(
@@ -91,13 +98,6 @@ def read_table(raw: bytes, separator: SeparatorName | None, header_line: int | N
             "too_many_columns",
             f"The table has {width} columns, and HERD reads at most {MAX_TABLE_COLUMNS}. No plan "
             "was made. Remove the ones that are not needed.",
-        )
-    if len(body) > MAX_TABLE_ROWS:
-        raise PlanRefused(
-            422,
-            "too_many_rows",
-            f"The table has {len(body)} devices, and one plan holds at most {MAX_TABLE_ROWS}. No "
-            "plan was made. Split the table.",
         )
     return Table(
         separator=separator,
@@ -181,7 +181,7 @@ def _no_rows() -> PlanRefused:
 
 
 def _is_empty(line: CsvRow) -> bool:
-    return not any(cell.strip() for cell in line.cells)
+    return not any(map(str.strip, line.cells))
 
 
 def _last(line: CsvRow) -> int:

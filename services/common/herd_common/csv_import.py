@@ -37,7 +37,7 @@ from __future__ import annotations
 import csv
 import io
 import threading
-from dataclasses import dataclass
+from typing import NamedTuple
 
 from fastapi import HTTPException
 
@@ -79,8 +79,7 @@ def read_csv_rows(text: str) -> list[dict]:
             csv.field_size_limit(previous)
 
 
-@dataclass(frozen=True)
-class CsvRow:
+class CsvRow(NamedTuple):
     """One row as it stands in the text: the number of the line it began on, from 1, and
     its cells, unchanged. An empty line is a row of no cells."""
 

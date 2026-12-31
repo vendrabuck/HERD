@@ -1,0 +1,222 @@
+"""Devices from a table, through the gateway, with the real inventory (ADR 0020, issue
+#2608): the model maps the columns, HERD copies the cells, and what inventory stores after
+the confirm is compared with the table cell by cell.
+
+On the AI mock stack (docker-compose.ai-mock.yml) the mapping comes from the scripted
+`map_columns` answer, which reads the headers. A real model's mapping is judged by no test
+here. The refusal while the setting is off is in test_admin_assistant_devices.py.
+"""
+
+import json
+import uuid
+
+import pytest
+
+from ._ai_helpers import AI_MOCK_REQUIRED_REASON, ai_mock_active
+from ._device_teardown import delete_device_checked
+
+pytestmark = [
+    pytest.mark.asyncio,
+    pytest.mark.skipif(not ai_mock_active(), reason=AI_MOCK_REQUIRED_REASON),
+]
+
+TABLES = "/ai/admin/plans/table"
+TYPED = f"typed-{uuid.uuid4().hex}"
+IN_THE_TABLE = f"cell-{uuid.uuid4().hex}"
+
+
+@pytest.fixture
+async def template(admin_client, mgmt_driver):
+    """A device template with one field of each kind a cell is read for."""
+
+    def field(key, label, kind, **more):
+        return {"key": key, "label": label, "type": kind, **more}
+
+    payload = {
+        "name": f"int-table-template-{uuid.uuid4().hex[:8]}",
+        "template_type": "device",
+        "driver_id": mgmt_driver["id"],
+        "vendor": "IntegrationVendor",
+        "model": "IntegrationModel",
+        "sections": [
+            {
+                "name": "Login",
+                "fields": [
+                    field("ip", "IP Address", "string", required=True),
+                    field("port", "Port", "number", default=22),
+                    field("managed", "Managed", "boolean"),
+                    field("note", "Note", "string"),
+                    field("password", "Password", "password", required=True),
+                ],
+            }
+        ],
+    }
+    resp = await admin_client.post("/inventory/templates", json=payload)
+    assert resp.status_code == 201, resp.text
+    made = resp.json()
+    try:
+        yield made
+    finally:
+        for device in await _devices(admin_client, made):
+            await delete_device_checked(admin_client, device["id"])
+        gone = await admin_client.delete(f"/inventory/templates/{made['id']}")
+        assert gone.status_code in (200, 204), gone.text
+
+
+async def _devices(admin_client, template) -> list[dict]:
+    resp = await admin_client.get(
+        "/inventory/devices", params={"template_id": template["id"], "limit": 500}
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()["items"]
+
+
+def _sent(template, table: str | bytes, **parts) -> dict:
+    raw = table.encode() if isinstance(table, str) else table
+    data = {"template_id": template["id"], "topology_type": "PHYSICAL", **parts}
+    return {"files": {"file": ("devices.csv", raw, "text/csv")}, "data": data, "timeout": 120}
+
+
+async def _planned(admin_client, template, table, **parts) -> dict:
+    resp = await admin_client.post(TABLES, **_sent(template, table, **parts))
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+async def _confirm(admin_client, plan) -> dict:
+    body = {"fingerprint": plan["fingerprint"], "passwords": {"password": TYPED}}
+    resp = await admin_client.post(f"/ai/admin/plans/{plan['id']}/confirm", json=body, timeout=120)
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+async def test_a_user_reads_no_table(user_client, template):
+    for path in (TABLES, f"{TABLES}/columns"):
+        resp = await user_client.post(path, **_sent(template, "name,ip\nx,1\n"))
+        assert resp.status_code == 403, resp.text
+
+
+@pytest.mark.timeout(240)
+async def test_five_hundred_rows_are_stored_as_the_table_wrote_them(admin_client, template):
+    mark = uuid.uuid4().hex[:8]
+    rows = [
+        (
+            f"int-table-{mark}-{n:03}",
+            f"192.0.{n // 250}.{n % 250}",
+            str(1000 + n) if n % 3 else "",
+            ("yes", "No", "TRUE")[n % 3],
+            f'rack "{n}", row {n % 7}' if n % 5 else "",
+        )
+        for n in range(500)
+    ]
+    quoted = [
+        ",".join(
+            [
+                *row[:4],
+                '"{}"'.format(row[4].replace('"', '""')),
+                IN_THE_TABLE,
+            ]
+        )
+        for row in rows
+    ]
+    table = "Name,IP Address,Port,Managed,Note,Login PW\r\n" + "\r\n".join(quoted) + "\r\n"
+
+    shown = await admin_client.post(f"{TABLES}/columns", **_sent(template, table))
+    assert shown.status_code == 200, shown.text
+    assert (shown.json()["rows"], IN_THE_TABLE in shown.text) == (500, False)
+    assert [c["held_back"] for c in shown.json()["columns"]] == [None] * 5 + ["credential_name"]
+
+    plan = await _planned(admin_client, template, table)
+    assert (plan["devices"], plan["refused"]) == (500, 0), plan["rows"][0]["refused"]
+    assert plan["source_table"]["mapped_by"] == "assistant"
+    assert IN_THE_TABLE not in json.dumps(plan)
+    assert await _devices(admin_client, template) == []
+
+    done = await _confirm(admin_client, plan)
+    assert done["outcomes"] == {"created": 500}
+    assert TYPED not in json.dumps(done)
+    stored = {d["name"]: d["field_data"] for d in await _devices(admin_client, template)}
+    assert len(stored) == 500
+    for name, ip, port, managed, note in rows:
+        expected = {
+            "ip": ip,
+            "port": int(port) if port else 22,
+            "managed": managed != "No",
+            "password": TYPED,
+        } | ({"note": note} if note else {})
+        assert stored[name] == expected, name
+    read = await admin_client.get(f"/ai/admin/plans/{plan['id']}")
+    assert read.json() == done
+
+
+async def test_a_semicolon_file_with_a_mark_at_its_start_and_an_odd_row(admin_client, template):
+    mark = uuid.uuid4().hex[:8]
+    first, long, short = (f"int-table-{mark}-{n}" for n in range(3))
+    table = (
+        f"\ufeffhostname; ip address;port;note\n{first};192.0.2.1;0022; r1 \n"
+        f"{long};192.0.2.2;22;a;b\n\n{short};192.0.2.3\n"
+    )
+    asked = await admin_client.post(TABLES, **_sent(template, table))
+    assert asked.json()["detail"]["code"] == "separator_unclear"
+    plan = await _planned(admin_client, template, table, separator="semicolon")
+    values = [row["values"] for row in plan["rows"]]
+    assert values == [{"ip": "192.0.2.1", "port": 22, "note": "r1"}, {}, {"ip": "192.0.2.3"}]
+    assert plan["rows"][0]["source"]["written"] == {"port": "0022"}
+    assert plan["rows"][1]["refused"].startswith("Line 3 ")
+    assert (plan["source_table"]["empty_lines"], plan["refused"]) == (1, 1)
+    assert (await _confirm(admin_client, plan))["outcomes"] == {"created": 2, "not_tried": 1}
+    assert {d["name"] for d in await _devices(admin_client, template)} == {first, short}
+
+
+async def test_a_name_taken_between_the_review_and_the_confirm_keeps_its_device(
+    admin_client, template
+):
+    mark = uuid.uuid4().hex[:8]
+    taken, free = f"int-table-{mark}-1", f"int-table-{mark}-2"
+    mapping = {"name_column": 1, "fields": [{"column": 2, "field": "ip"}]}
+    plan = await _planned(
+        admin_client,
+        template,
+        f"n\ti\n{taken}\t192.0.2.1\n{free}\t192.0.2.2\n",
+        mapping=json.dumps(mapping),
+        fill=json.dumps({"note": "new"}),
+    )
+    assert plan["source_table"]["mapped_by"] == "person"
+    own = {
+        "name": taken,
+        "template_id": template["id"],
+        "topology_type": "PHYSICAL",
+        "field_data": {"ip": "198.51.100.7", "password": "by-hand"},
+    }
+    made = await admin_client.post("/inventory/devices", json=own)
+    assert made.status_code == 201, made.text
+    done = await _confirm(admin_client, plan)
+    assert [row["result"] for row in done["rows"]] == ["refused", "created"]
+    stored = {d["name"]: d["field_data"] for d in await _devices(admin_client, template)}
+    assert stored[taken]["ip"] == "198.51.100.7"
+    assert (stored[free]["ip"], stored[free]["note"]) == ("192.0.2.2", "new")
+    # A plan from a table is not refined, and the rest of it is planned again as it was read.
+    refined = await admin_client.post(
+        f"/ai/admin/plans/{plan['id']}/refine", json={"remark": "x"}, timeout=120
+    )
+    assert refined.json()["detail"]["code"] == "made_from_a_table"
+    again = await admin_client.post(f"/ai/admin/plans/{plan['id']}/again", timeout=120)
+    assert again.status_code == 201, again.text
+    assert [row["name"] for row in again.json()["rows"]] == [taken]
+
+
+@pytest.mark.parametrize(
+    ("directive", "code"),
+    [
+        ("map-twice", "mapping_unreadable"),
+        ("map-unknown", "mapping_unreadable"),
+        ("map-password", "mapping_unreadable"),
+        ("add-values", "mapping_unreadable"),
+        ("no-name", "no_name_column"),
+    ],
+)
+async def test_an_answer_outside_the_rules_makes_no_plan(admin_client, template, directive, code):
+    table = f"name,ip,herd-ai-mock:{directive}\nint-table-x,192.0.2.1,x\n"
+    resp = await admin_client.post(TABLES, **_sent(template, table))
+    assert resp.json()["detail"]["code"] == code, resp.text
+    assert await _devices(admin_client, template) == []

@@ -1,9 +1,10 @@
-"""The load test's device plan run judges itself (issue #2592).
+"""The load test's device plan run judges itself (issues #2592 and #2608).
 
 `tests/load/locustfile.py`'s `DevicePlanner` is in no other run: it is abstract unless its
 selector is set, which `make test-load-device-plans` does. That run has no p95 budgets, so
 `device_plans_problem` judges the quota reads beside slow drafts, the confirm of 50 devices,
-and the device lists beside it. Importing locust patches the standard library with gevent,
+the draft and the confirm of a table of 500, the device lists beside each, and the list of 100
+such plans. Importing locust patches the standard library with gevent,
 so the locustfile is loaded in a child interpreter, as `test_load_p95_budgets.py` does.
 Limits: nothing is sent, and what a stack answers is not checked here.
 """
@@ -51,7 +52,7 @@ _CHILD = textwrap.dedent(
         "at_the_limits": judged(),
         "too_few_drafts": judged(drafts=locustfile.SLOW_DRAFTS_AT_ONCE - 1),
         "rows": [row for _, row in limits],
-        "slow": [judged(row=row, slow=[9000] * 20) for _, row in limits],
+        "slow": [judged(row=row, slow=[90000] * 20) for _, row in limits],
         "missing": [judged(row=row, slow=[]) for _, row in limits],
     }))
     """
@@ -78,16 +79,16 @@ def test_the_device_planner_runs_only_when_it_is_selected(selected):
     assert _child(selected)["abstract"] is not selected
 
 
-def test_the_run_is_judged_by_each_of_its_three_rows():
+def test_the_run_is_judged_by_each_of_its_rows():
     answers = _child(True)
     assert answers["more_than_the_pool"] and answers["limit_under_a_draft"]
     assert answers["at_the_limits"] is None
     assert answers["too_few_drafts"].endswith("none judged")
-    assert len(answers["rows"]) == 3
+    assert len(answers["rows"]) == 7
     for row, slow, missing in zip(
         answers["rows"], answers["slow"], answers["missing"], strict=True
     ):
-        assert slow.startswith(f"{row}: p95 9000 ms over 20 requests")
+        assert slow.startswith(f"{row}: p95 90000 ms over 20 requests")
         assert missing == f"{row}: no request, none judged"
 
 

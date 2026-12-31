@@ -1756,13 +1756,14 @@ def _slow_drivers_quitting(environment, **kwargs):
         environment.process_exit_code = 1
 
 
-# --- device plans (issue #2592) ----------------------------------------------------
+# --- device plans (issues #2592 and #2608) --------------------------------------------
 #
 # A run of its own, `make test-load-device-plans`, for the reason of the section above: each
-# round creates and deletes 50 devices, which would move the times the p95 budgets of
+# round creates and deletes 550 devices, which would move the times the p95 budgets of
 # `make test-load` were derived from. Its rows have no budget; `_device_plans_quitting`
-# judges three of them against fixed limits. It needs a stack on the AI mock, whose
-# `herd-ai-mock:slow` directive holds an answer back.
+# judges them against fixed limits. It needs a stack on the AI mock, whose
+# `herd-ai-mock:slow` directive holds an answer back; the tables bring their own mapping, so
+# no model is asked for them.
 
 DEVICE_PLANS_SELECTOR_ENV = "HERD_LOAD_DEVICE_PLANS"
 DEVICE_PLANS_LOAD = os.getenv(DEVICE_PLANS_SELECTOR_ENV) == "1"
@@ -1777,21 +1778,37 @@ BESIDE_DRAFTS_ROW = "/api/ai/quota [beside slow drafts]"
 DRAFT_50_ROW = "/api/ai/admin/plans [50 devices]"
 CONFIRM_50_ROW = "/api/ai/admin/plans/[id]/confirm [50 devices]"
 BESIDE_CONFIRM_ROW = "/api/inventory/devices [beside a plan confirm]"
+TABLE_DEVICES = 500
+TABLE_PATH = f"{PLANS_PATH}/table"
+# As many plans as the longest page of the list holds, each of TABLE_DEVICES rows.
+LISTED_PLANS = 100
+LIST_READS = 30
+DRAFT_500_ROW = "/api/ai/admin/plans/table [500 devices]"
+CONFIRM_500_ROW = "/api/ai/admin/plans/[id]/confirm [500 devices]"
+BESIDE_TABLE_ROW = "/api/inventory/devices [beside a table of 500]"
+LIST_100_ROW = "/api/ai/admin/plans [100 plans of 500 devices]"
 # (method, row): the p95 the run fails above, in ms.
 DEVICE_PLAN_LIMITS_MS = {
     ("GET", BESIDE_DRAFTS_ROW): 1000,
     ("POST", CONFIRM_50_ROW): 5000,
     ("GET", BESIDE_CONFIRM_ROW): 1000,
+    ("POST", DRAFT_500_ROW): 30000,
+    ("POST", CONFIRM_500_ROW): 30000,
+    ("GET", BESIDE_TABLE_ROW): 1000,
+    ("GET", LIST_100_ROW): 1000,
 }
 
 
 class DevicePlanner(HerdUser):
     """Sends SLOW_DRAFTS_AT_ONCE drafts whose model answers after SLOW_DRAFT_SECONDS and
     reads the caller's quota until all are done; then drafts PLANNED_DEVICES devices and
-    confirms them, listing devices meanwhile, and deletes them.
+    confirms them, listing devices meanwhile, and deletes them; then the same with
+    TABLE_DEVICES devices from a table, listing devices beside the draft too.
 
     Abstract unless HERD_LOAD_DEVICE_PLANS=1 (see the section comment above). on_start
-    creates a driver and a template with no password field; on_stop deletes them.
+    creates a driver and a template with no password field, which on_stop deletes, and
+    LISTED_PLANS plans of a table, whose list it then reads; nobody confirms those, so
+    ai-orchestrator deletes them after a day.
     """
 
     abstract = not DEVICE_PLANS_LOAD
@@ -1828,6 +1845,20 @@ class DevicePlanner(HerdUser):
         if template.status_code == 201:
             self._template_id = template.json()["id"]
             self._made.append(f"/api/inventory/templates/{self._template_id}")
+            self._read_a_long_list()
+
+    def _read_a_long_list(self):
+        for n in range(LISTED_PLANS):
+            self._table_draft(f"load-list-{uuid.uuid4().hex[:8]}-{n}", PLAN_SETUP_ROW)
+        for _ in range(LIST_READS):
+            with self._auth_get(
+                PLANS_PATH, name=LIST_100_ROW, params={"limit": LISTED_PLANS}, catch_response=True
+            ) as resp:
+                items = resp.json()["items"] if resp.status_code == 200 else []
+                if [item["devices"] for item in items] == [TABLE_DEVICES] * LISTED_PLANS:
+                    resp.success()
+                else:
+                    resp.failure(f"HTTP {resp.status_code}, expected {LISTED_PLANS} long plans")
 
     def on_stop(self):
         if self._template_id:
@@ -1865,17 +1896,42 @@ class DevicePlanner(HerdUser):
         with self._auth_post(PLANS_PATH, name=DRAFT_50_ROW, json=body, catch_response=True) as resp:
             return self._planned(resp)
 
-    def _confirm(self, plan: dict):
+    def _table_draft(self, name: str, row: str = DRAFT_500_ROW) -> dict | None:
+        lines = [f"{name}-{n},192.0.{n // 250}.{n % 250}" for n in range(TABLE_DEVICES)]
+        mapping = {"name_column": 1, "fields": [{"column": 2, "field": "ip"}]}
+        with self._auth_post(
+            TABLE_PATH,
+            name=row,
+            files={"file": ("devices.csv", "\n".join(["name,ip", *lines]), "text/csv")},
+            data={
+                "template_id": self._template_id,
+                "topology_type": "PHYSICAL",
+                "mapping": json.dumps(mapping),
+            },
+            catch_response=True,
+        ) as resp:
+            return self._planned(resp)
+
+    def _with_devices_listed(self, row: str, work, *args):
+        """What `work(*args)` answers, with the device list read until it does."""
+        working = gevent.spawn(work, *args)
+        while not working.ready():
+            self._auth_get("/api/inventory/devices", name=row)
+            gevent.sleep(0.1)
+        return working.value
+
+    def _confirm(self, plan: dict, row: str = CONFIRM_50_ROW):
         with self._auth_post(
             f"{PLANS_PATH}/{plan['id']}/confirm",
-            name=CONFIRM_50_ROW,
+            name=row,
             json={"fingerprint": plan["fingerprint"]},
             catch_response=True,
         ) as resp:
-            if resp.status_code == 200 and resp.json()["outcomes"] == {"created": PLANNED_DEVICES}:
+            expected = plan["devices"]
+            if resp.status_code == 200 and resp.json()["outcomes"] == {"created": expected}:
                 resp.success()
             else:
-                resp.failure(f"HTTP {resp.status_code}, expected {PLANNED_DEVICES} created")
+                resp.failure(f"HTTP {resp.status_code}, expected {expected} created")
 
     @task
     @finish_when_stopped
@@ -1894,10 +1950,11 @@ class DevicePlanner(HerdUser):
         plan = self._long_draft("\n".join(lines))
         if plan is None:
             return
-        confirm = gevent.spawn(self._confirm, plan)
-        while not confirm.ready():
-            self._auth_get("/api/inventory/devices", name=BESIDE_CONFIRM_ROW)
-            gevent.sleep(0.1)
+        self._with_devices_listed(BESIDE_CONFIRM_ROW, self._confirm, plan)
+        self._delete_devices()
+        plan = self._with_devices_listed(BESIDE_TABLE_ROW, self._table_draft, f"load-{run}-t")
+        if plan is not None:
+            self._with_devices_listed(BESIDE_TABLE_ROW, self._confirm, plan, CONFIRM_500_ROW)
         self._delete_devices()
 
 
