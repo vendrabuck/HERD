@@ -8,6 +8,7 @@ vi.mock("react-hot-toast", () => {
   return { default: Object.assign(told, { success: told, error: told, dismiss: vi.fn(), remove: vi.fn() }) };
 });
 
+import { PASSWORD_MANAGER_OPT_OUT } from "@/components/admin/secretFieldGuards";
 import { LOST_MARK_TEXT, NO_SECRETS_TEXT } from "@/lib/devicePlans";
 import { useAuthStore } from "@/stores/authStore";
 import { flushPending } from "../flushPending";
@@ -60,6 +61,21 @@ describe("Create with AI: when the page works (AI-PLAN-18)", () => {
     await flushPending();
     expect(service.sent).toEqual([]);
     expect(screen.queryByRole("button", { name: /Draft|Create \d/ })).toBeNull();
+  });
+
+  it("a status that could not be read is said, with Retry, and never read as on or off", async () => {
+    const service = fakeService(plan());
+    let works = false;
+    server.use(
+      http.get("/api/ai/status", () => (works ? HttpResponse.json(service.status) : HttpResponse.json({ detail: "restarting" }, { status: 503 }))),
+    );
+    const { user } = renderCreateWithAI(PLAN_A);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load the AI status. restarting");
+    expect(screen.queryByText(/assistant for administrators is off/)).toBeNull();
+    expect(service.sent).toEqual([]);
+    works = true;
+    await user.click(button("Retry loading the AI status"));
+    expect(await screen.findByRole("button", { name: "Create 2 devices" })).toBeInTheDocument();
   });
 
   it("with no AI provider nothing is drafted or refined, and a plan is still read and confirmed", async () => {
@@ -203,6 +219,21 @@ describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () =>
     // A mark asks for a look and holds nothing: only the missing password held the button.
     await user.type(await passwordBox(), "typed");
     expect(button("Create 2 devices")).toBeEnabled();
+  });
+
+  // jsdom lays nothing out, so this reads what the page asks of the browser.
+  it("asks the browser to keep a value's spaces, wrap it, isolate its direction, and never clip it", async () => {
+    fakeService(plan({ rows: [row(1, { name: "a  b", values: { ip: "x  y", login: "s  t" } }), row(2, { values: { ip: "z", login: "s  t" } })] }));
+    const { container } = renderCreateWithAI(PLAN_A);
+    await cellsOf(1);
+    for (const stored of ["a  b", "x  y", "s  t"]) {
+      const shown = [...container.querySelectorAll("bdi")].filter((element) => element.textContent === stored);
+      expect(shown).toHaveLength(1);
+      expect(shown[0]).toHaveClass("whitespace-pre-wrap", "[overflow-wrap:anywhere]");
+      for (let at: Element | null = shown[0]; at !== null && !at.matches("tr, dl"); at = at.parentElement) {
+        expect(at.className).not.toMatch(/truncate|line-clamp|text-ellipsis|text-clip|overflow-(x-|y-)?hidden|(^| )(max-)?h-\d|sr-only/);
+      }
+    }
   });
 
   it("shares a value only when every row has it with the same marks, and never in a plan of one row", async () => {
@@ -452,7 +483,7 @@ describe("Create with AI: one button writes, once, the plan on screen (AI-PLAN-2
     const service = fakeService(plan());
     let arrive: () => void = () => undefined;
     const arrived = new Promise<void>((resolve) => (arrive = resolve));
-    const refined = plan({ id: PLAN_B, fingerprint: "fingerprint-b", rows: [row(1, { name: "spine-01" })] });
+    const refined = plan({ id: PLAN_B, fingerprint: "fingerprint-b", from_plan_id: PLAN_A, rows: [row(1, { name: "spine-01" })] });
     service.answers.refine = async () => {
       await arrived;
       service.stored.set(PLAN_B, refined);
@@ -475,6 +506,21 @@ describe("Create with AI: one button writes, once, the plan on screen (AI-PLAN-2
     expect(service.sent.filter((r) => r.route === "confirm").map((r) => [r.path.split("/").at(-2), r.body])).toEqual([
       [PLAN_B, { fingerprint: "fingerprint-b", passwords: { password: "typed-for-b" }, row_passwords: {} }],
     ]);
+  });
+
+  it("while a confirm is out nothing of the plan can be changed or refined", async () => {
+    const service = fakeService(plan());
+    service.answers.confirm = () => new Promise<Response>(() => undefined);
+    const { user } = renderCreateWithAI(PLAN_A);
+    await user.type(await screen.findByLabelText("What should change"), "one spine");
+    await user.type(await passwordBox(), "typed");
+    await user.click(button("Create 2 devices"));
+    await waitFor(() => expect(service.bodiesOf("confirm")).toHaveLength(1));
+    expect(button("Creating...")).toBeDisabled();
+    expect(button("Refine plan")).toBeDisabled();
+    expect(screen.getByLabelText("What should change")).toBeDisabled();
+    expect(await passwordBox()).toBeDisabled();
+    expect(screen.getByLabelText("A device with a password of its own")).toBeDisabled();
   });
 
   it("a plan whose every row was refused has no button to create anything", async () => {
@@ -506,6 +552,17 @@ describe("Create with AI: a typed password (AI-PLAN-22)", () => {
     expect(service.bodiesOf("confirm")).toEqual([
       { fingerprint: "fingerprint-a", passwords: { password: "shared" }, row_passwords: { "2": { password: "own" } } },
     ]);
+  });
+
+  it("asks password managers to leave each box alone", async () => {
+    fakeService(plan());
+    const { user } = renderCreateWithAI(PLAN_A);
+    await user.selectOptions(await screen.findByLabelText("A device with a password of its own"), "1");
+    await user.click(button("Add"));
+    for (const whose of ["every other device", "leaf-01"]) {
+      const box = await passwordBox(whose);
+      for (const [name, value] of Object.entries(PASSWORD_MANAGER_OPT_OUT)) expect(box).toHaveAttribute(name.toLowerCase(), value);
+    }
   });
 
   it("a device gives its own password up again", async () => {
@@ -593,6 +650,16 @@ describe("Create with AI: what became of each row (AI-PLAN-23)", () => {
     ]);
     expect(screen.getByRole("alert")).toHaveTextContent("The inventory changed devices that existed already: leaf-05.");
     expect(screen.getByText("1 existing device changed, 1 created, 1 refused, 1 not tried, 1 not known.")).toBeVisible();
+  });
+
+  it("a plan is read again each time it is opened", async () => {
+    const service = fakeService(plan({ rows: [row(1, { result: "not_known", reason: "lost" })] }));
+    const { user } = renderCreateWithAI(PLAN_A);
+    await screen.findByText("1 not known.");
+    await user.click(screen.getByRole("link", { name: "Back to all plans" }));
+    service.stored.set(PLAN_A, plan({ rows: [row(1, { result: "created" })] }));
+    await user.click(await screen.findByRole("link", { name: /1 device from/ }));
+    expect(await screen.findByText("1 created.")).toBeVisible();
   });
 
   it("Look again reads the plan, which settles what was not known", async () => {
