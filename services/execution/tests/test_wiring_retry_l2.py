@@ -149,6 +149,8 @@ def _patches(execute_fn, fork_wires=None):
     for p in [
         patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
         patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
+        # One cabling component; a test of another answer replaces it inside this one.
+        patch("app.services.vlan_service.fetch_fabric_id", new=AsyncMock(return_value=FABRIC)),
     ]:
         stack.enter_context(p)
     # The upstream reads: `with _patches(...) as up` hands `up.reader` to the code.

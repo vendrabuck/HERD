@@ -961,7 +961,8 @@ rows in its ledger until that service answers again. A build row whose intent ca
 is passed over on its own and shows as `still_failed` with no driver run. A failed switch,
 template, or fabric read stops only the reservation it belongs to (issue #1204): that
 reservation's rows of the layer, release rows included, stay unchanged and show as
-`still_failed` and in `skipped_upstream`, the tick logs one warning with action
+`still_failed` and in `skipped_upstream` (a failed fabric read leaves only its joins so, and
+its release rows are driven), the tick logs one warning with action
 `wiring_retry_reservation_upstream_failed` naming the reservation, the layer, and the error's
 class (look up the failing read in inventory's or cabling's own log), and every other
 reservation in the batch is still driven. A known limit by decision, WIRE-RETRY-13.)
