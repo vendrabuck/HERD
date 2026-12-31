@@ -650,7 +650,7 @@ async def gather_internal_signals(
         except Exception as exc:  # pragma: no cover - defensive, DB errors are rare
             logger.warning("purpose_signal_transcripts_fetch_failed: %s", exc)
             transcripts_block = None
-            # What failed leaves a transaction that cannot be committed.
+            # A lost connection leaves a transaction that cannot be committed.
             await db.rollback()
         builder.add(SIGNAL_TRANSCRIPTS, transcripts_block)
 

@@ -18,7 +18,7 @@ import asyncio
 import random
 import sys
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -26,11 +26,12 @@ from app.config import settings
 from app.main import app
 from app.models.conversation import AssistantConversation, AssistantMessage
 from app.routes.reservation_assistant import CONVERSATION_BUSY_DETAIL, get_reservation_seed_dep
-from app.services import conversation_repo, conversation_turn
+from app.services import conversation_repo, conversation_turn, purpose_signals
 from app.services.ai_client import TurnSegment
 from app.services.llm_provider import TextBlock
 from app.services.reservation_context import ReservationSeed
 from herd_common.pg_live_suite import pg_live_target
+from herd_common.read_transaction import end_read_transaction
 from sqlalchemy import func, select, text, update
 
 from tests._turn_child import HELD, HOLD_SECONDS, STEPS
@@ -111,6 +112,34 @@ async def test_no_session_is_in_a_transaction_while_the_first_question_waits_for
     assert await _in_a_transaction(live) == 0
     answered.set()
     assert (await turn)[0] == 200
+
+
+async def test_a_transcript_read_that_loses_its_connection_costs_only_its_signal(
+    live,  # noqa: F811
+    monkeypatch,
+):
+    """What the failed read leaves is rolled back, so ending the transaction before the
+    model is asked does not fail the classification."""
+    monkeypatch.setattr(settings, "ai_purpose_include_transcripts", True)
+
+    async def cut(db, _reservation_id):
+        await db.execute(text("SELECT pg_terminate_backend(pg_backend_pid())"))
+
+    monkeypatch.setattr(purpose_signals, "_gather_transcripts_block", cut)
+    async with live.factory() as db:
+        block, used = await purpose_signals.gather_internal_signals(
+            db,
+            reservation_id=RESERVATION_ID,
+            purpose="lab",
+            device_ids=[],
+            dynamic_requests=None,
+            start_time=datetime(2026, 1, 1, tzinfo=UTC),
+            end_time=datetime(2026, 1, 2, tzinfo=UTC),
+            status="COMPLETED",
+        )
+        assert "lab" in block and purpose_signals.SIGNAL_TRANSCRIPTS not in used
+        await end_read_transaction(db)
+        assert await db.scalar(select(func.count()).select_from(AssistantMessage)) == 0
 
 
 # --- The process of a turn is killed ---------------------------------------------------

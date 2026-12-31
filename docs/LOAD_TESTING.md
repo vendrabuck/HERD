@@ -4,7 +4,7 @@ HERD's load tests drive the HTTP API with [Locust](https://locust.io/), a Python
 
 ## What the tests do
 
-The locustfile lives at `tests/load/locustfile.py`. It defines one abstract base class and twelve concrete user classes in the default mix (plus the opt-in `OidcLoginUser`, which runs only in the OIDC-mode stack phase, `SlowDriverCaller`, which runs only under `make test-load-slow-drivers`, and `DevicePlanner`, which runs only under `make test-load-device-plans`):
+The locustfile lives at `tests/load/locustfile.py`. It defines one abstract base class and twelve concrete user classes in the default mix (plus the opt-in `OidcLoginUser`, which runs only in the OIDC-mode stack phase, `SlowDriverCaller`, which runs only under `make test-load-slow-drivers`, `DevicePlanner`, which runs only under `make test-load-device-plans`, and `AssistantCrowd`, which runs only under `make test-load-assistant-turns`):
 
 ### `HerdUser` (base)
 
@@ -245,6 +245,14 @@ make test-load-device-plans
 ```
 
 A run of its own (issue #2592), in no gate and not in the default mix; it needs a stack on the AI mock with the administrators' assistant on. `DevicePlanner` creates a driver and a template, then repeats: 30 drafts at once whose model answers after three seconds (row `/api/ai/admin/plans [slow draft]`), more than ai-orchestrator's pool has connections, with quota reads beside them; a plan of 50 devices, drafted and confirmed, with device lists beside the confirm; and the deletion of those devices. The run fails when a draft or a confirm does not end as it should, or when a p95 is over its limit: 1000 ms for `/api/ai/quota [beside slow drafts]` (a read that waited for a connection would take as long as a draft), 5000 ms for `/api/ai/admin/plans/[id]/confirm [50 devices]`, and 1000 ms for `/api/inventory/devices [beside a plan confirm]`. These rows have no budget in `p95_budgets.json`. Its stats go to `device_plans_stats.csv` beside the others. The class is abstract unless `HERD_LOAD_DEVICE_PLANS=1`, which the target sets.
+
+### Assistant turns
+
+```bash
+make test-load-assistant-turns
+```
+
+A run of its own (issue #2557), in no gate and not in the default mix; it needs a seeded stack on the AI mock. `AssistantCrowd` registers ten persons as administrators (or finds them from an earlier run) and books one device for each, one hour after the other. Then it repeats: three questions of each person at once, thirty in all, whose answer takes five seconds (row `/api/ai/reservations/[id]/assistant [slow answer]`), more than ai-orchestrator's pool has connections, with quota reads beside them. The first round starts the conversations, and each round after it continues them. The run fails when a question is not answered, or when the p95 of `/api/ai/quota [beside slow turns]` is over 1000 ms: a read that waited for a connection would take as long as an answer. These rows have no budget in `p95_budgets.json`. Its stats go to `assistant_turns_stats.csv` beside the others. The bookings are cancelled at the end; the ten accounts stay. The class is abstract unless `HERD_LOAD_ASSISTANT_TURNS=1`, which the target sets.
 
 ### Custom parameters
 
