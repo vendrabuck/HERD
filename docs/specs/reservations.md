@@ -2765,8 +2765,9 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   keeps trying in the background, that when the ports the wiring needs are free HERD
   starts setting it up by itself and the notice goes away, and that the owner has
   nothing to do (no promise of when; issue #2135), or, for a final refusal, that it does
-  not keep trying by itself and how to recover (a corrected topology reaches only a new
-  booking, since a fork create made again asks for the drawing that was booked, RES-TOPO-9;
+  not keep trying by itself and how to recover (for `other`, to correct the topology and
+  open the tab again, and to book again if the notice stays, as it does for a reservation
+  that stored the version it was booked from, RES-TOPO-9;
   for `topology_gone`, that the topology was deleted and to book again from another); every other tab shows one line and a
   button that opens the Wiring tab. A refusal whose fields it cannot read still says
   wiring was not set up. While `retrying`, the owner's open detail modal polls the

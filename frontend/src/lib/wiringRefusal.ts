@@ -169,11 +169,13 @@ export const WIRING_RETRYING_SENTENCES = [
  * Wiring tab reads the fork once each time it opens, which asks cabling to
  * create it from the reservation's current devices (a create that succeeds
  * clears the refusal, and the sweep's wiring heal then wires it): so a missing
- * device added with Edit Resources is recovered by opening the tab again. The
- * drawing it asks for is the one that was booked, so a corrected topology
- * reaches only a new booking, and one that was deleted reaches none. A new
- * booking always works: one that starts sets up its wiring again, and one whose
- * topology uses a device it does not include is refused when it is made.
+ * device added with Edit Resources is recovered by opening the tab again. So is a
+ * corrected topology, for a reservation that stored no version of it (one that
+ * was scheduled, or named no revision). One that stored a version asks for the
+ * drawing it booked, which no save changes, so there the notice stays and only a
+ * new booking helps (RES-TOPO-9). The answer does not say which it is, so the
+ * sentences name both, the one that keeps the reservation first. A deleted
+ * topology leaves only a new booking.
  */
 export function refusalNextSentences(refusal: ShownWiringRefusal): string[] {
   if (refusal.retrying) return [...WIRING_RETRYING_SENTENCES];
@@ -185,7 +187,10 @@ export function refusalNextSentences(refusal: ShownWiringRefusal): string[] {
           "Or release this reservation and book again with every device the topology uses.",
         ]
       : reason === "other"
-        ? ["To fix it, correct the topology and save it, then release this reservation and book again."]
+        ? [
+            "To fix it, correct the topology and save it, then open this reservation's Wiring tab again.",
+            "If this notice stays, release this reservation and book again.",
+          ]
         : reason === "topology_gone"
           ? ["Release this reservation and book again from another topology."]
           : ["To try again, release this reservation and book again."];

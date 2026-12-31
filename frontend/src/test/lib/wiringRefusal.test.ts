@@ -221,7 +221,8 @@ describe("the refusal's sentences", () => {
     }
     expect(refusalNextSentences(shown(false, "other"))).toEqual([
       "HERD does not keep trying by itself.",
-      "To fix it, correct the topology and save it, then release this reservation and book again.",
+      "To fix it, correct the topology and save it, then open this reservation's Wiring tab again.",
+      "If this notice stays, release this reservation and book again.",
     ]);
     expect(refusalNextSentences(shown(false, "topology_gone"))).toEqual([
       "HERD does not keep trying by itself.",

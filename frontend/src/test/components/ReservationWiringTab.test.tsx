@@ -638,7 +638,8 @@ describe("ReservationWiringTab wiring refusal", () => {
     renderRefused(refusal({ reason, retrying: false, ports: [] }));
     expect(detail()).toBe(
       "The topology could not be wired as drawn. HERD does not keep trying by itself. " +
-        "To fix it, correct the topology and save it, then release this reservation and book again.",
+        "To fix it, correct the topology and save it, then open this reservation's Wiring tab again. " +
+        "If this notice stays, release this reservation and book again.",
     );
   });
 
