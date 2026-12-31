@@ -238,6 +238,10 @@
     ],
     [
       "POST",
+      "/import/rehearsal"
+    ],
+    [
+      "POST",
       "/internal/devices/batch"
     ],
     [
@@ -376,6 +380,15 @@
       ],
       "type": "object"
     },
+    "Body_rehearse_import_endpoint_import_rehearsal_post": {
+      "properties": {
+        "file": "string"
+      },
+      "required": [
+        "file"
+      ],
+      "type": "object"
+    },
     "Body_replace_driver_file_endpoint_drivers__driver_id__file_put": {
       "properties": {
         "file": "string"
@@ -428,6 +441,17 @@
         "name_prefix",
         "starting_index",
         "template_id"
+      ],
+      "type": "object"
+    },
+    "BulkRehearsalReport": {
+      "properties": {
+        "devices": "#/components/schemas/BulkImportReport",
+        "templates": "#/components/schemas/BulkImportReport"
+      },
+      "required": [
+        "devices",
+        "templates"
       ],
       "type": "object"
     },
@@ -1208,6 +1232,7 @@
       "properties": {
         "connection_type": "anyOf",
         "created_at": "string",
+        "created_by": "anyOf",
         "description": "anyOf",
         "driver_filename": "anyOf",
         "driver_id": "anyOf",

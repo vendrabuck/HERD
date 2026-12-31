@@ -66,13 +66,13 @@ These parts are ready to use again:
 | A device and its `No Pool` membership are stored in one transaction (since issue #2599), so a rejected row has stored no device, except when the connection is lost while that commit is under way: the row is rejected and the device may be stored | `_store_new_device` in `services/inventory/app/services/inventory_service.py`, INV-DEV-4, INV-BULK-28 | "Rejected" is still not always "not created": a row rejected for a failure of the database has to be read again. The report marks such a row only by the wording of its `reason`. |
 | Inventory names one missing required field at a time, a password among them | `validate_field_data` in `services/inventory/app/services/inventory_service.py` | A rehearsal before the password is typed would refuse every row for it and hide what else is wrong |
 | A new device needs a topology type, physical or cloud | INV-BULK-9, INV-DEV-6 | A list from an email does not say it |
-| The device and the template import are two requests in two transactions | `services/inventory/app/routers/bulk.py` | Devices cannot be rehearsed on a template that does not exist yet |
+| The device and the template import are two requests in two transactions | `services/inventory/app/routers/bulk.py` | Devices could not be rehearsed on a template that does not exist yet (they can since issue #2610, INV-BULK-32) |
 | The loop asks for the reservation assistant's tools and prompt by itself | `_turn_events` in `services/ai-orchestrator/app/services/ai_client.py` | A second tool set needs both as inputs |
 | The dispatcher is made for one reservation and refuses devices outside it | `ToolDispatcher` in `services/ai-orchestrator/app/services/tools.py` | An administrator's work belongs to no reservation |
 | A conversation must name a reservation | `AssistantConversation` in `services/ai-orchestrator/app/models/conversation.py` | The same |
 | A question holds at most 4000 characters, a reply 4096 tokens by default, and a loop call 20 seconds by default | AI-CONV-11, `services/ai-orchestrator/app/config.py` | Forty rows written out by the model are roughly 1500 to 3000 tokens, so 20 seconds is short, and fifty rows can come near the reply's limit |
 | An administrator reads stored passwords in clear, a template's password default among them | `services/inventory/app/services/field_redaction.py`, AI-IDENT-5 | The administrator's token shows the service more than a user's does |
-| Templates and ports do not store who created them | INV-TPL-30, `services/inventory/app/models/port.py` | The stored rows alone cannot say who confirmed what |
+| Ports do not store who created them; a template does since issue #2621, and one stored before names nobody | INV-TPL-30, `services/inventory/app/models/port.py` | The stored rows alone cannot say who confirmed what |
 | HERD has no audit log | `PLANNED_FEATURES.md`, "Audit logging" | The same |
 | Cabling does not refuse a duplicate cable and does not check that a port exists | TOPO-CONN-4 | A cable write of unknown outcome cannot simply be sent again |
 | A grant is stored without a check that its group or resource exists | IAM-ACL-3 | A wrong id would be stored without a word |
@@ -355,7 +355,7 @@ Revisit when the audit log is built: the record of ADM-5 should move there.
 |---|---|---|
 | Slice 1 | Inventory's device import gains a create-only mode, in the dry run too, off by default (built as slice 0, INV-BULK-31) | ADM-2: otherwise a planned create can overwrite a device |
 | Slice 1 | A rule for the new routes: end the database transaction before the model is called, with `end_read_transaction` of `services/common/herd_common/read_transaction.py` (built with slice 1, AI-PLAN-10) | Issue #2557 describes the harm for assistant turns. With a quota set, `suggest_identity` also keeps its transaction open across the call, so it is not a pattern to copy. |
-| Slice 3 | The template import gains the same mode, and inventory can rehearse templates and devices together | Devices on a new template cannot be rehearsed today |
+| Slice 3 | The template import gains the same mode, and inventory can rehearse templates and devices together (built, INV-BULK-31 and INV-BULK-32) | Devices on a new template could not be rehearsed |
 | Slice 4 | The loop takes its tools and prompt as inputs, the dispatcher takes a scope, and a conversation may have no reservation | D4 |
 | Slice 4 | Issues #2557, #2558, and #1951 | A chat adds turns to the pool; a person who leaves loses the conversation and with it the way to the plan; a second tool set makes the changed-tools case more common |
 | Slice 6 | A rule for a cable write whose answer was lost | Sending it again would store each cable twice |

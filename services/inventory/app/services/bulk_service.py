@@ -9,12 +9,14 @@ proceeds. A `dry_run` import is a full rehearsal (issue #1017): it runs the
 same create/update service functions on a
 `herd_common.rehearsal.rehearsal_session`, inside a transaction that is rolled
 back at the end, so the dry-run report matches the committing run row for row
-and nothing is written.
+and nothing is written. `rehearse_import` runs both importers' rows in one such
+rehearsal, the templates first, so devices can be judged on templates that are not
+stored yet (issue #2610).
 
 Off the event loop (issue #1417): an import's decode, CSV or JSON parse, lone
 surrogate scan, and the decode of every row's JSON cell (`field_data`, `sections`)
 run on a worker thread through `herd_common.bulk_work.run_bulk_work` before the
-first query (`_read_device_import`, `_read_template_import`); the row loop, its
+first query (`_read_device_import`, `_read_template_import`, `_read_rehearsal`); the row loop, its
 schema checks, and every database call stay on the event loop in the request's
 session. An export's rendering of its records into one body runs the same way, and
 so does the device export's choice of records (`exportable_device_records`).
@@ -34,7 +36,7 @@ import io
 import json
 import logging
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
 from fastapi import HTTPException
@@ -53,7 +55,7 @@ from app.models.device import Device
 from app.models.driver_package import DriverPackage
 from app.models.hypervisor import Hypervisor
 from app.models.template import DeviceTemplate
-from app.schemas.bulk import BulkImportReport, RowResult
+from app.schemas.bulk import BulkImportReport, BulkRehearsalReport, RowResult
 from app.schemas.column_bounds import ColumnText
 from app.schemas.device import DeviceCreate, DeviceUpdate
 from app.schemas.template import TemplateCreate, TemplateType, TemplateUpdate
@@ -134,6 +136,9 @@ IMPORT_JSON_UNREADABLE_DETAIL = (
 )
 JSON_CELL_UNREADABLE_REASON = "a JSON cell is nested too deeply or holds a number too long to read"
 
+# The document of a rehearsal of templates and devices together (issue #2610).
+REHEARSAL_SHAPE_DETAIL = "Rehearsal must be an object with a 'templates' list and a 'devices' list"
+
 # A JSON import item the row loop cannot read (issue #1573): an item that is not an
 # object (a list, string, number, boolean, or null), or an object whose `name` is not
 # a string. A non-object item, or a name that is a nonzero number, true, or a non-empty
@@ -171,6 +176,11 @@ EXCLUSIVE_NOT_A_BOOLEAN_REASON = "exclusive: must be true, yes, y, or 1, or else
 # A JSON cell (`field_data`, `sections`) in a JSON import that is neither an object,
 # a list, nor JSON text (a number or a boolean).
 JSON_CELL_NOT_JSON_REASON = "a JSON cell must be an object, a list, or JSON text"
+
+# A device row of a rehearsal of templates and devices together whose template's own row
+# was rejected (issue #2610). Without it the row would be judged on a stored template of
+# the name, whose fields are not the ones the file gives.
+TEMPLATE_REFUSED_REASON = "its template {name!r} was refused in the same file"
 
 # A row for an existing device that names another template (issue #2336): the update
 # route cannot move a device either, so the row is refused rather than reported as an
@@ -287,7 +297,7 @@ def _text_cell(raw_row: dict[str, Any], field: str) -> str:
     return value.strip()
 
 
-def _reference_cell(raw_row: dict[str, Any], field: str, stored: Mapping[str, uuid.UUID]) -> str:
+def _reference_cell(raw_row: dict[str, Any], field: str, stored: Mapping[str, Any]) -> str:
     """The name a reference cell gives, "" when absent, null, or empty: as the row
     writes it when a `stored` name is exactly that, else stripped. A stored name may have
     an outer space, or be nothing but spaces (the API keeps both), and an export writes
@@ -556,7 +566,8 @@ def _parse_csv(
     return rows
 
 
-def _parse_json(raw: str) -> list[dict[str, Any]]:
+def _load_json(raw: str) -> Any:
+    """An uploaded JSON document, with the 422 of each kind that cannot be read."""
     try:
         doc = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -566,6 +577,11 @@ def _parse_json(raw: str) -> list[dict[str, Any]]:
         raise HTTPException(status_code=422, detail=IMPORT_JSON_UNREADABLE_DETAIL) from None
     if holds_lone_surrogate(doc):
         raise HTTPException(status_code=422, detail=IMPORT_NOT_TEXT_DETAIL)
+    return doc
+
+
+def _parse_json(raw: str) -> list[dict[str, Any]]:
+    doc = _load_json(raw)
     if isinstance(doc, dict) and "items" in doc:
         items = doc["items"]
     elif isinstance(doc, list):
@@ -580,11 +596,9 @@ def _parse_json(raw: str) -> list[dict[str, Any]]:
     return items
 
 
-def parse_import(
-    raw: bytes, fmt: str, columns: list[str], text_columns: set[str] | None = None
-) -> list[dict[str, Any]]:
+def _import_text(raw: bytes) -> str:
     try:
-        text = raw.decode("utf-8-sig")
+        return raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         # A file saved in a legacy encoding (Latin-1, Windows-1252) is a client
         # input error, not a server fault (issue #1022).
@@ -592,6 +606,12 @@ def parse_import(
             status_code=422,
             detail="Import file must be UTF-8 encoded; re-save it as UTF-8 and retry",
         ) from exc
+
+
+def parse_import(
+    raw: bytes, fmt: str, columns: list[str], text_columns: set[str] | None = None
+) -> list[dict[str, Any]]:
+    text = _import_text(raw)
     if fmt == "csv":
         # text_columns applies only to CSV: a JSON import was never run
         # through csv_safe_cell on export, so it carries no quote to strip.
@@ -734,11 +754,15 @@ def _validation_reason(exc: ValidationError) -> str:
 # Import: devices ------------------------------------------------------------
 
 
+def _decode_device_cells(rows: list[Any]) -> None:
+    _decode_json_cells(rows, "field_data", {})
+
+
 def _read_device_import(raw: bytes, fmt: str) -> list[Any]:
     """The device file parsed and its `field_data` cells decoded: the import's CPU
     work, run on a bulk worker thread (issue #1417)."""
     rows = parse_import(raw, fmt, DEVICE_CSV_COLUMNS, DEVICE_CSV_TEXT_COLUMNS)
-    _decode_json_cells(rows, "field_data", {})
+    _decode_device_cells(rows)
     return rows
 
 
@@ -805,18 +829,26 @@ async def _device_named(db: AsyncSession, name: str) -> Device | None:
     return (await db.execute(select(Device).where(Device.name == name))).scalar_one_or_none()
 
 
+def _no_template_reason(name: str, template_ids_by_name: Mapping[str, uuid.UUID | None]) -> str:
+    """Why a device row's `template_name` gives no template to create the device on."""
+    if name in template_ids_by_name:
+        return TEMPLATE_REFUSED_REASON.format(name=name)
+    return f"template not found by name: {name!r}"
+
+
 async def _import_device_row(
     db: AsyncSession,
     index: int,
     raw_row: dict[str, Any],
     name: str,
-    template_ids_by_name: Mapping[str, uuid.UUID],
+    template_ids_by_name: Mapping[str, uuid.UUID | None],
     actor_id: uuid.UUID | None,
     actor_name: str | None,
     create_only: bool,
 ) -> RowResult:
     """One device row's outcome. A row that fails in the schema, in the create or update
-    function, or in the database raises, and the row loop rolls it back and names it."""
+    function, or in the database raises, and the row loop rolls it back and names it. A
+    name `template_ids_by_name` holds without an id is a template the same file refused."""
     refused = await _refused_for_its_name(
         db, index, name, Device, "device", device_name_taken_detail, create_only
     )
@@ -828,7 +860,7 @@ async def _import_device_row(
         return _rejected(index, name, "missing required field: template_name")
     template_id = template_ids_by_name.get(template_name)
     if template_id is None:
-        return _rejected(index, name, f"template not found by name: {template_name!r}")
+        return _rejected(index, name, _no_template_reason(template_name, template_ids_by_name))
 
     field_data = _coerce_json_cell(raw_row.get("field_data"), {})
     poll = _coerce_int(raw_row.get("poll_interval_seconds"))
@@ -870,9 +902,12 @@ async def _import_device_rows(
     actor_id: uuid.UUID | None,
     actor_name: str | None,
     create_only: bool,
+    refused_templates: Collection[str] = (),
 ) -> BulkImportReport:
     """Run every device row through the real create/update path on `db`
-    (the request session, or a rehearsal session for a dry run)."""
+    (the request session, or a rehearsal session for a dry run). A row that names one of
+    `refused_templates` is rejected, also when a stored template has the name; only
+    `rehearse_import` gives any."""
     report = _empty_report(False)
 
     # Build a name -> template-id map once so reference resolution is O(1) per
@@ -882,7 +917,8 @@ async def _import_device_rows(
     # later row would trigger an implicit async lazy-refresh and raise. Only the
     # id is needed downstream, so this sidesteps the problem entirely.
     template_rows = (await db.execute(select(DeviceTemplate))).scalars().all()
-    template_ids_by_name = {t.name: t.id for t in template_rows}
+    template_ids_by_name: dict[str, uuid.UUID | None] = {t.name: t.id for t in template_rows}
+    template_ids_by_name.update(dict.fromkeys(refused_templates))
 
     for index, raw_row in enumerate(rows):
         shape_reason = _row_shape_reason(raw_row)
@@ -911,11 +947,15 @@ async def _import_device_rows(
 # Import: templates ----------------------------------------------------------
 
 
+def _decode_template_cells(rows: list[Any]) -> None:
+    _decode_json_cells(rows, "sections", [])
+
+
 def _read_template_import(raw: bytes, fmt: str) -> list[Any]:
     """The template file parsed and its `sections` cells decoded: the import's CPU
     work, run on a bulk worker thread (issue #1417)."""
     rows = parse_import(raw, fmt, TEMPLATE_CSV_COLUMNS, TEMPLATE_CSV_TEXT_COLUMNS)
-    _decode_json_cells(rows, "sections", [])
+    _decode_template_cells(rows)
     return rows
 
 
@@ -924,7 +964,7 @@ async def import_templates(
     raw: bytes,
     fmt: str,
     dry_run: bool,
-    actor_id: uuid.UUID | None,
+    actor_id: uuid.UUID,
     create_only: bool = False,
 ) -> BulkImportReport:
     """Import a template file. With `create_only` a row whose name a stored template has is
@@ -996,7 +1036,7 @@ async def _import_template_row(
     name: str,
     driver_ids_by_name: Mapping[str, uuid.UUID],
     hypervisor_ids_by_name: Mapping[str, uuid.UUID],
-    actor_id: uuid.UUID | None,
+    actor_id: uuid.UUID,
     create_only: bool,
 ) -> RowResult:
     """One template row's outcome. A row that fails in the schema, in the create or update
@@ -1039,7 +1079,7 @@ async def _import_template_row(
             sections=sections,
             poll_interval_seconds=poll,
         )
-        await create_template(db, create)
+        await create_template(db, create, created_by=actor_id)
         return RowResult(row=index, action="create", identity=name)
 
     update = _template_update(
@@ -1056,7 +1096,7 @@ async def _import_template_row(
 async def _import_template_rows(
     db: AsyncSession,
     rows: list[dict[str, Any]],
-    actor_id: uuid.UUID | None,
+    actor_id: uuid.UUID,
     create_only: bool,
 ) -> BulkImportReport:
     """Run every template row through the real create/update path on `db`
@@ -1102,3 +1142,56 @@ async def _import_template_rows(
         report.rows.append(result)
 
     return _tally(report)
+
+
+# Rehearsal: templates and the devices that use them ---------------------------
+
+
+def _read_rehearsal(raw: bytes) -> tuple[list[Any], list[Any]]:
+    """The templates and the devices of a rehearsal's document, read as a JSON import of
+    each reads its rows: the CPU work, run on a bulk worker thread."""
+    doc = _load_json(_import_text(raw))
+    if not isinstance(doc, dict):
+        raise HTTPException(status_code=422, detail=REHEARSAL_SHAPE_DETAIL)
+    templates, devices = doc.get("templates"), doc.get("devices")
+    if not isinstance(templates, list) or not isinstance(devices, list):
+        raise HTTPException(status_code=422, detail=REHEARSAL_SHAPE_DETAIL)
+    _decode_template_cells(templates)
+    _decode_device_cells(devices)
+    return templates, devices
+
+
+def _refused_names(report: BulkImportReport) -> set[str]:
+    """The names under which rows of the report were rejected and none created."""
+    by_action = {
+        action: {row.identity for row in report.rows if row.action == action and row.identity}
+        for action in ("reject", "create")
+    }
+    return by_action["reject"] - by_action["create"]
+
+
+async def rehearse_import(
+    db: AsyncSession, raw: bytes, actor_id: uuid.UUID, actor_name: str | None
+) -> BulkRehearsalReport:
+    """What a create-only import of the document's templates, and then one of its devices,
+    would report. Nothing is written, and there is no committing form of this function.
+
+    The one difference to the two imports: a device row whose template's own row was
+    rejected is rejected for that, where the import would find a stored template of the
+    name, or none. It then creates nothing, so a later row can take its device name, which it
+    could not where the import created the refused row."""
+    templates, devices = await run_bulk_work(_read_rehearsal, raw)
+    async with rehearsal_session(db) as rehearsal:
+        template_report = await _import_template_rows(
+            rehearsal, templates, actor_id, create_only=True
+        )
+        device_report = await _import_device_rows(
+            rehearsal,
+            devices,
+            actor_id,
+            actor_name,
+            create_only=True,
+            refused_templates=_refused_names(template_report),
+        )
+    template_report.dry_run = device_report.dry_run = True
+    return BulkRehearsalReport(templates=template_report, devices=device_report)

@@ -256,6 +256,7 @@ class TemplateResponse(BaseModel):
     sections: list[dict[str, Any]]
     created_at: datetime
     updated_at: datetime
+    created_by: uuid.UUID | None = None
     modified_by: uuid.UUID | None = None
     poll_interval_seconds: int | None = None
 

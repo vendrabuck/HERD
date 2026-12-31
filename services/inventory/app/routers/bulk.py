@@ -5,9 +5,10 @@ devices excepted) or template. Import
 endpoints accept an uploaded file, run per-row validation through the existing
 create/update service functions, and return a per-row report. A `dry_run` import
 writes nothing and returns the same report shape so an operator can preview the
-outcome. RBAC matches the interactive create paths: import is admin-only;
-export is available to any authenticated admin (it can expose field_data, which
-may carry secrets).
+outcome. The rehearsal route does that for templates and the devices that use them in
+one request, and never writes. RBAC matches the interactive create paths: import is
+admin-only; export is available to any authenticated admin (it can expose field_data,
+which may carry secrets).
 """
 
 import uuid
@@ -24,7 +25,7 @@ from app.dependencies.auth import require_admin
 from app.models.device import Device
 from app.models.hypervisor import Hypervisor
 from app.models.template import DeviceTemplate
-from app.schemas.bulk import BulkImportReport
+from app.schemas.bulk import BulkImportReport, BulkRehearsalReport
 from app.services.bulk_service import (
     DEVICE_CSV_COLUMNS,
     DEVICE_CSV_TEXT_COLUMNS,
@@ -36,6 +37,7 @@ from app.services.bulk_service import (
     import_templates,
     records_to_csv,
     records_to_json,
+    rehearse_import,
     template_to_record,
 )
 
@@ -218,3 +220,24 @@ async def import_templates_endpoint(
     raw = await _read_capped(file, IMPORT_UPLOAD_BYTES)
     actor_id = uuid.UUID(payload["sub"])
     return await import_templates(db, raw, format, dry_run, actor_id, create_only)
+
+
+@router.post("/import/rehearsal", response_model=BulkRehearsalReport)
+@extends_body_limit(lambda: IMPORT_UPLOAD_BYTES)
+async def rehearse_import_endpoint(
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    payload: dict = Depends(require_admin),
+):
+    """Rehearse an import of templates and of devices that use them. Admin or superadmin
+    only.
+
+    The file is one JSON document, {"templates": [...], "devices": [...]}, each item as
+    the two imports take it. The answer holds what a create-only import of the templates,
+    and then one of the devices, would report. A device whose template's own row is
+    rejected is rejected too, also when a stored template has the name. Nothing is ever
+    written; the two imports write.
+    """
+    raw = await _read_capped(file, IMPORT_UPLOAD_BYTES)
+    actor_id = uuid.UUID(payload["sub"])
+    return await rehearse_import(db, raw, actor_id, payload.get("username", ""))

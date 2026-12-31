@@ -523,7 +523,7 @@ async def test_import_templates_missing_name_rejected(db_setup):
             _json_bytes([{"template_type": "device", "vendor": "A", "model": "M"}]),
             "json",
             dry_run=True,
-            actor_id=None,
+            actor_id=uuid.uuid4(),
         )
     assert report.rejected == 1
     assert "name" in report.rows[0].reason
@@ -1083,7 +1083,7 @@ async def _import_one_refused_row(importer: str, failure: Exception):
             mp.setattr(bulk_service, f"create_{importer[:-1]}", refusing)
             if importer == "devices":
                 return await import_devices(db, _json_bytes(items), "json", False, None, "a")
-            return await import_templates(db, _json_bytes(items), "json", False, None)
+            return await import_templates(db, _json_bytes(items), "json", False, uuid.uuid4())
 
 
 @pytest.mark.asyncio
@@ -1330,7 +1330,7 @@ async def test_a_row_refused_after_a_write_leaves_nothing_once_the_next_row_comm
             if importer == "devices":
                 report = await import_devices(db, _json_bytes(items), "json", False, None, "a")
             else:
-                report = await import_templates(db, _json_bytes(items), "json", False, None)
+                report = await import_templates(db, _json_bytes(items), "json", False, uuid.uuid4())
 
     assert [(r.identity, r.action) for r in report.rows] == [("bad", "reject"), ("good", "create")]
     async with TestSessionLocal() as fresh:

@@ -331,7 +331,8 @@ async def test_a_create_only_import_leaves_a_stored_template_as_it_was(
     """INV-BULK-31 through the gateway, for templates: a file with a stored template's row,
     one whose row also names an unknown driver, a new one, and the new one again, a dry run
     first. The stored template keeps every value the API answers, `modified_by` and
-    `updated_at` included, and only the new row creates."""
+    `updated_at` included, and only the new row creates. Each of the two names the account
+    that created it (INV-TPL-30)."""
     tag = uuid.uuid4().hex[:8]
     held, new = f"int-bulk-held-{tag}", f"int-bulk-only-{tag}"
     sections = [{"name": "General", "fields": [{"key": "k", "label": "K", "type": "string"}]}]
@@ -399,6 +400,14 @@ async def test_a_create_only_import_leaves_a_stored_template_as_it_was(
             assert (report["created"], report["updated"], report["rejected"]) == (1, 0, 3)
             assert (await admin_client.get(path)).json() == before
             assert len(await stored(new)) == (0 if dry_run == "true" else 1)
+        me = (await admin_client.get("/auth/me")).json()["id"]
+        listed = await admin_client.get("/inventory/templates", params={"limit": 500})
+        audit = {
+            t["name"]: (t["created_by"], t["modified_by"])
+            for t in listed.json()["items"]
+            if t["name"] in (held, new)
+        }
+        assert audit == {held: (me, None), new: (me, None)}
     finally:
         listed = await admin_client.get("/inventory/templates", params={"limit": 500})
         for template in listed.json()["items"]:
@@ -1286,3 +1295,71 @@ async def test_an_import_body_streamed_past_the_route_limit_is_413(
     message = _body_too_large(resp)
     limit = int(message.removeprefix("Request body is larger than ").removesuffix(" bytes"))
     assert _IMPORT_UPLOAD_BYTES < limit < 2 * _IMPORT_UPLOAD_BYTES
+
+
+@pytest.mark.asyncio
+async def test_a_rehearsal_says_what_the_two_imports_then_say(admin_client, mgmt_driver):
+    """INV-BULK-32 through the gateway: one new template and three devices on it, one of
+    them without the field the template requires. Nothing is stored by the rehearsal, and
+    the two create-only imports then report the same rows. A second rehearsal, with the
+    template stored now, refuses the devices for their template's own row."""
+    tag = uuid.uuid4().hex[:8]
+    template = f"int-rehearsal-{tag}"
+    field = {"key": "ip", "label": "IP", "type": "string", "required": True}
+    templates = [
+        {
+            "name": template,
+            "driver_name": mgmt_driver["name"],
+            "vendor": "Rehearsed",
+            "model": "Rehearsed",
+            "sections": [{"name": "General", "fields": [field]}],
+        }
+    ]
+    devices = [
+        {
+            "name": f"{template}-{n}",
+            "template_name": template,
+            "topology_type": "PHYSICAL",
+            "field_data": field_data,
+        }
+        for n, field_data in enumerate(({"ip": "192.0.2.1"}, {}, {"ip": "192.0.2.3"}))
+    ]
+
+    async def sent(path: str, content, **params) -> dict:
+        files = {"file": ("f.json", json.dumps(content).encode(), "application/json")}
+        resp = await admin_client.post(f"/inventory{path}", params=params, files=files)
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    async def stored(resource: str) -> dict[str, str]:
+        listing = await admin_client.get(f"/inventory/{resource}", params={"limit": 500})
+        assert listing.status_code == 200, listing.text
+        return {i["name"]: i["id"] for i in listing.json()["items"] if tag in i["name"]}
+
+    document = {"templates": templates, "devices": devices}
+    rehearsal = await sent("/import/rehearsal", document)
+    assert await stored("templates") == await stored("devices") == {}
+    assert [r["reason"] for r in rehearsal["templates"]["rows"]] == [None]
+    assert [r["reason"] for r in rehearsal["devices"]["rows"]] == [
+        None,
+        "Required field missing: ip",
+        None,
+    ]
+    try:
+        for kind, rows in document.items():
+            report = await sent(f"/{kind}/import", rows, format="json", create_only="true")
+            assert {**report, "dry_run": True} == rehearsal[kind]
+        again = await sent(
+            "/import/rehearsal",
+            {"templates": templates, "devices": [{**devices[0], "name": f"{template}-new"}]},
+        )
+        assert [part["rows"][0]["reason"] for part in (again["templates"], again["devices"])] == [
+            f"Template with name '{template}' already exists",
+            f"its template '{template}' was refused in the same file",
+        ]
+    finally:
+        for device_id in (await stored("devices")).values():
+            await delete_device_checked(admin_client, device_id)
+        for template_id in (await stored("templates")).values():
+            deleted = await admin_client.delete(f"/inventory/templates/{template_id}")
+            assert deleted.status_code == 204, deleted.text
