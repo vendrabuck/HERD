@@ -19,9 +19,9 @@ import type { DevicePlan } from "@/types/devicePlan.types";
 /**
  * The one confirm of the plan on screen, and the passwords typed for it, which live here
  * and nowhere else (AI-PLAN-21, AI-PLAN-22). `onDone` runs when it was answered and the plan
- * is still on screen; `onLost` says whether the last one got no usable answer.
+ * is still on screen; `onLost` when it got no usable answer, on screen or not.
  */
-export function useConfirmPlan(plan: DevicePlan, onDone: () => void, onLost: (lost: boolean) => void) {
+export function useConfirmPlan(plan: DevicePlan, onDone: () => void, onLost: () => void) {
   const queryClient = useQueryClient();
   const { request, isPending } = useConfirmDevicePlan();
   const oneSend = useOneSend();
@@ -36,7 +36,6 @@ export function useConfirmPlan(plan: DevicePlan, onDone: () => void, onLost: (lo
   const confirm = () =>
     oneSend(async (isShown) => {
       setRefusal(null);
-      onLost(false);
       try {
         const done = await request({ id: plan.id, body: confirmBody(plan, typed) });
         queryClient.setQueryData(devicePlanKey(plan.id), done);
@@ -45,13 +44,13 @@ export function useConfirmPlan(plan: DevicePlan, onDone: () => void, onLost: (lo
           toastErrorUntilDismissed(`Create with AI: ${done.problem}`, { className: BREAK_ANYWHERE_CLASS });
         } else toast.success(`Create with AI: ${outcomeSummary(done) || "the devices are being created"}.`);
       } catch (err: unknown) {
-        const lost = REFUSES_WITH_A_CODE(err);
+        const isLost = REFUSES_WITH_A_CODE(err);
+        if (isLost) onLost();
         if (!isShown()) {
           toastErrorUntilDismissed(`Create with AI: ${planFailureText(err, CONFIRM_LOST_ELSEWHERE_TEXT)}`, {
             className: BREAK_ANYWHERE_CLASS,
           });
-        } else if (lost) onLost(true);
-        else setRefusal(planFailureText(err, CONFIRM_LOST_TEXT));
+        } else if (!isLost) setRefusal(planFailureText(err, CONFIRM_LOST_TEXT));
       } finally {
         setTyped(NO_PASSWORDS);
       }

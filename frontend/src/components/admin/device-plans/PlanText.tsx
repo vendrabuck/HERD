@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { cn } from "@/lib/cn";
 import { NO_SECRETS_TEXT, textLength } from "@/lib/devicePlans";
 import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
@@ -16,6 +16,24 @@ export function PlanNotice({ tone, children }: { tone: keyof typeof TONES; child
       className={cn("px-4 py-3 rounded-lg border text-sm", TONES[tone], BREAK_ANYWHERE_CLASS)}
     >
       {children}
+    </div>
+  );
+}
+
+/**
+ * How a request the person sent ended without what they asked for. Its button is off while
+ * the request is out, and a browser takes the focus from it then, so the focus comes here;
+ * a person who went on to another control keeps it there.
+ */
+export function EndNotice({ children }: { children: ReactNode }) {
+  const notice = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const at = document.activeElement;
+    if (at === null || at === document.body || at.matches(":disabled")) notice.current?.focus();
+  }, []);
+  return (
+    <div ref={notice} tabIndex={-1} className="rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">
+      <PlanNotice tone="error">{children}</PlanNotice>
     </div>
   );
 }

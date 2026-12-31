@@ -3,6 +3,7 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { Route, Routes } from "react-router-dom";
+import { AuthGuard } from "@/components/guards";
 import { createQueryClient } from "@/lib/createQueryClient";
 import { CreateWithAIPage } from "@/pages/admin/CreateWithAIPage";
 import { useAuthStore } from "@/stores/authStore";
@@ -176,7 +177,8 @@ export function renderCreateWithAI(planId?: string) {
     <QueryClientProvider client={client}>
       <MemoryDataRouter initialEntries={[`/admin/create-with-ai${planId ? `?plan=${planId}` : ""}`]}>
         <Routes>
-          <Route path="/admin/create-with-ai" element={<CreateWithAIPage />} />
+          <Route path="/admin/create-with-ai" element={<AuthGuard><CreateWithAIPage /></AuthGuard>} />
+          <Route path="/login" element={<p>sign-in page</p>} />
           <Route path="/elsewhere" element={<p>elsewhere page</p>} />
         </Routes>
         <LocationProbe />
@@ -199,13 +201,21 @@ export async function draftWith(user: User, text: string) {
   await user.click(button("Draft plan"));
 }
 
+/** The box of `whose` passwords: "every device", or "row 2: leaf-02" for a device of its own. */
 export const passwordBox = (whose = "every device") => screen.findByLabelText(`Password for ${whose}`);
 
-/** The texts of a row of the list, cell by cell, by the device's row number. */
+/** How a stored text is read out, which no word of the page is (AI-PLAN-20). */
+export const stored = (text: string) => `value ${text}`;
+
+/**
+ * The texts of a row of the list, by the device's row number: its number, its name, each value
+ * the list holds for it, in order and without the label, and last what inventory said of it.
+ */
 export async function cellsOf(number: number): Promise<string[]> {
-  const table = within(await screen.findByRole("region", { name: "Devices of this plan" })).getByRole("table");
-  const line = within(table).getAllByRole("row")[number];
-  return [...line.children].map((cell) => cell.textContent ?? "");
+  const table = await screen.findByRole("table", { name: "Devices of this plan" });
+  const [at, name, end, values] = [...within(table).getAllByRole("row")[number].children];
+  const held = values === undefined ? [] : [...values.querySelectorAll("dd")];
+  return [at, name, ...held, end].map((cell) => cell.textContent ?? "");
 }
 
 export const refusedWith = (status: number, detail: unknown): Answer => () =>

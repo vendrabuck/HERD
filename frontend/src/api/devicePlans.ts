@@ -1,7 +1,8 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { isDevicePlan, planInFlightSince } from "@/lib/devicePlans";
+import { isDevicePlan, isDevicePlanPage, planInFlightSince } from "@/lib/devicePlans";
+import { responseStatus } from "@/lib/errors";
 import { usableAnswer } from "@/lib/removalOutcome";
-import { pollWhileInFlight } from "@/lib/statusPolling";
+import { pollUntilKnown } from "@/lib/statusPolling";
 import type {
   ConfirmDevicePlanRequest,
   DevicePlan,
@@ -10,7 +11,7 @@ import type {
   RefineDevicePlanRequest,
 } from "@/types/devicePlan.types";
 import { LONG_WRITE_LIMIT_MS, MODEL_LIMIT_MS } from "./boundWrites";
-import apiClient, { keepSignedInFor } from "./client";
+import apiClient, { keepSignedInFor, withClientTimeout } from "./client";
 import { useOneTimeSecretRequest } from "./oneTimeSecret";
 
 // ai-orchestrator's plans of devices (AI-PLAN-1 to AI-PLAN-17 in docs/specs/ai-features.md).
@@ -24,34 +25,57 @@ export const devicePlanKey = (id: string) => [...DEVICE_PLANS_KEY, "one", id] as
 
 const planPath = (id: string) => `/ai/admin/plans/${encodeURIComponent(id)}`;
 
+/**
+ * How long one read of the plans may take. Reading a plan can look for its devices in
+ * inventory first, which the service bounds well below this. Without a bound a read that is
+ * never answered would stop the reads after it, and hold the button that waits for it.
+ */
+const PLAN_READ_LIMIT_MS = 60_000;
+
+/** An answer of another shape is a read that failed: what was read before stays on screen. */
 async function fetchDevicePlans(skip: number, limit: number): Promise<DevicePlanPage> {
-  const resp = await apiClient.get<DevicePlanPage>("/ai/admin/plans", { params: { skip, limit } });
-  return resp.data;
+  const resp = await withClientTimeout(PLAN_READ_LIMIT_MS, (signal) =>
+    apiClient.get<DevicePlanPage>("/ai/admin/plans", { params: { skip, limit }, signal }),
+  );
+  return usableAnswer(resp.data, (answer) => isDevicePlanPage(answer as DevicePlanPage));
 }
 
 async function fetchDevicePlan(id: string): Promise<DevicePlan> {
-  const resp = await apiClient.get<DevicePlan>(planPath(id));
-  return resp.data;
+  const resp = await withClientTimeout(PLAN_READ_LIMIT_MS, (signal) =>
+    apiClient.get<DevicePlan>(planPath(id), { signal }),
+  );
+  return usableAnswer(resp.data, isDevicePlan);
+}
+
+/** How many plans the page asks the list for at once. */
+export const PLANS_PAGE_SIZE = 20;
+
+const plansQuery = (skip: number) => ({
+  queryKey: [...DEVICE_PLANS_KEY, "list", skip, PLANS_PAGE_SIZE],
+  queryFn: () => fetchDevicePlans(skip, PLANS_PAGE_SIZE),
+  staleTime: 0,
+});
+
+/** A page of the plans, newest first. */
+export function useDevicePlans(skip: number) {
+  return useQuery({ ...plansQuery(skip), placeholderData: keepPreviousData });
 }
 
 /**
- * A page of the plans. While a draft of this page is lost (`draftLostAt`) it is read again
- * every few seconds: the service may still be making that plan, minutes after the browser
- * gave up, and the person is told to look for it here before they draft again.
+ * The newest plans, read again by itself until every plan of a lost request is there to find.
+ * `waitingSince` is when the oldest one still looked for was lost; null reads nothing.
  */
-export function useDevicePlans(skip: number, limit: number, draftLostAt: number | null) {
+export function useNewestPlans(waitingSince: number | null) {
   return useQuery({
-    queryKey: [...DEVICE_PLANS_KEY, "list", skip, limit],
-    queryFn: () => fetchDevicePlans(skip, limit),
-    placeholderData: keepPreviousData,
-    staleTime: 0,
-    refetchInterval: pollWhileInFlight<DevicePlanPage>(() => draftLostAt),
+    ...plansQuery(0),
+    enabled: waitingSince !== null,
+    refetchInterval: pollUntilKnown<DevicePlanPage>(() => waitingSince),
   });
 }
 
 /**
  * One plan, read again whenever it is opened, since reading it is what looks for its
- * devices that are not known (AI-PLAN-14), and every few seconds while it is being written.
+ * devices that are not known (AI-PLAN-14), and by itself while it is being written.
  * `confirmLostAt` is when a confirm of this page got no usable answer, or null.
  */
 export function useDevicePlan(id: string, confirmLostAt: number | null) {
@@ -59,16 +83,47 @@ export function useDevicePlan(id: string, confirmLostAt: number | null) {
     queryKey: devicePlanKey(id),
     queryFn: () => fetchDevicePlan(id),
     staleTime: 0,
-    refetchInterval: pollWhileInFlight<DevicePlan>((plan) => planInFlightSince(plan, confirmLostAt)),
+    refetchInterval: pollUntilKnown<DevicePlan>((plan) => planInFlightSince(plan, confirmLostAt)),
   });
 }
 
-/** The plan another was made from, for what changed; `null` reads nothing. */
-export function useEarlierDevicePlan(id: string | null) {
+/** The plans before one, for what changed and which marks a remark took off (AI-PLAN-20). */
+export interface EarlierPlans {
+  /** The one it was made from first. */
+  plans: DevicePlan[];
+  /** Whether the last of them is the first draft; else the ones before it are not told. */
+  isWhole: boolean;
+}
+
+/** How many plans back the page reads. */
+export const EARLIER_PLANS_MAX = 50;
+
+async function fetchEarlierPlans(from: string): Promise<EarlierPlans> {
+  const plans: DevicePlan[] = [];
+  let next: string | null = from;
+  while (next !== null && plans.length < EARLIER_PLANS_MAX) {
+    try {
+      plans.push(await fetchDevicePlan(next));
+    } catch (err: unknown) {
+      // Deleted 24 hours after it was made (AI-PLAN-16); any other failure can be tried again.
+      if (plans.length > 0 && responseStatus(err) === 404) break;
+      throw err;
+    }
+    next = plans[plans.length - 1].from_plan_id;
+  }
+  return { plans, isWhole: next === null };
+}
+
+/**
+ * The plans `plan` came from, back to the first draft; `null` reads nothing. They are read
+ * once: what a plan shows never changes (AI-PLAN-9), so no write of this page has them read again.
+ */
+export function useEarlierDevicePlans(from: string | null) {
   return useQuery({
-    queryKey: devicePlanKey(id ?? "none"),
-    queryFn: () => fetchDevicePlan(id ?? ""),
-    enabled: id !== null,
+    queryKey: ["ai", "device-plans-before", from ?? "none"],
+    queryFn: () => withClientTimeout(PLAN_READ_LIMIT_MS, () => fetchEarlierPlans(from ?? "")),
+    staleTime: Infinity,
+    enabled: from !== null,
   });
 }
 

@@ -30,11 +30,13 @@ import {
   refusedWith,
   renderCreateWithAI,
   row,
+  stored,
   template,
   type Answer,
   type RouteName,
 } from "../fixtures/devicePlans";
 
+const ACCEPTED = "Accepted by inventory";
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-/i;
 let watch: LeakWatch;
 
@@ -208,11 +210,11 @@ describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () =>
     expect(await screen.findByText(/^Compare every row with your list/)).toHaveTextContent(
       'Compare every row with your list. "not found in the text" asks you to look at a value: HERD did not find it as a word of its own in what you wrote. You may have typed it all the same, inside a longer entry such as 10,20. A value without this mark can still be wrong or belong to another device.',
     );
-    expect(await cellsOf(1)).toEqual(["1", "leaf-01not found in the text", "10.0.0.1not found in the textstarts or ends with a space", "missing", "Ready"]);
-    expect(await cellsOf(2)).toEqual(["2", " leaf starts or ends with a spaceholds characters that do not show", "missing", long, "Ready"]);
-    expect(await cellsOf(3)).toEqual(["3", "no name", "10.0.0.3", "n", "Left outDevice name is required"]);
+    expect(await cellsOf(1)).toEqual(["1", `${stored("leaf-01")}not found in the text`, `${stored("10.0.0.1")}not found in the textstarts or ends with a space`, "missing", ACCEPTED]);
+    expect(await cellsOf(2)).toEqual(["2", `${stored(" leaf ")}starts or ends with a spaceholds characters that do not show`, "missing", stored(long), ACCEPTED]);
+    expect(await cellsOf(3)).toEqual(["3", "no name", stored("10.0.0.3"), stored("n"), "Left outDevice name is required"]);
     const shared = screen.getByText("The same for every device").parentElement as HTMLElement;
-    expect(within(shared).getByText("Login").closest("div")).toHaveTextContent("Loginadmin");
+    expect(within(shared).getByText("Login").closest("div")).toHaveTextContent("Loginvalue admin");
     expect(within(shared).getByText("Password").closest("div")).toHaveTextContent("Passwordyou type it below");
     expect(button("Create 2 devices")).toBeInTheDocument();
     expect(screen.getByText(/1 device left out|Type the missing/)).toBeVisible();
@@ -226,8 +228,8 @@ describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () =>
     fakeService(plan({ rows: [row(1, { name: "a  b", values: { ip: "x  y", login: "s  t" } }), row(2, { values: { ip: "z", login: "s  t" } })] }));
     const { container } = renderCreateWithAI(PLAN_A);
     await cellsOf(1);
-    for (const stored of ["a  b", "x  y", "s  t"]) {
-      const shown = [...container.querySelectorAll("bdi")].filter((element) => element.textContent === stored);
+    for (const text of ["a  b", "x  y", "s  t"]) {
+      const shown = [...container.querySelectorAll("bdi")].filter((element) => element.textContent === text);
       expect(shown).toHaveLength(1);
       expect(shown[0]).toHaveClass("whitespace-pre-wrap", "[overflow-wrap:anywhere]");
       for (let at: Element | null = shown[0]; at !== null && !at.matches("tr, dl"); at = at.parentElement) {
@@ -241,12 +243,12 @@ describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () =>
       plan({ rows: [row(1, { values: { ip: "10.0.0.1" } }), row(2, { values: { ip: "10.0.0.1" }, marks: { name: [], values: { ip: ["not_in_text"] }, from_template: [], missing: [] } })] }),
     );
     const { unmount } = renderCreateWithAI(PLAN_A);
-    expect((await cellsOf(1))[2]).toBe("10.0.0.1");
-    expect((await cellsOf(2))[2]).toBe("10.0.0.1not found in the text");
+    expect((await cellsOf(1))[2]).toBe(stored("10.0.0.1"));
+    expect((await cellsOf(2))[2]).toBe(`${stored("10.0.0.1")}not found in the text`);
     unmount();
     service.stored.set(PLAN_A, plan({ rows: [row(1)] }));
     renderCreateWithAI(PLAN_A);
-    expect(await cellsOf(1)).toEqual(["1", "leaf-01", "10.0.0.1", "admin", "Ready"]);
+    expect(await cellsOf(1)).toEqual(["1", stored("leaf-01"), stored("10.0.0.1"), stored("admin"), ACCEPTED]);
   });
 
   it("says what the template fills, with its default, and of a password only that it does", async () => {
@@ -260,7 +262,7 @@ describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () =>
       }),
     );
     renderCreateWithAI(PLAN_A);
-    expect((await cellsOf(1))[3]).toBe("from the template: root");
+    expect((await cellsOf(1))[3]).toBe(`from the template: ${stored("root")}`);
     expect(screen.getByText("Password").closest("div")).toHaveTextContent("Passwordfrom the template");
     expect(screen.getByText("Enable").closest("div")).toHaveTextContent("Enablenot set");
     expect(screen.queryByPlaceholderText("password")).toBeNull();
@@ -281,7 +283,7 @@ describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () =>
       }),
     );
     const { container } = renderCreateWithAI(PLAN_A);
-    expect(await cellsOf(1)).toEqual(["1", markup, markup, `Left out${markup}`]);
+    expect(await cellsOf(1)).toEqual(["1", stored(markup), stored(markup), `Left out${markup}`]);
     expect((await cellsOf(2))[2]).toBe("not given");
     expect(container.querySelector("img, b, a[href='http://x']")).toBeNull();
     const words = screen.getByRole("heading", { name: "What the assistant wrote" }).closest("div")?.parentElement;
@@ -320,7 +322,7 @@ describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () =>
     fakeService(plan({ mine: false, person: "bob", rows: [row(1, { result: "refused", reason: "taken" })] }));
     const { unmount } = renderCreateWithAI(PLAN_A);
     expect(await screen.findByText(/Made by/)).toHaveTextContent("Made by bob");
-    expect(await cellsOf(1)).toEqual(["1", "leaf-01", "10.0.0.1", "admin", "Refusedtaken"]);
+    expect(await cellsOf(1)).toEqual(["1", stored("leaf-01"), stored("10.0.0.1"), stored("admin"), "Refusedtaken"]);
     expect(screen.queryByText(/^Compare every row/)).toBeNull();
     expect(screen.queryByRole("button", { name: /Refine|Create|Plan the rest/ })).toBeNull();
     unmount();
@@ -332,6 +334,7 @@ describe("Create with AI: the plan is shown as it is stored (AI-PLAN-20)", () =>
 });
 
 describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
+  const OPS_FOR_ADMIN = `${stored("ops")}changed, was ${stored("admin")}`;
   const earlier = plan({ rows: [row(1), row(2), row(3)] });
   const refined = plan({
     id: PLAN_B,
@@ -343,12 +346,12 @@ describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
     fakeService(earlier, refined);
     renderCreateWithAI(PLAN_B);
     expect(await screen.findByText(/^Made from the plan of/)).toHaveTextContent(
-      `Made from the plan of ${new Date(earlier.created_at).toLocaleString()}. What is new or changed since is marked in the list. No longer in the plan: leaf-03.`,
+      `Made from the plan of ${new Date(earlier.created_at).toLocaleString()}. What is new or changed since is marked in the list. No longer in the plan: ${stored("leaf-03")}.`,
     );
     // A value every row holds alike stays in the list when it is a change.
-    expect((await cellsOf(1)).slice(1, 4)).toEqual(["leaf-01", "10.0.0.1", "opschanged, was admin"]);
-    expect((await cellsOf(2)).slice(1, 4)).toEqual(["leaf-02", "not givenchanged, was 10.0.0.2", "opschanged, was admin"]);
-    expect((await cellsOf(3)).slice(1, 4)).toEqual(["spine-01new row", "10.0.0.3", "ops"]);
+    expect((await cellsOf(1)).slice(1, 4)).toEqual([stored("leaf-01"), stored("10.0.0.1"), OPS_FOR_ADMIN]);
+    expect((await cellsOf(2)).slice(1, 4)).toEqual([stored("leaf-02"), `not givenchanged, was ${stored("10.0.0.2")}`, OPS_FOR_ADMIN]);
+    expect((await cellsOf(3)).slice(1, 4)).toEqual([`${stored("spine-01")}new row`, stored("10.0.0.3"), stored("ops")]);
   });
 
   it("says of an unchanged value that lost its mark that only the remark holds it", async () => {
@@ -364,8 +367,8 @@ describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
     const { unmount } = renderCreateWithAI(PLAN_B);
     await screen.findByText(/^Made from the plan of/);
     // The login is the same on every row and still stands in the list, where the note can be read.
-    expect((await cellsOf(1)).slice(1, 4)).toEqual([`leaf-01starts or ends with a space${LOST_MARK_TEXT}`, "10.0.0.1not found in the text", `admin${LOST_MARK_TEXT}`]);
-    expect((await cellsOf(2)).slice(1, 4)).toEqual(["leaf-02", "10.9.9.9changed, was 10.0.0.2", `admin${LOST_MARK_TEXT}`]);
+    expect((await cellsOf(1)).slice(1, 4)).toEqual([`${stored("leaf-01")}starts or ends with a space${LOST_MARK_TEXT}`, `${stored("10.0.0.1")}not found in the text`, `${stored("admin")}${LOST_MARK_TEXT}`]);
+    expect((await cellsOf(2)).slice(1, 4)).toEqual([stored("leaf-02"), `${stored("10.9.9.9")}changed, was ${stored("10.0.0.2")}`, `${stored("admin")}${LOST_MARK_TEXT}`]);
     unmount();
     // With the plan before gone, nothing is known of its marks and nothing is said.
     service.stored.delete(PLAN_A);
@@ -378,7 +381,7 @@ describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
     fakeService(refined);
     const { user } = renderCreateWithAI(PLAN_B);
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      /Could not load the plan this one was made from\. There is no such plan\. *What this plan changed in it is not marked\./,
+      /Could not load the plan this one was made from\. There is no such plan\. *What this plan changed in it is not marked, nor is a value whose mark a remark took off\./,
     );
     expect(screen.queryByText(/^Made from the plan of/)).toBeNull();
     await user.type(await passwordBox(), "typed");
@@ -389,7 +392,7 @@ describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
     fakeService(plan({ rows: [row(1, { name: "Leaf-1" }), row(2, { name: "leaf-1" }), row(3), row(4, { name: "leaf-03" })] }));
     renderCreateWithAI(PLAN_A);
     expect(await screen.findByText(/^Names that differ only in case/)).toHaveTextContent(
-      "Names that differ only in case are different devices: Leaf-1, leaf-1.",
+      "Names that differ only in case are different devices: value Leaf-1, value leaf-1.",
     );
   });
 
@@ -407,14 +410,14 @@ describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
     fakeService(before, plan({ id: PLAN_B, from_plan_id: PLAN_A, rows: [row(1, { name: "leaf-02", values: { ip: "10.0.0.2", login: "admin" } })] }));
     renderCreateWithAI(PLAN_B);
     expect(await screen.findByText(/^Made from the plan of/)).not.toHaveTextContent(/No longer/);
-    expect(await cellsOf(1)).toEqual(["1", "leaf-02", "10.0.0.2", "admin", "Ready"]);
+    expect(await cellsOf(1)).toEqual(["1", stored("leaf-02"), stored("10.0.0.2"), stored("admin"), ACCEPTED]);
   });
 
   it("a whole number the browser rounds is said not to be shown exactly", async () => {
     const odd = JSON.parse(JSON.stringify(plan({ rows: [row(1, { values: { ip: "AS" as never } })] })).replace('"AS"', "12345678901234567890"));
     fakeService(odd);
     renderCreateWithAI(PLAN_A);
-    expect((await cellsOf(1))[2]).toBe("12345678901234567000the browser cannot show this number exactly");
+    expect((await cellsOf(1))[2]).toBe("value 12345678901234567000the browser cannot show this number exactly");
   });
 
   it("two whole numbers the browser rounds alike are not the same for every device, and a rounded default says so", async () => {
@@ -432,8 +435,8 @@ describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
     service.answers.read = () => new HttpResponse(text, { headers: { "Content-Type": "application/json" } });
     renderCreateWithAI(PLAN_A);
     const inexact = "the browser cannot show this number exactly";
-    expect((await cellsOf(1))[2]).toBe(`12345678901234567000${inexact}`);
-    expect(screen.getByText("Asset").closest("div")).toHaveTextContent(`Assetfrom the template: Infinity${inexact}`);
+    expect((await cellsOf(1))[2]).toBe(`${stored("12345678901234567000")}${inexact}`);
+    expect(screen.getByText("Asset").closest("div")).toHaveTextContent(`Assetfrom the template: ${stored("Infinity")}${inexact}`);
   });
 
   it.each([
@@ -542,11 +545,11 @@ describe("Create with AI: a typed password (AI-PLAN-22)", () => {
     expect(within(chooser).queryByRole("option", { name: /leaf-03/ })).toBeNull();
     await user.selectOptions(chooser, "2");
     await user.click(button("Add"));
-    expect(await passwordBox("leaf-02")).toHaveFocus();
+    expect(await passwordBox("row 2: leaf-02")).toHaveFocus();
     await user.type(await passwordBox("every other device"), "shared");
     // A device with its own box never falls back to the shared one without a word.
     expect(button("Create 2 devices")).toBeDisabled();
-    await user.type(await passwordBox("leaf-02"), "own");
+    await user.type(await passwordBox("row 2: leaf-02"), "own");
     await user.click(button("Create 2 devices"));
     await screen.findByText(/2 created/);
     expect(service.bodiesOf("confirm")).toEqual([
@@ -559,7 +562,7 @@ describe("Create with AI: a typed password (AI-PLAN-22)", () => {
     const { user } = renderCreateWithAI(PLAN_A);
     await user.selectOptions(await screen.findByLabelText("A device with a password of its own"), "1");
     await user.click(button("Add"));
-    for (const whose of ["every other device", "leaf-01"]) {
+    for (const whose of ["every other device", "row 1: leaf-01"]) {
       const box = await passwordBox(whose);
       for (const [name, value] of Object.entries(PASSWORD_MANAGER_OPT_OUT)) expect(box).toHaveAttribute(name.toLowerCase(), value);
     }
@@ -570,8 +573,8 @@ describe("Create with AI: a typed password (AI-PLAN-22)", () => {
     const { user } = renderCreateWithAI(PLAN_A);
     await user.selectOptions(await screen.findByLabelText("A device with a password of its own"), "1");
     await user.click(button("Add"));
-    await user.type(await passwordBox("leaf-01"), "own");
-    await user.click(button("Use the shared password for leaf-01"));
+    await user.type(await passwordBox("row 1: leaf-01"), "own");
+    await user.click(button("Use the shared password for row 1: leaf-01"));
     expect(screen.getByLabelText("A device with a password of its own")).toHaveFocus();
     await user.type(await passwordBox(), "shared");
     await user.click(button("Create 2 devices"));
@@ -682,7 +685,7 @@ describe("Create with AI: what became of each row (AI-PLAN-23)", () => {
     const { user, unmount } = renderCreateWithAI(PLAN_A);
     await user.click(await screen.findByRole("button", { name: "Plan the rest again" }));
     expect(await screen.findByRole("button", { name: "Create 1 device" })).toBeVisible();
-    expect((await cellsOf(1))[1]).toBe("leaf-02");
+    expect((await cellsOf(1))[1]).toBe(stored("leaf-02"));
     unmount();
     service.stored.set(PLAN_A, done());
     renderCreateWithAI(PLAN_A);
@@ -1053,7 +1056,7 @@ describe("Create with AI: somebody else acts between two steps (AI-PLAN-21, AI-P
     service.answers.confirm = GONE;
     await user.click(button("Create 2 devices"));
     expect(await screen.findByRole("alert")).toHaveTextContent(/was deleted since this plan was made/);
-    expect((await cellsOf(1))[1]).toBe("leaf-01");
+    expect((await cellsOf(1))[1]).toBe(stored("leaf-01"));
   });
 
   it("the session ended between the review and the confirm: one confirm, one refresh, and what is said is a refusal", async () => {

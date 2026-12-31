@@ -6,16 +6,21 @@ import {
   isDevicePlan,
   isDevicePlanPage,
   isSendable,
+  lostMark,
   missingPasswords,
   NO_PASSWORDS,
   outcomeSummary,
+  planChanges,
   planColumns,
   planFailureText,
   planInFlightSince,
   waitingFields,
+  withFoundPlans,
+  type LostPlan,
   type TypedPasswords,
 } from "@/lib/devicePlans";
 import { ADMIN_NAV } from "@/lib/adminNav";
+import type { DevicePlan } from "@/types/devicePlan.types";
 import { done, FIELDS, plan, row } from "../fixtures/devicePlans";
 
 const typed = (all: Record<string, string>, own: Record<number, Record<string, string>> = {}): TypedPasswords => ({
@@ -114,6 +119,8 @@ describe("when a plan is read again by itself (AI-PLAN-23)", () => {
     ["a plan being written", plan({ state: "confirmed", confirmed_at: at }), null, Date.parse(at)],
     ["a plan that is done, after a lost confirm", done(), 42, null],
     ["an answer that is no plan", {} as never, 42, null],
+    ["a plan not read yet, after a lost confirm", undefined, 42, 42],
+    ["a plan not read yet", undefined, null, null],
   ])("%s", (_what, shown, lostAt, since) => {
     expect(planInFlightSince(shown, lostAt)).toBe(since);
   });
@@ -139,4 +146,113 @@ describe("what a failed request says (AI-PLAN-24, AI-PLAN-25)", () => {
 
 it("a text is counted in characters, as the service counts it", () => {
   expect([isSendable("\u{1F600}".repeat(5), 5), isSendable("abcdef", 5), isSendable(" \n", 5)]).toEqual([true, false, false]);
+});
+
+/**
+ * A plan written short: `leaf-01=9?` is a row of that name whose address is 9 and marked "not
+ * found in the text"; without the question mark it carries no mark. A `?` after the name marks the name.
+ */
+const written = (text: string): DevicePlan =>
+  plan({
+    rows: text.split(" ").map((each, index) => {
+      const [name, ip] = each.split("=");
+      return row(index + 1, {
+        name: name.replace("?", ""),
+        values: { ip: ip.replace("?", "") },
+        marks: {
+          name: name.endsWith("?") ? ["not_in_text"] : [],
+          values: ip.endsWith("?") ? { ip: ["not_in_text"] } : {},
+          from_template: [],
+          missing: [],
+        },
+      });
+    }),
+  });
+
+describe("which values lost their mark to a remark, over every plan before (AI-PLAN-20)", () => {
+  // The plans from the draft on, and the places of the last one that carry the note.
+  it.each([
+    ["the refinement that took it off", ["a=9? b=1", "a=9 b=9"], ["a.ip"]],
+    ["one refinement later", ["a=9? b=1", "a=9 b=9", "a=9 b=9"], ["a.ip"]],
+    ["five refinements later", ["a=9? b=1", "a=9 b=9", "a=9 b=9", "a=9 b=9", "a=9 b=9", "a=9 b=9"], ["a.ip"]],
+    ["the device the remark gave it to is not told, at once or later", ["a=1 b=9?", "a=9 b=9", "a=9 b=9"], ["b.ip"]],
+    ["the row was renamed by that refinement", ["a=9? b=1", "c=9 b=9", "c=9 b=9"], ["c.ip"]],
+    ["the row was renamed by a later one", ["a=9? b=1", "a=9 b=9", "c=9 b=9", "c=9 b=9"], ["c.ip"]],
+    ["a later refinement copied it to another row", ["a=9? b=1 c=2", "a=9 b=9 c=2", "a=9 b=9 c=9", "a=9 b=9 c=9"], ["a.ip", "c.ip"]],
+    ["the rows changed places", ["a=9? b=1", "a=9 b=9", "b=9 a=9"], ["a.ip"]],
+    ["the value was changed since", ["a=9? b=1", "a=9 b=9", "a=3 b=9"], []],
+    ["it left and came back", ["a=9? b=1", "a=9 b=9", "a=3 b=9", "a=9 b=9"], ["a.ip"]],
+    ["it was invented again and still carries the mark", ["a=9? b=1", "a=9 b=9", "a=1 b=1", "a=9? b=1"], []],
+    ["a name", ["a?=1 b=2", "a=1 b=2", "a=1 b=2"], ["a"]],
+    ["a name of one plan is a value of the next", ["x?=1 b=2", "x=1 b=x", "x=1 b=x"], ["x"]],
+    ["a value that never had a mark", ["a=9 b=1", "a=9 b=9", "a=9 b=9"], []],
+    ["a mark that is still there", ["a=9? b=1", "a=9? b=1", "a=9? b=2"], []],
+    ["two rows of one name", ["a=9? a=1", "a=9 a=9", "a=9 a=9"], ["a.ip"]],
+  ])("%s", (_what, texts, told) => {
+    const plans = texts.map(written).reverse();
+    const changes = planChanges(plans.slice(1), plans[0]);
+    const places = plans[0].rows.flatMap((each) => [
+      ...(lostMark(changes, each, null) ? [each.name] : []),
+      ...(lostMark(changes, each, "ip") ? [`${each.name}.ip`] : []),
+    ]);
+    expect(places.sort()).toEqual(told);
+  });
+
+  it("an unmarked value that was marked in any plan before is told, or was given to its device by the remark that took the mark off", () => {
+    // Every history of three plans of two rows over two values, marked by the service's own rule:
+    // a value is marked until a remark holds it, or it stands unmarked in the plan before.
+    const values = ["8", "9"];
+    const lists = values.flatMap((a) => values.map((b) => [a, b]));
+    let told = 0;
+    for (const text of [[], ["8"]]) for (const first of [[], ["9"], ["8", "9"]]) for (const second of [[], ["9"]]) {
+      for (const one of lists) for (const two of lists) for (const three of lists) {
+        let known = new Set<string>(text);
+        const plans = [[text, one], [first, two], [second, three]].map(([remark, list], step) => {
+          const holds = (value: string) => remark.includes(value) || (step > 0 && known.has(value));
+          const made = written(list.map((value, at) => `${"ab"[at]}=${value}${holds(value) ? "" : "?"}`).join(" "));
+          known = new Set(list.filter(holds));
+          return made;
+        });
+        const [last, ...before] = [...plans].reverse();
+        const changes = planChanges(before, last);
+        last.rows.forEach((each, at) => {
+          const value = String(each.values.ip);
+          const isMarked = (one: DevicePlan) => one.rows.some((r) => r.values.ip === value && r.marks.values.ip !== undefined);
+          if (isMarked(last)) return expect(lostMark(changes, each, "ip")).toBe(false);
+          const step = isMarked(plans[1]) ? 2 : isMarked(plans[0]) ? 1 : 0;
+          const lists3 = [one, two, three];
+          const isGiven = step > 0 && lists3.slice(step).every((list) => list[at] === value) && lists3[step - 1][at] !== value;
+          expect(lostMark(changes, each, "ip")).toBe(step > 0 && !isGiven);
+          told += step > 0 && !isGiven ? 1 : 0;
+        });
+      }
+    }
+    expect(told).toBeGreaterThan(50);
+  });
+});
+
+describe("which plan a lost request made (AI-PLAN-25)", () => {
+  const lost = (over: Partial<LostPlan> = {}): LostPlan => ({ kind: "draft", from: null, at: 1, known: new Set(), found: null, ...over });
+  const ids = (after: readonly LostPlan[]) => after.map((each) => each.found?.id ?? null);
+
+  it.each([
+    ["a new draft of the person's", lost(), plan({ id: "new" }), "new"],
+    ["one the page knew before", lost({ known: new Set(["new"]) }), plan({ id: "new" }), null],
+    ["another person's", lost(), plan({ id: "new", mine: false }), null],
+    ["a refinement is no draft", lost(), plan({ id: "new", from_plan_id: "p" }), null],
+    ["a refinement of that plan", lost({ from: "p" }), plan({ id: "new", from_plan_id: "p" }), "new"],
+    ["a refinement of another plan", lost({ from: "p" }), plan({ id: "new", from_plan_id: "q" }), null],
+  ])("%s", (_what, request, item, found) => {
+    expect(ids(withFoundPlans([request], [item]))).toEqual([found]);
+  });
+
+  it("two lost requests share two plans out in their order, one plan is never both's, and nothing new is no change", () => {
+    const requests = [lost({ at: 1 }), lost({ at: 2 })];
+    const newestFirst = [plan({ id: "second" }), plan({ id: "first" })];
+    const one = withFoundPlans(requests, newestFirst.slice(1));
+    expect(ids(one)).toEqual(["first", null]);
+    expect(ids(withFoundPlans(one, newestFirst))).toEqual(["first", "second"]);
+    expect(ids(withFoundPlans(requests, newestFirst))).toEqual(["first", "second"]);
+    expect(withFoundPlans(one, newestFirst.slice(1))).toBe(one);
+  });
 });

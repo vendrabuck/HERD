@@ -1,27 +1,21 @@
 import { Fragment, useEffect, useRef, useState } from "react";
-import { useEarlierDevicePlan, usePlanDevicesAgain, useRefineDevicePlan } from "@/api/devicePlans";
+import { usePlanDevicesAgain, useRefineDevicePlan } from "@/api/devicePlans";
+import { EarlierPlans } from "@/components/admin/device-plans/EarlierPlans";
+import { LostConfirm, LostPlans } from "@/components/admin/device-plans/LostAnswers";
 import { ConfirmBar, EndedPlan, RefineCard } from "@/components/admin/device-plans/PlanActions";
 import { PlanPasswords } from "@/components/admin/device-plans/PlanPasswords";
 import { PlanRows } from "@/components/admin/device-plans/PlanRows";
-import { PlanNotice } from "@/components/admin/device-plans/PlanText";
+import { EndNotice, PlanNotice } from "@/components/admin/device-plans/PlanText";
+import { StoredText } from "@/components/admin/device-plans/StoredText";
 import { Card, CardHeader } from "@/components/ui/Card";
-import { ReadFailure } from "@/components/ui/ReadFailure";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { TopoBadge } from "@/components/ui/TopoBadge";
 import { useConfirmPlan } from "@/hooks/useConfirmPlan";
+import { useEarlierPlans } from "@/hooks/useEarlierPlans";
+import type { LostAnswers } from "@/hooks/useLostAnswers";
 import { useNewPlan } from "@/hooks/useNewPlan";
 import { cn } from "@/lib/cn";
-import {
-  CONFIRM_LOST_TEXT,
-  countedDevices,
-  isDevicePlan,
-  namesByCaseAlone,
-  outcomeSummary,
-  planChanges,
-  STATE_LABELS,
-  type PlanChanges,
-} from "@/lib/devicePlans";
-import { loadState } from "@/lib/loadState";
+import { countedDevices, namesByCaseAlone, outcomeSummary, STATE_LABELS } from "@/lib/devicePlans";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import type { DevicePlan } from "@/types/devicePlan.types";
 
@@ -42,8 +36,7 @@ export function PlanReview({
   heldText,
   onNewPlan,
   aiOffReason,
-  confirmLost,
-  onConfirmLost,
+  lost,
   onLookAgain,
   isReading,
 }: {
@@ -51,29 +44,25 @@ export function PlanReview({
   heldText: HeldText | null;
   onNewPlan: (plan: DevicePlan, text: string | null) => void;
   aiOffReason: string | null;
-  confirmLost: boolean;
-  onConfirmLost: (lost: boolean) => void;
+  lost: LostAnswers;
   onLookAgain: () => void;
   isReading: boolean;
 }) {
   const refineRequest = useRefineDevicePlan();
   const againRequest = usePlanDevicesAgain();
   const [remark, setRemark] = useState("");
-  const refinement = useNewPlan((made) => onNewPlan(made, remark));
-  const rest = useNewPlan((made) => onNewPlan(made, null));
+  const refinement = useNewPlan({ kind: "refinement", from: plan.id, lost, onPlan: (made) => onNewPlan(made, remark) });
+  const rest = useNewPlan({ kind: "rest", from: plan.id, lost, onPlan: (made) => onNewPlan(made, null) });
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => heading.current?.focus(), []);
   // The button that had the focus is gone then; the results are under the heading.
-  const confirming = useConfirmPlan(plan, () => heading.current?.focus(), onConfirmLost);
+  const confirming = useConfirmPlan(plan, () => heading.current?.focus(), () => lost.confirmLost(plan.id));
 
   // Such a line holds a credential: it is shown while it can still help, and no longer.
   const isHeld = heldText?.planId === plan.id && plan.state === "open";
   const isBusy = confirming.isPending || refineRequest.isPending || againRequest.isPending;
   const canChange = plan.mine && plan.state === "open";
-  const earlierQuery = useEarlierDevicePlan(canChange ? plan.from_plan_id : null);
-  const isEarlierRead = loadState(earlierQuery, undefined, isDevicePlan) === "loaded";
-  const earlier = isEarlierRead ? (earlierQuery.data ?? null) : null;
-  const changes = canChange && earlier !== null ? planChanges(earlier, plan) : null;
+  const before = useEarlierPlans(plan, canChange);
 
   return (
     <>
@@ -116,14 +105,9 @@ export function PlanReview({
         </Card>
       )}
 
-      <ReadFailure
-        what="the plan this one was made from"
-        query={earlierQuery}
-        isValid={isDevicePlan}
-        note="What this plan changed in it is not marked."
-      />
-      {earlier !== null && changes !== null && <MadeFrom earlier={earlier} changes={changes} />}
-      <PlanRows plan={plan} changes={changes} />
+      <EarlierPlans {...before} />
+      <PlanRows plan={plan} changes={before.changes} />
+      <LostPlans lost={lost.plans} from={plan.id} reading={null} />
 
       {canChange && (
         <>
@@ -131,7 +115,7 @@ export function PlanReview({
             remark={remark}
             onChange={setRemark}
             onRefine={() => void refinement.ask(() => refineRequest.request({ id: plan.id, body: { remark } }))}
-            failure={refinement.failure}
+            refusal={refinement.refusal}
             aiOffReason={aiOffReason}
             isPending={refineRequest.isPending}
             isBusy={isBusy}
@@ -142,9 +126,15 @@ export function PlanReview({
             onChange={confirming.setTyped}
             disabled={isBusy}
           />
-          {confirmLost && <PlanNotice tone="error">{CONFIRM_LOST_TEXT}</PlanNotice>}
-          {confirming.refusal && <PlanNotice tone="error">{confirming.refusal}</PlanNotice>}
-          <ConfirmBar plan={plan} confirming={confirming} isBusy={isBusy} isRefining={refineRequest.isPending} />
+          <LostConfirm at={lost.confirms.get(plan.id)} />
+          {confirming.refusal && <EndNotice>{confirming.refusal}</EndNotice>}
+          <ConfirmBar
+            plan={plan}
+            confirming={confirming}
+            isBusy={isBusy}
+            isRefining={refineRequest.isPending}
+            isReadingEarlier={before.isLoading}
+          />
         </>
       )}
 
@@ -152,7 +142,7 @@ export function PlanReview({
         <EndedPlan
           plan={plan}
           onAgain={() => void rest.ask(() => againRequest.request(plan.id))}
-          failure={rest.failure}
+          refusal={rest.refusal}
           isPlanning={againRequest.isPending}
           onLookAgain={onLookAgain}
           isReading={isReading}
@@ -166,30 +156,15 @@ function CaseNames({ groups }: { groups: string[][] }) {
   if (groups.length === 0) return null;
   return (
     <PlanNotice tone="warning">
-      Names that differ only in case are different devices: <bdi>{containedText(groups.flat().join(", "))}</bdi>.
+      Names that differ only in case are different devices:{" "}
+      {groups.flat().map((name, index) => (
+        <Fragment key={name}>
+          {index > 0 && ", "}
+          <StoredText>{name}</StoredText>
+        </Fragment>
+      ))}
+      .
     </PlanNotice>
-  );
-}
-
-/** Which plan this one was made from, by its time, and which rows are not in it any more. */
-function MadeFrom({ earlier, changes }: { earlier: DevicePlan; changes: PlanChanges }) {
-  return (
-    <p className={cn("text-sm text-gray-700", BREAK_ANYWHERE_CLASS)}>
-      Made from the plan of {new Date(earlier.created_at).toLocaleString()}. What is new or changed since is marked in the list.
-      {changes.removed.length > 0 && (
-        <>
-          {" "}
-          No longer in the plan:{" "}
-          {changes.removed.map((name, index) => (
-            <Fragment key={index}>
-              {index > 0 && ", "}
-              <bdi className="font-medium">{name === "" ? "a row with no name" : containedText(name)}</bdi>
-            </Fragment>
-          ))}
-          .
-        </>
-      )}
-    </p>
   );
 }
 

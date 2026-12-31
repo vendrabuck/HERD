@@ -1,9 +1,10 @@
-import { useState } from "react";
 import { useDevicePlan } from "@/api/devicePlans";
+import { ReadAgainNote } from "@/components/admin/device-plans/LostAnswers";
 import { PlanReview, type HeldText } from "@/components/admin/device-plans/PlanReview";
 import { ReadFailure } from "@/components/ui/ReadFailure";
 import { useHeldFailure } from "@/hooks/useHeldFailure";
-import { isDevicePlan } from "@/lib/devicePlans";
+import type { LostAnswers } from "@/hooks/useLostAnswers";
+import { isDevicePlan, planInFlightSince } from "@/lib/devicePlans";
 import { loadState } from "@/lib/loadState";
 import type { DevicePlan } from "@/types/devicePlan.types";
 
@@ -13,18 +14,21 @@ export function PlanView({
   heldText,
   onNewPlan,
   aiOffReason,
+  lost,
 }: {
   id: string;
   heldText: HeldText | null;
   onNewPlan: (plan: DevicePlan, text: string | null) => void;
   aiOffReason: string | null;
+  lost: LostAnswers;
 }) {
-  const [confirmLostAt, setConfirmLostAt] = useState<number | null>(null);
+  const confirmLostAt = lost.confirms.get(id) ?? null;
   const query = useDevicePlan(id, confirmLostAt);
   const state = loadState(useHeldFailure(query, isDevicePlan), undefined, isDevicePlan);
   return (
     <div className="space-y-4">
       <ReadFailure what="the plan" query={query} isValid={isDevicePlan} />
+      {planInFlightSince(query.data, confirmLostAt) !== null && <ReadAgainNote reading={query} />}
       {state === "loading" && <p className="text-sm text-gray-600">Loading the plan...</p>}
       {state === "loaded" && query.data && (
         <PlanReview
@@ -32,8 +36,7 @@ export function PlanView({
           heldText={heldText}
           onNewPlan={onNewPlan}
           aiOffReason={aiOffReason}
-          confirmLost={confirmLostAt !== null}
-          onConfirmLost={(lost) => setConfirmLostAt(lost ? Date.now() : null)}
+          lost={lost}
           onLookAgain={() => void query.refetch()}
           isReading={query.isFetching}
         />

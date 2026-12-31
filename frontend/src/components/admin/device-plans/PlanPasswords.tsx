@@ -3,8 +3,9 @@ import { PASSWORD_MANAGER_OPT_OUT } from "@/components/admin/secretFieldGuards";
 import { Button } from "@/components/ui/Button";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { acceptedRows, waitingFields, type TypedPasswords } from "@/lib/devicePlans";
+import { cn } from "@/lib/cn";
 import { BREAK_ANYWHERE_CLASS, containedText, isolated } from "@/lib/operatorText";
-import type { DevicePlan, DevicePlanField } from "@/types/devicePlan.types";
+import type { DevicePlan, DevicePlanField, DevicePlanRow } from "@/types/devicePlan.types";
 
 /**
  * One box for each password field the plan waits for, for every device, and boxes of its
@@ -72,7 +73,7 @@ export function PlanPasswords({
                     // Mounted by Add, whose button is off again: the box takes the focus.
                     autoFocus={index === 0}
                     field={field}
-                    whose={row.name}
+                    whose={row}
                     value={values.get(field.key) ?? ""}
                     disabled={disabled}
                     onChange={(value) => setOwn(row.number, new Map(values).set(field.key, value))}
@@ -83,7 +84,7 @@ export function PlanPasswords({
                 variant="ghost"
                 size="sm"
                 disabled={disabled}
-                aria-label={`Use the shared password for ${row.name}`}
+                aria-label={`Use the shared password for row ${row.number}: ${row.name}`}
                 onClick={() => {
                   setOwn(row.number, null);
                   chooser.current?.focus();
@@ -111,7 +112,8 @@ export function PlanPasswords({
                 <option value="">Select a device...</option>
                 {others.map((row) => (
                   <option key={row.number} value={row.number}>
-                    {isolated(row.name)}
+                    {/* Two names can read alike here, where spaces collapse; two rows have two numbers. */}
+                    Row {row.number}: {isolated(row.name)}
                   </option>
                 ))}
               </select>
@@ -142,7 +144,8 @@ function PasswordBox({
   onChange,
 }: {
   field: DevicePlanField;
-  whose: string;
+  /** A device of its own, by its row, since two names can read alike; or the words for the rest. */
+  whose: DevicePlanRow | string;
   value: string;
   disabled: boolean;
   autoFocus?: boolean;
@@ -151,8 +154,15 @@ function PasswordBox({
   const id = useId();
   return (
     <div>
-      <label htmlFor={id} className={`block text-sm font-medium text-gray-700 mb-1 ${BREAK_ANYWHERE_CLASS}`}>
-        <bdi>{containedText(field.label)}</bdi> for <bdi>{containedText(whose)}</bdi>
+      <label htmlFor={id} className={cn("block text-sm font-medium text-gray-700 mb-1", BREAK_ANYWHERE_CLASS)}>
+        <bdi>{containedText(field.label)}</bdi> for{" "}
+        {typeof whose === "string" ? (
+          whose
+        ) : (
+          <>
+            row {whose.number}: <bdi className="whitespace-pre-wrap">{whose.name}</bdi>
+          </>
+        )}
       </label>
       <input
         id={id}

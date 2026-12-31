@@ -1,6 +1,6 @@
 import { Link } from "react-router-dom";
 import { useTemplates } from "@/api/templates";
-import { ModelTextBox, PlanNotice } from "@/components/admin/device-plans/PlanText";
+import { EndNotice, ModelTextBox } from "@/components/admin/device-plans/PlanText";
 import { Button } from "@/components/ui/Button";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { ReadFailure, UnreadChoicesOption } from "@/components/ui/ReadFailure";
@@ -19,14 +19,14 @@ export function DraftPlanForm({
   onChange,
   onDraft,
   isPending,
-  failure,
+  refusal,
   aiOffReason,
 }: {
   draft: DraftDevicePlanRequest;
   onChange: (draft: DraftDevicePlanRequest) => void;
   onDraft: () => void;
   isPending: boolean;
-  failure: string | null;
+  refusal: string | null;
   /** Why no draft can be made while the AI provider is off, or null. */
   aiOffReason: string | null;
 }) {
@@ -104,7 +104,7 @@ export function DraftPlanForm({
           rows={8}
           disabled={isPending}
         />
-        {failure && <PlanNotice tone="error">{failure}</PlanNotice>}
+        {refusal && <EndNotice>{refusal}</EndNotice>}
         {aiOffReason && <p className="text-sm text-gray-600">{aiOffReason}</p>}
         <div className="flex items-center gap-3">
           <Button onClick={onDraft} disabled={!canDraft || isPending} aria-busy={isPending}>

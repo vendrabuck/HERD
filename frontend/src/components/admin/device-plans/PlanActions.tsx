@@ -1,4 +1,4 @@
-import { ModelTextBox, PlanNotice } from "@/components/admin/device-plans/PlanText";
+import { EndNotice, ModelTextBox } from "@/components/admin/device-plans/PlanText";
 import { Button } from "@/components/ui/Button";
 import { Card, CardHeader } from "@/components/ui/Card";
 import type { useConfirmPlan } from "@/hooks/useConfirmPlan";
@@ -10,7 +10,7 @@ export function RefineCard({
   remark,
   onChange,
   onRefine,
-  failure,
+  refusal,
   aiOffReason,
   isPending,
   isBusy,
@@ -18,7 +18,7 @@ export function RefineCard({
   remark: string;
   onChange: (remark: string) => void;
   onRefine: () => void;
-  failure: string | null;
+  refusal: string | null;
   aiOffReason: string | null;
   isPending: boolean;
   isBusy: boolean;
@@ -37,7 +37,7 @@ export function RefineCard({
           rows={3}
           disabled={isBusy}
         />
-        {failure && <PlanNotice tone="error">{failure}</PlanNotice>}
+        {refusal && <EndNotice>{refusal}</EndNotice>}
         {aiOffReason && <p className="text-sm text-gray-600">{aiOffReason}</p>}
         <Button
           variant="outline"
@@ -58,11 +58,14 @@ export function ConfirmBar({
   confirming,
   isBusy,
   isRefining,
+  isReadingEarlier,
 }: {
   plan: DevicePlan;
   confirming: ReturnType<typeof useConfirmPlan>;
   isBusy: boolean;
   isRefining: boolean;
+  /** What changed since the plan before is not marked yet, so the list is not whole. */
+  isReadingEarlier: boolean;
 }) {
   const accepted = acceptedRows(plan).length;
   const missing = missingPasswords(plan, confirming.typed);
@@ -71,7 +74,7 @@ export function ConfirmBar({
       {accepted > 0 && (
         <Button
           onClick={() => void confirming.confirm()}
-          disabled={isBusy || missing > 0}
+          disabled={isBusy || isReadingEarlier || missing > 0}
           aria-busy={confirming.isPending}
           aria-describedby="plan-confirm-hint"
         >
@@ -79,15 +82,16 @@ export function ConfirmBar({
         </Button>
       )}
       <p id="plan-confirm-hint" className="text-sm text-gray-600">
-        {confirmHint(accepted, plan.refused, missing, isRefining)}
+        {confirmHint(accepted, plan.rows.length - accepted, missing, isRefining, isReadingEarlier)}
       </p>
     </div>
   );
 }
 
-function confirmHint(accepted: number, refused: number, missing: number, isRefining: boolean): string {
+function confirmHint(accepted: number, refused: number, missing: number, isRefining: boolean, isReadingEarlier: boolean): string {
   if (accepted === 0) return "Every device of this plan is left out, so there is nothing to create.";
   if (isRefining) return "Wait for the new plan, or for the refinement to end.";
+  if (isReadingEarlier) return "Wait until the list shows what changed.";
   if (missing > 0) return missing === 1 ? "Type the missing password first." : "Type the missing passwords first.";
   return refused === 0 ? "" : `${countedDevices(refused)} left out. The list says why.`;
 }
@@ -96,14 +100,14 @@ function confirmHint(accepted: number, refused: number, missing: number, isRefin
 export function EndedPlan({
   plan,
   onAgain,
-  failure,
+  refusal,
   isPlanning,
   onLookAgain,
   isReading,
 }: {
   plan: DevicePlan;
   onAgain: () => void;
-  failure: string | null;
+  refusal: string | null;
   isPlanning: boolean;
   onLookAgain: () => void;
   isReading: boolean;
@@ -111,7 +115,7 @@ export function EndedPlan({
   const notCreated = (plan.outcomes.refused ?? 0) + (plan.outcomes.not_tried ?? 0);
   return (
     <div className="space-y-4">
-      {failure && <PlanNotice tone="error">{failure}</PlanNotice>}
+      {refusal && <EndNotice>{refusal}</EndNotice>}
       <div className="flex flex-wrap items-center gap-3">
         {plan.mine && notCreated > 0 && (
           <Button

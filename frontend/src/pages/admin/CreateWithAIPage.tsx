@@ -3,11 +3,13 @@ import { Link, useSearchParams } from "react-router-dom";
 import { useAIStatus } from "@/api/ai";
 import { useDraftDevicePlan } from "@/api/devicePlans";
 import { DraftPlanForm } from "@/components/admin/device-plans/DraftPlanForm";
+import { LostPlans } from "@/components/admin/device-plans/LostAnswers";
 import { PlanList } from "@/components/admin/device-plans/PlanList";
 import type { HeldText } from "@/components/admin/device-plans/PlanReview";
 import { PlanView } from "@/components/admin/device-plans/PlanView";
 import { AIStatusFailure } from "@/components/ui/AIStatusFailure";
 import { useHeldFailure } from "@/hooks/useHeldFailure";
+import { useLostAnswers } from "@/hooks/useLostAnswers";
 import { useNewPlan } from "@/hooks/useNewPlan";
 import { aiUnavailableReason } from "@/lib/aiUnavailable";
 import { CREATE_WITH_AI_PATH, EMPTY_DRAFT } from "@/lib/devicePlans";
@@ -63,10 +65,14 @@ function DevicePlans({ status }: { status: AIStatusResponse }) {
   useEffect(() => {
     planOnScreen.current = planId;
   }, [planId]);
-  const drafting = useNewPlan(
-    (plan) => openPlan(plan, draft.text),
-    useCallback(() => planOnScreen.current === null, []),
-  );
+  const lost = useLostAnswers(planId);
+  const drafting = useNewPlan({
+    kind: "draft",
+    from: null,
+    lost,
+    onPlan: (plan) => openPlan(plan, draft.text),
+    isHere: useCallback(() => planOnScreen.current === null, []),
+  });
 
   if (planId !== null) {
     return (
@@ -74,7 +80,7 @@ function DevicePlans({ status }: { status: AIStatusResponse }) {
         <Link to={CREATE_WITH_AI_PATH} className="inline-block text-sm text-blue-600 hover:underline">
           Back to all plans
         </Link>
-        <PlanView key={planId} id={planId} heldText={heldText} onNewPlan={openPlan} aiOffReason={aiOffReason} />
+        <PlanView key={planId} id={planId} heldText={heldText} onNewPlan={openPlan} aiOffReason={aiOffReason} lost={lost} />
       </>
     );
   }
@@ -89,10 +95,11 @@ function DevicePlans({ status }: { status: AIStatusResponse }) {
         onChange={setDraft}
         onDraft={() => void drafting.ask(() => request.request(draft))}
         isPending={request.isPending}
-        failure={drafting.failure}
+        refusal={drafting.refusal}
         aiOffReason={aiOffReason}
       />
-      <PlanList draftLostAt={drafting.lostAt} />
+      <LostPlans lost={lost.plans} reading={lost.reading} />
+      <PlanList />
     </>
   );
 }

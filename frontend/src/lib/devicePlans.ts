@@ -151,10 +151,53 @@ export function isDevicePlanPage(answer: DevicePlanPage): boolean {
  * confirm of this page that got no usable answer while the plan still reads as open, since
  * the service may be about to mark it.
  */
-export function planInFlightSince(plan: DevicePlan, confirmLostAt: number | null): number | null {
+export function planInFlightSince(plan: DevicePlan | undefined, confirmLostAt: number | null): number | null {
+  // Not read yet, so what the confirm did is not known yet either.
+  if (plan === undefined) return confirmLostAt;
   if (!isDevicePlan(plan)) return null;
   if (plan.state === "confirmed") return Date.parse(plan.confirmed_at ?? "");
   return plan.state === "open" ? confirmLostAt : null;
+}
+
+// --- A new plan whose answer was lost ---------------------------------------------------
+
+/** What the person asked for: a draft, a refinement of a plan, or a plan of the rest of one. */
+export type NewPlanKind = "draft" | "refinement" | "rest";
+
+/** A request for a new plan that got no usable answer: the service may be making the plan. */
+export interface LostPlan {
+  kind: NewPlanKind;
+  /** The plan it was asked from; null for a draft. */
+  from: string | null;
+  at: number;
+  /** Every plan the page knew by then or was answered since: none of them is this one. */
+  known: ReadonlySet<string>;
+  /** The plan, once a read of the list held one that can only be it (`withFoundPlans`). */
+  found: DevicePlanSummary | null;
+}
+
+/**
+ * The lost requests with the plan of each that `items`, a read of the list from its newest
+ * plan on, holds: the person's own, made from the same plan or, like a draft, from none, and
+ * not known to the page before. The requests share the plans out in the order they were made.
+ * `lost` itself comes back when nothing new was found. A plan made in another tab
+ * meanwhile, from the same plan, cannot be told from the lost one.
+ */
+export function withFoundPlans(lost: readonly LostPlan[], items: readonly DevicePlanSummary[]): readonly LostPlan[] {
+  const taken = new Set(lost.flatMap((each) => (each.found === null ? [] : [each.found.id])));
+  const oldestFirst = [...items].reverse();
+  let isNew = false;
+  const after = lost.map((each) => {
+    if (each.found !== null) return each;
+    const found = oldestFirst.find(
+      (item) => item.mine && item.from_plan_id === each.from && !each.known.has(item.id) && !taken.has(item.id),
+    );
+    if (found === undefined) return each;
+    taken.add(found.id);
+    isNew = true;
+    return { ...each, found };
+  });
+  return isNew ? after : lost;
 }
 
 // --- What a request that failed says -------------------------------------------------
@@ -162,10 +205,26 @@ export function planInFlightSince(plan: DevicePlan, confirmLostAt: number | null
 /** A draft, a refinement, or a plan of the rest: each makes a new plan or none. */
 export const NEW_PLAN_LOST_TEXT = answerLostText("the plan may have been made, or may still be made", "the list of plans");
 
+export const LOST_PLAN_KINDS: Record<NewPlanKind, string> = {
+  draft: "Draft",
+  refinement: "Refinement",
+  rest: "Plan of the rest",
+};
+
+/** After `NEW_PLAN_LOST_TEXT` where the list is on screen. */
+export const LOST_PLAN_READING_TEXT = "This page keeps reading the list, and says so here when the plan is in it.";
+
+/** In place of both once reads of the list have shown no plan for `STATUS_POLL_STALE_THRESHOLD_MS`. */
+export const LOST_PLAN_LATE_TEXT =
+  "No usable answer came back, and no plan of it was in the list 15 minutes later, so it was probably not made. This page still reads the list now and then.";
+
 export const CONFIRM_LOST_TEXT =
   "No usable answer came back, so the devices may have been created. This page keeps reading the plan and shows what was recorded. Confirming again is safe: a plan is written once.";
 
-/** The same for a person who left the plan meanwhile. */
+/** Beside a failed read of something the page goes on reading by itself (`pollUntilKnown`). */
+export const READ_AGAIN_TEXT = "This page tries again by itself, after a longer wait each time.";
+
+/** `CONFIRM_LOST_TEXT` for a person who left the plan meanwhile. */
 export const CONFIRM_LOST_ELSEWHERE_TEXT =
   "No usable answer came back, so the devices may have been created. Open the plan under Create with AI to see what was recorded.";
 
@@ -187,8 +246,31 @@ export const MARK_LABELS: Record<DevicePlanMark, string> = {
   hidden_characters: "holds characters that do not show",
 };
 
-/** On an unchanged value whose mark a refinement took off (`lostMark`). */
-export const LOST_MARK_TEXT = "not found in your earlier text, but your remark has the same value";
+/** On a value whose mark a remark took off, in this refinement or an earlier one (`lostMark`). */
+export const LOST_MARK_TEXT = "not found in your earlier text, but a remark of yours has the same value";
+
+/**
+ * Every other word the review puts where a value or a name could stand, or beside one. A
+ * stored text can equal any of them, so it is shown by `StoredText` alone, in a box and
+ * announced as a value, and these never are (AI-PLAN-20).
+ */
+export const PAGE_WORDS = {
+  missing: "missing",
+  notGiven: "not given",
+  fromTemplate: "from the template",
+  notSet: "not set",
+  typedBelow: "you type it below",
+  typedAtConfirm: "typed at the confirm",
+  emptyText: "an empty text",
+  noName: "no name",
+  noValue: "no value",
+  changed: "changed, was",
+  newRow: "new row",
+  inexact: "the browser cannot show this number exactly",
+  leftOut: "Left out",
+  accepted: "Accepted by inventory",
+  beingCreated: "Being created",
+} as const;
 
 export const OUTCOME_LABELS: Record<DevicePlanOutcome, string> = {
   created: "Created",
@@ -255,9 +337,16 @@ export interface PlanChanges {
   before: ReadonlyMap<number, DevicePlanRow>;
   /** The names the earlier plan had and this one has not, but for rows it wrote or may have. */
   removed: string[];
+  /** The names and values that carry `LOST_MARK_TEXT`, by `placeOf`. */
+  lostMarks: ReadonlySet<string>;
 }
 
-export function planChanges(earlier: DevicePlan, plan: DevicePlan): PlanChanges {
+/** `earlier` holds the plans before `plan`, the one it was made from first. */
+export function planChanges(earlier: readonly DevicePlan[], plan: DevicePlan): PlanChanges {
+  return { ...rowsBefore(earlier[0], plan), lostMarks: lostMarks(earlier, plan) };
+}
+
+function rowsBefore(earlier: DevicePlan, plan: DevicePlan): Pick<PlanChanges, "before" | "removed"> {
   const left = [...earlier.rows];
   const before = new Map<number, DevicePlanRow>();
   for (const row of plan.rows) {
@@ -268,27 +357,79 @@ export function planChanges(earlier: DevicePlan, plan: DevicePlan): PlanChanges 
   return { before, removed: unwritten.map((row) => row.name) };
 }
 
-/** What a row held under `key` in the earlier plan, where that is another value; else null. */
-export function valueBefore(changes: PlanChanges | null, row: DevicePlanRow, key: string): string | null {
+/**
+ * What a row held under `key` in the earlier plan, where that is another value; else null.
+ * `text` is null where it held none.
+ */
+export function valueBefore(changes: PlanChanges | null, row: DevicePlanRow, key: string): { text: string | null } | null {
   const earlier = changes?.before.get(row.number);
   if (earlier === undefined) return null;
   const was = ownValue(earlier.values, key);
   if (was === ownValue(row.values, key)) return null;
-  return was === undefined ? "no value" : String(was);
+  return { text: was === undefined ? null : String(was) };
 }
 
+/** A place of the list: a row's name (`key` null) or its value under a field's key. */
+const placeOf = (row: DevicePlanRow, key: string | null) => JSON.stringify([row.number, key]);
+const placesOf = (row: DevicePlanRow) => [null, ...Object.keys(row.values)];
+
+/** What stands at a place, as a text: the service's marks go by it alone, whatever the field. */
+const textAt = (row: DevicePlanRow, key: string | null) => {
+  const value = key === null ? row.name : ownValue(row.values, key);
+  return value === undefined ? undefined : String(value);
+};
+const isMarkedAt = ({ marks }: DevicePlanRow, key: string | null) =>
+  (key === null ? marks.name : ownValue(marks.values, key))?.includes("not_in_text") === true;
+
 /**
- * Whether a refinement took `not_in_text` off a value it did not change: the remark holds the
- * same value, maybe for another device (AI-PLAN-7). `key` is a field's, or null for the name.
+ * The places whose value HERD once did not find in the person's text, and that carry no mark
+ * now. Since a plan marks a value by the value alone, one that lost its mark stands in the
+ * remark of that refinement (AI-PLAN-7), maybe for another device. The service forgets it
+ * then, so the marks of every plan before are read here, the newest first.
+ *
+ * One place is left out: a row that was there before that refinement, held another value, and
+ * got this one from it, which is what a remark that gives a device a value does. A new row is
+ * not: the assistant may have renamed the one it invented the value for.
  */
-export function lostMark(changes: PlanChanges | null, row: DevicePlanRow, key: string | null): boolean {
-  const earlier = changes?.before.get(row.number);
-  if (earlier === undefined) return false;
-  if (key !== null && valueBefore(changes, row, key) !== null) return false;
-  const isMarked = ({ marks }: DevicePlanRow) =>
-    (key === null ? marks.name : ownValue(marks.values, key))?.includes("not_in_text") === true;
-  return isMarked(earlier) && !isMarked(row);
+function lostMarks(earlier: readonly DevicePlan[], plan: DevicePlan): Set<string> {
+  // For each text, the refinement that took its mark off: 0 is `plan`, 1 the plan before.
+  const takenOffIn = new Map<string, number>();
+  earlier.forEach((each, index) => {
+    for (const row of each.rows) {
+      for (const key of placesOf(row)) {
+        const text = textAt(row, key);
+        if (text !== undefined && isMarkedAt(row, key) && !takenOffIn.has(text)) takenOffIn.set(text, index);
+      }
+    }
+  });
+  const lost = new Set<string>();
+  if (takenOffIn.size === 0) return lost;
+  const plans = [plan, ...earlier];
+  const steps = earlier.map((each, index) => rowsBefore(each, plans[index]).before);
+  /** The refinement that gave a row that was there the text it has now, or null. */
+  const givenIn = (row: DevicePlanRow, key: string | null): number | null => {
+    const text = textAt(row, key);
+    let now = row;
+    for (const [index, before] of steps.entries()) {
+      const was = before.get(now.number);
+      if (was === undefined) return null;
+      if (textAt(was, key) !== text) return index;
+      now = was;
+    }
+    return null;
+  };
+  for (const row of plan.rows) {
+    for (const key of placesOf(row)) {
+      const step = takenOffIn.get(textAt(row, key) ?? "");
+      if (step !== undefined && !isMarkedAt(row, key) && givenIn(row, key) !== step) lost.add(placeOf(row, key));
+    }
+  }
+  return lost;
 }
+
+/** Whether the name (`key` null) or value of a row stands without the mark it once had (`lostMarks`). */
+export const lostMark = (changes: PlanChanges | null, row: DevicePlanRow, key: string | null): boolean =>
+  changes?.lostMarks.has(placeOf(row, key)) === true;
 
 /**
  * The plan's fields but its password fields, in the template's order, in two parts: the

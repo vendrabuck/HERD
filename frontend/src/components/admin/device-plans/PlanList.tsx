@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { useDevicePlans } from "@/api/devicePlans";
+import { PLANS_PAGE_SIZE, useDevicePlans } from "@/api/devicePlans";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { Pagination } from "@/components/ui/Pagination";
@@ -13,15 +13,10 @@ import { loadState, noItems } from "@/lib/loadState";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import type { DevicePlanSummary } from "@/types/devicePlan.types";
 
-const PAGE_SIZE = 20;
-
-/**
- * The person's own plans and every confirmed one, newest first (AI-PLAN-16), read again by
- * itself after a draft whose answer was lost at `draftLostAt`.
- */
-export function PlanList({ draftLostAt }: { draftLostAt: number | null }) {
+/** The person's own plans and every confirmed one, newest first (AI-PLAN-16). */
+export function PlanList() {
   const [skip, setSkip] = useState(0);
-  const query = useDevicePlans(skip, PAGE_SIZE, draftLostAt);
+  const query = useDevicePlans(skip);
   const state = loadState(useHeldFailure(query, isDevicePlanPage), noItems, isDevicePlanPage);
   const items = state === "loaded" ? (query.data?.items ?? []) : [];
   // An open plan that a newer one came from looks like it and can still be confirmed.
@@ -57,7 +52,7 @@ export function PlanList({ draftLostAt }: { draftLostAt: number | null }) {
         </div>
       )}
       {(state === "loaded" || state === "empty") && query.data && (
-        <Pagination total={query.data.total} skip={skip} limit={PAGE_SIZE} onPageChange={setSkip} />
+        <Pagination total={query.data.total} skip={skip} limit={PLANS_PAGE_SIZE} onPageChange={setSkip} />
       )}
     </Card>
   );
