@@ -156,7 +156,6 @@ async def _settle(
     )
     ids = [row.id for row in found if keep is None or not keep(row)]
     if not ids:
-        await db.rollback()
         return 0
     it_was = func.coalesce(literal("; it was: ") + model.last_error, "")
     result = await db.execute(

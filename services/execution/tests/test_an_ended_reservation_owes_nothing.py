@@ -228,6 +228,20 @@ async def test_a_delete_that_is_not_confirmed_leaves_the_vlan_listed(stage, answ
     assert (stage.stats["ended_allocations"], len(stage.deletes)) == (0, sent)
 
 
+async def test_a_switch_inventory_cannot_answer_for_is_read_once_a_tick(stage):
+    ids = [await stage.new_allocation(700 + n) for n in range(3)]
+    reads = []
+
+    async def _down(device_id, client=None):
+        reads.append(device_id)
+        raise TransientUpstreamError("inventory is down")
+
+    stage._device = _down
+    await stage.tick()
+    assert reads == [stage.s1]
+    assert [await stage.stored(va) for va in ids] == [("RELEASED", [stage.s1])] * 3
+
+
 async def test_a_step_that_raises_is_logged_by_class_and_the_tick_goes_on(stage, caplog):
     await stage.seed_n1()
     owed = await stage.seed_row(P1, status="FAILED", intended="RELEASED", last_error="boom")
@@ -439,9 +453,12 @@ async def test_the_save_that_connects_or_drops_a_line_settles_its_unpaired_hops(
 
 
 async def test_the_save_after_an_unpaired_one_may_connect_it_at_once(lines):
+    """And it settles the hops of its own reservation alone."""
+    foreign = await lines.stage.layer_row("l1", lines.stage.e, **L1_HOP)
     await lines.save(UNTAGGED)
     await lines.save(TAGGED)
     assert (await lines.active(), await lines.failed()) == (2, [])
+    assert (await lines.stage.read("l1", foreign)).status == "FAILED"
 
 
 async def test_a_hop_that_still_cannot_be_paired_keeps_its_row(lines):
@@ -505,6 +522,17 @@ async def test_a_hop_with_the_key_of_a_port_pairs_row_leaves_that_row_as_it_is(l
     assert len(await stage.l1_rows()) == 1
     await owes_nothing.settle_paired_hops(uuid.UUID(stage.a), [], stage.factory())
     assert (await stage.read("l1", rid)).status == "FAILED"
+
+
+async def test_a_hop_recorded_again_takes_the_new_reason_on_its_row(lines, caplog):
+    stage, hop = lines.stage, l1._wire(l1.DUT1, "eth0", l1.SWITCH_ID, "0/0/1")
+    for reason in (GONE, CHAIN):
+        args = (uuid.UUID(stage.a), [(hop, reason)], stage.factory())
+        await owes_nothing.record_unpaired_hops(*args)
+    assert await stage.l1_rows() == [("FAILED", "ACTIVE", CHAIN)]
+    assert owes_nothing.HOP_KEY_TAKEN_ACTION not in {
+        getattr(r, "action", "") for r in caplog.records
+    }
 
 
 async def test_a_failed_connect_whose_line_was_dropped_is_still_disconnected(lines):
