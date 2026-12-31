@@ -209,7 +209,8 @@ def _keeps_its_number_in_use():
     The allocation is not asked, neither its status nor whether it reaches the switch
     (`allocation_reaches`): a port that is joined stays on its allocation when a cable is
     removed, so an ACTIVE allocation can have a joined port on a switch it does not reach. The
-    row stops counting in the write that makes it RELEASED."""
+    row stops counting in the write that makes it RELEASED, or that makes it a pending join
+    again (the port of an owed removal is asked for once more)."""
     from app.services.l2_membership_service import _owes_removal
 
     return or_(_owes_removal(), L2PortAssignment.status == "ACTIVE")

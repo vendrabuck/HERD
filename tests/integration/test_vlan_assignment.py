@@ -593,10 +593,9 @@ async def test_a_joined_port_whose_cable_is_removed_keeps_its_number_counted(
     One reservation joins a port on S1 and one on S2, a cable between them, so one allocation.
     The cable is removed, and the allocation is written to list S2 alone, as the unit tests
     stage it (`services/execution/tests/_joined_number_stage.py`). The number is FORCED, the
-    arrangement test_vlan_ids_are_unique_within_same_fabric uses: the allocation is moved onto
-    the preferred number of a booking that is still PENDING. When that booking activates and
-    joins its own port of S1, the number it is assigned is another one, and the first port is
-    still joined.
+    arrangement test_vlan_ids_are_unique_within_same_fabric uses: the allocation is given the
+    preferred number of an assignment on S1 that is still to be made. That assignment then
+    passes over the number, because it is counted as in use there, and the port is still joined.
     """
     suffix = uuid.uuid4().hex[:8]
     s1 = await _create_device(admin_client, l2_template["id"], f"mock-l2-s1-{suffix}")

@@ -25,6 +25,7 @@ from sqlalchemy.pool import StaticPool
 from tests._held_allocation_stage import P2, P3, reservation_preferring
 from tests._joined_number_stage import (
     ENDS,
+    OWED_ENDS,
     REACHES,
     ROWS,
     S1,
@@ -32,6 +33,7 @@ from tests._joined_number_stage import (
     TABLE,
     JoinedStage,
     N,
+    a_count_that_outlives_the_join,
     a_line_of_the_reservation_s_own,
     a_line_of_the_table,
     a_release_after_the_port_has_left,
@@ -90,6 +92,11 @@ async def test_a_save_takes_a_number_that_is_not_counted(stage, cable):
 @pytest.mark.parametrize("ends", ENDS)
 async def test_a_release_leaves_the_vlan_of_a_joined_port(stage, ends):
     await a_release_beside_a_joined_port(stage, ends)
+
+
+@pytest.mark.parametrize("ends", OWED_ENDS)
+async def test_the_count_ends_when_an_owed_removal_is_settled(stage, ends):
+    await a_count_that_outlives_the_join(stage, ends)
 
 
 async def test_a_release_deletes_the_vlan_once_the_port_has_left(stage):

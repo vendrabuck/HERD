@@ -15,6 +15,7 @@ is there N1 reaches S1; `cut()` removes it, and P1 stays joined on N1.
 """
 
 import uuid
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.models.l2_port_assignment import L2PortAssignment
@@ -26,6 +27,7 @@ from app.services.vlan_service import (
     find_or_assign_allocation,
     find_superseding_allocation,
 )
+from app.services.wiring_settle import settle_token, settle_wiring_row
 from herd_common import advisory_lock
 from sqlalchemy import delete, select, update
 
@@ -212,6 +214,16 @@ class JoinedStage(ReachStage):
         await self.end()
         await self.teardown_beside()
 
+    async def settle_by_hand(self, row_id) -> dict:
+        """An admin settles the row of the ended reservation by hand (WIRE-RETRY-27)."""
+        async with self.sessions() as s:
+            token = settle_token("l2", await s.get(L2PortAssignment, row_id))
+        body = SimpleNamespace(settle_token=token, reason="checked on the switch")
+        reservation, admin = uuid.UUID(self.a), uuid.uuid4()
+        return await settle_wiring_row(
+            reservation, "l2", row_id, admin, body, self.factory(), reader=self._reader()
+        )
+
 
 # --- another writer between the picker's reads ---
 
@@ -265,9 +277,9 @@ async def a_line_of_the_reservation_s_own(stage: JoinedStage, line, how: str) ->
 
 
 async def a_save_takes_a_number_that_is_not_counted(stage: JoinedStage, *, cable: bool) -> None:
-    """P1 is joined on N1. A save whose preferred number is `N` joins its port of S1 in another
-    number, and its reservation's end deletes that number alone. Once P1 has left with its own
-    reservation, `N` is not counted any more and is assigned again."""
+    """P1 is joined on N1, so `N` is counted as in use on S1: an assignment there that prefers it
+    passes over it, and a release deletes the VLAN of its own number alone. Once P1 has left
+    with its reservation, `N` is not counted any more and is assigned again."""
     p1 = await stage.joined(cable=cable)
     owner, owned = stage.a, (P1, (stage.s2, P2))
     with stage.switches():
@@ -338,3 +350,45 @@ async def a_release_after_the_port_has_left(stage: JoinedStage) -> None:
             ("delete_vlan", None, N),
         ]
     assert stage.broken_rule == []
+
+
+# Why P1's removal is owed for a while: the switch refuses it, or inventory no longer has the
+# switch; and what settles the row then.
+OWED_ENDS = {
+    "refused_then_retried": "the tick",
+    "refused_then_settled_by_hand": "an admin",
+    "switch_deleted_then_settled_by_hand": "an admin",
+}
+
+
+async def a_count_that_outlives_the_join(stage: JoinedStage, ends: str) -> None:
+    """P1 is joined on N1, whose cable to S1 is gone, and its removal does not succeed at once.
+    The number stays counted while the row owes the removal, and is assigned again once the row
+    is settled."""
+    p1, asking = await stage.joined(cable=False), reservation_preferring(N)
+    assert await stage.assigned(asking) != N
+    real = stage._device
+
+    async def _deleted(device_id, client=None):
+        return None if str(device_id) == stage.s1 else await real(device_id, client)
+
+    with stage.switches():
+        if ends == "switch_deleted_then_settled_by_hand":
+            stage._device = _deleted
+        else:
+            stage.refuse.add((stage.s1, "remove_from_vlan"))
+        if OWED_ENDS[ends] == "the tick":
+            await stage.save((stage.s2, P2))
+        else:
+            await stage.finish_reservation()
+        assert (await stage.row(p1))[:2] == ("FAILED", "RELEASED")
+        assert await stage.assigned(asking) != N
+
+        stage.refuse.clear()
+        await stage.end_claims()
+        if OWED_ENDS[ends] == "the tick":
+            await stage.retry()
+        else:
+            assert (await stage.settle_by_hand(p1))["outcome"] == "settled"
+        assert (await stage.row(p1))[0] == "RELEASED"
+        assert await stage.assigned(asking) == N

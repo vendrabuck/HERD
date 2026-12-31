@@ -291,6 +291,22 @@ async def test_the_picker_with_ten_thousand_joined_rows(stage, makers):
     assert len(sent) == STATEMENTS, sent
     # The other reservation of the schema has a joined row and an owed removal, on a switch each.
     assert sorted(set(asked)) == sorted(asked) and len(asked) == SWITCHES + 1 + 2
+    # What PostgreSQL answers the read of the rows, not only what the function makes of it.
+    pairs, asking = 2 * ALLOCATIONS + 1 + 2, uuid.uuid4()
+    reads: list[tuple] = []
+    loaded: list[VlanAssignment] = []
+    event.listen(engine, "before_cursor_execute", read := lambda *a: reads.append(a[2:4]))
+    event.listen(VlanAssignment, "load", load := lambda target, _context: loaded.append(target))
+    try:
+        async with stage.sessions() as s:
+            assert len(await vlan_service._numbers_kept_by_rows(s, asking)) == pairs
+    finally:
+        event.remove(engine, "before_cursor_execute", read)
+        event.remove(VlanAssignment, "load", load)
+    assert loaded == [], "no allocation is RELEASED, so none is loaded"
+    ((statement, parameters),) = reads
     async with stage.sessions() as s:
-        kept = await vlan_service._numbers_kept_by_rows(s, uuid.uuid4())
-    assert len(kept) == 2 * ALLOCATIONS + 1 + 2
+        counted = await (await s.connection()).exec_driver_sql(
+            f"SELECT count(*) FROM ({statement}) AS answered", parameters
+        )
+        assert counted.scalar_one() == pairs
