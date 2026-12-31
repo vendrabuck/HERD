@@ -721,6 +721,8 @@ RUNS = {
     "as_stored": ({}, False),
     "ports_the_other_way": ({"port_a": "0/0/2", "port_b": "0/0/1"}, False),
     "of_a_disconnect": ({"action": "disconnect_ports"}, False),
+    "of_a_call_that_failed": ({"status": "FAILED"}, False),
+    "of_another_action_on_both_ports": ({"action": "status"}, False),
     "by_hand_with_its_ports_in_the_arguments": (BY_HAND, False),
     "by_hand_spelled_another_way": ({"initiator": "retry", "port_a": "1", "port_b": "2"}, False),
     "of_an_earlier_release": ({"initiator": "unknown"}, False),
