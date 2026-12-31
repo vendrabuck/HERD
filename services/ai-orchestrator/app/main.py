@@ -6,7 +6,7 @@ questions about active reservations by calling a configurable LLM provider.
 Two backends are supported via AI_PROVIDER: "anthropic" (the AsyncAnthropic
 SDK against Anthropic's API) and "openai_compat" (the AsyncOpenAI SDK
 against any compatible chat-completions endpoint, including vLLM, Ollama,
-LM Studio, OpenAI proper, and Azure OpenAI). Ten AI routes (generate, the
+LM Studio, OpenAI proper, and Azure OpenAI). Eleven AI routes (generate, the
 buffered and streaming reservation assistant, suggest-identity, recipe draft
 and refine, the device plan's draft, refine, and draft from a table, and the two
 purpose-classification routes) gate on
