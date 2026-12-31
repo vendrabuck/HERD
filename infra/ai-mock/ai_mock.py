@@ -97,7 +97,7 @@ the first such column only; the first header `name`, `hostname`, or `device` is 
 column, null when there is none. A table has no line for a directive, so a directive is the
 header of a column of its own: `herd-ai-mock:map-twice` maps that column to a field another
 one has, `herd-ai-mock:map-unknown` maps a column that was not offered,
-`herd-ai-mock:map-password` maps that column to `password`, `herd-ai-mock:no-name` answers no
+`herd-ai-mock:map-forbidden` maps that column to `password`, `herd-ai-mock:no-name` answers no
 name column, `herd-ai-mock:add-values` adds a key that holds INVENTED_VALUE, and
 `herd-ai-mock:slow <seconds>` waits as for a draft. The explanation counts the mapped columns.
 
@@ -506,7 +506,7 @@ def _misdirect(answer: dict[str, Any], script: str, number: int) -> None:
         answer["fields"].append({"column": number, "field": answer["fields"][0]["field"]})
     elif script == "map-unknown":
         answer["fields"].append({"column": UNKNOWN_COLUMN, "field": "ip"})
-    elif script == "map-password":
+    elif script == "map-forbidden":
         answer["fields"].append({"column": number, "field": "password"})
     elif script == "no-name":
         answer["name_column"] = None

@@ -462,7 +462,7 @@ def test_a_field_that_is_not_offered_and_a_table_without_a_name_are_left_open():
     [
         ("map-twice", [(2, "ip"), (3, "ip")]),
         ("map-unknown", [(2, "ip"), (999, "ip")]),
-        ("map-password", [(2, "ip"), (3, "password")]),
+        ("map-forbidden", [(2, "ip"), (3, "password")]),
         ("dance", [(2, "ip")]),
     ],
 )

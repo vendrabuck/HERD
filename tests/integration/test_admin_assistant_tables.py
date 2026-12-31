@@ -210,7 +210,7 @@ async def test_a_name_taken_between_the_review_and_the_confirm_keeps_its_device(
     [
         ("map-twice", "mapping_unreadable"),
         ("map-unknown", "mapping_unreadable"),
-        ("map-password", "mapping_unreadable"),
+        ("map-forbidden", "mapping_unreadable"),
         ("add-values", "mapping_unreadable"),
         ("no-name", "no_name_column"),
     ],
