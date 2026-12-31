@@ -111,7 +111,6 @@ async def draft_from_table(
     else:
         mapping = requested_mapping(asked, table.columns, marked, fields, filled)
         explanation, mapped_by = "", "person"
-    await end_read_transaction(db)
     rows = await run_bulk_work(table_rows, table, mapping, fields, filled)
     if not accepted_rows(rows):
         raise PlanRefused(

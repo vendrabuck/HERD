@@ -412,6 +412,14 @@ async def test_a_column_the_person_maps_by_hand_is_copied_and_the_model_never_he
     assert not world.model.calls
 
 
+async def test_a_field_given_one_value_is_not_offered_to_the_model(world):
+    world.model.answer = {**mapped(1, ip=2), "explanation": "x"}
+    plan = await _plan(world, fill={"note": "typed-for-all"})
+    assert [row["values"]["note"] for row in plan["rows"]] == ["typed-for-all"] * 2
+    assert "typed-for-all" not in world.model.sent()
+    assert '"note"' not in world.model.sent()
+
+
 async def test_no_model_is_asked_when_every_column_is_held_back(world):
     resp = await _draft(world, held_back=["1", "2", "3"])
     assert _refusal(resp) == (422, "no_name_column")
@@ -544,6 +552,10 @@ async def test_a_lost_answer_of_500_rows_is_settled_by_the_list_of_the_template(
         for n in range(300, 500):
             del world.inventory.devices[f"leaf-{n:03}"]
         world.inventory.store("leaf-499", OTHER_ADMIN)
+        # Newer devices of the template, more than one page of them, come first in the list.
+        for n in range(600):
+            later = datetime.now(UTC) + timedelta(seconds=60)
+            world.inventory.store(f"newer-{n}", OTHER_ADMIN, at=later)
         return httpx.ReadTimeout("slow")
 
     world.inventory.on_import = lost
@@ -553,7 +565,7 @@ async def test_a_lost_answer_of_500_rows_is_settled_by_the_list_of_the_template(
     done = (await world.confirm(plan)).json()
     assert done["outcomes"] == {"created": 300, "refused": 1, "not_known": 199}
     lists, names = _reads(world)
-    assert len(lists) == 1 and len(names) == 199
+    assert [p["skip"] for p in lists] == ["0", "500"] and len(names) == 199
     assert outcomes(done)[300] == ("not_known", LOST_ANSWER_TEXT)
     listed = (await world.client.get("/admin/plans", headers=headers())).json()["items"][0]
     assert (listed["state"], listed["outcomes"]) == ("done", done["outcomes"])
@@ -593,6 +605,28 @@ async def test_rows_one_opening_did_not_reach_are_reached_by_a_later_one(world, 
     assert done["outcomes"] == {"created": 38, "not_known": 2}
     unknown = [row["name"] for row in done["rows"] if row["result"] == "not_known"]
     assert unknown == ["leaf-010", "leaf-039"]
+
+
+async def test_an_opening_that_learned_nothing_still_moves_the_next_one_on(world):
+    """Only the last of three devices exists, and each opening can ask for one name."""
+    plan = await _plan(world, _leaves(3), mapping=mapped(1, ip=2))
+
+    def lost(*_):
+        for gone in ("leaf-000", "leaf-001"):
+            del world.inventory.devices[gone]
+        return httpx.ReadTimeout("slow")
+
+    world.inventory.on_import = lost
+    world.inventory.on_list = lambda *_: httpx.Response(500)
+    world.inventory.on_search = lambda *_: httpx.ReadTimeout("slow")
+    await world.confirm(plan)
+    await world.get(plan)
+    world.inventory.on_search = lambda _request, honest: (
+        honest if len(_reads(world)[1]) == 3 else httpx.ReadTimeout("slow")
+    )
+    done = (await world.get(plan)).json()
+    assert _reads(world)[1][:3] == ["leaf-000", "leaf-001", "leaf-002"]
+    assert done["outcomes"] == {"created": 1, "not_known": 2}
 
 
 async def test_a_plan_that_stopped_between_the_mark_and_the_results_is_settled(world):

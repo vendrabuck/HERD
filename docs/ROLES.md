@@ -1694,6 +1694,8 @@ POST /api/ai/recipes/draft                             # admin or superadmin
 GET  /api/ai/recipes/draft/{draft_id}                  # admin or superadmin
 POST /api/ai/recipes/draft/{draft_id}/refine           # admin or superadmin
 POST /api/ai/admin/plans                               # admin or superadmin
+POST /api/ai/admin/plans/table/columns                 # admin or superadmin
+POST /api/ai/admin/plans/table                         # admin or superadmin
 GET  /api/ai/admin/plans                               # admin or superadmin, own and confirmed plans
 GET  /api/ai/admin/plans/{plan_id}                     # admin or superadmin, own or confirmed plan
 POST /api/ai/admin/plans/{plan_id}/refine              # the admin who made the plan

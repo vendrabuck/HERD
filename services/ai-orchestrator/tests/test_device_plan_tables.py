@@ -186,6 +186,13 @@ def test_where_none_or_more_than_one_separator_fits_the_person_is_asked(text):
     assert _read(text, "comma").rows
 
 
+def test_a_separator_that_only_breaks_the_marks_does_not_hide_that_none_fits():
+    """Read at the comma a mark is not closed, but nobody said that the comma separates."""
+    text = 'a;b\n1;2;3\nx,"y;z\n'
+    assert _refused(text).code == "separator_unclear"
+    assert _refused(text, "comma").code == "table_not_read"
+
+
 def test_a_table_without_any_separator_has_one_column():
     table = _read("name\nleaf-01\nleaf-02")
     assert _rows(table) == [(2, ["leaf-01"]), (3, ["leaf-02"])]
@@ -302,7 +309,10 @@ def test_the_words_this_feature_adds_are_the_ones_the_issue_names():
     }
 
 
-@pytest.mark.parametrize("header", ["\uff30\uff37", "ApiKey", "SNMP community", "enable secret"])
+@pytest.mark.parametrize(
+    "header",
+    ["\uff30\uff37", "P\u200bW", "Pass\u00adwort", "ApiKey", "SNMP community", "enable secret"],
+)
 def test_other_spellings_of_a_credential_are_held_back(header):
     assert columns.held_back_by_header(header, []) == "credential_name"
 

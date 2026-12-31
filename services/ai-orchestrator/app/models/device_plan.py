@@ -78,6 +78,6 @@ class DevicePlan(Base):
         JSON(none_as_null=True), nullable=True
     )
     problem: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # The number of the row the last search for devices of unknown outcome stopped at, 0 when
-    # it reached the end: the next one begins after it.
+    # The number of the last row whose name was asked for to settle it, 0 before any was: the
+    # next search begins after it.
     looked_up_to: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

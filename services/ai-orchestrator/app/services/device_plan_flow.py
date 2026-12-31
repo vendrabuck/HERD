@@ -485,8 +485,8 @@ async def settle(db: AsyncSession, plan: DevicePlan, person: Person) -> Results 
 
 
 async def _look_up(plan: DevicePlan, results: Results, person: Person) -> tuple[Results, int]:
-    """The results with the rows that are not known read again, and the number of the row it
-    stopped at, 0 when it reached the end.
+    """The results with the rows that are not known read again, and the number of the last row
+    whose name was asked for.
 
     First the template's devices created since the confirm, which finds all the plan made in
     a request or two; then one name after the other, from the row after the one the last
@@ -496,7 +496,7 @@ async def _look_up(plan: DevicePlan, results: Results, person: Person) -> tuple[
     learned = dict(results)
     confirmed_at = in_utc(plan.confirmed_at)
     unknown = [r for r in plan.rows if results[r["number"]].outcome is RowOutcome.NOT_KNOWN]
-    begin = stopped_at = plan.looked_up_to
+    begin = asked_to = plan.looked_up_to
     in_turn = [r for r in unknown if r["number"] > begin]
     in_turn += [r for r in unknown if r["number"] <= begin]
 
@@ -518,12 +518,11 @@ async def _look_up(plan: DevicePlan, results: Results, person: Person) -> tuple[
             for row in in_turn:
                 if row["name"] in listed:
                     continue
-                stopped_at = row["number"]
+                asked_to = row["number"]
                 learn(row, await inventory.find_device(client, person.token, row["name"]))
-            stopped_at = 0
     except (httpx.HTTPError, UpstreamBodyUnusable, TimeoutError) as exc:
         logger.warning("device_plan_not_settled", extra={"error_class": type(exc).__name__})
-    return learned, stopped_at
+    return learned, asked_to
 
 
 async def _created_since(

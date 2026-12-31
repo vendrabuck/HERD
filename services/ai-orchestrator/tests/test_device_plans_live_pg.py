@@ -338,7 +338,9 @@ async def test_two_writers_of_one_plans_results_take_turns(world):
             while not await other.scalar(waiting):
                 await asyncio.sleep(0.01)
         await first.commit()
-        assert store.results_now(await writing) == {1: created, 2: refused}
+        written = await writing
+        assert store.results_now(written) == {1: created, 2: refused}
+        assert store.outcomes_now(written) == {"created": 1, "refused": 1}
 
 
 async def test_the_list_is_newest_first_and_pages(world):
