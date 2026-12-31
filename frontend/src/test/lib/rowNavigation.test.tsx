@@ -115,11 +115,11 @@ describe("rowClick (issue #1317)", () => {
 
 describe("visibleAdminNav (issue #1317)", () => {
   it.each(["admin", "superadmin"])("shows every entry to %s", (role) => {
-    expect(visibleAdminNav(role)).toEqual([...ADMIN_NAV]);
+    expect(visibleAdminNav(role, { admin_assistant: true })).toEqual([...ADMIN_NAV]);
   });
 
   it.each(["user", "Admin", "", null, undefined])("shows nothing to %s", (role) => {
-    expect(visibleAdminNav(role)).toEqual([]);
+    expect(visibleAdminNav(role, { admin_assistant: true })).toEqual([]);
   });
 });
 

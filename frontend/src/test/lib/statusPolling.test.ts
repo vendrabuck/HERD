@@ -8,7 +8,9 @@ import {
   STATUS_POLL_SLOW_INTERVAL_MS,
   STATUS_POLL_STALE_THRESHOLD_MS,
   WIRING_ROW_STATUSES_AT_REST,
+  lastReadFailed,
   newestInFlightSince,
+  pollUntilKnown,
   pollWhileInFlight,
   reservationDetailInFlightSince,
   reservationInFlight,
@@ -154,6 +156,44 @@ describe("pollWhileInFlight (issue #1331)", () => {
 
   it("does not poll in the error state, even over an earlier answer in flight", () => {
     expect(interval({ state: { status: "error", data: Date.now() } })).toBe(false);
+  });
+});
+
+describe("pollUntilKnown (AI-PLAN-25)", () => {
+  const SECOND = 1_000;
+  /** The wait after reads that ended `read` and `failed` seconds ago (null: never), of work in flight for `since` seconds. */
+  const wait = (since: number | null, read: number | null, failed: number | null) => {
+    const ago = (seconds: number | null) => (seconds === null ? 0 : Date.now() - seconds * SECOND);
+    const interval = pollUntilKnown<string>(() => (since === null ? null : ago(since)));
+    return interval({ state: { data: read === null ? undefined : "read", dataUpdatedAt: ago(read), errorUpdatedAt: ago(failed) } });
+  };
+
+  it.each([
+    ["nothing is in flight", null, 1, null, false],
+    ["nothing is in flight and the last read failed", null, 9, 1, false],
+    ["the last read was answered", 10, 1, null, 4],
+    ["an earlier read failed and the last was answered", 30, 1, 5, 4],
+    ["nothing was read yet", 1, null, null, 4],
+    ["the first read failed at once", 1, 2, 0, 4],
+    ["reads have failed for 10 seconds", 60, 11, 1, 10],
+    ["reads have failed since the write was lost, long after the last answer", 12, 900, 2, 10],
+    ["reads have failed for minutes", 600, 300, 1, 30],
+    ["the work is old", 16 * 60, 1, null, 30],
+    ["the start is the service's clock, ahead of this one", -600, 11, 1, 10],
+  ] as [string, number | null, number | null, number | null, number | false][])("%s", (_what, since, read, failed, seconds) => {
+    const waited = wait(since, read, failed);
+    if (seconds === false) expect(waited).toBe(false);
+    else expect(Math.round((waited as number) / SECOND)).toBe(seconds);
+  });
+
+  it("a start that is not known counts as recent, and does not stop the reading", () => {
+    const interval = pollUntilKnown<string>(() => NaN);
+    expect(interval({ state: { data: "x", dataUpdatedAt: 5, errorUpdatedAt: 0 } })).toBe(STATUS_POLL_INTERVAL_MS);
+    expect(interval({ state: { data: "x", dataUpdatedAt: 1_000, errorUpdatedAt: 11_000 } })).toBe(10_000);
+  });
+
+  it("the last read failed only when no answer came after the failure", () => {
+    expect([lastReadFailed({ dataUpdatedAt: 1, errorUpdatedAt: 2 }), lastReadFailed({ dataUpdatedAt: 2, errorUpdatedAt: 1 }), lastReadFailed({ dataUpdatedAt: 0, errorUpdatedAt: 0 })]).toEqual([true, false, false]);
   });
 });
 

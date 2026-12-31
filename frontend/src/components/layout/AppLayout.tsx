@@ -1,9 +1,11 @@
 import { Suspense, useEffect, useId, useRef, useState } from "react";
 import { NavLink, Outlet, useNavigate, useLocation } from "react-router-dom";
+import { useAIStatus } from "@/api/ai";
 import { useLogout } from "@/api/auth";
 import { useAuthStore } from "@/stores/authStore";
 import { NotificationBell } from "@/components/NotificationBell";
 import { HeaderHelpLink } from "@/components/layout/HeaderHelpLink";
+import { AIStatusFailure } from "@/components/ui/AIStatusFailure";
 import { RouteErrorBoundary } from "@/components/ui/ErrorBoundary";
 import { PageLoading } from "@/components/layout/PageLoading";
 import { AccountNotice } from "@/components/layout/AccountNotice";
@@ -11,6 +13,7 @@ import { PreferencesNotice } from "@/components/layout/PreferencesNotice";
 import { APP_VERSION } from "@/lib/appVersion";
 import { displayName } from "@/lib/profileEdit";
 import { visibleAdminNav, visibleMainNav } from "@/lib/adminNav";
+import { isAdminRole } from "@/lib/roles";
 import { usePreferencesLoad } from "@/hooks/usePreferencesLoad";
 import { useSignedInAccount } from "@/hooks/useSignedInAccount";
 import { useRouteTitle } from "@/hooks/useRouteTitle";
@@ -67,7 +70,9 @@ export function AppLayout() {
   // loading, or could not be read (the notice below says so), the role is unknown and every entry with a requirement stays out
   // of the DOM (issue #1402), as AdminGuard shows its pages to no unknown role.
   const mainLinks = visibleMainNav(user?.role);
-  const adminLinks = visibleAdminNav(user?.role);
+  // Asked only for a menu that has a link depending on it.
+  const aiStatus = useAIStatus({ enabled: isAdminRole(user?.role) });
+  const adminLinks = visibleAdminNav(user?.role, aiStatus.data);
   const adminActive = location.pathname.startsWith("/admin");
 
   return (
@@ -172,6 +177,11 @@ export function AppLayout() {
                       </NavLink>
                     </li>
                   ))}
+                  {aiStatus.isError && (
+                    <li className="px-2 pt-1 w-64">
+                      <AIStatusFailure query={aiStatus} compact />
+                    </li>
+                  )}
                 </ul>
               </div>
             )}

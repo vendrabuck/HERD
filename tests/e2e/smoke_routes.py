@@ -159,6 +159,7 @@ ROUTES: tuple[SmokeRoute, ...] = (
     SmokeRoute("/settings", _heading("Settings")),
     SmokeRoute("/reporting", _heading("Utilization Report")),
     SmokeRoute("/admin/add-device", Landmark("button", "Add Device")),
+    SmokeRoute("/admin/create-with-ai", _heading("Create with AI")),
     SmokeRoute("/admin/users", _heading("User Management")),
     SmokeRoute("/admin/groups", _heading("User Groups")),
     SmokeRoute("/admin/groups/new", _heading("Create User Group")),

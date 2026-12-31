@@ -390,7 +390,9 @@ jobs:
   # pinned equal by tests/unit/test_ai_mock_wiring.py.
   integration:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # An ordinary run takes 24 to 29 minutes (2026-12-30 and 31). The limit bounds a hang
+    # and leaves room for a slow step, such as the Playwright browser install.
+    timeout-minutes: 45
     env:
       COMPOSE_FILE: docker-compose.yml:docker-compose.override.yml:docker-compose.ai-mock.yml
       # Per-test e2e failure artifacts (screenshot, page, console, traceback) are
