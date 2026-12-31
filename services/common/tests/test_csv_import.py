@@ -279,7 +279,7 @@ def test_input_the_csv_module_reads_leniently(text, rows):
 @pytest.mark.parametrize("separator", [",", "\t", ";"])
 def test_a_table_written_with_any_quoting_and_line_end_reads_back_as_it_was(separator):
     """400 random tables a separator: rows of any length, cells of any of the characters that
-    mean something to CSV, each row on the line it really begins on."""
+    mean something to CSV, each row on the lines it really begins and ends on."""
     chosen = random.Random(f"tables {separator}")
     letters = "ab ,;\t\"'\n\r\u00e9"
     for _ in range(400):
@@ -291,25 +291,26 @@ def test_a_table_written_with_any_quoting_and_line_end_reads_back_as_it_was(sepa
         ending = chosen.choice(["\n", "\r\n", "\r"])
         quoting = chosen.choice([csv.QUOTE_MINIMAL, csv.QUOTE_ALL])
         writer = csv.writer(out, delimiter=separator, lineterminator=ending, quoting=quoting)
-        begins = []
+        begins, ends = [], []
         for row in rows:
             begins.append(len(io.StringIO(out.getvalue(), newline="").readlines()) + 1)
             writer.writerow(row)
+            ends.append(len(io.StringIO(out.getvalue(), newline="").readlines()))
         text = out.getvalue()
         if chosen.random() < 0.5:
             text = text.removesuffix(ending)
         read = read_csv_table(text, separator)
-        assert [(row.line, row.cells) for row in read] == list(zip(begins, rows, strict=True))
+        assert [tuple(row) for row in read] == list(zip(begins, rows, ends, strict=True))
 
 
 def test_an_empty_line_is_a_row_of_no_cells_and_keeps_the_count():
     rows = read_csv_table('a,b\n\n"x\ny",1\n\nc,d\n', ",")
-    assert [(row.line, row.cells) for row in rows] == [
-        (1, ["a", "b"]),
-        (2, []),
-        (3, ["x\ny", "1"]),
-        (5, []),
-        (6, ["c", "d"]),
+    assert [tuple(row) for row in rows] == [
+        (1, ["a", "b"], 1),
+        (2, [], 2),
+        (3, ["x\ny", "1"], 4),
+        (5, [], 5),
+        (6, ["c", "d"], 6),
     ]
     assert read_csv_table("", ",") == []
 

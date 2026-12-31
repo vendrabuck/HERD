@@ -43,6 +43,9 @@ class TableRow:
     ends; it is empty for a line with more cells than there are columns (`is_long`)."""
 
     line: int
+    # A later line where a quotation mark carries the row over more than one. A value may hold a
+    # line break; a mark left open takes in the devices below it, which then have no row.
+    last_line: int
     cells: list[str]
     # The cells of a long line, which belong to no column; none where they are more than a
     # table may have columns. Only the warning `lines_like_headers` reads them: under a title
@@ -147,8 +150,7 @@ def _judge_header(header: CsvRow, header_line: int | None) -> None:
             f"No row of the table begins on line {header_line}, so it cannot be the header. "
             "No plan was made. Choose the line that holds the headers.",
         )
-    # A line end is in a cell only where the row goes on over it.
-    if any(end in cell for cell in header.cells for end in "\r\n"):
+    if header.last_line > header.line:
         raise PlanRefused(
             422,
             "header_over_lines",
@@ -290,11 +292,19 @@ def _row(line: CsvRow, count: int, usual: int, width: int) -> TableRow:
     if last > count:
         unplaced = line.cells[:last] if last <= MAX_TABLE_COLUMNS else []
         return TableRow(
-            line.line, [], unplaced, last, is_short=False, is_long=True, has_extra=False
+            line.line,
+            line.last_line,
+            [],
+            unplaced,
+            last,
+            is_short=False,
+            is_long=True,
+            has_extra=False,
         )
     cells = [cell.strip() for cell in line.cells[:width]] + [""] * (width - found)
     return TableRow(
         line.line,
+        line.last_line,
         cells,
         [],
         found,

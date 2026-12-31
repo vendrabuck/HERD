@@ -3669,11 +3669,15 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   whole one, its empty cells at the end counted, also where they are no column (AI-TABLE-4).
   So when the header and every line end in the same number of separators more, no line is
   marked. When only the lines do, every line is: an unquoted `Rack 1, Row 2` in every line
-  above an empty last column gives the same counts. The marks tell the person where to look.
-  No cell stays from the model because of one. Without a header the count most lines have stands for the header's. When every line
+  above an empty last column gives the same counts. A row that runs over more than one line is
+  kept as it is, since a value may hold a line break, and its `source` has beside `line` the
+  line it ends on, `last_line`, otherwise the same number; `table/columns` lists the first line
+  of each such row in `rows_over_lines`. Where a mark left open made the row, the devices on the
+  lines after its first have no row, and their cells are part of its cells. The marks tell the
+  person where to look. No cell stays from the model because of one. Without a header the count most lines have stands for the header's. When every line
   is too long the answer is 422 `no_row_to_check`, and no model is asked. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_table.py` (`_row`, `_count`, `_usual`); `services/ai-orchestrator/app/services/device_plan_cells.py` (`table_rows`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`draft_from_table`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`rehearse_and_store`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_a_longer_row_loses_its_cells_and_a_shorter_one_is_marked`, `test_a_line_with_another_count_of_cells_is_marked`, `test_lines_that_all_end_in_one_separator_more_are_whole_only_where_the_header_does_too`, `test_one_defect_never_passes_for_a_whole_line_where_the_others_end_otherwise`, `test_where_as_many_lines_have_the_headers_count_the_header_decides`, `test_a_line_too_long_is_told_the_whole_count_of_the_header`, `test_without_a_header_the_count_most_lines_have_is_the_width`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_empty_cells_at_the_end_hide_no_line_whose_cells_may_have_moved`, `test_the_one_line_with_the_headers_count_is_marked_where_most_have_another`, `test_every_line_longer_than_the_header_leaves_nothing_to_check`, `test_a_row_inventory_refuses_and_one_it_would_not_read_as_a_number`)
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_table.py` (`_row`, `_count`, `_usual`); `services/common/herd_common/csv_import.py` (`read_csv_table`); `services/ai-orchestrator/app/schemas/device_plan.py` (`RowSource`, `columns_response`); `services/ai-orchestrator/app/services/device_plan_cells.py` (`table_rows`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`draft_from_table`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`rehearse_and_store`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_a_longer_row_loses_its_cells_and_a_shorter_one_is_marked`, `test_a_line_with_another_count_of_cells_is_marked`, `test_lines_that_all_end_in_one_separator_more_are_whole_only_where_the_header_does_too`, `test_one_defect_never_passes_for_a_whole_line_where_the_others_end_otherwise`, `test_where_as_many_lines_have_the_headers_count_the_header_decides`, `test_every_value_of_a_generated_table_is_its_cell_or_is_kept_beside_it`, `test_a_line_too_long_is_told_the_whole_count_of_the_header`, `test_without_a_header_the_count_most_lines_have_is_the_width`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_empty_cells_at_the_end_hide_no_line_whose_cells_may_have_moved`, `test_the_one_line_with_the_headers_count_is_marked_where_most_have_another`, `test_a_row_that_runs_over_several_lines_is_kept_and_marked_with_its_last_line`, `test_every_line_longer_than_the_header_leaves_nothing_to_check`, `test_a_row_inventory_refuses_and_one_it_would_not_read_as_a_number`)
 - **AI-TABLE-11.** The plan keeps under `source_table` the separator, the header line, the
   counts of AI-TABLE-4, who made the mapping, the values given for every row, and each column
   with its number, its header, and its use. A column held back is kept by its number alone.
@@ -4132,6 +4136,11 @@ written.
   column of passwords under a header neither HERD nor the person holds back can be mapped to a
   plain field like any other. In a line with fewer cells than the header a cell left out in the
   middle moves the ones after it into the field before; that row is marked (`short_line`).
+- A quotation mark left open in a line of devices, and closed by a mark further down that stands
+  at the end of a cell, makes one row of the lines between, as in any CSV file. The cells of the
+  devices under the first, passwords too, are then part of one value of the first, and those
+  devices have no row. The row is marked with its last line (`last_line`), as one whose value
+  holds an honest line break is: HERD cannot tell the two apart.
 - Nothing in an import's report says that inventory honored `create_only`: one that ignored
   it is seen only when a name was taken, by an `update` in the report (AI-PLAN-17).
 - A template changed between a confirm's read of it and the import is not seen

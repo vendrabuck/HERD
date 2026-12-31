@@ -42,6 +42,10 @@ export interface DevicePlanRowMarks {
 // Where a row of a table came from, and what a person should look at.
 export interface DevicePlanRowSource {
   line: number;
+  // A later line than `line` where the row runs over more than one: a value with a line break, or
+  // a quotation mark left open, and then the devices on the lines after the first
+  // have no row.
+  last_line: number;
   // Field key to the cell as it is written, where the value is not that cell letter for letter.
   written: Record<string, string>;
   // Fields whose cell looks as if it holds a password; it was copied all the same.
@@ -165,6 +169,8 @@ export interface DevicePlanTableColumns {
   short_lines: number[];
   long_lines: number[];
   extra_lines: number[];
+  // The first line of each row that runs over more than one.
+  rows_over_lines: number[];
   columns: DevicePlanTableColumn[];
 }
 

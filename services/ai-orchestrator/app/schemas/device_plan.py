@@ -113,6 +113,10 @@ class TableColumnsResponse(BaseModel):
         description="Lines with more cells than the header or than most lines have, those past "
         "the header's count empty: kept, and marked."
     )
+    rows_over_lines: list[int] = Field(
+        description="Lines on which a row begins that a quotation mark carries over the next: "
+        "kept, and marked."
+    )
     columns: list[TableColumnResponse]
 
 
@@ -146,6 +150,11 @@ class RowSource(BaseModel):
     """Where a row of a table came from, and what a person should look at."""
 
     line: int
+    last_line: int = Field(
+        description="A later line than `line` where a quotation mark carries the row over more "
+        "than one: a value with a line break, or a mark left open, and then the devices on the "
+        "lines after the first have no row of their own."
+    )
     written: dict[str, str] = Field(
         description="Field key to the cell, where the value is not that cell letter for letter, "
         "or is a whole number a browser would show rounded."
@@ -309,5 +318,6 @@ def columns_response(
         short_lines=[row.line for row in table.rows if row.is_short],
         long_lines=[row.line for row in table.rows if row.is_long],
         extra_lines=[row.line for row in table.rows if row.has_extra],
+        rows_over_lines=[row.line for row in table.rows if row.last_line > row.line],
         columns=[TableColumnResponse(**asdict(column)) for column in columns],
     )

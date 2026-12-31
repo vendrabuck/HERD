@@ -97,7 +97,7 @@ def _same_width(seen, width):
 
 def test_every_value_of_a_generated_table_is_its_cell_or_is_kept_beside_it():
     chosen = random.Random(2608)
-    judged = values = changed = 0
+    judged = values = changed = over_lines = 0
     while judged < 1500:
         raw, separator, header_line, seen, width = _generated(chosen)
         if header_line == 0 and not _same_width(seen, width):
@@ -110,6 +110,11 @@ def test_every_value_of_a_generated_table_is_its_cell_or_is_kept_beside_it():
         rows = cells.table_rows(table, mapping, FIELDS, {})
         # No row is dropped, none is added, and each knows its line.
         assert [row["source"]["line"] for row in rows] == [line for line, _ in seen]
+        # And the last one too: one more for each line break in its cells.
+        assert [row["source"]["last_line"] for row in rows] == [
+            line + sum(cell.count("\n") for cell in row_cells) for line, row_cells in seen
+        ]
+        over_lines += sum(row["source"]["last_line"] > row["source"]["line"] for row in rows)
         counts = [len(row_cells) for _, row_cells in seen]
         usual = max(counts, key=lambda count: (counts.count(count), count == width))
         for row, (_, row_cells) in zip(rows, seen, strict=True):
@@ -139,7 +144,7 @@ def test_every_value_of_a_generated_table_is_its_cell_or_is_kept_beside_it():
                     assert plans.text_form(value) == cell_of[key]
                 values += 1
         judged += 1
-    assert values > 10000 and changed > 300
+    assert values > 10000 and changed > 300 and over_lines > 300
 
 
 def _meant(cell: str, kind: str):
@@ -949,6 +954,7 @@ def test_what_was_read_differently_is_kept_and_what_looks_like_a_credential_is_n
     }
     assert first["source"] == {
         "line": 2,
+        "last_line": 2,
         "written": {"port": "0022", "managed": "YES"},
         "looks_like_credential": ["ip", "note"],
         "short_line": False,

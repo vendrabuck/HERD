@@ -27,7 +27,7 @@ client can upload:
   text and never a cell.
 
 ``read_csv_table`` is a second reader, for a table whose layout is not known yet (issue
-#2608): it answers each row as a list of cells with the line the row began on, takes the
+#2608): it answers each row as a list of cells with the lines the row began and ended on, takes the
 separator, and reads strictly, so a quotation mark that is not closed is an error and never
 a shorter table. It holds the same lock and restores the same limit.
 """
@@ -80,11 +80,13 @@ def read_csv_rows(text: str) -> list[dict]:
 
 
 class CsvRow(NamedTuple):
-    """One row as it stands in the text: the number of the line it began on, from 1, and
-    its cells, unchanged. An empty line is a row of no cells."""
+    """One row as it stands in the text: the number of the line it began on, from 1, its
+    cells, unchanged, and the line it ended on, a later one where a line end stands inside
+    quotation marks. An empty line is a row of no cells."""
 
     line: int
     cells: list[str]
+    last_line: int
 
 
 class CsvRowUnreadable(Exception):
@@ -146,7 +148,7 @@ def read_csv_table(text: str, separator: str) -> list[CsvRow]:
         line = 1
         try:
             for cells in reader:
-                rows.append(CsvRow(line, cells))
+                rows.append(CsvRow(line, cells, reader.line_num))
                 line = reader.line_num + 1
             _refuse_a_space_before_a_mark(rows, text, separator)
         except csv.Error:

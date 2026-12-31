@@ -668,6 +668,7 @@
     "RowSource": {
       "properties": {
         "extra_cells": "boolean",
+        "last_line": "integer",
         "line": "integer",
         "long_line": "boolean",
         "looks_like_credential": "array",
@@ -676,6 +677,7 @@
       },
       "required": [
         "extra_cells",
+        "last_line",
         "line",
         "long_line",
         "looks_like_credential",
@@ -775,6 +777,7 @@
         "lines_like_headers": "array",
         "long_lines": "array",
         "rows": "integer",
+        "rows_over_lines": "array",
         "separator": "string",
         "short_lines": "array"
       },
@@ -788,6 +791,7 @@
         "lines_like_headers",
         "long_lines",
         "rows",
+        "rows_over_lines",
         "separator",
         "short_lines"
       ],

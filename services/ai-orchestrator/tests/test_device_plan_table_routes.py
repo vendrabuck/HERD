@@ -163,6 +163,7 @@ async def test_the_columns_are_shown_as_the_assistant_would_get_them_and_nothing
         "short_lines": [4],
         "long_lines": [],
         "extra_lines": [],
+        "rows_over_lines": [],
         "columns": [
             _column(1, "name", None, {"one word": 2}),
             _column(2, "SNMP community", "credential_name", {}),
@@ -235,6 +236,7 @@ async def test_a_table_becomes_a_plan_and_the_plan_the_devices(world):
     assert first["values"] == {"ip": "10.0.0.1", "port": 22, "managed": True, "note": "new"}
     assert first["source"] == {
         "line": 2,
+        "last_line": 2,
         "written": {"port": "0022", "managed": "YES"},
         "looks_like_credential": [],
         "short_line": False,
@@ -465,6 +467,43 @@ async def test_the_one_line_with_the_headers_count_is_marked_where_most_have_ano
     plan = await _plan(world, table, separator="comma")
     assert "S3cret" not in world.model.sent() and "location" in world.model.sent()
     assert plan["rows"][1]["source"][mark] is True
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
+async def test_a_row_that_runs_over_several_lines_is_kept_and_marked_with_its_last_line(
+    world, ending
+):
+    """A value with a line break, a mark left open that takes in the devices below it, and one
+    whose row has too many cells. Nothing tells the first two apart, so each is marked."""
+    lines = [
+        "name,note,ip",
+        'leaf-01,"upper',
+        'half",10.0.0.1',
+        "leaf-02,x,10.0.0.2",
+        'leaf-03,"19 inch,10.0.0.3',
+        "leaf-04,S3cret,10.0.0.4",
+        'leaf-05,19",10.0.0.5',
+        'leaf-06,"a',
+        'b",10.0.0.6,more',
+        "leaf-07,x,10.0.0.7",
+    ]
+    table = ending.join(lines)
+    shown = (await _columns(world, table, separator="comma")).json()
+    assert (shown["rows_over_lines"], shown["long_lines"], shown["rows"]) == ([2, 5, 8], [8], 5)
+    assert not shown["short_lines"] and not shown["extra_lines"]
+    world.model.answer = {**mapped(1, note=2, ip=3), "explanation": "x"}
+    plan = await _plan(world, table, separator="comma")
+    assert [(row["source"]["line"], row["source"]["last_line"]) for row in plan["rows"]] == [
+        *((2, 3), (4, 4), (5, 7), (8, 9), (10, 10)),
+    ]
+    first, _, third, fourth, _ = plan["rows"]
+    assert first["values"] == {"note": f"upper{ending}half", "ip": "10.0.0.1"}
+    assert third["values"]["note"] == ending.join(
+        ["19 inch,10.0.0.3", "leaf-04,S3cret,10.0.0.4", "leaf-05,19"]
+    )
+    assert first["refused"] is None and third["refused"] is None
+    assert fourth["refused"].startswith("Line 8 of the table has 4 cells")
+    assert "S3cret" not in world.model.sent() and (await world.get(plan)).json() == plan
 
 
 TITLED = "Inventory export,,,\nname,ip,password,rack\nleaf-01,10.0.0.1,S3cret,r1\n"

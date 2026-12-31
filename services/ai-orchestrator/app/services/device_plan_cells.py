@@ -73,6 +73,7 @@ def table_rows(
     for made, line, written in zip(rows, table.rows, cells, strict=True):
         made["source"] = {
             "line": line.line,
+            "last_line": line.last_line,
             "written": {
                 key: cell
                 for key, cell in written.items()
