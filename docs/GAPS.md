@@ -196,8 +196,9 @@ login attempt limit (`LoginLimitProbe`), bodies over the request body limit
 (`OversizedBodySender`), and a canvas save over the default limit (`LargeCanvasSaver`:
 it creates one topology, saves the same large canvas to it, and deletes it).
 `SlowDriverCaller` (issue #2386) runs alone, only under `make test-load-slow-drivers`,
-and `DevicePlanner` (issue #2592) only under `make test-load-device-plans`; no gate calls
-either.
+`DevicePlanner` (issue #2592) only under `make test-load-device-plans`, and
+`AssistantCrowd` (issue #2557) only under `make test-load-assistant-turns`; no gate calls
+any of them.
 `OidcLoginUser` (ADR 0016 phase 5b) drives the single sign-on chain through the OIDC
 test provider, only in the OIDC-mode stack phase (`HERD_LOAD_OIDC=1`); a 30 s run of
 five users, so it shows the chain holds under concurrency and the flow table is

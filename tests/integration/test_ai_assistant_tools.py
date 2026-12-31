@@ -744,6 +744,52 @@ async def test_turns_whose_reader_leaves_on_the_mock_are_stored_whole(
     assert _stored_texts(conversation)[-12:] == turn * 3
 
 
+def _assistant_sessions_in_a_transaction() -> list[str]:
+    """The state and last statement of each database session that left a transaction open
+    over the assistant's tables."""
+    read = _psql(
+        "SELECT state || ': ' || left(query, 80) FROM pg_stat_activity "
+        "WHERE state LIKE 'idle in transaction%' AND query LIKE '%ai_orchestrator.assistant_%'",
+        tuples_only=True,
+    )
+    assert read.returncode == 0, read.stderr
+    return read.stdout.splitlines()
+
+
+@pytest.mark.parametrize("path", ["assistant", "assistant/stream"])
+async def test_a_turn_that_waits_on_the_mock_holds_its_conversation_and_no_connection(
+    base_url, admin_token, admin_reservation, path
+):
+    """Issue #2557 (AI-POOL-1, AI-CONV-14) on the real server and database: while the
+    model takes its time, no session is in a transaction, the next question of the
+    conversation is refused, and the one after the answer continues it."""
+    require_ai_mock()
+    reservation, _device = admin_reservation
+    first = await _ask_on_the_mock(base_url, admin_token, reservation["id"], "hello")
+    conversation = first["conversation_id"]
+
+    slow = {"question": "herd-ai-mock:slow 5", "conversation_id": conversation}
+    turn = asyncio.create_task(
+        _turn_on_the_mock(base_url, admin_token, reservation["id"], path, slow)
+    )
+    await asyncio.sleep(1.5)
+    assert _assistant_sessions_in_a_transaction() == []
+    async with httpx.AsyncClient(verify=False, timeout=30.0) as client:
+        refused = await client.post(
+            f"{base_url}/ai/reservations/{reservation['id']}/assistant",
+            json={"question": "hello?", "conversation_id": conversation},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+    assert not turn.done(), "the slow answer came before the second question was sent"
+    assert refused.status_code == 429, refused.text
+    assert refused.json()["detail"]["error"] == "conversation_busy"
+    assert (await turn)["answer"] == "herd-ai-mock answer: this answer took its time"
+
+    await _ask_on_the_mock_in(base_url, admin_token, reservation["id"], "and now", conversation)
+    asked = [text for text in _stored_texts(conversation) if text.startswith("USER: ")]
+    assert asked[1:] == [f"USER: {slow['question']}", "USER: and now"]
+
+
 async def test_assistant_without_a_directive_on_the_mock_gets_the_default_answer(
     base_url, admin_token, admin_reservation
 ):

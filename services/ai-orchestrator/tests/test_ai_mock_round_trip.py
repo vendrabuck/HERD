@@ -59,6 +59,7 @@ from app.services.providers.openai_provider import OpenAICompatProvider
 from app.services.purpose_classifier import classify_purpose
 from app.services.reservation_context import ReservationSeed, render_seed_block
 from app.services.tools import ToolDispatcher
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from tests import _path_world as path_world
 from tests import _run_world as run_world
@@ -797,7 +798,7 @@ async def _internal_signals(purpose: str, monkeypatch) -> str:
     monkeypatch.setattr(config_module.settings, "ai_purpose_include_transcripts", False)
     now = datetime.now(timezone.utc)
     block, _used = await purpose_signals.gather_internal_signals(
-        None,
+        AsyncSession(),
         reservation_id=uuid.uuid4(),
         purpose=purpose,
         device_ids=[uuid.uuid4()],
