@@ -218,6 +218,10 @@ _DEVICE_PLANS_ONLY = (
     "DevicePlanner runs alone, only under `make test-load-device-plans` (issue #2592), which "
     "judges itself; no nightly records it"
 )
+_IMPORT_REHEARSALS_ONLY = (
+    "ImportRehearser runs alone, only under `make test-load-import-rehearsals` (issue #2610), "
+    "which judges itself; no nightly records it"
+)
 
 # Rows the locustfile can send that no run in the store recorded, each with the reason.
 # tests/unit/test_load_p95_budgets.py fails on a row the locustfile sends that is
@@ -285,6 +289,11 @@ NOT_IN_THE_DATA = {
     "POST /api/ai/admin/plans [50 devices]": _DEVICE_PLANS_ONLY,
     "POST /api/ai/admin/plans/[id]/confirm [50 devices]": _DEVICE_PLANS_ONLY,
     "GET /api/inventory/devices [beside a plan confirm]": _DEVICE_PLANS_ONLY,
+    "POST /api/inventory [import rehearsal setup]": _IMPORT_REHEARSALS_ONLY,
+    "GET /api/inventory [import rehearsal setup]": _IMPORT_REHEARSALS_ONLY,
+    "DELETE /api/inventory [import rehearsal setup]": _IMPORT_REHEARSALS_ONLY,
+    "POST /api/inventory/import/rehearsal [50 devices]": _IMPORT_REHEARSALS_ONLY,
+    "GET /api/inventory/devices [beside a rehearsal]": _IMPORT_REHEARSALS_ONLY,
 }
 
 # Rows that stored runs recorded and whose request was removed on purpose, each with why

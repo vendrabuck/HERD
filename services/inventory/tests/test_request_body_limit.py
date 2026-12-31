@@ -108,6 +108,7 @@ _UPLOAD_ROUTES = {
     "driver_replace": ("PUT", f"/drivers/{uuid.uuid4()}/file", {}),
     "device_import": ("POST", "/devices/import", {}),
     "template_import": ("POST", "/templates/import", {}),
+    "import_rehearsal": ("POST", "/import/rehearsal", {}),
 }
 
 
@@ -144,7 +145,7 @@ async def test_an_upload_route_takes_its_own_limit(method, path, data):
 # as one: a JSON body is read only by the surrogate check, through the limit, and any
 # other type is not read at all. `_Pulled` counts the bytes the app asked for.
 
-_IMPORT_PATHS = ["/devices/import", "/templates/import"]
+_IMPORT_PATHS = ["/devices/import", "/templates/import", "/import/rehearsal"]
 _CHUNK = 4096
 _UNCLOSED_SPOOL = "Unclosed file <tempfile.SpooledTemporaryFile"
 
@@ -247,6 +248,7 @@ def test_the_upload_routes_follow_the_driver_setting_and_the_import_bound():
     assert limits[("POST", "/drivers")] == limits[("PUT", "/drivers/{driver_id}/file")] == driver
     assert limits[("POST", "/devices/import")] == LIMIT + bulk.IMPORT_UPLOAD_BYTES
     assert limits[("POST", "/templates/import")] == LIMIT + bulk.IMPORT_UPLOAD_BYTES
+    assert limits[("POST", "/import/rehearsal")] == LIMIT + bulk.IMPORT_UPLOAD_BYTES
     assert limits[("POST", "/devices")] == LIMIT
 
 
@@ -299,5 +301,6 @@ def test_the_larger_routes_are_exactly_the_uploads_and_the_config_version_create
         ("PUT", "/drivers/{driver_id}/file"): driver,
         ("POST", "/devices/import"): LIMIT + bulk.IMPORT_UPLOAD_BYTES,
         ("POST", "/templates/import"): LIMIT + bulk.IMPORT_UPLOAD_BYTES,
+        ("POST", "/import/rehearsal"): LIMIT + bulk.IMPORT_UPLOAD_BYTES,
         ("POST", "/devices/{device_id}/config-versions"): LIMIT + LARGE_JSON_BODY_BYTES,
     }

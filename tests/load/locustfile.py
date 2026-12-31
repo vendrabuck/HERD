@@ -1,7 +1,7 @@
 """Locust load test definitions for HERD.
 
-Twelve user classes, selected by default (SlowDriverCaller and DevicePlanner run alone, each
-under a make target of its own):
+Twelve user classes, selected by default (SlowDriverCaller, DevicePlanner, and
+ImportRehearser run alone, each under a make target of its own):
 - ReservationUser: creates, lists, queries calendar, releases reservations
 - ReservationEditor: exactly one user that books three devices, edits the booking's
   device set and end time several times, and releases it (issue #2230)
@@ -1922,6 +1922,134 @@ def _device_plans_quitting(environment, **kwargs):
     problem = device_plans_problem(environment.stats)
     if problem is not None:
         logger.error("Device plan load failed: %s", problem)
+        environment.process_exit_code = 1
+
+
+# --- import rehearsals (issue #2610) -----------------------------------------------
+#
+# A run of its own, `make test-load-import-rehearsals`, for the reason of the sections
+# above. A rehearsal holds one transaction from its first row to its last, so what other
+# requests feel meanwhile is judged beside it. Its rows have no budget in the table;
+# `_import_rehearsals_quitting` judges both against fixed limits.
+
+IMPORT_REHEARSALS_SELECTOR_ENV = "HERD_LOAD_IMPORT_REHEARSALS"
+IMPORT_REHEARSALS_LOAD = os.getenv(IMPORT_REHEARSALS_SELECTOR_ENV) == "1"
+REHEARSED_DEVICES = 50
+REHEARSAL_SETUP_ROW = "/api/inventory [import rehearsal setup]"
+REHEARSAL_ROW = "/api/inventory/import/rehearsal [50 devices]"
+BESIDE_REHEARSAL_ROW = "/api/inventory/devices [beside a rehearsal]"
+# (method, row): the p95 the run fails above, in ms.
+IMPORT_REHEARSAL_LIMITS_MS = {("POST", REHEARSAL_ROW): 3000, ("GET", BESIDE_REHEARSAL_ROW): 1000}
+
+
+class ImportRehearser(HerdUser):
+    """Rehearses one new template with REHEARSED_DEVICES devices on it, listing devices
+    meanwhile, and then reads that none of them is stored.
+
+    Abstract unless HERD_LOAD_IMPORT_REHEARSALS=1 (see the section comment above). Each
+    rehearsal has names of its own: two of the same names wait for each other (#2600).
+    on_start creates the driver the template names; on_stop deletes it.
+    """
+
+    abstract = not IMPORT_REHEARSALS_LOAD
+    wait_time = constant(0)
+
+    def on_start(self):
+        self._driver = None
+        self._login(ADMIN_EMAIL, ADMIN_PASSWORD)
+        name = f"load-rehearsal-{uuid.uuid4().hex[:8]}"
+        made = self._auth_post(
+            "/api/inventory/drivers",
+            name=REHEARSAL_SETUP_ROW,
+            files={"file": ("rehearsal.tar.gz", _slow_driver_package(), "application/gzip")},
+            data={"name": name, "connection_type": "Management"},
+        )
+        if made.status_code == 201:
+            self._driver = made.json()
+
+    def on_stop(self):
+        if self._driver:
+            self._auth_delete(
+                f"/api/inventory/drivers/{self._driver['id']}", name=REHEARSAL_SETUP_ROW
+            )
+
+    def _document(self, run: str) -> str:
+        field = {"key": "ip", "label": "IP", "type": "string", "required": True}
+        template = {
+            "name": f"{run}-template",
+            "driver_name": self._driver["name"],
+            "vendor": "Load",
+            "model": "Rehearsal",
+            "sections": [{"name": "General", "fields": [field]}],
+        }
+        devices = [
+            {
+                "name": f"{run}-{n}",
+                "template_name": template["name"],
+                "topology_type": "PHYSICAL",
+                "field_data": {"ip": f"192.0.2.{n}"},
+            }
+            for n in range(REHEARSED_DEVICES)
+        ]
+        return json.dumps({"templates": [template], "devices": devices})
+
+    def _rehearse(self, run: str):
+        with self._auth_post(
+            "/api/inventory/import/rehearsal",
+            name=REHEARSAL_ROW,
+            files={"file": ("rehearsal.json", self._document(run), "application/json")},
+            catch_response=True,
+        ) as resp:
+            made = resp.status_code == 200 and [
+                resp.json()[part]["created"] for part in ("templates", "devices")
+            ]
+            if made == [1, REHEARSED_DEVICES]:
+                resp.success()
+            else:
+                resp.failure(f"HTTP {resp.status_code}, expected every row to create: {made}")
+
+    @task
+    @finish_when_stopped
+    def rehearse_an_import(self):
+        if self._driver is None:
+            gevent.sleep(1)
+            return
+        run = f"load-{uuid.uuid4().hex[:8]}"
+        rehearsal = gevent.spawn(self._rehearse, run)
+        while not rehearsal.ready():
+            self._auth_get("/api/inventory/devices", name=BESIDE_REHEARSAL_ROW)
+            gevent.sleep(0.1)
+        with self._auth_get(
+            "/api/inventory/devices",
+            params={"search": run},
+            name=REHEARSAL_SETUP_ROW,
+            catch_response=True,
+        ) as resp:
+            if resp.status_code == 200 and resp.json()["total"] == 0:
+                resp.success()
+            else:
+                resp.failure(f"HTTP {resp.status_code}, expected no stored device")
+
+
+def import_rehearsals_problem(stats) -> str | None:
+    """Why an import rehearsal run failed beyond its request failures, or None."""
+    for (method, row), limit in IMPORT_REHEARSAL_LIMITS_MS.items():
+        entry = stats.get(row, method)
+        if not entry.num_requests:
+            return f"{row}: no request, none judged"
+        p95 = entry.get_response_time_percentile(0.95)
+        if p95 > limit:
+            return f"{row}: p95 {p95:.0f} ms over {entry.num_requests} requests, limit {limit} ms"
+    return None
+
+
+@events.quitting.add_listener
+def _import_rehearsals_quitting(environment, **kwargs):
+    if not IMPORT_REHEARSALS_LOAD:
+        return
+    problem = import_rehearsals_problem(environment.stats)
+    if problem is not None:
+        logger.error("Import rehearsal load failed: %s", problem)
         environment.process_exit_code = 1
 
 
