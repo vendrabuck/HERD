@@ -1,7 +1,7 @@
 """Locust load test definitions for HERD.
 
-Twelve user classes, selected by default (SlowDriverCaller and DevicePlanner run alone, each
-under a make target of its own):
+Twelve user classes, selected by default (SlowDriverCaller, DevicePlanner, and
+AssistantCrowd run alone, each under a make target of its own):
 - ReservationUser: creates, lists, queries calendar, releases reservations
 - ReservationEditor: exactly one user that books three devices, edits the booking's
   device set and end time several times, and releases it (issue #2230)
@@ -1993,6 +1993,164 @@ def _device_plans_quitting(environment, **kwargs):
     problem = device_plans_problem(environment.stats)
     if problem is not None:
         logger.error("Device plan load failed: %s", problem)
+        environment.process_exit_code = 1
+
+
+# --- assistant turns (issue #2557) ---------------------------------------------------
+#
+# A run of its own, `make test-load-assistant-turns`, for the reason of the section above.
+# Its rows have no budget; `_assistant_turns_quitting` judges the quota reads against a
+# fixed limit. It needs a stack on the AI mock, whose `herd-ai-mock:slow` directive holds
+# an answer back.
+
+ASSISTANT_TURNS_SELECTOR_ENV = "HERD_LOAD_ASSISTANT_TURNS"
+ASSISTANT_TURNS_LOAD = os.getenv(ASSISTANT_TURNS_SELECTOR_ENV) == "1"
+# More at once than ai-orchestrator's pool holds (DB_POOL_SIZE 5 + DB_MAX_OVERFLOW 10), of
+# as many persons as it takes at the most turns one person may have running.
+TURNS_PER_PERSON = 3
+SLOW_TURN_PERSONS = 10
+SLOW_TURNS_AT_ONCE = TURNS_PER_PERSON * SLOW_TURN_PERSONS
+SLOW_TURN_SECONDS = 5
+SLOW_TURN_PASSWORD = "load-turns-password"
+TURN_SETUP_ROW = "/api [assistant turn setup]"
+SLOW_TURN_ROW = "/api/ai/reservations/[id]/assistant [slow answer]"
+BESIDE_TURNS_ROW = "/api/ai/quota [beside slow turns]"
+# Of the slowest read, not the p95: the reads come one after the other, so one that waits
+# for a connection keeps the next from being sent, and few of them are slow.
+BESIDE_TURNS_MAX_MS = 2500
+
+
+class AssistantCrowd(HerdUser):
+    """SLOW_TURN_PERSONS persons, each with a reservation, ask TURNS_PER_PERSON questions
+    each at once, the answers of which take SLOW_TURN_SECONDS, and the caller's quota is
+    read until all are answered. The first round starts the conversations, and each round
+    after it continues them.
+
+    Abstract unless HERD_LOAD_ASSISTANT_TURNS=1 (see the section comment above). on_start
+    registers the persons as administrators, who see every device, or finds them from the
+    run before, and books one device for them, one hour after the other; on_stop cancels
+    the bookings.
+    """
+
+    abstract = not ASSISTANT_TURNS_LOAD
+    fixed_count = 1
+    wait_time = constant(0)
+
+    def on_start(self):
+        # (headers, reservation id) of each person, and the conversation of each question.
+        self._persons = []
+        self._conversations = {}
+        self._login(ADMIN_EMAIL, ADMIN_PASSWORD)
+        listed = self._auth_get("/api/inventory/devices", name=TURN_SETUP_ROW)
+        devices = listed.json()["items"] if listed.status_code == 200 else []
+        if not devices:
+            logger.error("Assistant turns: no device to book; seed the stack first")
+            return
+        first_hour = datetime.now(timezone.utc) + timedelta(days=10, hours=uuid.uuid4().int % 240)
+        for number in range(SLOW_TURN_PERSONS):
+            headers = self._person(number)
+            start = first_hour + timedelta(hours=number)
+            booked = self.client.post(
+                "/api/reservations/",
+                headers=headers,
+                verify=False,
+                name=TURN_SETUP_ROW,
+                json={
+                    "device_ids": [devices[0]["id"]],
+                    "purpose": "assistant turn load",
+                    "start_time": start.isoformat(),
+                    "end_time": (start + timedelta(hours=1)).isoformat(),
+                },
+            )
+            if booked.status_code == 201:
+                self._persons.append((headers, booked.json()["id"]))
+
+    def _person(self, number: int) -> dict:
+        """The headers of one person's sign-in."""
+        name = f"load-turns-{number}"
+        mine = self.headers
+        with self._auth_post(
+            "/api/auth/register",
+            name=TURN_SETUP_ROW,
+            json={
+                "email": f"{name}@example.com",
+                "username": name,
+                "password": SLOW_TURN_PASSWORD,
+            },
+            catch_response=True,
+        ) as made:
+            made.success() if made.status_code in (201, 409) else made.failure(made.text[:200])
+        if made.status_code == 201:
+            self._auth_put(
+                f"/api/auth/users/{made.json()['id']}/role",
+                name=TURN_SETUP_ROW,
+                json={"role": "admin"},
+            )
+        self._login(f"{name}@example.com", SLOW_TURN_PASSWORD)
+        headers, self.headers = self.headers, mine
+        return headers
+
+    def on_stop(self):
+        for headers, reservation in self._persons:
+            self.client.delete(
+                f"/api/reservations/{reservation}",
+                headers=headers,
+                verify=False,
+                name=TURN_SETUP_ROW,
+            )
+
+    def _slow_turn(self, number: int):
+        headers, reservation = self._persons[number // TURNS_PER_PERSON]
+        with self.client.post(
+            f"/api/ai/reservations/{reservation}/assistant",
+            headers=headers,
+            verify=False,
+            name=SLOW_TURN_ROW,
+            json={
+                "question": f"herd-ai-mock:slow {SLOW_TURN_SECONDS}",
+                "conversation_id": self._conversations.get(number),
+            },
+            catch_response=True,
+        ) as resp:
+            if resp.status_code != 200:
+                resp.failure(f"HTTP {resp.status_code}, expected 200: {resp.text[:200]}")
+                return
+            resp.success()
+            self._conversations[number] = resp.json()["conversation_id"]
+
+    @task
+    @finish_when_stopped
+    def read_the_quota_beside_slow_turns(self):
+        if len(self._persons) < SLOW_TURN_PERSONS:
+            gevent.sleep(1)
+            return
+        turns = [gevent.spawn(self._slow_turn, n) for n in range(SLOW_TURNS_AT_ONCE)]
+        while not all(turn.ready() for turn in turns):
+            self._auth_get("/api/ai/quota", name=BESIDE_TURNS_ROW)
+            gevent.sleep(0.1)
+
+
+def assistant_turns_problem(stats) -> str | None:
+    """Why an assistant turn run failed beyond its request failures, or None."""
+    turns, reads = stats.get(SLOW_TURN_ROW, "POST"), stats.get(BESIDE_TURNS_ROW, "GET")
+    if turns.num_requests < SLOW_TURNS_AT_ONCE or not reads.num_requests:
+        return f"{turns.num_requests} slow turns and {reads.num_requests} reads: none judged"
+    slowest = reads.max_response_time
+    if slowest > BESIDE_TURNS_MAX_MS:
+        return (
+            f"{BESIDE_TURNS_ROW}: slowest {slowest:.0f} ms of {reads.num_requests} requests, "
+            f"limit {BESIDE_TURNS_MAX_MS} ms"
+        )
+    return None
+
+
+@events.quitting.add_listener
+def _assistant_turns_quitting(environment, **kwargs):
+    if not ASSISTANT_TURNS_LOAD:
+        return
+    problem = assistant_turns_problem(environment.stats)
+    if problem is not None:
+        logger.error("Assistant turn load failed: %s", problem)
         environment.process_exit_code = 1
 
 

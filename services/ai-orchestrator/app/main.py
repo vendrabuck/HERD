@@ -37,7 +37,7 @@ from app.config import (
     warn_if_anthropic_api_key_unused,
     warn_if_deadlines_below_their_request_bounds,
 )
-from app.database import Base, engine
+from app.database import AsyncSessionLocal, Base, engine
 from app.routes.commit import router as commit_router
 from app.routes.device_plan_tables import router as device_plan_tables_router
 from app.routes.device_plans import router as device_plans_router
@@ -49,7 +49,7 @@ from app.routes.reservation_assistant import drain_turns
 from app.routes.reservation_assistant import router as reservation_assistant_router
 from app.routes.template_identity import router as template_identity_router
 from app.routes.usage import router as usage_router
-from app.services import capped_child
+from app.services import capped_child, conversation_turn
 from app.services.ai_client import ai_is_configured, get_provider_construction_status
 from app.services.docs_sources import log_source_summary
 from app.tasks.conversation_sweeper import conversation_sweeper_loop
@@ -81,6 +81,10 @@ async def lifespan(app: FastAPI):
         service="ai-orchestrator",
         migrate=settings.db_migrate_on_start,
     )
+
+    # A process that was killed left its running turns' conversations held (AI-CONV-14).
+    async with AsyncSessionLocal() as db:
+        await conversation_turn.end_holds_of_before(db)
 
     # Builds the documentation-source registry once at startup so an
     # unreadable corpus directory is reported here, not on a user's first

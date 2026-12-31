@@ -68,7 +68,9 @@ The scripts, chosen from the request:
   run somebody retried, each written as the result gives it: its name, else its
   description, else `id <id>`, else `nothing`. `seed <key>` (issue #2178) calls no tool
   and answers with the value of the line `<key>: <value>` of the current question's
-  `<reservation>` block, the first turn's seed, or says it has none. A script answers in
+  `<reservation>` block, the first turn's seed, or says it has none. `slow <seconds>`
+  (issue #2557) calls no tool and answers after that wait, at most MAX_SLOW_SECONDS. A
+  script answers in
   text, never calls a tool, as soon as a step it needs failed or a tool it needs is
   not offered, and after MAX_TOOL_CALLS_PER_TURN calls in the current turn. An
   unknown script name is unscripted.
@@ -758,6 +760,12 @@ def seed_script(conversation: Conversation, arguments: str) -> Reply:
     return _answer(f"the seed gives no {arguments}")
 
 
+def slow_script(conversation: Conversation, arguments: str) -> Reply:
+    reply = _answer("this answer took its time")
+    reply.delay_seconds = _slow_seconds(conversation.question)
+    return reply
+
+
 ASSISTANT_SCRIPTS = {
     "read": read_script,
     "write": write_script,
@@ -767,6 +775,7 @@ ASSISTANT_SCRIPTS = {
     "path": path_script,
     "runs": runs_script,
     "seed": seed_script,
+    "slow": slow_script,
 }
 
 

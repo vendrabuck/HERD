@@ -204,15 +204,17 @@ async def import_templates_endpoint(
     file: UploadFile = File(...),
     format: str = Query("json", pattern="^(csv|json)$"),
     dry_run: bool = Query(False),
+    create_only: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     payload: dict = Depends(require_admin),
 ):
     """Import templates from CSV or JSON. Admin or superadmin only.
 
     Templates should be imported before devices so device imports can resolve
-    their template_name references. Per-row error handling and dry_run match the
-    device import endpoint.
+    their template_name references. Per-row error handling, dry_run, and
+    create_only match the device import endpoint: with create_only=true a row whose
+    name a stored template has is rejected and changes nothing.
     """
     raw = await _read_capped(file, IMPORT_UPLOAD_BYTES)
     actor_id = uuid.UUID(payload["sub"])
-    return await import_templates(db, raw, format, dry_run, actor_id)
+    return await import_templates(db, raw, format, dry_run, actor_id, create_only)

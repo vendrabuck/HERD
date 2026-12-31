@@ -211,5 +211,7 @@ async def test_failure_to_save_an_incomplete_turn_still_ends_in_one_error_frame(
 
     events = _parse_sse(resp.text)
     assert [e for e, _ in events] == ["error"]
-    assert events[0][1] == {"message": ASSISTANT_CALL_FAILED_DETAIL}
+    # The write is named, since nothing stored tells of it (AI-TURN-13).
+    told = "Actions that landed before the failure:\n- schedule_config_apply"
+    assert events[0][1] == {"message": f"{ASSISTANT_CALL_FAILED_DETAIL}\n\n{told}"}
     assert _SECRET_TEXT not in json.dumps(events)

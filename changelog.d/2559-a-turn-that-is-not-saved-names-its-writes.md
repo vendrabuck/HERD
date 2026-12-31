@@ -1,0 +1,1 @@
+- Fixed: when an assistant answer cannot be saved, the error names each change the assistant made, or may have made, under the headings an incomplete answer uses. It said only `Assistant call failed`, and the change could be asked for a second time. (AI-TURN-13, #2559)

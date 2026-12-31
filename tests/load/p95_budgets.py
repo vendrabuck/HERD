@@ -218,6 +218,10 @@ _DEVICE_PLANS_ONLY = (
     "DevicePlanner runs alone, only under `make test-load-device-plans` (issues #2592 and "
     "#2608), which judges itself; no nightly records it"
 )
+_ASSISTANT_TURNS_ONLY = (
+    "AssistantCrowd runs alone, only under `make test-load-assistant-turns` (issue #2557), "
+    "which judges itself; no nightly records it"
+)
 
 # Rows the locustfile can send that no run in the store recorded, each with the reason.
 # tests/unit/test_load_p95_budgets.py fails on a row the locustfile sends that is
@@ -289,6 +293,12 @@ NOT_IN_THE_DATA = {
     "POST /api/ai/admin/plans/table [500 devices]": _DEVICE_PLANS_ONLY,
     "POST /api/ai/admin/plans/[id]/confirm [500 devices]": _DEVICE_PLANS_ONLY,
     "GET /api/inventory/devices [beside a table of 500]": _DEVICE_PLANS_ONLY,
+    "GET /api [assistant turn setup]": _ASSISTANT_TURNS_ONLY,
+    "POST /api [assistant turn setup]": _ASSISTANT_TURNS_ONLY,
+    "PUT /api [assistant turn setup]": _ASSISTANT_TURNS_ONLY,
+    "DELETE /api [assistant turn setup]": _ASSISTANT_TURNS_ONLY,
+    "POST /api/ai/reservations/[id]/assistant [slow answer]": _ASSISTANT_TURNS_ONLY,
+    "GET /api/ai/quota [beside slow turns]": _ASSISTANT_TURNS_ONLY,
 }
 
 # Rows that stored runs recorded and whose request was removed on purpose, each with why

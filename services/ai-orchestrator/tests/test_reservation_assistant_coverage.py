@@ -22,6 +22,7 @@ from types import SimpleNamespace
 import pytest
 from app import config as config_module
 from app.database import AsyncSessionLocal, Base, engine
+from app.models.conversation import AssistantConversation
 from app.routes import reservation_assistant as ra
 from app.routes.bearer import bearer_token
 from app.routes.reservation_assistant import (
@@ -33,7 +34,7 @@ from app.routes.reservation_assistant import (
     reservation_assistant_stream,
 )
 from app.schemas.assistant import AssistantRequest
-from app.services import usage_repo
+from app.services import conversation_turn, usage_repo
 from app.services.ai_client import (
     AIError,
     AssistantDone,
@@ -50,6 +51,7 @@ from app.services.reservation_context import (
 )
 from app.services.tools import ToolCallRecord
 from fastapi import HTTPException
+from sqlalchemy import select
 
 RESERVATION_ID = uuid.UUID("11111111-1111-1111-1111-111111111111")
 
@@ -257,34 +259,37 @@ async def test_seed_dep_maps_upstream_unavailable_to_503():
 # --- _prepare_turn: new conversation, then append on existing (lines 110-156) ---
 
 
-async def test_prepare_turn_creates_then_appends():
+async def test_prepare_turn_asks_with_the_history_and_the_question():
     user_id = uuid.uuid4()
     async with AsyncSessionLocal() as db:
-        conv, messages = await _prepare_turn(
+        first = await _prepare_turn(
             reservation_id=RESERVATION_ID,
             body=AssistantRequest(question="first"),
             user_id=user_id,
             db=db,
             seed_gatherer=_seed_gatherer(),
         )
-        # New conversation: a single seed-with-question user message.
-        assert len(messages) == 1
-        await db.commit()
-        conv_id = conv.id
+        # New conversation: a single seed-with-question user message, and nothing stored.
+        assert len(first.messages) == 1
+        assert first.hold is None
+        assert (await db.execute(select(AssistantConversation))).all() == []
+        assert await conversation_turn.store(db, first, []) == 1
 
     async with AsyncSessionLocal() as db:
-        conv2, messages2 = await _prepare_turn(
+        second = await _prepare_turn(
             reservation_id=RESERVATION_ID,
-            body=AssistantRequest(question="second", conversation_id=conv_id),
+            body=AssistantRequest(question="second", conversation_id=first.conversation_id),
             user_id=user_id,
             db=db,
             seed_gatherer=_seed_gatherer(raises=AssertionError("seed must not refetch")),
         )
-        # Existing conversation: append path. Only the seed message exists in the
-        # DB (turn 1's assistant reply was never persisted), so messages is
-        # seed + appended question = 2.
-        assert conv2.id == conv_id
-        assert len(messages2) == 2
+        # Existing conversation: what is stored, the first message here, and the question.
+        assert second.conversation_id == first.conversation_id
+        assert second.messages[0] == first.messages[0]
+        assert [block.text for block in second.messages[1].content] == ["second"]
+        assert len(second.messages) == 2
+        (conversation,) = (await db.execute(select(AssistantConversation))).scalars()
+        assert conversation.turn_id == second.hold is not None
 
 
 async def test_prepare_turn_unknown_conversation_raises_404():

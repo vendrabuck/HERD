@@ -7,8 +7,8 @@ null for each of them, and the fingerprint leaves a null one out.
 On existing data: the update rewrites each stored plan once. The locks, at most ACCESS
 EXCLUSIVE on `device_plans`, are held to the end of this service's upgrade transaction.
 
-Revision ID: 0008
-Revises: 0007
+Revision ID: 0009
+Revises: 0008
 Create Date: 2026-12-31 00:00:00.000000
 """
 
@@ -17,8 +17,8 @@ import os
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0008"
-down_revision = "0007"
+revision = "0009"
+down_revision = "0008"
 branch_labels = None
 depends_on = None
 

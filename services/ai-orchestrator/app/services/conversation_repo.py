@@ -1,11 +1,10 @@
 """Persistence layer for multi-turn assistant conversations.
 
-A conversation is scoped to (user_id, reservation_id). On the first turn the
-route creates a conversation with the rendered reservation seed persisted as
-the position-0 user message; on subsequent turns the route loads the prior
-messages, appends the new user turn and the assistant's response (including
-all tool_result blocks dispatched during the loop), and applies eviction
-before returning.
+A conversation is scoped to (user_id, reservation_id). Its first turn stores it with
+the rendered reservation seed as the position-0 user message; a later turn loads the
+prior messages before the model is asked and, at its end, appends the question and the
+assistant's response (including all tool_result blocks dispatched during the loop) and
+applies eviction. `conversation_turn` holds the order of a turn's steps.
 
 Eviction policy (Branch 3 decision, locked in the plan):
 - hard cap at settings.assistant_max_turns total messages
@@ -35,7 +34,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from herd_common.db_refusal import sqlstate_of
-from sqlalchemy import delete, select
+from herd_common.read_transaction import end_read_transaction
+from sqlalchemy import delete, false, func, not_, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -134,19 +134,17 @@ async def create(
     reservation_id: uuid.UUID,
     seed_block: str,
     commit: bool = True,
+    conversation_id: uuid.UUID | None = None,
 ) -> AssistantConversation:
     """Create a new conversation and persist the seed as the position-0 user
-    message. Returns the conversation with .id populated.
+    message. Returns the conversation with .id populated, `conversation_id` when given.
 
-    When commit is True (the default, used by the repo's own callers) the row
-    is committed before returning. The route passes commit=False so the new
-    conversation, the opening user message, and the assistant reply all land in
-    a single transaction: if the AI loop fails mid-turn the whole turn rolls
-    back when the session closes, leaving no orphan conversation and, on a
-    reused conversation, no orphan trailing user message that would later wedge
-    the provider's user/assistant role alternation.
+    When commit is True (the default) the row is committed before returning. A turn's
+    end passes commit=False so the new conversation, the opening user message, and the
+    assistant reply all land in one transaction.
     """
     conv = AssistantConversation(
+        id=conversation_id or uuid.uuid4(),
         user_id=user_id,
         reservation_id=reservation_id,
         seed_block=seed_block,
@@ -168,12 +166,12 @@ async def create(
     return conv
 
 
-# PostgreSQL's lock_not_available: what NOWAIT answers on a row another turn holds.
+# PostgreSQL's lock_not_available: what NOWAIT answers on a row another session locks.
 LOCK_NOT_AVAILABLE = "55P03"
 
 
 class ConversationBusyError(Exception):
-    """Another turn of the conversation is still running."""
+    """Another turn holds the conversation, or its row is locked."""
 
 
 async def get_or_404(
@@ -183,18 +181,19 @@ async def get_or_404(
     reservation_id: uuid.UUID,
     conversation_id: uuid.UUID,
 ) -> AssistantConversation | None:
-    """Load a conversation by id for a turn on it, held until the turn's transaction ends.
+    """Load a conversation by id for a turn on it, its row locked until the transaction
+    ends.
 
     Returns None when the row does not exist OR is owned by a different user OR is scoped
     to a different reservation. The route turns None into 404 rather than 403 to avoid
     leaking conversation existence.
 
-    The row lock keeps the turns of one conversation apart (AI-CONV-14): a turn builds on
-    the messages it reads here and stores its own after them, so one that read while
-    another ran would store over it. A question that finds the row locked is refused at
-    once with ConversationBusyError. Waiting would hold a pooled connection for as long as
-    the other turn takes, and a person who asks and leaves again and again would queue
-    every one of those questions before the next.
+    Raises ConversationBusyError while another turn holds the conversation (AI-CONV-14):
+    a turn builds on the messages it reads here and stores its own after them, so one
+    that read while another ran would store over it. So does a row that is locked: by
+    another question that is taking the hold, by a turn that is being stored, or by the
+    sweeper. Each is over in a few statements, but a question that waited would do so on
+    a pooled connection.
     """
     try:
         result = await db.execute(_turn_lock(user_id, reservation_id, conversation_id))
@@ -202,14 +201,26 @@ async def get_or_404(
         if sqlstate_of(exc) != LOCK_NOT_AVAILABLE:
             raise
         raise ConversationBusyError from exc
-    return result.scalar_one_or_none()
+    found = result.one_or_none()
+    if found is None:
+        return None
+    conversation, held = found
+    if held:
+        raise ConversationBusyError
+    return conversation
+
+
+def _held():
+    """Whether a turn holds the conversation, by the database's clock, the one every
+    process of the service shares. A hold that has ended holds nothing."""
+    return func.coalesce(AssistantConversation.turn_held_until > func.now(), false())
 
 
 def _turn_lock(user_id: uuid.UUID, reservation_id: uuid.UUID, conversation_id: uuid.UUID):
     """The owner is part of the statement, so a caller who does not own the conversation
     is never told that it is busy."""
     return (
-        select(AssistantConversation)
+        select(AssistantConversation, _held())
         .where(
             AssistantConversation.id == conversation_id,
             AssistantConversation.user_id == user_id,
@@ -305,8 +316,6 @@ async def set_seed_with_question(
     immediately after create() on first-turn requests so the model sees
     grounding context and the question together. Does not commit.
     """
-    from sqlalchemy import select
-
     result = await db.execute(
         select(AssistantMessage)
         .where(AssistantMessage.conversation_id == conversation.id)
@@ -314,9 +323,14 @@ async def set_seed_with_question(
         .limit(1)
     )
     seed_msg = result.scalar_one()
-    combined = f"{conversation.seed_block}\n\n<question>\n{question}\n</question>"
-    seed_msg.content_blocks = _blocks_to_json([TextBlock(text=combined)])
+    opening = opening_text(conversation.seed_block, question)
+    seed_msg.content_blocks = _blocks_to_json([TextBlock(text=opening)])
     conversation.turn_count = 1
+
+
+def opening_text(seed_block: str, question: str) -> str:
+    """A conversation's first user message: the seed and the wrapped first question."""
+    return f"{seed_block}\n\n<question>\n{question}\n</question>"
 
 
 async def append_user_text(
@@ -326,8 +340,7 @@ async def append_user_text(
     text: str,
 ) -> None:
     """Append a user-text turn to the conversation. Does not commit; the
-    caller commits after the AI loop also persists the assistant turn so the
-    full turn is one transactional unit.
+    caller appends the assistant turn too and commits both as one.
     """
     position = await _next_position(db, conversation.id)
     msg = AssistantMessage(
@@ -466,9 +479,9 @@ async def expire_idle(
     reservation is asked once per call, at most LOOKUP_CONCURRENCY at a time,
     after the read transaction has ended. The rows are locked for the delete
     under the idle cutoff again, so a conversation used during the lookups is
-    not deleted. One whose turn is running is passed over: waiting for it would
-    hold the others locked, and a question in any of them would be told that an
-    earlier one is still being answered (AI-CONV-14).
+    not deleted. One a turn holds is passed over, and so is one whose row is locked:
+    waiting for it would hold the others locked, and a question in any of them would
+    be told that an earlier one is still being answered (AI-CONV-14).
     """
     ttl_hours = ttl_hours if ttl_hours is not None else settings.assistant_conversation_ttl_hours
     cutoff = datetime.now(UTC) - timedelta(hours=ttl_hours)
@@ -484,8 +497,7 @@ async def expire_idle(
         return 0
     retained = 0
     if keep_reservation is not None:
-        # End the read transaction before the HTTP lookups.
-        await db.commit()
+        await end_read_transaction(db)
         reservation_ids = sorted({rid for _cid, rid in candidates}, key=str)
         semaphore = asyncio.Semaphore(transcript_retention.LOOKUP_CONCURRENCY)
 
@@ -506,6 +518,7 @@ async def expire_idle(
             .where(
                 AssistantConversation.id.in_(ids),
                 AssistantConversation.last_used_at < cutoff,
+                not_(_held()),
             )
             .with_for_update(skip_locked=True)
         )
@@ -526,8 +539,6 @@ async def expire_idle(
 
 
 async def _next_position(db: AsyncSession, conversation_id: uuid.UUID) -> int:
-    from sqlalchemy import func
-
     result = await db.execute(
         select(func.coalesce(func.max(AssistantMessage.position), -1)).where(
             AssistantMessage.conversation_id == conversation_id
