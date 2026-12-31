@@ -16,6 +16,7 @@ import uuid
 import pytest
 from app.database import Base
 from app.services import vlan_service
+from app.services.vlan_service import VLAN_MIN
 from app.services.wiring.upstream import TransientUpstreamError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -35,6 +36,7 @@ from tests._joined_number_stage import (
     a_release_after_the_port_has_left,
     a_release_beside_a_joined_port,
     a_save_takes_a_number_that_is_not_counted,
+    before_the_lock,
     line_id,
 )
 
@@ -110,6 +112,39 @@ async def test_the_switch_of_many_joined_ports_is_answered_and_asked_for_once(st
     assert await stage.assigned(reservation_preferring(N), switch=stage.s2) == N
     # The component's own switch, the one the allocation lists, and the ports' own.
     assert sorted(stage.asked) == sorted([stage.s2, stage.s3, stage.s1])
+
+
+async def test_a_number_that_is_counted_already_asks_for_no_switch(stage):
+    """The allocation reaches S1 itself, so its number is counted before its joined port's switch
+    would be asked for."""
+    await stage.put(TABLE[2], how="by_a_switch_it_lists", res=str(uuid.uuid4()))
+    stage.asked.clear()
+    assert await stage.assigned(reservation_preferring(N)) != N
+    assert stage.s3 not in stage.asked and stage.s2 in stage.asked
+
+
+async def test_every_joined_port_s_number_is_counted(stage):
+    """Three allocations, each with a port joined on S1: the oldest reaches S1 and the other two
+    do not. All three numbers are counted, whichever is asked first."""
+    stage.cut()
+    lines = [("ACTIVE", reaches, "joined", S1) for reaches in (True, False, False)]
+    for number, line in enumerate(lines, start=VLAN_MIN):
+        await stage.put(line, how="by_its_stored_fabric", vlan=number, res=str(uuid.uuid4()))
+    for number in range(VLAN_MIN, VLAN_MIN + 3):
+        assert await stage.assigned(reservation_preferring(number)) == VLAN_MIN + 3
+
+
+async def test_a_released_allocation_s_lists_are_read_again_under_the_lock(stage):
+    """The row is on a switch out of reach, and its RELEASED allocation reached the component by
+    a switch that a release trims from its lists between the picker's two reads: the read under
+    the lock sees the lists as they are, so the number is not counted."""
+    line = ("RELEASED", True, "joined", S3)
+    row_id = await stage.put(line, how="by_a_switch_it_lists", res=str(uuid.uuid4()))
+    _status, _intended, allocation = await stage.row(row_id)
+    asking = reservation_preferring(N)
+    assert await stage.assigned(asking) != N
+    with before_the_lock(lambda: stage.alter(allocation, switch_device_ids=[])):
+        assert await stage.assigned(asking) == N
 
 
 async def test_a_joined_port_s_switch_with_no_answer_assigns_nothing(stage):

@@ -15,15 +15,18 @@ is there N1 reaches S1; `cut()` removes it, and P1 stays joined on N1.
 """
 
 import uuid
+from unittest.mock import patch
 
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
+from app.services import vlan_service
 from app.services.vlan_service import (
     VLAN_MIN,
     FabricResolver,
     find_or_assign_allocation,
     find_superseding_allocation,
 )
+from herd_common import advisory_lock
 from sqlalchemy import delete, select, update
 
 from tests._held_allocation_stage import P1, P2, P3, reservation_preferring
@@ -208,6 +211,22 @@ class JoinedStage(ReachStage):
         """The reservation of the stage ends, and its wiring is torn down."""
         await self.end()
         await self.teardown_beside()
+
+
+# --- another writer between the picker's reads ---
+
+
+def before_the_lock(step):
+    """`step()` runs once, after the picker's first read and before it takes the allocation
+    lock."""
+    real, left = advisory_lock.xact_lock, [step]
+
+    async def _lock(db, key):
+        if left:
+            await left.pop()()
+        return await real(db, key)
+
+    return patch.object(vlan_service.advisory_lock, "xact_lock", new=_lock)
 
 
 # --- the table, one line of it ---

@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from unittest.mock import patch
 
 import pytest
 from app.database import Base
@@ -40,7 +39,6 @@ from app.models.vlan_assignment import VlanAssignment
 from app.services import vlan_service
 from app.services.l2_membership_service import record_l2_failed, record_l2_membership_active
 from app.services.vlan_service import FabricResolver, find_or_assign_allocation
-from herd_common import advisory_lock
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from sqlalchemy import delete, event, insert, select
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -57,6 +55,7 @@ from tests._joined_number_stage import (
     a_release_after_the_port_has_left,
     a_release_beside_a_joined_port,
     a_save_takes_a_number_that_is_not_counted,
+    before_the_lock,
 )
 from tests._two_connections import engine_on, rows_of_reservation, seed_foreign
 
@@ -159,19 +158,6 @@ async def _pending(stage) -> uuid.UUID:
     return row_id
 
 
-def _before_the_lock(step):
-    """`step()` runs once, after the picker's first read and before it takes the allocation
-    lock."""
-    real, left = advisory_lock.xact_lock, [step]
-
-    async def _lock(db, key):
-        if left:
-            await left.pop()()
-        return await real(db, key)
-
-    return patch.object(vlan_service.advisory_lock, "xact_lock", new=_lock)
-
-
 @pytest.mark.parametrize("when", ["before_the_first_read", "before_the_read_under_the_lock"])
 async def test_a_join_recorded_before_the_read_is_counted(stage, makers, when):
     await _pending(stage)
@@ -179,7 +165,7 @@ async def test_a_join_recorded_before_the_read_is_counted(stage, makers, when):
         await _record_join(stage, makers[1])
         number = await stage.assigned(reservation_preferring(N))
     else:
-        with _before_the_lock(lambda: _record_join(stage, makers[1])):
+        with before_the_lock(lambda: _record_join(stage, makers[1])):
             number = await stage.assigned(reservation_preferring(N))
     assert number != N
 
@@ -207,7 +193,7 @@ async def test_a_row_that_changes_between_the_reads_stays_counted(stage, makers,
         await _fails()
         assert (await stage.row(row_id))[:2] == ("FAILED", "RELEASED")
     step = _fails if change == "the_removal_fails" else lambda: _record_join(stage, makers[1])
-    with _before_the_lock(step):
+    with before_the_lock(step):
         assert await stage.assigned(reservation_preferring(N)) != N
     now = ("FAILED", "RELEASED") if change == "the_removal_fails" else ("ACTIVE", "ACTIVE")
     assert (await stage.row(row_id))[:2] == now
