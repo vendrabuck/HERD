@@ -11,6 +11,7 @@ import { CreateWithAIPage } from "@/pages/admin/CreateWithAIPage";
 import { MemoryDataRouter } from "../dataRouter";
 import {
   button,
+  coded,
   done,
   draftWith,
   fakeService,
@@ -179,6 +180,22 @@ describe("Create with AI: what may be the plan of a lost request (AI-PLAN-25)", 
     await user.click(screen.getByRole("link", { name: "2 devices from Leaf switch" }));
     expect(await screen.findByText(/^Refinement of/)).toHaveTextContent(/may be the one it made/);
     expect(screen.getByText(/^Refinement of/)).not.toHaveTextContent(/keeps reading/);
+  });
+
+  it("a request that was refused made no plan, so one after it is the lost one's", async () => {
+    const service = fakeService(plan());
+    const { user } = renderCreateWithAI(PLAN_A);
+    service.answers.refine = coded(409, "x", "The service says no.");
+    await user.type(await screen.findByLabelText("What should change"), "one spine");
+    await user.click(button("Refine plan"));
+    await screen.findByText("The service says no.");
+    service.answers.refine = () => HttpResponse.error();
+    await user.click(button("Refine plan"));
+    await screen.findByText(/may still be made/);
+    service.stored.set(PLAN_C, plan({ id: PLAN_C, from_plan_id: PLAN_A, rows: [row(1)] }));
+    await user.click(screen.getByRole("link", { name: "Back to all plans" }));
+    await pass(5_000);
+    expect(screen.getByText(/^Refinement of/)).toHaveTextContent(MEANWHILE);
   });
 });
 

@@ -164,8 +164,10 @@ describe("which plan the page says a lost request made (AI-PLAN-25)", { timeout:
     const service = fakeService();
     const { ask, lose } = followed();
     lose(await ask("draft", null));
+    await pass(1_000);
     store(service, "x", null, 1);
     lose(await ask("draft", null));
+    // The next read by itself is seconds away: this is known from the one before the request.
     expect(said()).toEqual(["made x", "waiting"]);
     store(service, "y", null, 2);
     await pass(5_000);
