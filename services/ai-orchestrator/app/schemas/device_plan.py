@@ -98,10 +98,13 @@ class TableColumnsResponse(BaseModel):
     rows: int
     empty_lines: int
     lines_above: int = Field(description="Lines above the header that are not read.")
-    short_lines: list[int] = Field(description="Lines with fewer cells than there are columns.")
+    short_lines: list[int] = Field(
+        description="Lines with fewer cells than the header or than most lines have."
+    )
     long_lines: list[int] = Field(description="Lines with more, whose rows HERD will refuse.")
     extra_lines: list[int] = Field(
-        description="Lines with more, the cells past the header's count empty: kept, and marked."
+        description="Lines with more cells than the header or than most lines have, those past "
+        "the header's count empty: kept, and marked."
     )
     columns: list[TableColumnResponse]
 
@@ -146,8 +149,8 @@ class RowSource(BaseModel):
     short_line: bool
     long_line: bool
     extra_cells: bool = Field(
-        description="The line has more cells than the header, the ones past it empty: a value "
-        "may stand in the wrong column."
+        description="The line has more cells than the header or than most lines have, the ones "
+        "past the header's count empty: a value may stand in the wrong column."
     )
 
 

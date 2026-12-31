@@ -46,8 +46,10 @@ class TableRow:
     cells: list[str]
     # How many cells the line has; for a long one, up to its last that is not empty.
     count: int
-    # The line is judged by its whole count of cells against the table's `cells_in_a_line`,
-    # empty cells at the end counted: they would hide one too many or one too few.
+    # The line is judged by its whole count of cells, empty cells at the end counted: they
+    # would hide one too many or one too few. It is held against the table's `cells_in_a_line`
+    # and against the count most lines have (`_usual`): where the two differ, a line with the
+    # header's count is the odd one, and its cells are the ones that moved.
     is_short: bool
     is_long: bool
     # More cells, and the ones past the count empty: a separator that is part of a value may
@@ -56,7 +58,8 @@ class TableRow:
 
     @property
     def is_whole(self) -> bool:
-        """The line has the header's count of cells, so each most likely has its place."""
+        """The line has the count of cells the header and most lines have, so each most likely
+        has its place."""
         return not (self.is_short or self.is_long or self.has_extra)
 
 
@@ -118,6 +121,7 @@ def read_table(raw: bytes, separator: SeparatorName | None, header_line: int | N
             "plan was made. Split the table.",
         )
     count = _count(header, body)
+    usual = _usual(count, body)
     width = _width(count, header, body)
     if width > MAX_TABLE_COLUMNS:
         raise PlanRefused(
@@ -136,7 +140,7 @@ def read_table(raw: bytes, separator: SeparatorName | None, header_line: int | N
         empty_lines=len(lines) - len(filled),
         lines_above=len(filled) - len(body) - (1 if header else 0),
         columns=_columns(header, body, width),
-        rows=[_row(line, count, width) for line in body],
+        rows=[_row(line, count, usual, width) for line in body],
     )
 
 
@@ -226,6 +230,12 @@ def _count(header: CsvRow | None, body: Sequence[CsvRow]) -> int:
     return min(times, key=lambda cells: (-times[cells], cells))
 
 
+def _usual(count: int, body: Sequence[CsvRow]) -> int:
+    """How many cells most lines have; `count` where as many have that."""
+    times = Counter(len(line.cells) for line in body)
+    return max(times, key=lambda cells: (times[cells], cells == count))
+
+
 def _width(count: int, header: CsvRow | None, body: Sequence[CsvRow]) -> int:
     """How many columns the table has: `count`, without those at the end that have no header
     and no cell."""
@@ -252,11 +262,16 @@ def _columns(header: CsvRow | None, body: Sequence[CsvRow], width: int) -> list[
     return columns
 
 
-def _row(line: CsvRow, count: int, width: int) -> TableRow:
+def _row(line: CsvRow, count: int, usual: int, width: int) -> TableRow:
     last, found = _last(line), len(line.cells)
     if last > count:
         return TableRow(line.line, [], last, is_short=False, is_long=True, has_extra=False)
     cells = [cell.strip() for cell in line.cells[:width]] + [""] * (width - found)
     return TableRow(
-        line.line, cells, found, is_short=found < count, is_long=False, has_extra=found > count
+        line.line,
+        cells,
+        found,
+        is_short=found < max(count, usual),
+        is_long=False,
+        has_extra=found > min(count, usual),
     )

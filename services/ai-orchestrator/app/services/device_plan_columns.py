@@ -192,10 +192,10 @@ def shown_columns(
     marked: Collection[int] = (),
     released: Collection[int] = (),
 ) -> list[ShownColumn]:
-    """Every column, with the sample the assistant would get: the first lines that have the
-    header's count of cells. A line with another count can hold a password under a neighbour
-    of its column. `marked` are the columns the person holds back, `released` those with an
-    unclear header that the assistant may get all the same."""
+    """Every column, with the sample the assistant would get: the first lines that have
+    the count of cells the header and most lines have. A line with another count can hold a
+    password under a neighbour of its column. `marked` are the columns the person holds back,
+    `released` those with an unclear header that the assistant may get all the same."""
     unknown = {*marked, *released} - {column.number for column in table.columns}
     if unknown:
         raise mapping_not_usable(f"There is no column {min(unknown)} in this table.")

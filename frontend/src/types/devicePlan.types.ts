@@ -48,7 +48,8 @@ export interface DevicePlanRowSource {
   looks_like_credential: string[];
   short_line: boolean;
   long_line: boolean;
-  // More cells than the header, the ones past it empty: a value may be in the wrong column.
+  // More cells than the header or than most lines, the ones past the header's count empty: a
+  // value may be in the wrong column.
   extra_cells: boolean;
 }
 

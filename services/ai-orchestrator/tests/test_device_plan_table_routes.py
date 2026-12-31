@@ -429,6 +429,33 @@ async def test_empty_cells_at_the_end_hide_no_line_whose_cells_may_have_moved(
     assert [row["source"][mark] for row in plan["rows"]] == [True, False]
 
 
+@pytest.mark.parametrize(
+    ("table", "mark"),
+    [
+        # Every line ends in one separator more than the header, and one has no location.
+        (
+            "name,location,password\nleaf-01,r1,p-1,\nleaf-02,S3cret,\nleaf-03,r3,p-3,\n",
+            "short_line",
+        ),
+        # The header ends in one separator more than the lines, and one location holds one.
+        (
+            "name,location,password,note,\nleaf-01,r1,p-1,\nleaf-02,Rack 1, Row 2,S3cret,\n"
+            "leaf-03,r3,p-3,\n",
+            "extra_cells",
+        ),
+    ],
+)
+async def test_the_one_line_with_the_headers_count_is_marked_where_most_have_another(
+    world, table, mark
+):
+    world.model.answer = {**mapped(1), "explanation": "x"}
+    shown = (await _columns(world, table, separator="comma")).json()
+    assert "S3cret" not in json.dumps(shown)
+    plan = await _plan(world, table, separator="comma")
+    assert "S3cret" not in world.model.sent() and "location" in world.model.sent()
+    assert plan["rows"][1]["source"][mark] is True
+
+
 TITLED = "Inventory export,,,\nname,ip,password,rack\nleaf-01,10.0.0.1,S3cret,r1\n"
 
 

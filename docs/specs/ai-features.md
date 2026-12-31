@@ -3590,8 +3590,8 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_every_word_of_the_lists_holds_its_column_back_in_any_case_and_company`, `test_a_word_is_found_whatever_ends_it_and_begins_the_next`, `test_a_password_field_is_known_by_its_key_and_its_label_however_they_are_written`, `test_the_key_and_the_label_of_a_password_field_hold_a_column_back`, `test_an_honest_header_is_not_held_back`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_no_cell_and_no_header_of_a_held_back_column_goes_anywhere`, `test_no_model_is_asked_when_every_column_is_held_back`)
 - **AI-TABLE-6.** The model gets the template as AI-PLAN-5 says, without the fields given one
   value for every row, and for each column that is not held back its number, its header, and
-  its cells from the first 5 rows that have the header's count of cells: in a longer or a
-  shorter line, empty cells at the end counted, a password can stand under a neighbour of
+  its cells from the first 5 rows that have the count of cells the header and most lines have:
+  in a longer or a shorter line, empty cells at the end counted, a password can stand under a neighbour of
   its column. Each header and cell goes through `redact_command_text` by itself and is cut to
   80 characters. What the mask cuts is lost to the model only. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_columns.py` (`shown_columns`, `shown_text`, `mapping_message`, `build_mapping_tool`) \
@@ -3627,15 +3627,18 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   name and no value, since no cell is sure of its place. It is neither rehearsed nor sent. A
   line with fewer cells is kept, its last cells empty, and marked (`short_line`). One with
   more, those past the header's count empty, is kept and marked too (`extra_cells`): a
-  separator inside a value may have moved the ones after it. The header's count is its own
+  separator inside a value may have moved the ones after it. A line is held against the
+  count most lines have in the same way (the header's, where as many have that): where most
+  lines have another count than the header, a line that has the header's is the odd one, with
+  a cell left out or one too many, and is marked too. The header's count is its own
   whole one, its empty cells at the end counted, also where they are no column (AI-TABLE-4).
   So when the header and every line end in the same number of separators more, no line is
   marked. When only the lines do, every line is, and the model gets the headers without a
   cell: an unquoted `Rack 1, Row 2` in every line above an empty last column gives the same
   counts. Without a header the count most lines have stands for the header's. When every line
   is too long the answer is 422 `no_row_to_check`. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_table.py` (`_row`, `_count`); `services/ai-orchestrator/app/services/device_plan_cells.py` (`table_rows`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`rehearse_and_store`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_a_longer_row_loses_its_cells_and_a_shorter_one_is_marked`, `test_a_line_with_another_count_of_cells_is_marked_and_none_of_it_is_shown`, `test_lines_that_all_end_in_one_separator_more_are_whole_only_where_the_header_does_too`, `test_a_line_too_long_is_told_the_whole_count_of_the_header`, `test_without_a_header_the_count_most_lines_have_is_the_width`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_empty_cells_at_the_end_hide_no_line_whose_cells_may_have_moved`, `test_every_line_longer_than_the_header_leaves_nothing_to_check`, `test_a_row_inventory_refuses_and_one_it_would_not_read_as_a_number`)
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_table.py` (`_row`, `_count`, `_usual`); `services/ai-orchestrator/app/services/device_plan_cells.py` (`table_rows`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`rehearse_and_store`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_a_longer_row_loses_its_cells_and_a_shorter_one_is_marked`, `test_a_line_with_another_count_of_cells_is_marked_and_none_of_it_is_shown`, `test_lines_that_all_end_in_one_separator_more_are_whole_only_where_the_header_does_too`, `test_one_defect_never_passes_for_a_whole_line_where_the_others_end_otherwise`, `test_where_as_many_lines_have_the_headers_count_the_header_decides`, `test_a_line_too_long_is_told_the_whole_count_of_the_header`, `test_without_a_header_the_count_most_lines_have_is_the_width`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_empty_cells_at_the_end_hide_no_line_whose_cells_may_have_moved`, `test_the_one_line_with_the_headers_count_is_marked_where_most_have_another`, `test_every_line_longer_than_the_header_leaves_nothing_to_check`, `test_a_row_inventory_refuses_and_one_it_would_not_read_as_a_number`)
 - **AI-TABLE-11.** The plan keeps under `source_table` the separator, the header line, the
   counts of AI-TABLE-4, who made the mapping, the values given for every row, and each column
   with its number, its header, and its use. A column held back is kept by its number alone.
@@ -4084,7 +4087,9 @@ written.
   (AI-TABLE-13). In a line with fewer cells than the header a cell left out in the middle moves
   the ones after it, a password among them, into the field before; the row is marked (`short_line`) and shown. A line with
   one separator too many inside a value and one cell left out has the header's count: its
-  cells can stand under the wrong columns with no mark, and reach the model.
+  cells can stand under the wrong columns with no mark, and reach the model. So can those of
+  a line with one of the two alone, where the lines do not all end in the same number of
+  separators, or where as many lines have the header's count as have another.
 - Nothing in an import's report says that inventory honored `create_only`: one that ignored
   it is seen only when a name was taken, by an `update` in the report (AI-PLAN-17).
 - A template changed between a confirm's read of it and the import is not seen

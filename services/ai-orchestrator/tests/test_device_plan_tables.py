@@ -110,12 +110,14 @@ def test_every_value_of_a_generated_table_is_its_cell_or_is_kept_beside_it():
         rows = cells.table_rows(table, mapping, FIELDS, {})
         # No row is dropped, none is added, and each knows its line.
         assert [row["source"]["line"] for row in rows] == [line for line, _ in seen]
+        counts = [len(row_cells) for _, row_cells in seen]
+        usual = max(counts, key=lambda count: (counts.count(count), count == width))
         for row, (_, row_cells) in zip(rows, seen, strict=True):
             source = row["source"]
             last = max(n for n, cell in enumerate(row_cells, start=1) if cell.strip())
             assert source["long_line"] == (last > width)
-            assert source["short_line"] == (len(row_cells) < width)
-            assert source["extra_cells"] == (last <= width < len(row_cells))
+            assert source["short_line"] == (last <= width and len(row_cells) < max(width, usual))
+            assert source["extra_cells"] == (last <= width and len(row_cells) > min(width, usual))
             if source["long_line"]:
                 assert (row["name"], row["values"], source["written"]) == ("", {}, {})
                 assert f"Line {source['line']} " in row["refused"]
@@ -339,6 +341,41 @@ def test_lines_that_all_end_in_one_separator_more_are_whole_only_where_the_heade
     assert [column.sample for column in columns.shown_columns(bare, FIELDS)] == [[]] * 3
     moved = _read("name,location,password,note\n" + "leaf,Rack 1, Row 2,S3cret,\n" * 3, "comma")
     assert all(row.has_extra for row in moved.rows)
+
+
+def _with_one_defect(cells):
+    """The line with one cell left out, and with one separator too many inside a value, at
+    every place."""
+    for at in range(len(cells)):
+        yield cells[:at] + cells[at + 1 :]
+        yield cells[:at] + ["M-Rack 1", " M-Row 2"] + cells[at + 1 :]
+
+
+@pytest.mark.parametrize("of_header, of_lines", [(0, 1), (1, 0), (1, 2), (2, 1), (0, 3), (3, 0)])
+@pytest.mark.parametrize("order", list(itertools.permutations(["location", "password", "note"])))
+def test_one_defect_never_passes_for_a_whole_line_where_the_others_end_otherwise(
+    order, of_header, of_lines
+):
+    """The header and the lines end in another number of separators, so the one line with a
+    cell left out, or with one too many, is the one that has the header's count."""
+    header = ["name", *order]
+    honest = [["leaf-02", *(f"{key}-2" for key in order)] + [""] * of_lines] * 2
+    use = ColumnMapping(1, {"note": header.index("note") + 1, "ip": header.index("location") + 1})
+    reached = 0
+    for line in _with_one_defect(["M-leaf", *(f"M-{key}" for key in order)]):
+        lines = [header + [""] * of_header, line + [""] * of_lines, *honest]
+        table = _read("\n".join(map(",".join, lines)), "comma")
+        message, _ = _question(columns.shown_columns(table, FIELDS, released=_open(table)))
+        assert "M-" not in message, lines
+        source = cells.table_rows(table, use, FIELDS, {})[0]["source"]
+        assert source["short_line"] or source["long_line"] or source["extra_cells"], lines
+        reached += len(line) + of_lines == len(header) + of_header
+    assert reached == (4 if abs(of_header - of_lines) == 1 else 0)
+
+
+def test_where_as_many_lines_have_the_headers_count_the_header_decides():
+    table = _read("name,ip,note\na,1,x\nb,2\n", "comma")
+    assert [row.is_whole for row in table.rows] == [True, False]
 
 
 def test_a_line_too_long_is_told_the_whole_count_of_the_header():
