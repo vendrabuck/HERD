@@ -639,7 +639,15 @@ describe("ReservationWiringTab wiring refusal", () => {
     expect(detail()).toBe(
       "The topology could not be wired as drawn. HERD does not keep trying by itself. " +
         "To fix it, correct the topology and save it, then open this reservation's Wiring tab again. " +
-        "Or release this reservation and book again.",
+        "If this notice stays, release this reservation and book again.",
+    );
+  });
+
+  it("says the topology it was booked from was deleted, and to book from another", () => {
+    renderRefused(refusal({ reason: "topology_gone", retrying: false, ports: [] }));
+    expect(detail()).toBe(
+      "The topology this reservation was booked from was deleted. HERD does not keep trying by itself. " +
+        "Release this reservation and book again from another topology.",
     );
   });
 

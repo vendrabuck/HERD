@@ -971,7 +971,7 @@
         "invalid_edges": "array",
         "invalid_routes": "array",
         "name": "string",
-        "revision": "integer",
+        "revision": "anyOf",
         "valid": "boolean",
         "version_id": "anyOf"
       },

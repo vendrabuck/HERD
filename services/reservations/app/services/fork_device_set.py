@@ -37,11 +37,15 @@ class DeviceSetKeptChanging(UpstreamUnavailable):
 
 @dataclass(frozen=True)
 class DeviceSet:
-    """A reservation's device set as one read found it, with its number."""
+    """A reservation's device set as one read found it, with its number, and what else of
+    the row a call for the set depends on."""
 
     number: int
     device_ids: tuple[uuid.UUID, ...]
     status: ReservationStatus
+    # The topology version the reservation's fork is made from, None for the newest
+    # (RES-TOPO-9). Never written after the booking, so it is the same on every try.
+    booked_version_id: uuid.UUID | None
 
     def as_fields(self) -> dict:
         """What a call that is judged by the whole set sends of it."""
@@ -74,7 +78,11 @@ async def _read_under_the_lock(
 ) -> DeviceSet:
     row = (
         await db.execute(
-            select(Reservation.device_set_number, Reservation.status)
+            select(
+                Reservation.device_set_number,
+                Reservation.status,
+                Reservation.booked_topology_version_id,
+            )
             .where(Reservation.id == reservation_id)
             .with_for_update()
         )
@@ -99,7 +107,7 @@ async def _read_under_the_lock(
             )
         )
     ).scalars()
-    found = DeviceSet(number, tuple(device_ids), row.status)
+    found = DeviceSet(number, tuple(device_ids), row.status, row.booked_topology_version_id)
     await db.commit()
     return found
 

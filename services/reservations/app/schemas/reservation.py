@@ -523,7 +523,7 @@ class WiringRefusal(BaseModel):
     devices; every other conflict is only counted in `other_ports`. `retrying` is
     true when the sweep asks cabling again each tick (a port claim)."""
 
-    reason: Literal["port_claimed", "device_not_in_reservation", "other"]
+    reason: Literal["port_claimed", "device_not_in_reservation", "topology_gone", "other"]
     retrying: bool
     ports: list[WiringRefusalPort]
     other_ports: int

@@ -900,7 +900,9 @@ async def test_update_reservation_device_change_revalidates_topology():
                 ReservationUpdate(device_ids=[DEVICE_A, DEVICE_B]),
                 token="t",
             )
-        validate_mock.assert_awaited_once_with(topo, [DEVICE_A, DEVICE_B], check_routes=False)
+        validate_mock.assert_awaited_once_with(
+            topo, [DEVICE_A, DEVICE_B], check_routes=False, version_id=None
+        )
 
 
 # --- cancel/release exclusive-device selection via fetched dict ---

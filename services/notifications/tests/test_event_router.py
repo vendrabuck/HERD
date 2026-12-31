@@ -394,9 +394,14 @@ _OPEN_TAB = "Open its Wiring tab to see what to do."
             False,
             _STILL + "its topology uses a device that is not in the reservation. " + _OPEN_TAB,
         ),
+        (
+            "topology_gone",
+            False,
+            _STILL + "the topology it was booked from was deleted. " + _OPEN_TAB,
+        ),
         ("other", False, _STILL + "its topology could not be wired as drawn. " + _OPEN_TAB),
     ],
-    ids=["port-claimed-retrying", "port-claimed-not-retrying", "device", "other"],
+    ids=["port-claimed-retrying", "port-claimed-not-retrying", "device", "gone", "other"],
 )
 async def test_wiring_refused_event_tells_the_owner_the_fixed_cause(reason, retrying, body):
     user_id = _user()
