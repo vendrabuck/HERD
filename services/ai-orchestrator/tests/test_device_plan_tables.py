@@ -607,6 +607,14 @@ def _asked(marked=(), filled=()):
     return _question(columns.shown_columns(TABLE, FIELDS, marked), filled)
 
 
+def test_a_header_is_masked_too_and_the_mask_comes_before_the_cut():
+    """Cut first, the address would lose the sign that tells the mask where its password ends."""
+    address = "https://ada:S3cret" + "x" * 80 + "@host"
+    table = _read(f"name,{address}\nleaf,{address}\n")
+    column = columns.shown_columns(table, FIELDS)[1]
+    assert column.header == column.sample[0] == "https://ada:[redacted]@host"
+
+
 def _question(shown, filled=()):
     offered = [column for column in shown if column.held_back is None]
     open_fields = [field for field in FIELDS if field.key not in filled]
@@ -672,6 +680,7 @@ def _entry(column=4, field="note", **more):
         _answer(fields=_entry(4) + _entry(4)),
         _answer(name_column="1"),
         _answer(name_column=True),
+        _answer(name_column=0),
         _answer(name_column=2),
         _answer(name_column=5),
         _answer(name_column=9),
@@ -743,6 +752,9 @@ def test_the_person_may_use_a_column_its_header_held_back():
         "fields": ["note"],
         "trimmed": 0,
     }
+    alone = columns.requested_mapping(_choices(3, []), TABLE.columns, {2}, FIELDS, {})
+    named = cells.source_table(TABLE, SHOWN, alone, {}, "person")["columns"][2]
+    assert (named["use"], named["is_name"], named["fields"]) == ("used", True, [])
     # Of a column held back the plan keeps its number alone.
     assert kept["columns"][1] == {"number": 2, "use": "held_back"}
     assert kept["columns"][4] == {"number": 5, "use": "held_back"}
