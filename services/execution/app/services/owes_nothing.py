@@ -118,7 +118,7 @@ async def may_have_been_driven(
     undone. The key has a live row that a driver may have been asked for: any but an undriven
     hop's. Or it has the run of a connect, and no row of the key was released since: a save that
     was cut off before its record left no row (issue #2619)."""
-    model, run = L1ConnectionAssignment, ExecutionRun
+    model = L1ConnectionAssignment
     ports = canonical_port_pair(port_a, port_b)
     key = (
         model.reservation_id == reservation_id,
@@ -127,13 +127,13 @@ async def may_have_been_driven(
         model.port_b == ports[1],
     )
     live = select(model.id).where(*key, model.status != "RELEASED", not_(undriven_hop()))
-    released_since = select(model.id).where(*key, model.released_at >= run.created_at)
-    connect = select(run.id).where(
-        run.reservation_id == reservation_id,
-        run.device_id == switch,
-        run.action == "connect_ports",
-        run.port_a.in_(ports),
-        run.port_b.in_(ports),
+    released_since = select(model.id).where(*key, model.released_at >= ExecutionRun.created_at)
+    connect = select(ExecutionRun.id).where(
+        ExecutionRun.reservation_id == reservation_id,
+        ExecutionRun.device_id == switch,
+        ExecutionRun.action == "connect_ports",
+        ExecutionRun.port_a.in_(ports),
+        ExecutionRun.port_b.in_(ports),
         not_(released_since.exists()),
     )
     return bool(await db.scalar(select(or_(live.exists(), connect.exists()))))
