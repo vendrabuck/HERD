@@ -248,6 +248,79 @@ describe("which plan the page says a lost request made (AI-PLAN-25)", { timeout:
     }
   });
 
+  /** A request that was out when the page was left, then one lost after it was opened again, each with the plan it was asked from. */
+  const EARLIER = [["draft", null], ["refinement", "p"], ["rest", "p"], ["refinement", "q"]] as const;
+  const afterEarlier = EARLIER.flatMap(([kind, source]) => KINDS.map((next) => ({ kind, source, next })));
+  it.each(afterEarlier)("after a $kind of $source that was out when the page was left, a lost $next is certain only when it was asked from another plan", async ({ kind, source, next }) => {
+    const service = fakeService();
+    const first = followed();
+    await first.ask(kind, source);
+    cleanup();
+    const { ask, lose } = followed(first.client);
+    lose(await ask(next, from[next]));
+    store(service, "x", from[next], 1);
+    await pass(5_000);
+    expect(said()).toEqual([source === from[next] ? "may be x" : "made x"]);
+  });
+
+  it("nor is it certain when that request still waited for its own read of the list, or when the page was opened in between", async () => {
+    const service = fakeService();
+    service.answers.list = () => new Promise<Response>(() => undefined);
+    const first = followed();
+    void first.lost().planAsked("draft", null);
+    cleanup();
+    delete service.answers.list;
+    followed(first.client);
+    cleanup();
+    const { ask, lose } = followed(first.client);
+    lose(await ask("draft", null));
+    store(service, "x", null, 1);
+    await pass(5_000);
+    expect(said()).toEqual(["may be x"]);
+  });
+
+  it("one that was answered while the list was read for the next leaves no doubt", async () => {
+    const service = fakeService();
+    const first = followed();
+    const sent = await first.ask("draft", null);
+    cleanup();
+    let answer = (_list: Response) => {};
+    service.answers.list = () => new Promise<Response>((resolve) => (answer = resolve));
+    const { lost, lose, client } = followed(first.client);
+    let next = 0;
+    void lost().planAsked("draft", null).then((id) => (next = id));
+    await pass(1_000);
+    store(service, "x", null, 1);
+    client.setQueryData(devicePlanKey("x"), service.stored.get("x"));
+    first.end(sent, "x");
+    answer(HttpResponse.json({ items: [], total: 0, skip: 0, limit: 20 }));
+    delete service.answers.list;
+    await pass(1_000);
+    lose(next);
+    await pass(5_000);
+    expect(said()).toEqual(["waiting"]);
+    store(service, "y", null, 2);
+    await pass(5_000);
+    expect(said()).toEqual(["made y"]);
+  });
+
+  it("one that was lost leaves the doubt after its own plan was found too", async () => {
+    const service = fakeService();
+    const first = followed();
+    first.lose(await first.ask("draft", null));
+    store(service, "x", null, 1);
+    await pass(5_000);
+    expect(said()).toEqual(["made x"]);
+    cleanup();
+    const { ask, lose } = followed(first.client);
+    lose(await ask("draft", null));
+    await pass(5_000);
+    expect(said()).toEqual(["waiting"]);
+    store(service, "y", null, 2);
+    await pass(5_000);
+    expect(said()).toEqual(["may be y"]);
+  });
+
   it("a plan that the read before an earlier request held, and that is deleted since, is not a new one", async () => {
     const service = fakeService(plan({ id: "old", from_plan_id: "p", created_at: minute(1) }));
     const { ask, lose, end } = followed();

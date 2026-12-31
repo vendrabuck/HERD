@@ -2,7 +2,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HttpResponse } from "msw";
-import { useNavigate } from "react-router-dom";
+import { Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { devicePlanKey } from "@/api/devicePlans";
 import { createQueryClient } from "@/lib/createQueryClient";
@@ -390,5 +390,114 @@ describe("Create with AI: a followed plan that is gone (AI-PLAN-25)", MINUTES_PA
     service.stored.set(PLAN_A, done());
     await pass(31_000);
     expect(screen.getByText("2 created.")).toBeVisible();
+  });
+});
+
+describe("Create with AI: the page was left and opened again while a request was out (AI-PLAN-25)", MINUTES_PASS, () => {
+  beforeEach(() => {
+    localStorage.clear();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const ASKED = { draft: "Draft plan", refine: "Refine plan", again: "Plan the rest again" } as const;
+  const WAYS = ["the menu", "the browser's Back and Forward", "a switch of the feature"] as const;
+  const states = WAYS.flatMap((way) => (["draft", "refine", "again"] as const).map((route) => ({ way, route })));
+
+  it.each(states)("by $way: the plan of the first $route is not said to be made for the second, whose answer was lost", async ({ way, route }) => {
+    const before = plan(route === "again" ? { rows: [row(1, { result: "refused", reason: "x" })] } : {});
+    const service = fakeService(...(route === "draft" ? [] : [before]));
+    const { client, unmount } = renderCreateWithAI(); // Signs in.
+    unmount();
+    const address = `/admin/create-with-ai${route === "draft" ? "" : `?plan=${PLAN_A}`}`;
+    const Browser = () => {
+      const go = useNavigate();
+      return (
+        <>
+          <button onClick={() => void go(-1)}>Back</button>
+          <button onClick={() => void go(1)}>Forward</button>
+          <button onClick={() => void go("/elsewhere")}>Reservations</button>
+          <button onClick={() => void go(address)}>Create with AI</button>
+        </>
+      );
+    };
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryDataRouter initialEntries={["/elsewhere", address]} initialIndex={1}>
+          <Routes>
+            <Route path="/elsewhere" element={<p>elsewhere page</p>} />
+            <Route path="/admin/create-with-ai" element={<CreateWithAIPage />} />
+          </Routes>
+          <Browser />
+        </MemoryDataRouter>
+      </QueryClientProvider>,
+    );
+    const user = userEvent.setup();
+    const ask = async () => {
+      if (route === "draft") return draftWith(user, "leaf-01");
+      if (route === "refine") await user.type(await screen.findByLabelText("What should change"), "one spine");
+      await user.click(await screen.findByRole("button", { name: ASKED[route] }));
+    };
+
+    let answer = (_plan: Response) => {};
+    service.answers[route] = () => new Promise<Response>((resolve) => (answer = resolve));
+    await ask();
+    await pass(1_000);
+    expect(service.bodiesOf(route)).toHaveLength(1);
+
+    if (way === "a switch of the feature") {
+      act(() => client.setQueryData(["ai", "status"], { enabled: true, admin_assistant: false }));
+      expect(await screen.findByText(/The AI assistant for administrators is off/)).toBeVisible();
+      act(() => client.setQueryData(["ai", "status"], service.status));
+    } else {
+      await user.click(button(way === "the menu" ? "Reservations" : "Back"));
+      expect(await screen.findByText("elsewhere page")).toBeVisible();
+      await user.click(button(way === "the menu" ? "Create with AI" : "Forward"));
+    }
+
+    service.answers[route] = () => HttpResponse.error();
+    await ask();
+    await screen.findByText(/^(Draft|Refinement|Plan of the rest) of/);
+    expect(service.bodiesOf(route)).toHaveLength(2);
+    const source = route === "draft" ? null : PLAN_A;
+    const first = plan({ id: PLAN_B, from_plan_id: source, rows: [row(1)], created_at: "2030-01-03T00:00:00Z" });
+    service.stored.set(PLAN_B, first);
+    act(() => answer(HttpResponse.json(first, { status: 201 })));
+    if (route !== "draft") await user.click(screen.getByRole("link", { name: "Back to all plans" }));
+    await pass(9_000);
+    expect(screen.queryByText(MEANWHILE)).toBeNull();
+    expect(noticeOf(/^(Draft|Refinement|Plan of the rest) of/)).toHaveTextContent(/The list holds a plan that may be the one it made, but this page cannot be certain/);
+
+    // The second one's is still looked for, and shown beside it.
+    service.stored.set(PLAN_C, plan({ id: PLAN_C, from_plan_id: source, rows: [row(1), row(2), row(3)], created_at: "2030-01-03T01:00:00Z" }));
+    await pass(9_000);
+    expect(screen.getAllByRole("link", { name: /^Open the plan of/ }).map((link) => link.textContent)).toEqual([
+      "Open the plan of 3 devices from Leaf switch",
+      "Open the plan of 1 device from Leaf switch",
+    ]);
+  });
+
+  it("a plan opened and left again is the same opening: the first one's plan is not taken for the second's", async () => {
+    const service = fakeService(plan());
+    const { user } = renderCreateWithAI(PLAN_A);
+    let answer = (_plan: Response) => {};
+    service.answers.refine = () => new Promise<Response>((resolve) => (answer = resolve));
+    await user.type(await screen.findByLabelText("What should change"), "one spine");
+    await user.click(button("Refine plan"));
+    await pass(1_000);
+    await user.click(screen.getByRole("link", { name: "Back to all plans" }));
+    await user.click(await screen.findByRole("link", { name: "2 devices from Leaf switch" }));
+    service.answers.refine = () => HttpResponse.error();
+    await refineAndLose(user);
+    const first = plan({ id: PLAN_B, from_plan_id: PLAN_A, rows: [row(1)], created_at: "2030-01-03T00:00:00Z" });
+    service.stored.set(PLAN_B, first);
+    await pass(5_000);
+    expect(noticeOf(/^Refinement of/)).toHaveTextContent(/may be the one it made/);
+    act(() => answer(HttpResponse.json(first, { status: 201 })));
+    await pass(5_000);
+    expect(noticeOf(/^Refinement of/)).toHaveTextContent(/may still be made/);
+    expect(screen.queryByText(MEANWHILE)).toBeNull();
   });
 });
