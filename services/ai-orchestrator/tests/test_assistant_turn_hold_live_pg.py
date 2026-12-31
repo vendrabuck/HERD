@@ -33,7 +33,7 @@ from app.services.llm_provider import TextBlock, Usage
 from app.services.reservation_context import ReservationSeed
 from herd_common.pg_live_suite import pg_live_target
 from herd_common.read_transaction import end_read_transaction
-from sqlalchemy import func, select, text, update
+from sqlalchemy import event, func, select, text, update
 
 from tests._turn_child import HELD, HOLD_SECONDS, STEPS
 from tests.test_assistant_deep_tool_input_route import RESERVATION_ID
@@ -202,6 +202,38 @@ async def test_a_hold_lasts_as_long_as_its_turn_may(live, monkeypatch):  # noqa:
         async with live.factory() as session:
             row = await session.get(AssistantConversation, uuid.UUID(conversation))
             assert (row.turn_id, row.turn_held_until) == (None, None)
+
+
+@pytest.mark.parametrize("ahead", [timedelta(hours=1), -timedelta(hours=1)])
+async def test_a_hold_is_written_and_judged_by_the_databases_clock(live, ahead):  # noqa: F811
+    """The clocks of the database and of this process are an hour apart, either way round. A
+    `now()` of the scratch schema stands before PostgreSQL's own on the search path."""
+    async with live.engine.begin() as conn:
+        schema = await conn.scalar(text("SELECT current_schema()"))
+        await conn.execute(
+            text(
+                "CREATE FUNCTION now() RETURNS timestamptz LANGUAGE sql STABLE AS "
+                f"$$SELECT pg_catalog.now() + interval '{ahead.total_seconds()} seconds'$$"
+            )
+        )
+
+    @event.listens_for(live.engine.sync_engine, "connect")
+    def _look_in_the_schema_first(connection, _record):
+        cursor = connection.cursor()
+        cursor.execute(f'SET search_path TO "{schema}", pg_catalog')
+        cursor.close()
+        connection.commit()
+
+    await live.engine.dispose()
+    conversation = await _begun(live)
+    async with live.factory() as session:
+        apart = await session.scalar(select(func.now())) - datetime.now(UTC)
+        assert abs(apart - ahead) < timedelta(minutes=1)
+    async with live.while_one_runs("one", conversation, BUFFERED) as turn:
+        assert await live.ask("two", conversation) == BUSY
+        await _set_hold(live, conversation, -1)
+        assert (await live.ask("three", conversation))[0] == 200
+    assert (await turn)[0] == 502
 
 
 # --- Two who want one conversation -----------------------------------------------------
@@ -419,3 +451,24 @@ async def test_a_turn_beside_the_sweepers_delete_is_whole_or_not_there(live, at)
         async with live.engine.begin() as conn:
             await conn.execute(text("DELETE FROM assistant_conversations"))
     assert ROUNDS // 4 <= kept <= ROUNDS - ROUNDS // 4, kept
+
+
+async def test_the_sweeper_waits_for_no_locked_conversation(live):  # noqa: F811
+    """One whose row another session has locked is passed over, and the others are deleted."""
+    locked, free = await _a_new_one(live), await _a_new_one(live)
+    async with live.engine.begin() as conn:
+        await conn.execute(
+            text("UPDATE assistant_conversations SET last_used_at = now() - interval '2 days'")
+        )
+    async with live.engine.begin() as conn:
+        await conn.execute(
+            select(AssistantConversation.id)
+            .where(AssistantConversation.id == uuid.UUID(locked))
+            .with_for_update()
+        )
+        async with live.factory() as session:
+            sweep = conversation_repo.expire_idle(session, ttl_hours=24)
+            assert await asyncio.wait_for(sweep, 5) == 1
+    async with live.factory() as session:
+        assert await session.get(AssistantConversation, uuid.UUID(locked))
+        assert await session.get(AssistantConversation, uuid.UUID(free)) is None

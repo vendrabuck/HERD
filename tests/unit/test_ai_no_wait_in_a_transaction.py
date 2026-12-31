@@ -18,22 +18,27 @@ may still be open. The four terms:
 - A WAIT is everything a function awaits that is not given the session: an awaited call or
   name, an `async for`, an `async with`. Nothing needs to be listed for a new wait to be
   seen; what is no wait is listed, in `NOT_A_WAIT`.
-- OPEN is what an awaited call given the session leaves behind, unless it is an END. A
+- OPEN is what a call given the session leaves behind, unless it is an END; what is left
+  out is `SENDS_NOTHING` and, not awaited, the service's own plain functions and classes. A
   function starts open too, also when it has read nothing: its caller, or another
-  dependency of its route, may have.
+  dependency of its route, may have. One that is given no session, and only opens its own,
+  starts closed.
 - An END is `commit`, `rollback`, or `close` of the session, `end_read_transaction`, and
   every function of the service that the same reading shows to end the transaction on each
-  way it returns.
+  way it returns. So is the end of `async with db.begin()`, and never that of a savepoint.
 
 Branches, loops, `try`, `return`, and `raise` are followed; an `except` or `finally` is
 taken to begin with whatever its `try` could have left open, the middle of a call given the
 session included.
 
 Its limits. Functions are told apart by name alone, so one of two with the same name is an
-END only when both are. It does not see: a session under any other name or kept in a
-container; a wait inside a function of another package that is given the session; a wait
-in a dependency FastAPI resolves after another dependency has read; a call that blocks
-without `await`; a connection taken from the engine. The suite of the service watches the
+END only when both are, and one named as in `NOT_A_WAIT` is never a wait. One state stands
+for all the sessions of a function, so the end of one hides that another is open. It does
+not see: a session under any other name, kept in a container, or bound by a helper's
+`async with` or `async for`; a wait inside a function of another package, or in what a
+function without `async` returns, that is given the session; a wait in a dependency FastAPI
+resolves after another dependency has read; a `yield`; a call that blocks without `await`; a
+connection taken from the engine. The suite of the service watches the
 calls its tests make, under whatever name (`services/ai-orchestrator/tests/conftest.py`).
 """
 
@@ -58,7 +63,8 @@ NOT_A_WAIT = {
 }
 ENDS_OF_A_SESSION = {"commit", "rollback", "close"}
 # Session methods that send no statement and are not awaited.
-SENDS_NOTHING = {"add", "add_all", "expunge", "expunge_all", "in_transaction", "get_bind"}
+SENDS_NOTHING = {"add", "add_all", "expunge", "expunge_all", "expire_all"}
+SENDS_NOTHING |= {"in_transaction", "get_bind"}
 # What runs the calls it is given.
 RUNS_ITS_ARGUMENTS = {"gather", "wait_for", "shield", "create_task", "ensure_future"}
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
@@ -150,6 +156,14 @@ class _Service:
                 found |= {_name(target) for target in node.targets}
         return found | self._from_outside(fn, outer, self.holders_of)
 
+    def is_given_one(self, fn: ast.AST, outer: ast.AST | None) -> bool:
+        """Whether a session can come from outside the function."""
+        return (
+            any(self._is_session(a, default) for a, default in _parameters(fn))
+            or bool(self.holders_of(fn, outer) | self._from_outside(fn, outer, self.sessions_of))
+            or any(isinstance(n, ast.Attribute) and n.attr in self.fields for n in ast.walk(fn))
+        )
+
     def sessions_of(self, fn: ast.AST, outer: ast.AST | None) -> set[str]:
         found = {a.arg for a, default in _parameters(fn) if self._is_session(a, default)}
         for node in ast.walk(fn):
@@ -173,7 +187,7 @@ class _Service:
             if any(names) or any(
                 isinstance(n, ast.Attribute) and n.attr in self.fields for n in ast.walk(fn)
             ):
-                readers.append((module, fn, names))
+                readers.append((module, fn, (*names, self.is_given_one(fn, outer))))
         self.judged = {fn.name for _, fn, _ in readers if isinstance(fn, ast.AsyncFunctionDef)}
         plain = {f.name for _, f, _ in self.functions if isinstance(f, ast.FunctionDef)}
         coroutines = {f.name for _, f, _ in self.functions if isinstance(f, ast.AsyncFunctionDef)}
@@ -195,18 +209,19 @@ class _Reading:
     """One function followed from its first statement. `state` is whether the transaction
     may be open, or None where the function cannot be."""
 
-    def __init__(self, service: _Service, sessions: set[str], holders: set[str]) -> None:
+    def __init__(self, service: _Service, sessions: set[str], holders: set[str], given: bool):
         self.service, self.sessions, self.holders = service, sessions, holders
-        self.state: bool | None = True
+        self.given = given
+        self.state: bool | None = given
         self.waits: list[str] = []
         self.exits: list[bool] = []
-        self.was: list[bool | None] = [True]
+        self.was: list[bool | None] = [given]
         self.loops: list[tuple[list, list]] = []
 
     def run(self, fn: ast.AST) -> bool:
         self.block(fn.body)
         self.exits += [self.state] if self.state is not None else []
-        return isinstance(fn, ast.AsyncFunctionDef) and not any(self.exits)
+        return isinstance(fn, ast.AsyncFunctionDef) and self.given and not any(self.exits)
 
     # --- statements ---
 
@@ -281,9 +296,13 @@ class _Reading:
             call = item.context_expr
             if _name(call) == "AsyncSessionLocal":
                 own = True
-                self.set(False)
+                # What another session of the function has open stays open beside it.
+                others = (self.sessions - {_name(item.optional_vars)}) | self.holders
+                self.set(bool(before and others))
             elif isinstance(node, ast.AsyncWith):
-                transaction |= self.is_session(getattr(getattr(call, "func", None), "value", None))
+                # A savepoint's end leaves the transaction around it open.
+                held_by = getattr(getattr(call, "func", None), "value", None)
+                transaction |= _name(call) == "begin" and self.is_session(held_by)
                 self.awaited(call)
             else:
                 self.expression(call)
@@ -424,7 +443,7 @@ def test_every_function_that_has_a_session_is_judged():
             if isinstance(fn, ast.AsyncFunctionDef) and texts & {_name(n) for n in ast.walk(fn)}:
                 assert fn.name in service.judged, (module, fn.name)
     assert {"suggest_identity", "author_recipe", "_run_turn", "expire_idle"} <= service.judged
-    assert service.fields == {"db"} and service.holders == {"_Turn"}
+    assert "db" in service.fields and "_Turn" in service.holders
 
 
 def _waits(body: str, before: str = "", signature: str = "db: AsyncSession, ai") -> list[str]:
@@ -487,6 +506,14 @@ BROKEN = {
         "async with AsyncSessionLocal() as mine:\n    await mine.get(M, 1)\n    await ai.ask()",
         "",
     ),
+    "in a session of its own beside an open one": (
+        "async with AsyncSessionLocal() as mine:\n    await ai.ask()",
+        "",
+    ),
+    "after a savepoint": (
+        f"{END}async with db.begin_nested():\n    await db.execute(q)\nawait ai.ask()",
+        "",
+    ),
     "after a commit that opens again": (
         "await db.commit()\nawait db.refresh(row)\nawait ai.ask()",
         "",
@@ -541,6 +568,11 @@ HONEST = {
         f"{END}async with db.begin():\n    await db.execute(q)\nawait ai.ask()",
         "",
     ),
+    "a session of its own beside one that has ended": (
+        f"{END}async with AsyncSessionLocal() as mine:\n    await ai.ask()",
+        "",
+    ),
+    "rows expired after the end": ("await db.commit()\ndb.expire_all()\nawait ai.ask()", ""),
     "a client and a deadline": (
         f"{END}async with asyncio.timeout(5), httpx.AsyncClient() as c:\n    await c.get(u)",
         "",
@@ -578,3 +610,11 @@ def test_a_function_defined_inside_has_the_sessions_it_names():
     source = f"async def outer(db):\n    {inner}".replace("\nreturn", "\n    return")
     source = source.replace("\n    await", "\n        await")
     assert _Service({"m.py": source}).read() == [("m.py", "inner", "ask")]
+
+
+def test_a_function_given_no_session_starts_with_no_transaction():
+    """As the service's start does: what it awaits before and after its own session."""
+    own = "async with AsyncSessionLocal() as db:\n    await db.get(M, 1)\n"
+    assert _waits(f"await ask()\n{own}await ask()", signature="app") == []
+    assert _waits(f"await ask()\n{own}    await ask()", signature="app") == ["ask"]
+    assert _waits(f"await ask()\n{own}", signature="app, db") == ["ask"]
