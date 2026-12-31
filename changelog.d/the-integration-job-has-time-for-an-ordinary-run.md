@@ -1,0 +1,1 @@
+- CI: The `integration` job's time limit is 45 minutes instead of 30, because an ordinary run takes 24 to 29 minutes and a slow Playwright browser install cancelled runs with no failed test at the old limit.

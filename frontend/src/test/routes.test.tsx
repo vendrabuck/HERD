@@ -5,6 +5,7 @@ import { appRouteElements } from "@/routes";
 import { AuthGuard, AdminGuard, GuestGuard } from "@/components/guards";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { ADMIN_NAV, MAIN_NAV, visibleAdminNav, visibleMainNav } from "@/lib/adminNav";
+import { CREATE_WITH_AI_PATH } from "@/lib/devicePlans";
 import { isAdminRole } from "@/lib/roles";
 import { ROUTE_TITLES } from "@/lib/routeTitles";
 import { OidcCompletePage } from "@/pages/OidcCompletePage";
@@ -19,6 +20,7 @@ import { ENTRY_PAGES } from "../../tooling/bundleBudget";
 const EXPECTED_ADMIN_GUARDED_PATHS = [
   "/reporting",
   "/admin/add-device",
+  "/admin/create-with-ai",
   "/admin/users",
   "/admin/groups",
   "/admin/groups/new",
@@ -245,8 +247,18 @@ describe("visibleMainNav and visibleAdminNav over the role space (issue #1402)",
 
   it.each(roles)("role %s: main and admin links match the guard's rule", (_d, role, admin) => {
     expect(visibleMainNav(role).map((item) => item.to)).toEqual(admin ? allMain : plainMain);
-    expect(visibleAdminNav(role).map((item) => item.to)).toEqual(admin ? allAdmin : []);
+    expect(visibleAdminNav(role, { admin_assistant: true }).map((item) => item.to)).toEqual(admin ? allAdmin : []);
     expect(isAdminRole(role)).toBe(admin);
+  });
+
+  it.each([
+    ["not read yet", undefined],
+    ["an answer without the key", {}],
+    ["off", { admin_assistant: false }],
+  ])("a link of a feature is left out while the status is %s, and every other link stays (AI-PLAN-18)", (_d, on) => {
+    const shown = visibleAdminNav("admin", on).map((item) => item.to);
+    expect(shown).toEqual(allAdmin.filter((path) => path !== CREATE_WITH_AI_PATH));
+    expect(allAdmin).toContain(CREATE_WITH_AI_PATH);
   });
 });
 

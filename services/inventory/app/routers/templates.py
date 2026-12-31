@@ -2,6 +2,7 @@ import logging
 import uuid
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from herd_common.auth import caller_id
 from herd_common.column_text import ColumnText
 from herd_common.internal_auth import internal_token_matches
 from sqlalchemy.exc import DBAPIError
@@ -70,6 +71,7 @@ def _template_to_response(template: DeviceTemplate, *, redact: bool) -> Template
         sections=sections,
         created_at=template.created_at,
         updated_at=template.updated_at,
+        created_by=template.created_by,
         modified_by=template.modified_by,
         poll_interval_seconds=template.poll_interval_seconds,
     )
@@ -196,10 +198,10 @@ async def get_template_recipe_hold_internal(
 async def create_new_template(
     body: TemplateCreate,
     db: AsyncSession = Depends(get_db),
-    _: dict = Depends(require_admin),
+    payload: dict = Depends(require_admin),
 ):
     """Create a device template. Admin or superadmin only."""
-    template = await create_template(db, body)
+    template = await create_template(db, body, created_by=caller_id(payload))
     logger.info(
         "Template created: %s",
         template.name,

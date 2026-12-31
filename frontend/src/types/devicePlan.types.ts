@@ -1,6 +1,6 @@
 // Plans of devices drafted by the administrators' assistant (ADR 0020, issues #2592 and
 // #2608): the answers and bodies of ai-orchestrator's /admin/plans routes. The rules are
-// sections 8.15 and, for a plan from a table, 8.16 of docs/specs/ai-features.md.
+// sections 8.15 and, for a plan from a table, 8.17 of docs/specs/ai-features.md.
 
 export type DevicePlanState = "open" | "confirmed" | "done";
 
@@ -42,9 +42,8 @@ export interface DevicePlanRowMarks {
 // Where a row of a table came from, and what a person should look at.
 export interface DevicePlanRowSource {
   line: number;
-  // A later line than `line` where the row runs over more than one: a value with a line break, or
-  // a quotation mark left open, and then the devices on the lines after the first
-  // have no row.
+  // A later line than `line` where the row runs over more than one: a value with a line break,
+  // or a quotation mark left open, and then the devices on the lines after the first have no row.
   last_line: number;
   // Field key to the cell as it is written, where the value is not that cell letter for letter.
   written: Record<string, string>;

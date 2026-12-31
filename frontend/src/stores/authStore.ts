@@ -71,6 +71,20 @@ function removeStoredTokens(): void {
   }
 }
 
+/** The payload of an access token, unverified, or null when the token is not a JWT with one. */
+function tokenPayload(token: string | null | undefined): { sub?: unknown; exp?: unknown } | null {
+  if (typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+    return JSON.parse(atob(padded)) as { sub?: unknown; exp?: unknown } | null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The `sub` claim of an access token, or null when the token is not a JWT
  * whose payload decodes to an object with a string `sub`. Read only to tell
@@ -78,18 +92,17 @@ function removeStoredTokens(): void {
  * services verify the signature).
  */
 export function tokenSubject(token: string | null | undefined): string | null {
-  if (typeof token !== "string") return null;
-  const parts = token.split(".");
-  if (parts.length !== 3) return null;
-  try {
-    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
-    const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
-    const payload: unknown = JSON.parse(atob(padded));
-    const sub = (payload as { sub?: unknown } | null)?.sub;
-    return typeof sub === "string" && sub.length > 0 ? sub : null;
-  } catch {
-    return null;
-  }
+  const sub = tokenPayload(token)?.sub;
+  return typeof sub === "string" && sub.length > 0 ? sub : null;
+}
+
+/**
+ * When an access token ends by its `exp` claim, in milliseconds, or null when it names
+ * none. Read only to refresh one early (`keepSignedInFor`), by this browser's own clock.
+ */
+export function tokenEndsAt(token: string | null | undefined): number | null {
+  const exp = tokenPayload(token)?.exp;
+  return typeof exp === "number" ? exp * 1000 : null;
 }
 
 function sameSubject(a: string, b: string): boolean {

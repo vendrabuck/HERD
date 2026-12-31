@@ -455,11 +455,23 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   deleted after the update read it: the UPDATE then changes no row (SQLAlchemy's `StaleDataError`), or the read-back after the commit (`db_refusal.read_committed`) finds none (issue #1829), as a port update answers (INV-PORT-7). \
   Enforced in: `services/inventory/app/schemas/template.py` (`TemplateUpdate`); `services/inventory/app/services/template_service.py` (`update_template`); `services/inventory/app/services/db_refusal.py` (`read_committed`) \
   Pinned by: `services/inventory/tests/test_templates.py` (`test_update_template`, `test_update_template_icon`, `test_update_template_can_clear_part_number`, `test_update_template_can_clear_description`, `test_update_template_omitted_description_is_kept`, `test_update_template_not_found`); `services/inventory/tests/test_poll_interval.py` (`test_update_template_can_clear_poll_interval_to_null`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_row_deleted_before_or_after_its_update_commits_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_row_deleted_before_or_after_its_update_commits_answers_404`)
-- **INV-TPL-30.** A template has no creator field. Create leaves `modified_by` null; an
-  update, through `PUT /templates/{id}` or a bulk import, records the caller's id as
-  `modified_by`, and an update that changes a stored value advances `updated_at`. \
-  Enforced in: `services/inventory/app/routers/templates.py` (`update_template_by_id`); `services/inventory/app/services/template_service.py` (`create_template`, `update_template`); `services/inventory/app/services/bulk_service.py` (`_import_template_row`); `services/inventory/app/models/template.py` (`DeviceTemplate`) \
-  Pinned by: `services/inventory/tests/test_device_audit.py` (`test_template_driver_and_hypervisor_updates_stamp_the_editor`, `test_bulk_import_stamps_the_importing_user`)
+- **INV-TPL-30.** A template stores the id of the account that created it as `created_by`
+  (issue #2621). `POST /templates` and an import row that creates, with `create_only` and
+  without it, store the caller's id for every template type, and leave `modified_by` null.
+  The id is the `sub` of the request's validated token; a `created_by` in a body, a query
+  parameter, a header, or an import row is ignored. A create whose token has a `sub` that
+  is not a UUID answers 401 `Invalid subject in token` (IAM-CLAIM-3) and stores nothing. No
+  route creates a template for an `X-Internal-Token`. One function of the service inserts
+  templates, and it cannot be called without a creator. No later write changes
+  `created_by` or `created_at`: an update, through `PUT /templates/{id}` or an import,
+  records the caller's id as `modified_by`, and an update that changes a stored value
+  advances `updated_at`. A template stored before migration 0030, or by an inventory of the earlier release that still
+  ran after it, has a null `created_by`, and keeps it: null says that the creator is not
+  known, and no reader may take it for the caller. Every answer that carries `modified_by`
+  carries `created_by`, for the same readers (INV-TPL-1), as a device's does (INV-DEV-5).
+  The export has neither, and no page shows `created_by`. \
+  Enforced in: `services/inventory/app/routers/templates.py` (`create_new_template`, `update_template_by_id`, `_template_to_response`); `services/inventory/app/services/template_service.py` (`create_template`, `update_template`); `services/inventory/app/services/bulk_service.py` (`_import_template_row`); `services/inventory/app/models/template.py` (`DeviceTemplate`) \
+  Pinned by: `services/inventory/tests/test_template_creator.py` (`test_a_created_template_names_the_account_of_the_request`, `test_every_template_answer_has_the_creator_beside_the_last_editor`, `test_no_update_changes_the_creator`, `test_an_import_that_updates_leaves_the_creator`, `test_no_later_write_moves_the_time_of_the_create`, `test_a_refused_create_leaves_the_creator`, `test_a_template_stored_before_names_nobody_and_stays_so`, `test_an_account_named_by_the_request_itself_is_ignored`, `test_a_token_that_names_no_account_creates_nothing`, `test_the_internal_token_creates_no_template`, `test_a_rehearsed_create_is_the_callers_and_stores_nothing`, `test_the_export_names_no_creator`, `test_a_create_that_names_no_creator_cannot_be_called`, `test_one_function_of_the_service_makes_a_template_row`); `services/inventory/tests/test_bulk_create_only.py` (`test_each_kind_of_row_has_its_exact_answer_and_leaves_exactly_its_writes`, `test_the_mode_leaves_every_column_of_a_template_that_an_import_writes`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_of_two_requests_for_one_name_exactly_one_gets_it`, `test_beside_every_other_write_a_template_names_whose_create_won`); `services/inventory/tests/test_device_audit.py` (`test_template_driver_and_hypervisor_updates_stamp_the_editor`, `test_bulk_import_stamps_the_importing_user`); `tests/integration/test_bulk_import_export.py` (`test_a_create_only_import_leaves_a_stored_template_as_it_was`)
 - **INV-TPL-16.** An update whose body names `driver_id` or `hypervisor_id` re-runs the
   create-time requirements of INV-TPL-9, INV-TPL-11, and INV-TPL-12 and the
   connection-type rule of INV-TPL-13 on the merged driver and hypervisor against the
@@ -2432,9 +2444,11 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   row with the same reason; of two requests for one name exactly one gets it. An import
   without the mode that comes after the create finds the row and updates it
   (INV-BULK-8). In the mode `updated` is therefore 0 in every report, and a dry run
-  equals the commit as INV-BULK-18 says. A template has no creator field (INV-TPL-30), and
-  a template that was created can be reported as rejected (INV-BULK-7, #2606), so a caller
-  that lost the answer cannot tell from the stored template whether its import created it.
+  equals the commit as INV-BULK-18 says. A template that was created can be reported as
+  rejected (INV-BULK-7, #2606), and an answer can be lost. The stored template then names
+  the account that created it and the time (`created_by`, INV-TPL-30, and `created_at`): one
+  of another account, or from before the request, is not this import's, and one of the
+  caller's account from after it is this import's or another request's of that account.
   Without the parameter, and with `create_only=false`, every answer and every write is the
   one of an import without the mode, and the report has no key for it. A value that is not
   a boolean, an empty one included, answers 422 naming `create_only`, and nothing is

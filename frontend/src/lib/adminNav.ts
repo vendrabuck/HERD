@@ -18,6 +18,9 @@ import { isAdminRole } from "@/lib/roles";
  * where Reporting sat in the main navigation with no requirement and bounced
  * a plain user to /topology).
  *
+ * `whileOn` names the feature an entry needs beside the role. Only the link follows it: the
+ * route stays, guarded by the role alone, and its page says that the feature is off.
+ *
  * `ADMIN_NAV` is the "Administration dropdown" place of the admin-route rule
  * in docs/specs/CONVENTIONS.md: a new top-level admin page adds its route to
  * the AdminGuard group in `routes.tsx` AND an entry here, in `ADMIN_NAV`, or,
@@ -35,8 +38,13 @@ export interface NavItem {
   requires?: NavRequirement;
 }
 
+/** A feature of an installation that is off by default, by its key in `GET /ai/status`. */
+export type NavFeature = "admin_assistant";
+
 export interface AdminNavItem extends NavItem {
   requires: NavRequirement;
+  /** Absent: the link shows in every installation. Else only while the feature is on. */
+  whileOn?: NavFeature;
 }
 
 const REQUIREMENT_CHECKS: Record<NavRequirement, (role: string | undefined | null) => boolean> = {
@@ -58,6 +66,7 @@ export const MAIN_NAV: readonly NavItem[] = [
 
 export const ADMIN_NAV: readonly AdminNavItem[] = [
   { to: "/admin/add-device", label: "Add Device", requires: "admin" },
+  { to: "/admin/create-with-ai", label: "Create with AI", requires: "admin", whileOn: "admin_assistant" },
   { to: "/admin/groups", label: "User Groups", requires: "admin" },
   { to: "/admin/device-groups", label: "Device Groups", requires: "admin" },
   { to: "/admin/connections", label: "Connections", requires: "admin" },
@@ -78,7 +87,15 @@ export function visibleMainNav(role: string | undefined | null): NavItem[] {
   return MAIN_NAV.filter((item) => visibleTo(item, role));
 }
 
-/** The admin menu entries this role may see, in display order. */
-export function visibleAdminNav(role: string | undefined | null): AdminNavItem[] {
-  return ADMIN_NAV.filter((item) => visibleTo(item, role));
+/**
+ * The admin menu entries this role may see, in display order, but those of a feature that
+ * `on` does not say is on. An answer not read yet, or not read at all, says it of none.
+ */
+export function visibleAdminNav(
+  role: string | undefined | null,
+  on: Partial<Record<NavFeature, boolean>> | undefined,
+): AdminNavItem[] {
+  return ADMIN_NAV.filter(
+    (item) => visibleTo(item, role) && (item.whileOn === undefined || on?.[item.whileOn] === true),
+  );
 }

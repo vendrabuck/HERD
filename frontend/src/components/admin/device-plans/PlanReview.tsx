@@ -1,0 +1,198 @@
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { usePlanDevicesAgain, useRefineDevicePlan } from "@/api/devicePlans";
+import { EarlierPlans } from "@/components/admin/device-plans/EarlierPlans";
+import { LostConfirm, LostPlans } from "@/components/admin/device-plans/LostAnswers";
+import { ConfirmBar, EndedPlan, RefineCard } from "@/components/admin/device-plans/PlanActions";
+import { PlanPasswords } from "@/components/admin/device-plans/PlanPasswords";
+import { PlanRows } from "@/components/admin/device-plans/PlanRows";
+import { EndNotice, PlanNotice } from "@/components/admin/device-plans/PlanText";
+import { StoredText } from "@/components/admin/device-plans/StoredText";
+import { Card, CardHeader } from "@/components/ui/Card";
+import { StatusBadge } from "@/components/ui/StatusBadge";
+import { TopoBadge } from "@/components/ui/TopoBadge";
+import { useConfirmPlan } from "@/hooks/useConfirmPlan";
+import { useEarlierPlans } from "@/hooks/useEarlierPlans";
+import type { LostAnswers } from "@/hooks/useLostAnswers";
+import { useNewPlan } from "@/hooks/useNewPlan";
+import { cn } from "@/lib/cn";
+import { countedDevices, namesByCaseAlone, outcomeSummary, STATE_LABELS } from "@/lib/devicePlans";
+import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
+import type { DevicePlan } from "@/types/devicePlan.types";
+
+/** The text or remark a plan was made from, while this page still has it. */
+export interface HeldText {
+  planId: string;
+  text: string;
+}
+
+/**
+ * One stored plan: every row and value, what the person does with an open plan of their
+ * own (refine it, type its passwords, confirm it once), and after the confirm what became
+ * of each row. It is mounted anew for each plan, so what was typed for one plan never
+ * reaches another.
+ */
+export function PlanReview({
+  plan,
+  heldText,
+  onNewPlan,
+  aiOffReason,
+  lost,
+  onLookAgain,
+  isReading,
+}: {
+  plan: DevicePlan;
+  heldText: HeldText | null;
+  onNewPlan: (plan: DevicePlan, text: string | null) => void;
+  aiOffReason: string | null;
+  lost: LostAnswers;
+  onLookAgain: () => void;
+  isReading: boolean;
+}) {
+  const refineRequest = useRefineDevicePlan();
+  const againRequest = usePlanDevicesAgain();
+  const [remark, setRemark] = useState("");
+  const refinement = useNewPlan({ kind: "refinement", from: plan.id, lost, onPlan: (made) => onNewPlan(made, remark) });
+  const rest = useNewPlan({ kind: "rest", from: plan.id, lost, onPlan: (made) => onNewPlan(made, null) });
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => heading.current?.focus(), []);
+  // The button that had the focus is gone then; the results are under the heading.
+  const toHeading = useCallback(() => heading.current?.focus(), []);
+  const confirming = useConfirmPlan(plan, toHeading, () => lost.confirmLost(plan.id));
+
+  // Such a line holds a credential: it is shown while it can still help, and no longer.
+  const isHeld = heldText?.planId === plan.id && plan.state === "open";
+  const isBusy = confirming.isPending || refinement.isPending || rest.isPending;
+  const canChange = plan.mine && plan.state === "open";
+  const before = useEarlierPlans(plan, canChange);
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-2">
+        <h3
+          ref={heading}
+          tabIndex={-1}
+          className={cn("text-base font-semibold text-gray-900 focus:outline-none", BREAK_ANYWHERE_CLASS)}
+        >
+          Plan of {countedDevices(plan.devices)} from the template <bdi>{containedText(plan.template_name)}</bdi>
+        </h3>
+        <TopoBadge type={plan.topology_type} />
+        <StatusBadge status={`PLAN_${plan.state}`} label={STATE_LABELS[plan.state]} />
+      </div>
+      <p className={cn("text-sm text-gray-600", BREAK_ANYWHERE_CLASS)}>
+        Made by <bdi>{containedText(plan.person)}</bdi> on {new Date(plan.created_at).toLocaleString()}.
+        {plan.confirmed_by !== null && plan.confirmed_at !== null && (
+          <>
+            {" "}
+            Confirmed by <bdi>{containedText(plan.confirmed_by)}</bdi> on{" "}
+            {new Date(plan.confirmed_at).toLocaleString()}.
+          </>
+        )}
+      </p>
+
+      {plan.problem !== null && <PlanNotice tone="error">{plan.problem}</PlanNotice>}
+      <p role="status" className="text-sm text-gray-900">
+        {plan.state === "confirmed" && "The devices are being created. This page shows each result when it is known."}
+        {plan.state === "done" && `${outcomeSummary(plan)}.`}
+      </p>
+      <MaskedLines lines={plan.masked_lines} text={isHeld ? heldText.text : null} />
+      {canChange && <CaseNames groups={namesByCaseAlone(plan)} />}
+      {/* It can repeat what was pasted, so it is for the review of the person who pasted it. */}
+      {canChange && plan.explanation !== "" && (
+        <Card>
+          <CardHeader title="What the assistant wrote" />
+          <p className={cn("p-4 text-sm text-gray-700 whitespace-pre-wrap", BREAK_ANYWHERE_CLASS)}>
+            <bdi>{plan.explanation}</bdi>
+          </p>
+        </Card>
+      )}
+
+      <EarlierPlans {...before} />
+      <PlanRows plan={plan} changes={before.changes} />
+      <LostPlans lost={lost.plans} from={plan.id} reading={null} />
+
+      {canChange && (
+        <>
+          <RefineCard
+            remark={remark}
+            onChange={setRemark}
+            onRefine={() => void refinement.ask(() => refineRequest.request({ id: plan.id, body: { remark } }))}
+            refusal={refinement.refusal}
+            aiOffReason={aiOffReason}
+            isPending={refinement.isPending}
+            isBusy={isBusy}
+          />
+          <PlanPasswords
+            plan={plan}
+            typed={confirming.typed}
+            onChange={confirming.setTyped}
+            disabled={isBusy}
+          />
+        </>
+      )}
+      <LostConfirm at={canChange ? lost.confirms.get(plan.id) : undefined} onEnd={toHeading} />
+      {canChange && (
+        <>
+          {confirming.refusal && <EndNotice>{confirming.refusal}</EndNotice>}
+          <ConfirmBar
+            plan={plan}
+            confirming={confirming}
+            isBusy={isBusy}
+            isRefining={refinement.isPending}
+            isReadingEarlier={before.isLoading}
+          />
+        </>
+      )}
+
+      {plan.state === "done" && (
+        <EndedPlan
+          plan={plan}
+          onAgain={() => void rest.ask(() => againRequest.request(plan.id))}
+          refusal={rest.refusal}
+          isPlanning={rest.isPending}
+          onLookAgain={onLookAgain}
+          isReading={isReading}
+        />
+      )}
+    </>
+  );
+}
+
+function CaseNames({ groups }: { groups: string[][] }) {
+  if (groups.length === 0) return null;
+  return (
+    <PlanNotice tone="warning">
+      Names that differ only in case are different devices:{" "}
+      {groups.flat().map((name, index) => (
+        <Fragment key={name}>
+          {index > 0 && ", "}
+          <StoredText>{name}</StoredText>
+        </Fragment>
+      ))}
+      .
+    </PlanNotice>
+  );
+}
+
+/** The lines the credential mask cut, with their text while the page still has it. */
+function MaskedLines({ lines, text }: { lines: readonly number[]; text: string | null }) {
+  if (lines.length === 0) return null;
+  const held = text?.split("\n");
+  return (
+    <PlanNotice tone="warning">
+      <p>
+        HERD hid a credential from the AI model, and with it the rest of {lines.length === 1 ? "its line" : "each line"}:{" "}
+        {lines.length === 1 ? "line" : "lines"} {lines.join(", ")} of the text. Check what the plan says of{" "}
+        {lines.length === 1 ? "it" : "them"}. Next time leave a password out, or put it last on its line.
+      </p>
+      {held && (
+        <ul className="mt-2 font-mono text-xs">
+          {lines.map((line) => (
+            <li key={line} className="whitespace-pre-wrap">
+              {line}: <bdi>{held[line - 1] ?? ""}</bdi>
+            </li>
+          ))}
+        </ul>
+      )}
+    </PlanNotice>
+  );
+}

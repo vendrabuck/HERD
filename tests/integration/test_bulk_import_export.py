@@ -331,7 +331,8 @@ async def test_a_create_only_import_leaves_a_stored_template_as_it_was(
     """INV-BULK-31 through the gateway, for templates: a file with a stored template's row,
     one whose row also names an unknown driver, a new one, and the new one again, a dry run
     first. The stored template keeps every value the API answers, `modified_by` and
-    `updated_at` included, and only the new row creates."""
+    `updated_at` included, and only the new row creates. Each of the two names the account
+    that created it (INV-TPL-30)."""
     tag = uuid.uuid4().hex[:8]
     held, new = f"int-bulk-held-{tag}", f"int-bulk-only-{tag}"
     sections = [{"name": "General", "fields": [{"key": "k", "label": "K", "type": "string"}]}]
@@ -399,6 +400,14 @@ async def test_a_create_only_import_leaves_a_stored_template_as_it_was(
             assert (report["created"], report["updated"], report["rejected"]) == (1, 0, 3)
             assert (await admin_client.get(path)).json() == before
             assert len(await stored(new)) == (0 if dry_run == "true" else 1)
+        me = (await admin_client.get("/auth/me")).json()["id"]
+        listed = await admin_client.get("/inventory/templates", params={"limit": 500})
+        audit = {
+            t["name"]: (t["created_by"], t["modified_by"])
+            for t in listed.json()["items"]
+            if t["name"] in (held, new)
+        }
+        assert audit == {held: (me, None), new: (me, None)}
     finally:
         listed = await admin_client.get("/inventory/templates", params={"limit": 500})
         for template in listed.json()["items"]:

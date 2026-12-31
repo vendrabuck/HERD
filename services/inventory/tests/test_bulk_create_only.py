@@ -135,7 +135,8 @@ async def client():
             await _hypervisor("hv 2")
             async with SessionLocal() as db:
                 for model in (Device, DeviceTemplate):
-                    await db.execute(update(model).values(updated_at=SEEDED_AT, modified_by=SEEDER))
+                    seeded = {"created_by": SEEDER, "modified_by": SEEDER, "updated_at": SEEDED_AT}
+                    await db.execute(update(model).values(seeded))
                 await db.commit()
             yield ac
     app.dependency_overrides.clear()
@@ -458,6 +459,9 @@ async def test_each_kind_of_row_has_its_exact_answer_and_leaves_exactly_its_writ
     column = {"devices": "field_data", "templates": "description"}[kind]
     for name in created | updated:
         assert new[name][column] == (written[name][column] or old[name][column])
+    importer = uuid.UUID(ADMIN["sub"])
+    for name in new:
+        assert new[name]["created_by"] == (importer if name in created else SEEDER)
     if kind == "templates":
         return
     # A new device joins the default group; nothing else joins or leaves one.
@@ -478,7 +482,7 @@ async def test_the_mode_leaves_every_column_of_a_template_that_an_import_writes(
     model: one added later fails here until a row of this file changes it, or it is named
     below as one that no import writes."""
     columns = {column.name for column in DeviceTemplate.__table__.columns}
-    never_updated = {"id", "name", "template_type", "created_at"}
+    never_updated = {"id", "name", "template_type", "created_at", "created_by"}
     rows = {
         "X": DEVICE_TEMPLATE,
         "Y ": DEVICE_TEMPLATE,

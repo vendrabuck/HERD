@@ -2937,7 +2937,8 @@ otherwise), renders proposals as reviewable ghost nodes, and turns structured re
 plain sentences.
 
 **Surfaces.** `frontend/src/api/ai.ts`, `frontend/src/api/recipes.ts`,
-`frontend/src/lib/errors.ts`, and the components named in each rule.
+`frontend/src/lib/errors.ts`, and the components named in each rule. The page Create with AI
+has its rules in section 8.15 (AI-PLAN-18 to AI-PLAN-25).
 
 **Rules.**
 
@@ -3316,8 +3317,9 @@ or deletes a device (ADR 0020, issue #2592).
 **Surfaces.** Routes `POST /admin/plans`, `POST /admin/plans/{id}/refine`,
 `POST /admin/plans/{id}/again`, `POST /admin/plans/{id}/confirm`, `GET /admin/plans`, and
 `GET /admin/plans/{id}` (`services/ai-orchestrator/app/routes/device_plans.py`). The order
-of the steps is in `services/ai-orchestrator/app/services/device_plan_flow.py`. There is no
-page yet.
+of the steps is in `services/ai-orchestrator/app/services/device_plan_flow.py`. The page is
+Create with AI, `/admin/create-with-ai` (`frontend/src/pages/admin/CreateWithAIPage.tsx`), and
+its rules are AI-PLAN-18 to AI-PLAN-25.
 
 **Rules.**
 
@@ -3486,9 +3488,128 @@ page yet.
   Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`_rehearse`, `confirm`); `services/ai-orchestrator/app/services/device_plan_results.py` (`changed_names`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_rehearsal_that_would_change_a_device_is_an_error_of_the_whole_plan`, `test_a_write_that_changed_a_device_is_told_loudly`)
 
-**Out of scope.** More than 50 devices from a text (a table takes 500, section 8.17), templates, device groups, access,
-ports, cables, a conversation, and changing or deleting a device (ADR 0020). The import
-itself is inventory's (`inventory.md`, INV-BULK-31).
+- **AI-PLAN-18.** The page is Create with AI, `/admin/create-with-ai`, under Administration,
+  for an admin or superadmin (IAM-UI-7). Its menu entry shows only while `GET /status` says
+  `admin_assistant: true`; when the status cannot be read, the menu says so, with Retry, in
+  its place. Opened by its address while the feature is off, the page says that it is off and
+  asks nothing of the plans. With `enabled: false` it still reads, confirms, and plans the
+  rest again, and holds Draft plan and Refine plan with the reason of AI-UI-1. \
+  Enforced in: `frontend/src/lib/adminNav.ts` (`visibleAdminNav`, `NavFeature`); `frontend/src/components/layout/AppLayout.tsx` (`AppLayout`); `frontend/src/pages/admin/CreateWithAIPage.tsx` (`CreateWithAIPage`) \
+  Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`opened while admin_assistant is %s it says that the feature is off and asks nothing of the plans`, `with no AI provider nothing is drafted or refined, and a plan is still read and confirmed`); `frontend/src/test/components/AppLayout.test.tsx` (`Create with AI is not in the menu while %s`, `a status that could not be read is said in the menu, and Retry brings the link`, `a plain user has no such link and the status is not asked for them`); `tests/e2e/test_create_with_ai_playwright.py` (`test_the_page_is_not_there_for_a_user_and_says_that_it_is_off`)
+- **AI-PLAN-19.** A draft sends the picked template, the topology type, and the text as typed.
+  Only templates of AI-PLAN-4 are offered, but for sections that cannot be read, which the
+  service refuses. One sentence beside each box the model reads, tied to the box, says what not to paste into it. A text
+  over the service's limit is never cut: the page says so and sends nothing. A sign-in that
+  ends within 735 seconds is renewed before a draft or a refinement is sent, since one that
+  ends meanwhile costs the tokens and makes no plan (AI-PLAN-8). `masked_lines` are named on
+  the plan, with their text only while the page still has it and the plan is open. \
+  Enforced in: `frontend/src/components/admin/device-plans/DraftPlanForm.tsx` (`DraftPlanForm`); `frontend/src/components/admin/device-plans/PlanText.tsx` (`ModelTextBox`); `frontend/src/lib/devicePlans.ts` (`NO_SECRETS_TEXT`, `canBePlanned`, `isSendable`); `frontend/src/api/devicePlans.ts` (`DRAFT_NEEDS_TOKEN_MS`); `frontend/src/api/client.ts` (`keepSignedInFor`); `frontend/src/components/admin/device-plans/PlanReview.tsx` (`MaskedLines`) \
+  Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`sends the template, the topology type, and the text as typed, and shows the stored plan`, `offers only templates a device can be created from`, `warns beside each box the model reads, tied to the box`, `does not cut a text over the limit: it says so and sends nothing`, `names the lines the mask cut, with their text while the page has it, and by number after`, `the text of one draft is never shown as another plan's`, `a sign-in that %s is renewed first, once`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_draft_that_makes_no_plan_says_why_and_an_invented_value_is_marked`)
+- **AI-PLAN-20.** The page shows every row and every value of the stored plan, as text and
+  never shortened, by name and never by id: the values all rows hold alike, marks included,
+  once above the list, the rest in it. Nothing of the list scrolls sideways or is cut, from
+  1024 pixels up, whatever the plan holds: a device's own values stand in one cell, each under
+  its label, in as many lines as they need, and its name and what inventory said of it stay in
+  view beside them. It words each mark of AI-PLAN-7, what the template
+  fills, what is missing, a whole number the browser rounds, and the rehearsal's reason. A
+  row the rehearsal took reads `Accepted by inventory`: no word calls a row right. A stored
+  text stands in a box of its own and is announced as a value, which no word of the page is
+  (`PAGE_WORDS`), so a value that is the text `missing` never reads as a missing one. The
+  text above an open plan's list says that `not found in the text` asks for a look, that the
+  person may have typed the value all the same, and that a value without the mark can still
+  be wrong, and on a refined plan what a note about a remark means; no mark holds the button. The assistant's explanation stands apart, labeled as
+  its words, to its person while the plan is open. Names that differ only in case are
+  pointed at. A refined plan names the plan it was made from by its time and marks each
+  value and row that plan had not, and names the rows gone. A name or value that came in with a
+  remark, of this refinement or an earlier one, carries no mark on any row while the plans go
+  on holding it (AI-PLAN-7), and the page cannot tell which row the remark meant; so every row
+  that holds it says so. Where a plan before had it marked, the row says that it was not found
+  in the earlier text, unless it was there already and got the value in the refinement that
+  took the mark off. Every other row says that the assistant put the value on it, and on how
+  many rows it did then, or that a later refinement did. A value that was not in the first text
+  is never without both a mark and such a note. For that the page reads
+  the plans before back to the first draft, 50 at most. When one of them is gone, or there are
+  more, it says from which plan on it knows; when the reading fails, that nothing is marked.
+  In the list, an open plan that a plan of the
+  same page of the list came from reads `replaced by a later plan`. \
+  Enforced in: `frontend/src/components/admin/device-plans/PlanRows.tsx` (`PlanRows`); `frontend/src/components/admin/device-plans/StoredText.tsx` (`StoredText`, `Notes`); `frontend/src/components/admin/device-plans/PlanReview.tsx` (`PlanReview`); `frontend/src/components/admin/device-plans/EarlierPlans.tsx` (`EarlierPlans`); `frontend/src/hooks/useEarlierPlans.ts` (`useEarlierPlans`); `frontend/src/api/devicePlans.ts` (`useEarlierDevicePlans`, `EARLIER_PLANS_MAX`); `frontend/src/components/admin/device-plans/PlanList.tsx` (`PlanList`); `frontend/src/lib/devicePlans.ts` (`PAGE_WORDS`, `planColumns`, `cellOf`, `planChanges`, `valueBefore`, `remarkNotes`) \
+  Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`shows every row, every value, and every mark, the values all rows share once`, `shares a value only when every row has it with the same marks, and never in a plan of one row`, `says what the template fills, with its default, and of a password only that it does`, `renders nothing the model or inventory wrote as markup, and reads odd keys as keys`, `shows names and never an id, in the list, on a plan, and in a failed read`, `a confirmed plan of another person is read, with who made it, and offers nothing`, `marks each value and row the plan before had not, names the rows gone, and the plan by its time`, `says of an unchanged value that lost its mark that only the remark holds it`, `says that nothing is marked when the plan before is gone, and the plan can still be confirmed`, `a plan of the rest names no created device as gone`, `a whole number the browser rounds is said not to be shown exactly`, `two whole numbers the browser rounds alike are not the same for every device, and a rounded default says so`, `asks the browser to keep a value's spaces, wrap it, isolate its direction, and never clip it`, `names that differ only in case are pointed at`, `the list tells an open plan from the one that replaced it, and calls no confirmed one replaced`, `shows the assistant's words to the person who reviews the plan, and to nobody after`); `frontend/src/test/pages/CreateWithAIPageTruth.test.tsx` (`a stored text that is %j changes nothing the page says, and is read as a value`, `the page puts no word of its own among the values that is not in that list, and none reads as a value`, `an empty stored text is said, since its box would show nothing`, `no word of the page calls a row right: one that inventory took says that`, `a mark that an earlier refinement took off is still told on the plan after it`, `follows them back to the first draft, and reads each once`, `says how far back it knows when an earlier one is gone, and marks what it can`, `reads no more than its bound, and says so`); `frontend/src/test/lib/devicePlans.test.ts` (`every value of every row is in exactly one of the two parts`, `an unmarked value that was marked in any plan before is told, and so is every other one that was not in the first text all along`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_plan_is_seen_whole_at_every_width`, `test_a_draft_that_makes_no_plan_says_why_and_an_invented_value_is_marked`)
+- **AI-PLAN-21.** Only the button `Create <n> devices` sends a confirm, for the plan on
+  screen, by its id and fingerprint, once for a double click; Enter in a password box sends
+  nothing. `<n>` leaves out the rows the rehearsal refused, and at 0 there is no button. While
+  a refinement or a confirm is out the button is held, and until the plans before an open one
+  are read or could not be, since what changed is not marked before that. A refined plan replaces the old one on
+  screen and takes nothing over that was typed for it. A person who leaves the plan while its
+  refinement is out and opens it again can confirm it: it is still exactly what it shows
+  (AI-PLAN-9). \
+  Enforced in: `frontend/src/hooks/useConfirmPlan.ts` (`useConfirmPlan`); `frontend/src/components/admin/device-plans/PlanActions.tsx` (`ConfirmBar`); `frontend/src/components/admin/device-plans/PlanReview.tsx` (`PlanReview`); `frontend/src/pages/admin/CreateWithAIPage.tsx` (`DevicePlans`); `frontend/src/hooks/useOneSend.ts` (`useOneSend`) \
+  Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`sends the plan's id and fingerprint and the typed password, once for a double click`, `no other control of the page sends a confirm`, `while a refinement is out nothing can be confirmed, and then only the plan that replaced the list`, `while a confirm is out nothing of the plan can be changed or refined`, `a plan whose every row was refused has no button to create anything`, `another tab confirmed the plan: this one's confirm shows what became of the first`, `the plan was refined in another tab: this tab still confirms what it shows and nothing else`); `frontend/src/test/pages/CreateWithAIPageTruth.test.tsx` (`holds the button until they are read, frees it when they cannot be, and a Retry holds nothing again`, `does not hold the button for good`, `the count on the button is of the rows, whatever the plan counts`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_list_is_drafted_refined_confirmed_once_and_its_rest_planned_again`)
+- **AI-PLAN-22.** A typed password lives in the state of the review alone: not in the address,
+  browser storage, the query or mutation cache, a log, or a toast. It is cleared when the
+  confirm ends, however it ends, and when the page is left. One box for each waiting field
+  serves every device; a device can be given boxes of its own, named by its row, since two
+  names can read alike, and one of those left empty
+  holds the button, since the service would take the common password for it. No box cuts what
+  is pasted into it. The boxes ask password managers to leave them alone; a browser may still
+  offer to save what was typed. \
+  Enforced in: `frontend/src/hooks/useConfirmPlan.ts` (`useConfirmPlan`); `frontend/src/components/admin/device-plans/PlanPasswords.tsx` (`PlanPasswords`); `frontend/src/api/devicePlans.ts` (`useConfirmDevicePlan`); `frontend/src/api/oneTimeSecret.ts` (`useOneTimeSecretRequest`); `frontend/src/lib/devicePlans.ts` (`missingPasswords`, `confirmBody`) \
+  Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`is nowhere but in its box, and nowhere at all after the end: %s`, `is forgotten when the page was left before the confirm ended, and the end is told`, `one box serves every row, a row can have its own, and a refused row is asked for none`, `a device gives its own password up again`, `asks password managers to leave each box alone`); `frontend/src/test/pages/CreateWithAIPageTruth.test.tsx` (`two devices whose names read alike can be told apart where a password is given to one`, `a device named like the words of the box for all has a box of its own that reads otherwise`); `frontend/src/test/lib/devicePlans.test.ts` (`a field keyed like an inherited member is asked for, and sent as its own entry`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_list_is_drafted_refined_confirmed_once_and_its_rest_planned_again`)
+- **AI-PLAN-23.** After a confirm each row says its result with its reason, and the plan's
+  `problem` stands above the counts as an error. A plan being written is read again by itself
+  until it is done, after a failed read too (AI-PLAN-25). `Look again`, shown to every reader while a row is not known,
+  reads the plan (AI-PLAN-14), and `Plan the rest again` asks for AI-PLAN-15 and shows the
+  new plan. \
+  Enforced in: `frontend/src/components/admin/device-plans/PlanReview.tsx` (`PlanReview`); `frontend/src/components/admin/device-plans/PlanActions.tsx` (`EndedPlan`); `frontend/src/api/devicePlans.ts` (`useDevicePlan`); `frontend/src/lib/devicePlans.ts` (`planInFlightSince`, `outcomeSummary`) \
+  Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`says each result with its reason, and a changed device loudly on the plan`, `a plan is read again each time it is opened`, `Look again reads the plan, which settles what was not known`, `Plan the rest again shows the new plan of the rows not created; none is offered when nothing is left`, `a confirm answered while the devices are still being written is read again until it is done`, `after a lost confirm the page keeps reading an open plan until the service has marked it`)
+- **AI-PLAN-24.** Each refusal of the plan routes is shown where it was asked for, in the
+  service's own words; the quota's 429 as AI-UI-2 words it. A `{code, message}` is a refusal
+  whatever its status, a 502 included, since a plan route writes one only when it made no
+  plan and wrote nothing. The browser takes the focus from the button of a request that is
+  out; when the request was refused or its answer lost, the focus goes to where that is told,
+  unless the person went on to another control. When the end of a lost request is known, the
+  focus that was on its notice goes with it: a found plan is told in the same notice, and
+  after a confirm the heading above the results takes it. \
+  Enforced in: `frontend/src/components/admin/device-plans/PlanText.tsx` (`EndNotice`); `frontend/src/components/admin/device-plans/LostAnswers.tsx` (`LostPlans`, `LostConfirm`); `frontend/src/lib/devicePlans.ts` (`planFailureText`); `frontend/src/lib/removalOutcome.ts` (`REFUSES_WITH_A_CODE`) \
+  Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`%s is told in the service's words, and the page stays usable`, `the feature is switched off while the page is open: the confirm says so, and the next status takes the page away`, `the template was deleted: the form no longer holds it, and a confirm of a plan of it is refused`, `the session ended between the review and the confirm: one confirm, one refresh, and what is said is a refusal`); `frontend/src/test/pages/CreateWithAIPageTruth.test.tsx` (`is where the refused %s is told, each time`, `stays with a control the person went on to`); `frontend/src/test/pages/CreateWithAIPageLost.test.tsx` (`stays on the notice, which then says that a plan was made`, `is not taken from a control the person went on to`, `stays on the link of a plan that may be it when another shows beside it`, `goes to the heading above the results when a plan whose confirm was lost %s`, `is not taken from a control when the plan is done`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_refused_confirm_leaves_the_focus_where_it_is_told`)
+- **AI-PLAN-25.** Any other failure, a 2xx that is no whole plan or, for a confirm, another
+  plan included, is never called failed: the page says that the plan may have been made or
+  may still be, or that the devices may have been created, and sends nothing again by itself.
+  A plan is whole when it has as many rows as it counts and no value under a password field. \
+  The page then goes on reading until the end is known or the page is left, wherever in it the
+  person goes: after a lost draft, refinement, or plan of the rest the list, while the list is
+  on screen, until it is certain which plan was made; after a lost confirm the plan, while that
+  is on screen, until the service has marked it and it is done, or says that there is no such
+  plan (`plan_not_found`), which the page then says too. One such
+  read runs at a time. A read that fails, one that is no whole answer or takes over 60
+  seconds included, does not end it: the wait before the next one is as long as reads have
+  been failing, from 4 to 30 seconds, and the page says so. Nothing is read behind a hidden
+  tab. \
+  No plan says which request made it. Just before it sends a request for a new plan the page
+  reads the list, for ten seconds at most, and holds its buttons meanwhile. A plan may be the
+  one of a lost request when it is the person's own, was made from the same plan or, for a
+  draft, from none, and is not one the page had read or was answered before the request, or
+  that another request of the page is known to have made; the page remembers those as long as
+  it is there. Only one that is certain is said to have been made meanwhile: the one plan that
+  may be it, which that read shows was not there, and which no other request that is out or
+  lost may have made. Whether the read shows that goes by the service's clock alone: it held
+  every plan there was, or one older than this. No plan is certain when, at the end of that
+  read, a request for one from the same source that was sent before the page was left and
+  opened again had been neither answered nor refused, however it ended since. Where none is
+  certain the page says that the list holds a plan, or several, newest first, that may be it,
+  picks none, and reads on. A plan is only ever a link, with its devices, template, and time.
+  Once 15 minutes of reads have shown no plan that may be it the page says that none was
+  probably made, and still reads. A plan the person made elsewhere from the same plan after
+  that read, in another tab or before this page was reloaded, cannot be told from the lost one. \
+  A failed read is said with its reason and Retry, never as an empty list or as waiting. An
+  answer that arrives after the person left the screen it was asked on is told in a toast and
+  moves nobody; a second draft waits for the first while the page is open. \
+  Enforced in: `frontend/src/hooks/useLostAnswers.ts` (`useLostAnswers`); `frontend/src/hooks/usePlansRead.ts` (`usePlansRead`); `frontend/src/lib/lostPlans.ts` (`withFoundPlans`, `lostPlans`, `listReadBackTo`); `frontend/src/lib/statusPolling.ts` (`pollUntilKnown`); `frontend/src/lib/devicePlans.ts` (`isDevicePlan`, `isDevicePlanPage`, `planInFlightSince`, `PLAN_GONE_TEXT`, `NEW_PLAN_LOST_TEXT`, `CONFIRM_LOST_TEXT`); `frontend/src/hooks/useNewPlan.ts` (`useNewPlan`); `frontend/src/api/devicePlans.ts` (`useNewestPlans`, `readPlansBeforeARequest`, `useDevicePlan`); `frontend/src/components/admin/device-plans/LostAnswers.tsx` (`LostPlans`, `LostConfirm`, `ReadAgainNote`); `frontend/src/components/admin/device-plans/PlanView.tsx` (`PlanView`); `frontend/src/components/admin/device-plans/PlanList.tsx` (`PlanList`) \
+  Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`%s with %s is said to be not known, never to have failed, and is not sent again`, `a confirm answered with another plan is no answer`, `a confirm whose answer was lost shows what the service recorded`, `a draft whose answer was lost shows in the list when the service has made it, until the next draft`, `the list with %s is said not to be read, never to be empty, and Retry brings it`, `a plan with %s is said not to be read, offers nothing to confirm, and Retry brings it`, `%s %s after the person left the page is told in a toast and moves nobody`, `a draft that ends while another plan is on screen leaves that plan there, and holds a second draft until then`, `a plan with %s is said not to be read, and offers nothing to confirm`); `frontend/src/test/pages/CreateWithAIPageTruth.test.tsx` (`does not end the reading after a lost answer`, `when %s after it fail too`, `waits longer after each failed read, and at most 30 seconds`, `reads nothing behind a hidden tab, and goes on when it is shown again`, `when the sign-in ends and is %s`, `reads nothing once the page is left`, `a lost confirm is still followed after a look at the list`, `a confirm that is lost after the person went to the list is followed when the plan is opened again`, `a lost refinement is told on the plan it was asked from, and on no other`, `a failed read of a plan that nothing waits for is not said to be tried again`, `one read runs at a time when a refinement and then a confirm of one plan were lost`, `a draft that was answered is not taken for the lost one before it, which is still looked for`, `finds the plan while another page of the list is on screen`, `says after 15 minutes of reading that it was probably not made, and reads on`); `frontend/src/test/pages/CreateWithAIPageLost.test.tsx` (`a refinement from before the page was reloaded, and the lost one is still found`, `a refinement this page showed, left with the browser's Back more than five minutes before`, `an old draft of the list, which could not be read when the draft was sent`, `two lost drafts and one plan: neither is said to be probably not made, since the page cannot tell whose it is`, `is shown with its own time where the list could not be read before, opens as itself, and is still told of then`, `is told on the plan it was asked from too, where the page does not say that it reads`, `a request that was refused made no plan, so one after it is the lost one's`, `while it is, the button is held, a second click sends nothing, and nothing can be confirmed`, `a read that is not answered holds the request up for ten seconds, and then it is sent`, `is read no more, the page says that it is gone, and offers nothing to confirm`, `is read no more either when it is opened again and nothing of it is held`, `a 404 of the gateway is no word of the plan: it is still shown, and read on`, `by $way: the plan of the first $route is not said to be made for the second, whose answer was lost`, `a plan opened and left again is the same opening: the first one's plan is not taken for the second's`); `frontend/src/test/hooks/useLostAnswers.test.tsx` (`the page knows every plan it has read, in any page of the list or alone (AI-PLAN-25)`, `and keeps each when the cache has another read in its place, or none`, `$kind; read before: $before; list just before: $list; lost: $lost; then made: $holds`, `a plan that was there before the second request was sent is the first one's, and the next is the second's`, `while another request from the same plan is out, a new plan may be that one's, and its end decides`, `two plans that came at once, for one request, are both shown and neither is picked`, `a plan older than what the list showed then may have been on a later page of it`, `a browser whose clock is %s of the service's says the same`, `a request sent before the page was left and opened again may have made the plan, unless it had ended before the next was sent`, `after a $kind of $source that was out when the page was left, a lost $next is certain only when it was asked from another plan`, `nor is it certain when that request still waited for its own read of the list, or when the page was opened in between`, `one that was answered while the list was read for the next leaves no doubt`, `one that was lost leaves the doubt after its own plan was found too`, `a plan that the read before an earlier request held, and that is deleted since, is not a new one`, `a request lost now is looked for every few seconds, however long another has been`, `another person's plan, and one from another plan, is never it`); `frontend/src/test/lib/statusPolling.test.ts` (`a start that is not known counts as recent, and does not stop the reading`); `frontend/src/test/lib/devicePlans.test.ts` (`a plan whose %s is %s is not`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_draft_whose_answer_is_cut_shows_in_the_list_once_it_is_made`, `test_an_earlier_refinement_is_not_taken_for_one_whose_answer_was_cut`, `test_a_confirm_whose_answer_is_cut_shows_what_was_recorded`, `test_a_confirm_and_the_reads_after_it_are_lost_and_its_end_is_shown_all_the_same`)
+
+**Out of scope.** More than 50 devices from a text and a file of any kind (a table or a CSV
+file of up to 500 devices is section 8.17), templates, device groups, access, ports, cables,
+a conversation, and changing or deleting a device (ADR 0020). The import itself is inventory's
+(`inventory.md`, INV-BULK-31).
 
 ### 8.16 Database connections
 
@@ -3530,6 +3651,8 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
 **Surfaces.** Routes `POST /admin/plans/table/columns` and `POST /admin/plans/table`
 (`services/ai-orchestrator/app/routes/device_plan_tables.py`). The order of the steps is in
 `services/ai-orchestrator/app/services/device_plan_table_flow.py`. No page reaches them yet.
+Create with AI (section 8.15) lists, opens, and confirms a plan made here like any other, and
+shows neither its `source_table` nor a row's `source`, so none of the marks of this section.
 
 **Rules.**
 
@@ -3915,11 +4038,11 @@ availability chunk (200) and timeout (15 s).
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/ai-orchestrator/tests/` (providers, client, resolver, generator, extractor, committer helpers, tools, docs, recipes, device plans, purpose, usage, conversation repo, all with stub providers and mocked HTTP); `tests/unit/test_ai_eval_scoring.py`, `tests/unit/test_compose_settings_wiring.py`, `tests/unit/test_no_yield_inside_cancel_scope.py`, `tests/unit/test_ai_no_wait_in_a_transaction.py`; frontend `frontend/src/test/components/AIDialog.test.tsx`, `AICommitDialog.test.tsx`, `AIAssistantTab.test.tsx`, `AIApplyConfirmModal.test.tsx`, `RecipeDraftPanel.test.tsx`, `frontend/src/test/lib/errors.test.ts`, `frontend/src/test/hooks/usePurposeSuggestion.test.tsx` | No unit test calls a real provider |
+| Unit | `services/ai-orchestrator/tests/` (providers, client, resolver, generator, extractor, committer helpers, tools, docs, recipes, device plans, purpose, usage, conversation repo, all with stub providers and mocked HTTP); `tests/unit/test_ai_eval_scoring.py`, `tests/unit/test_compose_settings_wiring.py`, `tests/unit/test_no_yield_inside_cancel_scope.py`, `tests/unit/test_ai_no_wait_in_a_transaction.py`; frontend `frontend/src/test/components/AIDialog.test.tsx`, `AICommitDialog.test.tsx`, `AIAssistantTab.test.tsx`, `AIApplyConfirmModal.test.tsx`, `RecipeDraftPanel.test.tsx`, `frontend/src/test/pages/CreateWithAIPage.test.tsx`, `CreateWithAIPageTruth.test.tsx`, `frontend/src/test/lib/devicePlans.test.ts`, `frontend/src/test/lib/errors.test.ts`, `frontend/src/test/hooks/usePurposeSuggestion.test.tsx` | No unit test calls a real provider |
 | Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_device_plan_routes.py`, `test_device_plan_table_routes.py`, `test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_assistant_turn_ends_once.py`, `test_assistant_deep_tool_input_route.py`, `test_assistant_loop_ending_tool_call_route.py`, `test_assistant_run_names_route.py`, `test_assistant_unreadable_answers_route.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
 | Integration (running stack) | `tests/integration/test_admin_assistant_devices.py`, `test_admin_assistant_tables.py`, `test_ai_status.py`, `test_ai_provider_wiring.py`, `test_ai_commit_route.py`, `test_ai_commit_outcomes_live.py`, `test_ai_assistant_multi_turn.py`, `test_ai_assistant_tools.py`, `test_ai_assistant_path_names.py`, `test_ai_assistant_run_names.py`, `test_ai_generate_uploads.py`, `test_ai_generate_window.py`, `test_template_identity.py`, `test_recipe_authoring_gate.py`, `test_execution_configure_gate.py`, `test_purpose_review_flow.py` | The gates, CI's integration job, and the nightly run the stack on the scripted AI mock (issue #1408; `docker-compose.ai-mock.yml`, `infra/ai-mock/ai_mock.py`, docs/specs/TESTING.md): every AI path runs there against fixed answers, and the tests named `*_on_the_mock` and the upload tests assert those answers exactly; the unconfigured 503 tests skip there. The tests that judge a real model's own tool-call choices carry `@pytest.mark.ai_model`, skip on the mock, and run only in the opt-in `make test-integration-ai` against a stack whose `.env` names a real provider; no gate runs them (`tests/unit/test_ai_model_marker_wiring.py`, `tests/unit/test_ai_mock_wiring.py`) |
 | Stress and load | `tests/load/locustfile.py` (`DevicePlanner`, `make test-load-device-plans`, and `AssistantCrowd`, `make test-load-assistant-turns`, both in no gate) | Thirty slow device drafts at once beside a quota read, a confirmed plan of 50 devices, and one of 500 from a table, beside device lists, and the list of 100 plans of 500 (AI-PLAN-10, AI-PLAN-14); thirty slow assistant turns at once beside a quota read (AI-POOL-1). No other AI route is called and no archive uploaded. `find_path`'s hop names cost one inventory batch read per call, whatever the hop count, pinned at unit level (`test_a_path_with_many_hops_is_named_in_one_read_of_at_most_the_batch_cap`, AI-TOOL-16); a run list costs one such read and one driver read per distinct driver, at most 8 at once (`test_the_name_reads_are_few_and_carry_the_callers_own_token`, `test_many_distinct_drivers_are_read_once_each_and_a_few_at_a_time`, AI-TOOL-17), and a conversation's seed one topology read. A windowed generation's upstream calls are bounded instead, at unit level: one inventory read and at most three availability requests per template (`test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, AI-GEN-18). The PDF and tgz readers' concurrency caps (AI-UPLOAD-22) are exercised at unit level only (`test_at_most_the_cap_of_children_run_at_once`, `test_at_most_the_cap_of_tgz_children_run_at_once`); a locust scenario of concurrent uploads against the mock (issue #1408's optional item) was left out |
-| Browser end-to-end | `tests/e2e/test_ai_feature_gate.py`, `test_ai_generate_dialog.py`, `test_ai_generate_window_playwright.py`, `test_ai_commit_outcome_playwright.py`, `test_recipe_panel_gate.py`, `test_purpose_classify_playwright.py`, `test_tier2_playwright.py` (`test_assistant_stream_token_by_token`), `test_ai_chat_multi_turn.py` | On the AI mock stack all of them run (each skips only on a stack with no AI provider): the classify test asserts the mock's category exactly, and the chat and stream tests assert the mock's `DEFAULT_ANSWER` in each assistant bubble. `tests/e2e/test_device_config_apply_playwright.py` also opens the tab, with both assistant routes answered in the page |
+| Browser end-to-end | `tests/e2e/test_create_with_ai_playwright.py`, `test_ai_feature_gate.py`, `test_ai_generate_dialog.py`, `test_ai_generate_window_playwright.py`, `test_ai_commit_outcome_playwright.py`, `test_recipe_panel_gate.py`, `test_purpose_classify_playwright.py`, `test_tier2_playwright.py` (`test_assistant_stream_token_by_token`), `test_ai_chat_multi_turn.py` | On the AI mock stack all of them run (each skips only on a stack with no AI provider): the classify test asserts the mock's category exactly, and the chat and stream tests assert the mock's `DEFAULT_ANSWER` in each assistant bubble. `tests/e2e/test_device_config_apply_playwright.py` also opens the tab, with both assistant routes answered in the page |
 | Measurement | `tests/ai_eval/` (`make ai-eval`) | Opt-in, in no gate (AI-EVAL-1) |
 
 The service's provider classes and AIClient are also driven against the mock module itself,
@@ -4146,6 +4269,9 @@ written.
 - A template changed between a confirm's read of it and the import is not seen
   (AI-PLAN-11), and a device the same person made by hand under a planned name, after the
   confirm, counts as the plan's when the import's answer was lost (AI-PLAN-14).
+- The page cannot tell that a value was given to the wrong device: a value that stands
+  as a word anywhere in the text carries no mark (AI-PLAN-7), and the page says above the
+  list that a value without the mark can belong to another device (AI-PLAN-20).
 - No evaluation suite scores how well a real model fills a plan; the tests marked `ai_model`
   in `tests/integration/test_admin_assistant_devices.py` ask one, outside every gate.
 

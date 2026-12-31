@@ -186,7 +186,11 @@ async def get_template(db: AsyncSession, template_id: uuid.UUID) -> DeviceTempla
     return result.scalar_one_or_none()
 
 
-async def create_template(db: AsyncSession, data: TemplateCreate) -> DeviceTemplate:
+async def create_template(
+    db: AsyncSession, data: TemplateCreate, *, created_by: uuid.UUID
+) -> DeviceTemplate:
+    """Store a new template. The one place that inserts one; `created_by` is the account
+    of the request's validated token, and no later write changes it (INV-TPL-30)."""
     await _validate_driver_connection_type(db, data.template_type, data.driver_id)
     template = DeviceTemplate(
         name=data.name,
@@ -201,6 +205,7 @@ async def create_template(db: AsyncSession, data: TemplateCreate) -> DeviceTempl
         part_number=data.part_number,
         sections=[s.model_dump() for s in data.sections],
         poll_interval_seconds=data.poll_interval_seconds,
+        created_by=created_by,
     )
     db.add(template)
     try:

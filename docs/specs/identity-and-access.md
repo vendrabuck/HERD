@@ -2454,7 +2454,7 @@ page and the `/login/sso` page are in section 8.19.
   one at `AuthGuard`, never fetches the page's chunk. \
   Enforced in: `frontend/src/components/guards.tsx` (`AdminGuard`) \
   Pinned by: `frontend/src/test/components/AdminGuard.test.tsx` (`redirects a non-admin user to /topology and renders nothing`, `renders children for an admin user`, `renders children for a superadmin user`, `renders nothing without crashing while unauthenticated`); `frontend/src/test/lazyRoutes.test.tsx` (`a lazy route in the real route table (issue #1340)`)
-- **IAM-UI-7.** Exactly eighteen paths sit behind `AdminGuard` (the seventeen `/admin/*`
+- **IAM-UI-7.** Exactly twenty paths sit behind `AdminGuard` (the nineteen `/admin/*`
   paths and `/reporting`), all inside `AuthGuard`. \
   Enforced in: `frontend/src/routes.tsx` (`appRouteElements`) \
   Pinned by: `frontend/src/test/routes.test.tsx` (`the set of AdminGuard-guarded paths equals the expected list exactly`, `every AdminGuard-guarded path also sits under AuthGuard`, `the only unguarded /admin-prefixed path is the bare /admin redirect`); `tests/e2e/test_admin_guard_redirect_playwright.py` (`test_non_admin_redirected_from_remaining_admin_guarded_paths`)

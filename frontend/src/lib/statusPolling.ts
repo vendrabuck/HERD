@@ -246,3 +246,33 @@ export function pollWhileInFlight<T>(inFlightSince: (data: T) => number | null) 
     return since === null ? false : statusPollInterval(since);
   };
 }
+
+/** The two times of a query's state that say whether its last read failed, and since when. */
+export interface ReadTimes {
+  dataUpdatedAt: number;
+  errorUpdatedAt: number;
+}
+
+/** Whether the last attempt to read, that ended, failed. */
+export const lastReadFailed = (read: ReadTimes) => read.errorUpdatedAt > read.dataUpdatedAt;
+
+/**
+ * A `refetchInterval` for something whose end the page promised to find out, a write whose
+ * answer was lost: like `pollWhileInFlight`, but it starts before a first answer and goes on
+ * after a read that failed, since what lost the write often loses the reads after it. The
+ * wait is then as long as the reads have been failing, so it about doubles each time, up to
+ * `STATUS_POLL_SLOW_INTERVAL_MS`. It ends only when `inFlightSince` says that nothing is in
+ * flight, or with the page. `inFlightSince` is given `undefined` before a first answer.
+ */
+export function pollUntilKnown<T>(inFlightSince: (data: T | undefined) => number | null) {
+  return (query: { state: ReadTimes & { data: T | undefined } }): number | false => {
+    const since = inFlightSince(query.state.data);
+    if (since === null) return false;
+    const usual = statusPollInterval(since);
+    if (!lastReadFailed(query.state)) return usual;
+    const { dataUpdatedAt, errorUpdatedAt } = query.state;
+    // `since` may be the service's clock, or not known (NaN): it counts only where it can be right.
+    const failingFrom = since > dataUpdatedAt && since < errorUpdatedAt ? since : dataUpdatedAt;
+    return Math.max(usual, Math.min(errorUpdatedAt - failingFrom, STATUS_POLL_SLOW_INTERVAL_MS));
+  };
+}

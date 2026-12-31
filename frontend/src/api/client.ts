@@ -1,5 +1,5 @@
 import axios, { type AxiosError, type InternalAxiosRequestConfig } from "axios";
-import { readStoredTokens, useAuthStore, type StoredTokens } from "@/stores/authStore";
+import { readStoredTokens, tokenEndsAt, useAuthStore, type StoredTokens } from "@/stores/authStore";
 import { dropped, isSignedInAs, sameAccount } from "@/lib/signedInAccount";
 import { rejectUnreadableAnswer } from "./answerGuard";
 import { boundWrites } from "./boundWrites";
@@ -258,6 +258,18 @@ export async function freshTokenOfSameAccount(sentAs: string, failure: unknown):
     if (isSignedInAs(null) && currentTokens().accessToken === null) throw error;
     return dropped();
   }
+}
+
+/**
+ * Before a request whose service goes on using the caller's token for `ms`: refreshes one
+ * that ends sooner, through the single flight every 401 uses. It never fails: without a
+ * new token the request is sent all the same, and its own answer says what is wrong.
+ */
+export async function keepSignedInFor(ms: number): Promise<void> {
+  const token = useAuthStore.getState().accessToken;
+  const endsAt = tokenEndsAt(token);
+  if (token === null || endsAt === null || endsAt - Date.now() >= ms) return;
+  await freshTokenOfSameAccount(token, new Error("The access token ends too soon")).catch(() => undefined);
 }
 
 /**
