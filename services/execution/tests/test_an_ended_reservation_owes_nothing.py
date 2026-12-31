@@ -17,7 +17,9 @@ The races are in test_an_ended_reservation_owes_nothing_live_pg.py.
 import functools
 import logging
 import re
+import sqlite3
 import uuid
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -485,6 +487,26 @@ async def test_a_live_reservations_join_on_no_number_is_joined(stage):
     assert await stage.row(rid) == ("ACTIVE", "ACTIVE", stage.n1)
 
 
+async def test_a_claim_taken_between_the_read_and_the_write_is_respected(on_disk):
+    """SQLite has no row locks, so there the write's own question is the whole guard."""
+    rid = await on_disk.layer_row("l1", **L1_HOP)
+    await on_disk.end()
+    engine, claimed = on_disk.sessions.kw["bind"].sync_engine, []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _claimed_first(_conn, _cursor, statement, *_args):
+        if statement.startswith("UPDATE l1_connection_assignments") and not claimed:
+            claimed.append(True)
+            with closing(sqlite3.connect(engine.url.database)) as other, other:
+                other.execute(
+                    "UPDATE l1_connection_assignments "
+                    "SET claimed_until = '2099-01-01 00:00:00.000000'"
+                )
+
+    assert await _settled(on_disk, 5) == 0
+    assert claimed and (await on_disk.read("l1", rid)).status == "FAILED"
+
+
 async def test_the_teardown_settles_its_own_rows_and_no_other_reservations(stage):
     await stage.end()
     mine = [await stage.layer_row("l2", **L2_JOIN), await stage.layer_row("l1", **L1_HOP)]
@@ -698,7 +720,8 @@ RUNS = {
     "by_hand_spelled_another_way": ({"initiator": "retry", "port_a": "1", "port_b": "2"}, False),
     "of_an_earlier_release": ({"initiator": "unknown"}, False),
     "by_hand_of_no_pair": ({**BY_HAND, "action": "status"}, True),
-    "of_another_pair": ({"port_b": "0/0/3"}, True),
+    "of_its_first_port_alone": ({"port_b": "0/0/3"}, True),
+    "of_its_second_port_alone": ({"port_a": "0/0/3"}, True),
     "of_one_of_its_ports_twice": ({"port_b": "0/0/1"}, True),
     "of_a_login": ({"action": "login", "port_a": None, "port_b": None}, True),
     "on_another_switch": ({"device_id": uuid.uuid4()}, True),
