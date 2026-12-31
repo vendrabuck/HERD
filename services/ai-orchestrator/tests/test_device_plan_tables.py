@@ -2,6 +2,7 @@
 the model gets, the judgment of a mapping, and the cells as values (ADR 0020, issue #2608)."""
 
 import dataclasses
+import itertools
 import json
 import random
 import re
@@ -310,7 +311,8 @@ def test_a_line_with_another_count_of_cells_is_marked_and_none_of_it_is_shown(na
         counts.add(len(line) - len(header))
         assert moved.is_whole == (len(line) == len(header)), line
         assert [moved.is_short, moved.is_long, moved.has_extra].count(True) == (not moved.is_whole)
-        message, _ = _question(columns.shown_columns(table, FIELDS))
+        # Released: only the count of cells keeps the line from the model here.
+        message, _ = _question(columns.shown_columns(table, FIELDS, released=_open(table)))
         assert "leaf-02" in message
         assert moved.is_whole or "M-" not in message, line
         [row, _] = cells.table_rows(table, ColumnMapping(1, {"ip": 2, "note": 4}), FIELDS, {})
@@ -484,6 +486,121 @@ def test_the_model_gets_five_whole_rows_of_the_open_columns_masked_and_cut():
     assert shown[3].sample[0] == "password: [redacted]"
     assert [len(cell) for cell in shown[3].sample[1:]] == [80] * 4
     assert all(column.sample == [] for column in shown if column.held_back)
+
+
+def _open(table):
+    """Every column a person may release."""
+    numbers = [column.number for column in table.columns]
+    return [
+        n for n in numbers if not columns.held_back_by_header(table.columns[n - 1].header, FIELDS)
+    ]
+
+
+def _why(table, released=(), marked=()):
+    return [c.held_back for c in columns.shown_columns(table, FIELDS, marked, released)]
+
+
+UNCLEAR = "header_unclear"
+
+
+@pytest.mark.parametrize("at", range(4))
+def test_a_title_taken_for_the_header_shows_the_model_no_column_of_passwords(at):
+    """Every title that leaves a column without a name, and the one that names them all, with
+    up to two more lines of it, over a password column at every place."""
+    names, cells_of = ["name", "ip", "note"], ["leaf-1", "10.0.0.1", "x"]
+    names.insert(at, "password")
+    cells_of.insert(at, "S3cret")
+    for given in itertools.product(["", "Export"], repeat=4):
+        for more in ([], [["", "Site", "", ""]], [["Union City", "", "", ""], ["", "", "x", ""]]):
+            above = [list(given), *more]
+            if not any(given) or (all(given) and more):
+                continue
+            text = "\n".join(",".join(line) for line in (*above, names, cells_of, cells_of))
+            table = _read(text, "comma")
+            assert table.header_line == 1
+            shown = columns.shown_columns(table, FIELDS)
+            assert "S3cret" not in _question(shown)[0]
+            assert shown[at].held_back == UNCLEAR and shown[at].sample == []
+            if not all(given):
+                assert {column.held_back for column in shown} == {UNCLEAR}
+            # Named by its line, the real header holds the password back by its name.
+            real = _read(text, "comma", len(above) + 1)
+            assert [w for w in _why(real) if w] == ["password_field"]
+
+
+def test_no_cell_of_a_column_without_a_name_is_shown_unless_it_is_released():
+    chosen = random.Random(4)
+    offered = held = 0
+    for _ in range(1500):
+        width = chosen.randrange(2, 6)
+        header = [chosen.choice(["", f"head{n}"]) for n in range(1, width + 1)]
+        body = [[f"c{n}-{line}." for n in range(1, width + 1)] for line in range(3)]
+        for line in body:
+            line[chosen.randrange(width)] = ""
+        for _ in range(chosen.randrange(3)):
+            body[chosen.randrange(3)].append("")
+        header_line = 0 if chosen.random() < 0.2 or not any(header) else None
+        lines = body if header_line == 0 else [header, *body]
+        table = _read("\n".join(",".join(line) for line in lines), "comma", header_line)
+        numbers = range(1, len(table.columns) + 1)
+        released = {n for n in numbers if chosen.random() < 0.4}
+        message, tool = _question(columns.shown_columns(table, FIELDS, released=released))
+        choices = tool.input_schema["properties"]["name_column"]["enum"]
+        for n in numbers:
+            named = header_line is None and header[n - 1]
+            if n not in released and not named:
+                assert f"c{n}-" not in message and f'"number": {n},' not in message
+                assert n not in choices
+                held += 1
+            else:
+                offered += n in choices
+    assert offered > 1000 and held > 1000
+
+
+@pytest.mark.parametrize(
+    ("text", "header_line", "why"),
+    [
+        ("name,ip\nleaf,1\n", None, [None, None]),
+        # No header, or a device where it should be.
+        ("leaf,1\nspine,2\n", 0, [UNCLEAR, UNCLEAR]),
+        ("leaf,10.0.0.1\nspine,10.0.0.2\n", None, [UNCLEAR, UNCLEAR]),
+        # A column of numbers in front, as some programs write it.
+        (",name,ip\n0,leaf,1\n", None, [UNCLEAR] * 3),
+        # A cell past the header in a line that is marked anyway names nothing.
+        ("name,ip,,\nleaf,1,,\nspine,a,b,,\n", None, [None, None, UNCLEAR]),
+        ("name,ip,,\nleaf,1,,\nspine,a,b,\n", None, [UNCLEAR] * 3),
+        # The line under the header may be the header.
+        ("Lab,Site,May\nname,password,ip\nleaf,x,1\n", None, [None, UNCLEAR, None]),
+        ("name,PW,\nleaf,x,1\n", None, [UNCLEAR, "credential_name", UNCLEAR]),
+    ],
+)
+def test_a_column_is_held_back_where_its_name_cannot_be_relied_on(text, header_line, why):
+    table = _read(text, "comma", header_line)
+    assert _why(table) == why
+    opened = _why(table, released=_open(table))
+    assert [kept for kept in opened if kept] == [
+        kept for kept in why if kept not in (None, UNCLEAR)
+    ]
+    # The person's own mark is the stronger one, and says so.
+    assert _why(table, marked={1})[0] == "marked"
+
+
+@pytest.mark.parametrize(
+    ("released", "marked", "says"),
+    [
+        ({5}, (), "The assistant cannot get column 5: its header names a credential."),
+        ({1}, {1}, "The assistant cannot get column 1: it is held back by you."),
+        ({6}, (), "There is no column 6 in this table."),
+        ((), {0}, "There is no column 0 in this table."),
+    ],
+)
+def test_a_release_opens_no_column_its_header_or_the_person_holds_back(released, marked, says):
+    with pytest.raises(PlanRefused) as raised:
+        columns.shown_columns(TABLE, FIELDS, marked, released)
+    assert (raised.value.code, raised.value.message) == (
+        "mapping_not_usable",
+        f"{says} No plan was made.",
+    )
 
 
 def _asked(marked=(), filled=()):

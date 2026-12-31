@@ -130,7 +130,7 @@ export interface DevicePlan extends DevicePlanSummary {
 export interface DevicePlanTableColumn {
   number: number;
   header: string;
-  held_back: "password_field" | "credential_name" | "marked" | null;
+  held_back: "password_field" | "credential_name" | "marked" | "header_unclear" | null;
   sample: string[];
   trimmed: number;
 }

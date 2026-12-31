@@ -90,8 +90,8 @@ to `reservations.md`.
 | POST | `/recipes/draft/{id}/refine` | admin or superadmin, feature on | 200 | AI-RECIPE-1 to AI-RECIPE-4, AI-RECIPE-8 to AI-RECIPE-11, AI-RECIPE-13, AI-RECIPE-14 |
 | GET | `/recipes/draft/{id}` | admin or superadmin, feature on | 200 | AI-RECIPE-1 to AI-RECIPE-3, AI-RECIPE-10, AI-RECIPE-11, AI-RECIPE-12 |
 | POST | `/admin/plans` | admin or superadmin, feature on | 201 | AI-PLAN-1 to AI-PLAN-8, AI-PLAN-10, AI-PLAN-17, AI-QUOTA-2 |
-| POST | `/admin/plans/table/columns` | admin or superadmin, feature on | 200 | AI-TABLE-1, AI-TABLE-3 to AI-TABLE-6, AI-PLAN-1, AI-PLAN-2, AI-PLAN-4 |
-| POST | `/admin/plans/table` | admin or superadmin, feature on | 201 | AI-TABLE-1 to AI-TABLE-11, AI-PLAN-1 to AI-PLAN-4, AI-PLAN-8 to AI-PLAN-10, AI-PLAN-17, AI-QUOTA-2 |
+| POST | `/admin/plans/table/columns` | admin or superadmin, feature on | 200 | AI-TABLE-1, AI-TABLE-3 to AI-TABLE-6, AI-TABLE-13, AI-PLAN-1, AI-PLAN-2, AI-PLAN-4 |
+| POST | `/admin/plans/table` | admin or superadmin, feature on | 201 | AI-TABLE-1 to AI-TABLE-11, AI-TABLE-13, AI-PLAN-1 to AI-PLAN-4, AI-PLAN-8 to AI-PLAN-10, AI-PLAN-17, AI-QUOTA-2 |
 | POST | `/admin/plans/{id}/refine` | the plan's person, feature on | 201 | AI-PLAN-1 to AI-PLAN-10, AI-PLAN-16, AI-PLAN-17, AI-QUOTA-2 |
 | POST | `/admin/plans/{id}/again` | the plan's person, feature on | 201 | AI-PLAN-1, AI-PLAN-2, AI-PLAN-4, AI-PLAN-8, AI-PLAN-10, AI-PLAN-14 to AI-PLAN-17 |
 | POST | `/admin/plans/{id}/confirm` | the plan's person, feature on | 200 | AI-PLAN-1, AI-PLAN-2, AI-PLAN-9 to AI-PLAN-14, AI-PLAN-16, AI-PLAN-17 |
@@ -3505,7 +3505,8 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   422 `no_header_line`. An empty header reads "Column 4". Columns at the end with neither a
   header nor a cell do not count. Lines that are empty, lines above the header, and for each
   column the cells that lost spaces are counted in the answer. A header line that holds an
-  address is reported (`header_looks_like_device`), since the table may have none. A table
+  address is reported (`header_looks_like_device`), since the table may have none (what it
+  does to the columns: AI-TABLE-13). A table
   with no row is 422 `no_rows`. \
   Enforced in: `services/common/herd_common/csv_import.py` (`read_csv_table`); `services/ai-orchestrator/app/services/device_plan_table.py` (`read_table`, `_find_separator`, `_width`) \
   Pinned by: `services/common/tests/test_csv_import.py` (`test_a_table_written_with_any_quoting_and_line_end_reads_back_as_it_was`, `test_a_quotation_mark_against_the_rules_names_the_line_the_row_began_on`, `test_a_space_before_the_mark_that_opens_a_cell_is_told_from_a_quoted_space`, `test_both_readers_hold_the_one_lock_while_they_read`); `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_a_file_that_is_not_utf_8_text_is_refused`, `test_the_separator_that_fits_every_row_is_found`, `test_where_none_or_more_than_one_separator_fits_the_person_is_asked`, `test_a_title_above_the_header_is_counted_and_does_not_hide_the_separator`, `test_spaces_at_the_ends_are_removed_and_counted_for_each_column`, `test_a_first_line_with_an_address_looks_like_a_device`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_table_with_no_header_says_so_and_loses_no_device`)
@@ -3523,7 +3524,7 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   marked; `table/columns` names it by its header, so that the person can tell which one it
   is, and shows no cell of it. A column of passwords under a header none of these knows is
   seen only by the person: `table/columns` shows exactly the cells the assistant would get
-  before it gets them. \
+  before it gets them. Where no header can be relied on, AI-TABLE-13 holds the column back. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_columns.py` (`held_back_by_header`, `CREDENTIAL_HEADER_WORDS`, `CREDENTIAL_WORD_ENDINGS`, `shown_columns`); `services/common/herd_common/config_redaction.py` (`key_is_credential`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_every_word_of_the_lists_holds_its_column_back_in_any_case_and_company`, `test_a_word_is_found_whatever_ends_it_and_begins_the_next`, `test_a_password_field_is_known_by_its_key_and_its_label_however_they_are_written`, `test_the_key_and_the_label_of_a_password_field_hold_a_column_back`, `test_an_honest_header_is_not_held_back`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_no_cell_and_no_header_of_a_held_back_column_goes_anywhere`, `test_no_model_is_asked_when_every_column_is_held_back`)
 - **AI-TABLE-6.** The model gets the template as AI-PLAN-5 says, without the fields given one
@@ -3584,6 +3585,19 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   `source_table` and each row's `source` over and leaves out the lines of AI-TABLE-10. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`refine`, `again`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_plan_from_a_table_is_not_refined_and_the_rest_of_it_is_planned_again`, `test_lines_with_too_many_cells_are_never_planned_again`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_the_rest_of_a_plan_is_made_again_beside_its_confirm`)
+- **AI-TABLE-13.** A column whose name cannot be relied on is held back too
+  (`header_unclear`): one without a header; one with a credential's name in the line under
+  the header, which may be the real header; and every column when the table has no header,
+  when its header line holds an address, or when that line gives no name to a column in which
+  a line with the header's count of cells has something, as a title above the headers does.
+  The person opens such a column by its number (`released`, a part of both routes), and no
+  other: a number the table does not have, a column its header holds back, and one the person
+  marked are 422 `mapping_not_usable`. `table/columns` shows the cells of a released column,
+  the same ones `table` sends for the same table read the same way. When no column is left to
+  show and one is held back for this, the answer is 422 `headers_unclear` and no model is
+  asked. A `mapping` by hand needs no release. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_table.py` (`Table`); `services/ai-orchestrator/app/services/device_plan_columns.py` (`_unclear_columns`, `_held_back`, `headers_unclear`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`_ask_for_the_mapping`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_a_title_taken_for_the_header_shows_the_model_no_column_of_passwords`, `test_no_cell_of_a_column_without_a_name_is_shown_unless_it_is_released`, `test_a_column_is_held_back_where_its_name_cannot_be_relied_on`, `test_a_release_opens_no_column_its_header_or_the_person_holds_back`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_the_model_is_not_asked_about_a_table_whose_headers_are_unclear`, `test_the_real_header_line_opens_the_columns_and_holds_the_passwords_back`, `test_a_released_column_is_shown_first_and_the_model_gets_exactly_that`, `test_a_release_that_cannot_be_kept_is_refused_before_the_model`)
 
 **Out of scope.** Excel files, a table fetched from an address, rows of more than one
 template or topology type, columns split or joined into a value, changing a device that
@@ -3676,7 +3690,7 @@ stream opens are `error` frames, listed at the end.
 | 504 | `Reservation seed gather exceeded its deadline` | seed read past 30 seconds | AI-CONV-1 |
 | 403 | `The AI assistant for administrators is disabled` | a device plan route with the setting off | AI-PLAN-1 |
 | 422 | `{code, message}`: `template_not_usable`, `no_devices`, `too_many_devices`, `password_missing`, `unknown_password_field` | a device plan that cannot be made, or a confirm without the right passwords | AI-PLAN-4, AI-PLAN-6, AI-PLAN-12 |
-| 422 | `{code, message}`: `table_not_text`, `table_not_read`, `separator_unclear`, `no_header_line`, `no_rows`, `too_many_rows`, `too_many_columns`, `no_name_column`, `mapping_not_usable`, `no_row_to_check` | a table that cannot be read, or a mapping that cannot be used | AI-TABLE-3, AI-TABLE-4, AI-TABLE-7, AI-TABLE-8, AI-TABLE-10 |
+| 422 | `{code, message}`: `table_not_text`, `table_not_read`, `separator_unclear`, `no_header_line`, `no_rows`, `too_many_rows`, `too_many_columns`, `no_name_column`, `headers_unclear`, `mapping_not_usable`, `no_row_to_check` | a table that cannot be read, or a mapping that cannot be used | AI-TABLE-3, AI-TABLE-4, AI-TABLE-7, AI-TABLE-8, AI-TABLE-10, AI-TABLE-13 |
 | 413 | the shared `body_too_large` list | a table over 1 MiB | AI-TABLE-3 |
 | 502 | `{code, message}`: `mapping_unreadable` | the assistant's answer is no whole mapping of the offered columns | AI-TABLE-7 |
 | 409 | `{code, message}`: `made_from_a_table` | the refinement of a plan made from a table | AI-TABLE-12 |
@@ -3994,9 +4008,12 @@ written.
   which is stored and which every admin reads once the plan is confirmed, or in the
   explanation, which is stored until then. A value under a password field's key never does.
 - A column of passwords in a table is held back by its header or by the person (AI-TABLE-5).
-  Under a header neither knows, in a table read with another separator than its own, or with a
-  data line taken for the header, its cells reach the model as the person was shown them, and
-  so does the header, which the plan keeps when the column is not held back. In a line with
+  Under a header neither knows, in a table read with another separator than its own, or under
+  a line taken for the header that names every column, holds no address, and does not stand
+  right above the real one (a data line without an address, a title of two such lines), its
+  cells reach the model as the person was shown them, and so does the header, which the plan
+  keeps when the column is not held back. HERD cannot tell whether the person looked before
+  they released a column (AI-TABLE-13). In a line with
   fewer cells than the header a cell left out in the middle moves the ones after it, a password
   among them, into the field before; the row is marked (`short_line`) and shown. A line with
   one separator too many inside a value and one cell left out has the header's count: its

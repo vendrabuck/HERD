@@ -429,6 +429,71 @@ async def test_empty_cells_at_the_end_hide_no_line_whose_cells_may_have_moved(
     assert [row["source"][mark] for row in plan["rows"]] == [True, False]
 
 
+TITLED = "Inventory export,,,\nname,ip,password,rack\nleaf-01,10.0.0.1,S3cret,r1\n"
+
+
+@pytest.mark.parametrize(
+    ("table", "parts", "line"),
+    [
+        (TITLED, {}, "line 1 holds the headers"),
+        ("leaf-01,10.0.0.1,S3cret\nleaf-02,10.0.0.2,S3cret\n", {}, "line 1 holds the headers"),
+        ("leaf-01,r1,S3cret\nleaf-02,r2,S3cret\n", {"header_line": "0"}, "have no headers"),
+    ],
+)
+async def test_the_model_is_not_asked_about_a_table_whose_headers_are_unclear(
+    world, table, parts, line
+):
+    shown = (await _columns(world, table, **parts)).json()
+    assert {column["held_back"] for column in shown["columns"]} == {"header_unclear"}
+    assert "S3cret" not in json.dumps([column["sample"] for column in shown["columns"]])
+    resp = await _draft(world, table, **parts)
+    assert _refusal(resp) == (422, "headers_unclear")
+    assert line in resp.json()["detail"]["message"]
+    assert not world.model.calls and not world.inventory.imports and not await _stored()
+    # The person can still choose the columns, and no model hears of the table.
+    plan = await _plan(world, table, mapping=mapped(1, ip=2), **parts)
+    assert "S3cret" not in json.dumps(plan["source_table"]) and not world.model.calls
+
+
+async def test_the_real_header_line_opens_the_columns_and_holds_the_passwords_back(world):
+    world.model.answer = {**mapped(1, ip=2), "explanation": "x"}
+    plan = await _plan(world, TITLED, header_line="2")
+    assert [row["name"] for row in plan["rows"]] == ["leaf-01"]
+    assert plan["source_table"]["lines_above"] == 1
+    assert "S3cret" not in world.model.sent() and "Inventory export" not in world.model.sent()
+
+
+async def test_a_released_column_is_shown_first_and_the_model_gets_exactly_that(world):
+    table = "leaf-01,10.0.0.1,zone-9\nleaf-02,10.0.0.2,zone-8\n"
+    parts = {"header_line": "0", "released": ["1", "2"]}
+    shown = (await _columns(world, table, **parts)).json()["columns"]
+    assert shown == [
+        _column(1, "Column 1", None, ["leaf-01", "leaf-02"]),
+        _column(2, "Column 2", None, ["10.0.0.1", "10.0.0.2"]),
+        _column(3, "Column 3", "header_unclear", []),
+    ]
+    world.model.answer = {**mapped(1, ip=2), "explanation": "x"}
+    plan = await _plan(world, table, **parts)
+    assert [row["values"] for row in plan["rows"]] == [{"ip": "10.0.0.1"}, {"ip": "10.0.0.2"}]
+    assert plan["source_table"]["columns"][2] == {**_used(3, None), "use": "held_back"}
+    asked = world.model.sent()
+    for column in shown:
+        line = json.dumps({key: column[key] for key in ("number", "header", "sample")})
+        assert (line in asked) == (column["held_back"] is None)
+    assert "zone-" not in asked and "Column 3" not in asked
+
+
+@pytest.mark.parametrize(
+    "parts", [{"released": ["2"]}, {"released": ["9"]}, {"released": ["1"], "held_back": ["1"]}]
+)
+async def test_a_release_that_cannot_be_kept_is_refused_before_the_model(world, parts):
+    table = "Name,PW,Rack\nleaf-01,S3cret,r1\n"
+    assert _refusal(await _draft(world, table, **parts)) == (422, "mapping_not_usable")
+    if "held_back" not in parts:
+        assert _refusal(await _columns(world, table, **parts)) == (422, "mapping_not_usable")
+    assert not world.model.calls and not await _stored()
+
+
 async def test_a_column_the_person_maps_by_hand_is_copied_and_the_model_never_hears_of_it(world):
     table = "Name,Asset key\nleaf-01,password: K-77\n"
     plan = await _plan(world, table, mapping=mapped(1, ip=2))

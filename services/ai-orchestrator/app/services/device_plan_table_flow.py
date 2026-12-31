@@ -34,8 +34,8 @@ from app.services.device_plan_columns import (
     ShownColumn,
     build_mapping_tool,
     filled_values,
+    headers_unclear,
     mapping_message,
-    mapping_not_usable,
     mapping_unreadable,
     no_name_column,
     read_mapping,
@@ -59,11 +59,13 @@ ANSWER_CUT_TEXT = (
 
 @dataclass(frozen=True)
 class GivenTable:
-    """The table as it was sent, and how the person says it is to be read."""
+    """The table as it was sent, how the person says it is to be read, and which columns
+    with an unclear header they let the assistant see."""
 
     raw: bytes = field(repr=False)
     separator: SeparatorName | None = None
     header_line: int | None = None
+    released: tuple[int, ...] = ()
 
 
 async def _read(given: GivenTable) -> Table:
@@ -75,7 +77,8 @@ async def read_columns(
 ) -> tuple[Table, list[ShownColumn]]:
     table = await _read(given)
     template = await template_to_draft_on(person, template_id)
-    return table, shown_columns(table, usable_template_fields(template))
+    fields = usable_template_fields(template)
+    return table, shown_columns(table, fields, released=given.released)
 
 
 async def draft_from_table(
@@ -98,14 +101,11 @@ async def draft_from_table(
     table = await _read(given)
     template = await template_to_draft_on(person, template_id)
     fields = usable_template_fields(template)
-    unknown = set(marked) - {column.number for column in table.columns}
-    if unknown:
-        raise mapping_not_usable(f"There is no column {min(unknown)} in this table to hold back.")
     filled = filled_values(fill, fields)
-    columns = shown_columns(table, fields, marked)
+    columns = shown_columns(table, fields, marked, given.released)
     if asked is None:
         mapping, explanation = await _ask_for_the_mapping(
-            db, ai, person, template["name"], fields, filled, columns
+            db, ai, person, template["name"], fields, filled, columns, table.header_line
         )
         mapped_by = "assistant"
     else:
@@ -132,10 +132,12 @@ async def _ask_for_the_mapping(
     fields: list[PlanField],
     filled: Mapping[str, Any],
     columns: list[ShownColumn],
+    header_line: int,
 ) -> tuple[ColumnMapping, str]:
     offered = [column for column in columns if column.held_back is None]
     if not offered:
-        raise no_name_column()
+        unclear = any(column.held_back == "header_unclear" for column in columns)
+        raise headers_unclear(header_line) if unclear else no_name_column()
     open_fields = [field for field in fields if field.key not in filled]
     message = mapping_message(template_name, open_fields, offered)
     answer = await answer_of_the_model(

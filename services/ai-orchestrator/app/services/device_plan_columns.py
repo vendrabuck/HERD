@@ -76,7 +76,7 @@ Rules:
 
 # --- What is held back, and what is shown ------------------------------------------------
 
-HeldBack = Literal["password_field", "credential_name", "marked"]
+HeldBack = Literal["password_field", "credential_name", "marked", "header_unclear"]
 
 
 @dataclass(frozen=True)
@@ -143,17 +143,56 @@ def shown_text(text: str) -> str:
     return bounded(redact_command_text(text)[0], SHOWN_MAX_LENGTH)
 
 
+def _unclear_columns(table: Table, fields: Sequence[PlanField]) -> set[int]:
+    """The columns whose name cannot be relied on, so that a password may stand in them and no
+    name would tell: all of them under an unclear header, one without a name, and one with a
+    credential's name in the line under the header, which may be the real one."""
+    if table.is_header_unclear:
+        return {column.number for column in table.columns}
+    below = table.rows[0].cells
+    return {column.number for column in table.columns if not column.is_named} | {
+        number for number, cell in enumerate(below, start=1) if held_back_by_header(cell, fields)
+    }
+
+
+def _held_back(
+    column: Column,
+    fields: Sequence[PlanField],
+    marked: Collection[int],
+    unclear: Collection[int],
+    released: Collection[int],
+) -> HeldBack | None:
+    """THE judgment of a column: why the assistant does not get it, or None. The person's
+    release opens a column whose header is unclear, and no other."""
+    by_header = held_back_by_header(column.header, fields)
+    if column.number in released and (by_header or column.number in marked):
+        why = "its header names a credential" if by_header else "it is held back by you"
+        raise mapping_not_usable(f"The assistant cannot get column {column.number}: {why}.")
+    if column.number in marked:
+        return "marked"
+    if by_header is None and column.number in unclear and column.number not in released:
+        return "header_unclear"
+    return by_header
+
+
 def shown_columns(
-    table: Table, fields: Sequence[PlanField], marked: Collection[int] = ()
+    table: Table,
+    fields: Sequence[PlanField],
+    marked: Collection[int] = (),
+    released: Collection[int] = (),
 ) -> list[ShownColumn]:
     """Every column, with the sample the assistant would get: the first lines that have the
     header's count of cells. A line with another count can hold a password under a neighbour
-    of its column."""
+    of its column. `marked` are the columns the person holds back, `released` those with an
+    unclear header that the assistant may get all the same."""
+    unknown = {*marked, *released} - {column.number for column in table.columns}
+    if unknown:
+        raise mapping_not_usable(f"There is no column {min(unknown)} in this table.")
+    unclear = _unclear_columns(table, fields)
     whole = [row for row in table.rows if row.is_whole][:SAMPLE_ROWS]
     shown = []
     for column in table.columns:
-        by_header = held_back_by_header(column.header, fields)
-        held_back = "marked" if column.number in marked else by_header
+        held_back = _held_back(column, fields, marked, unclear, released)
         sample = [] if held_back else [shown_text(row.cells[column.number - 1]) for row in whole]
         shown.append(
             ShownColumn(column.number, shown_text(column.header), held_back, sample, column.trimmed)
@@ -253,6 +292,21 @@ def no_name_column() -> PlanRefused:
         422,
         "no_name_column",
         "No column was recognized as the device's name, so no plan was made. Choose it.",
+    )
+
+
+def headers_unclear(header_line: int) -> PlanRefused:
+    what = (
+        f"HERD cannot tell whether line {header_line} holds the headers"
+        if header_line
+        else "The columns of this table have no headers"
+    )
+    return PlanRefused(
+        422,
+        "headers_unclear",
+        f"{what}, so the assistant was shown nothing and no plan was made. Name the line that "
+        "holds the headers, say which columns the assistant may see, or choose the columns "
+        "yourself.",
     )
 
 

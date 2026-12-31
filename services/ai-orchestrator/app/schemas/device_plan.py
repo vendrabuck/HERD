@@ -79,7 +79,10 @@ FillRequest = Annotated[
 class TableColumnResponse(BaseModel):
     number: int
     header: str = Field(description='"Column 4" where the table gives none.')
-    held_back: HeldBack | None = Field(description="Why the assistant would not get the column.")
+    held_back: HeldBack | None = Field(
+        description="Why the assistant would not get the column. The person can release one "
+        "whose header is unclear (`header_unclear`), and no other."
+    )
     sample: list[str] = Field(
         description="Its cells as the assistant would get them; none for a column held back."
     )

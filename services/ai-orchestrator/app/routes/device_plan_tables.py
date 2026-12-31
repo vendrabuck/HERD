@@ -53,6 +53,13 @@ async def the_table(
         int | None,
         Form(ge=0, description="Absent: the first line that is not empty. 0: no header."),
     ] = None,
+    released: Annotated[
+        list[int],
+        Form(
+            description="The columns with an unclear header that the assistant may get all the "
+            "same; repeat the part for each."
+        ),
+    ] = [],  # noqa: B006
 ) -> flow.GivenTable:
     """The table of the form. One byte past the limit is read, so a longer file is refused
     exactly at it, whatever the request body limit is."""
@@ -61,7 +68,7 @@ async def the_table(
         raise HTTPException(
             status.HTTP_413_CONTENT_TOO_LARGE, [body_too_large_error(TABLE_MAX_BYTES)]
         )
-    return flow.GivenTable(raw, separator, header_line)
+    return flow.GivenTable(raw, separator, header_line, tuple(released))
 
 
 def ai_client_maker() -> Callable[[], AIClient]:
@@ -85,7 +92,8 @@ async def read_table_columns(
     person: Person = Depends(the_person),
 ) -> TableColumnsResponse:
     """Show the columns of a table, which of them are held back, and exactly the cells the
-    assistant would get. Asks no model, stores nothing, and reads only the template."""
+    assistant would get, those of `released` columns among them. Asks no model, stores
+    nothing, and reads only the template."""
     try:
         table, columns = await flow.read_columns(person, template_id, given)
     except PlanRefused as exc:

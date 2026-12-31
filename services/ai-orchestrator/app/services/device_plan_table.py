@@ -30,8 +30,9 @@ SEPARATORS: dict[SeparatorName, str] = {"comma": ",", "tab": "\t", "semicolon": 
 @dataclass(frozen=True)
 class Column:
     number: int
-    # "Column 4" where the table gives none.
+    # "Column 4" where the table gives none, and then not `is_named`.
     header: str
+    is_named: bool
     # How many of its cells, the header among them, lost spaces at an end.
     trimmed: int
 
@@ -72,6 +73,19 @@ class Table:
     lines_above: int
     columns: list[Column]
     rows: list[TableRow]
+
+    @property
+    def is_header_unclear(self) -> bool:
+        """Whether no name of a column can be relied on: there is no header, or the line
+        taken for it looks like a device, or it leaves cells without a name, as a title above
+        the headers does. The cells of a line whose count is off say nothing here."""
+        whole = [row for row in self.rows if row.is_whole]
+        return self.header_looks_like_device or any(
+            row.cells[column.number - 1]
+            for column in self.columns
+            if not column.is_named
+            for row in whole
+        )
 
 
 def read_table(raw: bytes, separator: SeparatorName | None, header_line: int | None) -> Table:
@@ -231,6 +245,7 @@ def _columns(header: CsvRow | None, body: Sequence[CsvRow], width: int) -> list[
             Column(
                 number=index + 1,
                 header=given or f"Column {index + 1}",
+                is_named=bool(given),
                 trimmed=sum(cell != cell.strip() for cell in cells),
             )
         )
