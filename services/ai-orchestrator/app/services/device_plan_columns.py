@@ -46,11 +46,17 @@ CREDENTIAL_HEADER_WORDS = frozenset(
     {
         *("pw", "pwd", "pass", "cred", "creds", "credential", "pin", "passwort", "kennwort"),
         *("passcode", "passkey", "pswd", "otp", "authkey", "privkey"),
-        *("adminpass", "loginpass", "rootpass", "sshpass", "userpass"),
     }
 )
-# A word that ends in one of these names a credential too: `rootpw`. Not `pass`: `bypass`.
-CREDENTIAL_WORD_ENDINGS = ("pw", "pwd")
+# A word that ends in one of these names a credential too (`rootpw`, `enablepass`), but for
+# the honest words that do.
+CREDENTIAL_WORD_ENDINGS = ("pw", "pwd", "pass")
+HONEST_WORDS = frozenset(
+    {
+        *("bypass", "compass", "encompass", "overpass", "surpass", "trespass", "underpass"),
+        *("allpass", "bandpass", "highpass", "lowpass"),
+    }
+)
 # Where a word of a header ends though no sign stands there: `loginPw`, `SSHPass`, `pwd1`.
 # The `Ns` of `adminPINs` begins no word.
 _CASE_BOUNDARY = re.compile(
@@ -143,7 +149,7 @@ def held_back_by_header(header: str, fields: Iterable[PlanField]) -> HeldBack | 
         any(map(key_is_credential, (header, *words)))
         # The whole header as one word too: `P/W`.
         or CREDENTIAL_HEADER_WORDS & {*words, _letters(header)}
-        or any(word.endswith(CREDENTIAL_WORD_ENDINGS) for word in words)
+        or any(word.endswith(CREDENTIAL_WORD_ENDINGS) for word in words - HONEST_WORDS)
     ):
         return "credential_name"
     return None

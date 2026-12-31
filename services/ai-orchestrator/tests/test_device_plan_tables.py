@@ -423,13 +423,20 @@ def test_every_word_of_the_lists_holds_its_column_back_in_any_case_and_company(w
         assert columns.held_back_by_header(header, []) == "credential_name", header
 
 
-def test_the_words_this_feature_adds_are_the_ones_the_issue_names_and_a_few_joined_ones():
+def test_the_words_this_feature_adds_are_the_ones_the_issue_names_and_a_few_more():
     assert columns.CREDENTIAL_HEADER_WORDS == {
         *("pw", "pwd", "pass", "cred", "creds", "credential", "pin", "passwort", "kennwort"),
         *("passcode", "passkey", "pswd", "otp", "authkey", "privkey"),
-        *("adminpass", "loginpass", "rootpass", "sshpass", "userpass"),
     }
-    assert columns.CREDENTIAL_WORD_ENDINGS == ("pw", "pwd")
+    assert columns.CREDENTIAL_WORD_ENDINGS == ("pw", "pwd", "pass")
+
+
+@pytest.mark.parametrize("word", sorted(columns.HONEST_WORDS))
+def test_an_honest_word_that_ends_like_a_credential_is_open_and_covers_no_other(word):
+    for header in (word, word.title(), f"{word}es", f"{word} mode", f"{word}Mode", f"{word}1"):
+        assert columns.held_back_by_header(header, []) is None, header
+    for header in (f"{word} pass", f"{word}pass", f"{word} PW"):
+        assert columns.held_back_by_header(header, []) == "credential_name", header
 
 
 SIGNS = [" ", "_", "-", ".", "  ", "/", ": ", "\n"]
@@ -500,6 +507,10 @@ def test_a_password_field_is_known_by_its_key_and_its_label_however_they_are_wri
             "O.T.P.",
             "Admin/rootpw",
             "loginpwd",
+            "dbpass",
+            "enablepass",
+            "SNMPv3 AUTHPASS",
+            "userpasses",
             "Zugang\u00e9PW",
         ),
         *("AdminPwd", "loginPw", "sshPass", "SSHPass", "pwd1", "PW2", "PINs", "API Keys"),
