@@ -78,6 +78,7 @@ function renderLayoutWithLocationProbe(initialEntry = "/inventory") {
 
 const ADMIN_DROPDOWN_ENTRIES: [string, string][] = [
   ["/admin/add-device", "Add Device"],
+  ["/admin/create-with-ai", "Create with AI"],
   ["/admin/groups", "User Groups"],
   ["/admin/device-groups", "Device Groups"],
   ["/admin/connections", "Connections"],
@@ -115,6 +116,7 @@ beforeEach(() => {
     http.get("/api/user-profile/preferences", () =>
       HttpResponse.json({ saved_filters: {}, page_sizes: {}, extras: {} }),
     ),
+    http.get("/api/ai/status", () => HttpResponse.json({ enabled: true, admin_assistant: true })),
   );
 });
 
@@ -430,6 +432,8 @@ describe("AppLayout Administration disclosure, keyboard (issue #1317)", () => {
     server.use(http.get("/api/auth/me", () => HttpResponse.json(user({ role: "admin" }))));
     const utils = renderLayoutInDataRouter("/inventory");
     await screen.findByText("alice");
+    // The one link that waits for the AI status (AI-PLAN-18).
+    await screen.findByText("Create with AI");
     return { ...utils, button: screen.getByRole("button", { name: "Administration" }) };
   }
 
@@ -483,9 +487,9 @@ describe("AppLayout Administration disclosure, keyboard (issue #1317)", () => {
     const kb = userEvent.setup();
     button.focus();
     await kb.keyboard("{Enter}");
-    await kb.tab();
-    await kb.tab();
-    expect(document.activeElement).toBe(screen.getByRole("link", { name: "User Groups" }));
+    const target = screen.getByRole("link", { name: "User Groups" });
+    for (let tabs = 0; tabs < ADMIN_NAV.length && document.activeElement !== target; tabs++) await kb.tab();
+    expect(document.activeElement).toBe(target);
     await kb.keyboard("{Enter}");
     await waitFor(() =>
       expect(screen.getByTestId("location-probe")).toHaveTextContent("/admin/groups"),
@@ -603,6 +607,57 @@ describe("AppLayout Administration disclosure, keyboard (issue #1317)", () => {
     for (const item of ADMIN_NAV) {
       expect(document.querySelector(`a[href="${item.to}"]`), item.to).toBe(null);
     }
+  });
+});
+
+describe("AppLayout: a link that needs a feature (AI-PLAN-18, issue #2592)", () => {
+  const link = () => document.querySelector('a[href="/admin/create-with-ai"]');
+  async function asRole(role: User["role"], status: () => Response) {
+    const asked: string[] = [];
+    server.use(
+      http.get("/api/auth/me", () => HttpResponse.json(user({ role }))),
+      http.get("/api/ai/status", () => {
+        asked.push("status");
+        return status();
+      }),
+    );
+    renderLayoutInDataRouter("/inventory");
+    await screen.findByText("alice");
+    return asked;
+  }
+
+  it.each([
+    ["the feature is off", { enabled: true, admin_assistant: false }],
+    ["the answer has no such key", { enabled: true }],
+  ])("Create with AI is not in the menu while %s", async (_why, answer) => {
+    const asked = await asRole("admin", () => HttpResponse.json(answer));
+    await waitFor(() => expect(asked).toEqual(["status"]));
+    await flushPending();
+    expect(link()).toBe(null);
+    expect(document.querySelector('a[href="/admin/add-device"]')).not.toBe(null);
+  });
+
+  it("a status that could not be read is said in the menu, and Retry brings the link", async () => {
+    let works = false;
+    await asRole("superadmin", () =>
+      works
+        ? HttpResponse.json({ enabled: false, admin_assistant: true })
+        : HttpResponse.json({ detail: "restarting" }, { status: 503 }),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Administration" }));
+    expect(await screen.findByText(/Could not load the AI status\. restarting/)).toBeVisible();
+    expect(link()).toBe(null);
+    works = true;
+    await userEvent.click(screen.getByRole("button", { name: "Retry loading the AI status" }));
+    expect(await screen.findByRole("link", { name: "Create with AI" })).toBeVisible();
+    expect(screen.queryByText(/Could not load the AI status/)).toBe(null);
+  });
+
+  it("a plain user has no such link and the status is not asked for them", async () => {
+    const asked = await asRole("user", () => HttpResponse.json({ enabled: true, admin_assistant: true }));
+    await flushPending();
+    expect(asked).toEqual([]);
+    expect(link()).toBe(null);
   });
 });
 

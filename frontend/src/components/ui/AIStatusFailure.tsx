@@ -7,9 +7,11 @@ import { ReadFailure, type FailableQuery } from "@/components/ui/ReadFailure";
  */
 export function AIStatusFailure({
   query,
+  compact,
   className,
 }: {
   query: FailableQuery<unknown>;
+  compact?: boolean;
   className?: string;
 }) {
   return (
@@ -17,6 +19,7 @@ export function AIStatusFailure({
       what="the AI status"
       query={query}
       note="AI features stay hidden until it loads."
+      compact={compact}
       className={className}
     />
   );
