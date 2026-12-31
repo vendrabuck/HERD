@@ -91,13 +91,8 @@ def read_table(raw: bytes, separator: SeparatorName | None, header_line: int | N
     if not body:
         raise _no_rows()
     header = None if header_line == 0 else body.pop(0)
-    if header and header_line and header.line != header_line:
-        raise PlanRefused(
-            422,
-            "no_header_line",
-            f"No row of the table begins on line {header_line}, so it cannot be the header. "
-            "No plan was made. Choose the line that holds the headers.",
-        )
+    if header:
+        _judge_header(header, header_line)
     if not body:
         raise _no_rows()
     if len(body) > MAX_TABLE_ROWS:
@@ -139,6 +134,29 @@ def header_line_needed() -> PlanRefused:
         "made. Look at the columns HERD reads in this table and name that line (`header_line`, "
         "0 when there is none).",
     )
+
+
+def _judge_header(header: CsvRow, header_line: int | None) -> None:
+    """The headers are the named line and no more. A quotation mark can carry their row over
+    the lines below it, and nothing tells a header written on two lines from a mark left open
+    by mistake, which takes in the devices down to the next one."""
+    if header_line and header.line != header_line:
+        raise PlanRefused(
+            422,
+            "no_header_line",
+            f"No row of the table begins on line {header_line}, so it cannot be the header. "
+            "No plan was made. Choose the line that holds the headers.",
+        )
+    # A line end is in a cell only where the row goes on over it.
+    if any(end in cell for cell in header.cells for end in "\r\n"):
+        raise PlanRefused(
+            422,
+            "header_over_lines",
+            f"The row of headers that begins on line {header.line} holds a quotation mark that is "
+            "not closed on that line, so the lines below it would be read as headers too. No plan "
+            "was made. Close the mark on that line, remove the line break inside the header, or "
+            "name another line.",
+        )
 
 
 def _text_of(raw: bytes) -> str:

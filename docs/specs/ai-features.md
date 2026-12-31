@@ -3566,16 +3566,22 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   at least two; where none or more than one does the answer is 422 `separator_unclear`, and a
   table that holds none of the three has one column. The headers are on the `header_line` the
   person names (AI-TABLE-13); 0 says that there are none, and a line no row begins on is
-  422 `no_header_line`. An empty header reads "Column 4". Columns at the end with neither a
-  header nor a cell do not count. Lines that are empty, lines above the header, and for each
-  column the cells that lost spaces are counted in the answer. A header line that reads like a
+  422 `no_header_line`. A line ends at a line feed, a carriage return, or both, and at no other
+  character, inside quotation marks too; a row is known by the line it begins on. A row of
+  headers that a quotation mark carries over the next line is 422 `header_over_lines`, in both
+  routes: a mark left open by mistake would take the devices under it into the headers. A header
+  with a line break of its own is refused with it, since nothing tells the two apart. So the
+  headers are text of the one line named, and no part of a row that began above it. An empty
+  header reads "Column 4". Columns at the end with neither a header nor a cell do not count.
+  Lines that are empty, lines above the header, and for each column the cells that lost spaces
+  are counted in the answer. A header line that reads like a
   line of data is reported (`header_looks_like_device`), since the table may have none: a cell
   of it is an IP or MAC address or has one among its words, more than half of its cells that
   are not empty are addresses, numbers, dates, or a yes or no, or a cell of it stands again,
   letter for letter, in its column below. That is a warning for the person and holds nothing
   back (AI-TABLE-13). A table with no row is 422 `no_rows`. \
-  Enforced in: `services/common/herd_common/csv_import.py` (`read_csv_table`); `services/ai-orchestrator/app/services/device_plan_table.py` (`read_table`, `_find_separator`, `_width`, `_stands_again`); `services/ai-orchestrator/app/services/device_plan_shapes.py` (`looks_like_data`) \
-  Pinned by: `services/common/tests/test_csv_import.py` (`test_a_table_written_with_any_quoting_and_line_end_reads_back_as_it_was`, `test_a_quotation_mark_against_the_rules_names_the_line_the_row_began_on`, `test_a_space_before_the_mark_that_opens_a_cell_is_told_from_a_quoted_space`, `test_white_space_and_a_mark_inside_a_quoted_cell_are_its_own`, `test_both_readers_hold_the_one_lock_while_they_read`); `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_a_file_that_is_not_utf_8_text_is_refused`, `test_the_separator_that_fits_every_row_is_found`, `test_where_none_or_more_than_one_separator_fits_the_person_is_asked`, `test_a_title_above_the_header_is_counted_and_does_not_hide_the_separator`, `test_spaces_at_the_ends_are_removed_and_counted_for_each_column`, `test_a_first_line_that_reads_like_a_device_is_reported`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_table_with_no_header_says_so_and_loses_no_device`)
+  Enforced in: `services/common/herd_common/csv_import.py` (`read_csv_table`); `services/ai-orchestrator/app/services/device_plan_table.py` (`read_table`, `_judge_header`, `_find_separator`, `_width`, `_stands_again`); `services/ai-orchestrator/app/services/device_plan_shapes.py` (`looks_like_data`) \
+  Pinned by: `services/common/tests/test_csv_import.py` (`test_a_table_written_with_any_quoting_and_line_end_reads_back_as_it_was`, `test_a_quotation_mark_against_the_rules_names_the_line_the_row_began_on`, `test_a_space_before_the_mark_that_opens_a_cell_is_told_from_a_quoted_space`, `test_white_space_and_a_mark_inside_a_quoted_cell_are_its_own`, `test_both_readers_hold_the_one_lock_while_they_read`); `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_a_file_that_is_not_utf_8_text_is_refused`, `test_the_separator_that_fits_every_row_is_found`, `test_where_none_or_more_than_one_separator_fits_the_person_is_asked`, `test_a_title_above_the_header_is_counted_and_does_not_hide_the_separator`, `test_spaces_at_the_ends_are_removed_and_counted_for_each_column`, `test_a_first_line_that_reads_like_a_device_is_reported`, `test_headers_that_go_on_over_the_next_line_are_refused`, `test_a_line_end_at_either_end_of_a_header_is_not_lost_with_its_spaces`, `test_a_named_line_inside_a_quoted_cell_is_never_read_as_the_headers`, `test_a_line_end_in_a_cell_above_or_below_the_headers_refuses_nothing`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_table_with_no_header_says_so_and_loses_no_device`)
 - **AI-TABLE-5.** A column is held back from the model, its header and the shapes of its cells,
   when its header is a credential's name by the key rule of `config_redaction`, holds a word of
   `CREDENTIAL_HEADER_WORDS` or one with an ending of `CREDENTIAL_WORD_ENDINGS` that is none of
@@ -3685,8 +3691,8 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   A draft without it is 422 `header_line_needed`, whatever else the request carries: only the
   caller's role and the form's own parts (AI-TABLE-3) are judged before it, no provider, quota,
   table, or inventory is read, and nothing is stored. So a header in a request to the model, and
-  one the plan keeps (AI-TABLE-11), is a cell of the line the request names and of no other, and
-  with 0 it is "Column 1", "Column 2", and so on. No judgment of what a line looks like has a
+  one the plan keeps (AI-TABLE-11), is a cell of the line the request names and holds no text of
+  any other (AI-TABLE-4), and with 0 it is "Column 1", "Column 2", and so on. No judgment of what a line looks like has a
   part in this. \
   Without a `header_line`, `table/columns` answers the line HERD would take, the first that is
   not empty, with its number and its cells as the headers of the columns, for the person to say
@@ -3699,7 +3705,7 @@ review, the passwords, the one confirm (ADR 0020, issue #2608).
   cells counts too, unless they are more than a table may have columns. A warning decides
   nothing. \
   Enforced in: `services/ai-orchestrator/app/routes/device_plan_tables.py` (`the_named_line`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`draft_from_table`, `read_columns`); `services/ai-orchestrator/app/services/device_plan_table.py` (`read_table`, `header_line_needed`); `services/ai-orchestrator/app/services/device_plan_columns.py` (`lines_like_headers`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_no_plan_is_made_of_a_table_whose_header_line_the_request_leaves_open`, `test_a_header_sent_or_kept_is_a_cell_of_the_line_the_person_named`, `test_what_speaks_against_the_named_line_decides_nothing_of_the_plan`, `test_the_real_header_line_under_a_title_holds_the_passwords_back`, `test_the_model_gets_the_columns_as_they_were_shown_for_the_line_the_person_named`, `test_a_mark_on_a_column_holds_it_back_whatever_line_is_named`); `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_the_real_header_under_a_title_is_pointed_at_and_named_holds_the_passwords_back`, `test_a_real_header_longer_than_the_title_above_it_is_pointed_at`, `test_a_credentials_name_in_a_line_under_a_title_is_a_name_whatever_stands_beside_it`, `test_the_lines_that_may_be_the_real_headers_are_told_and_hold_nothing_back`, `test_a_line_that_reads_like_a_device_holds_no_column_back`); `tests/integration/test_admin_assistant_tables.py` (`test_no_plan_is_made_until_the_person_names_the_line_of_the_headers`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_no_plan_is_made_of_a_table_whose_header_line_the_request_leaves_open`, `test_a_header_sent_or_kept_is_a_cell_of_the_line_the_person_named`, `test_no_quotation_mark_brings_another_line_into_the_headers`, `test_what_speaks_against_the_named_line_decides_nothing_of_the_plan`, `test_the_real_header_line_under_a_title_holds_the_passwords_back`, `test_the_model_gets_the_columns_as_they_were_shown_for_the_line_the_person_named`, `test_a_mark_on_a_column_holds_it_back_whatever_line_is_named`); `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_the_real_header_under_a_title_is_pointed_at_and_named_holds_the_passwords_back`, `test_a_real_header_longer_than_the_title_above_it_is_pointed_at`, `test_a_credentials_name_in_a_line_under_a_title_is_a_name_whatever_stands_beside_it`, `test_the_lines_that_may_be_the_real_headers_are_told_and_hold_nothing_back`, `test_a_line_that_reads_like_a_device_holds_no_column_back`); `tests/integration/test_admin_assistant_tables.py` (`test_no_plan_is_made_until_the_person_names_the_line_of_the_headers`)
 
 **Out of scope.** Excel files, a table fetched from an address, rows of more than one
 template or topology type, columns split or joined into a value, changing a device that
@@ -3792,7 +3798,7 @@ stream opens are `error` frames, listed at the end.
 | 504 | `Reservation seed gather exceeded its deadline` | seed read past 30 seconds | AI-CONV-1 |
 | 403 | `The AI assistant for administrators is disabled` | a device plan route with the setting off | AI-PLAN-1 |
 | 422 | `{code, message}`: `template_not_usable`, `no_devices`, `too_many_devices`, `password_missing`, `unknown_password_field` | a device plan that cannot be made, or a confirm without the right passwords | AI-PLAN-4, AI-PLAN-6, AI-PLAN-12 |
-| 422 | `{code, message}`: `part_unknown`, `part_repeated`, `table_not_text`, `table_not_read`, `separator_unclear`, `no_header_line`, `no_rows`, `too_many_rows`, `too_many_columns`, `no_name_column`, `header_line_needed`, `mapping_not_usable`, `no_row_to_check` | a table that cannot be read, or a mapping that cannot be used | AI-TABLE-3, AI-TABLE-4, AI-TABLE-7, AI-TABLE-8, AI-TABLE-10, AI-TABLE-13 |
+| 422 | `{code, message}`: `part_unknown`, `part_repeated`, `table_not_text`, `table_not_read`, `separator_unclear`, `no_header_line`, `header_over_lines`, `no_rows`, `too_many_rows`, `too_many_columns`, `no_name_column`, `header_line_needed`, `mapping_not_usable`, `no_row_to_check` | a table that cannot be read, or a mapping that cannot be used | AI-TABLE-3, AI-TABLE-4, AI-TABLE-7, AI-TABLE-8, AI-TABLE-10, AI-TABLE-13 |
 | 413 | the shared `body_too_large` list | a table over 1 MiB | AI-TABLE-3 |
 | 502 | `{code, message}`: `mapping_unreadable` | the assistant's answer is no whole mapping of the offered columns | AI-TABLE-7 |
 | 409 | `{code, message}`: `made_from_a_table` | the refinement of a plan made from a table | AI-TABLE-12 |

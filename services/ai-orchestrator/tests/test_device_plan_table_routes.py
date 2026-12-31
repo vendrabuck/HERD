@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import uuid
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 
 import anthropic
@@ -33,7 +34,7 @@ from app.services.llm_provider import (
     ToolUseBlock,
     Usage,
 )
-from sqlalchemy import select, text, update
+from sqlalchemy import delete, select, text, update
 
 from tests._plan_world import ADMIN, OTHER_ADMIN, TYPED, headers, make_world, outcomes, template
 from tests._tables import TABLE_SECTIONS, columns_form, form, mapped
@@ -564,6 +565,55 @@ async def test_a_header_sent_or_kept_is_a_cell_of_the_line_the_person_named(
 
 
 @pytest.mark.parametrize("by_hand", [False, True])
+@pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
+async def test_no_quotation_mark_brings_another_line_into_the_headers(world, ending, by_hand):
+    """A mark opened before every cell and closed after every later one, or never. A marker
+    names the line it stands on, not its row: a row may run over several lines."""
+    cells = [f"L{line}C{column}K" for line in range(1, 4) for column in (1, 2)]
+    world.model.answer = {**mapped(1), "explanation": "x"}
+    parts = {"mapping": mapped(1)} if by_hand else {}
+    ends = Counter()
+    for opened, closed in itertools.product(range(6), range(7)):
+        if closed < opened:
+            continue
+        marked = list(cells)
+        marked[opened] = '"' + marked[opened]
+        if closed < 6:
+            marked[closed] += '"'
+        table = ending.join(",".join(marked[at : at + 2]) for at in (0, 2, 4))
+        for named in range(4):
+            asks = {"separator": "comma", "header_line": str(named)}
+            world.model.calls.clear()
+            resp = await _draft(world, table, **asks, **parts)
+            shown = await _columns(world, table, **asks)
+            if resp.status_code == 422:
+                assert not world.model.calls and not await _stored()
+                assert resp.json()["detail"]["code"] in ("no_row_to_check", *_code_of(shown))
+                ends[resp.json()["detail"]["code"]] += 1
+                runs_on = opened // 2 + 1 == named and closed < 6 and closed // 2 + 1 > named
+                assert runs_on == (resp.json()["detail"]["code"] == "header_over_lines")
+                continue
+            assert resp.status_code == 201 and len(world.model.calls) == (not by_hand)
+            _, rest = await _everything_kept_and_told(world, resp.json())
+            headers_shown = repr([column["header"] for column in shown.json()["columns"]])
+            for told in (rest, repr(world.model.calls), headers_shown):
+                assert set(re.findall(r"L(\d)C\dK", told)) <= {str(named)}
+            # What the plan keeps as headers is what the person was shown for that line.
+            assert [column["header"] for column in resp.json()["source_table"]["columns"]] == [
+                column["header"] for column in shown.json()["columns"]
+            ]
+            ends["plan"] += 1
+            async with AsyncSessionLocal() as db:
+                await db.execute(delete(DevicePlan))
+                await db.commit()
+    assert min(ends[end] for end in ("plan", "header_over_lines", "no_header_line")) > 3, ends
+
+
+def _code_of(resp) -> list[str]:
+    return [resp.json()["detail"]["code"]] if resp.status_code == 422 else []
+
+
+@pytest.mark.parametrize("by_hand", [False, True])
 @pytest.mark.parametrize(
     ("table", "texts"),
     [
@@ -704,6 +754,7 @@ async def test_no_model_is_asked_when_every_column_is_held_back(world):
         (",".join("x" * 61) + "\n" + ",".join("x" * 61), {}, "too_many_columns"),
         ("name,ip\nleaf,1\n", {"header_line": "7"}, "no_rows"),
         ("x\n\nname,ip\nleaf,1\n", {"header_line": "2", "separator": "comma"}, "no_header_line"),
+        ('name,"ip\nleaf,1"\nleaf,2\n', {"header_line": "1"}, "header_over_lines"),
     ],
 )
 async def test_a_table_that_cannot_be_read_is_refused_by_both_routes_before_anything(

@@ -52,7 +52,7 @@ def _generated(chosen: random.Random):
     kinds = ["name", *chosen.choices(["number", "boolean", "text"], k=width - 1)]
     has_header = chosen.random() < 0.7
     # Equal headers, empty ones, and ones with spaces at the ends.
-    header = [chosen.choice(["Name", "IP", "IP", "", " Site ", "Rack\nrow"]) for _ in kinds]
+    header = [chosen.choice(["Name", "IP", "IP", "", " Site ", "Rack row"]) for _ in kinds]
     header[0] = "Name"
     ending = chosen.choice(["\n", "\r\n", "\r"])
     lines, body = [], []
@@ -212,6 +212,69 @@ def test_a_title_above_the_header_is_counted_and_does_not_hide_the_separator():
 def test_a_header_line_no_row_begins_on_is_refused(header_line):
     text = 'name,ip\n\n"le\naf",1\nspine,2\n'
     assert _refused(text, None, header_line).code in ("no_header_line", "no_rows")
+
+
+@pytest.mark.parametrize("header_line", [None, 1])
+@pytest.mark.parametrize(
+    "text",
+    [
+        # A mark left open by mistake, closed by the inch mark of the first device.
+        'name,"size,password\nleaf-01,19",S3cret\nleaf-02,19,S3cret2\n',
+        # The same over two devices, and at each kind of line end.
+        'name,"size\r\nleaf-01,S3cret\r\nleaf-02,19",x\r\nleaf-03,19,x\r\n',
+        'name,"size\rleaf-01,19"\rleaf-02,19\r',
+        # A header that a spreadsheet wrote on two lines: nothing tells it from the others.
+        'name,"IP\nAddress"\nleaf-01,10.0.0.1\n',
+    ],
+)
+def test_headers_that_go_on_over_the_next_line_are_refused(text, header_line):
+    refused = _refused(text, "comma", header_line)
+    assert refused.code == "header_over_lines"
+    assert "begins on line 1 " in refused.message and "S3cret" not in refused.message
+    assert "not closed on that line" in refused.message
+    assert "remove the line break inside the header" in refused.message
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
+@pytest.mark.parametrize("cell", ["{}S3cret", "size{}", "{}", "a{0}{0}b"])
+def test_a_line_end_at_either_end_of_a_header_is_not_lost_with_its_spaces(cell, ending):
+    """Without the spaces at its ends the first cell is the text of the next line alone."""
+    text = f'Export\nname,"{cell.format(ending)}"\nleaf-01,x\n'
+    refused = _refused(text, "comma", 2)
+    assert refused.code == "header_over_lines" and "begins on line 2 " in refused.message
+
+
+@pytest.mark.parametrize(
+    ("text", "header_line", "code", "says"),
+    [
+        # A mark opened above takes the named line into its row: that row began elsewhere.
+        ('"Lab,x\nname",ip\nleaf-01,x\n', 2, "no_header_line", "begins on line 2,"),
+        ('Lab\n"x\ny\nname",ip\nleaf-01,x\n', 4, "no_header_line", "begins on line 4,"),
+        # And the mark it holds itself closes the one above.
+        ('"Lab,x\nname,"\nleaf-01,x\n', 2, "no_header_line", "begins on line 2,"),
+        # The rest of the text is inside the marks.
+        ('Lab,x\nname,"ip', 2, "table_not_read", "begins on line 2 "),
+        ('Lab,x\nname,"ip\n', 2, "table_not_read", "begins on line 2 "),
+        ('Lab,x\nname,"ip\nleaf-01,x"', 2, "header_over_lines", "begins on line 2 "),
+    ],
+)
+def test_a_named_line_inside_a_quoted_cell_is_never_read_as_the_headers(
+    text, header_line, code, says
+):
+    refused = _refused(text, "comma", header_line)
+    assert refused.code == code and says in refused.message
+
+
+def test_a_line_end_in_a_cell_above_or_below_the_headers_refuses_nothing():
+    text = '"Lab\nexport",x\nname,note\nleaf-01,"upper\nhalf"\nleaf-02,x\n'
+    table = read_table(text.encode(), "comma", 3)
+    assert [column.header for column in table.columns] == ["name", "note"]
+    assert [(row.line, row.cells) for row in table.rows] == [
+        (4, ["leaf-01", "upper\nhalf"]),
+        (6, ["leaf-02", "x"]),
+    ]
+    with_none = read_table(text.encode(), "comma", 0)
+    assert [row.line for row in with_none.rows] == [1, 3, 4, 6]
 
 
 @pytest.mark.parametrize(
