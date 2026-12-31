@@ -17,6 +17,7 @@ from app.services import device_plan_results as results
 from app.services.device_plan import DraftedDevice, KnownText, PlanRefused
 from app.services.device_plan_results import RowOutcome, RowResult
 from app.tasks import conversation_sweeper
+from herd_common.upstream_body import UpstreamBodyUnusable
 
 from tests._plan_world import SECTIONS, TEMPLATE_CREDENTIAL
 
@@ -140,6 +141,7 @@ HELD = [
     ("Ethernet1/1", "Ethernet1/1"),
     ("a (b) c", "(b)"),
     ("leaf(1", "leaf(1"),
+    ("a(1)b", "(1)"),
     ("O'Brien", "O'Brien"),
     ("caf\u00e9 x", "caf\u00e9"),
     ("at 10.0.0.1:22", "10.0.0.1:22"),
@@ -385,6 +387,21 @@ def test_a_device_counts_as_created_only_for_the_person_and_from_the_confirm_on(
 )
 def test_only_inventorys_own_words_mean_a_failure_of_its_database(reason, failure):
     assert results.is_database_failure(reason) is failure
+
+
+@pytest.mark.parametrize(
+    ("created_by", "created_at"),
+    [
+        (None, "2026-12-30T10:00:00"),
+        (None, "yesterday"),
+        (None, 7),
+        (7, "2026-12-30T10:00:00Z"),
+        ("ada", "2026-12-30T10:00:00Z"),
+    ],
+)
+def test_a_device_whose_maker_or_time_cannot_be_read_settles_nothing(created_by, created_at):
+    with pytest.raises(UpstreamBodyUnusable):
+        results.found_device({"created_by": created_by, "created_at": created_at})
 
 
 def test_a_reason_is_never_longer_than_its_limit():
