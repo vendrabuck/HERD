@@ -667,16 +667,24 @@ async def test_a_turn_that_cannot_be_saved_is_rolled_back_logged_and_told_as_fai
     and one line that names the writes no stored turn tells of."""
     monkeypatch.setattr(settings, "ai_daily_token_quota", 1000)
     caplog.set_level(logging.INFO, logger=ROUTE_LOG)
-    real_commit, broken = AsyncSession.commit, []
+    real_commit, real_touch = AsyncSession.commit, conversation_repo.touch
+    saving = []
 
     async def fail(*_args, **_kwargs):
-        broken.append(breaks)
-        if len(broken) > 1:  # the booking of the tokens, after the rollback
-            return await real_commit(*_args)
         raise RuntimeError("database gone")
 
+    async def touch(*args, **kwargs):
+        saving.append(True)
+        await real_touch(*args, **kwargs)
+
+    async def commit(self):
+        if saving.pop() if saving else False:  # not the ones before the loop, nor the booking
+            raise RuntimeError("database gone")
+        await real_commit(self)
+
     if breaks == "commit":
-        monkeypatch.setattr(AsyncSession, "commit", fail)
+        monkeypatch.setattr(conversation_repo, "touch", touch)
+        monkeypatch.setattr(AsyncSession, "commit", commit)
     else:
         monkeypatch.setattr(conversation_repo, breaks, fail)
     script = _Script(["schedule_config_apply", "get_device"], end=end)
