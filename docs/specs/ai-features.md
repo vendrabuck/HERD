@@ -3481,7 +3481,9 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   screen, by its id and fingerprint, once for a double click; Enter in a password box sends
   nothing. `<n>` leaves out the rows the rehearsal refused, and at 0 there is no button. While
   a refinement or a confirm is out the button is held. A refined plan replaces the old one on
-  screen and takes nothing over that was typed for it. \
+  screen and takes nothing over that was typed for it. A person who leaves the plan while its
+  refinement is out and opens it again can confirm it: it is still exactly what it shows
+  (AI-PLAN-9). \
   Enforced in: `frontend/src/hooks/useConfirmPlan.ts` (`useConfirmPlan`); `frontend/src/components/admin/device-plans/PlanActions.tsx` (`ConfirmBar`); `frontend/src/components/admin/device-plans/PlanReview.tsx` (`PlanReview`); `frontend/src/pages/admin/CreateWithAIPage.tsx` (`DevicePlans`); `frontend/src/hooks/useOneSend.ts` (`useOneSend`) \
   Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`sends the plan's id and fingerprint and the typed password, once for a double click`, `no other control of the page sends a confirm`, `while a refinement is out nothing can be confirmed, and then only the plan that replaced the list`, `a plan whose every row was refused has no button to create anything`, `another tab confirmed the plan: this one's confirm shows what became of the first`, `the plan was refined in another tab: this tab still confirms what it shows and nothing else`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_list_is_drafted_refined_confirmed_once_and_its_rest_planned_again`)
 - **AI-PLAN-22.** A typed password lives in the state of the review alone: not in the address,
@@ -3489,7 +3491,8 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   confirm ends, however it ends, and when the page is left. One box for each waiting field
   serves every device; a device can be given boxes of its own, and one of those left empty
   holds the button, since the service would take the common password for it. No box cuts what
-  is pasted into it. \
+  is pasted into it. The boxes ask password managers to leave them alone; a browser may still
+  offer to save what was typed. \
   Enforced in: `frontend/src/hooks/useConfirmPlan.ts` (`useConfirmPlan`); `frontend/src/components/admin/device-plans/PlanPasswords.tsx` (`PlanPasswords`); `frontend/src/api/devicePlans.ts` (`useConfirmDevicePlan`); `frontend/src/api/oneTimeSecret.ts` (`useOneTimeSecretRequest`); `frontend/src/lib/devicePlans.ts` (`missingPasswords`, `confirmBody`) \
   Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`is nowhere but in its box, and nowhere at all after the end: %s`, `is forgotten when the page was left before the confirm ended, and the end is told`, `one box serves every row, a row can have its own, and a refused row is asked for none`, `a device gives its own password up again`); `frontend/src/test/lib/devicePlans.test.ts` (`a field keyed like an inherited member is asked for, and sent as its own entry`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_list_is_drafted_refined_confirmed_once_and_its_rest_planned_again`)
 - **AI-PLAN-23.** After a confirm each row says its result with its reason, and the plan's

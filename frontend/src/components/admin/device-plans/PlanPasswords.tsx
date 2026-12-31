@@ -44,8 +44,8 @@ export function PlanPasswords({
       <CardHeader title="Passwords" />
       <div className="p-4 space-y-4">
         <p className="text-sm text-gray-600">
-          The template asks for these. They are sent with the confirm, never to the AI model, and are not kept: type
-          them again if the confirm is refused.
+          The template asks for these. They are stored with the devices the confirm creates, and nowhere else: never
+          with the plan, and never sent to the AI model. Type them again if the confirm is refused.
         </p>
         {others.length > 0 && (
           <div className="grid sm:grid-cols-2 gap-4">

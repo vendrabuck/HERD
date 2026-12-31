@@ -112,7 +112,7 @@ export function DraftPlanForm({
           </Button>
           <p role="status" className="text-sm text-gray-600">
             {isPending
-              ? "The AI model can take several minutes. You can leave this page; the plan will be in the list below."
+              ? "The AI model can take several minutes. You can look at another page meanwhile; a plan that is made will be in the list below."
               : "Nothing is created until you confirm the plan."}
           </p>
         </div>
