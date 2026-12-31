@@ -341,6 +341,14 @@ export interface PlanChanges {
   lostMarks: ReadonlySet<string>;
 }
 
+/** The plans before one, for what changed and which marks a remark took off (AI-PLAN-20). */
+export interface EarlierPlans {
+  /** The one it was made from first. */
+  plans: DevicePlan[];
+  /** Whether the last of them is the first draft; else the ones before it are not told. */
+  isWhole: boolean;
+}
+
 /** `earlier` holds the plans before `plan`, the one it was made from first. */
 export function planChanges(earlier: readonly DevicePlan[], plan: DevicePlan): PlanChanges {
   return { ...rowsBefore(earlier[0], plan), lostMarks: lostMarks(earlier, plan) };

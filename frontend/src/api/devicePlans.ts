@@ -1,5 +1,5 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { isDevicePlan, isDevicePlanPage, planInFlightSince } from "@/lib/devicePlans";
+import { isDevicePlan, isDevicePlanPage, planInFlightSince, type EarlierPlans } from "@/lib/devicePlans";
 import { responseStatus } from "@/lib/errors";
 import { usableAnswer } from "@/lib/removalOutcome";
 import { pollUntilKnown } from "@/lib/statusPolling";
@@ -87,14 +87,6 @@ export function useDevicePlan(id: string, confirmLostAt: number | null) {
     staleTime: 0,
     refetchInterval: pollUntilKnown<DevicePlan>((plan) => planInFlightSince(plan, confirmLostAt)),
   });
-}
-
-/** The plans before one, for what changed and which marks a remark took off (AI-PLAN-20). */
-export interface EarlierPlans {
-  /** The one it was made from first. */
-  plans: DevicePlan[];
-  /** Whether the last of them is the first draft; else the ones before it are not told. */
-  isWhole: boolean;
 }
 
 /** How many plans back the page reads. */

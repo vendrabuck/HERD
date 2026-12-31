@@ -296,16 +296,19 @@ describe("Create with AI: the plans a plan came from (AI-PLAN-20)", () => {
 });
 
 const realTimeout = globalThis.setTimeout;
+const STEP = 1_000;
+/** Such a test lets minutes of the page go by, which takes real seconds on a busy host. */
+const MINUTES_PASS = { timeout: 20_000 };
 /** Lets `ms` pass on the page's clock, second by second, with time for each answer to arrive. */
-const pass = (ms: number, step = 1_000) =>
+const pass = (ms: number) =>
   act(async () => {
-    for (let left = ms; left > 0; left -= step) {
-      await vi.advanceTimersByTimeAsync(Math.min(left, step));
+    for (let left = ms; left > 0; left -= STEP) {
+      await vi.advanceTimersByTimeAsync(Math.min(left, STEP));
       await new Promise((resolve) => realTimeout(resolve, 8));
     }
   });
 
-describe("Create with AI: a read that is never answered (AI-PLAN-21, AI-PLAN-25)", () => {
+describe("Create with AI: a read that is never answered (AI-PLAN-21, AI-PLAN-25)", MINUTES_PASS, () => {
   const never = () => new Promise<Response>(() => undefined);
   beforeEach(() => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -371,7 +374,7 @@ async function loses(route: Lost) {
 const endIsShown = (route: Lost) =>
   route === "confirm" ? screen.queryByText("2 created.") !== null : screen.queryByRole("link", { name: "Open the plan of 3 devices from Leaf switch" }) !== null;
 
-describe.each(["draft", "refine", "again", "confirm"] as const)("Create with AI: a lost %s is followed until its end is known (AI-PLAN-25)", (route) => {
+describe.each(["draft", "refine", "again", "confirm"] as const)("Create with AI: a lost %s is followed until its end is known (AI-PLAN-25)", MINUTES_PASS, (route) => {
   beforeEach(() => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
   });
@@ -489,7 +492,7 @@ describe.each(["draft", "refine", "again", "confirm"] as const)("Create with AI:
   });
 });
 
-describe("Create with AI: what is told of lost answers (AI-PLAN-25)", () => {
+describe("Create with AI: what is told of lost answers (AI-PLAN-25)", MINUTES_PASS, () => {
   beforeEach(() => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
   });
@@ -608,9 +611,12 @@ describe("Create with AI: what is told of lost answers (AI-PLAN-25)", () => {
 
   it("says after 15 minutes of reading that it was probably not made, and reads on", async () => {
     const { service } = await loses("draft");
-    await pass(14 * 60_000, 4_000);
+    // The clock is moved on, and then a read or two arrive.
+    vi.setSystemTime(Date.now() + 14 * 60_000);
+    await pass(5_000);
     expect(screen.getByText(/^Draft of/)).toHaveTextContent(/may still be made/);
-    await pass(2 * 60_000, 4_000);
+    vi.setSystemTime(Date.now() + 2 * 60_000);
+    await pass(5_000);
     expect(screen.getByText(/^Draft of/)).toHaveTextContent(/probably not made/);
     expect(screen.getByText(/^Draft of/)).not.toHaveTextContent(/may still be made|keeps reading/);
     isMade.draft(service);
