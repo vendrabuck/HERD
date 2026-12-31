@@ -636,6 +636,30 @@ async def test_a_device_set_change_without_a_fork_is_judged_by_the_version_store
     assert dict(asked.request.url.params) == wanted
 
 
+async def test_a_device_set_change_is_judged_by_nothing_when_the_version_stored_is_gone(
+    network, forks, client
+):
+    """No fork will be made, so no canvas has a say: the owner may let devices go. The
+    refusal the reservation shows stays."""
+    network.post(url__regex=rf"{CAB}/internal/forks/[0-9a-f-]+/validate$").respond(
+        404, json={"detail": "Fork not found"}
+    )
+    judge = _cabling_answers(network, 404, {"detail": "Topology not found"})
+    forks.respond(409, json={"detail": {"error": FORK_PARENT_VERSION_GONE_ERROR}})
+    rid = await _booked("sweep", VERSION)
+    async with Session() as db:
+        row = await db.get(Reservation, uuid.UUID(rid))
+        row.add_devices([uuid.UUID(OTHER)], {})
+        await db.commit()
+    await _the_sweep(client, rid)
+    network.put(url__regex=rf"{CAB}/internal/forks/[0-9a-f-]+/device-set$").respond(204)
+    kept = await client.patch(f"/{rid}", json={"device_ids": [DEVICE]})
+    assert kept.status_code == 200, kept.text
+    assert kept.json()["device_ids"] == [DEVICE]
+    assert kept.json()["wiring_refusal"]["reason"] == "topology_gone"
+    assert [dict(call.request.url.params)["version_id"] for call in judge.calls] == [VERSION]
+
+
 # --- one place ----------------------------------------------------------------------------------
 
 
