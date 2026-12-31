@@ -649,6 +649,7 @@ def test_a_credentials_name_in_a_line_under_a_title_is_a_name_whatever_stands_be
         ("Lab,Site,May\nname,password,ip\nleaf,x,1\n", [None, UNCLEAR, None]),
         ("Lab,Site,May\nIn,the,lab\nname,Auth password,ip\nleaf,x,1\n", [None, UNCLEAR, None]),
         ("Lab,Site\nname,PW,\nleaf,x\n", [None, UNCLEAR]),
+        ("Lab,Site,May\nof,key contact,all\nname,rack,PW\n", [None, UNCLEAR, UNCLEAR]),
         ("Lab,,\nname,PW,rack\nleaf,x,r1\n", [UNCLEAR] * 3),
         # None after the last line of the sample is looked at.
         ("n,i\n" + "leaf,1\n" * 5 + "name,PW\n", [None, None]),
