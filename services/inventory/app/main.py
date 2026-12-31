@@ -14,6 +14,7 @@ from herd_common.outbox import run_outbox_relay
 from herd_common.schema_init import create_all_and_stamp
 from herd_common.validation_errors import install_validation_errors
 from herd_common.version import add_version_route, service_version
+from sqlalchemy.exc import DBAPIError
 
 from app.config import settings
 from app.database import AsyncSessionLocal, Base, engine
@@ -28,6 +29,7 @@ from app.routers.hypervisors import router as hypervisors_router
 from app.routers.ports import router as ports_router
 from app.routers.templates import router as templates_router
 from app.services.activity_events import INVENTORY_STREAM, INVENTORY_STREAM_SUBJECTS
+from app.services.db_refusal import answer_deadlock
 from app.services.template_service import report_stored_field_keys
 from app.storage import init_storage, shutdown_storage_executor
 
@@ -221,6 +223,10 @@ app.add_middleware(RequestLoggingMiddleware)
 # Every request body is bounded at MAX_REQUEST_BODY_BYTES (a 413 before it is read
 # past the limit, before authentication; upload routes add their own bound).
 install_validation_errors(app, max_body_bytes=settings.max_request_body_bytes)
+
+# A deadlock PostgreSQL ended is a worded refusal on every route but the immediate apply
+# of a configuration (INV-ERR-1).
+app.add_exception_handler(DBAPIError, answer_deadlock)
 
 app.include_router(bulk_router)
 app.include_router(apply_jobs_router)

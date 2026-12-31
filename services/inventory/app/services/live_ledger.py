@@ -116,7 +116,8 @@ def is_lock_timeout(exc: BaseException) -> bool:
 async def refuse_lock_timeout(db: AsyncSession, exc: BaseException) -> None:
     """Answer 409 `ROW_BUSY_DETAIL`, after a rollback, when `exc` is a lock wait that
     reached the transaction's `lock_timeout`; return for any other error, which the
-    caller re-raises. The one mapping of the lock timeout of the admin writes."""
+    caller re-raises. The one mapping of the lock timeout of the admin writes; a deadlock
+    is answered for all of them by `db_refusal.answer_deadlock`."""
     if is_lock_timeout(exc):
         await db.rollback()
         raise HTTPException(status_code=409, detail=ROW_BUSY_DETAIL) from exc

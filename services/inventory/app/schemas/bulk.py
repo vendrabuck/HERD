@@ -41,3 +41,11 @@ class BulkImportReport(BaseModel):
     skipped: int
     rejected: int
     rows: list[RowResult]
+
+
+class BulkRehearsalReport(BaseModel):
+    """What an import of templates and then one of devices would report, from one
+    rehearsal of both (issue #2610). `dry_run` is true in each."""
+
+    templates: BulkImportReport
+    devices: BulkImportReport
