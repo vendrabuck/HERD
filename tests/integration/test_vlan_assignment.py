@@ -583,6 +583,111 @@ async def test_vlan_ids_stay_distinct_across_a_cable_change_between_joins(
         await delete_devices_checked(admin_client, [s1["id"], s2["id"]])
 
 
+@pytest.mark.timeout(120)
+async def test_a_joined_port_whose_cable_is_removed_keeps_its_number_counted(
+    admin_client, l2_template, fresh_devices
+):
+    """A port that is joined keeps its VLAN number counted on its own switch, whatever its
+    allocation's list of switches says (WIRE-VLAN-2).
+
+    One reservation joins a port on S1 and one on S2, a cable between them, so one allocation.
+    The cable is removed, and the allocation is written to list S2 alone, as the unit tests
+    stage it (`services/execution/tests/_joined_number_stage.py`). The number is FORCED, the
+    arrangement test_vlan_ids_are_unique_within_same_fabric uses: the allocation is moved onto
+    the preferred number of a booking that is still PENDING. When that booking activates and
+    joins its own port of S1, the number it is assigned is another one, and the first port is
+    still joined.
+    """
+    suffix = uuid.uuid4().hex[:8]
+    s1 = await _create_device(admin_client, l2_template["id"], f"mock-l2-s1-{suffix}")
+    s2 = await _create_device(admin_client, l2_template["id"], f"mock-l2-s2-{suffix}")
+    dut_1, dut_2, dut_3 = await fresh_devices(3)
+    reservations = []
+    connections = []
+    topology_ids = []
+    try:
+        for dut, switch, port in ((dut_1, s1, "eth1"), (dut_2, s2, "eth1"), (dut_3, s1, "eth2")):
+            connections.append(
+                await _create_connection(admin_client, dut["id"], switch["id"], port)
+            )
+        between = await _create_trunk(admin_client, s1["id"], s2["id"], "eth9")
+        connections.append(between)
+
+        both = _canvas_edge(dut_1["id"], s1["id"])
+        both["nodes"] += [
+            {"id": "nC", "data": {"device": {"id": dut_2["id"]}}},
+            {"id": "nD", "data": {"device": {"id": s2["id"]}}},
+        ]
+        both["edges"].append({**both["edges"][0], "id": "e2", "source": "nC", "target": "nD"})
+        topology_ids.append(await _create_topology(admin_client, both))
+        joined = await _create_reservation(
+            admin_client,
+            [dut_1["id"], dut_2["id"], s1["id"], s2["id"]],
+            topology_ids[-1],
+        )
+        reservations.append(joined)
+        assert await _poll_active(admin_client, joined["id"]), "reservation never activated"
+        for switch in (s1, s2):
+            assert await _poll_device_success_runs(
+                admin_client, joined["id"], switch["id"], "add_to_vlan"
+            ), f"no port was joined on {switch['name']}"
+        _stored_fabric_id(joined["id"])  # one ACTIVE allocation, or it fails
+
+        topology_ids.append(
+            await _create_topology(admin_client, _canvas_edge(dut_3["id"], s1["id"]))
+        )
+        later = await _create_reservation(
+            admin_client, [dut_3["id"], s1["id"]], topology_ids[-1], start_offset_s=900.0
+        )
+        reservations.append(later)
+        assert later["status"] == "PENDING", later
+        number = (uuid.UUID(later["id"]).int % 4093) + 2
+        listed = f"""'["{s2["id"]}"]'"""
+        written = _psql(
+            f"UPDATE execution.vlan_assignments SET vlan_id = {number}, "
+            f"switch_device_ids = {listed}, defined_switch_ids = {listed}, "
+            f"created_switch_ids = {listed} "
+            f"WHERE reservation_id = '{joined['id']}' AND status = 'ACTIVE'"
+        )
+        assert written.returncode == 0 and "UPDATE 1" in written.stdout, (
+            written.stdout,
+            written.stderr,
+        )
+        removed = await admin_client.delete(f"/cabling/connections/{between['id']}")
+        assert removed.status_code in (200, 204), removed.text
+        connections.remove(between)
+
+        due = _psql(
+            "UPDATE reservations.reservations SET start_time = now() "
+            f"WHERE id = '{later['id']}' AND status = 'PENDING'"
+        )
+        assert due.returncode == 0 and "UPDATE 1" in due.stdout, (due.stdout, due.stderr)
+        assert await _poll_active(admin_client, later["id"], timeout=15.0), (
+            "the later reservation never activated"
+        )
+        runs = await _poll_success_runs(admin_client, later["id"], "add_to_vlan")
+        assert runs, "the later reservation never joined its port"
+        assert str(runs[0]["device_id"]) == s1["id"]
+        assert _vlan_of(runs[0]) != number, f"{number} was not counted as in use on its switch"
+
+        rows = _psql(
+            "SELECT status FROM execution.l2_port_assignments "
+            f"WHERE reservation_id = '{joined['id']}' AND switch_device_id = '{s1['id']}'",
+            tuples_only=True,
+        )
+        assert rows.returncode == 0 and rows.stdout.split() == ["ACTIVE"], (
+            rows.stdout,
+            rows.stderr,
+        )
+    finally:
+        await cancel_reservations_checked(admin_client, [res["id"] for res in reservations])
+        for tid in topology_ids:
+            await delete_topology_checked(admin_client, tid)
+        for conn in connections:
+            await admin_client.delete(f"/cabling/connections/{conn['id']}")
+        await delete_devices_checked(admin_client, [s1["id"], s2["id"]])
+
+
 # --- a VLAN that was on the switch before HERD defined it stays (issue #1769) ---
 
 
