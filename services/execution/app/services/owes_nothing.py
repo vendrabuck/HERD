@@ -114,21 +114,29 @@ def _a_run_may_be_its_call():
 async def may_have_been_driven(
     db: AsyncSession, reservation_id: uuid.UUID, switch: uuid.UUID, port_a: str, port_b: str
 ) -> bool:
-    """Whether the key has a live row that a driver may have been asked for: any but an undriven
-    hop's."""
-    model = L1ConnectionAssignment
+    """Whether an earlier connect of the key may have landed with nothing to say that it was
+    undone. The key has a live row that a driver may have been asked for: any but an undriven
+    hop's. Or it has the run of a connect, and no row of the key was released since: a save that
+    was cut off before its record left no row (issue #2619)."""
+    model, run = L1ConnectionAssignment, ExecutionRun
     ports = canonical_port_pair(port_a, port_b)
-    found = await db.scalar(
-        select(model.id).where(
-            model.reservation_id == reservation_id,
-            model.switch_device_id == switch,
-            model.port_a == ports[0],
-            model.port_b == ports[1],
-            model.status != "RELEASED",
-            not_(undriven_hop()),
-        )
+    key = (
+        model.reservation_id == reservation_id,
+        model.switch_device_id == switch,
+        model.port_a == ports[0],
+        model.port_b == ports[1],
     )
-    return found is not None
+    live = select(model.id).where(*key, model.status != "RELEASED", not_(undriven_hop()))
+    released_since = select(model.id).where(*key, model.released_at >= run.created_at)
+    connect = select(run.id).where(
+        run.reservation_id == reservation_id,
+        run.device_id == switch,
+        run.action == "connect_ports",
+        run.port_a.in_(ports),
+        run.port_b.in_(ports),
+        not_(released_since.exists()),
+    )
+    return bool(await db.scalar(select(or_(live.exists(), connect.exists()))))
 
 
 def join_on_no_allocation():

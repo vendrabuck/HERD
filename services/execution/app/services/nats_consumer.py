@@ -2891,8 +2891,8 @@ async def _port_action_may_start(
 
     A retry pass (`claims`) takes its row, and a removal is checked under that claim. A save's
     connect is not started once the reservation has ended, since a hop's row of the key may be
-    settled by then as never driven (WIRE-RETRY-33), unless the key has a live row that may have
-    been driven: that connect may have landed, so the save drives it on, and the record parks it
+    settled by then as never driven (WIRE-RETRY-33), unless an earlier connect of the key may
+    have landed (`may_have_been_driven`): the save drives that one on, and the record parks it
     for its disconnect (WIRE-LEDGER-4, WIRE-LEDGER-17). True for a save's connect leaves the
     wiring state held, and the caller's commit of the run ends that, so a freeze comes after the
     run is stored."""

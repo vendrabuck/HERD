@@ -60,9 +60,11 @@ from tests._unpaired_hops_stage import (
     SAME_KEY_TAGGED,
     TAGGED,
     UNTAGGED,
+    WITH_NO_LIVE_ROW,
     CutLines,
     Lines,
     a_connect_whose_save_outlives_its_reservation,
+    a_pair_with_no_live_row_when_its_reservation_ends,
     a_save_cut_at_every_step,
     a_save_that_lost_its_slot,
     a_save_that_outlives_its_reservation,
@@ -810,6 +812,14 @@ async def test_a_save_connects_no_pair_once_its_reservation_has_ended(on_disk, s
 @pytest.mark.parametrize("step", BEFORE_THE_CONNECT)
 async def test_a_connect_a_save_holds_at_the_end_is_disconnected(on_disk, step, earlier):
     await a_connect_whose_save_outlives_its_reservation(on_disk, step, earlier)
+
+
+@pytest.mark.parametrize("before", WITH_NO_LIVE_ROW)
+@pytest.mark.parametrize("step", BEFORE_THE_CONNECT)
+async def test_a_pair_with_no_live_row_is_driven_on_only_where_a_connect_was_cut_off(
+    on_disk, step, before
+):
+    await a_pair_with_no_live_row_when_its_reservation_ends(on_disk, step, before)
 
 
 async def test_a_save_that_lost_its_slot_settles_no_hop_a_newer_save_recorded(stage):

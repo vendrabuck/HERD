@@ -373,3 +373,48 @@ async def a_connect_whose_save_outlives_its_reservation(stage, step: str, earlie
     assert ended
     owed = [row.intended for row in await lines.rows() if row.status == "FAILED"]
     assert owed == ["RELEASED"], "nothing drives the disconnect of a connect that may have landed"
+
+
+# What the pair went through before the save that is running at the end, and has no live row from:
+# (the saves before, whether the last connect of the pair was cut off before its record).
+WITH_NO_LIVE_ROW = {
+    "cut_off_on_its_first_save": ([], True),
+    "cut_off_after_it_was_taken_apart": ([SAME_KEY_TAGGED, []], True),
+    "taken_apart": ([SAME_KEY_TAGGED, []], False),
+}
+
+
+async def a_pair_with_no_live_row_when_its_reservation_ends(stage, step: str, before: str) -> None:
+    """The run history says what no row does. A connect that was cut off before its record may
+    have landed, so the save drives it on, and it is disconnected in the end. A pair that was
+    taken apart since its last connect is off the switch, and is not connected again."""
+    lines = CutLines(stage)
+    saves, cut_off = WITH_NO_LIVE_ROW[before]
+    for wires in saves:
+        await lines.save(wires)
+    if cut_off:
+        with _cut_before_the_record():
+            await lines.save(SAME_KEY_TAGGED)
+        lines.version -= 1
+    assert (PAIR in lines.on_switch) is cut_off
+    assert not [row for row in await lines.rows() if row.status != "RELEASED"]
+    asked, ended = getattr(l1_assignment_service, step), []
+
+    async def _then_the_end(db, res, switch, port_a, port_b, *args):
+        answer = await asked(db, res, switch, port_a, port_b, *args)
+        if {port_a, port_b} == PAIR and not ended:
+            ended.append(True)
+            await db.commit()
+            await lines.end()
+        return answer
+
+    with patch.object(l1_assignment_service, step, _then_the_end):
+        await lines.save(SAME_KEY_TAGGED)
+    assert ended
+    owed = [row.intended for row in await lines.rows() if row.status != "RELEASED"]
+    if cut_off:
+        assert owed == ["RELEASED"], (
+            "nothing drives the disconnect of a connect that may have landed"
+        )
+    else:
+        assert owed == [] and PAIR not in lines.on_switch, "connected after its reservation ended"
