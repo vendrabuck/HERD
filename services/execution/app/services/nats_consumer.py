@@ -3595,7 +3595,8 @@ async def _release_orphaned_allocations(
         on the current cabling graph through vlan_service.find_superseding_allocation,
         the rule allocation uses (issue #1065), never by comparing stored fabric ids. It
         answers too for another allocation of the number when a membership row on a delete
-        target owes its port's removal from it, or is ACTIVE on it while it is RELEASED.
+        target is ACTIVE on it or owes its port's removal from it, whatever its status and
+        the switches it lists.
       - Unjudgeable: when cabling cannot answer a fabric lookup (TransientUpstreamError)
         supersession cannot be ruled out, so no delete runs for that allocation, its
         switches stay in defined_switch_ids, and the pass continues with the next
