@@ -144,9 +144,12 @@ one per area; all ten areas are written.
   instances and bulk onboarding of existing inventory. A dry run, for devices,
   templates, and topologies alike, is a full rehearsal through the same checks as the
   committing import, rolled back at the end, so its report matches the commit row for
-  row (issues #1017, #1064). The device export leaves out dynamic-instance devices,
-  which belong to one booking (issue #1068). A device or template import through the API can be
-  told to create only (`create_only=true`): a row whose name a stored device or template
+  row (issues #1017, #1064). Dry runs take turns: those of devices, of templates, and of
+  both together run one at a time, and so do those of topologies among themselves, so two
+  people who preview the same names each get the report they would get alone. One that has
+  waited 60 seconds for its turn is refused with HTTP 409 (issue #2600). The device export
+  leaves out dynamic-instance devices, which belong to one booking (issue #1068). A device
+  or template import through the API can be told to create only (`create_only=true`): a row whose name a stored device or template
   has is then rejected, and what is stored keeps every value (issues #2591, #2609).
   Templates and the devices that use them can be rehearsed together through the API before
   either is stored (issue #2610).
