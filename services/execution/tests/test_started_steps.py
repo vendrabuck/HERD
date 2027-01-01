@@ -224,6 +224,21 @@ async def test_a_started_row_is_held_in_its_own_direction(intended, other):
     assert claims.wrong_direction == {step.row_id}
 
 
+async def test_a_started_connect_names_its_cable():
+    """Also when the pass is cut off: the record that would name it never comes."""
+    cable, other = uuid.uuid4(), uuid.uuid4()
+    step = await _start("ACTIVE", physical_connection_id=str(cable))
+    assert (await _get(L1ConnectionAssignment, step.row_id)).physical_connection_id == cable
+    for had, now in ((None, cable), (other, other)):
+        row_id = await _pair("p3", "p4", status="FAILED", physical_connection_id=had)
+        await _start("ACTIVE", ("p3", "p4"), physical_connection_id=str(cable))
+        row = await _get(L1ConnectionAssignment, row_id)
+        assert row.physical_connection_id == now
+        async with Sessions() as s:
+            await s.delete(await s.get(L1ConnectionAssignment, row_id))
+            await s.commit()
+
+
 async def test_a_start_keeps_the_longer_claim_of_its_own_pass():
     own = _in(4000)
     row_id = await _pair(status="FAILED", intended="RELEASED", claimed_until=own, last_error="x")
