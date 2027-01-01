@@ -3,8 +3,8 @@ import { HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 import { PlanRows } from "@/components/admin/device-plans/PlanRows";
 import { rowLookLabels, rowLooks } from "@/lib/devicePlanLooks";
-import { isDevicePlan, planColumns } from "@/lib/devicePlans";
-import { HELD_BACK_LABELS } from "@/lib/devicePlanTables";
+import { isDevicePlan, MARK_LABELS, OUTCOME_LABELS, planColumns } from "@/lib/devicePlans";
+import { HELD_BACK_LABELS, SEPARATOR_LABELS } from "@/lib/devicePlanTables";
 import type { DevicePlan, DevicePlanRow, DevicePlanTableColumns } from "@/types/devicePlan.types";
 import { button, FIELDS, fakeService, plan, PLAN_A, PLAN_B, renderCreateWithAI, row } from "../fixtures/devicePlans";
 import { column, columnsAnswer, fakeTables, rowSource, sourceTable, tablePlan, toColumns } from "../fixtures/planTables";
@@ -26,6 +26,31 @@ const pageText = () => (document.body.textContent ?? "").replace(/\s+/g, " ");
 
 /** A key of an answer, and what is on the page only when that key says something. */
 type Said<T> = Record<string, [over: T, words: RegExp]>;
+
+/** The service's own source: the snapshot has the keys of an answer, and not which values one can have. */
+const SERVICE = Object.values(
+  import.meta.glob<string>("../../../../services/ai-orchestrator/app/{services,schemas}/device_plan*.py", { query: "?raw", import: "default", eager: true }),
+).join("\n");
+/** The texts between `from` and the first `to` after it. `from` stands in the service once, or nobody knows which was meant. */
+function textsIn(from: string, to: string, text: RegExp): string[] {
+  const [, after, ...more] = SERVICE.split(from);
+  if (after === undefined || more.length > 0) throw new Error(`not once in the service: ${from}`);
+  return [...after.slice(0, after.indexOf(to)).matchAll(text)].map(([, value]) => value).sort();
+}
+const valuesOf = (declared: string) => textsIn(`\n${declared} Literal[`, "]", /"([^"]+)"/g);
+
+it("every value the service can give a mark, a reason, a separator, a use, or a result has its words, so one it gains later is missed here", () => {
+  expect(Object.keys(MARK_LABELS).sort()).toEqual(valuesOf("Mark ="));
+  expect(Object.keys(HELD_BACK_LABELS).sort()).toEqual(valuesOf("HeldBack ="));
+  expect(Object.keys(SEPARATOR_LABELS).sort()).toEqual(valuesOf("SeparatorName ="));
+  const results = textsIn("\nclass RowOutcome(", "\n\n\n", /^ {4}\w+ = "([^"]+)"$/gm);
+  expect(Object.keys(OUTCOME_LABELS).sort()).toEqual(results);
+  // Each mark and each result is a filter of the list too.
+  for (const look of [...valuesOf("Mark ="), ...results]) expect(rowLookLabels(1)).toHaveProperty(look);
+  // An answer with a use or a mapper the page has no words for is not shown at all.
+  expect(valuesOf("    use:")).toEqual(["held_back", "not_used", "used"]);
+  expect(valuesOf("    mapped_by:")).toEqual(["assistant", "person"]);
+});
 
 describe("everything the service says of the columns is on the page before a draft", () => {
   const TABLE_SAYS: Said<Partial<DevicePlanTableColumns>> = {
@@ -61,6 +86,15 @@ describe("everything the service says of the columns is on the page before a dra
     const { user } = renderCreateWithAI();
     await toColumns(user);
     expect(pageText()).toMatch(words);
+  });
+
+  it("without headers a long line is held against most lines", async () => {
+    const tables = fakeTables();
+    tables.columns = () => HttpResponse.json(columnsAnswer({ header_line: 0, long_lines: [4], short_lines: [5] }));
+    const { user } = renderCreateWithAI();
+    await toColumns(user);
+    expect(pageText()).toContain("Line 4: more cells than most lines have. HERD leaves this device out.");
+    expect(pageText()).toContain("Line 5: fewer cells than most lines have.");
   });
 
   it("none of these words is there when the service says nothing of the kind", async () => {
@@ -295,6 +329,29 @@ describe("what asks for a look is counted and can be filtered (AI-TABLE-18)", ()
     expect(screen.getByText("1 device left out. The list says why.")).toBeVisible();
   });
 
+  it("leaves the line beside the button of a plan from a text as it was", async () => {
+    fakeService(plan({ rows: [row(1), row(2, { refused: "taken" })] }));
+    const { user } = renderCreateWithAI(PLAN_A);
+    expect(await screen.findByText("Type the missing password first.")).toBeVisible();
+    await user.type(screen.getByLabelText("Password for every device"), "x");
+    expect(screen.getByText("1 device left out. The list says why.")).toBeVisible();
+  });
+
+  it("shows what all others share also when the first line has too many cells", async () => {
+    const same = (n: number) => row(n, { values: { ip: `10.0.0.${n}`, login: "admin" }, source: rowSource(n + 1) });
+    const long = row(1, { name: "", values: {}, waits_for: [], refused: "Line 2.", source: rowSource(2, { long_line: true }) });
+    fakeService(tablePlan({ rows: [long, same(2), same(3)] }));
+    renderCreateWithAI(PLAN_A);
+    const shared = (await screen.findByText(/^The same for every device, but/)).parentElement as HTMLElement;
+    expect(within(shared).getByText("Login").closest("div")).toHaveTextContent("Loginvalue admin");
+  });
+
+  it("finds a default of the template that the browser rounds", () => {
+    const fields = FIELDS.map((field) => (field.key === "login" ? { ...field, default: HUGE, has_default: true } : field));
+    const filled = row(1, { values: { ip: "10.0.0.1" }, marks: { name: [], values: {}, from_template: ["login"], missing: [] }, source: rowSource(2) });
+    expect(looksOf(tablePlan({ fields, rows: [filled] }))).toEqual({ inexact: [1] });
+  });
+
   it("after the confirm the filter is of the results, and one that is gone shows every row", async () => {
     fakeService(tablePlan({ rows: [row(1, { waits_for: [], source: rowSource(2) }), row(2, { refused: "taken", waits_for: [], source: rowSource(3) })] }));
     const { user } = renderCreateWithAI(PLAN_A);
@@ -333,6 +390,8 @@ it("a plan of 500 rows with ten fields that differ is drawn whole within its lim
   expect(document.querySelectorAll("tbody tr")).toHaveLength(500);
   expect(document.querySelectorAll("tbody dd")).toHaveLength(5000);
   expect(took).toBeLessThan(DRAWN_WITHIN_MS);
+  // The time grows with these, and they are counted without a clock: 48,000 when this was written.
+  expect(document.querySelectorAll("tbody *").length).toBeLessThan(60_000);
 });
 
 describe("the rest of a plan from a table (AI-TABLE-12)", () => {
