@@ -182,12 +182,17 @@ REFUSED = {
     "an_f_string_action": "async def f():\n    await _run_driver_with_retry(p, f'login')",
     "step_none": f"async def f(db):\n    {_DRIVE}, step=None)",
     "step_made_up": f"async def f(db):\n    {_DRIVE}, step=StartedStep(a, b, c))",
+    "a_step_made_up_by_a_helper": "def f():\n    return StartedStep(a, b, c)",
     "step_from_elsewhere": f"async def f(db):\n    step = await other(db)\n"
     f"    if step is None:\n        return\n    {_DRIVE}, step=step)",
     "step_not_awaited": "async def f(db):\n    step = start_l1_step(db)\n"
     f"    if step is None:\n        return\n    {_DRIVE}, step=step)",
     "not_tested_for_none": "async def f(db):\n    step = await start_l1_step(db)\n"
     f"    {_DRIVE}, step=step)",
+    "tested_the_other_way_round": "async def f(db):\n    step = await start_l1_step(db)\n"
+    f"    if step is not None:\n        return\n    {_DRIVE}, step=step)",
+    "another_name_tested": "async def f(db):\n    step = await start_l1_step(db)\n"
+    f"    if row is None:\n        return\n    {_DRIVE}, step=step)",
     "tested_and_driven_all_the_same": "async def f(db):\n    step = await start_l1_step(db)\n"
     f"    if step is None:\n        log()\n    {_DRIVE}, step=step)",
     "started_again_untested": f"async def f(db):\n    {_START}"
@@ -197,6 +202,8 @@ REFUSED = {
     "an_optional_parameter": "async def f(db, step: StartedStep | None):\n"
     f"    {_DRIVE}, step=step)",
     "a_parameter_with_a_default": "async def f(db, *, step: StartedStep = None):\n"
+    f"    {_DRIVE}, step=step)",
+    "a_positional_parameter_with_a_default": "async def f(db, step: StartedStep = None):\n"
     f"    {_DRIVE}, step=step)",
     "a_parameter_bound_again": "async def f(db, step: StartedStep):\n    step = other\n"
     f"    {_DRIVE}, step=step)",

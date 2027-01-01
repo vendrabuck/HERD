@@ -37,6 +37,7 @@ def test_a_pair_reads_as_being_changed_until_the_switch_answers(pw_page):
     # Every object made, in order; deleted newest first.
     made: list[str] = []
     reservation_id = switch = None
+    purpose = f"pw-changing-e2e-{suffix}"
 
     def _rows() -> list[dict]:
         wiring = _api(pw_page, "GET", f"/reservations/{reservation_id}/wiring-status").json()
@@ -58,6 +59,12 @@ def test_a_pair_reads_as_being_changed_until_the_switch_answers(pw_page):
         (row,) = [r for r in rows if r["in_progress"]]
         assert (row["status"], row["intended"], row["attempts"]) == ("FAILED", intended, 0), row
 
+    def _open_wiring_tab():
+        pw_page.locator("tr", has_text=purpose).click()
+        dialog = pw_page.locator("dialog[open]")
+        dialog.get_by_role("button", name="Wiring", exact=True).click()
+        return dialog
+
     def _nothing_reads_as_failed(dialog) -> None:
         expect(dialog.get_by_text("FAILED", exact=True)).to_have_count(0)
         expect(dialog.get_by_text("release pending", exact=True)).to_have_count(0)
@@ -76,7 +83,7 @@ def test_a_pair_reads_as_being_changed_until_the_switch_answers(pw_page):
         dut = _driver_and_template(
             pw_page, made, suffix, "dut", "Management", _dut_driver_tarball(), ("model",)
         )
-        slow = {"model": "test", "mock_sleep_ms": "4000"}
+        slow = {"model": "test", "mock_sleep_ms": "8000"}
         switch = _device(pw_page, made, f"pw-l1-sw-{suffix}", l1, slow)
         duts = [
             _device(pw_page, made, f"pw-dut-{n}-{suffix}", dut, {"model": "test"}) for n in "ab"
@@ -101,7 +108,6 @@ def test_a_pair_reads_as_being_changed_until_the_switch_answers(pw_page):
         made.append(f"/cabling/topologies/{topology['id']}")
         _api(pw_page, "PUT", f"/cabling/topologies/{topology['id']}", json={"canvas_data": EMPTY})
         now = datetime.now(timezone.utc)
-        purpose = f"pw-changing-e2e-{suffix}"
         reservation_id = _api(
             pw_page,
             "POST",
@@ -120,23 +126,24 @@ def test_a_pair_reads_as_being_changed_until_the_switch_answers(pw_page):
         )
         assert active is not None, "reservation never activated"
         pw_page.goto(f"{HOST_BASE_URL}/reservations")
-        entry = pw_page.locator("tr", has_text=purpose)
-        expect(entry).to_be_visible()
+        expect(pw_page.locator("tr", has_text=purpose)).to_be_visible()
 
         _save(_canvas_edge(*duts))
         _in_progress("ACTIVE")
-        entry.click()
-        dialog = pw_page.locator("dialog[open]")
-        dialog.get_by_role("button", name="Wiring", exact=True).click()
+        dialog = _open_wiring_tab()
         expect(dialog.get_by_text("CONNECTING", exact=True)).to_be_visible()
         expect(dialog.get_by_text("Connecting these ports on the switch.")).to_be_visible()
         _nothing_reads_as_failed(dialog)
 
-        # Nothing is clicked or reloaded in the tab from here on.
+        # Nothing is clicked or reloaded until the switch has answered.
         expect(dialog.get_by_text("ACTIVE", exact=True)).to_have_count(1, timeout=60000)
         _save(EMPTY)
         _in_progress("RELEASED")
-        expect(dialog.get_by_text("DISCONNECTING", exact=True)).to_be_visible(timeout=30000)
+        # The tab stopped asking when its last row came to rest, and this save was not
+        # made in the page.
+        pw_page.reload()
+        dialog = _open_wiring_tab()
+        expect(dialog.get_by_text("DISCONNECTING", exact=True)).to_be_visible()
         expect(dialog.get_by_text("Disconnecting these ports on the switch.")).to_be_visible()
         _nothing_reads_as_failed(dialog)
         expect(dialog.get_by_text("RELEASED", exact=True)).to_have_count(1, timeout=60000)
