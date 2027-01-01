@@ -282,7 +282,7 @@ async def test_a_draft_on_a_planned_template_counts_against_the_day(world, monke
     base = await world.template_plan()
     first = (await world.draft_on(base)).json()
     world.inventory.on_template_rehearsal = lambda *_: httpx.Response(500)
-    monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 1900)
+    monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 900)
 
     async def ask():
         if way is _by_a_remark:
