@@ -80,6 +80,7 @@ CLASSIFICATION = {
     "InternalClassifyRequest.status": _TO_THE_MODEL,
     "DraftPlanRequest.text": _TO_THE_MODEL,
     "RefinePlanRequest.remark": _TO_THE_MODEL,
+    "TemplateProposalRequest.text": _TO_THE_MODEL,
     "ConfirmPlanRequest.fingerprint": (NOT_STORED, "compared with the plan's own"),
     "ConfirmPlanRequest.passwords{key}": _TYPED,
     "ConfirmPlanRequest.passwords{value}": _TYPED,

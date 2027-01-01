@@ -28,8 +28,9 @@ The scripts, chosen from the request:
   `<purpose_text>` element, or in the whole message when it has none, else on
   `other`, else on the first category; 0.2 on the first other category), and
   `suggest_identity` (vendor `HERD AI Mock`, the template name as the model,
-  confidence `low`), `draft_devices` (issue #2592; "Drafting devices", below), and
-  `map_columns` (issue #2608; "Mapping columns", below). Any
+  confidence `low`), `draft_devices` (issue #2592; "Drafting devices", below),
+  `map_columns` (issue #2608; "Mapping columns", below), and `propose_template` (issue
+  #2622; "Proposing a template", below). Any
   other forced tool is unscripted. An Anthropic forced choice
   (`tool_choice` of type `tool` or `any`) whose current question holds
   `herd-ai-mock:refuse-forced` is refused with HTTP 400 and FORCED_CHOICE_REFUSED_DETAIL,
@@ -103,6 +104,20 @@ one has, `herd-ai-mock:map-unknown` maps a column that was not offered,
 `herd-ai-mock:map-forbidden` maps that column to `password`, `herd-ai-mock:no-name` answers no
 name column, `herd-ai-mock:add-values` adds a key that holds INVENTED_VALUE, and
 `herd-ai-mock:slow <seconds>` waits as for a draft. The explanation counts the mapped columns.
+
+Proposing a template. The builder reads the administrator's text, line by line. `name: <text>`,
+`vendor:`, `model:`, `part number:`, and `description:`, in any case, give that part, null
+without one. `field: <label>` is one field: its key is the label in lower case with `_` for
+every other run of characters, and its kind is `password` when the label holds the word
+"password", else `string`. `field: <label> = <choice> | <choice>` is a `dropdown` with those
+choices, and `field: <label> (<kind>)` names the kind. `section: <name>` begins a section;
+fields before the first one are in `General`. No other line makes anything. Directives, each
+on a line of its own: `herd-ai-mock:password-as-text` proposes every password field as
+`string`, `herd-ai-mock:add-secret` gives the first field `secret: false`,
+`herd-ai-mock:add-default` gives it `default: INVENTED_VALUE`, `herd-ai-mock:add-driver` adds
+a `driver` to the template, `herd-ai-mock:many-fields` proposes MANY_FIELDS fields,
+`herd-ai-mock:second-call` answers with a second call of the tool, and
+`herd-ai-mock:slow <seconds>` waits as for a draft. The explanation counts the fields.
 
 Before any script, the history must pair every tool call with its result as the
 real API of its wire format requires (issue #1929): Anthropic, every tool_use block
@@ -186,6 +201,12 @@ TABLE_COLUMNS = re.compile(
 NAME_HEADERS = frozenset({"name", "hostname", "device"})
 # The number `map-unknown` maps: past any table the product reads.
 UNKNOWN_COLUMN = 999
+# The fields `many-fields` proposes: one more than the product takes.
+MANY_FIELDS = 61
+TEMPLATE_LINE = re.compile(
+    r"(name|vendor|model|part number|description|section|field):[ \t]*(.*\S)", re.IGNORECASE
+)
+FIELD_KIND = re.compile(r"(.*?)[ \t]*\((string|number|boolean|dropdown|password)\)")
 IPV4 = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")
 AVAILABLE_LINE = re.compile(r": (\d+) available$")
 
@@ -285,12 +306,19 @@ def reply_for(conversation: Conversation) -> tuple[str, Reply]:
 def _built(conversation: Conversation, tool: str) -> Reply:
     """The one call of a tool that has a builder."""
     tool_input = FORCED_TOOL_BUILDERS[tool](conversation)
+    calls = [ToolCall(tool, tool_input)]
     delay = 0.0
-    if tool == "draft_devices":
+    if tool in ("draft_devices", "propose_template"):
         delay = _slow_seconds(conversation.question)
     elif tool == "map_columns":
         delay = _slow_seconds("\n".join(c["header"] for c in _table_columns(conversation)))
-    return Reply(calls=[ToolCall(tool, tool_input)], delay_seconds=delay)
+    if tool == "propose_template" and "second-call" in _scripts(conversation.question):
+        calls.append(ToolCall(tool, tool_input))
+    return Reply(calls=calls, delay_seconds=delay)
+
+
+def _scripts(question: str) -> set[str]:
+    return {script for script, _arguments in DIRECTIVE.findall(question)}
 
 
 def _slow_seconds(question: str) -> float:
@@ -517,12 +545,78 @@ def _misdirect(answer: dict[str, Any], script: str, number: int) -> None:
         answer["values"] = {"ip": INVENTED_VALUE}
 
 
+def _proposed_field(written: str) -> dict[str, Any]:
+    """The field of one `field:` line."""
+    label, equals, choices = (part.strip() for part in written.partition("="))
+    named = FIELD_KIND.fullmatch(label)
+    if named:
+        label, kind = named[1], named[2]
+    elif equals:
+        kind = "dropdown"
+    else:
+        kind = "password" if _names(label.lower(), "password") else "string"
+    return {
+        "key": re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_"),
+        "label": label,
+        "type": kind,
+        "required": False,
+        "options": [choice.strip() for choice in choices.split("|")] if equals else None,
+    }
+
+
+def build_template(conversation: Conversation) -> dict[str, Any]:
+    found = DRAFT_TEXT.search(conversation.question)
+    if found is None:
+        raise Unscripted
+    answer: dict[str, Any] = dict.fromkeys(
+        ("name", "vendor", "model", "part_number", "description")
+    )
+    sections: list[dict[str, Any]] = []
+    for line in found[1].splitlines():
+        read = TEMPLATE_LINE.fullmatch(line.strip())
+        if read is None:
+            continue
+        what, written = read[1].lower().replace(" ", "_"), read[2]
+        if what == "section":
+            sections.append({"name": written, "fields": []})
+        elif what == "field":
+            if not sections:
+                sections.append({"name": "General", "fields": []})
+            sections[-1]["fields"].append(_proposed_field(written))
+        else:
+            answer[what] = written
+    answer["sections"] = sections
+    for script in _scripts(found[1]):
+        _mispropose(answer, script)
+    count = sum(len(section["fields"]) for section in answer["sections"])
+    answer["explanation"] = f"herd-ai-mock: {count} field(s) proposed"
+    return answer
+
+
+def _mispropose(answer: dict[str, Any], script: str) -> None:
+    """The proposal after one directive. All but `password-as-text` the product refuses."""
+    fields = [field_ for section in answer["sections"] for field_ in section["fields"]]
+    if script == "password-as-text":
+        for field_ in fields:
+            field_["type"] = "string" if field_["type"] == "password" else field_["type"]
+    elif script == "add-secret" and fields:
+        fields[0]["secret"] = False
+    elif script == "add-default" and fields:
+        fields[0]["default"] = INVENTED_VALUE
+    elif script == "add-driver":
+        answer["driver"] = "herd-ai-mock-driver"
+    elif script == "many-fields":
+        many = [_proposed_field(f"Field {number}") for number in range(1, MANY_FIELDS + 1)]
+        answer["sections"] = [{"name": "General", "fields": many}]
+
+
 FORCED_TOOL_BUILDERS = {
     "propose_topology": build_topology,
     "classify_purpose": build_classification,
     "suggest_identity": build_identity,
     "draft_devices": build_devices,
     "map_columns": build_mapping,
+    "propose_template": build_template,
 }
 
 

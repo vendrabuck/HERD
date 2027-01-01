@@ -203,6 +203,9 @@ class ProviderResponse:
     stop_reason: StopReason
     usage: Usage
     raw_model: str
+    # An object in a call's input held one key twice, and `input` has only the last value.
+    # Seen where the provider hands the input over as the text the model wrote (OpenAI).
+    repeats_a_key: bool = False
 
 
 @dataclass(frozen=True)

@@ -40,7 +40,13 @@ from app.database import Base, engine
 from app.main import app
 from app.routes.generate import _inventory_provider, _window_inventory_provider
 from app.schemas.generate import GenerateResponse
-from app.services import device_plan, device_plan_columns, docs_sources, purpose_signals
+from app.services import (
+    device_plan,
+    device_plan_columns,
+    device_plan_proposal,
+    docs_sources,
+    purpose_signals,
+)
 from app.services import generator as generator_module
 from app.services.ai_client import (
     IDENTITY_SUGGEST_TOOL,
@@ -52,6 +58,7 @@ from app.services.ai_client import (
     _provider_construction_cache,
     get_ai_client,
 )
+from app.services.device_plan import PlanRefused
 from app.services.device_plan_table import read_table
 from app.services.inventory_client import InventorySummary
 from app.services.llm_provider import Message, TextBlock, ToolChoiceTool, ToolUseBlock
@@ -204,6 +211,27 @@ async def test_a_table_comes_back_as_a_mapping_of_its_columns(ai):
     mapping, explanation = device_plan_columns.read_mapping(answer, shown, fields, {})
     assert (mapping.name_column, mapping.column_of) == (1, {"ip": 2, "port": 4})
     assert explanation == "herd-ai-mock: 2 column(s) mapped"
+
+
+async def test_a_description_comes_back_as_a_template(ai):
+    text = "vendor: Arista\nfield: IP address\nfield: Login password"
+    answer, usage = await ai.propose_template(message=device_plan_proposal.proposal_message(text))
+    read = device_plan_proposal.read_proposal(answer)
+    assert (read.vendor, read.model, usage.input_tokens > 0) == ("Arista", None, True)
+    assert [(f.key, f.type) for f in read.sections[0].fields] == [
+        ("ip_address", "string"),
+        ("login_password", "password"),
+    ]
+
+
+@pytest.mark.parametrize("directive", ["add-secret", "add-default", "add-driver", "many-fields"])
+async def test_a_template_with_more_than_a_structure_is_refused(ai, directive):
+    text = f"field: IP address\nherd-ai-mock:{directive}"
+    answer, _usage = await ai.propose_template(message=device_plan_proposal.proposal_message(text))
+    with pytest.raises(PlanRefused) as refused:
+        device_plan_proposal.read_proposal(answer)
+    many = directive == "many-fields"
+    assert refused.value.code == ("too_many_fields" if many else "proposal_unreadable")
 
 
 async def test_the_assistant_loop_dispatches_the_scripted_call_and_answers_from_its_result(ai):
