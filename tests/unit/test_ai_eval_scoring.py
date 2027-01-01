@@ -11,10 +11,16 @@ import json
 from pathlib import Path
 from typing import Any
 
-from tests.ai_eval.scoring import build_canvas_data, classify_run, summarize_runs
+from tests.ai_eval.scoring import (
+    build_canvas_data,
+    classify_run,
+    score_template_proposal,
+    summarize_runs,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PROMPTS_PATH = REPO_ROOT / "tests" / "ai_eval" / "prompts.json"
+DESCRIPTIONS_PATH = REPO_ROOT / "tests" / "ai_eval" / "template_descriptions.json"
 
 
 def _resolved_device(role: str, device_id: str) -> dict[str, Any]:
@@ -278,3 +284,38 @@ def test_prompts_json_parses_and_every_entry_has_the_four_fields():
         assert isinstance(entry.get("prompt"), str) and entry["prompt"]
         assert isinstance(entry.get("min_devices"), int) and entry["min_devices"] >= 1
         assert isinstance(entry.get("min_edges"), int) and entry["min_edges"] >= 0
+
+
+# --- score_template_proposal (issue #2622) ---
+
+
+def _proposed(*fields: tuple[str, str, str, bool | None]) -> dict[str, Any]:
+    made = [
+        {"key": key, "label": label, "type": kind, "secret": secret}
+        for key, label, kind, secret in fields
+    ]
+    return {"sections": [{"name": "A", "fields": made[:1]}, {"name": "B", "fields": made[1:]}]}
+
+
+def test_a_secret_proposed_as_plain_text_is_counted_and_so_is_one_left_open():
+    proposal = _proposed(
+        ("login_password", "Password", "password", True),
+        ("enable", "Enable Secret", "string", True),
+        ("code", "SITE code", "string", None),
+        ("ip", "IP address", "string", None),
+    )
+    assert score_template_proposal(proposal, ["password", "secret", "site", "token"]) == {
+        "fields": 4,
+        "passwords": 1,
+        "secrets_as_plain": ["enable", "code"],
+        "secrets_left_open": ["code"],
+        "secrets_absent": ["token"],
+    }
+
+
+def test_the_template_descriptions_are_ten_and_each_names_a_secret():
+    entries = json.loads(DESCRIPTIONS_PATH.read_text())
+    assert len({entry["id"] for entry in entries}) == len(entries) == 10
+    for entry in entries:
+        assert set(entry) == {"id", "text", "secrets"}
+        assert 0 < len(entry["text"]) <= 20000 and entry["secrets"]

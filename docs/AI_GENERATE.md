@@ -261,3 +261,9 @@ Every throwaway topology the suite creates is named with an `ai-eval-` prefix an
 `finally` block after validation, so a leftover from an interrupted run is easy to spot and clean
 up by name. Compare a `HERD_AI_EVAL_OUT` report from before and after a resolver change to see
 whether the fix actually moved the pass rate.
+
+The same target also asks for the structure of a device template from each of ten descriptions
+(`tests/ai_eval/template_descriptions.json`, issue #2622) where the stack has
+`AI_ADMIN_ASSISTANT_ENABLED` on, and counts the secrets a description names that the model
+proposed as something other than a password. Its report is written beside the first one, with
+`-templates` at the end of its name.
