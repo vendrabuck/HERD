@@ -539,7 +539,8 @@ one per area; all ten areas are written.
   confirms the whole plan once; each row then says created, refused and why, not known,
   or not tried, and the rows not created can be planned again. It never changes an
   existing device, and a typed password reaches neither the model nor the stored plan.
-  Off by default behind `AI_ADMIN_ASSISTANT_ENABLED`. See
+  Off by default behind `AI_ADMIN_ASSISTANT_ENABLED`. The manual's page is
+  [Create with AI](https://vendrabuck.github.io/HERD/manual/admin-create-with-ai.html); the design is
   [docs/design/0020-an-assistant-for-administrators.md](docs/design/0020-an-assistant-for-administrators.md).
 - **Devices from a table, through the API** (Shipped): `POST /api/ai/admin/plans/table`
   makes the same kind of plan for up to 500 devices of an existing template from a CSV file

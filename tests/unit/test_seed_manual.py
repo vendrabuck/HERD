@@ -625,7 +625,7 @@ def test_an_unknown_piece_is_refused_before_anything_is_sent():
     with pytest.raises(ManualSeedRefused) as info:
         run_story(story, only=["reservation-detail", "calendar"])
     assert str(info.value) == (
-        "no piece named calendar; the pieces are accounts-and-prefs, fork-story, "
+        "no piece named calendar; the pieces are accounts-and-prefs, device-plans, fork-story, "
         "held-port, notifications, purpose-queue, reservation-detail, reservation-variety, "
         "sample-gear, story-topologies"
     )
@@ -647,8 +647,10 @@ def test_every_figure_a_piece_names_has_a_spec(piece):
         assert found and all(f.is_file() for f in found), figure
 
 
-def test_held_port_runs_last_so_its_stop_skips_no_piece():
-    assert manual.STORY[-1].name == "held-port"
+def test_the_two_pieces_likeliest_to_stop_run_last():
+    """device-plans stops on every stack without the scripted AI mock, so it skips no piece
+    there; held-port, with the most ways to stop, skips only that one."""
+    assert [piece.name for piece in manual.STORY[-2:]] == ["held-port", "device-plans"]
 
 
 def test_the_cli_offers_each_piece_by_name():

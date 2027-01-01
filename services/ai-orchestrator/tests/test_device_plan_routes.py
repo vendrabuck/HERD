@@ -85,6 +85,7 @@ ROUTES = [
     ("POST", f"/{uuid.uuid4()}/refine", {"remark": "x"}),
     ("POST", f"/{uuid.uuid4()}/confirm", {"fingerprint": "x"}),
     ("POST", f"/{uuid.uuid4()}/again", None),
+    ("POST", "/template/proposal", {"text": "x"}),
     ("GET", "", None),
     ("GET", f"/{uuid.uuid4()}", None),
 ]
