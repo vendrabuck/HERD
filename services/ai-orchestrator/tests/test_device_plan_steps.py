@@ -526,6 +526,7 @@ CHANGED = StepEnd(Outcome.DONE, "changed since")
         (TOLD, NOT_KNOWN, TOLD),
         (TOLD, StepEnd(Outcome.NOT_KNOWN, "another reason"), TOLD),
         (TOLD, REFUSED, REFUSED),
+        (TOLD, DONE_WITH_ID, DONE_WITH_ID),
         (DONE_WITH_ID, NOT_KNOWN, DONE_WITH_ID),
         (DONE_WITH_ID, REFUSED, DONE_WITH_ID),
         # What was seen of a step after it was done, a template that is not as it was sent.
