@@ -40,6 +40,7 @@ from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.route_assignment import RouteAssignment
 from app.models.vlan_assignment import VlanAssignment
+from app.services import nats_consumer
 from app.services.l1_assignment_service import TEARDOWN_PENDING_DISCONNECT
 from app.services.l2_membership_service import TEARDOWN_PENDING_VLAN_REMOVAL
 from app.services.nats_consumer import (
@@ -1274,6 +1275,35 @@ async def test_the_pins_after_a_switch_of_many_routes_stay_held(seconds):
     for after in stamps.values():
         for seen in after.values():
             assert len(seen) == 1 if seconds == 1 else len(seen) >= 5
+    for row_id in rows.values():
+        assert (await _row("l3", row_id))[:2] == ("RELEASED", "RELEASED")
+
+
+async def test_a_slow_switch_is_reached_before_its_pin_s_hold_ends():
+    """Three switches with a parked pin of one route each, calls of 90 seconds, and 240 seconds
+    for each switch's reads and driver load, in which nothing renews. The renewal at a switch's
+    start covers them: when its pin is started, neither it nor a later one is due."""
+    rows = {str(switch): await _seed_row("l3", switch) for switch in WALK["l3"]}
+    await _freeze()
+    real, started = nats_consumer.start_l3_step, []
+
+    async def _start(db, reservation_id, device_id, *args, **kwargs):
+        _Clock.offset += timedelta(seconds=240)
+        started.append(str(device_id))
+        due = await _due_ids("l3", now=_Clock.now(timezone.utc))
+        assert not due & {rows[s] for s in rows if s not in started[:-1]}
+        return await real(db, reservation_id, device_id, *args, **kwargs)
+
+    async def on_call(action, method_kwargs, switch):
+        _Clock.offset += timedelta(seconds=90)
+
+    _Clock.offset = timedelta(0)
+    with (
+        patch("app.services.wiring_claim.datetime", _Clock),
+        patch.object(nats_consumer, "start_l3_step", _start),
+    ):
+        await _run_teardown(on_call)
+    assert sorted(started) == sorted(rows)
     for row_id in rows.values():
         assert (await _row("l3", row_id))[:2] == ("RELEASED", "RELEASED")
 
