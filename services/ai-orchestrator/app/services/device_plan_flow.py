@@ -622,7 +622,8 @@ async def settle(db: AsyncSession, plan: DevicePlan, person: Person) -> Results 
     not known yet, the new template's too, and storing what was learned. None while the plan is
     open or its confirm may still be writing; one that stopped is closed first.
 
-    The first read of a plan that is done also says when it was, where no confirm lived to."""
+    The first read of a plan whose confirm stopped also writes when it was done, which no confirm
+    lived to write, whether or not anything was left to learn."""
     plan = await store.close_if_stopped(db, plan)
     results = store.results_now(plan)
     if results is None:
