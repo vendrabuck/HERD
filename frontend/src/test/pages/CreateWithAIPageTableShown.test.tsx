@@ -37,13 +37,13 @@ function textsIn(from: string, to: string, text: RegExp): string[] {
   if (after === undefined || more.length > 0) throw new Error(`not once in the service: ${from}`);
   return [...after.slice(0, after.indexOf(to)).matchAll(text)].map(([, value]) => value).sort();
 }
-const valuesOf = (declared: string) => textsIn(`\n${declared} Literal[`, "]", /"([^"]+)"/g);
+const valuesOf = (declared: string) => textsIn(`\n${declared} Literal[`, "]", /\x22([^\x22]+)\x22/g);
 
 it("every value the service can give a mark, a reason, a separator, a use, or a result has its words, so one it gains later is missed here", () => {
   expect(Object.keys(MARK_LABELS).sort()).toEqual(valuesOf("Mark ="));
   expect(Object.keys(HELD_BACK_LABELS).sort()).toEqual(valuesOf("HeldBack ="));
   expect(Object.keys(SEPARATOR_LABELS).sort()).toEqual(valuesOf("SeparatorName ="));
-  const results = textsIn("\nclass RowOutcome(", "\n\n\n", /^ {4}\w+ = "([^"]+)"$/gm);
+  const results = textsIn("\nclass RowOutcome(", "\n\n\n", /^ {4}\w+ = \x22([^\x22]+)\x22$/gm);
   expect(Object.keys(OUTCOME_LABELS).sort()).toEqual(results);
   // Each mark and each result is a filter of the list too.
   for (const look of [...valuesOf("Mark ="), ...results]) expect(rowLookLabels(1)).toHaveProperty(look);
