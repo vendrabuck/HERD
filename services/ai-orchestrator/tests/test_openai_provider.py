@@ -587,6 +587,17 @@ def test_safe_json_loads_returns_empty_dict_on_malformed():
     assert _safe_json_loads("not { json }") == {}
 
 
+def test_a_number_python_cannot_read_is_malformed_and_its_reply_keeps_its_tokens():
+    """A ValueError that is no JSONDecodeError: let through, it took the reply's token counts
+    with it, and nothing was booked."""
+    call = _sdk_tool_call("c1", "propose_template", {})
+    call.function.arguments = '{"sections": [], "name": 1' + "0" * 5000 + "}"
+    answer = _response_from_openai(_sdk_completion(tool_calls=[call]), "m")
+    assert [block.input for block in answer.content] == [{}]
+    assert answer.usage.input_tokens + answer.usage.output_tokens > 0
+    assert answer.repeats_a_key is False
+
+
 def test_safe_json_loads_returns_empty_on_none():
     assert _safe_json_loads(None) == {}
 
@@ -599,6 +610,31 @@ def test_safe_json_loads_returns_empty_on_non_dict():
 
 def test_safe_json_loads_decodes_well_formed_object():
     assert _safe_json_loads('{"id": "dev", "n": 1}') == {"id": "dev", "n": 1}
+
+
+@pytest.mark.parametrize(
+    ("arguments", "repeats"),
+    [
+        ('{"a": 1, "b": {"a": 1}, "c": [{"a": 1}, {"a": 1}]}', False),
+        ('{"a": 1, "a": 1}', True),
+        ('{"a": {"b": 1, "b": 2}}', True),
+        ('{"a": [1, {"b": null, "c": 1, "b": null}, {}]}', True),
+        # The same key, written in two ways.
+        ('{"a": 1, "\\u0061": 2}', True),
+        ('{"a": 1, "A": 2, "a ": 3}', False),
+        ('{"a": 1, "a"', False),
+        ("", False),
+        ("[" * 200000, False),
+    ],
+)
+def test_a_key_given_twice_in_the_arguments_is_reported(arguments, repeats):
+    call = _sdk_tool_call("c1", "propose_template", {})
+    call.function.arguments = arguments
+    honest = _sdk_tool_call("c0", "propose_template", {"a": 1})
+    for calls in ([call], [honest, call]):
+        answer = _response_from_openai(_sdk_completion(tool_calls=calls), "m")
+        assert answer.repeats_a_key is repeats
+    assert _response_from_openai(_sdk_completion(content="x"), "m").repeats_a_key is False
 
 
 def test_safe_json_loads_malformed_never_logs_raw_content(caplog):

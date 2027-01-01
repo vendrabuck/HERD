@@ -63,8 +63,9 @@ import json
 import re
 import threading
 import uuid
+from collections import Counter
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs
 
 import httpx
@@ -101,6 +102,9 @@ class FakeStack:
         self.notification_events: dict[str, dict] = {}
         self.profile_filters: dict[str, dict] = {}
         self.closed_emails: set[str] = set()
+        # The device plans of Create with AI, oldest first, and what `GET /ai/status` says.
+        self.device_plans: list[dict] = []
+        self.ai_status = {"enabled": True, "model": "herd-ai-mock", "admin_assistant": True}
         self.classify_outcome = "ok"
         # False answers the classify route as a stack with purpose classification off.
         self.classification_enabled = True
@@ -217,6 +221,7 @@ class FakeStack:
         "notification_events",
         "profile_filters",
         "closed_emails",
+        "device_plans",
     )
 
     def clone(self) -> FakeStack:
@@ -363,6 +368,11 @@ class FakeStack:
             ),
             (r"POST /inventory/hypervisors", self._create_hypervisor),
             (r"GET /inventory/hypervisors", self._list_hypervisors),
+            (r"GET /ai/status", lambda **_: httpx.Response(200, json=self.ai_status)),
+            (r"GET /ai/admin/plans", self._list_plans),
+            (r"POST /ai/admin/plans", self._draft_plan),
+            (r"GET /ai/admin/plans/(?P<pid>[^/]+)", self._get_plan),
+            (r"POST /ai/admin/plans/(?P<pid>[^/]+)/confirm", self._confirm_plan),
         ]
 
     @staticmethod
@@ -1250,6 +1260,103 @@ class FakeStack:
         return httpx.Response(200, json={"saved_filters": filters, "page_sizes": {}, "extras": {}})
 
     # -- the seeded population, ids replaced by names ---------------------------------
+
+    # -- device plans (ai-orchestrator, on the scripted mock) ------------------------
+
+    def _kept_plans(self, caller: dict) -> list[dict]:
+        """The plans the caller may read, oldest first: an open one is its maker's, for 24
+        hours (AI-PLAN-16)."""
+        now = self.now or datetime.now(timezone.utc)
+        return [
+            p
+            for p in self.device_plans
+            if p["state"] != "open"
+            or (
+                p["person"] == caller["username"]
+                and now - datetime.fromisoformat(p["created_at"]) <= timedelta(hours=24)
+            )
+        ]
+
+    def _plan_answer(self, plan: dict, caller: dict) -> dict:
+        return {**plan, "mine": plan["person"] == caller["username"]}
+
+    def _list_plans(self, query, caller, **_):
+        hidden = ("rows", "fingerprint")
+        plans = [self._plan_answer(p, caller) for p in reversed(self._kept_plans(caller))]
+        return self._page([{k: v for k, v in p.items() if k not in hidden} for p in plans], query)
+
+    def _draft_plan(self, body, caller, **_):
+        """The mock's draft and inventory's rehearsal: a row for each line whose first word
+        holds a digit, refused without an address or with a name that exists."""
+        template = next(t for t in self.templates.values() if t["id"] == body["template_id"])
+        invented = re.findall(r"herd-ai-mock:invent-value (\S+)", body["text"])
+        rows = []
+        for line in body["text"].splitlines():
+            name, *words = line.split()
+            if not any(c.isdigit() for c in name):
+                continue
+            values = dict(word.split("=", 1) for word in words if "=" in word)
+            values.update({"ip": w for w in words if "=" not in w})
+            if name in invented:
+                values["ip"] = "203.0.113.99"
+            refused = None
+            if any(d["name"] == name for d in self.devices.values()):
+                refused = f"Device with name '{name}' already exists"
+            elif "ip" not in values:
+                refused = "Required field missing: ip"
+            rows.append(
+                {
+                    "number": len(rows) + 1,
+                    "name": name,
+                    "values": values,
+                    "refused": refused,
+                    "result": None,
+                }
+            )
+        plan = {
+            "id": self._id(),
+            "state": "open",
+            "person": caller["username"],
+            "template_name": template["name"],
+            "devices": len(rows),
+            "outcomes": {},
+            "created_at": (self.now or datetime.now(timezone.utc)).isoformat(),
+            "fingerprint": "f" * 64,
+            "rows": rows,
+        }
+        self.device_plans.append(plan)
+        return httpx.Response(201, json=self._plan_answer(plan, caller))
+
+    def _get_plan(self, pid, caller, **_):
+        plan = next((p for p in self._kept_plans(caller) if p["id"] == pid), None)
+        if plan is None:
+            return httpx.Response(404, json={"detail": {"code": "plan_not_found"}})
+        return httpx.Response(200, json=self._plan_answer(plan, caller))
+
+    def _confirm_plan(self, body, pid, caller, **_):
+        plan = next((p for p in self._kept_plans(caller) if p["id"] == pid), None)
+        if plan is None or plan["person"] != caller["username"]:
+            return httpx.Response(404, json={"detail": {"code": "plan_not_found"}})
+        if plan["state"] != "open":
+            return httpx.Response(200, json=self._plan_answer(plan, caller))
+        if body["fingerprint"] != plan["fingerprint"] or not body["passwords"].get("password"):
+            return httpx.Response(422, json={"detail": {"code": "password_missing"}})
+        template = next(t for t in self.templates.values() if t["name"] == plan["template_name"])
+        for row in plan["rows"]:
+            if row["refused"] is not None:
+                row["result"] = "not_tried"
+                continue
+            device = {
+                "name": row["name"],
+                "template_id": template["id"],
+                "topology_type": "PHYSICAL",
+                "field_data": {**row["values"], **body["passwords"]},
+            }
+            made = self._create_device(device, caller).status_code == 201
+            row["result"] = "created" if made else "refused"
+        plan["outcomes"] = dict(Counter(row["result"] for row in plan["rows"]))
+        plan["state"] = "done"
+        return httpx.Response(200, json=self._plan_answer(plan, caller))
 
     def state(self) -> dict:
         with self.lock:

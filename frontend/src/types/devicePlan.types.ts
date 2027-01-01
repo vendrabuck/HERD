@@ -173,6 +173,55 @@ export interface DevicePlanTableColumns {
   columns: DevicePlanTableColumn[];
 }
 
+// A template the assistant proposes from a description (issue #2622, section 8.18). It is no
+// plan: HERD has stored nothing of it, and the person corrects it first. No page asks for one
+// yet.
+export interface ProposedTemplateRequest {
+  text: string;
+}
+
+export interface ProposedTemplateChoice {
+  value: string;
+  marks: DevicePlanMark[];
+}
+
+export interface ProposedTemplateField {
+  key: string;
+  label: string;
+  type: "string" | "number" | "boolean" | "dropdown" | "password";
+  required: boolean;
+  options: ProposedTemplateChoice[] | null;
+  // Whether the field holds a secret is the person's to say. True answers the question "yes"
+  // beforehand, null leaves it open, and there is no "no".
+  secret: true | null;
+}
+
+export interface ProposedTemplateSection {
+  name: string;
+  fields: ProposedTemplateField[];
+}
+
+export interface ProposedTemplateMarks {
+  name: DevicePlanMark[];
+  vendor: DevicePlanMark[];
+  model: DevicePlanMark[];
+  part_number: DevicePlanMark[];
+}
+
+export interface ProposedTemplate {
+  name: string | null;
+  vendor: string | null;
+  model: string | null;
+  part_number: string | null;
+  description: string | null;
+  marks: ProposedTemplateMarks;
+  sections: ProposedTemplateSection[];
+  // The assistant's own words, to be shown as its words.
+  explanation: string;
+  // Lines of the text, from 1, that the assistant got only in part.
+  masked_lines: number[];
+}
+
 export interface DevicePlanPage {
   items: DevicePlanSummary[];
   total: number;

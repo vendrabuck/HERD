@@ -670,6 +670,10 @@ Another window may be asking in the same conversation, or its reader left and th
 
 By design: when no AI provider is configured (for `anthropic`, neither `AI_API_KEY` nor `AI_BASE_URL` is set; for `openai_compat`, no `AI_BASE_URL`), `GET /api/ai/status` reports `"enabled": false` and the frontend shows the **Use AI** button disabled, with the reason on hover. To re-enable the feature, set the key in `.env` and run `make up` (`make prod` on a production host), which recreates the ai-orchestrator container with the new environment (`make restart` only restarts containers with the environment they were created with, so it does not pick up a `.env` edit), or set it in the config UI and click **Save and Restart**. You can check the current state by hitting `/api/ai/status` directly; it is unauthenticated. `"degraded": true` there means the settings are present but the provider could not be built; `reason` names the exception class and the ai-orchestrator log says why.
 
+### Create with AI is not in the Administration menu
+
+By design: the page is off until `AI_ADMIN_ASSISTANT_ENABLED` is `true` (the default is `false`), and `GET /api/ai/status` reports it as `admin_assistant`. An admin who opens `/admin/create-with-ai` meanwhile reads that the assistant is off. Set the variable in `.env` and run `make up` (`make prod` on a production host); `make restart` does not pick up a `.env` edit. The configuration page has no control for it. When the menu says instead that the AI status could not be loaded, ai-orchestrator did not answer: press Retry, then read its log. With the page on and no AI provider, **Draft plan** and **Refine plan** stay off with the reason beside them, and the plans already made can still be read and confirmed.
+
 ### `400` on `POST /generate` naming an uploaded file
 
 Symptom: the AI generate request answers 400 and no proposal is made. The detail names the

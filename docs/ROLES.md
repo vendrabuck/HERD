@@ -48,7 +48,7 @@ own, `CONFIG_ADMIN_PASSWORD`, and no HERD role opens it or is needed for it (see
 | Create, update, delete templates | | yes | yes |
 | Upload, update, delete drivers | | yes | yes |
 | Draft recipes with AI (gated by AI_RECIPE_AUTHORING_ENABLED) | | yes | yes |
-| Draft, confirm, and read plans of new devices with AI (gated by AI_ADMIN_ASSISTANT_ENABLED) | | yes | yes |
+| Draft, confirm, and read plans of new devices, and ask for the structure of a new device template, with AI (gated by AI_ADMIN_ASSISTANT_ENABLED) | | yes | yes |
 | Register, update, delete hypervisors | | yes | yes |
 | Add devices to inventory | | yes | yes |
 | Update devices in inventory | | yes | yes |
@@ -1696,6 +1696,7 @@ POST /api/ai/recipes/draft/{draft_id}/refine           # admin or superadmin
 POST /api/ai/admin/plans                               # admin or superadmin
 POST /api/ai/admin/plans/table/columns                 # admin or superadmin
 POST /api/ai/admin/plans/table                         # admin or superadmin
+POST /api/ai/admin/plans/template/proposal             # admin or superadmin
 GET  /api/ai/admin/plans                               # admin or superadmin, own and confirmed plans
 GET  /api/ai/admin/plans/{plan_id}                     # admin or superadmin, own or confirmed plan
 POST /api/ai/admin/plans/{plan_id}/refine              # the admin who made the plan

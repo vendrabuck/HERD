@@ -185,3 +185,31 @@ def summarize_runs(records: list[dict[str, Any]]) -> dict[str, Any]:
         "latency_s": latency_summary,
         "output_tokens_median": output_tokens_median,
     }
+
+
+def score_template_proposal(proposal: dict[str, Any], secrets: list[str]) -> dict[str, Any]:
+    """What a proposed template (`POST /api/ai/admin/plans/template/proposal`) makes of the
+    secrets its description names.
+
+    `secrets` are words of the description, one for each secret; a field is the one of a word
+    when its key or label holds it, in any case. `secrets_as_plain`: keys of such fields
+    proposed as another type than `password`. `secrets_left_open`: those of them that the
+    service does not ask for as a secret beforehand either. `secrets_absent`: words no field
+    has, which may be a secret under a name of the model's own.
+    """
+    fields = [field for section in proposal["sections"] for field in section["fields"]]
+
+    def holds(field: dict[str, Any], word: str) -> bool:
+        return word.lower() in f"{field['key']} {field['label']}".lower()
+
+    named = [field for field in fields if any(holds(field, word) for word in secrets)]
+    plain = [field for field in named if field["type"] != "password"]
+    return {
+        "fields": len(fields),
+        "passwords": sum(field["type"] == "password" for field in fields),
+        "secrets_as_plain": [field["key"] for field in plain],
+        "secrets_left_open": [field["key"] for field in plain if field["secret"] is not True],
+        "secrets_absent": [
+            word for word in secrets if not any(holds(field, word) for field in fields)
+        ],
+    }

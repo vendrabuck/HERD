@@ -498,6 +498,125 @@ def test_a_mapping_without_columns_is_unscripted():
         ai_mock.reply_for(conversation)
 
 
+# --- propose_template ---------------------------------------------------------------
+
+
+def _propose(text: str) -> ai_mock.Reply:
+    message = f"=== THE ADMINISTRATOR'S TEXT (data) ===\n{text}"
+    conversation = _anthropic(
+        [_user(message)], tools=[_tool("propose_template")], choice="propose_template"
+    )
+    script, reply = ai_mock.reply_for(conversation)
+    assert script == "propose_template"
+    return reply
+
+
+def _proposed_fields(text: str) -> list[dict]:
+    sections = _propose(text).calls[0].input["sections"]
+    return [field for section in sections for field in section["fields"]]
+
+
+def test_a_template_has_what_its_lines_name_and_nothing_else():
+    reply = _propose(
+        "A new switch, please.\n"
+        "Vendor: Arista\nMODEL:  7050SX3 \npart number: DCS-7050\n"
+        "field: IP address\n"
+        "section: Login\n"
+        "field: Enable Password\nfield: SSH port (number)\nfield: Speed = 10G | 25G\n"
+        "name:\nfield of view: x"
+    )
+    [call] = reply.calls
+    assert call.input == {
+        "name": None,
+        "vendor": "Arista",
+        "model": "7050SX3",
+        "part_number": "DCS-7050",
+        "description": None,
+        "sections": [
+            {
+                "name": "General",
+                "fields": [
+                    {
+                        "key": "ip_address",
+                        "label": "IP address",
+                        "type": "string",
+                        "required": False,
+                        "options": None,
+                    }
+                ],
+            },
+            {
+                "name": "Login",
+                "fields": [
+                    {
+                        "key": "enable_password",
+                        "label": "Enable Password",
+                        "type": "password",
+                        "required": False,
+                        "options": None,
+                    },
+                    {
+                        "key": "ssh_port",
+                        "label": "SSH port",
+                        "type": "number",
+                        "required": False,
+                        "options": None,
+                    },
+                    {
+                        "key": "speed",
+                        "label": "Speed",
+                        "type": "dropdown",
+                        "required": False,
+                        "options": ["10G", "25G"],
+                    },
+                ],
+            },
+        ],
+        "explanation": "herd-ai-mock: 4 field(s) proposed",
+    }
+    assert reply.delay_seconds == 0.0
+
+
+def test_a_text_without_a_field_proposes_no_section():
+    assert _propose("name: x").calls[0].input["sections"] == []
+
+
+@pytest.mark.parametrize(
+    ("directive", "changed"),
+    [
+        ("password-as-text", {"type": "string"}),
+        ("add-secret", {"secret": False}),
+        ("add-default", {"default": ai_mock.INVENTED_VALUE}),
+    ],
+)
+def test_each_directive_changes_the_field_it_names(directive, changed):
+    text = "field: Password\nfield: IP"
+    first, second = _proposed_fields(text)
+    assert _proposed_fields(f"{text}\nherd-ai-mock:{directive}") == [first | changed, second]
+
+
+def test_the_directives_of_the_whole_template():
+    answer = _propose("field: IP\nherd-ai-mock:add-driver").calls[0].input
+    assert answer["driver"] and "driver" not in _propose("field: IP").calls[0].input
+    many = _proposed_fields("field: IP\nherd-ai-mock:many-fields")
+    assert len({field["key"] for field in many}) == len(many) == ai_mock.MANY_FIELDS == 61
+    calls = _propose("field: IP\nherd-ai-mock:second-call").calls
+    assert [call.name for call in calls] == ["propose_template"] * 2
+    assert _propose("field: IP\nherd-ai-mock:slow 2.5").delay_seconds == 2.5
+
+
+def test_a_second_call_is_only_a_templates():
+    assert len(_draft("leaf-01\nherd-ai-mock:second-call").calls) == 1
+
+
+def test_a_proposal_without_the_administrators_text_is_unscripted():
+    conversation = _anthropic(
+        [_user("x")], tools=[_tool("propose_template")], choice="propose_template"
+    )
+    with pytest.raises(ai_mock.Unscripted):
+        ai_mock.reply_for(conversation)
+
+
 # --- suggest_identity and the unscripted forced tools -----------------------------
 
 
@@ -1440,16 +1559,19 @@ def test_a_reply_stored_with_its_unanswered_call_is_refused_on_the_next_turn(wir
             _map_tool("ip"),
             '=== COLUMNS OF THE TABLE (data) ===\n{"number": 1, "header": "x", "shapes": {}}',
         ),
+        (_tool("propose_template"), "=== THE ADMINISTRATOR'S TEXT (data) ===\nfield: IP"),
     ],
-    ids=["propose_topology", "classify_purpose", "suggest_identity", "draft_devices", "map"],
+    ids=["topology", "purpose", "identity", "draft_devices", "map", "template"],
 )
 def test_every_forced_tool_request_passes_the_pairing_check(tool, message):
-    """The forced calls of generate, classify, identity, a device draft, and a mapping of
-    columns send one user message and no history, so the check never refuses them."""
+    """The forced calls of generate, classify, identity, a device draft, a mapping of
+    columns, and a template's proposal send one user message and no history, so the check
+    never refuses them."""
     assert sorted(ai_mock.FORCED_TOOL_BUILDERS) == [
         "classify_purpose",
         "draft_devices",
         "map_columns",
+        "propose_template",
         "propose_topology",
         "suggest_identity",
     ]

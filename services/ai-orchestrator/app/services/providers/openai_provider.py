@@ -249,6 +249,9 @@ def _response_from_openai(resp: Any, model: str) -> ProviderResponse:
             output_tokens=getattr(usage, "completion_tokens", 0) if usage else 0,
         ),
         raw_model=model,
+        repeats_a_key=any(
+            _repeats_a_key(tc.function.arguments) for tc in getattr(msg, "tool_calls", None) or []
+        ),
     )
 
 
@@ -281,6 +284,22 @@ def _stop_reason_of_reply(raw: str | None, content: list[ContentBlock]) -> StopR
     return reason
 
 
+def _repeats_a_key(raw: str | None) -> bool:
+    """Whether an object at any depth of the JSON text holds one key twice. `json.loads` keeps
+    the last of the two without a word. False for a text it cannot read."""
+    found = False
+
+    def judge(pairs: list[tuple[str, Any]]) -> None:
+        nonlocal found
+        found = found or len(dict(pairs)) < len(pairs)
+
+    try:
+        json.loads(raw or "", object_pairs_hook=judge)
+    except (ValueError, TypeError, RecursionError):
+        return False
+    return found
+
+
 def _safe_json_loads(raw: str | None, *, tool_name: str | None = None) -> dict[str, Any]:
     """Decode tool_call arguments. Returns {} on malformed JSON so the
     dispatcher's argument-validation path catches the empty-args case
@@ -293,7 +312,8 @@ def _safe_json_loads(raw: str | None, *, tool_name: str | None = None) -> dict[s
     the decoder's error position (JSONDecodeError only; other decode
     failures have none), the exception class, and the tool name. Arguments
     nested past the JSON parser's own limit (about 10000 levels) raise
-    RecursionError, which is handled the same way (issue #1914). The tool
+    RecursionError, which is handled the same way (issue #1914), as is the plain
+    ValueError of a whole number with more digits than Python reads (4300). The tool
     name is the function name from the provider response, logged before any
     check against the advertised tools, so it is model output too.
     """
@@ -301,7 +321,7 @@ def _safe_json_loads(raw: str | None, *, tool_name: str | None = None) -> dict[s
         return {}
     try:
         parsed = json.loads(raw)
-    except (json.JSONDecodeError, TypeError, RecursionError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:
         # TypeError (a non-str/bytes argument, the SDK misbehaving) has no
         # meaningful length; guard with getattr rather than assuming raw
         # supports len().

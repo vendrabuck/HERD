@@ -1,12 +1,12 @@
-"""Issue #1950, unit: how the five structured calls ask for their tool (AI-PROV-21).
+"""Issue #1950, unit: how the seven structured calls ask for their tool (AI-PROV-21).
 
-propose_topology, suggest_template_identity, draft_recipe, draft_devices, map_columns, and
-classify_purpose each offer one tool and read its call. AIClient._structured_call is the
-one place that decides how they ask: a forced choice of that tool first, exactly the request
-every endpoint that accepts one got before; when the endpoint refuses it as a bad request
-(the SDKs' 400 and 422 classes, PROVIDER_REFUSED_ERRORS), the same tool under a choice
-of auto with an instruction appended to the user message, and one retry with a reminder
-when that reply holds no call of the tool. Each method then reads the last reply
+propose_topology, suggest_template_identity, draft_recipe, draft_devices, map_columns,
+propose_template, and classify_purpose each offer one tool and read its call.
+AIClient._structured_call is the one place that decides how they ask: a forced choice of that
+tool first, exactly the request every endpoint that accepts one got before; when the endpoint
+refuses it as a bad request (the SDKs' 400 and 422 classes, PROVIDER_REFUSED_ERRORS), the same
+tool under a choice of auto with an instruction appended to the user message, and one retry with
+a reminder when that reply holds no call of the tool. Each method then reads the last reply
 exactly as before, so a reply without the call ends in the method's existing AIError.
 
 The provider here is a scripted stand-in for the LLMProvider protocol; the SDK error
@@ -14,6 +14,7 @@ classes are the real ones, built as each SDK builds them for a status. The wire 
 each provider sends is pinned by test_structured_call_route.py.
 """
 
+from dataclasses import replace
 from typing import Any
 
 import anthropic
@@ -27,6 +28,7 @@ from app.services.ai_client import (
     AIClient,
     AIError,
     AIProviderUnavailableError,
+    AIReplyNotWholeError,
 )
 from app.services.device_plan import build_draft_tool
 from app.services.device_plan_columns import build_mapping_tool
@@ -130,6 +132,13 @@ METHODS = {
         {"name_column": 1, "fields": [], "explanation": "e"},
         "AI did not return a map_columns tool_use block",
     ),
+    "propose_template": (
+        lambda ai: ai.propose_template(message="Arista 7050"),
+        "Arista 7050",
+        {"name": "x", "sections": [], "explanation": "e"},
+        {"name": "x", "sections": [], "explanation": "e"},
+        "AI did not return a propose_template tool_use block",
+    ),
     "classify_purpose": (
         lambda ai: ai.classify_purpose(
             categories=CATEGORIES, signals_block="<purpose_text>x</purpose_text>"
@@ -141,7 +150,7 @@ METHODS = {
     ),
 }
 # The methods that refuse a reply which is not one whole call.
-ONE_WHOLE_CALL = {"draft_devices", "map_columns"}
+ONE_WHOLE_CALL = {"draft_devices", "map_columns", "propose_template"}
 SDKS = {"anthropic": anthropic, "openai": openai}
 
 
@@ -544,6 +553,20 @@ async def test_a_reply_with_the_call_that_stopped_at_max_tokens_logs_no_stop(nam
     assert result == METHODS[name][3]
     records = [r for r in caplog.records if r.name == "app.services.ai_client"]
     assert [r.getMessage() for r in records] == ["ai_structured_call_forced_choice_refused"]
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_a_reply_that_gives_a_key_twice_is_not_one_whole_call(name):
+    """Of two values of one key only the last is in the input. Where one whole call is asked
+    for, the reply is refused with its tokens; the other calls read it as they did."""
+    reply = replace(_call(name), repeats_a_key=True)
+    asked = METHODS[name][0](AIClient(provider=_Provider([reply]), max_tokens=64))
+    if name in ONE_WHOLE_CALL:
+        with pytest.raises(AIReplyNotWholeError) as raised:
+            await asked
+        assert raised.value.usage == reply.usage
+    else:
+        assert (await asked)[0] == METHODS[name][3]
 
 
 @pytest.mark.parametrize("name", sorted(METHODS))
