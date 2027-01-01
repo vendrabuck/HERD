@@ -181,7 +181,9 @@ function HeaderLine({
             : `You said that line ${shown} holds them.`
           : shown === 0
             ? "The columns below are shown without headers."
-            : `HERD took line ${shown}, the first that is not empty, and shows its cells as the headers below. That is a guess: HERD cannot know it.`}
+            : !table.draft.isGuess
+              ? `The headers below are the cells of line ${shown}, which you named before.`
+              : `HERD took line ${shown}, the first that is not empty, and shows its cells as the headers below. That is a guess: HERD cannot know it.`}
       </p>
       {radio("shown", shown === 0 ? "None: every line is a device, as shown below" : `Line ${shown}, as shown below`, () => {
         setAsked(null);

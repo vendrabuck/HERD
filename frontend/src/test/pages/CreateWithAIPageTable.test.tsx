@@ -148,6 +148,21 @@ describe("the line of the headers is the person's answer (AI-TABLE-13, AI-TABLE-
     await waitFor(() => expect(tables.sentTables[0]?.header_line).toEqual([String(line)]));
   });
 
+  it("a line the person named is never called a guess of HERD's", async () => {
+    const tables = fakeTables();
+    const { user } = renderCreateWithAI();
+    await toDraft(user);
+    await user.click(screen.getByLabelText("Another line"));
+    expect(screen.getByText(/HERD took line 1, the first that is not empty/)).toBeVisible();
+    await user.type(screen.getByLabelText("Number of the line that holds the headers"), "3");
+    tables.columns = columns({ header_line: 3 });
+    await user.click(button("Read the columns with this line"));
+    await screen.findByText("You said that line 3 holds them.");
+    await user.click(screen.getByLabelText("Another line"));
+    expect(screen.queryByText(/HERD took line/)).toBeNull();
+    expect(screen.getByText("The headers below are the cells of line 3, which you named before.")).toBeVisible();
+  });
+
   it("a line that is refused leaves the columns as they were and the question open", async () => {
     const tables = fakeTables();
     const { user } = renderCreateWithAI();

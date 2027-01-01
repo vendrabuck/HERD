@@ -50,6 +50,8 @@ export interface TableDraft {
   columns: DevicePlanTableColumns | null;
   /** Whether the person said that `columns.header_line` is the line of the headers. */
   isHeaderNamed: boolean;
+  /** Whether `columns` were read with a line HERD took, and not with one the person named. */
+  isGuess: boolean;
   /** The columns the person holds back; `columns` names the ones HERD does. */
   heldBack: ReadonlySet<number>;
   mappedBy: Mapper;
@@ -67,6 +69,7 @@ const NOTHING_READ = {
   ...NOTHING_MAPPED,
   columns: null,
   isHeaderNamed: false,
+  isGuess: false,
   heldBack: new Set<number>(),
   plans: new Set<string>(),
 };
@@ -104,7 +107,7 @@ export const withTemplate = (draft: TableDraft): TableDraft => ({
  */
 export function withColumns(draft: TableDraft, columns: DevicePlanTableColumns, isHeaderNamed: boolean): TableDraft {
   const isSame = draft.columns?.header_line === columns.header_line;
-  return { ...draft, ...(isSame ? {} : { ...NOTHING_MAPPED, plans: new Set() }), columns, isHeaderNamed };
+  return { ...draft, ...(isSame ? {} : { ...NOTHING_MAPPED, plans: new Set() }), columns, isHeaderNamed, isGuess: !isHeaderNamed };
 }
 
 /** A column the person holds back is used for nothing. */
