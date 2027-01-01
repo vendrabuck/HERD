@@ -35,6 +35,7 @@ from app.services.llm_provider import (
     AIError,
     AIProviderUnavailableError,
     ContentBlock,
+    InputFault,
     Message,
     ProviderResponse,
     StopReason,
@@ -249,17 +250,18 @@ def _response_from_openai(resp: Any, model: str) -> ProviderResponse:
             output_tokens=getattr(usage, "completion_tokens", 0) if usage else 0,
         ),
         raw_model=model,
-        repeats_a_key=any(
-            _repeats_a_key(tc.function.arguments) for tc in getattr(msg, "tool_calls", None) or []
+        input_fault=_worst_fault(
+            [_input_fault(tc.function.arguments) for tc in getattr(msg, "tool_calls", None) or []]
         ),
     )
 
 
+# Every reason of the SDK's `Choice.finish_reason` (openai/types/chat/chat_completion.py).
 _OPENAI_STOP_REASONS: dict[str | None, StopReason] = {
     "stop": "end_turn",
     "tool_calls": "tool_use",
     "length": "max_tokens",
-    "content_filter": "other",
+    "content_filter": "unusable",
     "function_call": "tool_use",
 }
 
@@ -284,20 +286,31 @@ def _stop_reason_of_reply(raw: str | None, content: list[ContentBlock]) -> StopR
     return reason
 
 
-def _repeats_a_key(raw: str | None) -> bool:
-    """Whether an object at any depth of the JSON text holds one key twice. `json.loads` keeps
-    the last of the two without a word. False for a text it cannot read."""
+def _worst_fault(faults: list[InputFault | None]) -> InputFault | None:
+    if "unreadable" in faults:
+        return "unreadable"
+    return "repeated_key" if "repeated_key" in faults else None
+
+
+def _input_fault(raw: str | None) -> InputFault | None:
+    """What `_safe_json_loads` does not say of the arguments it reads: that they are no JSON
+    object, or that an object at any depth of them holds one key twice, of which `json.loads`
+    keeps the last."""
     found = False
 
-    def judge(pairs: list[tuple[str, Any]]) -> None:
+    def judge(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         nonlocal found
-        found = found or len(dict(pairs)) < len(pairs)
+        read = dict(pairs)
+        found = found or len(read) < len(pairs)
+        return read
 
     try:
-        json.loads(raw or "", object_pairs_hook=judge)
+        parsed = json.loads(raw or "", object_pairs_hook=judge)
     except (ValueError, TypeError, RecursionError):
-        return False
-    return found
+        return "unreadable"
+    if not isinstance(parsed, dict):
+        return "unreadable"
+    return "repeated_key" if found else None
 
 
 def _safe_json_loads(raw: str | None, *, tool_name: str | None = None) -> dict[str, Any]:

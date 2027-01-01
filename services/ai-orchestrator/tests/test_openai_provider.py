@@ -401,7 +401,7 @@ def test_response_raises_on_empty_choices():
         ("stop", "end_turn"),
         ("tool_calls", "tool_use"),
         ("length", "max_tokens"),
-        ("content_filter", "other"),
+        ("content_filter", "unusable"),
         ("function_call", "tool_use"),  # legacy alias
         (None, "other"),
         ("something_new", "other"),
@@ -419,7 +419,7 @@ _REASON_WITH_A_CALL = {
     "tool_calls": "tool_use",
     "function_call": "tool_use",
     "length": "max_tokens",
-    "content_filter": "other",
+    "content_filter": "unusable",
     "something_new": "other",
     "": "other",
     None: "other",
@@ -595,7 +595,7 @@ def test_a_number_python_cannot_read_is_malformed_and_its_reply_keeps_its_tokens
     answer = _response_from_openai(_sdk_completion(tool_calls=[call]), "m")
     assert [block.input for block in answer.content] == [{}]
     assert answer.usage.input_tokens + answer.usage.output_tokens > 0
-    assert answer.repeats_a_key is False
+    assert answer.input_fault == "unreadable"
 
 
 def test_safe_json_loads_returns_empty_on_none():
@@ -613,28 +613,44 @@ def test_safe_json_loads_decodes_well_formed_object():
 
 
 @pytest.mark.parametrize(
-    ("arguments", "repeats"),
+    ("arguments", "fault"),
     [
-        ('{"a": 1, "b": {"a": 1}, "c": [{"a": 1}, {"a": 1}]}', False),
-        ('{"a": 1, "a": 1}', True),
-        ('{"a": {"b": 1, "b": 2}}', True),
-        ('{"a": [1, {"b": null, "c": 1, "b": null}, {}]}', True),
+        ('{"a": 1, "b": {"a": 1}, "c": [{"a": 1}, {"a": 1}]}', None),
+        ('{"a": 1, "a": 1}', "repeated_key"),
+        ('{"a": {"b": 1, "b": 2}}', "repeated_key"),
+        ('{"a": [1, {"b": null, "c": 1, "b": null}, {}]}', "repeated_key"),
         # The same key, written in two ways.
-        ('{"a": 1, "\\u0061": 2}', True),
-        ('{"a": 1, "A": 2, "a ": 3}', False),
-        ('{"a": 1, "a"', False),
-        ("", False),
-        ("[" * 200000, False),
+        ('{"a": 1, "\\u0061": 2}', "repeated_key"),
+        ('{"a": 1, "A": 2, "a ": 3}', None),
+        ("{}", None),
+        # Cut, or no object.
+        ('{"a": 1, "a"', "unreadable"),
+        ('{"a": 1, "a": 1, "b"', "unreadable"),
+        ("", "unreadable"),
+        (None, "unreadable"),
+        ("[]", "unreadable"),
+        ("null", "unreadable"),
+        ('[{"a": 1, "a": 1}]', "unreadable"),
+        ("[" * 200000, "unreadable"),
     ],
 )
-def test_a_key_given_twice_in_the_arguments_is_reported(arguments, repeats):
+def test_a_fault_of_the_arguments_is_reported_beside_an_honest_call(arguments, fault):
     call = _sdk_tool_call("c1", "propose_template", {})
     call.function.arguments = arguments
     honest = _sdk_tool_call("c0", "propose_template", {"a": 1})
     for calls in ([call], [honest, call]):
         answer = _response_from_openai(_sdk_completion(tool_calls=calls), "m")
-        assert answer.repeats_a_key is repeats
-    assert _response_from_openai(_sdk_completion(content="x"), "m").repeats_a_key is False
+        assert answer.input_fault == fault
+    assert _response_from_openai(_sdk_completion(content="x"), "m").input_fault is None
+
+
+def test_of_two_faults_the_unreadable_one_is_reported():
+    twice, cut = (_sdk_tool_call(f"c{n}", "propose_template", {}) for n in (1, 2))
+    twice.function.arguments, cut.function.arguments = '{"a": 1, "a": 2}', '{"a": 1'
+    for calls in ([twice, cut], [cut, twice]):
+        assert _response_from_openai(_sdk_completion(tool_calls=calls), "m").input_fault == (
+            "unreadable"
+        )
 
 
 def test_safe_json_loads_malformed_never_logs_raw_content(caplog):

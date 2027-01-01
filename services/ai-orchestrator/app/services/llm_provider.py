@@ -19,7 +19,13 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 
 Role = Literal["user", "assistant"]
-StopReason = Literal["end_turn", "tool_use", "max_tokens", "stop_sequence", "other"]
+# `max_tokens` is any limit the reply met before its end, the context window too. `unusable`:
+# the provider itself says that the reply is not to be used as it is. `other`: no reason was
+# given, or one that nobody has judged (AI-PROV-14).
+StopReason = Literal["end_turn", "tool_use", "max_tokens", "stop_sequence", "unusable", "other"]
+# How a call's input is not what the model wrote: an object in it held one key twice, and the
+# input has only the last value; or it is no JSON object, and the input is empty.
+InputFault = Literal["repeated_key", "unreadable"]
 
 
 class AIError(Exception):
@@ -42,8 +48,8 @@ class AIError(Exception):
 
 
 class AIReplyCutError(AIError):
-    """Raised when a reply stopped at the token limit where only a whole answer can be
-    used: what arrived may read as a shorter answer that nobody gave (ADM-2).
+    """Raised when the reply to a structured call stopped at a limit: what arrived may read
+    as a shorter answer that nobody gave (ADM-2).
 
     A subclass of AIError, so an `except AIError` still catches it; distinct so a route
     can say that the answer was too long.
@@ -51,9 +57,9 @@ class AIReplyCutError(AIError):
 
 
 class AIReplyNotWholeError(AIError):
-    """Raised when a reply is not one whole call of the tool, where only that can be used:
-    it holds another call, or it did not end by itself. The one call read alone could be a
-    shorter answer nobody gave.
+    """Raised when the reply to a structured call is not one whole call of the tool: it holds
+    another call, or it did not end by itself. The one call read alone could be a shorter
+    answer nobody gave.
     """
 
 
@@ -203,9 +209,9 @@ class ProviderResponse:
     stop_reason: StopReason
     usage: Usage
     raw_model: str
-    # An object in a call's input held one key twice, and `input` has only the last value.
-    # Seen where the provider hands the input over as the text the model wrote (OpenAI).
-    repeats_a_key: bool = False
+    # The worst fault of the calls' inputs. A repeated key is seen only where the provider
+    # hands the input over as the text the model wrote (OpenAI).
+    input_fault: InputFault | None = None
 
 
 @dataclass(frozen=True)

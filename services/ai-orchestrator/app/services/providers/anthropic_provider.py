@@ -28,6 +28,7 @@ from app.services.llm_provider import (
     AIError,
     AIProviderUnavailableError,
     ContentBlock,
+    InputFault,
     Message,
     ProviderResponse,
     StopReason,
@@ -282,13 +283,21 @@ def _tool_choice_to_anthropic(c: ToolChoice) -> dict[str, Any] | None:
 
 def _response_from_anthropic(sdk_msg: Any, model: str) -> ProviderResponse:
     content: list[ContentBlock] = []
+    input_fault: InputFault | None = None
     for block in sdk_msg.content:
         block_type = getattr(block, "type", None)
         if block_type == "text":
             content.append(TextBlock(text=block.text))
         elif block_type == "tool_use":
+            # An endpoint that could not parse what the model wrote may send the text it had,
+            # a null, or a list (AI-PROV-18).
+            readable = isinstance(block.input, dict)
+            if not readable:
+                input_fault = "unreadable"
             content.append(
-                ToolUseBlock(id=block.id, name=block.name, input=dict(block.input or {}))
+                ToolUseBlock(
+                    id=block.id, name=block.name, input=dict(block.input) if readable else {}
+                )
             )
         # Unknown block types are dropped silently, matching prior behavior.
     return ProviderResponse(
@@ -307,14 +316,20 @@ def _response_from_anthropic(sdk_msg: Any, model: str) -> ProviderResponse:
             cache_read_input_tokens=getattr(sdk_msg.usage, "cache_read_input_tokens", 0) or 0,
         ),
         raw_model=model,
+        input_fault=input_fault,
     )
 
 
+# Every reason of the SDK's `StopReason` (anthropic/types/stop_reason.py).
 _ANTHROPIC_STOP_REASONS: dict[str | None, StopReason] = {
     "end_turn": "end_turn",
     "tool_use": "tool_use",
     "max_tokens": "max_tokens",
+    "model_context_window_exceeded": "max_tokens",
     "stop_sequence": "stop_sequence",
+    "pause_turn": "unusable",
+    "refusal": "unusable",
+    "schema_enforcement_failed": "unusable",
 }
 
 

@@ -12,6 +12,7 @@ import io
 import json
 import uuid
 import zipfile
+from itertools import product
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -21,6 +22,8 @@ from app.database import Base, engine
 from app.models.recipe_draft import RecipeDraft
 from app.services.llm_provider import Usage
 from app.services.recipe_author import (
+    RECIPE_DRAFT_UNREADABLE_DETAIL,
+    RECIPE_REFINE_UNREADABLE_DETAIL,
     RECIPE_VALIDATOR_UNREACHABLE_DETAIL,
     RecipeAuthorError,
     _report_feedback,
@@ -29,6 +32,7 @@ from app.services.recipe_author import (
     build_metadata,
     validate_with_execution,
 )
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 USER_ID = uuid.uuid4()
@@ -403,3 +407,110 @@ async def test_author_refine_updates_in_place_and_seeds_previous(db):
     assert call["previous_driver_py"] == first.driver_py
     # draft_id provenance is stable across refine rounds.
     assert json.loads(refined.driver_metadata_json)["draft_id"] == str(first.id)
+
+
+# --- Attempts that hold no draft (issue #2634) ---
+
+NO_DRIVER = [{}, {"driver_py": None}, {"driver_py": ""}, {"driver_py": " \n"}, {"driver_py": ["x"]}]
+
+
+def _columns(draft: RecipeDraft) -> dict:
+    return {column.key: getattr(draft, column.key) for column in RecipeDraft.__table__.columns}
+
+
+async def _stored_draft(db) -> RecipeDraft:
+    with patch(
+        "app.services.recipe_author.validate_with_execution",
+        new=AsyncMock(return_value=GOOD_REPORT),
+    ):
+        draft, _ = await author_recipe(
+            StubAI([_draft_data("stored")]), db, user_id=USER_ID, prompt="make a recipe"
+        )
+    return draft
+
+
+@pytest.mark.parametrize("refines", [False, True], ids=["first-draft", "refinement"])
+@pytest.mark.parametrize("run", ["".join(run) for run in product("grn", repeat=3)])
+async def test_the_last_draft_the_model_gave_is_stored_and_never_an_answer_without_one(
+    db, monkeypatch, run, refines
+):
+    """Every run of three attempts: `g` passes validation and ends it, `r` fails validation,
+    `n` holds no driver.py."""
+    monkeypatch.setattr(config_module.settings, "ai_recipe_max_attempts", 3)
+    run = run[: run.index("g") + 1] if "g" in run else run
+    existing = await _stored_draft(db) if refines else None
+    before = _columns(existing) if refines else None
+    answers = [
+        {"driver_metadata": {"name": "none"}, "explanation": "none"}
+        if kind == "n"
+        else {**_draft_data(f"v{n}"), "driver_py": f"code {n}", "explanation": f"about {n}"}
+        for n, kind in enumerate(run)
+    ]
+    ai = StubAI(answers)
+    validator = AsyncMock(
+        side_effect=[{"g": GOOD_REPORT, "r": RED_REPORT}.get(k) for k in run if k != "n"]
+    )
+    asking = author_recipe(
+        ai,
+        db,
+        user_id=USER_ID,
+        prompt="make a recipe",
+        existing=existing,
+        admin_feedback="add TLS" if refines else "",
+    )
+    with patch("app.services.recipe_author.validate_with_execution", new=validator):
+        if set(run) == {"n"}:
+            with pytest.raises(RecipeAuthorError) as raised:
+                await asking
+            assert (raised.value.status_code, raised.value.message) == (
+                502,
+                RECIPE_REFINE_UNREADABLE_DETAIL if refines else RECIPE_DRAFT_UNREADABLE_DETAIL,
+            )
+            usage = raised.value.usage
+            assert not db.dirty and not db.new
+            rows = (await db.execute(select(RecipeDraft))).scalars().all()
+            assert [_columns(row) for row in rows] == ([before] if refines else [])
+        else:
+            draft, usage = await asking
+            last = max(run.rfind("g"), run.rfind("r"))
+            assert (draft.driver_py, draft.explanation) == (f"code {last}", f"about {last}")
+            assert json.loads(draft.driver_metadata_json)["name"] == f"v{last}"
+            assert draft.valid is (run[last] == "g")
+            assert json.loads(draft.validation_json)["valid"] is draft.valid
+            assert draft.attempts == len(run) + refines
+    assert validator.await_count == len(run) - run.count("n")
+    assert len(ai.calls) == len(run) and usage.input_tokens == 100 * len(run)
+    # Each attempt is asked to correct the last draft there is, by the words that stand about it.
+    files = before["driver_py"] if refines else None
+    words = "add TLS" if refines else ""
+    unread = False
+    for n, (kind, call) in enumerate(zip(run, ai.calls, strict=True)):
+        assert call["previous_driver_py"] == files
+        assert words in call["repair_feedback"]
+        assert call["repair_feedback"].count("could not be read") == unread, "said once"
+        unread = kind == "n"
+        if kind == "r":
+            files, words = f"code {n}", "missing required method: status"
+
+
+@pytest.mark.parametrize("answer", NO_DRIVER, ids=repr)
+async def test_an_answer_without_the_text_of_a_driver_is_no_draft(db, answer, caplog):
+    existing = await _stored_draft(db)
+    before = _columns(existing)
+    validator = AsyncMock()
+    with patch("app.services.recipe_author.validate_with_execution", new=validator):
+        with pytest.raises(RecipeAuthorError) as raised:
+            await author_recipe(
+                StubAI([{**answer, "explanation": "the model's words"}] * 3),
+                db,
+                user_id=USER_ID,
+                prompt="p",
+                existing=existing,
+            )
+    assert raised.value.message == RECIPE_REFINE_UNREADABLE_DETAIL
+    lines = [f"recipe draft attempt {n} held no readable driver.py" for n in (1, 2, 3)]
+    assert [line for line in caplog.messages if "held no" in line] == lines
+    assert "the model's words" not in caplog.text
+    validator.assert_not_awaited()
+    await db.refresh(existing)
+    assert _columns(existing) == before
