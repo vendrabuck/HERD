@@ -33,8 +33,8 @@ export function RowSourceNotes({ source, others }: { source: DevicePlanRowSource
       </p>
       <Notes>
         {isOverLines && <Note tone="look">a quotation mark carries this row over more than one line</Note>}
-        {source.short_line && <Note tone="look">fewer cells than {others}: a value may be missing or in the wrong column</Note>}
-        {source.extra_cells && <Note tone="look">more cells than {others}, the last ones empty: a value may be in the wrong column</Note>}
+        {source.short_line && <Note tone="look">{`fewer cells than ${others}: a value may be missing or in the wrong column`}</Note>}
+        {source.extra_cells && <Note tone="look">{`more cells than ${others}, the last ones empty: a value may be in the wrong column`}</Note>}
         {source.long_line && <Note tone="look">too many cells</Note>}
       </Notes>
     </>
