@@ -612,6 +612,19 @@ async def test_two_calls_that_differ_are_no_answer(name, caplog):
 
 
 @pytest.mark.parametrize("name", sorted(METHODS))
+async def test_a_refused_reply_to_the_retry_carries_the_tokens_of_both(name):
+    given = METHODS[name][2]
+    differ = _calls(name, given, given | {"explanation": "another"})
+    withheld = replace(_call(name), stop_reason="unusable")
+    for last in (differ, withheld):
+        provider = _Provider([sdk_error(anthropic, 400), _stopped("end_turn", 3), last])
+        with pytest.raises(AIReplyNotWholeError) as raised:
+            await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+        usage = raised.value.usage
+        assert (usage.input_tokens, usage.output_tokens) == _usage([3, 7])
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
 async def test_a_reply_that_gives_a_key_twice_is_not_one_whole_call(name):
     """Of two values of one key only the last is in the input. Where one whole call is asked
     for, the reply is refused with its tokens; the other calls read it as they did."""

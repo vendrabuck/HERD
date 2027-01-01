@@ -169,6 +169,23 @@ async def test_an_unknown_reason_over_arguments_that_end_in_the_middle_is_no_ans
         assert type(answer) is AIReplyNotWholeError
 
 
+@pytest.mark.parametrize("name", sorted(METHODS))
+@pytest.mark.parametrize("reason", UNKNOWN)
+async def test_an_unknown_reason_over_a_key_given_twice_is_read_as_any_such_call(reason, name):
+    """Arguments that parse are whole, and a key given twice is the admin assistant's to refuse."""
+    whole = json.dumps(METHODS[name][2])
+    answer = await _ask(
+        name,
+        _openai_reply(
+            name, reason, '{"explanation": "x", ' + whole[1:-1] + ', "explanation": "e"}'
+        ),
+    )
+    if name in ONE_WHOLE_CALL:
+        assert type(answer) is AIReplyNotWholeError
+    else:
+        assert answer == METHODS[name][3] | {"explanation": "e"}
+
+
 @pytest.mark.parametrize("reason", ["stop", "tool_calls"])
 async def test_arguments_that_are_no_json_in_a_reply_that_ended_are_read_as_empty(reason):
     """As before (AI-PROV-18): the loops of a recipe and of a classification ask again."""
