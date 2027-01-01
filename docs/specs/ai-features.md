@@ -4150,7 +4150,7 @@ a plan yet.
   are `not_tried`. The first read that opens such a plan writes `finished_at`, also where nothing
   was left to learn. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`, `_write_template`, `settle`); `services/ai-orchestrator/app/services/device_plan_results.py` (`results_of_stopped`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`_send_file`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_each_end_of_a_template_is_said_truly_and_every_row_has_a_result`, `test_a_confirm_that_stopped_says_what_inventory_holds`, `test_a_confirm_held_up_past_its_time_sends_no_template`, `test_the_request_ends_by_the_steps_time_or_its_own`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_each_end_of_a_template_is_said_truly_and_every_row_has_a_result`, `test_a_confirm_that_stopped_says_what_inventory_holds`, `test_a_stopped_plan_with_nothing_left_to_learn_still_says_when_it_was_done`, `test_a_confirm_held_up_past_its_time_sends_no_template`, `test_the_request_ends_by_the_steps_time_or_its_own`)
 - **AI-NEW-18.** Such a plan is stored in `device_plans` with the template in `new_template`, in
   the place of `template_id` and `template_updated_at`, which are null; the table asks for exactly
   one of the two. `topology_type` is null while the plan holds no devices. The fingerprint covers

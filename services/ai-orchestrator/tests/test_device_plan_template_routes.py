@@ -769,6 +769,26 @@ async def test_a_confirm_that_stopped_says_what_inventory_holds(world, how, writ
     assert (await _listed(world, plan))["finished_at"] == read["finished_at"]
 
 
+@pytest.mark.parametrize("first", ["the list", "a reader"])
+async def test_a_stopped_plan_with_nothing_left_to_learn_still_says_when_it_was_done(world, first):
+    """Its template was refused, so no row and no template is looked for."""
+    plan = await _given_rows(await world.template_plan())
+    world.inventory.on_template_import = _answers("reject", TAKEN)
+    counts = {**ONE_TEMPLATE, "devices": 2}
+    with pytest.MonkeyPatch.context() as patch, pytest.raises(Stopped):
+        _stop_before_the_read_back(patch, world)
+        await world.confirm_template(plan, writes=counts)
+    await let_time_pass(AsyncSessionLocal, plan, PAST_THE_STEP)
+    asked = len(world.inventory.requests)
+    if first == "the list":
+        assert (await _listed(world, plan))["state"] == "done"
+    read = (await world.get(plan, OTHER_ADMIN)).json()
+    assert _end(read) == ("done", "refused", TAKEN) and read["finished_at"]
+    assert read["outcomes"] == {"not_tried": 3}
+    assert (await world.get(plan, OTHER_ADMIN)).json() == read
+    assert len(world.inventory.requests) == asked
+
+
 async def test_the_step_is_on_record_when_its_request_arrives(world):
     plan, seen = await world.template_plan(), []
 
