@@ -29,6 +29,11 @@ a real Postgres, through the production functions:
     run, device pointer) and a second fire of the job executes nothing; claimed again
     by another scheduler, nothing of the first outcome is stored. The claim is made
     with a claim time past the stale threshold and the sweep runs on the real clock.
+  - #2629, rule CFG-APPLY-2: a device is deleted around the last write of an immediate
+    apply, through the real routes: before it, while it waits for the delete's locks, and
+    at the same moment. The apply always names its run and the delete always ends. Both
+    apply paths write the device row before the version row, so neither deadlocks with the
+    other, and the immediate one not with a delete.
 
 Env contract identical to the other live suites (HERD_TEST_PG_DSN,
 HERD_TEST_PG_REQUIRED). Each test runs in a scratch schema of its own (issue #2245): the
@@ -45,8 +50,11 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
-from app.database import Base
+from app.database import Base, get_db
+from app.dependencies.auth import get_current_user_payload
+from app.main import app
 from app.models.device import Device, DeviceStatus
 from app.models.device_config_apply_job import DeviceConfigApplyJob
 from app.models.device_config_version import DeviceConfigVersion
@@ -60,7 +68,7 @@ from fastapi import HTTPException
 from herd_common.activity import ActivityKind, parse_activity_event
 from herd_common.enums import TopologyType
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
-from sqlalchemy import select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 _PG = pg_live_target()
@@ -582,3 +590,184 @@ async def test_a_job_reclaimed_during_its_execute_stores_nothing_of_the_first_ou
     )
     assert (status, claimed, fired_at) == ("running", theirs, None)
     assert (stored_run, version_run, pointer) == (None, None, None)
+
+
+# ---- an immediate apply beside a delete of its device (issue #2629) ----
+
+ROUNDS = 300
+
+
+@pytest.fixture
+async def client(session_factory):
+    """The real routes, each request on a session of its own. An error no route answered
+    is the 500 a caller gets."""
+
+    async def pg_db():
+        async with session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = pg_db
+    app.dependency_overrides[get_current_user_payload] = lambda: ADMIN
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    try:
+        with patch("app.routers.devices.assert_device_deletable", new=AsyncMock()):
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                yield ac
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def _add_version(session_factory, device_id: uuid.UUID) -> uuid.UUID:
+    async with session_factory() as s:
+        version = _new_version(device_id, 1)
+        version.version_number = 1
+        s.add(version)
+        await s.commit()
+    return version.id
+
+
+async def _apply(client, device_id, version_id, run_id, status, meanwhile=None):
+    """An immediate apply whose run execution answers after `meanwhile()`."""
+
+    async def post(*_args, **_kwargs):
+        if meanwhile is not None:
+            await meanwhile()
+        return httpx.Response(200, json={"id": str(run_id), "status": status})
+
+    execution = AsyncMock()
+    execution.__aenter__.return_value = execution
+    execution.post = post
+    with patch.object(device_configs.httpx, "AsyncClient", return_value=execution):
+        return await client.post(f"/devices/{device_id}/config-versions/{version_id}/apply")
+
+
+def _assert_names_its_run(answer, version_id, run_id, status) -> None:
+    assert answer.status_code == 200, answer.text
+    assert answer.json() == {
+        "version_id": str(version_id),
+        "run_id": str(run_id),
+        "status": status.lower(),
+        "error": None if status == "SUCCESS" else "execution returned non-success status",
+    }
+
+
+async def _rows_of(session_factory, device_id) -> tuple[int, int]:
+    async with session_factory() as s:
+        devices = select(func.count()).select_from(Device).where(Device.id == device_id)
+        versions = (
+            select(func.count())
+            .select_from(DeviceConfigVersion)
+            .where(DeviceConfigVersion.device_id == device_id)
+        )
+        return await s.scalar(devices), await s.scalar(versions)
+
+
+@pytest.mark.parametrize("status", ["SUCCESS", "FAILED"])
+async def test_an_apply_whose_device_is_deleted_before_its_last_write_names_its_run(
+    session_factory, device_id, client, status
+):
+    version_id, run_id = await _add_version(session_factory, device_id), uuid.uuid4()
+
+    async def delete_the_device():
+        assert (await client.delete(f"/devices/{device_id}")).status_code == 204
+
+    answer = await _apply(client, device_id, version_id, run_id, status, delete_the_device)
+    _assert_names_its_run(answer, version_id, run_id, status)
+    assert await _rows_of(session_factory, device_id) == (0, 0)
+
+
+@pytest.mark.parametrize("deleted", ["before the write", "while the write waits"])
+@pytest.mark.parametrize("status", ["SUCCESS", "FAILED"])
+async def test_an_apply_that_waits_for_the_delete_of_its_device_names_its_run(
+    session_factory, device_id, client, status, deleted
+):
+    """The delete holds the device row when the apply writes. In the second case its
+    cascade to the versions runs while the apply already waits: an apply that held the
+    version row by then would be the one PostgreSQL ends the deadlock with. A failed run
+    writes no device row, so nothing makes it wait there and its record is stored first."""
+    version_id, run_id = await _add_version(session_factory, device_id), uuid.uuid4()
+    async with session_factory() as deleting:
+        the_device = delete(Device).where(Device.id == device_id)
+        if deleted == "before the write":
+            await deleting.execute(the_device)
+        else:
+            await deleting.execute(
+                select(Device.id).where(Device.id == device_id).with_for_update()
+            )
+        apply = asyncio.create_task(_apply(client, device_id, version_id, run_id, status))
+        done, _ = await asyncio.wait({apply}, timeout=BLOCK_SECONDS)
+        waits = status == "SUCCESS" or deleted == "before the write"
+        assert bool(done) is not waits
+        if deleted == "while the write waits":
+            await deleting.execute(the_device)
+        await deleting.commit()
+    _assert_names_its_run(await apply, version_id, run_id, status)
+    assert await _rows_of(session_factory, device_id) == (0, 0)
+
+
+async def test_an_apply_and_a_delete_at_the_same_moment_both_end(
+    session_factory, device_id, client
+):
+    """Neither is refused, whichever comes first: the apply names its run and the device
+    and its versions are gone."""
+    for number in range(ROUNDS):
+        mine = await _add_device(session_factory)
+        version_id, run_id = await _add_version(session_factory, mine), uuid.uuid4()
+        status = ("SUCCESS", "FAILED")[number % 2]
+        together = asyncio.Barrier(2)
+
+        async def answer_a_little_later(together=together, number=number):
+            await together.wait()
+            # Moves the apply's writes over the delete's reads, its statement, and its commit.
+            await asyncio.sleep(number % 16 / 2000)
+
+        async def delete_the_device(mine=mine, together=together):
+            await together.wait()
+            return await client.delete(f"/devices/{mine}")
+
+        answer, deleted = await asyncio.gather(
+            _apply(client, mine, version_id, run_id, status, answer_a_little_later),
+            delete_the_device(),
+        )
+        _assert_names_its_run(answer, version_id, run_id, status)
+        assert deleted.status_code == 204, deleted.text
+        assert await _rows_of(session_factory, mine) == (0, 0)
+
+
+async def test_the_two_apply_paths_record_one_version_without_a_deadlock(
+    session_factory, device_id, client
+):
+    """An immediate apply and a scheduled one of the same version record their runs at the
+    same time. Both wait for the device row, the immediate one first; a scheduled one that
+    had written the version row by then would deadlock with it."""
+    job_id = await _pending_job(session_factory, device_id)
+    async with session_factory() as s:
+        version_id = (await s.get(DeviceConfigApplyJob, job_id)).version_id
+    run_id, scheduled_run = uuid.uuid4(), uuid.uuid4()
+    sent = apply_scheduler._Sent("success", scheduled_run, None)
+    claimed_at = datetime.now(timezone.utc)
+
+    async def record_the_scheduled_run():
+        async with session_factory() as db:
+            job = await db.get(DeviceConfigApplyJob, job_id)
+            job.status, job.claimed_at = "running", claimed_at
+            await db.commit()
+            await apply_scheduler._record_outcome(db, job, claimed_at, sent)
+
+    async with session_factory() as holding:
+        await holding.execute(select(Device.id).where(Device.id == device_id).with_for_update())
+        apply = asyncio.create_task(_apply(client, device_id, version_id, run_id, "SUCCESS"))
+        done, _ = await asyncio.wait({apply}, timeout=BLOCK_SECONDS)
+        assert not done
+        scheduled = asyncio.create_task(record_the_scheduled_run())
+        done, _ = await asyncio.wait({apply, scheduled}, timeout=BLOCK_SECONDS)
+        assert not done
+        await holding.commit()
+    answer, _ = await asyncio.gather(apply, scheduled)
+    _assert_names_its_run(answer, version_id, run_id, "SUCCESS")
+    assert await _status(session_factory, job_id) == "success"
+    async with session_factory() as s:
+        version = await s.get(DeviceConfigVersion, version_id)
+        device = await s.get(Device, device_id)
+        assert version.last_apply_run_id == scheduled_run
+        assert device.current_config_version_id == version_id

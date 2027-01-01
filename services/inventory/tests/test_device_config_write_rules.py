@@ -6,6 +6,7 @@ CFG-VER-15: no route deletes or edits a version; deleting the device removes its
 versions and apply jobs through the foreign keys.
 CFG-JOB-3: the schedule's time checks run before the device and version lookups.
 CFG-JOB-13: a confirm repeats none of the schedule-time checks and skips visibility.
+CFG-APPLY-2: an apply whose device is deleted while execution works names its run.
 
 The engine enforces foreign keys (PRAGMA foreign_keys=ON), as Postgres does, so the
 cascade of CFG-VER-15 runs the same way it does in production.
@@ -13,6 +14,7 @@ cascade of CFG-VER-15 runs the same way it does in production.
 
 import io
 import json
+import logging
 import uuid
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -29,7 +31,7 @@ from app.models.device_config_version import DeviceConfigVersion
 from app.models.driver_package import DriverPackage
 from app.models.template import DeviceTemplate
 from app.routers import apply_jobs
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -472,3 +474,87 @@ async def test_confirm_repeats_no_schedule_time_check():
     visibility.assert_not_awaited()
     assert refused.status_code == 409
     assert refused.json()["detail"]["error"] == "driver_cannot_configure"
+
+
+# --- CFG-APPLY-2 ---------------------------------------------------------------
+
+RUN_ID = "33333333-3333-3333-3333-333333333333"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "run_id", "status", "error"),
+    [
+        ({"id": RUN_ID, "status": "SUCCESS"}, RUN_ID, "success", None),
+        ({"id": RUN_ID, "status": "FAILED", "error": "no route"}, RUN_ID, "failed", "no route"),
+        ({"id": RUN_ID, "status": "TIMEOUT", "error": "late"}, RUN_ID, "timeout", "late"),
+        ({"id": "no-uuid", "status": "SUCCESS"}, None, "success", None),
+    ],
+    ids=["success", "failed", "timeout", "success without a usable run id"],
+)
+async def test_an_apply_whose_device_is_deleted_meanwhile_names_its_run(
+    caplog, answer, run_id, status, error
+):
+    """Another request deletes the device, and its versions with it, while execution
+    works (issue #2629). The device may have the configuration, so the answer is the
+    run's outcome, as for any apply; nothing is stored, and the log says so."""
+    caplog.set_level(logging.INFO, logger="app.services.apply_outcome")
+    asked = []
+    async with _client_as(ADMIN_PAYLOAD) as ac:
+        device_id = await _seed_device(ac)
+        version = await _add_version(ac, device_id, 100, "first")
+        # An earlier run on the version: a null run id is then a change to write too.
+        async with TestSessionLocal() as session:
+            row = await session.get(DeviceConfigVersion, uuid.UUID(version["id"]))
+            row.last_apply_run_id = uuid.uuid4()
+            await session.commit()
+
+        class Execution(_ExecutionAnswersSuccess):
+            async def post(self, url, json, headers=None):
+                asked.append(json["config_version_id"])
+                assert (await ac.delete(f"/devices/{device_id}")).status_code == 204
+                return Response(200, json=answer)
+
+        with (
+            patch("app.routers.devices.assert_device_deletable", new=AsyncMock()),
+            patch("app.routers.device_configs.httpx.AsyncClient", lambda **_kw: Execution()),
+        ):
+            path = f"/devices/{device_id}/config-versions/{version['id']}/apply"
+            applied = await ac.post(path)
+            again = await ac.post(path)
+
+    assert applied.status_code == 200, applied.text
+    assert applied.json() == {
+        "version_id": version["id"],
+        "run_id": run_id,
+        "status": status,
+        "error": error,
+    }
+    assert (await _count(Device), await _count(DeviceConfigVersion)) == (0, 0)
+    # Gone before execution is asked: the unknown device's 404, and execution is not asked.
+    assert (again.status_code, again.json()) == (404, {"detail": "Device not found"})
+    assert asked == [version["id"]]
+    [line] = [r for r in caplog.records if getattr(r, "action", None) == "apply_run_not_recorded"]
+    assert line.getMessage() == (
+        f"config version {version['id']} was deleted while its apply ran; "
+        f"run {run_id} is not recorded on it"
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_apply_records_its_run_on_its_own_version_alone(caplog):
+    caplog.set_level(logging.INFO, logger="app.services.apply_outcome")
+    async with _client_as(ADMIN_PAYLOAD) as ac:
+        device_id = await _seed_device(ac)
+        applied = await _add_version(ac, device_id, 100, "first")
+        await _add_version(ac, device_id, 200, "second")
+        with patch(
+            "app.routers.device_configs.httpx.AsyncClient",
+            lambda **_kw: _ExecutionAnswersSuccess(),
+        ):
+            answer = await ac.post(f"/devices/{device_id}/config-versions/{applied['id']}/apply")
+        listing = await ac.get(f"/devices/{device_id}/config-versions")
+    runs = {v["description"]: v["last_apply_run_id"] for v in listing.json()["items"]}
+    assert runs == {"first": answer.json()["run_id"], "second": None}
+    assert listing.json()["current_config_version_id"] == applied["id"]
+    assert "apply_run_not_recorded" not in [getattr(r, "action", None) for r in caplog.records]

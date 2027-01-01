@@ -585,3 +585,29 @@ async def test_a_second_configure_of_a_busy_device_is_refused(admin_client, slow
     assert [run["status"] for run in runs.json()["items"]] == ["SUCCESS"]
     listing = await admin_client.get(versions)
     assert listing.json()["current_config_version_id"] == ids[0]
+
+
+async def test_an_apply_whose_device_is_deleted_while_it_runs_names_its_run(
+    admin_client, slow_device
+):
+    """CFG-APPLY-2 (issue #2629): the device and its versions are deleted while the driver
+    works. The apply still answers how the run ended, and names the run execution stores."""
+    (version_id,) = await _add_versions(admin_client, slow_device, "a")
+    device = f"/inventory/devices/{slow_device}"
+    async with _applying(admin_client, slow_device, version_id) as apply:
+        await delete_device_checked(admin_client, slow_device)
+        assert not apply.done()
+        answer = await apply
+    assert answer.status_code == 200, answer.text
+    runs = await admin_client.get("/execution/runs", params={"device_id": slow_device})
+    (run,) = runs.json()["items"]
+    assert run["status"] == "SUCCESS"
+    assert answer.json() == {
+        "version_id": version_id,
+        "run_id": run["id"],
+        "status": "success",
+        "error": None,
+    }
+    assert (await admin_client.get(device)).status_code == 404
+    again = await admin_client.post(f"{device}/config-versions/{version_id}/apply")
+    assert (again.status_code, again.json()) == (404, {"detail": "Device not found"})
