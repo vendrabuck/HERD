@@ -15,6 +15,7 @@ import {
   withTemplate,
   type TableDraft,
 } from "@/lib/devicePlanTables";
+import { isFocusLoose } from "@/lib/looseFocus";
 import type { DevicePlan } from "@/types/devicePlan.types";
 
 /**
@@ -32,8 +33,9 @@ export function useTableDraft() {
   const [fileRefusal, setFileRefusal] = useState<string | null>(null);
   const out = useRef<AbortController | null>(null);
   const fileOut = useRef<object | null>(null);
-  // The columns take the focus when they come, since the button that asked for them lost it.
-  const wantsFocus = useRef(false);
+  // The columns take the focus when they come, from what asked for them or from nothing, and not
+  // from another control the person went on to.
+  const askedFrom = useRef<{ control: Element | null } | null>(null);
 
   const dropAnswers = useCallback(() => {
     out.current?.abort();
@@ -73,13 +75,14 @@ export function useTableDraft() {
     if (out.current !== null) return;
     const mine = new AbortController();
     out.current = mine;
+    const from = { control: document.activeElement };
     setIsReading(true);
     setRefusal(null);
     const request = { template_id: templateId, file: tableBytes(draft), separator: draft.separator, header_line: headerLine };
     try {
       const columns = await readTableColumns(request, mine.signal);
       if (out.current !== mine) return;
-      wantsFocus.current = true;
+      askedFrom.current = from;
       setDraft((before) => withColumns(before, columns, headerLine !== null));
     } catch (err: unknown) {
       if (out.current === mine) setRefusal(planFailureText(err, COLUMNS_LOST_TEXT));
@@ -122,14 +125,14 @@ export function useTableDraft() {
     reopen: useCallback((plan: DevicePlan) => {
       const source = plan.source_table;
       if (source === undefined) return;
-      wantsFocus.current = true;
+      askedFrom.current = { control: null };
       setDraft((before) => withMappingOf(before, source));
     }, []),
-    /** Whether the columns just came and nothing has taken the focus to them yet. */
+    /** Whether the columns just came and the focus is to go to them. True once for each time they come. */
     takeFocus: useCallback(() => {
-      const wanted = wantsFocus.current;
-      wantsFocus.current = false;
-      return wanted;
+      const from = askedFrom.current;
+      askedFrom.current = null;
+      return from !== null && (isFocusLoose() || document.activeElement === from.control);
     }, []),
   };
 }

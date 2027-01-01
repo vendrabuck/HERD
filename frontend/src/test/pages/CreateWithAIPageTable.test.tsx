@@ -66,6 +66,7 @@ describe("a table is given and its columns are read (AI-TABLE-14, AI-TABLE-15)",
     append.mockRestore();
     await user.click(button("Remove the file"));
     expect(screen.getByLabelText("Table")).toHaveValue("typed,before");
+    expect(screen.getByLabelText("Table")).toHaveFocus();
     expect(screen.queryByRole("heading", { name: "Columns HERD read" })).toBeNull();
   });
 
@@ -361,6 +362,20 @@ describe("an answer belongs to the table it was asked for (AI-TABLE-16)", () => 
     expect(controls.length).toBeGreaterThan(15);
     expect([...controls].filter((each) => !(each as HTMLInputElement).disabled)).toEqual([]);
     draft.release();
+  });
+
+  it("columns that come leave the focus in the box the person types in", async () => {
+    const tables = fakeTables();
+    const { user } = renderCreateWithAI();
+    await toDraft(user);
+    const late = held(columns({ rows: 7 }));
+    tables.columns = late.answer;
+    await user.click(button("Read the columns again"));
+    await user.type(screen.getByLabelText("Login, the same for every device"), "ro");
+    late.release();
+    await screen.findByText(/7 rows of devices\./);
+    await flushPending();
+    expect(screen.getByLabelText("Login, the same for every device")).toHaveFocus();
   });
 
   it("no draft can be sent while the columns are read again", async () => {

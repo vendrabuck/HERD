@@ -1,4 +1,5 @@
 import { useRef } from "react";
+import { flushSync } from "react-dom";
 import { ColumnsStep } from "@/components/admin/device-plans/ColumnsStep";
 import { FieldSources } from "@/components/admin/device-plans/FieldSources";
 import { EndNotice } from "@/components/admin/device-plans/PlanText";
@@ -103,6 +104,12 @@ const pendingText = (isModelAsked: boolean) =>
 function GivenTable({ table, template, disabled }: { table: TableDrafting; template: DeviceTemplate | null; disabled: boolean }) {
   const { draft } = table;
   const input = useRef<HTMLInputElement>(null);
+  const box = useRef<HTMLTextAreaElement>(null);
+  const removeFile = () => {
+    // The button goes with the file, and the box that comes in its place takes the focus.
+    flushSync(() => table.give({ file: null }));
+    box.current?.focus();
+  };
   return (
     <div className="space-y-3">
       <div>
@@ -117,6 +124,7 @@ function GivenTable({ table, template, disabled }: { table: TableDrafting; templ
         </p>
         {draft.file === null ? (
           <textarea
+            ref={box}
             id="plan-table"
             rows={8}
             value={draft.text}
@@ -133,7 +141,7 @@ function GivenTable({ table, template, disabled }: { table: TableDrafting; templ
             <span className={BREAK_ANYWHERE_CLASS}>
               File: <bdi>{containedText(draft.file.name)}</bdi>, {counted(draft.file.bytes.size, "byte")}
             </span>
-            <Button variant="ghost" size="sm" disabled={disabled} onClick={() => table.give({ file: null })}>
+            <Button variant="ghost" size="sm" disabled={disabled} onClick={removeFile}>
               Remove the file
             </Button>
           </div>

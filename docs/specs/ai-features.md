@@ -3846,10 +3846,11 @@ AI-TABLE-20); every other rule of that section holds for a plan from a table too
   the spaces removed, and what the assistant would get of it: the header and the kinds of text
   in its first cells, or nothing and why. A column held back is named by its header here, so
   that the person knows which one it is; the plan has its number alone (AI-TABLE-11), but for
-  one the person mapped by hand. The page says of a header line, a separator, or an encoding only what the
-  service answered. \
+  one the person mapped by hand. The heading over the columns takes the focus when they come,
+  unless the person has gone on to another control. The page says of a header line, a separator,
+  or an encoding only what the service answered. \
   Enforced in: `frontend/src/components/admin/device-plans/ColumnsStep.tsx` (`ColumnsStep`); `frontend/src/lib/devicePlanTables.ts` (`tableFacts`, `HELD_BACK_LABELS`, `isColumnsAnswerTo`) \
-  Pinned by: `frontend/src/test/pages/CreateWithAIPageTableShown.test.tsx` (`no key of either answer is without a place`, `none of these words is there when the service says nothing of the kind`, `a column held back (%s) says why, and no kind of text of it`, `a column the person holds back shows at once that nothing of it is sent`); `frontend/src/test/lib/devicePlanTables.test.ts` (`without %s is no answer`, `with a column without %s is no answer`)
+  Pinned by: `frontend/src/test/pages/CreateWithAIPageTableShown.test.tsx` (`no key of either answer is without a place`, `none of these words is there when the service says nothing of the kind`, `a column held back (%s) says why, and no kind of text of it`, `a column the person holds back shows at once that nothing of it is sent`); `frontend/src/test/pages/CreateWithAIPageTable.test.tsx` (`columns that come leave the focus in the box the person types in`); `frontend/src/test/lib/devicePlanTables.test.ts` (`without %s is no answer`, `with a column without %s is no answer`)
 - **AI-TABLE-16.** The line of the headers is the person's answer. The page shows the line HERD took,
   says that it is a guess, which it says of no line the person named, and holds Draft plan until
   the person says that it is the one, names another, or says that there is none; another is read
