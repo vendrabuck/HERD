@@ -59,6 +59,8 @@ can start from a shared seeded run without changing it.
 from __future__ import annotations
 
 import copy
+import csv
+import io
 import json
 import re
 import threading
@@ -371,6 +373,7 @@ class FakeStack:
             (r"GET /ai/status", lambda **_: httpx.Response(200, json=self.ai_status)),
             (r"GET /ai/admin/plans", self._list_plans),
             (r"POST /ai/admin/plans", self._draft_plan),
+            (r"POST /ai/admin/plans/table", self._draft_plan_from_table),
             (r"GET /ai/admin/plans/(?P<pid>[^/]+)", self._get_plan),
             (r"POST /ai/admin/plans/(?P<pid>[^/]+)/confirm", self._confirm_plan),
         ]
@@ -1281,7 +1284,7 @@ class FakeStack:
         return {**plan, "mine": plan["person"] == caller["username"]}
 
     def _list_plans(self, query, caller, **_):
-        hidden = ("rows", "fingerprint")
+        hidden = ("rows", "fingerprint", "source_table")
         plans = [self._plan_answer(p, caller) for p in reversed(self._kept_plans(caller))]
         return self._page([{k: v for k, v in p.items() if k not in hidden} for p in plans], query)
 
@@ -1313,6 +1316,46 @@ class FakeStack:
                     "result": None,
                 }
             )
+        return self._keep_plan(template, rows, caller)
+
+    def _draft_plan_from_table(self, raw: bytes, caller, **_):
+        """The service's reading of the sample's own table, the mock's mapping (a header equal
+        to a field's label, and `name`), and inventory's rehearsal. A line with more cells
+        than the header has no name and no value (AI-TABLE-10)."""
+        part = rb'name="(\w+)"[^\r]*\r\n(?:Content-Type: [^\r]*\r\n)?\r\n(.*?)\r\n--'
+        parts = {k.decode(): v.decode() for k, v in re.findall(part, raw, flags=re.DOTALL)}
+        template = next(t for t in self.templates.values() if t["id"] == parts["template_id"])
+        fields = [f for s in template["sections"] for f in s["fields"]]
+        key_of = {f["label"].lower(): f["key"] for f in fields if f["type"] != "password"}
+        header, *lines = csv.reader(io.StringIO(parts["file"]))
+        assert (parts["separator"], parts["header_line"]) == ("comma", "1")
+        filled = json.loads(parts["fill"])
+        rows = []
+        for number, cells in enumerate(lines, start=1):
+            given = {h.lower(): cell.strip() for h, cell in zip(header, cells) if cell.strip()}
+            name = given.get("name", "")
+            values = {key_of[h]: cell for h, cell in given.items() if h in key_of} | filled
+            refused = None
+            if len(cells) > len(header):
+                name, values, refused = "", {}, f"Line {number + 1} of the table has too many cells"
+            elif any(d["name"] == name for d in self.devices.values()):
+                refused = f"Device with name '{name}' already exists"
+            elif "ip" not in values:
+                refused = "Required field missing: ip"
+            rows.append(
+                {
+                    "number": number,
+                    "name": name,
+                    "values": values,
+                    "refused": refused,
+                    "result": None,
+                }
+            )
+        return self._keep_plan(template, rows, caller, {"source_table": {"filled": filled}})
+
+    def _keep_plan(
+        self, template: dict, rows: list[dict], caller: dict, source: dict | None = None
+    ):
         plan = {
             "id": self._id(),
             "state": "open",
@@ -1323,6 +1366,7 @@ class FakeStack:
             "created_at": (self.now or datetime.now(timezone.utc)).isoformat(),
             "fingerprint": "f" * 64,
             "rows": rows,
+            **(source or {}),
         }
         self.device_plans.append(plan)
         return httpx.Response(201, json=self._plan_answer(plan, caller))

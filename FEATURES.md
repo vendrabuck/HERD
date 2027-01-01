@@ -546,10 +546,11 @@ one per area; all ten areas are written.
   CSV file of up to 500 devices of an existing template. HERD shows the columns it read and
   what the AI would be told of each, which is never a cell; the admin says which line holds the
   headers and can hold columns back. The AI, or the admin without any AI, says which column is
-  which field, and HERD copies every value from the table itself. The plan counts what asks
+  which field, and HERD copies the values of the columns from the table itself. The plan counts what asks
   for a look, and each count filters the list; the rest is as above. Scripts use
-  `POST /api/ai/admin/plans/table`. Off by default behind `AI_ADMIN_ASSISTANT_ENABLED`. See section 8.17 of
-  [the AI features specification](docs/specs/ai-features.md).
+  `POST /api/ai/admin/plans/table`. Off by default behind `AI_ADMIN_ASSISTANT_ENABLED`. The manual's
+  part is [Give a table](https://vendrabuck.github.io/HERD/manual/admin-create-with-ai.html#table); see also
+  section 8.17 of [the AI features specification](docs/specs/ai-features.md).
 - **Pluggable LLM provider** (Shipped): decouple the AI features from a single
   proprietary provider. Set `AI_PROVIDER=openai_compat` and `AI_BASE_URL` to
   point HERD at any OpenAI-compatible chat-completions endpoint (vLLM, Ollama,
