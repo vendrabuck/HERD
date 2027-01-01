@@ -1249,6 +1249,35 @@ async def test_a_teardown_slower_than_a_row_budget_per_switch_still_holds_the_la
         assert (await _row(layer, row_id))[:2] == ("RELEASED", "RELEASED")
 
 
+@pytest.mark.parametrize("seconds", [1, 90], ids=["quick", "slow"])
+async def test_the_pins_after_a_switch_of_many_routes_stay_held(seconds):
+    """Three switches with a parked pin of ten routes each (WIRE-CLAIM-13). With calls of 90
+    seconds one switch takes eighteen minutes, and the pins after it are renewed between its
+    calls: none is due before any call. With quick calls they keep the one stamp of the
+    switch's start."""
+    rows = {str(switch): await _seed_row("l3", switch, routes=10) for switch in WALK["l3"]}
+    await _freeze()
+    stamps: dict = {}
+
+    async def on_call(action, method_kwargs, switch):
+        stamps.setdefault(switch, {})
+        due = await _due_ids("l3", now=_Clock.now(timezone.utc))
+        for later in set(rows) - set(stamps):
+            assert rows[later] not in due
+            stamps[switch].setdefault(later, set()).add(await _stamp("l3", rows[later]))
+        _Clock.offset += timedelta(seconds=seconds)
+
+    _Clock.offset = timedelta(0)
+    with patch("app.services.wiring_claim.datetime", _Clock):
+        await _run_teardown(on_call)
+    assert [len(after) for after in stamps.values()] == [2, 1, 0]
+    for after in stamps.values():
+        for seen in after.values():
+            assert len(seen) == 1 if seconds == 1 else len(seen) >= 5
+    for row_id in rows.values():
+        assert (await _row("l3", row_id))[:2] == ("RELEASED", "RELEASED")
+
+
 @pytest.mark.parametrize("layer", LAYERS)
 async def test_a_teardowns_renewal_leaves_a_stamp_another_pass_wrote(layer):
     """Three switches, one parked row on each. Inside the first switch's removal,
