@@ -196,11 +196,32 @@ Dry runs take turns. Those of devices, of templates, and of
 [both together](#rehearsing-templates-and-devices-together) run one after the other, and so
 do those of topologies among themselves, so two people who preview the same names get the
 report each would get alone; the second waits for the first. A dry run that has waited 60
-seconds for its turn answers HTTP 409 `Other dry runs are still running, so this one was not
-started and nothing was stored. Send it again in a minute`. A dry run ends when the client
-that sent it closes its connection. An import that writes does not wait for a turn. It waits
-only where a dry run that is running holds a name or a row it needs, and until that dry run
-ends.
+seconds for its turn answers HTTP 409 with `Other dry runs are still running, so this one was
+not started and nothing was stored. Send it again in a minute.`, which the import dialog
+shows. A dry run ends when the client that sent it closes its connection. An import that
+writes does not wait for a turn. It waits only where a dry run that is running holds a name
+or a row it needs, and until that dry run ends.
+
+So a dry run also waits for one with which it has no name in common, and a large one keeps
+all the others of its kind waiting. On the stack where this was measured, a dry run of 2,000
+devices took about 10 seconds, one of 8,000 about 40, and one of 20,000 about 90. While one
+of more than about 12,500 devices runs, every other dry run of devices or templates can wait
+its 60 seconds and be refused, and so can a draft in Create with AI, which has its list
+checked by such a dry run:
+
+- If yours is refused, nothing is wrong with your file. Send it again when the large one has
+  ended.
+- If yours is the large one, split the file and dry-run its parts one after the other. Each
+  part is judged without the others, so a name that is in two parts reads `create` in both
+  reports. A file of about 97,000 devices (about 10 MiB, close to the most an import takes)
+  was still running after 15 minutes. The import dialog gives up after 5 minutes and shows
+  `No usable answer came back. Nothing was imported: a dry run only checks the file.`; the
+  dry run then ends too. Closing the dialog, or choosing another file, does not end a dry
+  run: your next one waits for it.
+
+Any signed-in user can dry-run an import of topologies, so any of them can keep the others
+waiting in the same way. That dry run also waits for other services while it has its turn,
+so it takes longer when one of them does not answer.
 
 ## File schemas
 

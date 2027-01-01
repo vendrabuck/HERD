@@ -1570,8 +1570,8 @@ their own by name. A dry run reports what would happen without writing.
 topologies page; routes `GET /topologies/export` and `POST /topologies/import`; inventory
 `POST /devices/resolve-by-name` and `POST /internal/devices/batch` (section 10). [BULK_IMPORT_EXPORT.md](../BULK_IMPORT_EXPORT.md)
 is the user guide. The dialog is shared with inventory, so how it shows a refused import
-(the server's detail for a 413 or 422, `Failed to import topologies` for anything else,
-inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
+(the server's detail for a 409, 413, or 422, a fixed sentence for anything else, inside the
+dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
 
 **Rules.**
 
@@ -1955,12 +1955,18 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
 - **TOPO-BULK-27.** Dry runs of the topology import take turns (issue #2600), by the rule of
   INV-BULK-33 in `inventory.md`: one at a time in the service, in the order of arrival within
   a process; 409 `Other dry runs are still running, so this one was not started and nothing
-  was stored. Send it again in a minute` after 60 seconds without a turn; and ended, its turn
+  was stored. Send it again in a minute.` after 60 seconds without a turn; and ended, its turn
   given back, when the client leaves. So no row of one is refused or judged otherwise for
   what another one holds. The turn is not inventory's: a dry run here never waits for one
   there. A dry run that goes on in a fresh rehearsal (TOPO-BULK-18) gives its turn back and
   waits for a new one, and a new one that does not come answers the whole request with
   that 409.
+  Any signed-in user can rehearse, so any of them can keep the turn from the others. A dry
+  run asks other services while it has the turn: inventory, for a canvas that holds layer 3,
+  and reservations, once for each row that changes a stored topology, when the caller is no
+  administrator. While reservations takes requests and does not answer, each such row lasts 5
+  seconds more, so a dry run of thirteen changed topologies makes the others wait past their
+  60 seconds, and they answer the 409; one of twelve ended just in time.
   An import that commits takes no turn; a row of it that changes a topology a dry run has
   changed waits until the dry run ends, and then ends as it would have alone. The CSV records
   of one name, which commit together, are judged in the order of their ids, whatever order the
@@ -4266,7 +4272,7 @@ other error carries `detail` as a string or the object shown.
 | 503 | `Could not read the chain's devices from inventory; nothing was changed. Retry the request.`, `Could not check the wiring of the chain's ports; nothing was changed. Retry the request.` | a sharing change or chain read with inventory or execution unable to answer; a create with a `shared` cable at an end, or the delete of a `shared` cable, with inventory unable to answer | TOPO-SHARE-4, TOPO-SHARE-9, TOPO-SHARE-12, TOPO-SHARE-13 |
 | 409 | `{"error": "fork_canvas_superseded", "message"}` | a fork save, canvas PUT, or version restore older than the newest canvas the fork has stored from the same page session | TOPO-ORDER-1 |
 | 409 | `{"error": "fork_write_expired", "message"}` | one of these past the `apply_by` it carries | TOPO-ORDER-2 |
-| 409 | `Other dry runs are still running, so this one was not started and nothing was stored. Send it again in a minute` | an import dry run whose turn did not come within 60 seconds | TOPO-BULK-27 |
+| 409 | `Other dry runs are still running, so this one was not started and nothing was stored. Send it again in a minute.` | an import dry run whose turn did not come within 60 seconds | TOPO-BULK-27 |
 | 409 | `{"error": "fork_device_set_changed", "message", "number"}` | a fork save, create, prune, or told number lower than the highest cabling was told for the reservation | TOPO-ORDER-3 |
 | 503 | `Could not read device types from inventory to choose the wiring paths; nothing was changed. Retry the request.`, for a save as the `message` of `{"error": "device_types_unavailable", "message"}` | a fork save or activation whose links of two device pairs meet on one cable, with inventory unable to answer | TOPO-PCHOICE-4 |
 | 503 | `Could not read device types from inventory to check the wiring paths. Retry the request.` | a validation or import whose edges of two device pairs meet on one cable, with inventory unable to answer | TOPO-VAL-15 |

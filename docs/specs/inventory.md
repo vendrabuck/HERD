@@ -2591,14 +2591,20 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
 - **INV-BULK-17.** The import dialog can run a dry run and lists each rejected row with
   its reason, and it infers the format from the file extension. A refused import shows
   its reason inside the dialog, under the file input as an alert, never in a toast: a
-  413 or 422 shows the server's detail through `errorDetail` (a body with no usable
-  detail shows `Failed to import <label>`), and any other failure, a 403, a 503, a 5xx,
-  or no answer, shows `Failed to import <label>` whatever its body says (issue #1575).
+  413, a 422, or a 409 shows the server's detail through `errorDetail` (a body with no
+  usable detail shows `Failed to import <label>`). Two refusals of a whole import are a 409:
+  a dry run whose turn did not come (INV-BULK-33, TOPO-BULK-27) and, in inventory, a
+  deadlock outside the rows, before any of them is stored (INV-ERR-1). A name that is taken
+  is never one: it is the reason of its row. A 5xx or no answer, the page's own limit of 5
+  minutes included, shows after a dry run `No usable answer came back. Nothing was imported:
+  a dry run only checks the file.` and after an import that some or all rows may have been
+  imported; a 503 that gives a reason, a 403, and any other refusal show `Failed to import
+  <label>` whatever the body says (issue #1575).
   The detail is rendered as text. Choosing another file, starting another run, or
   closing the dialog clears it. The dialog is shared with the devices, templates, and
   topologies pages. \
   Enforced in: `frontend/src/components/ui/BulkImportExport.tsx` (`BulkImportExport`); `frontend/src/lib/errors.ts` (`importErrorText`) \
-  Pinned by: `frontend/src/test/components/BulkImportExport.test.tsx` (`runs a dry-run and shows the per-row reject report`, `infers csv format from the file extension`, `BulkImportExport refused import (issue #1575)`, `renders markup in a detail as text, never as HTML`, `clears the reason when another file is chosen`, `clears the reason when a later run succeeds`, `clears the reason when the dialog is closed`)
+  Pinned by: `frontend/src/test/components/BulkImportExport.test.tsx` (`runs a dry-run and shows the per-row reject report`, `infers csv format from the file extension`, `BulkImportExport refused import (issue #1575)`, `an import the database refused to end a deadlock says so`, `an import with no usable answer says what may have been imported`, `renders markup in a detail as text, never as HTML`, `clears the reason when another file is chosen`, `clears the reason when a later run succeeds`, `clears the reason when the dialog is closed`)
 - **INV-BULK-18.** A dry run is a full rehearsal: every row goes through the same create
   and update functions as a committed import (INV-BULK-10, INV-BULK-13), a later row
   sees an earlier row's create (a name repeated in one file reports `create` then
@@ -2624,8 +2630,14 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   has no such lock and is asked for none; there the queue of the process is the whole turn.
   A turn that has not come after `REHEARSAL_TURN_SECONDS` (60 seconds, both waits together)
   answers 409 `Other dry runs are still running, so this one was not started and nothing was
-  stored. Send it again in a minute`, and no row was judged. The bound is on the wait for the
+  stored. Send it again in a minute.`, and no row was judged. The bound is on the wait for the
   turn alone: the run has none, and its rows keep the lock timeout they had.
+  So a rehearsal also waits for one with which it has no name in common, and a long one
+  refuses work that is in order: a dry run took about 4.7 ms for each device on the stack
+  where it was measured, so beside one of more than about 12,500 devices every other
+  rehearsal can wait its 60 seconds and answer the 409. One of about 97,000 devices (about 10
+  MiB) had not ended after 15 minutes. The import page leaves after 5 minutes
+  (`LONG_WRITE_LIMIT_MS`), which ends its dry run, but not when its dialog is closed.
   A rehearsal whose client leaves ends at once, waiting or at work, and gives back its turn
   or its place; its answer, 499, reaches nobody and is in the request log. An import that
   commits is not ended so.
@@ -2640,7 +2652,7 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   busy; run the import again` where that is so (INV-BULK-28), and where a request that is no
   rehearsal crosses it (INV-BULK-32). \
   Enforced in: `services/common/herd_common/rehearsal.py` (`rehearsal_session`, `while_client_waits`, `turn_key`, `REHEARSAL_TURN_SECONDS`, `TURN_NOT_REACHED_DETAIL`, `CLIENT_LEFT_STATUS`); `services/inventory/app/services/bulk_service.py` (`import_devices`, `import_templates`, `rehearse_import`, `REHEARSAL_TURN`); `services/inventory/app/routers/bulk.py` (`import_devices_endpoint`, `import_templates_endpoint`, `rehearse_import_endpoint`) \
-  Pinned by: `services/inventory/tests/test_rehearsals_take_turns_live_pg.py` (`test_two_at_once_each_say_what_they_say_alone`, `test_twelve_at_once_each_say_what_they_say_alone`, `test_a_commit_beside_a_rehearsal_gets_what_it_gets_alone`, `test_the_one_second_of_a_dynamic_templates_write_is_kept`, `test_waiting_rehearsals_hold_one_connection_of_the_pool`, `test_a_turn_that_does_not_come_in_time_is_refused_in_words`, `test_a_client_that_leaves_while_it_waits_gives_up_its_place`, `test_a_client_that_leaves_ends_its_rehearsal_and_gives_the_turn_back`, `test_a_client_that_leaves_a_commit_does_not_end_it`); `services/common/tests/test_rehearsal_turns_live_pg.py` (`test_rehearsals_of_several_processes_never_overlap`, `test_a_rehearsal_that_fails_or_is_canceled_leaves_no_lock`, `test_a_lost_connection_and_a_refused_row_keep_or_free_the_turn`, `test_a_process_killed_with_the_turn_gives_it_back`, `test_the_bound_is_for_the_turn_and_not_for_the_rows`, `test_a_connection_lost_while_it_waits_is_no_turn_not_reached`, `test_the_wait_in_the_queue_counts_for_the_bound`, `test_another_service_does_not_wait`); `services/common/tests/test_rehearsal.py` (`test_rehearsals_run_one_after_the_other_in_the_order_they_came`, `test_rehearsals_of_different_turns_do_not_wait`, `test_a_failed_and_a_canceled_rehearsal_give_the_turn_to_the_next`, `test_a_turn_that_does_not_come_is_a_409_and_holds_no_connection`, `test_sqlite_is_asked_for_no_lock`, `test_a_queue_belongs_to_its_event_loop`, `test_work_whose_client_waits_ends_as_it_would_alone`, `test_work_ends_with_its_client_and_is_cleaned_up_first`, `test_a_canceled_request_ends_its_work_first`); `tests/unit/test_rehearsal_turns.py` (`test_each_service_has_one_turn_of_its_own`)
+  Pinned by: `services/inventory/tests/test_rehearsals_take_turns_live_pg.py` (`test_two_at_once_each_say_what_they_say_alone`, `test_twelve_at_once_each_say_what_they_say_alone`, `test_a_commit_beside_a_rehearsal_gets_what_it_gets_alone`, `test_the_one_second_of_a_dynamic_templates_write_is_kept`, `test_waiting_rehearsals_hold_one_connection_of_the_pool`, `test_a_turn_that_does_not_come_in_time_is_refused_in_words`, `test_a_client_that_leaves_while_it_waits_gives_up_its_place`, `test_a_client_that_leaves_ends_its_rehearsal_and_gives_the_turn_back`, `test_a_client_that_leaves_a_commit_does_not_end_it`); `services/common/tests/test_rehearsal_turns_live_pg.py` (`test_rehearsals_of_several_processes_never_overlap`, `test_a_rehearsal_that_fails_or_is_canceled_leaves_no_lock`, `test_a_lost_connection_and_a_refused_row_keep_or_free_the_turn`, `test_a_process_killed_with_the_turn_gives_it_back`, `test_the_bound_is_for_the_turn_and_not_for_the_rows`, `test_a_connection_lost_while_it_waits_is_no_turn_not_reached`, `test_the_wait_in_the_queue_counts_for_the_bound`, `test_another_service_does_not_wait`); `services/common/tests/test_rehearsal.py` (`test_rehearsals_run_one_after_the_other_in_the_order_they_came`, `test_rehearsals_of_different_turns_do_not_wait`, `test_a_failed_and_a_canceled_rehearsal_give_the_turn_to_the_next`, `test_a_turn_that_does_not_come_is_a_409_and_holds_no_connection`, `test_sqlite_is_asked_for_no_lock`, `test_a_queue_belongs_to_its_event_loop`, `test_work_whose_client_waits_ends_as_it_would_alone`, `test_work_ends_with_its_client_and_is_cleaned_up_first`, `test_a_canceled_request_ends_its_work_first`); `tests/unit/test_rehearsal_turns.py` (`test_each_service_has_one_turn_of_its_own`, `test_the_wait_for_a_turn_leaves_half_of_an_imports_time_for_its_rows`)
 - **INV-BULK-19.** `format` is `csv` or `json` (default `json`); any other value answers
   422. \
   Enforced in: `services/inventory/app/routers/bulk.py` (`export_devices`, `import_devices_endpoint`); `services/inventory/app/services/bulk_service.py` (`parse_import`) \
@@ -3377,7 +3389,7 @@ other error carries `detail` as a string or as the object shown.
 | 409 | `The driver of a dynamic template cannot be changed while execution still tracks an instance of the template (one being created, or one whose teardown has not finished); ...` | the same change with no instance device, while execution counts a live ledger row of the template | INV-TPL-33 |
 | 409 | `The hypervisor of a dynamic template cannot be changed while execution still tracks an instance of the template (one being created, or one whose teardown has not finished); ...` | the same hypervisor change with no instance device, while execution counts a live ledger row of the template | INV-TPL-33 |
 | 409 | `Another change to this template or hypervisor is in progress; nothing was changed. Try again` | a dynamic template update that locks its row, a dynamic template delete, or a hypervisor delete waited past 1 s for a lock | INV-TPL-33, INV-TPL-19, INV-HYP-7 |
-| 409 | `Other dry runs are still running, so this one was not started and nothing was stored. Send it again in a minute` | a dry run or rehearsal whose turn did not come within 60 seconds | INV-BULK-33 |
+| 409 | `Other dry runs are still running, so this one was not started and nothing was stored. Send it again in a minute.` | a dry run or rehearsal whose turn did not come within 60 seconds | INV-BULK-33 |
 | 409 | `Another request held what this one needed; nothing was stored. Send it again` | PostgreSQL ended a deadlock between this request and another by refusing this one | INV-ERR-1 |
 | 409 | `Driver with name '<name>' already exists` | duplicate driver name on upload or rename (a unique violation only) | INV-DRV-8, INV-DRV-10 |
 | 409 | `Cannot delete driver: templates still reference it` | driver delete while referenced, a template committed during the delete included (the foreign key refuses the row delete) | INV-DRV-13 |
