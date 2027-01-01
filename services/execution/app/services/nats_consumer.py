@@ -5494,11 +5494,8 @@ async def _apply_l3_adjacency(
     from app.services.l1_assignment_service import get_wiring_state
     from app.services.route_service import (
         possibly_installed_routes,
-        record_route_active,
         record_route_failed,
         record_route_reconcile_failed,
-        record_route_reconciled,
-        release_route_membership,
         route_needs_remove,
         routes_not_in,
         union_routes,
@@ -5836,64 +5833,112 @@ async def _apply_l3_adjacency(
                 completed_at=datetime.now(timezone.utc),
             )
 
-            if direction == "reconcile":
-                if switch_ok:
-                    # What the switch now holds is the full target intent, or, when
-                    # `frozen_now` caught the freeze at the top of this switch's
-                    # processing (skipping `add_routes`), no more than the prior pin. Freeze
-                    # is monotonic (never reverts), so the record then sees it too and parks
-                    # the pin FAILED intended RELEASED with these routes added to its own
-                    # (a superset of what is installed, which is safe: removing an
-                    # already-removed route is idempotent).
-                    new_pin = previous_routes if frozen_now else item.get("intent") or []
-                    await record_route_reconciled(db, res_uuid, switch_id, new_pin, previous_routes)
-                else:
-                    # Issue #1001: what may now be on the switch is the previous pin
-                    # minus the removals that confirmed, plus every route this pass
-                    # tried to add.
-                    removed = routes_not_in(remove_routes, unremoved)
-                    await record_route_reconcile_failed(
-                        db,
-                        res_uuid,
-                        switch_id,
-                        switch_attempts or 1,
-                        switch_last_error,
-                        previous_routes,
-                        possibly_installed=union_routes(
-                            routes_not_in(previous_routes, removed), add_routes
-                        ),
-                    )
-            elif switch_ok:
-                if direction == "provision":
-                    await record_route_active(db, res_uuid, switch_id, routes)
-                else:
-                    # Issue #1987: the pin this removal was driven for when the item
-                    # names one (a pin the teardown parked, a retry's pin), so a key that
-                    # also holds another pin never has that one released instead.
-                    await release_route_membership(
-                        db,
-                        res_uuid,
-                        switch_id,
-                        row_id=item.get("row_id") or retry_ids.get(switch_id),
-                    )
-            else:
-                # A failed provision keeps its own routes plus any residue whose removal
-                # did not confirm (issue #1001); a failed deprovision drives no residue,
-                # so this is its `routes` unchanged. Route calls before the failure may
-                # have changed the switch and only this write records them, so it lands
-                # as on main unless another retry pass holds a live claim (#1479).
-                await record_route_failed(
-                    db,
-                    res_uuid,
-                    switch_id,
-                    union_routes(routes, unremoved if direction == "provision" else []),
-                    switch_attempts or 1,
-                    switch_last_error,
-                    intended=intended,
-                    row_id=retry_ids.get(switch_id),
-                    claims=claims,
-                    holder_or_unclaimed=True,
-                )
+            await _record_l3_outcome(
+                db,
+                res_uuid,
+                switch_id,
+                direction,
+                item,
+                (switch_ok, switch_attempts, switch_last_error),
+                routes=routes,
+                remove_routes=remove_routes,
+                add_routes=add_routes,
+                unremoved=unremoved,
+                frozen_now=frozen_now,
+                retry_row_id=retry_ids.get(switch_id),
+                claims=claims,
+            )
+
+
+async def _record_l3_outcome(
+    db,
+    res_uuid: uuid.UUID,
+    switch_id: str,
+    direction: str,
+    item: dict,
+    outcome: tuple[bool, int, str | None],
+    *,
+    routes: list[dict],
+    remove_routes: list[dict],
+    add_routes: list[dict],
+    unremoved: list[dict],
+    frozen_now: bool,
+    retry_row_id: uuid.UUID | None,
+    claims: "WiringRowClaims | None",
+) -> None:
+    """Record one switch's route calls of `_apply_l3_adjacency`, after its logout. `outcome` is
+    whether every call succeeded, the attempts of those that did not, and the last error;
+    `unremoved` is the removals among them."""
+    from app.services.route_service import (
+        record_route_active,
+        record_route_failed,
+        record_route_reconcile_failed,
+        record_route_reconciled,
+        release_route_membership,
+        routes_not_in,
+        union_routes,
+    )
+
+    switch_ok, switch_attempts, switch_last_error = outcome
+    previous_routes = item.get("previous_routes") or []
+    if direction == "reconcile":
+        if switch_ok:
+            # What the switch now holds is the full target intent, or, when
+            # `frozen_now` caught the freeze at the top of this switch's
+            # processing (skipping `add_routes`), no more than the prior pin. Freeze
+            # is monotonic (never reverts), so the record then sees it too and parks
+            # the pin FAILED intended RELEASED with these routes added to its own
+            # (a superset of what is installed, which is safe: removing an
+            # already-removed route is idempotent).
+            new_pin = previous_routes if frozen_now else item.get("intent") or []
+            await record_route_reconciled(db, res_uuid, switch_id, new_pin, previous_routes)
+        else:
+            # Issue #1001: what may now be on the switch is the previous pin
+            # minus the removals that confirmed, plus every route this pass
+            # tried to add.
+            removed = routes_not_in(remove_routes, unremoved)
+            await record_route_reconcile_failed(
+                db,
+                res_uuid,
+                switch_id,
+                switch_attempts or 1,
+                switch_last_error,
+                previous_routes,
+                possibly_installed=union_routes(
+                    routes_not_in(previous_routes, removed), add_routes
+                ),
+            )
+    elif switch_ok:
+        if direction == "provision":
+            await record_route_active(db, res_uuid, switch_id, routes)
+        else:
+            # Issue #1987: the pin this removal was driven for when the item
+            # names one (a pin the teardown parked, a retry's pin), so a key that
+            # also holds another pin never has that one released instead.
+            await release_route_membership(
+                db,
+                res_uuid,
+                switch_id,
+                row_id=item.get("row_id") or retry_row_id,
+            )
+    else:
+        # A failed provision keeps its own routes plus any residue whose removal
+        # did not confirm (issue #1001); a failed deprovision drives no residue,
+        # so this is its `routes` unchanged. Route calls before the failure may
+        # have changed the switch and only this write records them, so it lands
+        # as on main unless another retry pass holds a live claim (#1479).
+        await record_route_failed(
+            db,
+            res_uuid,
+            switch_id,
+            union_routes(routes, unremoved if direction == "provision" else []),
+            switch_attempts or 1,
+            switch_last_error,
+            intended="RELEASED" if direction == "deprovision" else "ACTIVE",
+            row_id=retry_row_id,
+            claims=claims,
+            holder_or_unclaimed=True,
+        )
 
 
 def _route_set_identity_keys(routes: list[dict]) -> set[str]:

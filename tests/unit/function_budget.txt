@@ -72,7 +72,7 @@ services/execution/app/services/l2_membership_service.py::record_l2_failed 136 3
 
 services/execution/app/services/nats_consumer.py::_apply_l2_memberships 245 57 176e3709
 
-services/execution/app/services/nats_consumer.py::_apply_l3_adjacency 339 72 f3808608
+services/execution/app/services/nats_consumer.py::_apply_l3_adjacency 311 62 561a80f5
 
 services/execution/app/services/nats_consumer.py::_apply_wiring_pairs 300 47 5686435e
 
