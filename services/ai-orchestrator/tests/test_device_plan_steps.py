@@ -9,6 +9,7 @@ and its members. The races of the mark and the close are in `test_device_plans_l
 
 import asyncio
 import json
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -27,10 +28,12 @@ from app.services.device_plan_results import (
     LOST_ANSWER_TEXT,
     NOT_REACHED_TEXT,
     NOT_SENT_TEXT,
+    HeldUp,
     RowOutcome,
     RowResult,
     StepEnd,
     merged_end,
+    results_of_import,
 )
 from app.services.device_plan_steps import DEVICES, Step, read_steps
 from sqlalchemy import select, update
@@ -244,6 +247,37 @@ async def test_a_confirm_that_wakes_up_after_its_time_sends_nothing(
     assert (await world.get(plan)).json() == late
     again = await world.client.post(f"/admin/plans/{plan['id']}/again", headers=headers())
     assert (again.status_code, again.json()["devices"]) == (201, 2)
+
+
+@pytest.mark.parametrize("answered", [False, True])
+async def test_an_import_that_left_is_never_called_held_up(world, monkeypatch, answered):
+    """Its time ran out on the way, or the process stood still until after it and then had the
+    answer. Only an import that did not leave is not tried."""
+    monkeypatch.setattr(inventory, "IMPORT_TIMEOUT_SECONDS", 1.0)
+    plan = await world.plan()
+
+    async def late(_sent, honest):
+        if answered:
+            time.sleep(1.1)
+            return honest
+        world.inventory.devices.clear()
+        await asyncio.Event().wait()
+
+    world.inventory.on_import = late
+    done = (await world.confirm(plan)).json()
+    assert len(world.inventory.writes) == 1
+    assert outcomes(done) == [CREATED if answered else LOST] * 2
+    again = await world.client.post(f"/admin/plans/{plan['id']}/again", headers=headers())
+    assert (again.status_code, again.json()["detail"]["code"]) == (409, "nothing_left")
+
+
+@pytest.mark.parametrize(
+    "end", [HeldUp("x"), httpx.ConnectError("x"), httpx.Response(413), httpx.ReadTimeout("x")]
+)
+def test_a_row_the_rehearsal_refused_keeps_its_reason_however_the_import_ended(end):
+    rows = [{"number": 1, "name": "a", "refused": None}, {"number": 2, "refused": "taken"}]
+    _, results = results_of_import(rows, end)
+    assert results[2] == RowResult(RowOutcome.NOT_TRIED, "taken") != results[1]
 
 
 async def test_a_cancelled_confirm_is_closed_like_one_that_stopped(world):
@@ -545,6 +579,12 @@ CHANGED = StepEnd(Outcome.DONE, "changed since")
                 ids={"a": "1", "b": "3"},
                 rows={1: RowResult(RowOutcome.CREATED), 2: RowResult(RowOutcome.NOT_KNOWN)},
             ),
+        ),
+        # Two that both know a row: the first is kept, as for the plan's own rows.
+        (
+            StepEnd(Outcome.NOT_KNOWN, rows={1: RowResult(RowOutcome.CREATED)}),
+            StepEnd(Outcome.DONE, rows={1: RowResult(RowOutcome.REFUSED, "taken")}),
+            StepEnd(Outcome.DONE, rows={1: RowResult(RowOutcome.CREATED)}),
         ),
     ],
 )
