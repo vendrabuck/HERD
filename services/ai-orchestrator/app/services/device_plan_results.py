@@ -70,9 +70,9 @@ CHANGED_EXISTING_TEXT = (
     "asks for. Check that device."
 )
 NOT_REHEARSED_TEXT = (
-    "This device could not be checked: the inventory's database was busy, as it is while "
-    "somebody else checks the same names. It is not created from this plan. Draft or refine "
-    "again in a moment."
+    "This device could not be checked: the inventory could not finish the check, for example "
+    "because its database was busy. It is not created from this plan. Draft or refine again "
+    "in a moment."
 )
 
 
