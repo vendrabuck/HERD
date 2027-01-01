@@ -494,16 +494,23 @@ async def test_the_last_draft_the_model_gave_is_stored_and_never_an_answer_witho
 
 
 @pytest.mark.parametrize("answer", NO_DRIVER, ids=repr)
-async def test_an_answer_without_the_text_of_a_driver_is_no_draft(db, answer):
+async def test_an_answer_without_the_text_of_a_driver_is_no_draft(db, answer, caplog):
     existing = await _stored_draft(db)
     before = _columns(existing)
     validator = AsyncMock()
     with patch("app.services.recipe_author.validate_with_execution", new=validator):
         with pytest.raises(RecipeAuthorError) as raised:
             await author_recipe(
-                StubAI([answer] * 3), db, user_id=USER_ID, prompt="p", existing=existing
+                StubAI([{**answer, "explanation": "the model's words"}] * 3),
+                db,
+                user_id=USER_ID,
+                prompt="p",
+                existing=existing,
             )
     assert raised.value.message == RECIPE_REFINE_UNREADABLE_DETAIL
+    lines = [f"recipe draft attempt {n} held no readable driver.py" for n in (1, 2, 3)]
+    assert [line for line in caplog.messages if "held no" in line] == lines
+    assert "the model's words" not in caplog.text
     validator.assert_not_awaited()
     await db.refresh(existing)
     assert _columns(existing) == before
