@@ -500,6 +500,7 @@ async def test_the_time_of_a_step_is_over_for_the_confirm_before_it_is_for_a_rea
 DONE_WITH_ID = StepEnd(Outcome.DONE, ids={"template": MADE})
 REFUSED = StepEnd(Outcome.REFUSED, "taken")
 TOLD = StepEnd(Outcome.NOT_KNOWN, "the database failed")
+CHANGED = StepEnd(Outcome.DONE, "changed since")
 
 
 @pytest.mark.parametrize(
@@ -510,9 +511,13 @@ TOLD = StepEnd(Outcome.NOT_KNOWN, "the database failed")
         (NOT_KNOWN, REFUSED, REFUSED),
         (NOT_KNOWN, TOLD, TOLD),
         (TOLD, NOT_KNOWN, TOLD),
+        (TOLD, StepEnd(Outcome.NOT_KNOWN, "another reason"), TOLD),
         (TOLD, REFUSED, REFUSED),
         (DONE_WITH_ID, NOT_KNOWN, DONE_WITH_ID),
         (DONE_WITH_ID, REFUSED, DONE_WITH_ID),
+        # What was seen of a step after it was done, a template that is not as it was sent.
+        (DONE_WITH_ID, CHANGED, StepEnd(Outcome.DONE, "changed since", DONE_WITH_ID.ids)),
+        (CHANGED, DONE_WITH_ID, StepEnd(Outcome.DONE, "changed since", DONE_WITH_ID.ids)),
         (REFUSED, DONE_WITH_ID, StepEnd(Outcome.REFUSED, "taken", DONE_WITH_ID.ids)),
         (
             StepEnd(Outcome.NOT_KNOWN, ids={"a": "1"}, rows={1: RowResult(RowOutcome.CREATED)}),

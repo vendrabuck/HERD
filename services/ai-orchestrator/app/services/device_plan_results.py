@@ -314,9 +314,9 @@ def merged_end(stored: StepEnd | None, new: StepEnd) -> StepEnd:
     that is known is never lost."""
     if stored is None:
         return new
-    told = stored
-    if stored.outcome is Outcome.NOT_KNOWN and (new.outcome is not stored.outcome or new.reason):
-        told = new
-    return StepEnd(
-        told.outcome, told.reason, {**new.ids, **stored.ids}, merged(stored.rows, new.rows)
-    )
+    outcome, reason = stored.outcome, stored.reason
+    if new.outcome is outcome:
+        reason = reason or new.reason
+    elif outcome is Outcome.NOT_KNOWN:
+        outcome, reason = new.outcome, new.reason
+    return StepEnd(outcome, reason, {**new.ids, **stored.ids}, merged(stored.rows, new.rows))
