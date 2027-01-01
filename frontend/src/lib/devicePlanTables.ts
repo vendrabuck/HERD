@@ -310,11 +310,15 @@ export const FILE_NOT_READ_TEXT = "The browser could not read this file. Choose 
 export const COLUMNS_LOST_TEXT =
   "No usable answer came back, so the columns are not known. Nothing is stored by reading them: read them again.";
 
-/** After the service's sentence for a list that inventory did not check. */
+/**
+ * After the service's sentence for a list that inventory did not check, whatever the reason: the
+ * sign-in ended, inventory refused, its answer could not be read, or none came. It is read in a
+ * toast too, by a person who left the page and the table with it.
+ */
 export const NOT_CHECKED_ADVICE =
-  "This can happen with a long list when somebody checks the same new names at the same moment. No device was created, and your table is still here: draft it again in a few minutes.";
+  "No device was created. If the inventory did not answer, another check of the same new names at the same moment can be the cause, above all with a long list: then draft again in a few minutes.";
 
-/** Every failed draft of a table: what slice 1 says, and what to do when inventory did not check the list. */
+/** Every failed draft of a table: the service's words, and what else is known when inventory did not check the list. */
 export function tableFailureText(err: unknown, lostText: string): string {
   const isNotChecked = hasFields(responseDetail(err), { code: (code) => code === "list_not_checked" });
   return [planFailureText(err, lostText), ...(isNotChecked ? [NOT_CHECKED_ADVICE] : [])].join(" ");

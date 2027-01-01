@@ -448,6 +448,24 @@ describe("how each request of a table ends (AI-TABLE-18)", () => {
     expect(screen.queryByText(new RegExp(NEW_PLAN_LOST_TEXT.slice(0, 50)))).toBeNull();
   });
 
+  it("a list that was not checked names another check only for an inventory that did not answer, and no table a person may have left", async () => {
+    const tables = fakeTables();
+    const { user } = renderCreateWithAI();
+    await toDraft(user);
+    const late = held(coded(502, "list_not_checked", "Your sign-in ended before the check. The list could not be checked, so no plan was made. Try again."));
+    tables.table = late.answer;
+    await user.click(button("Draft plan"));
+    await waitFor(() => expect(tables.sentTables).toHaveLength(1));
+    await user.click(button("go elsewhere"));
+    await screen.findByText("elsewhere page");
+    late.release();
+    await waitFor(() => expect(toastCalls).toHaveLength(1));
+    const told = toastText(toastCalls[0][0]);
+    expect(told).toContain("Your sign-in ended before the check.");
+    expect(told).toContain("If the inventory did not answer, another check of the same new names");
+    expect(told).not.toMatch(/table is still/);
+  });
+
   it("the refusal of one kind of draft is not told on the other", async () => {
     const tables = fakeTables();
     tables.service.answers.draft = coded(422, "no_devices", "No device in the text.");
