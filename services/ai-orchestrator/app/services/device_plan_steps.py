@@ -4,6 +4,7 @@
 A step is one request that writes. `DevicePlan.steps` holds one entry for each step that was
 marked as sent, in the order they were sent, and nothing else. So in a plan that is done a
 step without an entry was never sent, and one that is marked and has no answer is not known.
+A plan that a HERD without this record confirmed has none (null), and did send its import.
 `device_plan_store.py` is the one place that writes the record. Nothing here reads or writes.
 """
 
