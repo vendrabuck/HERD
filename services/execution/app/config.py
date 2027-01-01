@@ -155,9 +155,12 @@ class Settings(HerdBaseSettings):
     # uses, up to a total-attempts cap; past the cap a row is parked FAILED for manual
     # retry only. Mirrors the health scheduler's run-mode posture: enabled by default
     # so a poller-only replica runs it, and set false on API replicas to keep the
-    # background work on the poller fleet. batch_size bounds how many FAILED rows one
-    # tick reattempts; interval is the seconds between ticks; max_attempts is the
-    # cumulative driver-attempt cap a row may reach before it is manual-only.
+    # background work on the poller fleet. batch_size bounds, per ledger, how many FAILED
+    # rows one tick selects to reattempt and, for ended reservations, how many rows it
+    # settles as owing nothing; it bounds too how many of their VLAN allocations the tick
+    # asks to release (WIRE-RETRY-33). interval is the seconds between ticks;
+    # max_attempts is the cumulative driver-attempt cap a row may reach before it is
+    # manual-only.
     wiring_retry_enabled: bool = True
     wiring_retry_interval_seconds: int = 60
     wiring_retry_batch_size: int = 20

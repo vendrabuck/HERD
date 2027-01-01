@@ -1,0 +1,46 @@
+# A confirmed plan (admin-create-with-ai.html, "Read the results"): what became of each
+# device, and the button that plans the rest again.
+#
+# Needs `make seed`, then `make seed-manual` (seedtools/manual.py, piece device-plans):
+# admin1's confirmed plan of four devices. Two were created; admin2 took the third's name
+# between the draft and the confirm; the fourth had no address and was never sent.
+alt = "A confirmed plan of 4 devices, marked Done: who made and confirmed it and when, the line 2 created, 1 refused, 1 not tried, the values the devices share, then four rows whose Result column reads Created, Created, Refused because a device of that name exists, and Not tried because a required field is missing, and the Plan the rest again button."
+user = "admin1"
+route = "/admin/create-with-ai"
+clip = 'div.space-y-4:has(> div > h3:text-matches("^Plan of 4 devices"))'
+viewport = [1280, 1200]
+margin = [16, 24, 24, 48]
+css = "header { visibility: hidden; }"
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="4 devices from Manual sample leaf switch" s] >> nth=0'
+
+[[steps]]
+action = "expect"
+selector = 'role=button[name="Plan the rest again" s]'
+
+[[pins]]
+n = 1
+selector = 'text="2 created, 1 refused, 1 not tried."'
+side = "l"
+
+[[pins]]
+n = 2
+selector = 'tr:has(th:has-text("rack11-leaf-01")) >> text="Created"'
+side = "r"
+
+[[pins]]
+n = 3
+selector = 'tr:has(th:has-text("rack11-leaf-03")) >> text="Refused"'
+side = "r"
+
+[[pins]]
+n = 4
+selector = 'tr:has(th:has-text("rack11-leaf-04")) >> text="Not tried"'
+side = "r"
+
+[[pins]]
+n = 5
+selector = 'role=button[name="Plan the rest again" s]'
+side = "r"
