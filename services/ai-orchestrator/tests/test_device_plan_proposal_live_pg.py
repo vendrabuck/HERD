@@ -181,7 +181,7 @@ async def test_proposals_at_the_same_moment_book_each_answer_once(world, monkeyp
         assert TOKENS + await _booked(world) == spent + answered * TOKENS
 
 
-async def test_a_page_that_goes_away_still_pays_for_what_the_model_wrote(world):
+async def test_a_page_that_goes_away_still_pays_for_what_the_model_wrote(world, tmp_path):
     """Over a real connection, which the page closes while the model works: the request runs to
     its end, its tokens are booked, and nothing else is left of it."""
     asked, let_go = asyncio.Event(), asyncio.Event()
@@ -191,11 +191,13 @@ async def test_a_page_that_goes_away_still_pays_for_what_the_model_wrote(world):
         await let_go.wait()
 
     world.model.during = wait
-    listening = socket.create_server(("127.0.0.1", 0))
+    listening = socket.socket(socket.AF_UNIX)
+    listening.bind(str(tmp_path / "service"))
+    listening.listen()
     server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="critical", ws="none"))
     serving = asyncio.create_task(server.serve(sockets=[listening]))
     try:
-        _reader, writer = await asyncio.open_connection(*listening.getsockname())
+        _reader, writer = await asyncio.open_unix_connection(listening.getsockname())
         body = json.dumps({"text": "Arista 7050"})
         lines = [f"POST {PATH} HTTP/1.1", "Host: x", "Content-Type: application/json"]
         lines += [f"{key}: {value}" for key, value in headers().items()]
