@@ -18,7 +18,6 @@ import sys
 import threading
 import uuid
 from datetime import datetime
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -42,6 +41,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests._decodes import decodes_of
 from tests._names_apart import (
     add_device,
     add_driver,
@@ -3189,37 +3189,20 @@ async def test_another_request_is_served_while_an_import_parse_is_held(client, m
 
 
 @pytest.mark.asyncio
-async def test_a_csv_json_cell_is_decoded_off_the_loop(client, monkeypatch):
+async def test_a_csv_json_cell_is_decoded_off_the_loop(client):
     """A cell as large as the file is parsed with the file, not in the row loop.
     Mutation-checked: dropping the `_decode_json_cells` call from
     `_read_device_import` fails this (the cell is decoded on the loop)."""
-    from app.services import bulk_service
-
     await _create_template(client, name="Firewall")
-    loop_thread = threading.get_ident()
-    loads_threads: list[int] = []
-    real_json = bulk_service.json
-
-    def recording_loads(text, *args, **kwargs):
-        loads_threads.append(threading.get_ident())
-        return real_json.loads(text, *args, **kwargs)
-
-    monkeypatch.setattr(
-        bulk_service,
-        "json",
-        SimpleNamespace(
-            loads=recording_loads, dumps=real_json.dumps, JSONDecodeError=real_json.JSONDecodeError
-        ),
-    )
-    text = (
-        'name,template_name,topology_type,field_data\nd1,Firewall,PHYSICAL,"{""model"": ""x""}"\n'
-    )
-    resp = await _import_csv(client, "/devices/import", text)
+    cell = '{"model":"x"}'
+    quoted = cell.replace('"', '""')
+    text = f'name,template_name,topology_type,field_data\nd1,Firewall,PHYSICAL,"{quoted}"\n'
+    with decodes_of(cell) as seen:
+        resp = await _import_csv(client, "/devices/import", text)
     assert resp.status_code == 200, resp.text
     assert [(r["action"], r["identity"]) for r in resp.json()["rows"]] == [("create", "d1")]
     assert (await _device_by_name(client, "d1"))["field_data"] == {"model": "x"}
-    assert len(loads_threads) == 1
-    assert loads_threads[0] != loop_thread
+    assert seen == {cell: ["worker"]}
 
 
 def _decoder_message(text: str) -> str:
@@ -3255,40 +3238,23 @@ async def test_a_cell_decoded_with_the_file_keeps_the_outcome_the_row_loop_gave(
 
 
 @pytest.mark.asyncio
-async def test_a_template_sections_cell_is_decoded_with_the_file(client, monkeypatch):
+async def test_a_template_sections_cell_is_decoded_with_the_file(client):
     """The template importer decodes its `sections` cells the same way, off the loop:
     a good cell creates, a bad one rejects only its row with the decoder's message.
     Mutation-checked: decoding `field_data` in `_read_template_import` in place of
     `sections` fails this (the cells are decoded on the loop)."""
-    from app.services import bulk_service
-
     await _create_template(client, name="Firewall")
     driver_name = (await client.get("/drivers")).json()["items"][0]["name"]
-    sections = json.dumps(TEMPLATE_PAYLOAD["sections"]).replace('"', '""')
+    sections = json.dumps(TEMPLATE_PAYLOAD["sections"], separators=(",", ":"))
+    quoted = sections.replace('"', '""')
     text = (
         "name,driver_name,vendor,model,sections\n"
-        f'T1,{driver_name},V,M,"{sections}"\n'
+        f'T1,{driver_name},V,M,"{quoted}"\n'
         f"T2,{driver_name},V,M,[nope\n"
     )
-    loop_thread = threading.get_ident()
-    loads_threads: list[int] = []
-    real_json = bulk_service.json
-
-    def recording_loads(text, *args, **kwargs):
-        loads_threads.append(threading.get_ident())
-        return real_json.loads(text, *args, **kwargs)
-
-    monkeypatch.setattr(
-        bulk_service,
-        "json",
-        SimpleNamespace(
-            loads=recording_loads, dumps=real_json.dumps, JSONDecodeError=real_json.JSONDecodeError
-        ),
-    )
-    resp = await _import_csv(client, "/templates/import", text)
-    monkeypatch.setattr(bulk_service, "json", real_json)
-    assert len(loads_threads) == 2
-    assert loop_thread not in loads_threads
+    with decodes_of(sections, "[nope") as seen:
+        resp = await _import_csv(client, "/templates/import", text)
+    assert seen == {sections: ["worker"], "[nope": ["worker"]}
     assert resp.status_code == 200, resp.text
     assert [(r["action"], r["identity"], r["reason"]) for r in resp.json()["rows"]] == [
         ("create", "T1", None),
