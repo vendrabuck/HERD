@@ -275,7 +275,8 @@ describe("RecipeDraftPanel", () => {
   it("keeps the draft and the request on screen when a refinement is cut off (issue #2634)", async () => {
     const sentence =
       "The AI's answer was too long and was cut off, so the draft was not changed. " +
-      "Ask for a shorter recipe, or ask an administrator to raise AI_MAX_TOKENS.";
+      "Ask for a shorter recipe, or ask an administrator to raise the limit " +
+      "(AI_MAX_TOKENS, or the model's context window).";
     render(<RecipeDraftPanel open onClose={vi.fn()} />);
     await draftInPanel(draftResponse());
     mockRefineMutate.mockRejectedValue({ response: { status: 502, data: { detail: sentence } } });

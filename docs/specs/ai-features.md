@@ -233,13 +233,14 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   flag. \
   Enforced in: `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_message_to_openai`, `_TOOL_ERROR_SENTINEL`) \
   Pinned by: `services/ai-orchestrator/tests/test_openai_provider.py` (`test_user_with_tool_results_emits_separate_tool_messages`, `test_tool_result_is_error_true_prepends_sentinel`)
-- **AI-PROV-18.** On openai_compat, tool-call arguments that are not a JSON object decode to
-  an empty object, which the dispatcher then refuses as missing arguments; a response
-  with no choices raises `AIError`. The reply says so beside the empty object (`input_fault`
-  `unreadable`), and says where an object of the arguments holds one key twice
-  (`repeated_key`), of which the last value is read. \
-  Enforced in: `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_safe_json_loads`, `_input_fault`, `_response_from_openai`) \
-  Pinned by: `services/ai-orchestrator/tests/test_openai_provider.py` (`test_safe_json_loads_returns_empty_dict_on_malformed`, `test_safe_json_loads_returns_empty_on_non_dict`, `test_malformed_tool_arguments_surface_as_empty_input`, `test_a_number_python_cannot_read_is_malformed_and_its_reply_keeps_its_tokens`, `test_response_raises_on_empty_choices`, `test_a_fault_of_the_arguments_is_reported_beside_an_honest_call`, `test_of_two_faults_the_unreadable_one_is_reported`)
+- **AI-PROV-18.** Tool-call arguments that are not a JSON object are read as an empty object,
+  which the dispatcher then refuses as missing arguments: on openai_compat a text that does
+  not parse to one, on anthropic an input that is none (a text, a null, a list). The reply says
+  so beside the empty object (`input_fault` `unreadable`). On openai_compat it also says where
+  an object of the arguments holds one key twice (`repeated_key`), of which the last value is
+  read, and a response with no choices raises `AIError`. \
+  Enforced in: `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_safe_json_loads`, `_input_fault`, `_response_from_openai`); `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`_response_from_anthropic`) \
+  Pinned by: `services/ai-orchestrator/tests/test_openai_provider.py` (`test_safe_json_loads_returns_empty_dict_on_malformed`, `test_safe_json_loads_returns_empty_on_non_dict`, `test_malformed_tool_arguments_surface_as_empty_input`, `test_a_number_python_cannot_read_is_malformed_and_its_reply_keeps_its_tokens`, `test_response_raises_on_empty_choices`, `test_a_fault_of_the_arguments_is_reported_beside_an_honest_call`, `test_of_two_faults_the_unreadable_one_is_reported`); `services/ai-orchestrator/tests/test_structured_reply.py` (`test_arguments_that_are_no_json_in_a_reply_that_ended_are_read_as_empty`)
 - **AI-PROV-19.** `ANTHROPIC_API_KEY` is never used as a credential; when it is set and
   `AI_API_KEY` is blank, one warning is logged at startup. \
   Enforced in: `services/ai-orchestrator/app/config.py` (`warn_if_anthropic_api_key_unused`) \
@@ -329,14 +330,17 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   them (AI-PLAN-6). \
   These raise `AIReplyNotWholeError`. \
   Every other reply is handed to its caller as it came: a whole call, a call whose arguments were
-  no JSON in a reply that ended by itself (read as empty, AI-PROV-18), and a reply without the
-  call, for which each caller has its own error. The three calls of the admin assistant refuse
-  more (AI-PLAN-6). \
+  no JSON object in a reply that ended by itself (read as empty, AI-PROV-18), and a reply without
+  the call, for which each caller has its own error. Nothing is stored of such an empty call:
+  topology generation, the identity suggestion, and the calls of the admin assistant refuse it
+  with the 502 of an answer that does not fit, the classifier asks once more (AI-PURPOSE-10), and
+  for a recipe it is no draft (AI-RECIPE-9). The three calls of the admin assistant refuse more
+  (AI-PLAN-6). \
   The tokens are booked as for any failed call. The refusal is logged as
   `ai_structured_call_stopped_at_max_tokens` or `ai_structured_call_reply_not_whole`, with the
   tool, the model, the tokens, and the stop reason, never with text of the reply. \
-  Enforced in: `services/ai-orchestrator/app/services/structured_reply.py` (`whole_reply`); `services/ai-orchestrator/app/services/ai_client.py` (`_structured_call`); `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`_input_of_call`) \
-  Pinned by: `services/ai-orchestrator/tests/test_structured_reply.py` (`test_every_reason_of_each_sdk_has_its_row`, `test_a_reply_with_one_whole_call_by_why_it_stopped`, `test_nothing_of_a_cut_reply_is_read_whatever_it_holds`, `test_an_unknown_reason_over_arguments_that_end_in_the_middle_is_no_answer`, `test_an_unknown_reason_over_a_key_given_twice_is_read_as_any_such_call`, `test_arguments_that_are_no_json_in_a_reply_that_ended_are_read_as_empty`, `test_a_topology_in_text_is_read_unless_the_reply_is_refused`, `test_an_input_of_another_shape_in_a_reply_that_ended_is_the_providers_error`, `test_two_calls_are_one_only_when_their_inputs_are_the_same_value`, `test_a_reply_without_a_doubt_is_handed_on_as_it_came`, `test_every_structured_call_of_the_client_is_in_the_table`, `test_nothing_reaches_the_model_past_the_judgment`, `test_a_call_that_goes_around_is_found`); `services/ai-orchestrator/tests/test_structured_call.py` (`test_a_reply_cut_at_the_token_limit_is_no_answer_whatever_it_holds`, `test_two_equal_calls_are_one_only_where_a_repeat_says_no_more`, `test_two_calls_that_differ_are_no_answer`, `test_a_refused_reply_to_the_retry_carries_the_tokens_of_both`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_cut_call_is_one_request_one_sentence_and_nothing_stored`, `test_a_reply_withheld_or_with_two_answers_is_the_routes_502`, `test_a_model_that_repeats_its_call_is_answered`, `test_a_topology_split_into_two_equal_calls_is_not_answered_by_one_half`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_a_cut_call_through_the_real_sdks_is_no_answer`); `tests/integration/test_ai_cut_replies.py` (`test_a_topology_that_is_cut_is_not_answered`, `test_an_identity_that_is_cut_is_not_suggested`, `test_a_template_that_is_cut_is_not_proposed`)
+  Enforced in: `services/ai-orchestrator/app/services/structured_reply.py` (`whole_reply`); `services/ai-orchestrator/app/services/ai_client.py` (`_structured_call`); `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`_response_from_anthropic`) \
+  Pinned by: `services/ai-orchestrator/tests/test_structured_reply.py` (`test_every_reason_of_each_sdk_has_its_row`, `test_a_reply_with_one_whole_call_by_why_it_stopped`, `test_nothing_of_a_cut_reply_is_read_whatever_it_holds`, `test_an_unknown_reason_over_arguments_that_end_in_the_middle_is_no_answer`, `test_an_unknown_reason_over_a_key_given_twice_is_read_as_any_such_call`, `test_arguments_that_are_no_json_in_a_reply_that_ended_are_read_as_empty`, `test_a_topology_in_text_is_read_unless_the_reply_is_refused`, `test_two_calls_are_one_only_when_their_inputs_are_the_same_value`, `test_a_reply_without_a_doubt_is_handed_on_as_it_came`, `test_every_structured_call_of_the_client_is_in_the_table`, `test_nothing_reaches_the_model_past_the_judgment`, `test_a_call_that_goes_around_is_found`); `services/ai-orchestrator/tests/test_structured_call.py` (`test_a_reply_cut_at_the_token_limit_is_no_answer_whatever_it_holds`, `test_two_equal_calls_are_one_only_where_a_repeat_says_no_more`, `test_two_calls_that_differ_are_no_answer`, `test_a_refused_reply_to_the_retry_carries_the_tokens_of_both`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_cut_call_is_one_request_one_sentence_and_nothing_stored`, `test_a_reply_withheld_or_with_two_answers_is_the_routes_502`, `test_a_model_that_repeats_its_call_is_answered`, `test_a_topology_split_into_two_equal_calls_is_not_answered_by_one_half`, `test_nothing_of_a_call_without_readable_arguments_is_stored`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_a_cut_call_through_the_real_sdks_is_no_answer`); `tests/integration/test_ai_cut_replies.py` (`test_a_topology_that_is_cut_is_not_answered`, `test_an_identity_that_is_cut_is_not_suggested`, `test_a_template_that_is_cut_is_not_proposed`)
 
 **Out of scope.** How the gateway routes `/api/ai` and how JWTs are issued
 (`identity-and-access.md`). Model choice and backend setup are operator guidance
@@ -2623,7 +2627,7 @@ a driver.
   demand from the stored files and returned base64-encoded; no archive is stored. \
   Enforced in: `services/ai-orchestrator/app/services/recipe_author.py` (`assemble_package_b64`); `services/ai-orchestrator/app/routes/recipes.py` (`_to_response`) \
   Pinned by: `services/ai-orchestrator/tests/test_recipe_author.py` (`test_assemble_package_round_trip`)
-- **AI-RECIPE-8.** Each attempt is validated by execution
+- **AI-RECIPE-8.** Each draft the model gives (AI-RECIPE-9) is validated by execution
   `POST /internal/validate-package` with the internal token and a 120 second timeout; a
   transport error, any non-200, or a report that cannot be used answers 503
   `Recipe validator is unreachable` and stores no draft. A report is usable when it is a
@@ -2635,10 +2639,18 @@ a driver.
   Pinned by: `services/ai-orchestrator/tests/test_recipe_author.py` (`test_validate_posts_with_internal_token`, `test_validate_unreachable_raises_503_pinned`, `test_validate_non_200_raises_503_pinned`); `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_validator_unreachable_maps_to_503`); `services/ai-orchestrator/tests/test_peer_body_reads.py` (`test_an_unusable_report_is_the_validators_503`, `test_a_refused_validation_logs_the_status_only`, `test_a_report_with_null_or_absent_sections_is_used`)
 - **AI-RECIPE-9.** A failing report is flattened (structural and policy errors, failed
   dry-run methods) into the next attempt's correction, up to `AI_RECIPE_MAX_ATTEMPTS`
-  attempts in all; the last draft is stored with `valid` true or false either way. An attempt
-  that is no answer (AI-PROV-23) is not one of them: it ends the run (AI-RECIPE-13). \
-  Enforced in: `services/ai-orchestrator/app/services/recipe_author.py` (`author_recipe`, `_report_feedback`) \
-  Pinned by: `services/ai-orchestrator/tests/test_recipe_author.py` (`test_author_valid_first_attempt_persists`, `test_author_repair_loop_feeds_report_back`, `test_author_exhausts_attempts_and_persists_red_draft`, `test_report_feedback_flattens_all_sections`)
+  attempts in all; the last draft the model gave is stored with `valid` true or false either way.
+  A reply that is no answer (AI-PROV-23) ends the run (AI-RECIPE-13). \
+  An answer without the text of a `driver.py` is no draft: its arguments were no JSON object
+  (AI-PROV-18), or `driver_py` is missing, is no text, or is blank. It counts as an attempt and is
+  neither validated nor stored. The next attempt is asked about the same draft as before, if there
+  is one, with the same correction (the admin's feedback or the last report) and a line that says
+  that the last call could not be read. So a draft that failed validation and is followed only by
+  such answers is the one stored, with its own report: it is the last thing the model gave, and
+  its errors are what the admin can act on. A run with no draft at all stores nothing
+  (AI-RECIPE-13). \
+  Enforced in: `services/ai-orchestrator/app/services/recipe_author.py` (`author_recipe`, `_draft_until_valid`, `_report_feedback`) \
+  Pinned by: `services/ai-orchestrator/tests/test_recipe_author.py` (`test_author_valid_first_attempt_persists`, `test_author_repair_loop_feeds_report_back`, `test_author_exhausts_attempts_and_persists_red_draft`, `test_report_feedback_flattens_all_sections`, `test_the_last_draft_the_model_gave_is_stored_and_never_an_answer_without_one`, `test_an_answer_without_the_text_of_a_driver_is_no_draft`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_refinement_with_one_unreadable_attempt_stores_the_last_readable_one`)
 - **AI-RECIPE-10.** Refine updates the stored draft in place, seeding the model with the
   stored files and the admin's feedback and adding to the attempt count; an unknown draft
   id answers 404 `Recipe draft not found`. \
@@ -2657,13 +2669,16 @@ a driver.
   unreachable provider 503; provider text never reaches the client. An answer that stopped at a
   limit (AI-PROV-23) answers 502 `The AI's answer was too long and was cut off, so no draft was
   stored.`, or `so the draft was not changed.` for a refinement, followed by `Ask for a shorter
-  recipe, or ask an administrator to raise AI_MAX_TOKENS.` Each of these ends the run, on any
-  attempt of it, and a run that ends so stores nothing: a stored draft stays as it was. A run's draft
-  requests share one deadline (AI-PROV-22, issue #2034): an attempt that would start
-  after it is not made and the run answers this 502, so a run ends at most one
-  validation (its 120 second client) after `AI_STRUCTURED_DEADLINE_S`. \
-  Enforced in: `services/ai-orchestrator/app/routes/recipes.py` (`_run_authoring`, `_failure_detail`, `RECIPE_DRAFT_AI_FAILED_DETAIL`, `RECIPE_DRAFT_CUT_DETAIL`, `RECIPE_REFINE_CUT_DETAIL`) \
-  Pinned by: `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_draft_502_on_ai_error_never_leaks_provider_text`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_cut_call_is_one_request_one_sentence_and_nothing_stored`, `test_a_cut_second_attempt_ends_the_run_and_the_stored_draft_stays`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_stack_twin_a_cut_refinement_leaves_the_draft`); `tests/integration/test_ai_cut_replies.py` (`test_a_refinement_that_is_cut_leaves_the_draft_as_it_was`); `frontend/src/test/components/RecipeDraftPanel.test.tsx` (`keeps the draft and the request on screen when a refinement is cut off (issue #2634)`)
+  recipe, or ask an administrator to raise the limit (AI_MAX_TOKENS, or the model's context
+  window).` Each of these ends the run, on any attempt of it. A run of which no attempt gave a
+  draft (AI-RECIPE-9) answers 502 `The AI gave no draft that could be read, so no draft was stored.
+  Try again, or ask for a shorter recipe.`, or `so the draft was not changed.` in its place for a
+  refinement. A run that ends in any of these ways stores nothing: a stored draft stays as it was.
+  A run's draft requests share one deadline (AI-PROV-22, issue #2034): an attempt that would start
+  after it is not made and the run answers this 502, so a run ends at most one validation (its 120
+  second client) after `AI_STRUCTURED_DEADLINE_S`. \
+  Enforced in: `services/ai-orchestrator/app/routes/recipes.py` (`_run_authoring`, `_failure_detail`, `RECIPE_DRAFT_AI_FAILED_DETAIL`, `RECIPE_DRAFT_CUT_DETAIL`, `RECIPE_REFINE_CUT_DETAIL`); `services/ai-orchestrator/app/services/recipe_author.py` (`author_recipe`, `RECIPE_DRAFT_UNREADABLE_DETAIL`, `RECIPE_REFINE_UNREADABLE_DETAIL`) \
+  Pinned by: `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_draft_502_on_ai_error_never_leaks_provider_text`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_cut_call_is_one_request_one_sentence_and_nothing_stored`, `test_a_cut_second_attempt_ends_the_run_and_the_stored_draft_stays`, `test_nothing_of_a_call_without_readable_arguments_is_stored`, `test_the_sentences_of_an_unreadable_draft_are_the_ones_the_routes_answer`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_stack_twin_a_cut_refinement_leaves_the_draft`); `tests/integration/test_ai_cut_replies.py` (`test_a_refinement_that_is_cut_leaves_the_draft_as_it_was`); `frontend/src/test/components/RecipeDraftPanel.test.tsx` (`keeps the draft and the request on screen when a refinement is cut off (issue #2634)`)
 - **AI-RECIPE-14.** Every attempt's tokens are recorded together after the draft is stored;
   a run that fails records the tokens its attempts reported (AI-QUOTA-5). \
   Enforced in: `services/ai-orchestrator/app/routes/recipes.py` (`_run_authoring`) \
@@ -2805,7 +2820,8 @@ preview (section 8.12), and the reservations sweep and Classify now route
 - **AI-PURPOSE-12.** A model failure answers 502 `AI classification failed` and an
   unreachable provider 503, with no provider text. An answer that stopped at a limit
   (AI-PROV-23) answers 502 `The AI's answer was too long and was cut off, so the purpose was not
-  classified. Ask an administrator to raise AI_MAX_TOKENS.` \
+  classified. Ask an administrator to raise the limit (AI_MAX_TOKENS, or the model's context
+  window).` \
   Enforced in: `services/ai-orchestrator/app/routes/purpose_classification.py` (`_run_classification`, `AI_CLASSIFICATION_FAILED_DETAIL`, `AI_CLASSIFICATION_CUT_DETAIL`) \
   Pinned by: `services/ai-orchestrator/tests/test_purpose_classification_routes.py` (`test_preview_502_on_ai_error_never_leaks_provider_text`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_cut_call_is_one_request_one_sentence_and_nothing_stored`)
 - **AI-PURPOSE-13.** A classification's tokens are recorded against the user, a failed one's
@@ -2840,8 +2856,8 @@ route `POST /templates/suggest-identity`.
   Pinned by: `services/ai-orchestrator/tests/test_template_identity_route.py` (`test_suggest_identity_returns_structured_suggestion`); `services/ai-orchestrator/tests/test_ai_client.py` (`test_suggest_template_identity_forces_tool_choice`, `test_suggest_template_identity_returns_parsed_tool_input`)
 - **AI-IDENT-3.** A model failure answers 502 `AI suggestion failed`. An answer that stopped at a
   limit (AI-PROV-23) answers 502 `The AI's answer was too long and was cut off, so nothing was
-  suggested. Enter the vendor and model yourself, or ask an administrator to raise
-  AI_MAX_TOKENS.` \
+  suggested. Enter the vendor and model yourself, or ask an administrator to raise the limit
+  (AI_MAX_TOKENS, or the model's context window).` \
   Enforced in: `services/ai-orchestrator/app/routes/template_identity.py` (`suggest_identity`, `AI_SUGGESTION_FAILED_DETAIL`, `AI_SUGGESTION_CUT_DETAIL`) \
   Pinned by: `services/ai-orchestrator/tests/test_template_identity_route.py` (`test_suggest_identity_502_when_ai_fails`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_cut_call_is_one_request_one_sentence_and_nothing_stored`)
 - **AI-IDENT-4.** A suggestion that does not fit the answer's schema answers 502
@@ -4155,6 +4171,7 @@ stream opens are `error` frames, listed at the end.
 | 502 | `Assistant call failed`, followed by the turn's writes when a turn that made any could not be saved | buffered assistant model failure with no side effect, or a turn that could not be saved | AI-TURN-5, AI-TURN-11, AI-TURN-13 |
 | 502 | `AI suggestion failed` or `AI returned a malformed suggestion` | identity model failure or bad answer | AI-IDENT-3, AI-IDENT-4 |
 | 502 | `AI recipe drafting failed` | recipe model failure | AI-RECIPE-13 |
+| 502 | `The AI gave no draft that could be read, so ...` | no attempt of a recipe draft or refinement gave a `driver.py` | AI-RECIPE-9, AI-RECIPE-13 |
 | 502 | `AI classification failed` or `Purpose classifier returned no usable distribution` | purpose model failure | AI-PURPOSE-10, AI-PURPOSE-12 |
 | 503 | `AI orchestrator is not configured` | provider unconfigured or not constructible | AI-PROV-2, AI-PROV-3 |
 | 503 | `AI provider is unreachable` | provider transport failure | AI-PROV-10, AI-GEN-9, AI-TURN-5, AI-RECIPE-13, AI-PURPOSE-12 |

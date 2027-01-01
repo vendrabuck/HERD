@@ -53,9 +53,11 @@ classification signal reads and the transcript-retention lookup; see
    name. See the generated-recipes section of
    [DRIVERS.md](DRIVERS.md).
 4. On a red report the errors are flattened and fed back to the model, up to
-   `AI_RECIPE_MAX_ATTEMPTS` (default 3) total attempts. The final draft
-   persists either way; a red report is presentable and the admin sees
-   exactly what failed.
+   `AI_RECIPE_MAX_ATTEMPTS` (default 3) total attempts. The last draft
+   the model gave persists either way; a red report is presentable and the
+   admin sees exactly what failed. An answer that cannot be read, or that holds
+   no `driver.py`, uses up an attempt and is never stored: the draft before it
+   stands, and a run with no draft at all answers a 502 and stores nothing.
    Each model request of a draft or a refine ends within
    `AI_STRUCTURED_CALL_TIMEOUT_S` (300 seconds), and all of one request's model
    requests within `AI_STRUCTURED_DEADLINE_S` (600 seconds); a draft that runs out
@@ -111,7 +113,8 @@ is called.
 | 503 `AI orchestrator is not configured` | No usable AI provider (same as every AI feature). |
 | 503 `AI provider is unreachable` | Provider transport failure. |
 | 502 `AI recipe drafting failed` | The model's answer held no draft, the provider refused the request, or the time limit passed. |
-| 502 `The AI's answer was too long and was cut off, so ...` | The model's answer reached `AI_MAX_TOKENS`, or the model's context window. Nothing was stored. Ask for a shorter recipe, or raise `AI_MAX_TOKENS` on ai-orchestrator and recreate it. |
+| 502 `The AI's answer was too long and was cut off, so ...` | The model's answer reached `AI_MAX_TOKENS`, or the model's context window. Nothing was stored. Ask for a shorter recipe, or raise the limit that was met: `AI_MAX_TOKENS` on ai-orchestrator, which is then recreated, or the context window on the model's server. The log line `ai_structured_call_stopped_at_max_tokens` carries the answer's `output_tokens`: fewer than `AI_MAX_TOKENS` points to the context window. |
+| 502 `The AI gave no draft that could be read, so ...` | No attempt of the run held a `driver.py`: the arguments of the model's calls were no JSON object, or the object had no `driver_py` text. Nothing was stored. Try again; if it stays so, the model or its server writes broken calls. The log has the line `recipe draft attempt <n> held no readable driver.py` for each attempt. |
 | 503 `Recipe validator is unreachable` | Execution's validate-package endpoint could not be reached, or its report could not be read; a draft is never presented as reviewed when it was not validated. |
 | 429 | Your daily AI token quota is used up. |
 | 404 `Recipe draft not found` | The draft id of a read or a refine names no stored draft. |

@@ -505,13 +505,16 @@ CUT_DETAILS = {
     "Ask for a smaller topology.",
     "suggest-identity": "The AI's answer was too long and was cut off, so nothing was "
     "suggested. Enter the vendor and model yourself, or ask an administrator to raise "
-    "AI_MAX_TOKENS.",
+    "the limit (AI_MAX_TOKENS, or the model's context window).",
     "recipe-draft": "The AI's answer was too long and was cut off, so no draft was stored. "
-    "Ask for a shorter recipe, or ask an administrator to raise AI_MAX_TOKENS.",
+    "Ask for a shorter recipe, or ask an administrator to raise the limit "
+    "(AI_MAX_TOKENS, or the model's context window).",
     "recipe-refine": "The AI's answer was too long and was cut off, so the draft was not "
-    "changed. Ask for a shorter recipe, or ask an administrator to raise AI_MAX_TOKENS.",
+    "changed. Ask for a shorter recipe, or ask an administrator to raise the limit "
+    "(AI_MAX_TOKENS, or the model's context window).",
     "classify-preview": "The AI's answer was too long and was cut off, so the purpose was not "
-    "classified. Ask an administrator to raise AI_MAX_TOKENS.",
+    "classified. Ask an administrator to raise the limit (AI_MAX_TOKENS, or the model's "
+    "context window).",
 }
 CUT_DETAILS["classify-internal"] = CUT_DETAILS["classify-preview"]
 # Each SDK's words for a reply that met a limit, and for one it says not to use.

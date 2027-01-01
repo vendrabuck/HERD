@@ -46,7 +46,10 @@ logger = logging.getLogger(__name__)
 RECIPE_DRAFT_AI_FAILED_DETAIL = "AI recipe drafting failed"
 
 # A cut answer ends the run (AI-RECIPE-13): another attempt would have the same limit.
-_RECIPE_CUT_ADVICE = "Ask for a shorter recipe, or ask an administrator to raise AI_MAX_TOKENS."
+_RECIPE_CUT_ADVICE = (
+    "Ask for a shorter recipe, or ask an administrator to raise the limit (AI_MAX_TOKENS, or the "
+    "model's context window)."
+)
 RECIPE_DRAFT_CUT_DETAIL = (
     "The AI's answer was too long and was cut off, so no draft was stored. " + _RECIPE_CUT_ADVICE
 )

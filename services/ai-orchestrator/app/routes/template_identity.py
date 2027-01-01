@@ -35,7 +35,8 @@ logger = logging.getLogger(__name__)
 AI_SUGGESTION_FAILED_DETAIL = "AI suggestion failed"
 AI_SUGGESTION_CUT_DETAIL = (
     "The AI's answer was too long and was cut off, so nothing was suggested. Enter the vendor "
-    "and model yourself, or ask an administrator to raise AI_MAX_TOKENS."
+    "and model yourself, or ask an administrator to raise the limit (AI_MAX_TOKENS, or the model's "
+    "context window)."
 )
 
 # Pinned 502 detail for a suggestion that does not fit the response schema

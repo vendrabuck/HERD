@@ -76,7 +76,7 @@ PURPOSE_CLASSIFICATION_DISABLED_DETAIL = {
 AI_CLASSIFICATION_FAILED_DETAIL = "AI classification failed"
 AI_CLASSIFICATION_CUT_DETAIL = (
     "The AI's answer was too long and was cut off, so the purpose was not classified. Ask an "
-    "administrator to raise AI_MAX_TOKENS."
+    "administrator to raise the limit (AI_MAX_TOKENS, or the model's context window)."
 )
 
 _get_current_user, _require_admin = make_auth_dependencies(
