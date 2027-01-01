@@ -4183,7 +4183,7 @@ full list.
 | `EXECUTION_TIMEOUT_SECONDS` | `30` | Timeout of each driver action, and the base of the claim budget |
 | `WIRING_RETRY_ENABLED` | `true` | Run the background retry loop in this replica |
 | `WIRING_RETRY_INTERVAL_SECONDS` | `60` | Seconds between retry ticks |
-| `WIRING_RETRY_BATCH_SIZE` | `20` | Rows per ledger per tick |
+| `WIRING_RETRY_BATCH_SIZE` | `20` | Per tick: rows per ledger selected to retry; for ended reservations, rows per ledger settled as owing nothing, and VLAN allocations asked to release (WIRE-RETRY-13, WIRE-RETRY-33) |
 | `WIRING_RETRY_MAX_ATTEMPTS` | `10` | Attempts after which the tick stops retrying a row (manual retry ignores it) |
 | `EXECUTION_POLLER_ONLY` | `false` | When true, the internal routes are not mounted; the consumer and the retry loop still run |
 | `INTERNAL_API_TOKEN` | empty | Token for the internal routes and every outgoing internal call; empty makes the internal routes answer 500 |
