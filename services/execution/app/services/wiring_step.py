@@ -129,7 +129,7 @@ class StartedStep:
 
 def is_being_driven(row) -> bool:
     """True for a `FAILED` row under a live claim: a pass is driving it, or is about to, so its
-    change is not recorded yet and has not failed (WIRE-STATUS-4)."""
+    change is not recorded yet and has not failed (WIRE-STATUS-1)."""
     return row.status == "FAILED" and claim_is_live(row.claimed_until)
 
 
@@ -311,10 +311,10 @@ async def start_l1_step(
     """Start the connect (`intended` ACTIVE) or the disconnect (RELEASED) of a port pair, on
     the key's live row or, for a connect with none, on a new one. `row_id` is a retry's row,
     which is claimed first (`WiringRowClaims.claim`: another pass may hold it, and it must
-    still intend this direction). None when nothing may be
-    driven: `_may_take` says no, or the reservation has ended, and then nothing is connected,
-    joined, or pinned for it any more (a teardown that freezes it afterwards reads the row
-    this start commits). A database error is raised, and nothing may be driven then either."""
+    still intend this direction). None when nothing may be driven: `_may_take` says no, or the
+    reservation has ended, and then nothing is connected, joined, or pinned for it any more (a
+    teardown that freezes it afterwards reads the row this start commits). A database error is
+    raised, and nothing may be driven then either."""
     model = L1ConnectionAssignment
     res, switch = as_uuid(reservation_id), as_uuid(switch_device_id)
     port_a, port_b = canonical_port_pair(*ports)
