@@ -144,9 +144,12 @@ one per area; all ten areas are written.
   instances and bulk onboarding of existing inventory. A dry run, for devices,
   templates, and topologies alike, is a full rehearsal through the same checks as the
   committing import, rolled back at the end, so its report matches the commit row for
-  row (issues #1017, #1064). The device export leaves out dynamic-instance devices,
-  which belong to one booking (issue #1068). A device or template import through the API can be
-  told to create only (`create_only=true`): a row whose name a stored device or template
+  row (issues #1017, #1064). Dry runs take turns: those of devices, of templates, and of
+  both together run one at a time, and so do those of topologies among themselves, so two
+  people who preview the same names each get the report they would get alone. One that has
+  waited 60 seconds for its turn is refused with HTTP 409 (issue #2600). The device export
+  leaves out dynamic-instance devices, which belong to one booking (issue #1068). A device
+  or template import through the API can be told to create only (`create_only=true`): a row whose name a stored device or template
   has is then rejected, and what is stored keeps every value (issues #2591, #2609).
   Templates and the devices that use them can be rehearsed together through the API before
   either is stored (issue #2610).
@@ -497,7 +500,9 @@ one per area; all ten areas are written.
 - **AI generation evaluation harness** (Shipped, issue #826): an opt-in, scored
   measurement (`make ai-eval`, skipped unless `HERD_AI_EVAL=1`) of how often a generated
   proposal resolves to a wireable set of devices on a seeded stack with a configured
-  provider. It is in no gate and no CI job.
+  provider. The same target also counts how many of the secrets that a description names a
+  model proposes as plain text in a device template (issue #2622). It is in no gate and no
+  CI job.
 - **Reservation assistant** (Shipped): a multi-turn tool-use loop lets the
   reservation owner ask read-only questions about a running reservation
   (device state, config history, paths, recent executions), with every device
@@ -551,6 +556,13 @@ one per area; all ten areas are written.
   `POST /api/ai/admin/plans/table`. Off by default behind `AI_ADMIN_ASSISTANT_ENABLED`. The manual's
   part is [Give a table](https://vendrabuck.github.io/HERD/manual/admin-create-with-ai.html#table); see also
   section 8.17 of [the AI features specification](docs/specs/ai-features.md).
+- **Template proposals, through the API** (Shipped): `POST /api/ai/admin/plans/template/proposal`
+  proposes the structure of a new device template from an admin's description: its name,
+  vendor, model, and part number, and its sections and fields. The AI picks no driver,
+  default value, or group, and it cannot say that a field is not a secret. Nothing is stored
+  and the inventory is asked nothing. No page asks for a proposal yet, and no plan can be
+  made from one yet (issue #2622). Off by default behind `AI_ADMIN_ASSISTANT_ENABLED`. See
+  section 8.18 of [the AI features specification](docs/specs/ai-features.md).
 - **Pluggable LLM provider** (Shipped): decouple the AI features from a single
   proprietary provider. Set `AI_PROVIDER=openai_compat` and `AI_BASE_URL` to
   point HERD at any OpenAI-compatible chat-completions endpoint (vLLM, Ollama,
