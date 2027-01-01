@@ -494,6 +494,24 @@ async def test_readers_of_a_stopped_plan_at_the_same_moment_say_the_same(world):
         assert (listed["id"], listed["outcomes"]) == (plan["id"], {"not_known": 2})
 
 
+async def test_a_reader_of_a_plan_that_is_being_written_waits_for_nobody(world):
+    """It asks whether the time is over before it asks for the row."""
+    plan, states = await world.plan(), []
+
+    async def look(_sent, honest):
+        async with world.factory() as db:
+            await db.execute(select(DevicePlan.id).with_for_update())
+            async with asyncio.timeout(5):
+                states.append((await world.get(plan)).json()["state"])
+                listed = await world.client.get("/admin/plans", headers=headers())
+                states.append(listed.json()["items"][0]["state"])
+        return honest
+
+    world.inventory.on_import = look
+    assert (await world.confirm(plan)).json()["outcomes"] == {"created": 2}
+    assert states == ["confirmed", "confirmed"]
+
+
 async def test_results_and_a_close_at_the_same_moment_keep_what_is_known(world):
     """The answer of the last step arrives just as its time is over."""
     world.inventory.on_list = world.inventory.on_search = lambda *_: httpx.Response(500)
@@ -784,6 +802,7 @@ async def test_plans_confirmed_before_steps_were_recorded_read_as_they_did(world
         else:
             assert (read["state"], read["outcomes"]) == ("done", {"created": 1, "not_known": 1})
             assert read["finished_at"] and (await world.confirm(plan)).json() == read
+            assert (await _plan_row(world, plan)).steps is None
         assert len(world.inventory.writes) == writes
     for mark in ("text-open", "table-open"):
         assert (await world.confirm(made[mark])).json()["outcomes"] == {"created": 2}

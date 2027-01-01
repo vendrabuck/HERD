@@ -32,7 +32,7 @@ from app.services.device_plan_results import (
     merged_end,
 )
 from app.services.device_plan_steps import DEVICES, Step, read_steps
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from tests._plan_world import (
     ADMIN,
@@ -254,6 +254,20 @@ async def test_a_cancelled_confirm_is_closed_like_one_that_stopped(world):
     assert outcomes((await world.get(plan)).json()) == [LOST, LOST]
 
 
+async def test_a_first_read_that_learns_nothing_still_says_when_the_plan_was_done(world):
+    """Its time was over before the list of the template's devices was read."""
+    plan = await world.plan()
+    world.inventory.on_import = lambda *_: httpx.ReadTimeout("slow")
+    with pytest.MonkeyPatch.context() as patch, pytest.raises(Stopped):
+        _stop_before_the_end_is_stored(patch, world)
+        await world.confirm(plan)
+    await let_time_pass(AsyncSessionLocal, plan)
+    world.inventory.on_list = lambda *_: TimeoutError()
+    read = (await world.get(plan)).json()
+    assert outcomes(read) == [LOST, LOST] and read["finished_at"]
+    assert (await world.get(plan)).json() == read
+
+
 async def test_an_answer_that_comes_after_the_plan_was_closed_is_added(world):
     plan = await world.plan()
 
@@ -332,7 +346,7 @@ async def _mark(plan, step: str, seconds: float = 30.0, person=ADMIN) -> float |
 
 async def _store(plan, results=None, **kwargs) -> DevicePlan:
     async with AsyncSessionLocal() as db:
-        return await store.store_results(db, uuid.UUID(plan["id"]), results, **kwargs)
+        return await store.store_results(db, uuid.UUID(plan["id"]), results or {}, **kwargs)
 
 
 async def test_the_record_carries_a_template_the_devices_a_group_and_its_members(world):
@@ -402,6 +416,18 @@ async def test_a_plan_closed_between_two_steps_says_what_was_never_sent(world, d
         assert await _mark(plan, step) is None
     assert list(read_steps((await _stored(plan)).steps)) == list(steps)
     assert (await world.get(plan)).json() == read
+
+
+async def test_a_plan_with_no_row_is_done_when_its_last_step_is_stored(world):
+    plan = await world.plan()
+    async with AsyncSessionLocal() as db:
+        await db.execute(update(DevicePlan).values(rows=[], device_count=0))
+        await db.commit()
+    assert await _mark(plan, TEMPLATE) is not None
+    await _store(plan, ends={TEMPLATE: REFUSED})
+    read, listed = (await world.get(plan)).json(), await _listed(world, plan)
+    assert (read["state"], read["outcomes"]) == (listed["state"], listed["outcomes"])
+    assert (read["state"], read["outcomes"]) == ("done", {})
 
 
 async def test_a_later_step_gives_the_plan_time_again(world):

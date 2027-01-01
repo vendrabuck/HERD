@@ -158,8 +158,6 @@ async def mark_confirmed(
         state=CONFIRMED,
         confirmed_by=person_id,
         confirmed_by_name=person_name,
-        # The same time as the step's: one transaction has one `now()`.
-        confirmed_at=func.now(),
         explanation="",
     )
 
@@ -179,9 +177,10 @@ async def mark_step(
 
 
 async def _mark(
-    db: AsyncSession, plan_id: uuid.UUID, step: str, seconds: float, allowed, **values
+    db: AsyncSession, plan_id: uuid.UUID, step: str, seconds: float, allowed, **confirms
 ) -> float | None:
-    """One UPDATE that asks for `allowed` under the plan's row lock, committed.
+    """One UPDATE that asks for `allowed` under the plan's row lock, committed. The first one
+    also writes `confirms`, and its own time as `confirmed_at`.
 
     The times of the record are the database's own, the clock inventory's `created_at` comes
     from. The step's time is counted here from before that clock is read, in a transaction
@@ -195,13 +194,15 @@ async def _mark(
     marked = None
     if now is not None and step not in steps:
         now = in_utc(now)
+        if confirms:
+            confirms["confirmed_at"] = now
         # Only the plan's one confirm marks steps, and a reader writes a plan only when it
         # is closed, so nobody changed the record since it was read above.
         steps[step] = Step(now, now + timedelta(seconds=seconds))
         swap = (
             update(DevicePlan)
             .where(DevicePlan.id == plan_id, allowed)
-            .values(steps=stored_steps(steps), **values)
+            .values(steps=stored_steps(steps), **confirms)
             .returning(DevicePlan.id)
             .execution_options(synchronize_session=False)
         )
@@ -276,7 +277,7 @@ def _add_results(plan: DevicePlan, results: Results) -> None:
 async def store_results(
     db: AsyncSession,
     plan_id: uuid.UUID,
-    results: Results | None,
+    results: Results,
     problem: str | None = None,
     looked_up_to: int | None = None,
     *,
@@ -286,11 +287,9 @@ async def store_results(
     """Add what was learned of the rows and of whole steps to what is stored (`merged`,
     `merged_end`), under the plan's row lock, so a reader that settles a plan and the confirm
     that wrote it can end in either order. The plan is done with it, unless `steps_follow`:
-    its confirm goes on to another step. None for `results` when nothing is known of the
-    rows."""
+    its confirm goes on to another step. By the last one every row has a result."""
     plan = await _locked(db, plan_id)
-    if results is not None:
-        _add_results(plan, results)
+    _add_results(plan, results)
     if ends:
         plan.steps = stored_steps(ended(read_steps(plan.steps), ends))
     if looked_up_to is not None:

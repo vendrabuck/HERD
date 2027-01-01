@@ -79,5 +79,4 @@ def ended(steps: Steps, ends: Mapping[str, StepEnd]) -> Steps:
 
 def closed(steps: Steps) -> Steps:
     """The record of a confirm that stopped: a step with no answer is not known."""
-    unanswered = [name for name, step in steps.items() if step.end is None]
-    return ended(steps, dict.fromkeys(unanswered, StepEnd(Outcome.NOT_KNOWN)))
+    return ended(steps, dict.fromkeys(steps, StepEnd(Outcome.NOT_KNOWN)))
