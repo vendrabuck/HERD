@@ -1,6 +1,7 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import { HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
+import { PlanRows } from "@/components/admin/device-plans/PlanRows";
 import { ROW_LOOKS, rowLooks } from "@/lib/devicePlanLooks";
 import { isDevicePlan, planColumns } from "@/lib/devicePlans";
 import { HELD_BACK_LABELS } from "@/lib/devicePlanTables";
@@ -293,6 +294,22 @@ describe("what asks for a look is counted and can be filtered (AI-TABLE-18)", ()
     expect(await screen.findByText("The same for every device, but for those with too many cells")).toBeVisible();
     expect(FIELDS.length).toBe(3);
   });
+});
+
+/** Several times what it takes on one core (1.3 s on the project's own host). */
+const DRAWN_WITHIN_MS = 10_000;
+
+it("a plan of 500 rows with ten fields that differ is drawn whole within its limit (AI-TABLE-18)", { timeout: 60_000 }, () => {
+  const fields = Array.from({ length: 10 }, (_, at) => ({ ...FIELDS[0], key: `f${at}`, label: `Field ${at}` }));
+  const rows = Array.from({ length: 500 }, (_, at) =>
+    row(at + 1, { name: `leaf-${at}`, values: Object.fromEntries(fields.map(({ key }) => [key, `${key}-${at}`])), source: rowSource(at + 2) }),
+  );
+  const start = performance.now();
+  render(<PlanRows plan={tablePlan({ fields, rows })} changes={null} />);
+  const took = performance.now() - start;
+  expect(document.querySelectorAll("tbody tr")).toHaveLength(500);
+  expect(document.querySelectorAll("tbody dd")).toHaveLength(5000);
+  expect(took).toBeLessThan(DRAWN_WITHIN_MS);
 });
 
 describe("the rest of a plan from a table (AI-TABLE-12)", () => {
