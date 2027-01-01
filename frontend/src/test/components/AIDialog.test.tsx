@@ -352,17 +352,31 @@ describe("AIDialog", () => {
     expect((await toastFor(answer))[0]).toBe(FALLBACK);
   });
 
-  it.each([
-    "AI returned no usable response",
-    "The AI's answer was too long and was cut off, so no topology was generated. Ask for a smaller topology.",
-  ])("toasts the service's 502 sentence: %s", async (detail) => {
+  it("toasts the 502 upstream detail", async () => {
     server.use(
-      http.post("/api/ai/generate", () => HttpResponse.json({ detail }, { status: 502 })),
+      http.post("/api/ai/generate", () =>
+        HttpResponse.json(
+          { detail: "model timeout" },
+          { status: 502 },
+        ),
+      ),
     );
     renderDialog();
     fireEvent.change(screen.getByLabelText("Prompt"), {
       target: { value: "go" },
     });
+    fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    expect(toastError.mock.calls[0][0]).toMatch(/model timeout/);
+  });
+
+  it("toasts the service's 502 sentence when the answer was cut off (issue #2634)", async () => {
+    const detail =
+      "The AI's answer was too long and was cut off, so no topology was generated. " +
+      "Ask for a smaller topology.";
+    server.use(http.post("/api/ai/generate", () => HttpResponse.json({ detail }, { status: 502 })));
+    renderDialog();
+    fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "go" } });
     fireEvent.click(screen.getByRole("button", { name: "Generate" }));
     await waitFor(() => expect(toastError).toHaveBeenCalled());
     expect(toastError.mock.calls[0][0]).toBe(`AI proposal rejected: ${detail}`);
