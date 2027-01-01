@@ -54,7 +54,7 @@ AI-PURPOSE-1, AI-PLAN-1).
 | Write of unknown outcome | A write tool's POST that was sent, or may have been sent, and whose outcome is not known; never also a side effect | ai-orchestrator (in memory per turn) | `ToolCallRecord.outcome_unknown`, on the record of the call, not persisted |
 | Daily usage | Input and output tokens one user spent on one UTC day, plus cache counters | ai-orchestrator | `ai_usage` (`AIUsage` in `services/ai-orchestrator/app/models/ai_usage.py`) |
 | Recipe draft | An AI-drafted hypervisor driver package awaiting admin review, with its validation report | ai-orchestrator | `recipe_drafts` (`RecipeDraft` in `services/ai-orchestrator/app/models/recipe_draft.py`) |
-| Device plan | The rows of devices drafted from an administrator's text or copied from their table, as inventory's rehearsal judged them, and, once confirmed, by whom, when, and what became of each row (AI-PLAN-9, AI-PLAN-13). The template and the person are bare ids with their names beside them | ai-orchestrator | `device_plans` (`DevicePlan` in `services/ai-orchestrator/app/models/device_plan.py`) |
+| Device plan | The rows of devices drafted from an administrator's text or copied from their table, as inventory's rehearsal judged them, and, once confirmed, by whom, when, which requests the confirm sent, and what became of each row (AI-PLAN-9, AI-PLAN-13, AI-NEW-7). The template and the person are bare ids with their names beside them | ai-orchestrator | `device_plans` (`DevicePlan` in `services/ai-orchestrator/app/models/device_plan.py`) |
 | Documentation source | A named read-only corpus (`herd-manual` or an operator directory) or the allowlisted web | ai-orchestrator | files on disk; an in-memory index |
 | Purpose classification | A probability distribution over the caller's purpose categories plus a rationale | reservations stores it (`reservations.md`) | `reservations.purpose_suggestion` |
 
@@ -66,7 +66,7 @@ A device plan has a `state` (issue #2592):
 |---|---|---|---|
 | (new) | `open` | a draft, a refinement, or a plan of the rest, once it is rehearsed | AI-PLAN-8 |
 | `open` | `confirmed` | its person's confirm, by a compare-and-swap committed before the import is sent | AI-PLAN-11 |
-| `confirmed` | `done` | the confirm, once the import ended; or the first reader after the import's own timeout | AI-PLAN-14 |
+| `confirmed` | `done` | the confirm, once its last request ended; or the first reader after the time of every step it marked, who closes it | AI-PLAN-14, AI-NEW-8 |
 | `open` | deleted | the sweeper, 24 hours after the plan was made | AI-PLAN-16 |
 
 Nothing else in this area carries a status column or guards a status write. A conversation is
@@ -1920,7 +1920,7 @@ in `services/ai-orchestrator/app/services/tools.py`; persistence in
   the three bounds of its shutdown together (AI-UPLOAD-29 is the third). A process that is
   killed records nothing, and the holds of its turns end by themselves (AI-CONV-14). \
   Enforced in: `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_run_turn`, `_end_of`, `_TurnStream`, `drain_turns`, `TURNS_DRAIN_SECONDS`); `services/ai-orchestrator/app/services/uncancellable.py` (`uncancellable`); `services/ai-orchestrator/app/main.py` (`lifespan`); `services/ai-orchestrator/Dockerfile` (`CMD`); `docker-compose.yml` (`stop_grace_period`) \
-  Pinned by: `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_turn_the_server_stops_is_ended_like_any_other`, `test_one_cancellation_of_the_request_reaches_its_turn_and_is_not_lost`, `test_the_shutdown_waits_for_the_turns_the_server_cancelled`, `test_the_lifespan_waits_for_the_turns_before_it_returns`); `services/ai-orchestrator/tests/test_uncancellable.py` (`test_the_work_ends_through_every_cancellation_which_is_raised_after_it`); `tests/unit/test_ai_orchestrator_stop_grace.py` (`test_the_stop_grace_covers_every_bound_of_the_shutdown`)
+  Pinned by: `services/ai-orchestrator/tests/test_assistant_turn_ends_once.py` (`test_a_turn_the_server_stops_is_ended_like_any_other`, `test_a_later_turn_the_server_stops_lets_its_conversation_go`, `test_one_cancellation_of_the_request_reaches_its_turn_and_is_not_lost`, `test_the_shutdown_waits_for_the_turns_the_server_cancelled`, `test_the_lifespan_waits_for_the_turns_before_it_returns`); `services/ai-orchestrator/tests/test_uncancellable.py` (`test_the_work_ends_through_every_cancellation_which_is_raised_after_it`); `tests/unit/test_ai_orchestrator_stop_grace.py` (`test_the_stop_grace_covers_every_bound_of_the_shutdown`)
 - **AI-TURN-13.** An answer that reports a turn as failed names each write of the turn that
   landed or may have (issue #2559). A loop that fails after such a write keeps the turn
   (AI-TURN-6), so the case is the turn that could not be saved (AI-TURN-11): no stored turn
@@ -3433,14 +3433,14 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   Pinned by: `services/ai-orchestrator/tests/test_device_plan.py` (`test_the_fingerprint_changes_with_every_part_of_the_content_and_every_part_of_a_row`, `test_a_plan_from_a_text_keeps_the_fingerprint_it_was_stored_with`); `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_refinement_is_a_new_plan_and_the_old_one_stays_as_it_was`, `test_a_plan_that_was_refined_writes_only_itself`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_a_plan_reads_back_exactly_as_it_was_shown`, `test_a_plan_altered_in_the_database_is_not_written`, `test_the_migration_keeps_every_stored_plan_and_counts_it`)
 - **AI-PLAN-10.** A route ends its database transaction before it waits for the model or for
   inventory, so no pooled connection is held meanwhile. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`draft`, `refine`, `again`, `rehearse_and_store`, `confirm`, `settle`); `services/common/herd_common/read_transaction.py` (`end_read_transaction`) \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`draft`, `refine`, `again`, `rehearse_and_store`, `confirm`, `_write_devices`, `settle`); `services/common/herd_common/read_transaction.py` (`end_read_transaction`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_no_connection_is_held_while_the_model_or_inventory_is_waited_for`, `test_many_drafts_at_once_leave_the_pool_to_others`)
 - **AI-PLAN-11.** A confirm goes in this order: the fingerprint; the template again, refused
   with 409 `template_changed` when its name or `updated_at` is another and `template_gone`
   when it was deleted; the passwords; the mark, a compare-and-swap from `open` to
-  `confirmed` with the person and the time, committed; one import with `create_only=true`,
-  built from the stored rows the rehearsal accepted and never sent twice; the results. Every
-  refusal before the mark leaves the plan open and writes nothing. A confirm of a plan that
+  `confirmed` with the person, the time, and the step that is about to be sent (AI-NEW-7),
+  committed; one import with `create_only=true`, built from the stored rows the rehearsal
+  accepted and never sent twice; the results with the step's end. Every refusal before the mark leaves the plan open and writes nothing. A confirm of a plan that
   is confirmed already, also at the same moment, writes nothing and answers what became of
   the first. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`); `services/ai-orchestrator/app/services/device_plan_store.py` (`mark_confirmed`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`send_import`) \
@@ -3472,11 +3472,13 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   when inventory's connection was lost while it committed, since a device and its default group
   are one transaction there), and a row whose answer was lost stays `not_known`. A plan that
   is `confirmed` for longer than the import's own 120 seconds reads as `done` with its rows
-  `not_known`; until then it reads as `confirmed`. A row that is known is never overwritten,
+  `not_known`, since the first read after that, the list's too, closes it (AI-NEW-8); until
+  then it reads as `confirmed`. A row that is known is never overwritten,
   so a reader and the confirm can end in either order. The list of plans settles nothing and
-  reads the counts stored with each plan, never its rows or results. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_results.py` (`settled`, `merged`, `is_database_failure`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`settle`, `_look_up`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`devices_since`, `find_device`); `services/ai-orchestrator/app/services/device_plan_store.py` (`results_now`, `outcomes_now`, `store_results`, `page`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_device_of_another_person_or_an_earlier_time_is_never_called_this_plans`, `test_a_row_rejected_for_the_database_is_read_again_before_it_is_called_refused`, `test_a_name_that_cannot_be_read_leaves_the_row_not_known_until_it_can`, `test_the_name_is_looked_for_page_by_page_until_the_list_ends`, `test_a_confirm_that_stopped_reads_as_not_known_after_the_imports_own_timeout`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_lost_answer_of_500_rows_is_settled_by_the_list_of_the_template`, `test_rows_one_opening_did_not_reach_are_reached_by_a_later_one`, `test_a_plan_that_stopped_between_the_mark_and_the_results_is_settled`, `test_a_list_that_cannot_be_read_leaves_each_name_to_be_read_by_itself`, `test_the_list_counts_as_the_plan_does_in_every_state`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_the_list_never_reads_the_rows_or_the_results`, `test_a_reader_and_the_confirm_settle_one_plan_in_either_order`, `test_two_writers_of_one_plans_results_take_turns`, `test_inventorys_reason_for_an_unknown_row_outlives_a_reader_that_knows_less`); `tests/unit/test_import_database_reasons_parity.py` (`test_both_services_hold_the_same_three_texts`)
+  reads the counts stored with each plan, never the rows or results of a plan that is
+  `open` or `done`. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_results.py` (`settled`, `merged`, `is_database_failure`, `results_of_stopped`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`settle`, `_look_up`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`devices_since`, `find_device`); `services/ai-orchestrator/app/services/device_plan_store.py` (`results_now`, `outcomes_now`, `store_results`, `close_if_stopped`, `page`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_device_of_another_person_or_an_earlier_time_is_never_called_this_plans`, `test_a_row_rejected_for_the_database_is_read_again_before_it_is_called_refused`, `test_a_name_that_cannot_be_read_leaves_the_row_not_known_until_it_can`, `test_the_name_is_looked_for_page_by_page_until_the_list_ends`, `test_a_confirm_that_stopped_reads_as_not_known_after_the_imports_own_timeout`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_a_lost_answer_of_500_rows_is_settled_by_the_list_of_the_template`, `test_rows_one_opening_did_not_reach_are_reached_by_a_later_one`, `test_a_plan_that_stopped_between_the_mark_and_the_results_is_settled`, `test_a_list_that_cannot_be_read_leaves_each_name_to_be_read_by_itself`, `test_the_list_counts_as_the_plan_does_in_every_state`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_the_list_never_reads_the_rows_or_the_results`, `test_a_reader_and_the_confirm_settle_one_plan_in_either_order`, `test_results_and_a_close_at_the_same_moment_keep_what_is_known`, `test_two_writers_of_one_plans_results_take_turns`, `test_inventorys_reason_for_an_unknown_row_outlives_a_reader_that_knows_less`); `tests/unit/test_import_database_reasons_parity.py` (`test_both_services_hold_the_same_three_texts`)
 - **AI-PLAN-15.** `POST /admin/plans/{id}/again` makes a new plan of the rows that ended
   `refused` or `not_tried`, without the model and without tokens, on the template as it is
   now, and rehearses it. It is 409 while the plan is not done, when no such row is left, and
@@ -3651,7 +3653,7 @@ that wait for it and no others.
   read, a `yield`. `services/ai-orchestrator/tests/conftest.py` fails every test of the
   suite in which a request to another service, or AIClient's call to its provider, starts
   while a session begun in the same context is in a transaction. \
-  Enforced in: `services/common/herd_common/read_transaction.py` (`end_read_transaction`); `services/ai-orchestrator/app/services/conversation_turn.py` (`open_later`); `services/ai-orchestrator/app/services/conversation_repo.py` (`expire_idle`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_prepare_turn`, `_run_turn`); `services/ai-orchestrator/app/routes/generate.py` (`generate`); `services/ai-orchestrator/app/routes/template_identity.py` (`suggest_identity`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`classify_purpose_preview`, `_run_classification`); `services/ai-orchestrator/app/services/purpose_signals.py` (`gather_internal_signals`); `services/ai-orchestrator/app/services/recipe_author.py` (`author_recipe`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`draft`, `refine`, `again`, `confirm`, `settle`, `answer_of_the_model`, `rehearse_and_store`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`draft_from_table`) \
+  Enforced in: `services/common/herd_common/read_transaction.py` (`end_read_transaction`); `services/ai-orchestrator/app/services/conversation_turn.py` (`open_later`); `services/ai-orchestrator/app/services/conversation_repo.py` (`expire_idle`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_prepare_turn`, `_run_turn`); `services/ai-orchestrator/app/routes/generate.py` (`generate`); `services/ai-orchestrator/app/routes/template_identity.py` (`suggest_identity`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`classify_purpose_preview`, `_run_classification`); `services/ai-orchestrator/app/services/purpose_signals.py` (`gather_internal_signals`); `services/ai-orchestrator/app/services/recipe_author.py` (`author_recipe`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`draft`, `refine`, `again`, `confirm`, `_write_devices`, `settle`, `answer_of_the_model`, `rehearse_and_store`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`draft_from_table`) \
   Pinned by: `services/ai-orchestrator/tests/test_no_connection_held_while_the_model_works.py` (`test_the_pools_one_connection_is_free_while_the_model_works`); `services/ai-orchestrator/tests/test_assistant_turn_hold_live_pg.py` (`test_no_session_is_in_a_transaction_while_a_turn_waits`, `test_no_session_is_in_a_transaction_while_the_first_question_waits_for_its_seed`, `test_a_transcript_read_that_loses_its_connection_costs_only_its_signal`); `tests/unit/test_ai_no_wait_in_a_transaction.py` (`test_no_function_of_the_service_waits_with_a_transaction_open`, `test_every_function_that_has_a_session_is_judged`, `test_the_scan_refuses_a_wait_that_may_be_in_a_transaction`, `test_the_scan_accepts_a_wait_after_the_transaction_has_ended`); `tests/integration/test_ai_assistant_tools.py` (`test_a_turn_that_waits_on_the_mock_holds_its_conversation_and_no_connection`)
 
 ### 8.17 A device plan from a table
@@ -3914,6 +3916,56 @@ route makes a plan of a corrected proposal yet.
 
 **Out of scope.** Making a plan of a template, the driver, defaults, device groups, dynamic
 and port templates, and changing a stored template (issue #2622).
+
+### 8.19 The steps of a confirm
+
+**What it does.** HERD can always say of each request of a confirmed plan whether it was sent
+and how it ended, also when the confirm stopped halfway (ADR 0020, ADM-5 and ADM-6, issue
+#2622). A plan has one step today, its devices. The record and its two writes, the mark and the
+close, take any number of steps, for the plans that will also create a template and groups.
+
+**Surfaces.** No route and no answer of its own. `device_plans.steps` holds the record
+(`services/ai-orchestrator/app/services/device_plan_steps.py`); `services/ai-orchestrator/app/services/device_plan_store.py` is the one place that writes it.
+
+**Rules.**
+
+- **AI-NEW-7.** A confirm marks each step before it sends the step's request: one UPDATE,
+  committed, that asks that the plan is still `open` for the first step and still
+  `confirmed` for each later one. It reads the record under the plan's row lock and keeps
+  the lock to its commit, so a mark or an end that is stored at the same moment is not
+  lost. When a request arrives at inventory, the stored plan therefore names the person and
+  that step. The record holds of each marked step when it was sent, until when the confirm
+  may be busy with it, and then how its request ended (`done`, `refused`, `not_sent`, or
+  `not_known`, AI-COMMIT-23), with the reason, the ids it learned, and the ends of rows
+  that are kept nowhere else. A step that is not in the record was not sent; only a plan
+  that a HERD without this record confirmed has no record of the import it sent. A step is
+  marked once; one that could not be marked is not sent. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_store.py` (`mark_confirmed`, `mark_step`, `_mark`, `store_results`); `services/ai-orchestrator/app/services/device_plan_steps.py` (`Step`, `ended`); `services/ai-orchestrator/app/services/device_plan_results.py` (`StepEnd`, `results_of_import`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`, `_write_devices`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_steps.py` (`test_the_step_is_on_record_when_its_request_arrives_and_its_end_after`, `test_the_record_says_how_the_request_ended`, `test_the_record_carries_a_template_the_devices_a_group_and_its_members`, `test_no_step_is_marked_twice_out_of_turn_or_for_somebody_else`, `test_a_step_reads_back_as_it_was_stored`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_the_committed_record_names_the_person_and_the_step_when_a_request_arrives`, `test_what_is_recorded_while_a_mark_waits_for_the_row_is_kept`, `test_two_confirms_at_the_same_moment_send_one_import`)
+- **AI-NEW-8.** A plan whose confirm stopped is closed by the first read of it, the list's
+  too, after the time of every step that was marked. The close makes the plan `done` under
+  its row lock: a marked step with no answer is `not_known` and so are its rows, and the
+  rows of an import that was never marked are `not_tried`. The mark and the close exclude
+  each other, in both orders and at the same moment, so after a close no step is marked any
+  more, and `not_tried` is a fact and not a guess. Every later read says the same, but for
+  a row that is settled since (AI-PLAN-14). What the confirm still learns, an answer or
+  that it sent nothing, is added to what the close wrote. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_store.py` (`close_if_stopped`, `page`, `results_now`); `services/ai-orchestrator/app/services/device_plan_steps.py` (`closed`); `services/ai-orchestrator/app/services/device_plan_results.py` (`results_of_stopped`, `merged_end`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`settle`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_steps.py` (`test_a_confirm_that_stopped_is_closed_by_the_first_read_after_its_time`, `test_a_plan_closed_between_two_steps_says_what_was_never_sent`, `test_a_cancelled_confirm_is_closed_like_one_that_stopped`, `test_an_answer_that_comes_after_the_plan_was_closed_is_added`, `test_a_first_read_that_learns_nothing_still_says_when_the_plan_was_done`, `test_two_writers_of_one_steps_end`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_of_a_mark_and_a_close_the_one_that_holds_the_row_wins`, `test_a_mark_and_a_close_at_the_same_moment_exclude_each_other`, `test_a_reader_of_a_plan_that_is_being_written_waits_for_nobody`, `test_readers_of_a_stopped_plan_at_the_same_moment_say_the_same`)
+- **AI-NEW-9.** No reader closes a plan whose confirm can still send. The time of a step is its
+  request's own limit and, where another step follows, what the confirm does before it marks
+  that one; for the devices of today's plans, whose step is the last, the import's 120 seconds.
+  Readers judge it by the database's clock, from the time of the mark. The confirm counts it on
+  its own clock from before the mark, ends the import by then, and sends none after: a confirm
+  that was held up that long between the mark and the import sends nothing and says so, and its
+  rows are `not_tried`, also where a reader closed the plan meanwhile with its rows
+  `not_known`. A later step gives the plan time again. A plan confirmed before steps were
+  recorded has the import's 120 seconds from its confirm. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_store.py` (`_mark`, `_runs_until`, `close_if_stopped`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`send_import`); `services/ai-orchestrator/app/services/device_plan_results.py` (`HeldUp`, `results_of_import`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_steps.py` (`test_a_confirm_that_stopped_is_closed_by_the_first_read_after_its_time`, `test_a_later_step_gives_the_plan_time_again`, `test_a_plan_is_not_closed_while_any_marked_step_may_still_be_sent`, `test_a_confirm_that_wakes_up_after_its_time_sends_nothing`, `test_an_import_is_sent_only_before_its_deadline`, `test_an_import_that_left_is_never_called_held_up`, `test_an_import_ends_by_its_deadline_or_its_own_limit`, `test_the_time_is_judged_by_the_databases_clock`, `test_the_time_of_a_step_is_over_for_the_confirm_before_it_is_for_a_reader`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_plans_confirmed_before_steps_were_recorded_read_as_they_did`)
+
+**Out of scope.** Going on with a plan that stopped: the passwords live as long as the confirm
+request (AI-PLAN-12), so what was not tried is planned again (AI-PLAN-15).
 
 ## 9. Errors
 
@@ -4358,6 +4410,13 @@ written.
 - A template changed between a confirm's read of it and the import is not seen
   (AI-PLAN-11), and a device the same person made by hand under a planned name, after the
   confirm, counts as the plan's when the import's answer was lost (AI-PLAN-14).
+- Inventory may still be writing the rows of an import after the 120 seconds in which HERD
+  waits for its answer. They read as not known then, and a later reading finds them
+  (AI-PLAN-14).
+- The two clocks of AI-NEW-9 are assumed to run at one speed. When the database's clock is set
+  forward, or the process stands still between its last look at its clock and the send, a
+  reader can close the plan before the import of a step that is marked leaves. Its rows read
+  as not known then too, never as not tried, and no later step is sent.
 - The page cannot tell that a value was given to the wrong device: a value that stands
   as a word anywhere in the text carries no mark (AI-PLAN-7), and the page says above the
   list that a value without the mark can belong to another device (AI-PLAN-20).

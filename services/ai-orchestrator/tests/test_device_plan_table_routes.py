@@ -34,9 +34,18 @@ from app.services.llm_provider import (
     ToolUseBlock,
     Usage,
 )
-from sqlalchemy import delete, select, text, update
+from sqlalchemy import delete, select, text
 
-from tests._plan_world import ADMIN, OTHER_ADMIN, TYPED, headers, make_world, outcomes, template
+from tests._plan_world import (
+    ADMIN,
+    OTHER_ADMIN,
+    TYPED,
+    headers,
+    let_time_pass,
+    make_world,
+    outcomes,
+    template,
+)
 from tests._tables import TABLE_SECTIONS, columns_form, form, mapped
 
 URL = "/admin/plans/table"
@@ -971,14 +980,6 @@ async def test_five_hundred_devices_are_planned_and_each_with_a_password_of_its_
     assert (await world.confirm(plan, row_passwords=more)).status_code == 422
 
 
-async def _long_ago(plan) -> None:
-    async with AsyncSessionLocal() as db:
-        ago = datetime.now(UTC) - timedelta(seconds=store.IMPORT_TIMEOUT_SECONDS + 5)
-        where = DevicePlan.id == uuid.UUID(plan["id"])
-        await db.execute(update(DevicePlan).where(where).values(confirmed_at=ago))
-        await db.commit()
-
-
 async def test_a_lost_answer_of_500_rows_is_settled_by_the_list_of_the_template(world):
     plan = await _plan(world, _leaves(500), mapping=mapped(1, ip=2))
 
@@ -1078,7 +1079,7 @@ async def test_a_plan_that_stopped_between_the_mark_and_the_results_is_settled(w
     reading = (await world.get(plan)).json()
     assert (reading["state"], reading["outcomes"]) == ("confirmed", {})
     del world.inventory.devices["leaf-007"]
-    await _long_ago(plan)
+    await let_time_pass(AsyncSessionLocal, plan)
     listed = (await world.client.get("/admin/plans", headers=headers())).json()["items"][0]
     assert (listed["state"], listed["outcomes"]) == ("done", {"not_known": 499, "not_tried": 1})
     done = (await world.get(plan)).json()

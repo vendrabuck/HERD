@@ -244,7 +244,9 @@ run it right after.
 and `turn_held_until`, nullable with no default, so Postgres adds them without rewriting any row
 (AI-CONV-14). Revision 0009 (issue #2608) adds five columns to `device_plans`, the table revision
 0007 creates, and fills in the counts of the plans already stored; an open plan can still be
-confirmed afterwards. With `DB_MIGRATE_ON_START=false` run them right after the recreate: until
+confirmed afterwards. Revision 0010 (issue #2622) adds `device_plans.steps`, nullable with no
+default, so no row is rewritten; a plan confirmed before it reads as it did. With
+`DB_MIGRATE_ON_START=false` run them right after the recreate: until
 then a further question in a stored assistant conversation, and every read of a device plan, fail
 on the missing columns.
 `make migrate-secrets` revision 0003 (issue #1650) adds `secrets.managed_by` and sets it

@@ -1,9 +1,10 @@
-"""Postgres-live proofs of the device plans (ADR 0020, issues #2592, #2608): one plan is written
-once however many confirm it at the same moment, a reader that settles a plan and the
-confirm that wrote it can end in either order, a stored plan reads back exactly as it was
-shown, and no pooled connection is held while the model or inventory is waited for. The
-same holds for a plan of 500 rows from a table, and the migration that made
-room for tables leaves the plans stored before it as they were, with the counts the list reads.
+"""Postgres-live proofs of the device plans (ADR 0020, issues #2592, #2608, #2622): one plan
+is written once however many confirm it at the same moment, a reader that settles a plan and
+the confirm that wrote it can end in either order, a stored plan reads back exactly as it was
+shown, and no pooled connection is held while the model or inventory is waited for. The mark
+of a step and a reader's close of the plan exclude each other, in both orders and at the same
+moment. The same holds for a plan of 500 rows from a table, and the migrations that made room
+for tables and for steps leave the plans stored before them as they were.
 
 SQLite, which the unit suites run on, has no row lock and no pool to show these with. The
 routes run as they are, each request with a session of its own from a small pool, in a
@@ -33,11 +34,13 @@ from app.main import app
 from app.models.device_plan import DevicePlan
 from app.services import device_plan_store as store
 from app.services import device_plan_table_flow
+from app.services.committer import Outcome
 from app.services.device_plan_results import (
     DATABASE_UNAVAILABLE_REASON,
     LOST_ANSWER_TEXT,
     NOT_LOOKED_UP_TEXT,
 )
+from app.services.device_plan_steps import DEVICES, Step, read_steps, stored_steps
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from sqlalchemy import event, select, text, update
 from sqlalchemy.exc import InvalidRequestError
@@ -51,6 +54,7 @@ from tests._plan_world import (
     TYPED,
     device,
     headers,
+    let_time_pass,
     make_world,
     outcomes,
 )
@@ -62,7 +66,7 @@ PG_DSN = _PG.dsn
 pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
 
 POOL_SIZE = 3
-# Plans confirmed twice at the same moment.
+# Plans confirmed twice, or marked and closed, at the same moment.
 ROUNDS = 60
 CREATED = ("created", None)
 
@@ -272,8 +276,7 @@ async def test_a_reader_and_the_confirm_settle_one_plan_in_either_order(world, f
     world.inventory.on_import = held_import
     confirming = asyncio.create_task(world.confirm(plan))
     await asyncio.wait_for(sent.wait(), 10)
-    ago = datetime.now(UTC) - timedelta(seconds=store.IMPORT_TIMEOUT_SECONDS + 5)
-    await _set(world, plan, confirmed_at=ago)
+    await let_time_pass(world.factory, plan)
     if first == "reader":
         read = (await world.get(plan)).json()
         assert outcomes(read) == [CREATED, ("not_known", LOST_ANSWER_TEXT)]
@@ -324,23 +327,238 @@ async def test_two_writers_of_one_plans_results_take_turns(world):
     created = store.RowResult(store.RowOutcome.CREATED)
     lost = store.RowResult(store.RowOutcome.NOT_KNOWN, LOST_ANSWER_TEXT)
     refused = store.RowResult(store.RowOutcome.REFUSED, "taken")
-    async with world.factory() as first, world.factory() as second, world.factory() as other:
+    async with world.factory() as first, world.factory() as second:
         holds = select(DevicePlan).where(DevicePlan.id == key).with_for_update()
         held = (await first.execute(holds)).scalar_one()
         held.results = {"1": created.stored(), "2": lost.stored()}
         await first.flush()
         writing = asyncio.create_task(store.store_results(second, key, {1: lost, 2: refused}))
-        waiting = text(
-            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
-            "AND query LIKE '%device_plans%' AND datname = current_database()"
-        )
-        async with asyncio.timeout(10):
-            while not await other.scalar(waiting):
-                await asyncio.sleep(0.01)
+        await _until_one_waits_for_the_row(world)
         await first.commit()
         written = await writing
         assert store.results_now(written) == {1: created, 2: refused}
         assert store.outcomes_now(written) == {"created": 1, "refused": 1}
+
+
+# --- The mark of a step, and the close of a plan whose confirm stopped ------------------------
+
+
+async def _plan_row(world, plan) -> DevicePlan:
+    """The plan as it is committed, read on a connection of its own."""
+    async with world.factory() as db:
+        query = select(DevicePlan).where(DevicePlan.id == uuid.UUID(plan["id"]))
+        return (await db.execute(query)).scalar_one()
+
+
+@pytest.mark.parametrize("rows", [0, 500])
+async def test_the_committed_record_names_the_person_and_the_step_when_a_request_arrives(
+    world, rows
+):
+    plan = (await _from_table(world, rows)).json() if rows else await world.plan()
+    seen = []
+
+    async def look(_sent, honest):
+        row = await _plan_row(world, plan)
+        [(name, step)] = read_steps(row.steps).items()
+        seen.append((row.state, row.confirmed_by, row.confirmed_by_name, name, step.end))
+        assert step.sent_at == row.confirmed_at <= datetime.now(UTC)
+        return honest
+
+    world.inventory.on_import = look
+    assert (await world.confirm(plan)).json()["outcomes"] == {"created": plan["devices"]}
+    assert seen == [("confirmed", ADMIN, "ada", DEVICES, None)]
+
+
+async def _stopped_after(world, step: str, name: str) -> dict:
+    """A plan of two devices whose confirm marked `step`, whose time is over."""
+    world.model.answer = {"devices": [device(f"{name}-{n}", ip="10.0.0.1") for n in "ab"]}
+    plan = await world.plan(name)
+    async with world.factory() as db:
+        key = uuid.UUID(plan["id"])
+        assert await store.mark_confirmed(db, key, ADMIN, "ada", step, seconds=0) is not None
+    return plan
+
+
+async def _marks(world, plan) -> float | None:
+    async with world.factory() as db:
+        return await store.mark_step(db, uuid.UUID(plan["id"]), DEVICES, seconds=30)
+
+
+NEVER_SENT = {"not_tried": 2}
+
+
+async def _one_of_them_won(world, plan, deadline) -> bool:
+    """Whether the mark won, after judging that the close then did nothing, or else that the
+    mark did nothing."""
+    row, read = await _plan_row(world, plan), (await world.get(plan)).json()
+    if deadline is not None:
+        assert (row.state, list(row.steps), row.results) == ("confirmed", ["first", DEVICES], None)
+        assert row.steps["first"]["outcome"] is None
+        assert (read["state"], read["outcomes"]) == ("confirmed", {})
+        return True
+    assert (row.state, list(row.steps)) == ("done", ["first"])
+    assert row.steps["first"]["outcome"] == Outcome.NOT_KNOWN.value
+    assert (read["state"], read["outcomes"]) == ("done", NEVER_SENT)
+    return False
+
+
+async def _until_one_waits_for_the_row(world) -> None:
+    waiting = text(
+        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+        "AND query LIKE '%device_plans%' AND datname = current_database()"
+    )
+    async with world.factory() as db, asyncio.timeout(10):
+        while not await db.scalar(waiting):
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("first", ["mark", "close"])
+async def test_of_a_mark_and_a_close_the_one_that_holds_the_row_wins(world, first):
+    """The second has read the plan as it was before, waits for the row, and then sees that it
+    lost."""
+    plan = await _stopped_after(world, "first", "o")
+    key, holds, let_go = uuid.UUID(plan["id"]), asyncio.Event(), asyncio.Event()
+
+    def committed_late(db):
+        """`db`, whose commit after a write waits until the other is at the row."""
+        commit, execute, wrote = db.commit, db.execute, []
+
+        async def noted(statement, *args, **kwargs):
+            wrote.append(not statement.is_select or statement._for_update_arg is not None)
+            return await execute(statement, *args, **kwargs)
+
+        async def late():
+            if any(wrote):
+                await db.flush()
+                holds.set()
+                await let_go.wait()
+            await commit()
+
+        db.execute, db.commit = noted, late
+        return db
+
+    async def mark(slowly: bool):
+        async with world.factory() as db:
+            db = committed_late(db) if slowly else db
+            return await store.mark_step(db, key, DEVICES, seconds=30)
+
+    async def close(slowly: bool):
+        async with world.factory() as db:
+            seen = (await db.execute(select(DevicePlan).where(DevicePlan.id == key))).scalar_one()
+            return await store.close_if_stopped(committed_late(db) if slowly else db, seen)
+
+    marking = asyncio.create_task(mark(True)) if first == "mark" else None
+    closing = asyncio.create_task(close(True)) if first == "close" else None
+    await asyncio.wait_for(holds.wait(), 10)
+    marking = marking or asyncio.create_task(mark(False))
+    closing = closing or asyncio.create_task(close(False))
+    await _until_one_waits_for_the_row(world)
+    let_go.set()
+    deadline, seen = await asyncio.gather(marking, closing)
+    assert seen.state == ("confirmed" if first == "mark" else "done")
+    assert await _one_of_them_won(world, plan, deadline) is (first == "mark")
+
+
+async def test_a_mark_and_a_close_at_the_same_moment_exclude_each_other(world):
+    """The confirm goes on to its next step just as a reader finds that the last one's time is
+    over. The one that lost the last round starts earlier in the next, so that the two keep
+    meeting, on a host of any speed."""
+    marks_won, ahead = 0, 0.0
+    for number in range(ROUNDS):
+        plan = await _stopped_after(world, "first", f"r{number}")
+
+        async def after(seconds, work):
+            await asyncio.sleep(seconds)
+            return await work
+
+        marking = after(max(ahead, 0), _marks(world, plan))
+        deadline, read = await asyncio.gather(marking, after(max(-ahead, 0), world.get(plan)))
+        won = await _one_of_them_won(world, plan, deadline)
+        assert read.status_code == 200
+        if not won:
+            # A later mark finds the plan closed as well.
+            assert await _marks(world, plan) is None
+        marks_won += won
+        ahead += 0.0005 if won else -0.0005
+    assert not world.inventory.writes
+    assert 0 < marks_won < ROUNDS, "both have to win sometimes for this to prove anything"
+
+
+async def test_what_is_recorded_while_a_mark_waits_for_the_row_is_kept(world):
+    """A mark writes the whole record, so it reads it under the row lock: another step that was
+    marked, and an end that was stored, are still on it, and the same step is marked once."""
+    plan = await _stopped_after(world, "first", "w")
+    key, done = uuid.UUID(plan["id"]), store.StepEnd(Outcome.DONE, ids={"a": "1"})
+
+    async def mark(step):
+        async with world.factory() as db:
+            return await store.mark_step(db, key, step, seconds=30)
+
+    async with world.factory() as db:
+        held = (await db.execute(select(DevicePlan).with_for_update())).scalar_one()
+        marking = [asyncio.create_task(mark("group:2"))]
+        await _until_one_waits_for_the_row(world)
+        now = datetime.now(UTC)
+        steps = read_steps(held.steps)
+        steps["first"] = Step(steps["first"].sent_at, steps["first"].runs_until, done)
+        steps["group:1"] = Step(now, now + timedelta(seconds=30))
+        held.steps = stored_steps(steps)
+        await db.commit()
+    assert await marking[0] is not None
+    recorded = read_steps((await _plan_row(world, plan)).steps)
+    assert list(recorded) == ["first", "group:1", "group:2"]
+    assert recorded["first"].end == done
+
+    for number in range(ROUNDS // 2):
+        twice = await asyncio.gather(*(mark(f"members:{number}") for _ in range(2)))
+        assert twice.count(None) == 1, "one step, marked twice, would be sent twice"
+
+
+async def test_readers_of_a_stopped_plan_at_the_same_moment_say_the_same(world):
+    for number in range(ROUNDS // 4):
+        plan = await _stopped_after(world, DEVICES, f"s{number}")
+        reads = await asyncio.gather(*(world.get(plan, p) for p in (ADMIN, OTHER_ADMIN, ADMIN)))
+        lost = ("not_known", LOST_ANSWER_TEXT)
+        assert [outcomes(resp.json()) for resp in reads] == [[lost, lost]] * 3
+        listed = (await world.client.get("/admin/plans", headers=headers())).json()["items"][0]
+        assert (listed["id"], listed["outcomes"]) == (plan["id"], {"not_known": 2})
+
+
+async def test_a_reader_of_a_plan_that_is_being_written_waits_for_nobody(world):
+    """It asks whether the time is over before it asks for the row."""
+    plan, states = await world.plan(), []
+
+    async def look(_sent, honest):
+        async with world.factory() as db:
+            await db.execute(select(DevicePlan.id).with_for_update())
+            async with asyncio.timeout(5):
+                states.append((await world.get(plan)).json()["state"])
+                listed = await world.client.get("/admin/plans", headers=headers())
+                states.append(listed.json()["items"][0]["state"])
+        return honest
+
+    world.inventory.on_import = look
+    assert (await world.confirm(plan)).json()["outcomes"] == {"created": 2}
+    assert states == ["confirmed", "confirmed"]
+
+
+async def test_results_and_a_close_at_the_same_moment_keep_what_is_known(world):
+    """The answer of the last step arrives just as its time is over."""
+    world.inventory.on_list = world.inventory.on_search = lambda *_: httpx.Response(500)
+    known = {n: store.RowResult(store.RowOutcome.CREATED) for n in (1, 2)}
+    for number in range(ROUNDS):
+        plan = await _stopped_after(world, DEVICES, f"k{number}")
+
+        async def answered():
+            async with world.factory() as db:
+                ends = {DEVICES: store.StepEnd(Outcome.DONE)}
+                await store.store_results(db, uuid.UUID(plan["id"]), known, ends=ends)
+
+        both = [answered(), world.get(plan)]
+        await asyncio.gather(*(both if number % 2 else reversed(both)))
+        row = await _plan_row(world, plan)
+        assert (row.state, row.outcome_counts) == ("done", {"created": 2})
+        assert row.steps[DEVICES]["outcome"] == Outcome.DONE.value
 
 
 async def test_the_list_is_newest_first_and_pages(world):
@@ -464,17 +682,18 @@ async def test_the_list_never_reads_the_rows_or_the_results(world):
             _ = stored.rows
     assert total == 1 and store.outcomes_now(stored) == {"created": 2}
     read = " ".join(statements)
-    for column in ("rows", "results", "fields", "source_table", "explanation", "masked_lines"):
+    unread = ("rows", "results", "fields", "source_table", "explanation", "masked_lines", "steps")
+    for column in unread:
         assert f"device_plans.{column}" not in read, column
 
 
 # --- The migration -------------------------------------------------------------------------
 
 
-def _migration():
+def _migration(name: str):
     versions = Path(__file__).resolve().parents[1] / "migrations/versions"
-    [path] = versions.glob("*_device_plans_from_a_table.py")
-    spec = importlib.util.spec_from_file_location("device_plans_from_a_table", path)
+    [path] = versions.glob(f"*_{name}.py")
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     module._schema, module._table = None, "device_plans"
@@ -497,7 +716,7 @@ OUTCOMES = ("created", "refused", "not_known", "not_tried", "changed_existing")
 async def test_the_migration_keeps_every_stored_plan_and_counts_it(world):
     """The downgrade gives the table as main had it; the plans are written into that with the
     fingerprint main stored, and the upgrade runs on them."""
-    migration = _migration()
+    migration = _migration("device_plans_from_a_table")
     await _run(world, migration.downgrade)
     now, ids = datetime.now(UTC), {}
     kinds = {
@@ -560,3 +779,61 @@ async def test_the_migration_keeps_every_stored_plan_and_counts_it(world):
     assert done.status_code == 200, done.text
     assert done.json()["outcomes"] == {"created": 2, "not_tried": 1}
     assert "source_table" not in done.json()
+
+
+async def _rows_as_text(world) -> dict:
+    """Every stored plan, each column as PostgreSQL writes it, but for `steps`."""
+    async with world.factory() as db:
+        query = text(
+            "SELECT id, to_jsonb(p) - 'steps' AS everything, rows::text FROM device_plans p"
+        )
+        return {row.id: tuple(row) for row in await db.execute(query)}
+
+
+async def test_plans_confirmed_before_steps_were_recorded_read_as_they_did(world):
+    """A plan from a text and one from a table, in each state a plan can be in, written without
+    the column; then the upgrade, the downgrade, and the upgrade again."""
+    now = datetime.now(UTC)
+    limit = timedelta(seconds=store.IMPORT_TIMEOUT_SECONDS)
+    confirmed = {"state": "confirmed", "confirmed_by": ADMIN, "confirmed_by_name": "ada"}
+    made: dict[str, dict] = {}
+    for kind in ("text", "table"):
+        for state in ("open", "inside", "past", "done"):
+            mark = f"{kind}-{state}"
+            if kind == "table":
+                plan = (await _from_table(world, 2, mark)).json()
+            else:
+                names = [device(f"{mark}-{n}", ip="10.0.0.1") for n in "ab"]
+                world.model.answer = {"devices": names}
+                plan = await world.plan(mark)
+            made[mark] = plan
+            if state == "done":
+                made[mark] = (await world.confirm(plan)).json()
+            elif state != "open":
+                age = limit + timedelta(seconds=5 if state == "past" else -20)
+                await _set(world, plan, **confirmed, confirmed_at=now - age)
+                world.inventory.store(plan["rows"][0]["name"])
+    migration = _migration("device_plans_record_their_steps")
+    await _run(world, migration.downgrade)
+    before = await _rows_as_text(world)
+    for step in (migration.upgrade, migration.downgrade, migration.upgrade):
+        await _run(world, step)
+        assert await _rows_as_text(world) == before
+    writes = len(world.inventory.writes)
+    for mark, plan in made.items():
+        assert (await _plan_row(world, plan)).steps is None
+        read = (await world.get(plan)).json()
+        state = mark.split("-")[1]
+        if state in ("open", "done"):
+            assert read == plan
+        elif state == "inside":
+            assert (read["state"], read["outcomes"]) == ("confirmed", {})
+            assert (await world.confirm(plan)).json() == read
+        else:
+            assert (read["state"], read["outcomes"]) == ("done", {"created": 1, "not_known": 1})
+            assert read["finished_at"] and (await world.confirm(plan)).json() == read
+            assert (await _plan_row(world, plan)).steps is None
+        assert len(world.inventory.writes) == writes
+    for mark in ("text-open", "table-open"):
+        assert (await world.confirm(made[mark])).json()["outcomes"] == {"created": 2}
+        assert list((await _plan_row(world, made[mark])).steps) == [DEVICES]
