@@ -45,7 +45,7 @@ from app.services.device_plan_results import (
 from app.services.device_plan_steps import DEVICES, TEMPLATE, Step, read_steps, stored_steps
 from app.services.device_plan_template_ends import LOST_TEMPLATE_TEXT, TEMPLATE_UNREAD_TEXT
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
-from sqlalchemy import event, select, text, update
+from sqlalchemy import delete, event, select, text, update
 from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -856,7 +856,8 @@ def _template_end(plan) -> tuple:
 async def test_plans_stored_before_a_plan_could_create_a_template_stay_as_they_were(world):
     """Plans from a text and from a table in each state, with the record of their steps; then
     back to the table before, and forth twice. Going back takes only the plans that table has no
-    place for."""
+    place for and nobody confirmed, and it refuses, with nothing changed, while a confirmed one
+    is stored."""
 
     def lose(_sent, _honest):
         world.inventory.devices.clear()
@@ -896,6 +897,14 @@ async def test_plans_stored_before_a_plan_could_create_a_template_stay_as_they_w
     gone = {uuid.UUID(plan["id"]) for plan in templates}
     before = {key: row for key, row in (await kept()).items() if key not in gone}
     migration = _migration("device_plans_create_a_template")
+    everything = await kept()
+    with pytest.raises(RuntimeError, match=r"^1 confirmed plan\(s\) in device_plans"):
+        await _run(world, migration.downgrade)
+    assert await kept() == everything
+    assert (await world.get(templates[1])).json()["new_template"]["result"] == "created"
+    async with world.factory() as db:
+        await db.execute(delete(DevicePlan).where(DevicePlan.id == uuid.UUID(templates[1]["id"])))
+        await db.commit()
     for step in (migration.downgrade, migration.upgrade) * 2:
         await _run(world, step)
         assert await kept() == before

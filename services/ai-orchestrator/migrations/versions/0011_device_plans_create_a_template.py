@@ -5,8 +5,10 @@ and `template_updated_at`, which are then null, and a constraint asks for exactl
 two. `topology_type` is null while such a plan holds no devices. No stored row is touched: each
 plan stored before names a template, and keeps it.
 
-Going back deletes the plans that create a template, confirmed ones too: the table before has
-no place for one. The templates they created are inventory's and stay.
+The table before has no place for a plan that creates a template. Going back deletes the ones
+nobody confirmed, which are kept for a day only, and refuses while a confirmed one is stored: it
+is the record of who created a template and how that ended (ADR 0020, ADM-5), and only an
+operator can decide that it may go.
 
 Revision ID: 0011
 Revises: 0010
@@ -43,6 +45,14 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    confirmed = f"SELECT count(*) FROM {_table} WHERE new_template IS NOT NULL AND state <> 'open'"
+    if count := op.get_bind().execute(sa.text(confirmed)).scalar():
+        raise RuntimeError(
+            f"{count} confirmed plan(s) in {_table} created a template, and the table before "
+            "revision 0011 has no place for them. Nothing was changed. They are the record of who "
+            f"created which template. Keep a copy, delete them (DELETE FROM {_table} WHERE "
+            "new_template IS NOT NULL), and run the downgrade again."
+        )
     op.drop_constraint(_CHECK, "device_plans", type_="check", schema=_schema)
     op.execute(f"DELETE FROM {_table} WHERE new_template IS NOT NULL")
     for name, kind in _NULL_NOW.items():
