@@ -1570,8 +1570,8 @@ their own by name. A dry run reports what would happen without writing.
 topologies page; routes `GET /topologies/export` and `POST /topologies/import`; inventory
 `POST /devices/resolve-by-name` and `POST /internal/devices/batch` (section 10). [BULK_IMPORT_EXPORT.md](../BULK_IMPORT_EXPORT.md)
 is the user guide. The dialog is shared with inventory, so how it shows a refused import
-(the server's detail for a 413 or 422, `Failed to import topologies` for anything else,
-inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
+(the server's detail for a 409, 413, or 422, a fixed sentence for anything else, inside the
+dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
 
 **Rules.**
 
@@ -1952,6 +1952,30 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   database connection is held during either read. \
   Enforced in: `services/cabling/app/services/bulk_service.py` (`current_device_names`, `_named_devices`, `_exported_name`, `canvas_ids_to_names`, `topology_to_csv_rows`, `EXPORT_NAMES_UNAVAILABLE_DETAIL`, `EXPORT_VISIBILITY_UNAVAILABLE_DETAIL`); `services/cabling/app/services/device_types.py` (`fetch_device_names`, `EXPORT_NAMES_DEADLINE_SECONDS`, `INVENTORY_BATCH_MAX_IDS`); `services/cabling/app/routes/bulk.py` (`export_topologies`) \
   Pinned by: `services/cabling/tests/test_bulk_export_names.py` (`test_an_export_after_a_rename_imported_back_changes_nothing_stored`, `test_a_canvas_of_any_kind_is_unchanged_after_every_device_is_renamed`, `test_a_node_with_no_name_gets_none_from_a_named_node_of_its_device`, `test_a_device_deleted_and_registered_again_is_joined_by_its_name`, `test_a_deleted_device_whose_name_is_free_rejects_its_row`, `test_a_device_the_caller_may_not_see_keeps_its_stored_name`, `test_a_hidden_device_and_a_deleted_one_are_exported_alike`, `test_every_device_is_asked_about_once_in_batches_the_route_takes`, `test_an_export_that_names_no_device_asks_inventory_nothing`, `test_an_export_whose_names_cannot_be_read_is_a_503`, `test_a_later_batch_that_fails_gives_no_file_of_the_names_read_so_far`, `test_a_name_read_that_hangs_is_given_up_at_the_deadline`, `test_an_export_whose_callers_devices_cannot_be_read_is_a_503`, `test_an_export_holds_no_connection_while_it_asks_inventory`); `tests/integration/test_bulk_import_export.py` (`test_an_export_after_device_renames_imported_back_changes_nothing`)
+- **TOPO-BULK-27.** Dry runs of the topology import take turns (issue #2600), by the rule of
+  INV-BULK-33 in `inventory.md`: one at a time in the service, in the order of arrival within
+  a process; 409 `Other dry runs are still running, so this one was not started and nothing
+  was stored. Send it again in a minute.` after 60 seconds without a turn; and ended, its turn
+  given back, when the client leaves. So no row of one is refused or judged otherwise for
+  what another one holds. The turn is not inventory's: a dry run here never waits for one
+  there. A dry run that goes on in a fresh rehearsal (TOPO-BULK-18) gives its turn back and
+  waits for a new one, and a new one that does not come answers the whole request with
+  that 409.
+  Any signed-in user can rehearse, so any of them can keep the turn from the others. A dry
+  run asks other services while it has the turn: inventory, for a canvas that holds layer 3,
+  and reservations, once for each row that changes a stored topology, when the caller is no
+  administrator. While reservations takes requests and does not answer, each such row lasts 5
+  seconds more, so a dry run of twelve or more changed topologies can make the others wait past
+  their 60 seconds, and they answer the 409.
+  An import that commits takes no turn; a row of it that changes a topology a dry run has
+  changed waits until the dry run ends, and then ends as it would have alone. The CSV records
+  of one name, which commit together, are judged in the order of their ids, whatever order the
+  file has, so that two requests that change the same topologies of one name never each hold
+  what the other needs. One case is left in which PostgreSQL can refuse a commit's row
+  beside a dry run: a JSON dry run that changes two topologies of one name in the opposite
+  order of their ids, beside a CSV commit of both. \
+  Enforced in: `services/common/herd_common/rehearsal.py` (`rehearsal_session`, `while_client_waits`); `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_import_topology_groups`, `REHEARSAL_TURN`); `services/cabling/app/routes/bulk.py` (`import_topologies_endpoint`) \
+  Pinned by: `services/cabling/tests/test_rehearsals_take_turns_live_pg.py` (`test_two_dry_runs_at_once_each_say_what_they_say_alone`, `test_a_commit_beside_a_dry_run_gets_what_it_gets_alone`, `test_topologies_of_one_name_are_locked_in_one_order`, `test_a_dry_run_that_lost_its_connection_takes_a_new_turn`, `test_a_turn_that_does_not_come_and_a_client_that_leaves`); `tests/unit/test_rehearsal_turns.py` (`test_each_service_has_one_turn_of_its_own`)
 
 **Out of scope.** Device and inventory template import is `inventory.md`.
 
@@ -4248,6 +4272,7 @@ other error carries `detail` as a string or the object shown.
 | 503 | `Could not read the chain's devices from inventory; nothing was changed. Retry the request.`, `Could not check the wiring of the chain's ports; nothing was changed. Retry the request.` | a sharing change or chain read with inventory or execution unable to answer; a create with a `shared` cable at an end, or the delete of a `shared` cable, with inventory unable to answer | TOPO-SHARE-4, TOPO-SHARE-9, TOPO-SHARE-12, TOPO-SHARE-13 |
 | 409 | `{"error": "fork_canvas_superseded", "message"}` | a fork save, canvas PUT, or version restore older than the newest canvas the fork has stored from the same page session | TOPO-ORDER-1 |
 | 409 | `{"error": "fork_write_expired", "message"}` | one of these past the `apply_by` it carries | TOPO-ORDER-2 |
+| 409 | `Other dry runs are still running, so this one was not started and nothing was stored. Send it again in a minute.` | an import dry run whose turn did not come within 60 seconds | TOPO-BULK-27 |
 | 409 | `{"error": "fork_device_set_changed", "message", "number"}` | a fork save, create, prune, or told number lower than the highest cabling was told for the reservation | TOPO-ORDER-3 |
 | 503 | `Could not read device types from inventory to choose the wiring paths; nothing was changed. Retry the request.`, for a save as the `message` of `{"error": "device_types_unavailable", "message"}` | a fork save or activation whose links of two device pairs meet on one cable, with inventory unable to answer | TOPO-PCHOICE-4 |
 | 503 | `Could not read device types from inventory to check the wiring paths. Retry the request.` | a validation or import whose edges of two device pairs meet on one cable, with inventory unable to answer | TOPO-VAL-15 |

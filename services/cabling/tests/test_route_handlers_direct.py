@@ -1266,7 +1266,12 @@ async def test_bulk_import_handler_creates_topology():
             new=AsyncMock(return_value={"sw-a": da, "sw-b": db_}),
         ):
             report = await bulk_routes.import_topologies_endpoint(
-                file=upload, format="json", dry_run=False, db=db, payload=_payload()
+                request=MagicMock(),
+                file=upload,
+                format="json",
+                dry_run=False,
+                db=db,
+                payload=_payload(),
             )
     assert report.created == 1
     assert report.rejected == 0

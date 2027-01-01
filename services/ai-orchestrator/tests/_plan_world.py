@@ -23,10 +23,13 @@ import jwt
 import respx
 from app import config as config_module
 from app.main import app
+from app.models.device_plan import DevicePlan
 from app.routes.device_plan_tables import ai_client_maker
+from app.services import device_plan_store
 from app.services.ai_client import AIClient, get_ai_client
 from app.services.llm_provider import ProviderResponse, ToolUseBlock, Usage
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
 INVENTORY = config_module.settings.inventory_service_url.rstrip("/")
 TEMPLATE_ID = "7e1a0000-0000-4000-8000-000000000001"
@@ -353,3 +356,26 @@ def make_world(monkeypatch, router: respx.MockRouter) -> World:
 
 def outcomes(plan: dict[str, Any]) -> list[tuple[str, str | None]]:
     return [(row["result"], row["reason"]) for row in plan["rows"]]
+
+
+# Past the time a plan's one step may take.
+PAST_THE_LIMIT = device_plan_store.IMPORT_TIMEOUT_SECONDS + 5
+
+
+async def let_time_pass(factory, plan: dict[str, Any], seconds: float = PAST_THE_LIMIT) -> None:
+    """Everything the record of the plan's confirm says happened, `seconds` earlier."""
+    ago = timedelta(seconds=seconds)
+    async with factory() as db:
+        query = select(DevicePlan).where(DevicePlan.id == uuid.UUID(plan["id"]))
+        stored = (await db.execute(query)).scalar_one()
+        stored.confirmed_at -= ago
+        if stored.steps:
+            stored.steps = {
+                name: step
+                | {
+                    key: (datetime.fromisoformat(step[key]) - ago).isoformat()
+                    for key in ("sent_at", "runs_until")
+                }
+                for name, step in stored.steps.items()
+            }
+        await db.commit()

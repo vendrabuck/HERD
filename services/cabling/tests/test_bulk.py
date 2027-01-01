@@ -3110,12 +3110,14 @@ async def test_a_rejected_csv_group_leaves_an_interleaved_topology_its_update():
 
 
 async def _changed_csv_records(sessions):
-    """Two changed records sharing a name, followed by a separate change."""
+    """Two changed records sharing a name, in the order of their ids, which is the order
+    they are judged in, followed by a separate change."""
     await lab.cable_every_pair(sessions)
-    return [
+    first, second, last = [
         (await lab.store(sessions, name, lab.ONE, lab.pair_canvas("sw-a", "sw-b")), name)
         for name in ("Lab", "Lab", "Next")
     ]
+    return [*sorted((first, second)), last]
 
 
 def _assert_only_next_changed(entries, before, after):

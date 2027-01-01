@@ -129,6 +129,7 @@ LISTED: dict[str, dict[str, str]] = {
         "services/common/tests/test_outbox_wake_live_pg.py": (
             "one outbox table in a throwaway schema named by the table itself"
         ),
+        "services/common/tests/test_rehearsal_turns_live_pg.py": "advisory locks only, no table",
         "services/common/tests/test_schema_upgrade_on_start_live_pg.py": "a database a test",
     },
     NOT_SELECTED: {

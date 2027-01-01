@@ -10,6 +10,7 @@ raw ASGI with its middleware, as the server drives it: a reader who left is one
 import asyncio
 import json
 import logging
+import time
 import uuid
 
 import httpx
@@ -22,6 +23,7 @@ from app.routes import reservation_assistant as route
 from app.services import conversation_repo, conversation_turn
 from app.services.ai_client import INCOMPLETE_AFTER_TOOLS_ANSWER
 from app.services.tools import ToolDispatcher
+from app.services.uncancellable import uncancellable
 from fastapi import HTTPException
 from herd_common.logging import RESERVED_LOG_RECORD_ATTRS
 from sqlalchemy import select
@@ -71,13 +73,66 @@ BEFORE_THE_WRITE = ("asked", "reading", "read")
 IN_THE_END = ("saving", "committing", "booking")
 BOUNDARIES = (*BEFORE_THE_WRITE, "writing", "wrote", *IN_THE_END)
 
+# What ends a wait for a request that never ends: this process's own processor time, to which
+# a wait for a core adds nothing. A turn takes at most 0.2 s of it; a hang reaches the limit
+# after half a minute when it spins, and after a minute or more when it rests, since only
+# this wait then uses any.
+HUNG_CPU_SECONDS = 5.0
+
+
+async def _ends(task: asyncio.Future) -> bool:
+    """Wait for the end of `task`, whatever time the host takes over it; false if it hangs.
+
+    Once the server has cancelled a request, the app's middleware cancels it again in every
+    pass of the event loop until it has ended, so the loop never rests. These tests store the
+    turn in SQLite, whose statements run in a thread, and beside such a loop that thread can
+    wait for the interpreter for seconds. Each pass here hands it over.
+    """
+    limit = time.process_time() + HUNG_CPU_SECONDS
+    while not task.done() and time.process_time() < limit:
+        time.sleep(0.0001)
+        await asyncio.sleep(0)
+    return task.done()
+
+
+async def _assert_ends(task: asyncio.Future) -> None:
+    assert await _ends(task), "the request outlived its turn"
+
+
+async def _asked(path: str, user: uuid.UUID, body: dict) -> httpx.Response:
+    """`_post`, whose own wait has no end if the request has none."""
+    request = asyncio.create_task(_post(path, user, body))
+    await _assert_ends(request)
+    return request.result()
+
+
+async def _cancel_what_is_left() -> list[str]:
+    """Cancel every task but the caller's, wait until they have ended, and name them."""
+    left = asyncio.all_tasks() - {asyncio.current_task()}
+    for task in left:
+        task.cancel()
+    if left:
+        await _ends(asyncio.gather(*left, return_exceptions=True))
+    return sorted(task.get_coro().__qualname__ for task in left)
+
+
+@pytest.fixture(autouse=True)
+async def _no_task_is_left(_tables):  # noqa: F811
+    """The tests share one SQLite connection: on it, what one test left running would meet
+    the drop of its tables and then the next test."""
+    yield
+    assert await _cancel_what_is_left() == []
+
 
 class _Turn:
     """One turn of `path` over raw ASGI. `act(turn)` runs at `boundary`, and the turn goes
     on once the loop has had time to carry what it did to every task."""
 
-    def __init__(self, path: str, boundary: str | None = None, act=None) -> None:
+    def __init__(
+        self, path: str, boundary: str | None = None, act=None, conversation: str | None = None
+    ) -> None:
         self.path = path
+        self.conversation = conversation
         self.boundary = boundary
         self.act = act
         self.passed: list[str] = []
@@ -99,7 +154,8 @@ class _Turn:
                 await asyncio.sleep(0)
 
     async def run(self, user: uuid.UUID) -> None:
-        body = json.dumps({"question": "rename it"}).encode()
+        question = {"question": "rename it", "conversation_id": self.conversation}
+        body = json.dumps(question).encode()
         path = f"/reservations/{RESERVATION_ID}/{self.path}"
         scope = {
             "type": "http",
@@ -134,8 +190,7 @@ class _Turn:
                 self.sent.append(message)
 
         self.request = asyncio.create_task(app(scope, receive, send))
-        await asyncio.wait({self.request}, timeout=20)
-        assert self.request.done(), "the request outlived its turn"
+        await _assert_ends(self.request)
 
     @property
     def text(self) -> str:
@@ -187,10 +242,10 @@ def run(monkeypatch, clock, caplog):  # noqa: F811
 
     monkeypatch.setattr(AsyncSession, "commit", commit)
 
-    async def one(turn: _Turn, *, end=None, answer=None) -> dict:
+    async def one(turn: _Turn, *, end=None, answer=None, user=None) -> dict:
         current.append(turn)
         caplog.clear()
-        user = uuid.uuid4()
+        user = user or uuid.uuid4()
         peers = _Inventory(clock, schedule=[answer])
 
         async def handler(request: httpx.Request) -> httpx.Response:
@@ -312,6 +367,25 @@ async def test_a_turn_the_server_stops_is_ended_like_any_other(run, path, bounda
 
 
 @BOTH_ROUTES
+@pytest.mark.parametrize("boundary,messages", [("asked", 6), ("wrote", 12), ("saving", 12)])
+async def test_a_later_turn_the_server_stops_lets_its_conversation_go(
+    run, path, boundary, messages
+):
+    """A first turn holds nothing; a later one holds its conversation (AI-CONV-14), which is
+    let go by the discard of a turn that leaves nothing and by the store of any other."""
+    user = uuid.uuid4()
+    await run(_Turn(path), user=user)
+    async with _Session() as db:
+        conversation = await db.scalar(select(AssistantConversation.id))
+    turn = _Turn(path, boundary, _server_stops, str(conversation))
+    left = await run(turn, user=user)
+    assert turn.request.cancelled() and len(left["messages"]) == messages
+    async with _Session() as db:
+        row = await db.get(AssistantConversation, conversation)
+        assert (row.turn_id, row.turn_held_until) == (None, None)
+
+
+@BOTH_ROUTES
 async def test_one_cancellation_of_the_request_reaches_its_turn_and_is_not_lost(path):
     """The app's middleware repeats a cancellation until the request has ended; a route
     does not count on it. The turn takes the cancellation as the end of its loop and
@@ -344,10 +418,21 @@ async def test_one_cancellation_of_the_request_reaches_its_turn_and_is_not_lost(
     request.add_done_callback(lambda _: order.append("request"))
     await begun.wait()
     request.cancel()
-    await asyncio.wait({request}, timeout=5)
+    await _assert_ends(request)
     await asyncio.sleep(0)
     assert request.cancelled()
     assert order == ["turn", "request"]
+
+
+async def test_a_request_that_never_ends_fails_its_test_and_is_not_left(monkeypatch):
+    """The wait above has no bound in seconds, so this is what a hang comes to."""
+    monkeypatch.setattr(f"{__name__}.HUNG_CPU_SECONDS", 0.02)
+    inner = asyncio.create_task(asyncio.Event().wait())
+    request = asyncio.create_task(uncancellable(inner))
+    with pytest.raises(AssertionError, match="^the request outlived its turn"):
+        await _assert_ends(request)
+    assert await _cancel_what_is_left() == ["Event.wait", "uncancellable"]
+    assert inner.cancelled() and request.cancelled()
 
 
 def _raises(exc: BaseException):
@@ -366,7 +451,7 @@ async def test_a_turn_whose_end_itself_fails_gives_its_place_back(path, monkeypa
     monkeypatch.setattr(route, "_finish_turn", _raises(RuntimeError("a bug")))
     monkeypatch.setitem(route._TURNS_OF, ANOTHER, 2)
     with pytest.raises(RuntimeError, match="a bug"):
-        await _post(path, uuid.uuid4(), {"question": "q"})
+        await _asked(path, uuid.uuid4(), {"question": "q"})
     assert route._TURNS_OF == {ANOTHER: 2}
 
 
@@ -394,7 +479,7 @@ async def test_a_turn_that_cannot_begin_gives_its_place_back(
     """One place, not the others its person holds."""
     user = uuid.uuid4()
     _use(_Script())
-    first = await _post(BUFFERED, user, {"question": "q"})
+    first = await _asked(BUFFERED, user, {"question": "q"})
     body = {"question": "q", "conversation_id": first.json()["conversation_id"]}
     monkeypatch.setattr(owner, name, _raises(exc))
     monkeypatch.setitem(route._TURNS_OF, ANOTHER, 2)
@@ -402,9 +487,9 @@ async def test_a_turn_that_cannot_begin_gives_its_place_back(
     if status is None:
         # The app's middleware turns the cancellation into a RuntimeError of its own.
         with pytest.raises(RuntimeError):
-            await _post(path, user, body)
+            await _asked(path, user, body)
     else:
-        refused = await _post(path, user, body)
+        refused = await _asked(path, user, body)
         assert (refused.status_code, refused.json()) == (status, {"detail": detail})
     assert route._TURNS_OF == {ANOTHER: 2, user: 2}
 
@@ -421,7 +506,7 @@ async def test_a_question_over_the_bound_is_refused_before_anything_is_read(
     monkeypatch.setitem(route._TURNS_OF, user, 3)
     read = _raises(AssertionError("the database was read"))
     monkeypatch.setattr(route.usage_repo, "enforce_quota", read)
-    refused = await _post(path, user, {"question": "q"})
+    refused = await _asked(path, user, {"question": "q"})
     assert (refused.status_code, refused.json()) == (429, {"detail": TOO_MANY})
     assert route._TURNS_OF == {user: 3}
 
@@ -455,7 +540,20 @@ async def test_a_slow_reader_does_not_hold_the_turn_up(run):
 
 
 async def test_the_shutdown_waits_for_the_turns_the_server_cancelled(monkeypatch, caplog):
-    """And no longer than its bound."""
+    """For as long as they take, and no longer than its bound."""
+
+    async def ends_after(passes: int) -> None:
+        for _ in range(passes):
+            await asyncio.sleep(0)
+
+    # Ends that take a hundred passes of the loop and more, under a bound no pause of the
+    # host reaches: a wait that looks once, or stops at the first end, leaves one of them.
+    ending = {asyncio.create_task(ends_after(n)) for n in (100, 200)}
+    monkeypatch.setattr(route, "_RUNNING", ending)
+    await route.drain_turns(timeout=60)
+    assert all(task.done() for task in ending)
+    assert "ai_assistant_turns_not_ended" not in caplog.text
+
     ended = []
 
     async def slow_end(seconds: float):
@@ -466,13 +564,14 @@ async def test_the_shutdown_waits_for_the_turns_the_server_cancelled(monkeypatch
             ended.append(seconds)
             raise
 
-    quick, slow = (asyncio.create_task(slow_end(s)) for s in (0.05, 60))
+    # The quick one's end takes one pass of the loop, which no pause of the host lengthens.
+    quick, slow = (asyncio.create_task(slow_end(s)) for s in (0, 60))
     await asyncio.sleep(0)
     monkeypatch.setattr(route, "_RUNNING", {quick, slow})
     quick.cancel()
     slow.cancel()
     await route.drain_turns(timeout=0.3)
-    assert ended == [0.05] and not slow.done()
+    assert ended == [0] and not slow.done()
     (line,) = [r for r in caplog.records if r.getMessage() == "ai_assistant_turns_not_ended"]
     assert (line.count, line.timeout_s) == (1, 0.3)
     slow.cancel()
