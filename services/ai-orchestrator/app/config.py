@@ -52,9 +52,10 @@ class Settings(HerdBaseSettings):
     # immediately instead of spending a second provider call. Replaces the
     # old hardcoded MAX_REPAIR_ATTEMPTS constant in app/services/generator.py.
     ai_generate_max_repairs: int = Field(default=2, ge=0, le=5)
-    # Issue #2034 (AI-PROV-22): the bounds on the model requests of the four
-    # structured calls (topology proposal, template identity, recipe draft, purpose
-    # classification). Each request may take at most ai_structured_call_timeout_s,
+    # Issue #2034 (AI-PROV-22): the bounds on the model requests of the seven
+    # structured calls (topology proposal, template identity, recipe draft, device plan,
+    # mapping of columns, proposed template, purpose classification). Each request may take
+    # at most ai_structured_call_timeout_s,
     # and every request of one route request ends by ai_structured_deadline_s after
     # the first one was sent. The defaults assume a server that writes about 30 output
     # tokens a second (not measured); a slower one needs both raised together

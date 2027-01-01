@@ -1,11 +1,12 @@
-"""Issue #2034, unit: the bounds on the five structured calls' model requests
+"""Issue #2034, unit: the bounds on the seven structured calls' model requests
 (AI-PROV-22).
 
 Every request of propose_topology, suggest_template_identity, draft_recipe, draft_devices,
-map_columns, and classify_purpose goes through AIClient._structured_request, which gives the
-provider AI_STRUCTURED_CALL_TIMEOUT_S (cut to what is left of the deadline) and runs the request
-under one deadline per client, AI_STRUCTURED_DEADLINE_S from the first request. A
-request that would start after the deadline is never sent.
+map_columns, propose_template, and classify_purpose goes through
+AIClient._structured_request, which gives the provider AI_STRUCTURED_CALL_TIMEOUT_S (cut to
+what is left of the deadline) and runs the request under one deadline per client,
+AI_STRUCTURED_DEADLINE_S from the first request. A request that would start after the deadline
+is never sent.
 
 The providers here are stand-ins for the LLMProvider protocol: one that never answers
 and ignores `timeout_s` (only the deadline can end it), and one that honors `timeout_s`

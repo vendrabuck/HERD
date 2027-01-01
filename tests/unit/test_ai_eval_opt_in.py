@@ -1,7 +1,7 @@
 """AI-EVAL-1 (issue #1040): the AI generate evaluation suite is opt-in.
 
-The live suite skips at module level unless HERD_AI_EVAL=1, no gate or CI
-workflow sets that variable or runs the `ai-eval` target, and the suite never
+Each live suite skips at module level unless HERD_AI_EVAL=1, no gate or CI
+workflow sets that variable or runs the `ai-eval` target, and no suite
 asserts a pass rate (it is a measurement, not a gate). Static checks only, so
 this runs in the repo-root unit suite with no stack.
 """
@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-EVAL_SUITE = REPO_ROOT / "tests" / "ai_eval" / "test_generate_eval.py"
+EVAL_SUITES = sorted((REPO_ROOT / "tests" / "ai_eval").glob("test_*.py"))
 MAKEFILE = REPO_ROOT / "Makefile"
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 
@@ -39,13 +39,16 @@ def _module_level_skip_guards(tree: ast.Module) -> list[ast.If]:
 
 
 def test_eval_suite_skips_at_module_level_unless_opted_in():
-    tree = ast.parse(EVAL_SUITE.read_text())
-    assert len(_module_level_skip_guards(tree)) == 1
+    assert [path.name for path in EVAL_SUITES] == [
+        "test_generate_eval.py",
+        "test_template_proposal_eval.py",
+    ]
+    for path in EVAL_SUITES:
+        assert len(_module_level_skip_guards(ast.parse(path.read_text()))) == 1, path.name
 
 
 def test_eval_suite_never_asserts_a_pass_rate():
-    tree = ast.parse(EVAL_SUITE.read_text())
-    for node in ast.walk(tree):
+    for node in (n for path in EVAL_SUITES for n in ast.walk(ast.parse(path.read_text()))):
         if isinstance(node, ast.Assert):
             text = ast.unparse(node.test)
             assert "passed" not in text and "pass_rate" not in text, text
