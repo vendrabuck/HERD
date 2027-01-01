@@ -1,0 +1,2 @@
+- Tests: The test that a later step of a device plan's confirm gives the plan time again no longer fails when a second of the clock ends while it runs. It stood one second inside the step's 30, and SQLite, which the unit suites run on, counts whole seconds; it stands ten seconds inside now. A new test holds the database's clock still and judges the end of a step's time to the microsecond, in both directions.
+- Docs: `docs/specs/TESTING.md` states how a test stands near a time limit that the database's clock judges.
