@@ -4071,7 +4071,8 @@ a plan yet.
   them, is 422 and never left out without a word. The values are read as inventory's own schema
   reads them, an empty description or part number as none. Every template that schema takes, with
   these parts, makes a plan, unless a secret comes with a default or with choices or the answers
-  of one key differ (AI-NEW-11), the driver cannot be used (AI-NEW-12), or the name is taken. \
+  of one key differ (AI-NEW-11), the driver cannot be used (AI-NEW-12), or the name is taken or
+  differs from a stored one only by spaces at its start or end (INV-BULK-31). \
   Enforced in: `services/ai-orchestrator/app/routes/device_plan_templates.py` (`plan_new_template`); `services/ai-orchestrator/app/services/device_plan_template.py` (`TemplatePlanRequest`, `GivenSection`, `GivenField`, `planned_template`) \
   Pinned by: `tests/unit/test_planned_template_parity.py` (`test_every_template_inventory_takes_makes_a_plan_and_is_created_as_it_was_sent`, `test_both_services_name_the_parts_the_kinds_and_the_refusals_alike`); `services/ai-orchestrator/tests/test_device_plan_template.py` (`test_another_type_of_template_is_refused_for_its_type`, `test_a_part_that_would_be_left_out_is_refused`); `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_what_is_planned_rehearsed_and_written_is_what_the_person_sent`, `test_a_dynamic_or_a_port_template_is_refused_in_its_own_sentence`); `tests/integration/test_admin_assistant_templates.py` (`test_a_user_plans_no_template`)
 - **AI-NEW-11.** Of every field but a boolean the person says whether it holds a password or
