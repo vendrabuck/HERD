@@ -17,6 +17,10 @@
       "/admin/plans/table/columns"
     ],
     [
+      "POST",
+      "/admin/plans/template/proposal"
+    ],
+    [
       "GET",
       "/admin/plans/{plan_id}"
     ],
@@ -556,6 +560,32 @@
       ],
       "type": "object"
     },
+    "ProposalMarks": {
+      "properties": {
+        "model": "array",
+        "name": "array",
+        "part_number": "array",
+        "vendor": "array"
+      },
+      "required": [
+        "model",
+        "name",
+        "part_number",
+        "vendor"
+      ],
+      "type": "object"
+    },
+    "ProposedChoice": {
+      "properties": {
+        "marks": "array",
+        "value": "string"
+      },
+      "required": [
+        "marks",
+        "value"
+      ],
+      "type": "object"
+    },
     "ProposedDevice": {
       "properties": {
         "config": "anyOf",
@@ -593,6 +623,36 @@
         "element_type",
         "label",
         "role"
+      ],
+      "type": "object"
+    },
+    "ProposedField": {
+      "properties": {
+        "key": "string",
+        "label": "string",
+        "options": "anyOf",
+        "required": "boolean",
+        "secret": "anyOf",
+        "type": "string"
+      },
+      "required": [
+        "key",
+        "label",
+        "options",
+        "required",
+        "secret",
+        "type"
+      ],
+      "type": "object"
+    },
+    "ProposedSection": {
+      "properties": {
+        "fields": "array",
+        "name": "string"
+      },
+      "required": [
+        "fields",
+        "name"
       ],
       "type": "object"
     },
@@ -794,6 +854,40 @@
         "rows_over_lines",
         "separator",
         "short_lines"
+      ],
+      "type": "object"
+    },
+    "TemplateProposalRequest": {
+      "properties": {
+        "text": "string"
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "TemplateProposalResponse": {
+      "properties": {
+        "description": "anyOf",
+        "explanation": "string",
+        "marks": "#/components/schemas/ProposalMarks",
+        "masked_lines": "array",
+        "model": "anyOf",
+        "name": "anyOf",
+        "part_number": "anyOf",
+        "sections": "array",
+        "vendor": "anyOf"
+      },
+      "required": [
+        "description",
+        "explanation",
+        "marks",
+        "masked_lines",
+        "model",
+        "name",
+        "part_number",
+        "sections",
+        "vendor"
       ],
       "type": "object"
     },
