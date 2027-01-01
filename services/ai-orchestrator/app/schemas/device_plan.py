@@ -1,8 +1,9 @@
-"""Requests and answers of the plans of devices (ADR 0020, issues #2592 and #2608).
+"""Requests and answers of the plans of devices (ADR 0020, issues #2592, #2608, and #2622).
 
 No answer holds a password or a template's password default: a row names the fields that
 wait for one, and a password field says only that the template fills it. What only a plan
-from a table has (`source_table`, a row's `source`) is left out of the answer of any other.
+from a table has (`source_table`, a row's `source`), and what only one that creates a template
+has (`creates_template`, `new_template`), is left out of the answer of any other.
 """
 
 import uuid
@@ -11,9 +12,10 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from herd_common.column_text import refuse_nul_deep
-from pydantic import AfterValidator, BaseModel, Field, StrictStr
+from pydantic import AfterValidator, BaseModel, Field, StrictInt, StrictStr
 
 from app.models.device_plan import DevicePlan
+from app.schemas.device_plan_template import NewTemplate, new_template
 from app.services.device_plan_columns import HeldBack, ShownColumn
 from app.services.device_plan_results import Results, RowOutcome, in_utc, outcome_counts
 from app.services.device_plan_shapes import CellShape
@@ -49,8 +51,24 @@ TypedPasswords = Annotated[
 ]
 
 
+Count = Annotated[StrictInt, Field(ge=0)]
+
+
+class PlanWrites(BaseModel):
+    """How many of each kind of thing the confirm creates, as the page showed them."""
+
+    template: Count
+    devices: Count
+    groups: Count
+
+
 class ConfirmPlanRequest(BaseModel):
     fingerprint: str = Field(min_length=1, max_length=64)
+    writes: PlanWrites | None = Field(
+        default=None,
+        description="Needed for a plan that creates more than devices: what was shown to the "
+        "person. Missing or with other counts, nothing is created.",
+    )
     passwords: Annotated[TypedPasswords, AfterValidator(refuse_nul_deep)] = Field(
         default={}, repr=False, description="Field key to the password for every row."
     )
@@ -146,6 +164,10 @@ def _is_none(value: Any) -> bool:
     return value is None
 
 
+def _is_false(value: Any) -> bool:
+    return value is False
+
+
 class RowSource(BaseModel):
     """Where a row of a table came from, and what a person should look at."""
 
@@ -214,7 +236,14 @@ class PlanSummary(BaseModel):
     mine: bool
     person: str
     template_name: str
-    topology_type: TopologyType
+    creates_template: bool = Field(
+        default=False,
+        exclude_if=_is_false,
+        description="Only in a plan that creates the template it names.",
+    )
+    topology_type: TopologyType | None = Field(
+        description="Null only in a plan that creates a template and holds no devices."
+    )
     devices: int
     refused: int = Field(description="Rows the rehearsal refused; a confirm never sends them.")
     outcomes: dict[RowOutcome, int] = Field(
@@ -242,6 +271,9 @@ class PlanResponse(PlanSummary):
     source_table: SourceTable | None = Field(
         default=None, exclude_if=_is_none, description="Only in a plan made from a table."
     )
+    new_template: NewTemplate | None = Field(
+        default=None, exclude_if=_is_none, description="Only in a plan that creates a template."
+    )
 
 
 class PlanPage(BaseModel):
@@ -261,6 +293,8 @@ def _summary(
         "mine": plan.person_id == reader,
         "person": plan.person_name,
         "template_name": plan.template_name,
+        # The one or the other (`ck_device_plans_one_template`), and the list reads this one.
+        "creates_template": plan.template_id is None,
         "topology_type": plan.topology_type,
         "devices": plan.device_count,
         "refused": plan.refused_count,
@@ -301,6 +335,7 @@ def plan_response(plan: DevicePlan, results: Results | None, reader: uuid.UUID) 
         masked_lines=plan.masked_lines,
         problem=plan.problem,
         source_table=plan.source_table,
+        new_template=new_template(plan),
     )
 
 

@@ -297,6 +297,8 @@ NOT_IN_THE_DATA = {
     "POST /api/ai/admin/plans/table [500 devices]": _DEVICE_PLANS_ONLY,
     "POST /api/ai/admin/plans/[id]/confirm [500 devices]": _DEVICE_PLANS_ONLY,
     "GET /api/inventory/devices [beside a table of 500]": _DEVICE_PLANS_ONLY,
+    "POST /api/ai/admin/plans/template [60 fields]": _DEVICE_PLANS_ONLY,
+    "POST /api/ai/admin/plans/[id]/confirm [a template]": _DEVICE_PLANS_ONLY,
     "GET /api [assistant turn setup]": _ASSISTANT_TURNS_ONLY,
     "POST /api [assistant turn setup]": _ASSISTANT_TURNS_ONLY,
     "PUT /api [assistant turn setup]": _ASSISTANT_TURNS_ONLY,

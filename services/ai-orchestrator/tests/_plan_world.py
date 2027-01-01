@@ -1,5 +1,6 @@
 """The world the device plan tests run in: the real app and its real `AIClient`, a model
-that answers what a test says, and an inventory that keeps devices by the import's rules.
+that answers what a test says, and an inventory that keeps devices and templates by the
+imports' rules.
 
 `Model` stands where the provider does, so the structured call, its tool, and the stop
 reason are the product's own; it keeps every request. `Inventory` answers the routes the
@@ -122,6 +123,43 @@ def template(**changes: Any) -> dict[str, Any]:
     }
 
 
+ONE_TEMPLATE = {"template": 1, "devices": 0, "groups": 0}
+DRIVER_ID = "d21e0000-0000-4000-8000-000000000001"
+
+
+def driver(**changes: Any) -> dict[str, Any]:
+    return {"id": DRIVER_ID, "name": "eos-ssh", "connection_type": "L2", **changes}
+
+
+def given_field(key: str, kind: str = "string", **parts: Any) -> dict[str, Any]:
+    """A field of a template as a person sends it, answered as its kind suggests."""
+    answer = {} if kind == "boolean" else {"secret": kind == "password"}
+    return {"key": key, "label": f"The {key}", "type": kind, **answer, **parts}
+
+
+def given_template(**changes: Any) -> dict[str, Any]:
+    """The body of `POST /admin/plans/template`: one field of each kind."""
+    return {
+        "name": "Arista 7280",
+        "driver_id": DRIVER_ID,
+        "vendor": "Arista",
+        "model": "7280SR3",
+        "sections": [
+            {
+                "name": "Login",
+                "fields": [
+                    given_field("ip", required=True),
+                    given_field("port", "number", default=22),
+                    given_field("role", "dropdown", options=["leaf", "spine"], default="leaf"),
+                    given_field("lab_owned", "boolean", default=True),
+                    given_field("password", "password", required=True),
+                ],
+            }
+        ],
+        **changes,
+    }
+
+
 def token(role: str = "admin", person: uuid.UUID = ADMIN, seconds: int = 300) -> str:
     return jwt.encode(
         {
@@ -219,6 +257,19 @@ class Inventory:
     # The same for the list of one template's devices.
     on_list: Callable[[httpx.Request, httpx.Response], Any] | None = None
 
+    # Of plans that create a template (issue #2622): the drivers by id, the templates by name in
+    # the order they were stored, and each request with a body, its path first.
+    drivers: dict[str, Any] = field(default_factory=lambda: {DRIVER_ID: driver()})
+    templates: dict[str, dict[str, Any]] = field(default_factory=dict)
+    template_bodies: list[tuple[str, Any]] = field(default_factory=list)
+    on_template_rehearsal: Callable[[Any, httpx.Response], Any] | None = None
+    on_template_import: Callable[[Any, httpx.Response], Any] | None = None
+    on_templates: Callable[[httpx.Request, httpx.Response], Any] | None = None
+
+    @property
+    def template_writes(self) -> list[Any]:
+        return [body for path, body in self.template_bodies if path == "/templates/import"]
+
     @property
     def writes(self) -> list[Import]:
         return [sent for sent in self.imports if not sent.dry_run]
@@ -237,6 +288,74 @@ class Inventory:
             "created_by": str(person) if person else None,
             "created_at": (at or datetime.now(UTC) + timedelta(seconds=1)).isoformat(),
         }
+
+    def store_template(
+        self,
+        row: dict[str, Any],
+        person: uuid.UUID | None = ADMIN,
+        at: datetime | None = None,
+        **changes: Any,
+    ) -> dict[str, Any]:
+        """A template as inventory stores the import's `row`, and answers it."""
+        by_name = {d["name"]: d["id"] for d in self.drivers.values() if isinstance(d, dict)}
+        plain = {key: value for key, value in row.items() if key != "driver_name"}
+        stamp = (at or datetime.now(UTC) + timedelta(seconds=1)).isoformat()
+        stored = {
+            **plain,
+            "id": str(uuid.uuid4()),
+            "driver_id": by_name.get(row.get("driver_name")),
+            "driver_name": row.get("driver_name"),
+            "icon": None,
+            "poll_interval_seconds": None,
+            "created_by": str(person) if person else None,
+            "modified_by": None,
+            "created_at": stamp,
+            "updated_at": stamp,
+            **changes,
+        }
+        self.templates[stored["name"]] = stored
+        return stored
+
+    async def _get_driver(self, request: httpx.Request) -> Any:
+        self.requests.append(request)
+        found = self.drivers.get(request.url.path.rsplit("/", 1)[1])
+        if found is None:
+            return httpx.Response(404, json={"detail": "Driver not found"})
+        return httpx.Response(200, json=found) if isinstance(found, dict) else self._end(found)
+
+    async def _take_templates(self, request: httpx.Request) -> Any:
+        """The rehearsal of templates and devices, and the import of templates."""
+        self.requests.append(request)
+        path, content = request.url.path, _uploaded(request)
+        self.template_bodies.append((path, content))
+        is_rehearsal = path == "/import/rehearsal"
+        rows = []
+        for index, row in enumerate(content["templates"] if is_rehearsal else content):
+            answer = {"row": index, "identity": row["name"] or None, "action": "create"}
+            if row["name"] in self.templates:
+                taken = f"Template with name '{row['name']}' already exists"
+                answer |= {"action": "reject", "reason": taken}
+            elif not is_rehearsal:
+                token = request.headers["authorization"].split()[1]
+                claims = jwt.decode(token, options={"verify_signature": False})
+                self.store_template(row, uuid.UUID(claims["sub"]))
+            rows.append(answer)
+        report = {"dry_run": is_rehearsal, "rows": rows}
+        if is_rehearsal:
+            report = {"templates": report, "devices": {"dry_run": True, "rows": []}}
+        honest = httpx.Response(200, json=report)
+        change = self.on_template_rehearsal if is_rehearsal else self.on_template_import
+        end = change(content, honest) if change else honest
+        return self._end(await end if hasattr(end, "__await__") else end)
+
+    def _list_templates(self, request: httpx.Request) -> Any:
+        self.requests.append(request)
+        skip, limit = (int(request.url.params[key]) for key in ("skip", "limit"))
+        newest = sorted(
+            reversed(self.templates.values()), key=lambda t: t["created_at"], reverse=True
+        )
+        honest = httpx.Response(200, json={"items": newest[skip : skip + limit]})
+        return self._end(self.on_templates(request, honest) if self.on_templates else honest)
 
     async def _get_template(self, request: httpx.Request) -> Any:
         self.requests.append(request)
@@ -312,6 +431,10 @@ class Inventory:
         router.get(url__startswith=f"{INVENTORY}/templates/").mock(side_effect=self._get_template)
         router.post(f"{INVENTORY}/devices/import").mock(side_effect=self._import)
         router.get(f"{INVENTORY}/devices").mock(side_effect=self._search)
+        router.get(url__startswith=f"{INVENTORY}/drivers/").mock(side_effect=self._get_driver)
+        router.get(f"{INVENTORY}/templates").mock(side_effect=self._list_templates)
+        for path in ("/templates/import", "/import/rehearsal"):
+            router.post(f"{INVENTORY}{path}").mock(side_effect=self._take_templates)
 
 
 @dataclass
@@ -328,6 +451,24 @@ class World:
         resp = await self.draft(text)
         assert resp.status_code == 201, resp.text
         return resp.json()
+
+    async def plan_template(self, sent_headers: dict | None = None, **changes: Any):
+        body = given_template(**changes)
+        return await self.client.post(
+            "/admin/plans/template", json=body, headers=sent_headers or headers()
+        )
+
+    async def template_plan(self, **changes: Any) -> dict[str, Any]:
+        resp = await self.plan_template(**changes)
+        assert resp.status_code == 201, resp.text
+        return resp.json()
+
+    async def confirm_template(
+        self, plan: dict[str, Any], sent_headers: dict | None = None, **body: Any
+    ):
+        """A confirm that names the one template, with nothing typed."""
+        body = {"passwords": {}, "writes": ONE_TEMPLATE, **body}
+        return await self.confirm(plan, sent_headers, **body)
 
     async def confirm(self, plan: dict[str, Any], sent_headers: dict | None = None, **body: Any):
         body = {"fingerprint": plan["fingerprint"], "passwords": {"password": TYPED}, **body}
