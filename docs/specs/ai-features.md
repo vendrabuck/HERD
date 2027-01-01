@@ -3482,7 +3482,7 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   answer is 502 `list_not_checked`, for a 401 too, since the page answers a 401 by sending
   the request again. For any other refusal the message holds inventory's own sentence, ended
   with a period where it has none, and then that no plan was made. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`_rehearse`, `rehearsed`, `_why_refused`, `not_checked`); `services/ai-orchestrator/app/services/device_plan_bodies.py` (`rehearsal_items`); `services/ai-orchestrator/app/services/device_plan_results.py` (`read_report`, `is_database_failure`, `NOT_REHEARSED_TEXT`) \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_rehearsal.py` (`rehearse_devices`, `_rehearsed`, `_why_refused`, `_not_checked`); `services/ai-orchestrator/app/services/device_plan_bodies.py` (`rehearsal_items`); `services/ai-orchestrator/app/services/device_plan_results.py` (`read_report`, `is_database_failure`, `NOT_REHEARSED_TEXT`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_draft_is_rehearsed_stored_and_answered_and_creates_nothing`, `test_a_row_the_busy_database_did_not_judge_is_not_said_to_be_refused`, `test_no_plan_is_made_of_a_list_that_was_not_checked`, `test_a_rehearsal_refused_whole_says_so_and_makes_no_plan`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_the_stand_in_is_put_into_a_copy_for_the_rehearsal_only`)
 - **AI-PLAN-9.** What a plan shows is stored once and never changes, but that its confirm
   removes the explanation (AI-PLAN-16). A refinement is a new plan that names the one it
@@ -3566,7 +3566,7 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   was not honored. In a rehearsal it makes no plan and answers 502 `create_only_not_honored`,
   naming the devices. After a confirm the row says `changed_existing`, the plan's `problem`
   names the devices, and an error is logged. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`_rehearse`, `confirm`); `services/ai-orchestrator/app/services/device_plan_results.py` (`changed_names`) \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_rehearsal.py` (`_reasons`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`_write_devices`); `services/ai-orchestrator/app/services/device_plan_results.py` (`changed_names`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_rehearsal_that_would_change_a_device_is_an_error_of_the_whole_plan`, `test_a_write_that_changed_a_device_is_told_loudly`)
 
 - **AI-PLAN-18.** The page is Create with AI, `/admin/create-with-ai`, under Administration,
@@ -4166,7 +4166,7 @@ a plan yet.
   inventory's database, an answer that does not report exactly this template, no answer, and a
   refusal of the whole request are 502 `list_not_checked`; `update` or `skip` is 502
   `create_only_not_honored`. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_template_flow.py` (`plan_template`, `_rehearse`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`rehearsed`, `not_checked`); `services/ai-orchestrator/app/services/device_plan_results.py` (`read_report`) \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_template_flow.py` (`plan_template`); `services/ai-orchestrator/app/services/device_plan_rehearsal.py` (`rehearse_template`, `_refuse_unless_created`, `_rehearsed`, `_not_checked`); `services/ai-orchestrator/app/services/device_plan_results.py` (`read_report`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_only_a_template_the_rehearsal_would_create_makes_a_plan`); `tests/unit/test_planned_template_parity.py` (`test_the_rehearsal_and_the_import_say_the_same_of_every_planned_template`); `tests/integration/test_admin_assistant_templates.py` (`test_inventory_says_what_a_template_may_not_hold`, `test_a_template_name_taken_after_the_review_keeps_its_template`)
 - **AI-NEW-14.** A confirm names what it creates: `writes`, with the counts `template`, `devices`
   (the rows a confirm sends), and `groups`. For a plan that creates more than devices a missing

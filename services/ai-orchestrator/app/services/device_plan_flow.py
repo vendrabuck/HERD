@@ -22,7 +22,7 @@ from typing import Any
 import httpx
 from fastapi import HTTPException, status
 from herd_common.read_transaction import end_read_transaction
-from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
+from herd_common.upstream_body import UpstreamBodyUnusable
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.device_plan import OPEN, DevicePlan
@@ -37,7 +37,6 @@ from app.services.ai_client import (
     AIReplyCutError,
     AIReplyNotWholeError,
 )
-from app.services.committer import Outcome, outcome_of
 from app.services.device_plan import (
     MAX_DEVICES,
     DraftedDevice,
@@ -57,19 +56,16 @@ from app.services.device_plan import (
     user_message,
     with_refusals,
 )
-from app.services.device_plan_bodies import confirmed_items, rehearsal_items
+from app.services.device_plan_bodies import confirmed_items
+from app.services.device_plan_rehearsal import rehearse_devices
 from app.services.device_plan_results import (
-    NOT_REHEARSED_TEXT,
     FoundDevice,
-    ReportRow,
     Results,
     RowOutcome,
     StepEnd,
     changed_names,
     in_utc,
-    is_database_failure,
-    read_report,
-    refusal_reason,
+    named,
     results_of_import,
     results_of_stopped,
     settled,
@@ -305,8 +301,8 @@ async def rehearse_and_store(
     masked_lines: list[int],
 ) -> DevicePlan:
     await end_read_transaction(db)
-    reasons = await _rehearse(
-        person, accepted_rows(rows), basis.template["name"], basis.topology_type
+    reasons = await rehearse_devices(
+        person.token, accepted_rows(rows), basis.template["name"], basis.topology_type
     )
     rows = with_refusals(rows, reasons)
     plan = DevicePlan(
@@ -336,75 +332,6 @@ def content_of(plan: DevicePlan) -> PlanContent:
     shown["template_id"] = str(plan.template_id) if plan.template_id else None
     shown["from_plan_id"] = str(plan.from_plan_id) if plan.from_plan_id else None
     return PlanContent(**shown)
-
-
-async def _rehearse(
-    person: Person, rows: list[dict[str, Any]], template_name: str, topology_type: str
-) -> dict[int, str]:
-    """Inventory's own dry run of the rows: the reason of each row it refused. PlanRefused
-    when it did not judge the rows, or said that it would change a device."""
-    items = rehearsal_items(rows, template_name, topology_type)
-    end = await inventory.send_import(person.token, items, dry_run=True)
-    [report] = rehearsed(end, "list", {None: [row["name"] for row in rows]})
-    judged = list(zip(rows, report, strict=True))
-    changed = [row["name"] for row, answer in judged if answer.action in ("update", "skip")]
-    if changed:
-        logger.error("device_plan_create_only_not_honored", extra={"rows": len(changed)})
-        raise PlanRefused(
-            502,
-            "create_only_not_honored",
-            "The inventory would change devices that exist instead of refusing their names: "
-            f"{_named(changed)}. No plan was made and nothing was changed.",
-        )
-    return {
-        row["number"]: NOT_REHEARSED_TEXT if is_database_failure(answer.reason) else answer.reason
-        for row, answer in judged
-        if answer.action == "reject"
-    }
-
-
-def rehearsed(
-    end: httpx.Response | Exception, what: str, asked: Mapping[str | None, list[str]]
-) -> list[list[ReportRow]]:
-    """The reports a rehearsal answered, or PlanRefused when it did not judge the rows. `asked`
-    holds the names of the rows by the part of the answer that reports them, None for the whole
-    of it; `what` is what was to be checked, for the sentence."""
-    outcome = outcome_of(end)
-    if outcome is Outcome.REFUSED:
-        raise not_checked(_why_refused(end), what)
-    if outcome is not Outcome.DONE:
-        raise not_checked("The inventory did not answer.", what)
-    try:
-        body = read_json_body(end, expect=dict)
-        return [
-            read_report(body if part is None else body.get(part), names, dry_run=True)
-            for part, names in asked.items()
-        ]
-    except UpstreamBodyUnusable as exc:
-        logger.warning("device_plan_rehearsal_unusable", extra={"reason": exc.reason})
-        raise not_checked("The inventory's answer could not be read.", what) from exc
-
-
-def _why_refused(resp: httpx.Response) -> str:
-    if resp.status_code == status.HTTP_401_UNAUTHORIZED:
-        return "Your sign-in ended before the check."
-    reason = refusal_reason(resp)
-    # `not_checked` goes on with a sentence of its own, and most of inventory's have no period.
-    end = "" if reason.rstrip().endswith((".", "!", "?")) else "."
-    return f"The inventory refused the check: {reason.rstrip()}{end}"
-
-
-def not_checked(why: str, what: str) -> PlanRefused:
-    return PlanRefused(
-        502,
-        "list_not_checked",
-        f"{why} The {what} could not be checked, so no plan was made. Try again.",
-    )
-
-
-def _named(names: list[str]) -> str:
-    rest = f" and {len(names) - 5} more" if len(names) > 5 else ""
-    return f"{', '.join(names[:5])}{rest}"
 
 
 # --- Confirming ---------------------------------------------------------------------------
@@ -566,7 +493,7 @@ async def _write_devices(
         )
         problem = (
             "The inventory changed devices that existed already instead of refusing their "
-            f"names: {_named(changed)}. Check them, and tell whoever runs this HERD."
+            f"names: {named(changed)}. Check them, and tell whoever runs this HERD."
         )
     return await store.store_results(db, plan.id, results, problem, ends={DEVICES: step_end})
 

@@ -1,14 +1,12 @@
 """The steps of planning a new template, in their order (ADR 0020, issue #2622).
 
 The person's whole template, with an answer for each field, is judged, its driver read, and
-what would be written rehearsed, before a plan is stored. No model is asked. A template the
-rehearsal refused makes no plan, so no stored plan holds one. The confirm is
-`device_plan_flow.confirm`.
+what would be written rehearsed (`device_plan_rehearsal.py`), before a plan is stored. No model
+is asked. The confirm is `device_plan_flow.confirm`.
 """
 
 from __future__ import annotations
 
-import logging
 import uuid
 from dataclasses import asdict
 
@@ -19,20 +17,15 @@ from app.models.device_plan import OPEN, DevicePlan
 from app.services import device_plan_inventory as inventory
 from app.services import device_plan_store as store
 from app.services.device_plan import PlanRefused, fingerprint, template_fields
-from app.services.device_plan_flow import Person, content_of, not_checked, rehearsed
-from app.services.device_plan_results import is_database_failure
+from app.services.device_plan_flow import Person, content_of
+from app.services.device_plan_rehearsal import rehearse_template
 from app.services.device_plan_template import (
     HYPERVISOR_DRIVER,
     Driver,
-    PlannedTemplate,
     TemplatePlanRequest,
-    import_row,
     planned_sections,
     planned_template,
 )
-from app.services.refusal_text import SENTENCE_MAX_LENGTH, bounded
-
-logger = logging.getLogger(__name__)
 
 
 async def plan_template(db: AsyncSession, person: Person, given: TemplatePlanRequest) -> DevicePlan:
@@ -40,7 +33,7 @@ async def plan_template(db: AsyncSession, person: Person, given: TemplatePlanReq
     await end_read_transaction(db)
     sections = planned_sections(given.sections)
     planned = planned_template(given, sections, await _driver(person, given.driver_id))
-    await _rehearse(person, planned)
+    await rehearse_template(person.token, planned)
     stored = planned.stored()
     plan = DevicePlan(
         person_id=person.id,
@@ -73,28 +66,3 @@ async def _driver(person: Person, driver_id: uuid.UUID) -> Driver:
             "device. No plan was made.",
         )
     return driver
-
-
-async def _rehearse(person: Person, planned: PlannedTemplate) -> None:
-    """Inventory's rehearsal of the template. It returns only when inventory would create it."""
-    end = await inventory.send_rehearsal(person.token, [import_row(planned)], [])
-    asked = {"templates": [planned.name], "devices": []}
-    [[answer], _no_device] = rehearsed(end, "template", asked)
-    if answer.action == "create":
-        return
-    if answer.action != "reject":
-        logger.error("device_plan_create_only_not_honored", extra={"rows": 1})
-        raise PlanRefused(
-            502,
-            "create_only_not_honored",
-            "The inventory would change a template that exists instead of refusing its name: "
-            f"{planned.name}. No plan was made and nothing was changed.",
-        )
-    if is_database_failure(answer.reason):
-        raise not_checked("The inventory could not finish the check.", "template")
-    reason = bounded(answer.reason, SENTENCE_MAX_LENGTH)
-    raise PlanRefused(
-        422,
-        "template_refused",
-        f"The inventory refused the template, so no plan was made: {reason}",
-    )
