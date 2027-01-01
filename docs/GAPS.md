@@ -278,11 +278,13 @@ nightly say nothing about them.
   ADR 0016 phase 5b) and ci.yml's integration job boots it too, but neither runs
   this suite. Target: a `make test-auth-oidc` step
   in `.github/workflows/nightly.yml` after the existing `make oidc-up` step.
-- **[LOW] Real-model assistant tests and the generation measurement, by decision.** The
+- **[LOW] Real-model assistant tests and the AI measurements, by decision.** The
   tests marked `ai_model` run only through `make test-integration-ai`, and the
-  measurement under `tests/ai_eval/` only through `make ai-eval`; both need a stack with a
-  real provider. The nightly deselects the first (`-m "not ai_model"`), and no gate calls
-  either.
+  measurements under `tests/ai_eval/` (generation, and the proposal of a device template)
+  only through `make ai-eval`; both need a stack with a real provider. The nightly
+  deselects the first (`-m "not ai_model"`), and no gate calls either. No measurement
+  scores how a real model fills a plan of devices or maps the columns of a table (issue
+  #2633).
 - **[LOW] Live OpenAI-compatible provider smoke.**
   `services/ai-orchestrator/tests/integration/test_vllm_live.py` (2 tests) skips
   through its module `pytestmark` unless `HERD_VLLM_BASE_URL` is set; no workflow,

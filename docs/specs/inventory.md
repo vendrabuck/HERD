@@ -2602,7 +2602,8 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   <label>` whatever the body says (issue #1575).
   The detail is rendered as text. Choosing another file, starting another run, or
   closing the dialog clears it. The dialog is shared with the devices, templates, and
-  topologies pages. \
+  topologies pages.
+  Known gap, see #2643. \
   Enforced in: `frontend/src/components/ui/BulkImportExport.tsx` (`BulkImportExport`); `frontend/src/lib/errors.ts` (`importErrorText`) \
   Pinned by: `frontend/src/test/components/BulkImportExport.test.tsx` (`runs a dry-run and shows the per-row reject report`, `infers csv format from the file extension`, `BulkImportExport refused import (issue #1575)`, `an import the database refused to end a deadlock says so`, `an import with no usable answer says what may have been imported`, `renders markup in a detail as text, never as HTML`, `clears the reason when another file is chosen`, `clears the reason when a later run succeeds`, `clears the reason when the dialog is closed`)
 - **INV-BULK-18.** A dry run is a full rehearsal: every row goes through the same create
@@ -3495,6 +3496,9 @@ INV-PORT-6, by a throwaway script against the service on SQLite with foreign key
 - Issue #2611: in a CSV import a quotation mark that is never closed takes the rest of the
   file into one cell, so the rows after it are not read as rows, and the report does not say
   so (INV-BULK-25).
+- Issue #2643: in the import dialog the answer of a run sent for one file is shown beside a
+  file chosen since, also after the dialog was closed and opened again, so the dry run of one
+  file can read as the other's (INV-BULK-17).
 
 (#1279 is resolved by INV-DRV-7.)
 
