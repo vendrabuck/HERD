@@ -295,6 +295,13 @@ async def test_only_a_template_the_rehearsal_would_create_makes_a_plan(world, an
     assert not world.inventory.template_writes
 
 
+async def test_a_reason_of_the_rehearsal_is_never_longer_than_its_limit(world):
+    """Inventory names every faulty field in one reason."""
+    world.inventory.on_template_rehearsal = lambda *_: _rehearsed("reject", "x" * 5000)
+    message = (await world.plan_template()).json()["detail"]["message"]
+    assert message.count("x") <= 1000
+
+
 async def test_a_plain_field_named_like_a_credential_is_planned_with_a_warning(world):
     """Beside the answer "no" alone: a yes or no was not asked, and a password is hidden."""
     fields = [
@@ -652,7 +659,8 @@ async def test_the_template_is_found_on_a_later_page_and_under_its_exact_name(wo
     late = datetime.now(UTC) + timedelta(hours=1)
     for number in range(500):
         world.inventory.store_template({"name": f"{NAME} {number}"}, OTHER_ADMIN, at=late)
-    world.inventory.store_template({"name": NAME.lower()}, OTHER_ADMIN, at=late)
+    for other in (NAME.lower(), f"{NAME} "):
+        world.inventory.store_template({"name": other}, OTHER_ADMIN, at=late)
     done = (await world.confirm_template(plan)).json()
     assert _end(done) == ("done", "created", None)
     pages = [r.url.params for r in world.inventory.requests if r.url.path == "/templates"]

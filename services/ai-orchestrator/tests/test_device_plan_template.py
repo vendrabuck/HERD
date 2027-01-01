@@ -122,6 +122,8 @@ def test_the_open_fields_are_named_wherever_they_stand():
         assert f"Not answered: 'k{s}{f}'. " in message
     many = [{**given_field(f"k{n}"), "secret": None} for n in range(8)]
     assert "'k0', 'k1', 'k2', 'k3', 'k4' and 3 more." in _refusal(_with_fields(*many)).message
+    endless = {**given_field("k" * 5000), "secret": None}
+    assert f"Not answered: '{'k' * 100}'. " in _refusal(_with_fields(endless)).message
 
 
 @pytest.mark.parametrize("kind", KINDS)
