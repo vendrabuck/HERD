@@ -112,6 +112,12 @@ async def test_an_answer_that_is_more_than_a_structure_is_refused(
 
 
 @needs_mock
+async def test_an_answer_given_twice_is_one_proposal(admin_client):
+    proposal = await _proposed(admin_client, "field: IP address\nherd-ai-mock:repeat-call")
+    assert list(_fields(proposal)) == ["ip_address"]
+
+
+@needs_mock
 async def test_a_slow_answer_is_waited_for(admin_client):
     started = time.monotonic()
     proposal = await _proposed(admin_client, "field: IP address\nherd-ai-mock:slow 2")

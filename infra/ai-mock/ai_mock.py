@@ -29,9 +29,14 @@ The scripts, chosen from the request:
   `other`, else on the first category; 0.2 on the first other category), and
   `suggest_identity` (vendor `HERD AI Mock`, the template name as the model,
   confidence `low`), `draft_devices` (issue #2592; "Drafting devices", below),
-  `map_columns` (issue #2608; "Mapping columns", below), and `propose_template` (issue
-  #2622; "Proposing a template", below). Any
-  other forced tool is unscripted. An Anthropic forced choice
+  `map_columns` (issue #2608; "Mapping columns", below), `propose_template` (issue
+  #2622; "Proposing a template", below), and `draft_recipe` (issue #2634: always the
+  package DRAFTED_DRIVER, which passes the product's validation, under the name
+  `herd-ai-mock-recipe`). Any
+  other forced tool is unscripted. A question that holds `herd-ai-mock:cut` gets the
+  call as an endpoint leaves it that met its token limit (issue #2634): under the stop
+  reason `max_tokens` the first half of the input's keys (Anthropic), under `length` the
+  first half of the arguments' text (OpenAI). An Anthropic forced choice
   (`tool_choice` of type `tool` or `any`) whose current question holds
   `herd-ai-mock:refuse-forced` is refused with HTTP 400 and FORCED_CHOICE_REFUSED_DETAIL,
   the error Anthropic documents for a model that does not support forced tool use
@@ -116,7 +121,8 @@ on a line of its own: `herd-ai-mock:password-as-text` proposes every password fi
 `string`, `herd-ai-mock:add-secret` gives the first field `secret: false`,
 `herd-ai-mock:add-default` gives it `default: INVENTED_VALUE`, `herd-ai-mock:add-driver` adds
 a `driver` to the template, `herd-ai-mock:many-fields` proposes MANY_FIELDS fields,
-`herd-ai-mock:second-call` answers with a second call of the tool, and
+`herd-ai-mock:second-call` answers with a second call of the tool that differs by its name,
+`herd-ai-mock:repeat-call` with the same call twice, and
 `herd-ai-mock:slow <seconds>` waits as for a draft. The explanation counts the fields.
 
 Before any script, the history must pair every tool call with its result as the
@@ -274,6 +280,8 @@ class Reply:
     calls: list[ToolCall] = field(default_factory=list)
     # Sent under the stop reason that ends a turn even when it holds calls.
     ends_turn: bool = False
+    # Sent as it stands at the token limit: a part of its calls, under that stop reason.
+    cut: bool = False
     # Waited before the answer is sent.
     delay_seconds: float = 0.0
 
@@ -312,9 +320,12 @@ def _built(conversation: Conversation, tool: str) -> Reply:
         delay = _slow_seconds(conversation.question)
     elif tool == "map_columns":
         delay = _slow_seconds("\n".join(c["header"] for c in _table_columns(conversation)))
-    if tool == "propose_template" and "second-call" in _scripts(conversation.question):
+    scripts = _scripts(conversation.question)
+    if tool == "propose_template" and "second-call" in scripts:
+        calls.append(ToolCall(tool, tool_input | {"name": "herd-ai-mock-second"}))
+    if tool == "propose_template" and "repeat-call" in scripts:
         calls.append(ToolCall(tool, tool_input))
-    return Reply(calls=calls, delay_seconds=delay)
+    return Reply(calls=calls, delay_seconds=delay, cut="cut" in scripts)
 
 
 def _scripts(question: str) -> set[str]:
@@ -610,6 +621,36 @@ def _mispropose(answer: dict[str, Any], script: str) -> None:
         answer["sections"] = [{"name": "General", "fields": many}]
 
 
+DRAFTED_DRIVER = """class Driver:
+    def __init__(self, context):
+        self.context = context
+
+    def login(self):
+        return {"success": True, "simulated": True}
+
+    def logout(self):
+        return {"success": True, "simulated": True}
+
+    def create_instance(self, **_):
+        name = "herd-" + str(self.context.get("HERD_request_id", ""))
+        return {"success": True, "instance_ref": name, "field_data": {}, "simulated": True}
+
+    def destroy_instance(self, instance_ref=None, **_):
+        return {"success": True, "keyed": instance_ref is None, "simulated": True}
+
+    def status(self):
+        return {"reachable": True, "simulated": True}
+"""
+
+
+def build_recipe(conversation: Conversation) -> dict[str, Any]:
+    return {
+        "driver_py": DRAFTED_DRIVER,
+        "driver_metadata": {"name": "herd-ai-mock-recipe", "version": "0.1.0"},
+        "explanation": "herd-ai-mock: a fixed recipe that only simulates",
+    }
+
+
 FORCED_TOOL_BUILDERS = {
     "propose_topology": build_topology,
     "classify_purpose": build_classification,
@@ -617,6 +658,7 @@ FORCED_TOOL_BUILDERS = {
     "draft_devices": build_devices,
     "map_columns": build_mapping,
     "propose_template": build_template,
+    "draft_recipe": build_recipe,
 }
 
 
@@ -1112,6 +1154,10 @@ def _call_id(prefix: str, conversation: Conversation, index: int) -> str:
     return f"{prefix}_mock_{conversation.assistant_turns}_{index}"
 
 
+def _first_half(tool_input: dict[str, Any]) -> dict[str, Any]:
+    return dict(list(tool_input.items())[: len(tool_input) // 2])
+
+
 def anthropic_message(conversation: Conversation, reply: Reply, input_tokens: int) -> dict:
     content: list[dict[str, Any]] = []
     if reply.text:
@@ -1122,16 +1168,17 @@ def anthropic_message(conversation: Conversation, reply: Reply, input_tokens: in
                 "type": "tool_use",
                 "id": _call_id("toolu", conversation, index),
                 "name": call.name,
-                "input": call.input,
+                "input": _first_half(call.input) if reply.cut else call.input,
             }
         )
+    stop_reason = "tool_use" if reply.calls and not reply.ends_turn else "end_turn"
     return {
         "id": f"msg_mock_{conversation.assistant_turns}",
         "type": "message",
         "role": "assistant",
         "model": MODEL,
         "content": content,
-        "stop_reason": "tool_use" if reply.calls and not reply.ends_turn else "end_turn",
+        "stop_reason": "max_tokens" if reply.cut else stop_reason,
         "stop_sequence": None,
         "usage": {
             "input_tokens": input_tokens,
@@ -1202,6 +1249,11 @@ def openai_completion(conversation: Conversation, reply: Reply, input_tokens: in
             }
             for index, call in enumerate(reply.calls)
         ]
+    if reply.cut:
+        for call in message["tool_calls"]:
+            written = call["function"]["arguments"]
+            call["function"]["arguments"] = written[: len(written) // 2]
+    finish_reason = "tool_calls" if reply.calls and not reply.ends_turn else "stop"
     output_tokens = _tokens(json.dumps(message))
     return {
         "id": f"chatcmpl-mock-{conversation.assistant_turns}",
@@ -1212,7 +1264,7 @@ def openai_completion(conversation: Conversation, reply: Reply, input_tokens: in
             {
                 "index": 0,
                 "message": message,
-                "finish_reason": "tool_calls" if reply.calls and not reply.ends_turn else "stop",
+                "finish_reason": "length" if reply.cut else finish_reason,
                 "logprobs": None,
             }
         ],
