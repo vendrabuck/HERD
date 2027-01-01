@@ -102,6 +102,7 @@ async def session_factory():
             connect_args={
                 "server_settings": {
                     "search_path": schema,
+                    "application_name": schema,
                     "idle_in_transaction_session_timeout": "30000",
                 }
             },
@@ -641,6 +642,19 @@ async def _apply(client, device_id, version_id, run_id, status, meanwhile=None):
         return await client.post(f"/devices/{device_id}/config-versions/{version_id}/apply")
 
 
+async def _until_waiting(session_factory, count: int) -> None:
+    """Returns once `count` sessions of this test wait for a row lock. A fixed wait would
+    take one that a busy host has not brought to its lock yet for one that waits there."""
+    waiting = text(
+        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+        "AND application_name = current_setting('application_name')"
+    )
+    async with asyncio.timeout(20), session_factory() as s:
+        while await s.scalar(waiting) != count:
+            await s.rollback()
+            await asyncio.sleep(0.02)
+
+
 def _assert_names_its_run(answer, version_id, run_id, status) -> None:
     assert answer.status_code == 200, answer.text
     assert answer.json() == {
@@ -695,9 +709,10 @@ async def test_an_apply_that_waits_for_the_delete_of_its_device_names_its_run(
                 select(Device.id).where(Device.id == device_id).with_for_update()
             )
         apply = asyncio.create_task(_apply(client, device_id, version_id, run_id, status))
-        done, _ = await asyncio.wait({apply}, timeout=BLOCK_SECONDS)
-        waits = status == "SUCCESS" or deleted == "before the write"
-        assert bool(done) is not waits
+        if status == "SUCCESS" or deleted == "before the write":
+            await _until_waiting(session_factory, 1)
+        else:
+            await asyncio.wait_for(asyncio.shield(apply), timeout=20)
         if deleted == "while the write waits":
             await deleting.execute(the_device)
         await deleting.commit()
@@ -757,11 +772,9 @@ async def test_the_two_apply_paths_record_one_version_without_a_deadlock(
     async with session_factory() as holding:
         await holding.execute(select(Device.id).where(Device.id == device_id).with_for_update())
         apply = asyncio.create_task(_apply(client, device_id, version_id, run_id, "SUCCESS"))
-        done, _ = await asyncio.wait({apply}, timeout=BLOCK_SECONDS)
-        assert not done
+        await _until_waiting(session_factory, 1)
         scheduled = asyncio.create_task(record_the_scheduled_run())
-        done, _ = await asyncio.wait({apply, scheduled}, timeout=BLOCK_SECONDS)
-        assert not done
+        await _until_waiting(session_factory, 2)
         await holding.commit()
     answer, _ = await asyncio.gather(apply, scheduled)
     _assert_names_its_run(answer, version_id, run_id, "SUCCESS")
