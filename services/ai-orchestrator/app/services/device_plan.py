@@ -476,11 +476,17 @@ def occurs_in(text: str, ends: bytearray, value: str) -> bool:
     after = _AFTER_AN_ADDRESS if is_address(value) else _AFTER_A_VALUE
     start = text.find(value) if value else -1
     while start != -1:
-        stop = start + len(value)
-        rest = after.match(text, stop).end()
-        if (start == 0 or ends[start - 1]) and (rest == len(text) or ends[rest]):
-            return True
-        start = text.find(value, start + 1)
+        # Where no word begins, on to the first that does: a short value stands at every
+        # character of some texts.
+        begins = start if start == 0 or ends[start - 1] else ends.find(1, start) + 1
+        if begins == start:
+            rest = after.match(text, start + len(value)).end()
+            if rest == len(text) or ends[rest]:
+                return True
+            begins += 1
+        elif begins == 0:
+            return False
+        start = text.find(value, begins)
     return False
 
 
@@ -501,6 +507,8 @@ class KnownText:
 
     def __init__(self, text: str, earlier_rows: Iterable[Mapping[str, Any]] = ()) -> None:
         self._text, self._ends = text, word_ends(text)
+        # An answer can hold one value a thousand times.
+        self._judged: dict[str, bool] = {}
         self._earlier: set[str] = set()
         for row in earlier_rows:
             marks = row["marks"]
@@ -512,7 +520,9 @@ class KnownText:
 
     def holds(self, value: Any) -> bool:
         form = text_form(value)
-        return form in self._earlier or occurs_in(self._text, self._ends, form)
+        if form not in self._judged:
+            self._judged[form] = form in self._earlier or occurs_in(self._text, self._ends, form)
+        return self._judged[form]
 
 
 class EveryValueKnown:

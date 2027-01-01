@@ -5,17 +5,18 @@ AIClient sits above the LLMProvider Protocol (app/services/llm_provider.py)
 and does not import any SDK directly. Provider implementations under
 app/services/providers/ translate to and from their respective SDK shapes.
 
-The six structured calls (propose_topology, suggest_template_identity, draft_recipe,
-draft_devices, map_columns, classify_purpose) each offer one tool and read its tool_use block; all
-make their requests through AIClient._structured_call (AI-PROV-21), which forces that tool and, on
-an endpoint that refuses a forced tool choice, asks for it under a tool choice of auto.
+The seven structured calls (propose_topology, suggest_template_identity, draft_recipe,
+draft_devices, map_columns, propose_template, classify_purpose) each offer one tool and read its
+tool_use block; all make their requests through AIClient._structured_call (AI-PROV-21), which
+forces that tool and, on an endpoint that refuses a forced tool choice, asks for it under a tool
+choice of auto.
 
 Public methods:
 - propose_topology: single tool_use against a per-request topology tool
   (see build_topology_tool); template_name is enum-constrained to live inventory.
 - suggest_template_identity: single tool_use against IDENTITY_SUGGEST_TOOL.
-- draft_recipe, draft_devices, map_columns, classify_purpose: single tool_use against their own
-  tools.
+- draft_recipe, draft_devices, map_columns, propose_template, classify_purpose: single tool_use
+  against their own tools.
 - answer_reservation_question_with_tools: multi-turn loop dispatching HERD tools via
   ToolDispatcher; the loop logic, tool-result echoing, and iteration cap all live
   here (AIClient._turn_events), not in the provider.
@@ -806,9 +807,9 @@ class AIClient:
         """The request, or requests, of one structured call (AI-PROV-21): the reply to
         read the `tool` call from, and the tokens of every answered request.
 
-        THE one place the six structured calls (propose_topology,
+        THE one place the seven structured calls (propose_topology,
         suggest_template_identity, draft_recipe, draft_devices, map_columns,
-        classify_purpose) decide how to ask.
+        propose_template, classify_purpose) decide how to ask.
         The first request forces `tool`, the shape every endpoint that accepts a
         forced choice got before issue #1950, byte for byte, and its reply is returned
         as it comes, whatever it holds. Some Claude models refuse a forced choice with
@@ -1131,6 +1132,25 @@ class AIClient:
             event="ai_table_columns_mapped",
         )
 
+    async def propose_template(self, *, message: str) -> tuple[Any, Usage]:
+        """Ask for the structure of a device template; return the call's input and usage.
+
+        `message` is built by `device_plan_proposal.proposal_message`; what the answer holds
+        is judged by `device_plan_proposal.read_proposal`. Which replies are refused is as for
+        `draft_devices`.
+        """
+        from app.services.device_plan_proposal import (
+            PROPOSE_TEMPLATE_TOOL,
+            TEMPLATE_PROPOSAL_SYSTEM_PROMPT,
+        )
+
+        return await self._one_whole_call(
+            system=TEMPLATE_PROPOSAL_SYSTEM_PROMPT,
+            message=message,
+            tool=PROPOSE_TEMPLATE_TOOL,
+            event="ai_template_proposed",
+        )
+
     async def _one_whole_call(
         self, *, system: str, message: str, tool: ToolSchema, event: str
     ) -> tuple[Any, Usage]:
@@ -1150,9 +1170,11 @@ class AIClient:
         calls = [block for block in resp.content if isinstance(block, ToolUseBlock)]
         if not calls:
             raise AIError(f"AI did not return a {tool.name} tool_use block", usage=usage)
-        if [call.name for call in calls] != [
-            tool.name
-        ] or resp.stop_reason not in _WHOLE_REPLY_STOP_REASONS:
+        if (
+            [call.name for call in calls] != [tool.name]
+            or resp.stop_reason not in _WHOLE_REPLY_STOP_REASONS
+            or resp.repeats_a_key
+        ):
             raise AIReplyNotWholeError(f"AI reply is not one {tool.name} call", usage=usage)
         return calls[0].input, usage
 
