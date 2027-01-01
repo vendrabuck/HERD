@@ -7,9 +7,9 @@ app/services/providers/ translate to and from their respective SDK shapes.
 
 The seven structured calls (propose_topology, suggest_template_identity, draft_recipe,
 draft_devices, map_columns, propose_template, classify_purpose) each offer one tool and read its
-tool_use block; all make their requests through AIClient._structured_call (AI-PROV-21), which
-forces that tool and, on an endpoint that refuses a forced tool choice, asks for it under a tool
-choice of auto.
+tool_use block; all go through AIClient._structured_call, which forces that tool and, on an
+endpoint that refuses a forced tool choice, asks for it under a tool choice of auto (AI-PROV-21),
+and which hands on no reply that is not whole (AI-PROV-23).
 
 Public methods:
 - propose_topology: single tool_use against a per-request topology tool
@@ -70,6 +70,7 @@ from app.services.providers.openai_provider import (
     REQUEST_REFUSED_ERRORS as OPENAI_REQUEST_REFUSED_ERRORS,
 )
 from app.services.providers.openai_provider import OpenAICompatProvider
+from app.services.structured_reply import whole_reply
 from app.services.tools import (
     docs_tools_enabled,
     get_active_tool_definitions,
@@ -179,8 +180,8 @@ STRUCTURED_CALL_REMINDER = (
 )
 
 # The stop reasons of a reply that ended by itself, `end_turn` with a call too, as the
-# Anthropic provider passes it on (AI-PROV-14). A draft of devices takes no other: a reason
-# added to `StopReason` later is refused until somebody has judged it (AI-PLAN-6).
+# Anthropic provider passes it on (AI-PROV-14). The calls of the admin assistant take no other,
+# also not one nobody has judged, which the other structured calls read (AI-PLAN-6, AI-PROV-23).
 _WHOLE_REPLY_STOP_REASONS = frozenset({"tool_use", "end_turn"})
 
 
@@ -805,8 +806,34 @@ class AIClient:
         self, *, system: str, user_content: str, tool: ToolSchema
     ) -> tuple[ProviderResponse, Usage]:
         """One structured call: the reply to read the `tool` call from, and the tokens of
-        every answered request."""
-        return await self._ask_for_the_call(system=system, user_content=user_content, tool=tool)
+        every answered request.
+
+        THE one way the seven structured calls (propose_topology, suggest_template_identity,
+        draft_recipe, draft_devices, map_columns, propose_template, classify_purpose) reach
+        the model. A reply that is not whole never leaves here: it raises AIReplyCutError or
+        AIReplyNotWholeError with the tokens (`whole_reply`, AI-PROV-23). A reply without the
+        call does leave, and each caller has its own error for it.
+        """
+        resp, usage = await self._ask_for_the_call(
+            system=system, user_content=user_content, tool=tool
+        )
+        try:
+            return whole_reply(resp, tool.name, usage), usage
+        except AIError as exc:
+            cut = isinstance(exc, AIReplyCutError)
+            logger.warning(
+                "ai_structured_call_stopped_at_max_tokens"
+                if cut
+                else "ai_structured_call_reply_not_whole",
+                extra={
+                    "tool": tool.name,
+                    "model": resp.raw_model,
+                    "input_tokens": usage.input_tokens,
+                    "output_tokens": usage.output_tokens,
+                    "stop_reason": resp.stop_reason,
+                },
+            )
+            raise
 
     async def _ask_for_the_call(
         self, *, system: str, user_content: str, tool: ToolSchema
@@ -814,9 +841,7 @@ class AIClient:
         """The request, or requests, of one structured call (AI-PROV-21): the last reply,
         and the tokens of every answered request.
 
-        THE one place the seven structured calls (propose_topology,
-        suggest_template_identity, draft_recipe, draft_devices, map_columns,
-        propose_template, classify_purpose) decide how to ask.
+        The one place that decides how to ask; `_structured_call` is its one caller.
         The first request forces `tool`, the shape every endpoint that accepts a
         forced choice got before issue #1950, byte for byte, and its reply is returned
         as it comes, whatever it holds. Some Claude models refuse a forced choice with
@@ -826,8 +851,7 @@ class AIClient:
         guarantee a call, so a reply holding no call of `tool` gets exactly one retry
         that adds STRUCTURED_CALL_REMINDER, unless that reply stopped on `max_tokens`:
         the retry would send the same budget, so that reply is returned at once. The
-        retry's reply is returned whatever it holds, and the caller's existing handling
-        of a reply without the call applies to either. Any other failure of the forced
+        retry's reply is returned whatever it holds. Any other failure of the forced
         request (auth, rate limit, 5xx, timeout, transport) raises as it did; there are
         at most three requests. Each one is sent through `_structured_request`, which
         bounds it by AI_STRUCTURED_CALL_TIMEOUT_S and by the client's one deadline
@@ -902,9 +926,6 @@ class AIClient:
             if any(isinstance(b, ToolUseBlock) and b.name == tool.name for b in resp.content):
                 break
             if resp.stop_reason == "max_tokens":
-                logger.warning(
-                    "ai_structured_call_stopped_at_max_tokens", extra={"tool": tool.name}
-                )
                 break
         return resp, usage
 
@@ -1106,11 +1127,10 @@ class AIClient:
 
         `message` and `tool` are built by `device_plan.user_message` and
         `device_plan.build_draft_tool`; what the answer holds is judged by
-        `device_plan.read_answer`, not here. A reply cut at the token limit raises
-        AIReplyCutError whatever it holds: the providers hand over the part of a cut call
-        that parses, and a list with its end missing must never read as the whole list.
-        For the same reason a reply with a second call, of any tool, or one that did not
-        end by itself (`_WHOLE_REPLY_STOP_REASONS`), raises AIReplyNotWholeError. Text
+        `device_plan.read_answer`, not here. A list with its end missing must never read as
+        the whole list, so beyond what every structured call refuses (`whole_reply`) a reply
+        that did not end by itself (`_WHOLE_REPLY_STOP_REASONS`), one whose call gives
+        a key twice, and one that calls another tool alone raise AIReplyNotWholeError. Text
         beside the one call is not read.
         """
         from app.services.device_plan import DEVICE_DRAFT_SYSTEM_PROMPT
@@ -1161,7 +1181,8 @@ class AIClient:
     async def _one_whole_call(
         self, *, system: str, message: str, tool: ToolSchema, event: str
     ) -> tuple[Any, Usage]:
-        """The input of the one call of `tool` a reply holds, when the reply is whole."""
+        """The input of the one call of `tool` a reply holds, when nothing about the reply
+        leaves a doubt."""
         resp, usage = await self._structured_call(system=system, user_content=message, tool=tool)
         logger.info(
             event,
@@ -1172,15 +1193,13 @@ class AIClient:
                 "stop_reason": resp.stop_reason,
             },
         )
-        if resp.stop_reason == "max_tokens":
-            raise AIReplyCutError("AI reply cut at the token limit", usage=usage)
         calls = [block for block in resp.content if isinstance(block, ToolUseBlock)]
         if not calls:
             raise AIError(f"AI did not return a {tool.name} tool_use block", usage=usage)
         if (
             [call.name for call in calls] != [tool.name]
             or resp.stop_reason not in _WHOLE_REPLY_STOP_REASONS
-            or resp.repeats_a_key
+            or resp.input_fault == "repeated_key"
         ):
             raise AIReplyNotWholeError(f"AI reply is not one {tool.name} call", usage=usage)
         return calls[0].input, usage

@@ -3,6 +3,7 @@ stored, and what a person reads (ADR 0020, issue #2592)."""
 
 import json
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import get_args
 
@@ -357,6 +358,14 @@ async def test_a_reply_that_is_not_one_whole_list_is_never_a_shorter_plan(
     assert _refusal(await world.draft()) == (502, code)
     assert not world.inventory.imports and not await _stored()
     assert await _booked() == 12
+
+
+async def test_a_reply_that_repeats_its_list_is_one_plan(world):
+    """Two equal lists are one list, not twice the devices; two different ones are refused
+    above."""
+    call = _reply("draft_devices")
+    world.model.answer = replace(call, content=[*call.content, replace(call.content[0], id="t2")])
+    assert [row["name"] for row in (await world.plan())["rows"]] == ["leaf-01"]
 
 
 @pytest.mark.parametrize("stop_reason", [*get_args(StopReason), "a reason of tomorrow", None])

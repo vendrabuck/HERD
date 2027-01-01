@@ -15,6 +15,7 @@ from app.services.ai_client import (
     AIClient,
     AIError,
     AIProviderUnavailableError,
+    AIReplyCutError,
 )
 from app.services.availability_client import (
     AvailabilityUnavailableError,
@@ -47,6 +48,11 @@ logger = logging.getLogger(__name__)
 # could be anything.
 AI_NO_USABLE_RESPONSE_DETAIL = "AI returned no usable response"
 AI_CALL_FAILED_DETAIL = "AI call failed"
+# Pinned 502 detail for an answer that stopped at a limit (AI-GEN-23).
+AI_ANSWER_CUT_DETAIL = (
+    "The AI's answer was too long and was cut off, so no topology was generated. Ask for a "
+    "smaller topology."
+)
 AI_SCHEMA_VIOLATION_DETAIL = "AI returned a response that did not match the expected schema"
 # Pinned 504 detail for a model request that ran out of time (issue #2034, AI-GEN-22):
 # one that took longer than AI_STRUCTURED_CALL_TIMEOUT_S, or one cut off or never sent
@@ -316,7 +322,10 @@ async def _propose_until_valid(
             if e.usage is not None:
                 total_usage.add(e.usage)
             logger.exception("ai_error")
-            raise GeneratorError(502, AI_NO_USABLE_RESPONSE_DETAIL) from e
+            cut = isinstance(e, AIReplyCutError)
+            raise GeneratorError(
+                502, AI_ANSWER_CUT_DETAIL if cut else AI_NO_USABLE_RESPONSE_DETAIL
+            ) from e
         except Exception as e:  # network / rate-limit / auth errors from the SDK
             # Bare Exception: arbitrary internal exception text, so the same
             # rule applies with even more force.

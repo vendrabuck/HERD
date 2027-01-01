@@ -1,4 +1,4 @@
-"""Issue #1950, unit: how the seven structured calls ask for their tool (AI-PROV-21).
+"""Issues #1950 and #2634, unit: how the seven structured calls ask for their tool (AI-PROV-21).
 
 propose_topology, suggest_template_identity, draft_recipe, draft_devices, map_columns,
 propose_template, and classify_purpose each offer one tool and read its call.
@@ -6,16 +6,18 @@ AIClient._structured_call is the one place that decides how they ask: a forced c
 tool first, exactly the request every endpoint that accepts one got before; when the endpoint
 refuses it as a bad request (the SDKs' 400 and 422 classes, PROVIDER_REFUSED_ERRORS), the same
 tool under a choice of auto with an instruction appended to the user message, and one retry with
-a reminder when that reply holds no call of the tool. Each method then reads the last reply
-exactly as before, so a reply without the call ends in the method's existing AIError.
+a reminder when that reply holds no call of the tool. A reply without the call ends in the
+method's existing AIError, and one that is not whole is no answer (AI-PROV-23; the table over
+every stop reason is test_structured_reply.py).
 
 The provider here is a scripted stand-in for the LLMProvider protocol; the SDK error
 classes are the real ones, built as each SDK builds them for a status. The wire shape
 each provider sends is pinned by test_structured_call_route.py.
 """
 
+import json
 from dataclasses import replace
-from typing import Any
+from typing import Any, get_args
 
 import anthropic
 import httpx2
@@ -28,12 +30,14 @@ from app.services.ai_client import (
     AIClient,
     AIError,
     AIProviderUnavailableError,
+    AIReplyCutError,
     AIReplyNotWholeError,
 )
 from app.services.device_plan import build_draft_tool
 from app.services.device_plan_columns import build_mapping_tool
 from app.services.llm_provider import (
     ProviderResponse,
+    StopReason,
     TextBlock,
     ToolChoiceAuto,
     ToolChoiceTool,
@@ -149,7 +153,7 @@ METHODS = {
         "AI did not return a classify_purpose tool_use block",
     ),
 }
-# The methods that refuse a reply which is not one whole call.
+# The methods that refuse every reply about which anything leaves a doubt (AI-PLAN-6).
 ONE_WHOLE_CALL = {"draft_devices", "map_columns", "propose_template"}
 SDKS = {"anthropic": anthropic, "openai": openai}
 
@@ -441,18 +445,15 @@ async def test_a_client_already_under_auto_raises_its_auto_refusal_as_itself(nam
 @pytest.mark.parametrize("name", sorted(METHODS))
 async def test_an_auto_reply_stopped_at_max_tokens_is_not_retried(name):
     """A retry would send the same max_tokens and cannot do better: the reply ends the
-    call, in the method's existing AIError with that reply's tokens."""
+    call as any cut reply does, with its tokens."""
     provider = _Provider([sdk_error(anthropic, 400), _stopped("max_tokens", 9), _call(name)])
-    with pytest.raises(AIError) as raised:
+    with pytest.raises(AIReplyCutError) as raised:
         await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
     assert len(provider.calls) == 2
-    # These say of every cut reply that it was cut (AI-PLAN-6, AI-TABLE-7).
-    cut = "AI reply cut at the token limit"
-    assert str(raised.value) == (cut if name in ONE_WHOLE_CALL else METHODS[name][4])
     assert (raised.value.usage.input_tokens, raised.value.usage.output_tokens) == _usage([9])
 
 
-@pytest.mark.parametrize("stop_reason", ["end_turn", "tool_use", "stop_sequence", "other"])
+@pytest.mark.parametrize("stop_reason", sorted(set(get_args(StopReason)) - {"max_tokens"}))
 @pytest.mark.parametrize("name", sorted(METHODS))
 async def test_every_other_stop_reason_gets_its_one_retry(name, stop_reason):
     provider = _Provider([sdk_error(anthropic, 400), _stopped(stop_reason, 3), _call(name)])
@@ -538,28 +539,73 @@ async def test_an_auto_reply_stopped_at_max_tokens_is_logged_by_name(name, caplo
     assert "cut short" not in str(records[1].__dict__)
 
 
-@pytest.mark.parametrize("name", sorted(METHODS.keys() - ONE_WHOLE_CALL))
-async def test_a_reply_with_the_call_that_stopped_at_max_tokens_logs_no_stop(name, caplog):
-    """The max_tokens rule is for a reply without the call: a reply that holds the call
-    is read as it is, whatever its stop reason, and logs no stop. `ONE_WHOLE_CALL` refuse a
-    cut reply whatever it holds (AI-PLAN-6, test_device_plan_routes.py)."""
+@pytest.mark.parametrize("forced", [True, False], ids=["forced", "auto"])
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_a_reply_cut_at_the_token_limit_is_no_answer_whatever_it_holds(name, forced, caplog):
+    """The end of what a cut call holds may be missing, so it is never read as the whole."""
     caplog.set_level("WARNING", logger="app.services.ai_client")
-    call = _call(name)
-    cut_call = ProviderResponse(
-        content=call.content, stop_reason="max_tokens", usage=call.usage, raw_model="m"
-    )
-    provider = _Provider([sdk_error(anthropic, 400), cut_call])
-    result, _usage = await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
-    assert result == METHODS[name][3]
-    records = [r for r in caplog.records if r.name == "app.services.ai_client"]
-    assert [r.getMessage() for r in records] == ["ai_structured_call_forced_choice_refused"]
+    whole = _call(name)
+    script = [replace(whole, stop_reason="max_tokens"), whole]
+    provider = _Provider(script if forced else [sdk_error(anthropic, 400), *script])
+    with pytest.raises(AIReplyCutError) as raised:
+        await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+    assert provider.script == [whole]
+    assert (raised.value.usage.input_tokens, raised.value.usage.output_tokens) == _usage([7])
+    record = caplog.records[-1]
+    assert record.getMessage() == "ai_structured_call_stopped_at_max_tokens"
+    assert (record.tool, record.stop_reason) == (name, "max_tokens")
+    assert (record.input_tokens, record.output_tokens) == _usage([7])
+    assert "Here it is." not in str(record.__dict__)
+
+
+def _calls(name: str, *inputs: Any, **fields: Any) -> ProviderResponse:
+    """A reply with a text and one call of the tool for each input."""
+    blocks = [ToolUseBlock(id=f"t{n}", name=name, input=given) for n, given in enumerate(inputs)]
+    return replace(_reply([TextBlock(text="Both."), *blocks], 7), **fields)
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_two_equal_calls_are_one(name):
+    """A model that repeats itself leaves no doubt about which call is meant."""
+    given = METHODS[name][2]
+    again = json.loads(json.dumps(dict(reversed(given.items()))))
+    for inputs in ([given, again], [given, again, given]):
+        provider = _Provider([_calls(name, *inputs)])
+        result, usage = await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+        assert result == METHODS[name][3]
+        assert (usage.input_tokens, usage.output_tokens) == _usage([7])
+
+
+@pytest.mark.parametrize("name", sorted(METHODS))
+async def test_two_calls_that_differ_are_no_answer(name, caplog):
+    """Nothing says which of the two calls is meant, or that one of them is the whole."""
+    caplog.set_level("WARNING", logger="app.services.ai_client")
+    given = METHODS[name][2]
+    other = ToolUseBlock(id="o", name="some_other_tool", input=given)
+    own = _call(name).content[1]
+    for reply in (
+        _calls(name, given, given | {"explanation": "another"}),
+        _calls(name, given, given, {}),
+        # A fault of an input hides whether the two were equal.
+        _calls(name, given, given, input_fault="repeated_key"),
+        _calls(name, {}, {}, input_fault="unreadable"),
+        _reply([own, other], 7),
+        _reply([other, own], 7),
+    ):
+        provider = _Provider([reply, _call(name)])
+        with pytest.raises(AIReplyNotWholeError) as raised:
+            await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+        assert len(provider.calls) == 1
+        assert raised.value.usage == reply.usage
+        assert caplog.records[-1].getMessage() == "ai_structured_call_reply_not_whole"
+        assert caplog.records[-1].tool == name
 
 
 @pytest.mark.parametrize("name", sorted(METHODS))
 async def test_a_reply_that_gives_a_key_twice_is_not_one_whole_call(name):
     """Of two values of one key only the last is in the input. Where one whole call is asked
     for, the reply is refused with its tokens; the other calls read it as they did."""
-    reply = replace(_call(name), repeats_a_key=True)
+    reply = replace(_call(name), input_fault="repeated_key")
     asked = METHODS[name][0](AIClient(provider=_Provider([reply]), max_tokens=64))
     if name in ONE_WHOLE_CALL:
         with pytest.raises(AIReplyNotWholeError) as raised:

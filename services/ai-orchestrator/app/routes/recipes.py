@@ -31,6 +31,7 @@ from app.services.ai_client import (
     AIClient,
     AIError,
     AIProviderUnavailableError,
+    AIReplyCutError,
     ai_is_configured,
     get_ai_client,
 )
@@ -43,6 +44,16 @@ from app.services.recipe_author import (
 logger = logging.getLogger(__name__)
 
 RECIPE_DRAFT_AI_FAILED_DETAIL = "AI recipe drafting failed"
+
+# A cut answer ends the run (AI-RECIPE-15): another attempt would have the same limit.
+_RECIPE_CUT_ADVICE = "Ask for a shorter recipe, or ask an administrator to raise AI_MAX_TOKENS."
+RECIPE_DRAFT_CUT_DETAIL = (
+    "The AI's answer was too long and was cut off, so no draft was stored. " + _RECIPE_CUT_ADVICE
+)
+RECIPE_REFINE_CUT_DETAIL = (
+    "The AI's answer was too long and was cut off, so the draft was not changed. "
+    + _RECIPE_CUT_ADVICE
+)
 
 RECIPE_AUTHORING_DISABLED_DETAIL = "AI recipe authoring is disabled"
 
@@ -112,6 +123,12 @@ async def _get_draft_or_404(db: AsyncSession, draft_id: uuid.UUID) -> RecipeDraf
     return draft
 
 
+def _failure_detail(exc: AIError, existing: RecipeDraft | None) -> str:
+    if not isinstance(exc, AIReplyCutError):
+        return RECIPE_DRAFT_AI_FAILED_DETAIL
+    return RECIPE_DRAFT_CUT_DETAIL if existing is None else RECIPE_REFINE_CUT_DETAIL
+
+
 async def _run_authoring(
     ai: AIClient,
     db: AsyncSession,
@@ -152,7 +169,7 @@ async def _run_authoring(
         # Fixed detail (issue #713): provider text stays in the server log.
         logger.exception("ai_recipe_drafting_failed")
         await usage_repo.record_failed_usage(db, user_id, usage_repo.usage_of(e))
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, RECIPE_DRAFT_AI_FAILED_DETAIL) from e
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, _failure_detail(e, existing)) from e
 
     # Read before the tokens are booked: a booking that fails expires the draft's row.
     response = _to_response(draft)

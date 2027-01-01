@@ -282,18 +282,21 @@ def _tool_choice_to_anthropic(c: ToolChoice) -> dict[str, Any] | None:
 
 def _response_from_anthropic(sdk_msg: Any, model: str) -> ProviderResponse:
     content: list[ContentBlock] = []
+    stop_reason = _stop_reason_from_anthropic(getattr(sdk_msg, "stop_reason", None))
     for block in sdk_msg.content:
         block_type = getattr(block, "type", None)
         if block_type == "text":
             content.append(TextBlock(text=block.text))
         elif block_type == "tool_use":
             content.append(
-                ToolUseBlock(id=block.id, name=block.name, input=dict(block.input or {}))
+                ToolUseBlock(
+                    id=block.id, name=block.name, input=_input_of_call(block.input, stop_reason)
+                )
             )
         # Unknown block types are dropped silently, matching prior behavior.
     return ProviderResponse(
         content=content,
-        stop_reason=_stop_reason_from_anthropic(getattr(sdk_msg, "stop_reason", None)),
+        stop_reason=stop_reason,
         usage=Usage(
             input_tokens=getattr(sdk_msg.usage, "input_tokens", 0),
             output_tokens=getattr(sdk_msg.usage, "output_tokens", 0),
@@ -310,11 +313,24 @@ def _response_from_anthropic(sdk_msg: Any, model: str) -> ProviderResponse:
     )
 
 
+def _input_of_call(given: Any, stop_reason: StopReason) -> dict[str, Any]:
+    """The input of a call as the endpoint sent it. Of a cut call an endpoint may send the
+    text it had; that is no input, and the reply must still be told as a cut one."""
+    if stop_reason == "max_tokens" and not isinstance(given, dict):
+        return {}
+    return dict(given or {})
+
+
+# Every reason of the SDK's `StopReason` (anthropic/types/stop_reason.py).
 _ANTHROPIC_STOP_REASONS: dict[str | None, StopReason] = {
     "end_turn": "end_turn",
     "tool_use": "tool_use",
     "max_tokens": "max_tokens",
+    "model_context_window_exceeded": "max_tokens",
     "stop_sequence": "stop_sequence",
+    "pause_turn": "unusable",
+    "refusal": "unusable",
+    "schema_enforcement_failed": "unusable",
 }
 
 
