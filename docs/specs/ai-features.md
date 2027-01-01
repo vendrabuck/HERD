@@ -3767,8 +3767,8 @@ shows neither its `source_table` nor a row's `source`, so none of the marks of t
 - **AI-TABLE-7.** The one tool, `map_columns`, takes `name_column`, `fields` (pairs of a column
   and a field), and `explanation`. The answer is taken whole or not at all: a further key, a
   column or a field that was not offered (a password field among them), a field used twice, a
-  second call, or a stop reason AI-PLAN-6 refuses is 502 `mapping_unreadable`; a cut reply is
-  `answer_cut`; no name column is 422 `no_name_column`. One column may be the name and fill
+  second call, a key given twice in one object (section 13), or a stop reason AI-PLAN-6
+  refuses is 502 `mapping_unreadable`; a cut reply is `answer_cut`; no name column is 422 `no_name_column`. One column may be the name and fill
   several fields, and one mapped to nothing is listed as not used. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_columns.py` (`read_mapping`, `_fault`); `services/ai-orchestrator/app/services/ai_client.py` (`map_columns`, `_one_whole_call`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_an_answer_that_is_not_one_whole_mapping_is_refused`, `test_an_answer_may_use_a_column_twice_and_leave_others_out`, `test_an_honest_none_for_the_name_asks_the_person`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_no_answer_puts_a_value_into_a_plan_or_causes_a_write`); `tests/integration/test_admin_assistant_tables.py` (`test_an_answer_outside_the_rules_makes_no_plan`)

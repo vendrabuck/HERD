@@ -1,6 +1,6 @@
 # Configuring HERD's AI provider
 
-HERD's AI features (`/api/ai/generate`, `/api/ai/templates/suggest-identity`, `/api/ai/reservations/{id}/assistant`, recipe drafting, and purpose classification) are powered by a pluggable LLM provider. You select the backend with `AI_PROVIDER` and HERD adapts: `anthropic` calls the Anthropic API; `openai_compat` calls any OpenAI-compatible chat-completions endpoint, including vLLM, Ollama, LM Studio, OpenAI proper, and Azure OpenAI.
+HERD's AI features (`/api/ai/generate`, `/api/ai/templates/suggest-identity`, `/api/ai/reservations/{id}/assistant`, recipe drafting, the assistant for administrators (`/api/ai/admin/plans`), and purpose classification) are powered by a pluggable LLM provider. You select the backend with `AI_PROVIDER` and HERD adapts: `anthropic` calls the Anthropic API; `openai_compat` calls any OpenAI-compatible chat-completions endpoint, including vLLM, Ollama, LM Studio, OpenAI proper, and Azure OpenAI.
 
 This document covers the operational steps to switch providers on a running deployment. For the env-var reference, see [ENV_VARS.md](ENV_VARS.md). For the user-facing flows, see [AI_GENERATE.md](AI_GENERATE.md) and [AI_ASSISTANT.md](AI_ASSISTANT.md).
 
@@ -122,7 +122,7 @@ For local deployments you can configure two HERD instances pointing at two diffe
 
 ## Time limits for a slow local server
 
-A local server that writes few tokens a second can hit HERD's own time limits before it finishes an honest answer. Two settings bound the structured calls (topology generation, template identity suggestions, recipe drafting, purpose classification): `AI_STRUCTURED_CALL_TIMEOUT_S` (default 300) for one model request, and `AI_STRUCTURED_DEADLINE_S` (default 600) for all the requests of one API request together. The defaults assume about 30 output tokens a second, which was not measured on any particular server. A request that writes N tokens at S tokens a second takes about N / S seconds; if that is over 300, raise both settings together, because each request is given the smaller of the per-request value and the time left. `AI_COMMIT_CONFIG_DEADLINE_S` (default 300) separately bounds an AI commit's device configuration pushes. The arithmetic is in [ENV_VARS.md](ENV_VARS.md).
+A local server that writes few tokens a second can hit HERD's own time limits before it finishes an honest answer. Two settings bound the structured calls (topology generation, template identity suggestions, recipe drafting, device plans, the mapping of a table's columns, the proposal of a device template, purpose classification): `AI_STRUCTURED_CALL_TIMEOUT_S` (default 300) for one model request, and `AI_STRUCTURED_DEADLINE_S` (default 600) for all the requests of one API request together. The defaults assume about 30 output tokens a second, which was not measured on any particular server. A request that writes N tokens at S tokens a second takes about N / S seconds; if that is over 300, raise both settings together, because each request is given the smaller of the per-request value and the time left. `AI_COMMIT_CONFIG_DEADLINE_S` (default 300) separately bounds an AI commit's device configuration pushes. The arithmetic is in [ENV_VARS.md](ENV_VARS.md).
 
 ## Common backends and example settings
 

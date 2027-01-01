@@ -48,7 +48,7 @@ own, `CONFIG_ADMIN_PASSWORD`, and no HERD role opens it or is needed for it (see
 | Create, update, delete templates | | yes | yes |
 | Upload, update, delete drivers | | yes | yes |
 | Draft recipes with AI (gated by AI_RECIPE_AUTHORING_ENABLED) | | yes | yes |
-| Draft, confirm, and read plans of new devices with AI (gated by AI_ADMIN_ASSISTANT_ENABLED) | | yes | yes |
+| Draft, confirm, and read plans of new devices, and ask for the structure of a new device template, with AI (gated by AI_ADMIN_ASSISTANT_ENABLED) | | yes | yes |
 | Register, update, delete hypervisors | | yes | yes |
 | Add devices to inventory | | yes | yes |
 | Update devices in inventory | | yes | yes |
