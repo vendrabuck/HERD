@@ -96,22 +96,28 @@ class PlanContent:
     """What a plan is: everything the review shows and the write sends, but the typed
     passwords and the assistant's explanation, which is not kept (`mark_confirmed`)."""
 
-    template_id: str
+    template_id: str | None
     template_name: str
-    template_updated_at: str
-    topology_type: str
+    template_updated_at: str | None
+    topology_type: str | None
     fields: list[dict[str, Any]]
     rows: list[dict[str, Any]]
     masked_lines: list[int]
     from_plan_id: str | None
     source_table: dict[str, Any] | None = None
+    new_template: dict[str, Any] | None = None
+
+
+# The parts only some plans have. One that is null is left out of the fingerprint, so a plan
+# stored before the part existed keeps the one it was stored with.
+_OPTIONAL_PARTS = ("source_table", "new_template")
 
 
 def fingerprint(content: PlanContent) -> str:
     covered = asdict(content)
-    # A plan from a text keeps the fingerprint it was stored with before tables existed.
-    if content.source_table is None:
-        del covered["source_table"]
+    for part in _OPTIONAL_PARTS:
+        if covered[part] is None:
+            del covered[part]
     text = json.dumps(covered, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode()).hexdigest()
 

@@ -61,6 +61,7 @@ _OF_THE_LIST = (
     DevicePlan.person_id,
     DevicePlan.person_name,
     DevicePlan.from_plan_id,
+    DevicePlan.template_id,
     DevicePlan.template_name,
     DevicePlan.topology_type,
     DevicePlan.state,

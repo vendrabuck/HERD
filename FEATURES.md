@@ -560,9 +560,17 @@ one per area; all ten areas are written.
   proposes the structure of a new device template from an admin's description: its name,
   vendor, model, and part number, and its sections and fields. The AI picks no driver,
   default value, or group, and it cannot say that a field is not a secret. Nothing is stored
-  and the inventory is asked nothing. No page asks for a proposal yet, and no plan can be
-  made from one yet (issue #2622). Off by default behind `AI_ADMIN_ASSISTANT_ENABLED`. See
-  section 8.18 of [the AI features specification](docs/specs/ai-features.md).
+  and the inventory is asked nothing. No page asks for a proposal yet (issue #2622). Off by
+  default behind `AI_ADMIN_ASSISTANT_ENABLED`. See section 8.18 of
+  [the AI features specification](docs/specs/ai-features.md).
+- **New device templates by plan, through the API** (Shipped): an admin sends a whole device
+  template to `POST /api/ai/admin/plans/template`, with the driver, the defaults, and an answer
+  for each field whether it holds a password or another secret. Without that answer there is no
+  plan, and a secret cannot have a default. The inventory checks the template, the admin confirms
+  the plan, and HERD creates the template with the admin's own rights, reads it back, and says
+  what became of it. No AI is asked. No page makes or shows such a plan yet, and it holds no
+  devices yet (issue #2622). Off by default behind `AI_ADMIN_ASSISTANT_ENABLED`. See section 8.20
+  of [the AI features specification](docs/specs/ai-features.md).
 - **Pluggable LLM provider** (Shipped): decouple the AI features from a single
   proprietary provider. Set `AI_PROVIDER=openai_compat` and `AI_BASE_URL` to
   point HERD at any OpenAI-compatible chat-completions endpoint (vLLM, Ollama,

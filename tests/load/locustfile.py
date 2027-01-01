@@ -1756,7 +1756,7 @@ def _slow_drivers_quitting(environment, **kwargs):
         environment.process_exit_code = 1
 
 
-# --- device plans (issues #2592 and #2608) --------------------------------------------
+# --- device plans (issues #2592, #2608, and #2622) ------------------------------------
 #
 # A run of its own, `make test-load-device-plans`, for the reason of the section above: each
 # round creates and deletes 550 devices, which would move the times the p95 budgets of
@@ -1787,6 +1787,11 @@ DRAFT_500_ROW = "/api/ai/admin/plans/table [500 devices]"
 CONFIRM_500_ROW = "/api/ai/admin/plans/[id]/confirm [500 devices]"
 BESIDE_TABLE_ROW = "/api/inventory/devices [beside a table of 500]"
 LIST_100_ROW = "/api/ai/admin/plans [100 plans of 500 devices]"
+TEMPLATE_PATH = f"{PLANS_PATH}/template"
+# As many as a proposal holds at the most (AI-NEW-3).
+TEMPLATE_SECTIONS, TEMPLATE_FIELDS = 10, 60
+PLAN_TEMPLATE_ROW = "/api/ai/admin/plans/template [60 fields]"
+CONFIRM_TEMPLATE_ROW = "/api/ai/admin/plans/[id]/confirm [a template]"
 # (method, row): the p95 the run fails above, in ms.
 DEVICE_PLAN_LIMITS_MS = {
     ("GET", BESIDE_DRAFTS_ROW): 1000,
@@ -1796,6 +1801,9 @@ DEVICE_PLAN_LIMITS_MS = {
     ("POST", CONFIRM_500_ROW): 30000,
     ("GET", BESIDE_TABLE_ROW): 1000,
     ("GET", LIST_100_ROW): 1000,
+    # Found: 56 and 80 ms (2027-01-01).
+    ("POST", PLAN_TEMPLATE_ROW): 300,
+    ("POST", CONFIRM_TEMPLATE_ROW): 300,
 }
 
 
@@ -1803,7 +1811,8 @@ class DevicePlanner(HerdUser):
     """Sends SLOW_DRAFTS_AT_ONCE drafts whose model answers after SLOW_DRAFT_SECONDS and
     reads the caller's quota until all are done; then drafts PLANNED_DEVICES devices and
     confirms them, listing devices meanwhile, and deletes them; then the same with
-    TABLE_DEVICES devices from a table, listing devices beside the draft too.
+    TABLE_DEVICES devices from a table, listing devices beside the draft too; then plans a new
+    template of TEMPLATE_FIELDS fields, confirms it beside the same lists, and deletes it.
 
     Abstract unless HERD_LOAD_DEVICE_PLANS=1 (see the section comment above). on_start
     creates a driver and a template with no password field, which on_stop deletes, and
@@ -1817,7 +1826,7 @@ class DevicePlanner(HerdUser):
 
     def on_start(self):
         self._made = []
-        self._template_id = None
+        self._template_id = self._driver_id = None
         self._login(ADMIN_EMAIL, ADMIN_PASSWORD)
         suffix = uuid.uuid4().hex[:8]
         driver = self._auth_post(
@@ -1828,7 +1837,8 @@ class DevicePlanner(HerdUser):
         )
         if driver.status_code != 201:
             return
-        self._made.append(f"/api/inventory/drivers/{driver.json()['id']}")
+        self._driver_id = driver.json()["id"]
+        self._made.append(f"/api/inventory/drivers/{self._driver_id}")
         field = {"key": "ip", "label": "IP", "type": "string", "required": True}
         template = self._auth_post(
             "/api/inventory/templates",
@@ -1971,6 +1981,43 @@ class DevicePlanner(HerdUser):
         if plan is not None:
             self._until_done(self._list_beside_the_table, self._confirm_table, plan)
         self._delete_devices()
+        plan = self._plan_template(f"load-{run}-template")
+        if plan is not None:
+            self._until_done(self._list_beside_the_confirm, self._confirm_template, plan)
+
+    def _plan_template(self, name: str) -> dict | None:
+        fields = [
+            {"key": f"k{n}", "label": f"Field {n}", "type": "number", "default": n, "secret": False}
+            for n in range(TEMPLATE_FIELDS)
+        ]
+        size = TEMPLATE_FIELDS // TEMPLATE_SECTIONS
+        sections = [
+            {"name": f"Section {n}", "fields": fields[n * size : (n + 1) * size]}
+            for n in range(TEMPLATE_SECTIONS)
+        ]
+        body = {"name": name, "driver_id": self._driver_id, "vendor": "Load", "model": "Plan"}
+        body["sections"] = sections
+        with self._auth_post(
+            TEMPLATE_PATH, name=PLAN_TEMPLATE_ROW, json=body, catch_response=True
+        ) as resp:
+            return self._planned(resp)
+
+    def _confirm_template(self, plan: dict):
+        """Confirm it, and delete the template it created."""
+        path = f"{PLANS_PATH}/{plan['id']}/confirm"
+        body = {"fingerprint": plan["fingerprint"]}
+        body["writes"] = {"template": 1, "devices": 0, "groups": 0}
+        with self._auth_post(
+            path, name=CONFIRM_TEMPLATE_ROW, json=body, catch_response=True
+        ) as resp:
+            made = resp.json().get("new_template") if resp.status_code == 200 else None
+            if made and made["result"] == "created" and made["template_id"]:
+                resp.success()
+            else:
+                resp.failure(f"HTTP {resp.status_code}, expected a template created and read back")
+                return
+        made_path = f"/api/inventory/templates/{made['template_id']}"
+        self._auth_delete(made_path, name=PLAN_SETUP_ROW)
 
 
 def device_plans_problem(stats) -> str | None:

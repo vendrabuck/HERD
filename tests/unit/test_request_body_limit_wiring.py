@@ -300,6 +300,10 @@ UNBOUNDED_AT_THE_DEFAULT = {
         "a fingerprint, and the passwords of at most 500 rows for the few password fields of"
         " one template: about 65 KB with one of 100 characters for each row"
     ),
+    ("ai-orchestrator", "POST", "/admin/plans/template"): (
+        "a template's name, description, and field sections, as inventory's template"
+        " create takes them (a form's fields), and an answer for each field"
+    ),
     ("ai-orchestrator", "POST", "/classify-purpose/preview"): (
         "a 2,000-character purpose, at most 64 category names, 200 device ids, and the"
         " capped dynamic requests"
@@ -469,9 +473,17 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     ),
     (
         "services/ai-orchestrator/app/services/device_plan_inventory.py",
-        "send_import",
-        'post POST _url("/devices/import")',
-    ): ("marked", [("inventory", "POST", "/devices/import")]),
+        "_send_file",
+        "post POST _url(path)",
+    ): (
+        "marked",
+        # The three callers: `send_import`, `send_template_import`, and `send_rehearsal`.
+        [
+            ("inventory", "POST", "/devices/import"),
+            ("inventory", "POST", "/templates/import"),
+            ("inventory", "POST", "/import/rehearsal"),
+        ],
+    ),
     (
         "services/ai-orchestrator/app/services/providers/anthropic_provider.py",
         "AnthropicProvider.call_stream",

@@ -1,4 +1,5 @@
-"""A plan of devices an administrator's text or table became (ADR 0020, issues #2592, #2608).
+"""A plan an administrator reviews and confirms (ADR 0020, issues #2592, #2608, #2622): devices
+from a text or a table, or a new template.
 
 One row per plan. What the review shows (`fields`, `rows`, `explanation`, `masked_lines`,
 `source_table`, the template, the topology type) is written once, with the plan's
@@ -6,7 +7,8 @@ One row per plan. What the review shows (`fields`, `rows`, `explanation`, `maske
 refinement is another row that names this one in `from_plan_id`. Only the confirmation
 (`state`, `confirmed_*`), the record of its steps (`steps`), and the results (`results`,
 `outcome_counts`, `problem`, `looked_up_to`, `finished_at`) are added later. No column is for a
-password: a row names the fields that wait for one.
+password: a row names the fields that wait for one, and a password field of a new template has
+no default.
 
 The list of plans reads `device_count`, `refused_count`, and `outcome_counts`, never the rows
 or the results they count: those of 500 devices are hundreds of KiB a plan.
@@ -21,7 +23,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, Index, Integer, Text, Uuid, func
+from sqlalchemy import JSON, CheckConstraint, DateTime, Index, Integer, Text, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.config import settings
@@ -40,6 +42,10 @@ class DevicePlan(Base):
     __tablename__ = "device_plans"
     __table_args__ = (
         Index("ix_device_plans_created_at", "created_at"),
+        CheckConstraint(
+            "(template_id IS NULL) = (new_template IS NOT NULL)",
+            name="ck_device_plans_one_template",
+        ),
         {"schema": _schema} if _schema else {},
     )
 
@@ -48,11 +54,20 @@ class DevicePlan(Base):
     person_name: Mapped[str] = mapped_column(Text, nullable=False)
     # No foreign key: the plan it came from is deleted after its day when nobody confirmed it.
     from_plan_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
-    template_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    # The stored template the plan is on, null in a plan that creates its own.
+    template_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    # Of the stored template, or of the planned one.
     template_name: Mapped[str] = mapped_column(Text, nullable=False)
-    # As inventory answered it: a text that is compared, never read as a time.
-    template_updated_at: Mapped[str] = mapped_column(Text, nullable=False)
-    topology_type: Mapped[str] = mapped_column(Text, nullable=False)
+    # As inventory answered it: a text that is compared, never read as a time. Null with
+    # `template_id`.
+    template_updated_at: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The template the plan creates (`device_plan_template.PlannedTemplate`), null in a plan on
+    # a stored one.
+    new_template: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
+    # Null in a plan that holds no devices.
+    topology_type: Mapped[str | None] = mapped_column(Text, nullable=True)
     fields: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
     rows: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
     explanation: Mapped[str] = mapped_column(Text, nullable=False)

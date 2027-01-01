@@ -30,18 +30,14 @@ from app.services.device_plan import (
     masked_text,
     value_marks,
 )
-from app.services.device_plan_columns import held_back_by_header
 from app.services.device_plan_flow import Person, answer_of_the_model
+from app.services.device_plan_template import FieldKind, named_like_a_secret
 from app.services.llm_provider import ToolSchema
 from app.services.refusal_text import bounded
 
 PROPOSE_TEMPLATE_TOOL_NAME = "propose_template"
 MAX_SECTIONS = 10
 MAX_FIELDS = 60
-
-# The kinds of a field, by the names inventory gives them (`FieldDefinition`; a test holds
-# the two equal).
-FieldKind = Literal["string", "number", "boolean", "dropdown", "password"]
 
 ANSWER_CUT_TEXT = (
     "The assistant's answer was too long and was cut off, so nothing was proposed. Describe "
@@ -198,7 +194,7 @@ def read_proposal(answer: Any) -> TemplateAnswer:
             422,
             "too_many_fields",
             f"The text describes more than {MAX_FIELDS} fields or {MAX_SECTIONS} sections, and "
-            "one template made here holds no more than that. Nothing was proposed. Describe "
+            "one proposal holds no more than that. Nothing was proposed. Describe "
             "fewer fields; more can be added in the template editor.",
         )
     return read
@@ -209,7 +205,7 @@ def secret_beforehand(field: FieldAnswer) -> Literal[True] | None:
     person was asked: the model chose the kind password, or the key or the label is a
     credential's name by the rule a table's headers are judged by. None leaves the question
     open. There is no "no": only the person can say that."""
-    named = any(held_back_by_header(name, ()) for name in (field.key, field.label))
+    named = named_like_a_secret(field.key, field.label)
     return True if named or is_password_type(field.type) else None
 
 
