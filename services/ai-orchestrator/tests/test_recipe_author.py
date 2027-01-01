@@ -487,7 +487,7 @@ async def test_the_last_draft_the_model_gave_is_stored_and_never_an_answer_witho
     for n, (kind, call) in enumerate(zip(run, ai.calls, strict=True)):
         assert call["previous_driver_py"] == files
         assert words in call["repair_feedback"]
-        assert ("could not be read" in call["repair_feedback"]) is unread
+        assert call["repair_feedback"].count("could not be read") == unread, "said once"
         unread = kind == "n"
         if kind == "r":
             files, words = f"code {n}", "missing required method: status"

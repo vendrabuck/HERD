@@ -206,6 +206,20 @@ async def test_arguments_that_are_no_json_in_a_reply_that_ended_are_read_as_empt
             assert await _ask(name, reply) == {}
 
 
+@pytest.mark.parametrize("inputs", [('{"a": 1', {}), ({}, '{"a": 1'), (None, {}, {})])
+async def test_an_unreadable_call_beside_an_empty_one_is_not_its_repeat(inputs):
+    """Both read as empty; only the fault beside them says that one of them was something else."""
+    blocks = [
+        {"type": "tool_use", "id": f"t{n}", "name": "draft_recipe", "input": given}
+        for n, given in enumerate(inputs)
+    ]
+    message = anthropic.types.Message.construct(
+        content=blocks, stop_reason="tool_use", usage={"input_tokens": 7, "output_tokens": 8}
+    )
+    answer = await _ask("draft_recipe", _response_from_anthropic(message, "m"))
+    assert type(answer) is AIReplyNotWholeError
+
+
 TEXT = json.dumps(METHODS["propose_topology"][2])
 
 
@@ -261,11 +275,10 @@ def test_two_calls_are_one_only_when_their_inputs_are_the_same_value(one, other,
         if equal:
             read = structured_reply.whole_reply(reply, "a_tool", reply.usage, repeat_is_one=True)
             assert read.content == [TextBlock("x"), calls[0]]
-        for repeat_is_one in {False, not equal}:
+        # Strict unless the caller says otherwise.
+        for asked in ({}, {"repeat_is_one": False}, {"repeat_is_one": not equal}):
             with pytest.raises(AIReplyNotWholeError):
-                structured_reply.whole_reply(
-                    reply, "a_tool", reply.usage, repeat_is_one=repeat_is_one
-                )
+                structured_reply.whole_reply(reply, "a_tool", reply.usage, **asked)
 
 
 def test_a_reply_without_a_doubt_is_handed_on_as_it_came():
