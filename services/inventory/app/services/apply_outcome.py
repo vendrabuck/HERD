@@ -218,6 +218,35 @@ async def move_current_config_pointer(
     )
 
 
+async def record_run_on_version(
+    db: AsyncSession, version_id: uuid.UUID, run_id: uuid.UUID | None
+) -> None:
+    """Name the last run on the version it applied. The caller commits.
+
+    A version goes with its device, and the device may have been deleted while execution
+    worked (issue #2629). The run is then recorded on nothing, which is no error: the
+    caller still says how it ended.
+
+    An apply that also moves the pointer does that first (`move_current_config_pointer`):
+    a delete of the device locks the device before its versions, so an immediate apply that
+    held the version while it waited for the device would deadlock with it. Both paths keep
+    that order, or they would deadlock with each other.
+    """
+    written = await db.execute(
+        update(DeviceConfigVersion)
+        .where(DeviceConfigVersion.id == version_id)
+        .values(last_apply_run_id=run_id)
+        .execution_options(synchronize_session=False)
+    )
+    if not written.rowcount:
+        logger.info(
+            "config version %s was deleted while its apply ran; run %s is not recorded on it",
+            version_id,
+            run_id,
+            extra={"action": "apply_run_not_recorded", "version_id": str(version_id)},
+        )
+
+
 def unreachable_error(exc: BaseException) -> str:
     """The stored and returned text for a transport error reaching execution.
 
