@@ -1852,7 +1852,8 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   grouped: `\n`, `\r\n`, and bare `\r` line endings are all read, a bare `\r` in an
   unquoted cell ends the line, a cell may be as long as the file, and anything the csv
   module still refuses answers 422 `Invalid CSV: line <n> could not be read; fix it and
-  retry` for the whole request with nothing written, dry run included. Two reads at
+  retry` for the whole request with nothing written, dry run included. An unterminated
+  quote is read, not refused, as INV-BULK-25 says. Known gap, see #2611. Two reads at
   once take turns under the reader's lock, as INV-BULK-25 describes. Before issue
   #1574 a cell over 131,072 characters or a bare `\r` outside quotes answered 500 to any
   signed-in user. \
@@ -4367,7 +4368,9 @@ TOPO-BULK-4.
 
 ### Open defects
 
-None at present.
+- Issue #2611: in a CSV import a quotation mark that is never closed takes the rest of the
+  file into one cell, so the lines after it are not read, and an import can store a topology
+  without them, or one named after the text that was taken in, and not say so (TOPO-BULK-22).
 
 ### Limits by decision
 
