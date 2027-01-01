@@ -254,8 +254,10 @@ async def test_each_broken_reply_is_one_refusal_with_its_tokens_booked(world, mo
     world.model.answer, refusal, tokens = BROKEN_REPLIES[name]
     resp = await _propose(world)
     assert _refusal(resp) == refusal
-    done = "no plan was made" if refusal[1] == "assistant_failed" else "nothing was proposed"
+    done = "nothing was made" if refusal[1] == "assistant_failed" else "nothing was proposed"
     assert done in resp.text.lower() and "overloaded" not in resp.text
+    # A proposal is no plan, so no refusal of one speaks of a plan.
+    assert "plan" not in resp.json()["detail"]["message"].lower()
     assert await _booked() == tokens
     assert len(world.model.calls) == 1
 

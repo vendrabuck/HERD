@@ -261,7 +261,7 @@ def _model_failure(exc: AIError, cut: str, not_whole: PlanRefused) -> Exception:
     if isinstance(exc, AIReplyNotWholeError):
         return not_whole
     return PlanRefused(
-        502, "assistant_failed", "The assistant did not answer, so no plan was made. Try again."
+        502, "assistant_failed", "The assistant did not answer, so nothing was made. Try again."
     )
 
 
