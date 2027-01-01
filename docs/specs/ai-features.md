@@ -3401,13 +3401,15 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   its device import with `create_only=true` (INV-BULK-31), carrying a fixed stand-in for each
   password nobody has typed; only the function that builds that body knows the stand-in. A
   row inventory refuses keeps its reason and is never sent by a confirm. A row its database
-  did not judge says that it could not be checked, not that it was refused. Another
+  did not judge says that it could not be checked, not that it was refused; what stopped the
+  check is not known there, so a busy database is named as an example only. Another
   rehearsal at the same time is no cause of that: inventory runs them one after the other
   (INV-BULK-33). When the rehearsal gets no
   answer, an unreadable one, or a refusal of the whole request, no plan is stored and the
   answer is 502 `list_not_checked`, for a 401 too, since the page answers a 401 by sending
-  the request again. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`_rehearse`); `services/ai-orchestrator/app/services/device_plan_bodies.py` (`rehearsal_items`); `services/ai-orchestrator/app/services/device_plan_results.py` (`read_report`, `is_database_failure`) \
+  the request again. For any other refusal the message holds inventory's own sentence, ended
+  with a period where it has none, and then that no plan was made. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`_rehearse`, `_why_refused`, `_not_checked`); `services/ai-orchestrator/app/services/device_plan_bodies.py` (`rehearsal_items`); `services/ai-orchestrator/app/services/device_plan_results.py` (`read_report`, `is_database_failure`, `NOT_REHEARSED_TEXT`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_draft_is_rehearsed_stored_and_answered_and_creates_nothing`, `test_a_row_the_busy_database_did_not_judge_is_not_said_to_be_refused`, `test_no_plan_is_made_of_a_list_that_was_not_checked`, `test_a_rehearsal_refused_whole_says_so_and_makes_no_plan`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_the_stand_in_is_put_into_a_copy_for_the_rehearsal_only`)
 - **AI-PLAN-9.** What a plan shows is stored once and never changes, but that its confirm
   removes the explanation (AI-PLAN-16). A refinement is a new plan that names the one it

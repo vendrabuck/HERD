@@ -346,7 +346,10 @@ async def _rehearse(
 def _why_refused(resp: httpx.Response) -> str:
     if resp.status_code == status.HTTP_401_UNAUTHORIZED:
         return "Your sign-in ended before the check."
-    return f"The inventory refused the check: {refusal_reason(resp)}"
+    reason = refusal_reason(resp)
+    # `_not_checked` goes on with a sentence of its own, and most of inventory's have no period.
+    end = "" if reason.rstrip().endswith((".", "!", "?")) else "."
+    return f"The inventory refused the check: {reason.rstrip()}{end}"
 
 
 def _not_checked(why: str) -> PlanRefused:

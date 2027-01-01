@@ -189,6 +189,7 @@ async def test_a_turn_that_does_not_come_is_a_409_and_holds_no_connection(
                 pytest.fail("two rehearsals at once")
         assert not db.in_transaction()
     assert (refused.value.status_code, refused.value.detail) == (409, TURN_NOT_REACHED_DETAIL)
+    assert TURN_NOT_REACHED_DETAIL.endswith("Send it again in a minute.")
     order.release["a"].set()
     await at_work
     following = order.start("b")

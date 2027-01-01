@@ -37,6 +37,7 @@ from app.services.llm_provider import (
     ToolUseBlock,
     Usage,
 )
+from herd_common.rehearsal import TURN_NOT_REACHED_DETAIL
 from sqlalchemy import delete, select, update
 
 from tests._plan_world import (
@@ -184,6 +185,8 @@ async def test_a_row_the_rehearsal_refuses_says_why_and_one_missing_a_value_is_m
     ],
 )
 async def test_a_row_the_busy_database_did_not_judge_is_not_said_to_be_refused(world, reason):
+    """Nor is a cause named that these reasons do not hold: "busy" is an example, and another
+    person's check is none (AI-PLAN-8)."""
     def busy(_sent, honest):
         report = honest.json()
         report["rows"][1] |= {"action": "reject", "reason": reason}
@@ -192,6 +195,7 @@ async def test_a_row_the_busy_database_did_not_judge_is_not_said_to_be_refused(w
     world.inventory.on_rehearsal = busy
     plan = await world.plan()
     assert [row["refused"] for row in plan["rows"]] == [None, NOT_REHEARSED_TEXT]
+    assert "could not finish the check, for example because its database was" in NOT_REHEARSED_TEXT
     done = (await world.confirm(plan)).json()
     assert outcomes(done) == [CREATED, ("not_tried", NOT_REHEARSED_TEXT)]
 
@@ -486,9 +490,12 @@ async def test_no_plan_is_made_of_a_list_that_was_not_checked(world, answer):
         # Never a 401 of our own: the page signs in again on one and would send the whole
         # draft a second time.
         (401, "Token expired", "Your sign-in ended"),
-        (403, "Admin or superadmin role required", "Admin or superadmin role required"),
-        (413, [{"msg": "too large", "loc": ["body"]}], "too large"),
-        (422, {"odd": 1}, "HTTP 422"),
+        # Two sentences, whether or not inventory's ends with a period.
+        (403, "Admin or superadmin role required", "role required. The list could not be"),
+        (409, TURN_NOT_REACHED_DETAIL, "in a minute. The list could not be checked"),
+        (409, "nothing was stored. Send it again", "Send it again. The list could not be"),
+        (413, [{"msg": "too large", "loc": ["body"]}], "too large. The list could not be"),
+        (422, {"odd": 1}, "(HTTP 422). The list could not be"),
     ],
 )
 async def test_a_rehearsal_refused_whole_says_so_and_makes_no_plan(world, status, detail, words):

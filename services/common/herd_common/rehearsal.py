@@ -65,7 +65,7 @@ _T = TypeVar("_T")
 REHEARSAL_TURN_SECONDS = 60.0
 TURN_NOT_REACHED_DETAIL = (
     "Other dry runs are still running, so this one was not started and nothing was stored. "
-    "Send it again in a minute"
+    "Send it again in a minute."
 )
 # The status of an answer whose client has left. Nobody receives it; the request log does.
 CLIENT_LEFT_STATUS = 499
