@@ -2535,8 +2535,8 @@ async def _apply_wiring_pairs(
     ahead of it took. A pair whose row another pass is driving at that moment is left to
     that pass, driven and written nothing for (issue #2283, WIRE-STEP-2).
 
-    A release is settled with no driver call when a newer row of another reservation holds
-    one of its ports (`settle_release_if_port_held`, issue #2283). The reconcile and the
+    A release may be settled with no driver call (`settle_release_if_port_held`, issue #2283,
+    WIRE-LEDGER-16). The reconcile and the
     teardown ask at the row's own step; a retry pass asks once it holds the row's claim, right
     before the disconnect (`start_l1_step`), and it asked before this call too, of the rows it
     loaded.
