@@ -6,6 +6,8 @@
   reservation, and an admin's settle, while the claim stands and once it has ended;
 - the same pairs at the same moment around the very end of the claim, `ROUNDS` times each
   (`RENEWAL_RACE_ROUNDS` sets another number): the pin is never both kept and taken;
+- each of them between the check of a success's record and its write: the pin is locked to the
+  record's commit, so none of them writes it there;
 - whole passes at the same moment on a clock that the driver calls move, in some rounds past
   the end of the claim: no pass asks for a route after another one has begun to.
 
@@ -28,10 +30,12 @@ import random
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from app.database import Base
 from app.models.route_assignment import RouteAssignment
+from app.services import route_service
 from app.services.l1_assignment_service import freeze_reservation_wiring
 from app.services.wiring_claim import ParkHolds, WiringRowClaims, same_instant
 from app.services.wiring_settle import (
@@ -44,6 +48,7 @@ from app.services.wiring_settle import (
 from app.services.wiring_step import owe_a_started_step, start_l3_step
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from sqlalchemy import text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from tests._route_drive_stage import Clock, RouteStage
@@ -217,6 +222,39 @@ async def test_a_renewal_and_another_writer_at_the_end_of_the_claim(sessions, sc
             await engine.dispose()
     if ROUNDS >= 100 and other != "end":
         assert min(won.values()) >= ROUNDS // 20, f"the race had one winner only: {won}"
+
+
+@pytest.mark.parametrize("other", OTHERS)
+async def test_nobody_writes_the_pin_between_the_check_of_a_record_and_its_write(sessions, other):
+    """The claim has ended and nobody has taken the pin, so the success is recorded under it.
+    The other party comes right after the record has read the stamp: it meets the record's lock."""
+    pair = Pair(RouteStage(sessions, Clock(), 2), other)
+    await pair.begin(timedelta(seconds=-1))
+    real, met = route_service._record_route_active_once, []
+
+    async def _once(*args, **kwargs):
+        async with sessions() as s:
+            await s.execute(text("SET lock_timeout = '200ms'"))
+            await s.commit()
+            with pytest.raises(DBAPIError, match="lock timeout"):
+                await pair.act(s)
+            await s.rollback()
+            await s.execute(text("RESET lock_timeout"))
+            await s.commit()
+        met.append(other)
+        return await real(*args, **kwargs)
+
+    row_id, routes = pair.step.row_id, [route for _method, route in pair.drive]
+    with patch.object(route_service, "_record_route_active_once", _once):
+        async with sessions() as db:
+            held = (row_id, pair.claims.held[row_id])
+            await route_service.record_route_active(
+                db, pair.stage.a, pair.stage.switch, routes, held=held
+            )
+    pin = await pair.stage.pin()
+    ended = other in ("end", "settle")
+    assert met == [other] and pin.id == row_id and pin.claimed_until is None
+    assert (pin.status, pin.routes) == ("FAILED" if ended else "ACTIVE", routes)
 
 
 # --- whole passes ---
