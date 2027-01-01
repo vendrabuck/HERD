@@ -47,6 +47,7 @@ from tests._step_stage import (
     History,
     StepStage,
     Trouble,
+    a_save_beside_a_removal,
     before,
     one_cut_off,
     then,
@@ -130,6 +131,14 @@ async def test_another_pass_beside_the_call(sessions, layer, direction, what, wh
         await stage.judge("both passes")
         await stage.settle()
         assert stage.wrong == [], other
+
+
+async def test_a_save_beside_a_removal_is_applied_again(sessions, layer):
+    for when in ("before", "after"):
+        for login in ("ok", "refused"):
+            stage = StepStage(sessions, layer)
+            await a_save_beside_a_removal(stage, when, login)
+            assert stage.wrong == [], (when, login)
 
 
 @pytest.mark.parametrize("seed", range(500, 520))

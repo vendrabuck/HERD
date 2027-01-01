@@ -27,6 +27,7 @@ from tests._step_stage import (
     History,
     StepStage,
     Trouble,
+    a_save_beside_a_removal,
     before,
     one_cut_off,
     then,
@@ -205,6 +206,15 @@ async def test_a_save_beside_a_provision_of_other_routes_is_applied_again(sessio
     ended = await stage.pass_is(lambda: stage.save(*picked))
     assert ended == ("WiringPairHeld" if picked == (0,) else "returned")
     await stage.settle()
+    assert stage.wrong == []
+
+
+@pytest.mark.parametrize("login", ["ok", "refused"])
+@pytest.mark.parametrize("when", ["before", "after"])
+async def test_a_save_beside_a_removal_is_applied_again(stage, when, login):
+    """#2593: the save asks the switch for nothing while the tick removes the line, whoever the
+    switch answers first and whether or not it lets the save in; its version is not stamped."""
+    await a_save_beside_a_removal(stage, when, login)
     assert stage.wrong == []
 
 

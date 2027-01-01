@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from unittest.mock import patch
 
+import pytest
 from app.models.reservation_wiring_state import ReservationWiringState
 from app.models.vlan_assignment import VlanAssignment
 from app.services import nats_consumer
@@ -543,6 +544,29 @@ async def one_cut_off(stage: StepStage, direction: str, what: str, ends: str) ->
         await stage.pass_is(lambda: stage.save(0, 1))
         wanted = (1,)
     return await stage.pass_is(lambda: stage.save(*wanted), Trouble(ends, 1))
+
+
+async def a_save_beside_a_removal(stage: StepStage, when: str, login: str) -> None:
+    """#2593: the retry tick is removing what a save dropped, and a save asks for it again
+    "before" the switch has acted on the removal, or "after"."""
+    everything = (0, 1)
+    await stage.pass_is(lambda: stage.save(*everything))
+    stage.answers = {action: "refused" for action in REMOVES}
+    await stage.pass_is(stage.save)
+    stage.answers = {}
+
+    async def _save():
+        stage.answers = {"login": login}
+        try:
+            with pytest.raises(nats_consumer.WiringPairHeld):
+                await stage.save(*everything)
+        finally:
+            stage.answers = {}
+
+    assert await stage.pass_is(stage.tick, meanwhile=(when, 1, _save)) == "returned"
+    assert not await stage.stamped()
+    await stage.judge("both passes")
+    await stage.settle()
 
 
 async def then(stage: StepStage, step: str) -> None:
