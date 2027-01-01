@@ -414,6 +414,8 @@ def test_no_module_of_the_plans_reads_the_internal_token_or_names_its_header():
         "device_plans.py",
         "device_plan_flow.py",
         "device_plan_inventory.py",
+        "device_plan_proposal.py",
+        "device_plan_templates.py",
     }
     found = []
     for path in modules:

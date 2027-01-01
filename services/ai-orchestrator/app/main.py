@@ -40,6 +40,7 @@ from app.config import (
 from app.database import AsyncSessionLocal, Base, engine
 from app.routes.commit import router as commit_router
 from app.routes.device_plan_tables import router as device_plan_tables_router
+from app.routes.device_plan_templates import router as device_plan_templates_router
 from app.routes.device_plans import router as device_plans_router
 from app.routes.generate import router as generate_router
 from app.routes.purpose_classification import router as purpose_classification_router
@@ -142,6 +143,7 @@ app.include_router(usage_router)
 app.include_router(recipes_router)
 app.include_router(device_plans_router)
 app.include_router(device_plan_tables_router)
+app.include_router(device_plan_templates_router)
 app.include_router(purpose_classification_router)
 
 
