@@ -20,7 +20,7 @@ selector = 'role=link[name="5 devices from Manual sample leaf switch" s] >> nth=
 
 [[pins]]
 n = 1
-selector = 'role=radio[name="As a table or a CSV file" s]'
+selector = 'label:has-text("As a table or a CSV file")'
 side = "r"
 
 [[pins]]

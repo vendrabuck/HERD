@@ -75,13 +75,13 @@
       <div class="shot-frame">
         <!-- shot:admin-create-with-ai/describe:start -->
         <div class="shot-stage shot-real">
-          <img src="assets/shots/admin-create-with-ai/describe.png" width="1280" height="1664" alt="The Create with AI page with nothing typed yet: the Describe the devices card with the choice between In your own words and As a table or a CSV file, the Template and Topology type selects, the Devices box with its hint, its warning about secrets, and its character count, and the Draft plan button; below it the Plans list with two plans not confirmed and one done, each with its topology, state, result, maker, and time." loading="lazy" decoding="async" />
-          <span class="shot-pin" style="left:17.47%;top:10.68%;width:1.02%;height:0.78%" data-anno="1" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
-          <span class="shot-pin" style="left:5.08%;top:14.08%;width:44.3%;height:2.16%" data-anno="2" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
-          <span class="shot-pin" style="left:50.62%;top:14.08%;width:44.3%;height:2.16%" data-anno="3" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
-          <span class="shot-pin" style="left:5.08%;top:23.21%;width:89.84%;height:10.7%" data-anno="4" data-anno-pin="l" data-anno-shape="bracket" aria-hidden="true"></span>
-          <span class="shot-pin" style="left:5.08%;top:36.32%;width:6.93%;height:2.16%" data-anno="5" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
-          <span class="shot-pin" style="left:3.83%;top:51.01%;width:92.34%;height:2.76%" data-anno="6" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
+          <img src="assets/shots/admin-create-with-ai/describe.png" width="1280" height="974" alt="The Create with AI page with nothing typed yet: the Describe the devices card with the choice between In your own words and As a table or a CSV file, the Template and Topology type selects, the Devices box with its hint, its warning about secrets, and its character count, and the Draft plan button; below it the Plans list with two plans not confirmed and one done, each with its topology, state, result, maker, and time." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:17.47%;top:17.89%;width:12.95%;height:2.05%" data-anno="1" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:5.08%;top:24.06%;width:44.3%;height:3.7%" data-anno="2" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:50.62%;top:24.06%;width:44.3%;height:3.7%" data-anno="3" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:5.08%;top:39.66%;width:89.84%;height:18.28%" data-anno="4" data-anno-pin="l" data-anno-shape="bracket" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:5.08%;top:62.04%;width:6.93%;height:3.7%" data-anno="5" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:3.83%;top:87.15%;width:92.34%;height:4.72%" data-anno="6" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
         </div>
         <a class="shot-full" href="assets/shots/admin-create-with-ai/describe.png">Open the full-size image</a>
         <!-- shot:admin-create-with-ai/describe:end -->
@@ -106,7 +106,7 @@
     <p>A spreadsheet or an export from another system needs no retyping. Choose <b>As a table or a CSV file</b>, pick the template and the topology type, then paste the rows into the <b>Table</b> box or click <b>Choose a file</b>. A chosen file stands in place of the box until you click <b>Remove the file</b>.</p>
     <ul class="list">
       <li><b>The limits.</b> 500 devices, 60 columns, 1 MiB, and UTF-8 text. An Excel file is not one; save it as "CSV UTF-8" first. HERD never cuts a table that is too long: it refuses it and gives the number it found, for example "The table has 612 devices, and one plan holds at most 500."</li>
-      <li><b>Separator.</b> Comma, tab, or semicolon. HERD finds it when exactly one of them gives every line the same number of cells. Otherwise it says "HERD cannot tell which character separates the columns", and you choose it.</li>
+      <li><b>Separator.</b> Comma, tab, or semicolon. HERD finds it when exactly one of them gives every line the same number of cells. When none or more than one does, it says "HERD cannot tell which character separates the columns", and you choose it. A table of one column needs none.</li>
       <li><b>Leave passwords out.</b> HERD fills no password field from a table, so you type them in the review. Any other column you use is stored with the plan as plain text.</li>
     </ul>
     <p>Click <b>Read the columns</b>. This asks no AI model and stores nothing: it shows what HERD read, and what the AI model would be told.</p>
@@ -118,7 +118,7 @@
           <img src="assets/shots/admin-create-with-ai/columns.png" width="1246" height="587" alt="The step Columns HERD read for a table of six devices: the separator and the counts, a warning that line 5 has more cells than the header and line 4 fewer, the question which line of the table holds the headers with Line 1 as shown below chosen, and the five columns Name, IP Address, SSH Port, Note, and Password. Note is ticked as held back by the person; Password says By HERD, and that the AI model gets nothing of it because its header is a password field of the template. Of the other three it gets the header and the kinds of text in the first cells." loading="lazy" decoding="async" />
           <span class="shot-pin" style="left:5.22%;top:14.7%;width:89.57%;height:7.5%" data-anno="1" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
           <span class="shot-pin" style="left:3.85%;top:27.14%;width:20.93%;height:3.41%" data-anno="2" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
-          <span class="shot-pin" style="left:38.49%;top:58.48%;width:57.66%;height:5.45%" data-anno="3" data-anno-pin="t" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:38.49%;top:58.48%;width:57.66%;height:5.45%" data-anno="3" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
           <span class="shot-pin" style="left:27.15%;top:86.34%;width:1.04%;height:2.21%" data-anno="4" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
           <span class="shot-pin" style="left:27.15%;top:92.9%;width:4.81%;height:2.73%" data-anno="5" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
         </div>
@@ -141,7 +141,7 @@
       <li><b>"I do. No AI model is asked."</b> Pick the column that holds the name, and one for each field you need. This costs nothing and works without an AI provider. A column that HERD holds back says so in the list, and one you hold back is not in it.</li>
     </ul>
     <p><b>One value for every device.</b> Where no column holds a value that all devices share, such as the rack, type it once in the box that ends in "the same for every device". Never type a password there: it is stored as plain text.</p>
-    <p>Then click <b>Draft plan</b>. Nothing is stored before that. The page keeps your table only until you confirm a plan made from it, click <b>Start over</b>, or leave the page. When no plan can be made, the page says why above the button, and the table stays. When it says "The list could not be checked, so no plan was made", no device was created; if the reason is that the inventory did not answer, somebody else may be checking the same new names at the same moment, so draft again in a few minutes.</p>
+    <p>Then click <b>Draft plan</b>. Nothing is stored before that. The page holds your table in its memory alone. It is gone when you click <b>Start over</b> or leave the page, and as a rule also once you confirm a plan made from it. When no plan can be made, the page says why above the button, and the table stays. When it says "The list could not be checked, so no plan was made", no device was created; if the reason is that the inventory did not answer, somebody else may be checking the same new names at the same moment, so draft again in a few minutes.</p>
 
     <h2 class="sec" id="sent">Before you paste</h2>
     <p class="sectitle">What the AI model is sent</p>
@@ -198,10 +198,10 @@
         <div class="shot-stage shot-real">
           <img src="assets/shots/admin-create-with-ai/table-plan.png" width="1280" height="913" alt="The list of a plan made from a table, 6 devices: a row of filter buttons, Every device (6), Left out (2), A name or value is missing (1), Read differently than written (1), Too many cells (1), and Fewer cells than the header or most lines (1); the line The list shows every device of the plan: 6; the rack, typed once for every device; then six rows, each with the line of the table it stood on. Row 1 says that its SSH Port 22 was written as 0022, row 3 that its line has fewer cells, row 4 is left out because its line has six cells and the header five, and row 5 because its IP Address is missing." loading="lazy" decoding="async" />
           <span class="shot-pin" style="left:5.08%;top:14.82%;width:89.84%;height:2.85%" data-anno="1" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
-          <span class="shot-pin" style="left:9.45%;top:40.45%;width:15.97%;height:1.75%" data-anno="2" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
-          <span class="shot-pin" style="left:63.45%;top:42.53%;width:8.86%;height:1.53%" data-anno="3" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
-          <span class="shot-pin" style="left:9.45%;top:59.94%;width:15.97%;height:5.7%" data-anno="4" data-anno-pin="b" data-anno-noring aria-hidden="true"></span>
-          <span class="shot-pin" style="left:9.45%;top:75.39%;width:6.93%;height:2.19%" data-anno="5" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:9.45%;top:40.45%;width:15.97%;height:1.75%" data-anno="2" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:62.98%;top:42.2%;width:13.09%;height:2.41%" data-anno="3" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:9.45%;top:59.94%;width:15.97%;height:5.7%" data-anno="4" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:9.45%;top:75.39%;width:6.93%;height:2.19%" data-anno="5" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
         </div>
         <a class="shot-full" href="assets/shots/admin-create-with-ai/table-plan.png">Open the full-size image</a>
         <!-- shot:admin-create-with-ai/table-plan:end -->
@@ -212,9 +212,9 @@
     <ol class="legend">
       <li><b>The counts, which are also filters.</b> Each one counts the rows of one kind; click it to see only those, and <b>Every device</b> to see all again. With a filter on, the page says how many devices it does not show. The create button still creates every device that is not left out, whether the list shows it or not.</li>
       <li><b>"Line 2 of the table".</b> Where the device stood, so that you can find it in your file. When an open quotation mark carries a row over several lines, it reads "Lines 7 to 9" and is marked: if the mark was left open by mistake, the devices on the later lines are not in the plan.</li>
-      <li><b>"written in the table as".</b> HERD reads a number or a yes or no, so <code>0022</code> became 22. Check that the device should have the value above this note.</li>
+      <li><b>"written in the table as".</b> In a field for a number, or for a yes or no, HERD reads the cell as one, so <code>0022</code> became 22. Check that the device should have the value above this note.</li>
       <li><b>"fewer cells than the header or most lines".</b> A value may be missing or in the wrong column. The matching note for a row with more cells, the last ones empty, says that a value may be in the wrong column. Both rows are kept.</li>
-      <li><b>"too many cells".</b> HERD cannot tell which value belongs where, so it takes no name and no value from the line and leaves the device out. Usually a comma inside a value is the cause: put that value in quotation marks.</li>
+      <li><b>"too many cells".</b> HERD cannot tell which value belongs where, so it takes no name and no value from the line and leaves the device out. A comma inside a value does this, as in this note; put such a value in quotation marks.</li>
     </ol>
     <p>A value can also read "looks like a password or a key; it is stored as plain text, and every administrator can read it". If it is one, do not confirm the plan: give the table again without that column. The other marks are those of <a href="#review">any plan</a>, but for "not found in the text", which a plan from a table never has.</p>
     <p><b>To correct such a plan</b>, click <b>Change the columns</b>. It leads back to your table with the columns matched as in this plan, for you to change by hand, and the next draft is another plan; this one stays in the list. Once the page no longer holds the table, after a reload for example, it says so, and you give the table again.</p>

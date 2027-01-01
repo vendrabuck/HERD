@@ -29,19 +29,19 @@ side = "l"
 [[pins]]
 n = 2
 selector = 'text="Line 2 of the table"'
-side = "r"
+side = "l"
 
 [[pins]]
 n = 3
-selector = 'text=/^written in the table as/'
-side = "r"
+selector = 'li:has-text("written in the table as")'
+side = "l"
 
 [[pins]]
 n = 4
 selector = 'text=/^fewer cells than/'
-side = "b"
+side = "l"
 
 [[pins]]
 n = 5
 selector = 'text="too many cells"'
-side = "r"
+side = "l"

@@ -69,7 +69,8 @@ side = "r"
 [[pins]]
 n = 3
 selector = 'role=columnheader[name="What the assistant gets" s]'
-side = "t"
+mark = "pin"
+side = "r"
 
 [[pins]]
 n = 4
