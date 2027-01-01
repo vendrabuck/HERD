@@ -1,0 +1,4 @@
+- Fixed: a connect, a disconnect, a removal from a VLAN, or a route change that was cut off between the switch's answer and its record is no longer forgotten: the wiring pass writes a row before it asks the switch, so the Wiring tab names what may be on the switch and the retry finishes it, after the end of the reservation too (issues #2619 and #2594, WIRE-STEP-1).
+- Fixed: once a reservation has ended, a save or a retry that was still running starts no new connect, join, or route call for it, and a switch's route calls that were already started are removed again by the retry (WIRE-STEP-2).
+- Changed: the Wiring tab reads CONNECTING or DISCONNECTING for every pair, port, and L3 switch that is being changed at that moment, as it did for a port that is joining a VLAN, and the wiring status marks the row `in_progress`.
+- Tests: `tests/unit/test_every_switch_change_is_started.py` fails the build on a wiring driver call that was not started through `wiring_step`.

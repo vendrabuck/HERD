@@ -956,6 +956,25 @@ wiring, so no driver call ran. The reason tells the two cases apart (issue #1002
   fork wiring. The execution log line `Wiring driver load failed for switch ...` carries
   the validation detail.
 
+### A wiring row's last error ends in `started; its result is not recorded yet`
+
+The text before it names the change: `connect`, `disconnect`, `join`, `removal from the VLAN`,
+`route change`, or `route removal`. HERD writes the row just before it asks the switch, so an
+ordinary save makes such rows too, for the seconds each call takes, and the Wiring tab reads
+`CONNECTING` or `DISCONNECTING` for them.
+
+A row that still says so when its `claimed_until` has passed belongs to a pass that ended before
+it recorded the answer: execution stopped or lost its database at that moment. What the switch
+did is then not known. The next retry tick asks for the change again, whatever attempts the row
+has, and records the answer; after the end of the reservation it removes the change instead. So
+there is nothing to do, unless the row stays for longer than the claim (at the defaults 5 minutes
+for a port pair or a removal from a VLAN, 7 for a join, and longer for an L3 switch with many
+routes) and one `WIRING_RETRY_INTERVAL_SECONDS`: then look whether the tick runs
+(`wiring_retry_tick` in execution's log).
+
+An ERROR line with action `wiring_action_without_a_start` is a defect in HERD and names a driver
+action that was refused because no row was written for it. The switch was not asked. Report it.
+
 ### The `wiring_retry_tick` log line shows `excluded_not_retryable` or `excluded_frozen` above zero
 
 Meaning: the wiring ledgers hold `FAILED` rows under the attempts cap that the background
