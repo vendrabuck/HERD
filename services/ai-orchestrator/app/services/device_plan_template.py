@@ -20,6 +20,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
+from herd_common.column_text import ColumnText
 from herd_common.field_masking import is_password_type
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 from pydantic_core import PydanticCustomError
@@ -79,16 +80,17 @@ class GivenSection(_Given):
 
 
 class TemplatePlanRequest(_Given):
-    """A whole device template, as the person corrected it."""
+    """A whole device template, as the person corrected it. Its five texts go to text columns,
+    which take no NUL; what the sections hold goes to a JSON column, which does."""
 
-    name: str
+    name: ColumnText
     template_type: Literal["device"] = "device"
     driver_id: uuid.UUID
     exclusive: bool = True
-    description: str | None = None
-    vendor: str
-    model: str
-    part_number: str | None = None
+    description: ColumnText | None = None
+    vendor: ColumnText
+    model: ColumnText
+    part_number: ColumnText | None = None
     sections: list[GivenSection]
 
     @model_validator(mode="before")
