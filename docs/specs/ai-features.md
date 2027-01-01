@@ -274,7 +274,8 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   are logged as `ai_structured_call_forced_choice_refused` (tool, error class, status)
   and `ai_structured_call_retry` (tool), and a reply under auto that stopped on
   `max_tokens` without calling the tool as `ai_structured_call_stopped_at_max_tokens`
-  (tool), never with provider text. \
+  (tool), never with provider text.
+  Known gap, see #2634. \
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`_structured_call`, `PROVIDER_REFUSED_ERRORS`, `STRUCTURED_CALL_INSTRUCTION`, `STRUCTURED_CALL_REMINDER`, `propose_topology`, `suggest_template_identity`, `draft_recipe`, `draft_devices`, `map_columns`, `propose_template`, `classify_purpose`) \
   Pinned by: `services/ai-orchestrator/tests/test_structured_call.py` (`test_an_endpoint_that_accepts_a_forced_choice_gets_the_one_forced_request`, `test_a_forced_reply_without_the_call_is_not_retried`, `test_a_refused_forced_choice_is_asked_again_under_auto`, `test_an_auto_reply_without_the_call_gets_one_retry_with_the_reminder`, `test_any_auto_reply_without_a_call_of_the_tool_is_retried`, `test_two_auto_replies_without_the_call_end_in_the_existing_error`, `test_a_forced_request_failing_any_other_way_is_not_asked_again`, `test_the_refusal_classes_are_exactly_each_sdks_400_and_422`, `test_a_failing_auto_request_after_a_refusal_raises_with_the_answered_tokens`, `test_a_client_that_saw_a_refusal_answered_under_auto_asks_under_auto_next`, `test_a_refusal_whose_auto_request_also_failed_leaves_the_client_forced`, `test_the_refusal_and_the_retry_are_logged_by_name_without_provider_text`, `test_a_refused_auto_request_after_a_refusal_raises_the_forced_requests_error`, `test_an_auto_request_failing_any_other_way_raises_its_own_error`, `test_a_client_already_under_auto_raises_its_auto_refusal_as_itself`, `test_an_auto_reply_stopped_at_max_tokens_is_not_retried`, `test_every_other_stop_reason_gets_its_one_retry`, `test_a_retry_stopped_at_max_tokens_still_makes_three_requests_at_most`, `test_an_auto_reply_stopped_at_max_tokens_is_logged_by_name`, `test_a_reply_with_the_call_that_stopped_at_max_tokens_logs_no_stop`, `test_a_retry_stopped_at_max_tokens_is_logged_by_name`, `test_a_reply_stopped_at_max_tokens_still_moves_the_client_to_auto`, `test_the_reminder_stands_alone`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_model_that_accepts_a_forced_choice_gets_one_forced_request`, `test_a_model_that_refuses_a_forced_choice_answers_under_auto`, `test_a_text_answer_under_auto_is_retried_once`, `test_text_answers_under_auto_end_in_the_routes_existing_502`, `test_a_forced_reply_in_text_answers_the_same_502_as_before`, `test_an_auto_answer_cut_at_the_token_cap_gets_no_retry`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_a_refused_forced_choice_is_answered_under_auto_through_the_real_sdks`, `test_the_anthropic_sdk_raises_its_bad_request_class_with_the_documented_text`); `tests/integration/test_ai_generate_uploads.py` (`test_a_generate_on_a_model_that_refuses_a_forced_choice_gets_the_proposal`); `tests/integration/test_template_identity.py` (`test_template_identity_on_a_model_that_refuses_a_forced_choice`)
 
@@ -3513,7 +3514,8 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   over the service's limit is never cut: the page says so and sends nothing. A sign-in that
   ends within 735 seconds is renewed before a draft or a refinement is sent, since one that
   ends meanwhile costs the tokens and makes no plan (AI-PLAN-8). `masked_lines` are named on
-  the plan, with their text only while the page still has it and the plan is open. \
+  the plan, with their text only while the page still has it and the plan is open.
+  Known gap, see #2636. \
   Enforced in: `frontend/src/components/admin/device-plans/DraftPlanForm.tsx` (`DraftPlanForm`); `frontend/src/components/admin/device-plans/PlanText.tsx` (`ModelTextBox`); `frontend/src/lib/devicePlans.ts` (`NO_SECRETS_TEXT`, `canBePlanned`, `isSendable`); `frontend/src/api/devicePlans.ts` (`DRAFT_NEEDS_TOKEN_MS`); `frontend/src/api/client.ts` (`keepSignedInFor`); `frontend/src/components/admin/device-plans/PlanReview.tsx` (`MaskedLines`) \
   Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`sends the template, the topology type, and the text as typed, and shows the stored plan`, `offers only templates a device can be created from`, `warns beside each box the model reads, tied to the box`, `does not cut a text over the limit: it says so and sends nothing`, `names the lines the mask cut, with their text while the page has it, and by number after`, `the text of one draft is never shown as another plan's`, `a sign-in that %s is renewed first, once`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_draft_that_makes_no_plan_says_why_and_an_invented_value_is_marked`)
 - **AI-PLAN-20.** The page shows every row and every value of the stored plan, as text and
@@ -4219,6 +4221,12 @@ integration, browser, and evaluation suites were read, not run. `test_vllm_live.
   the device may have been configured (AI-COMMIT-17).
 - Issue #2595: when the assistant's stream breaks, the chat says `Failed to ask the
   assistant`, though a write tool of that turn may have acted (AI-UI-20).
+- Issue #2634: topology generation, recipe drafting, the identity suggestion, and purpose
+  classification do not look at why the reply stopped or at a second call, so a reply cut at
+  the token limit, or one with two calls, can be read as the whole answer (AI-PROV-21).
+- Issue #2636: Create with AI renews a sign-in that ends within a fixed 735 seconds, whatever
+  `AI_STRUCTURED_DEADLINE_S` is set to, so where that setting is raised a slow draft can
+  spend its tokens and make no plan (AI-PLAN-19).
 
 (#1039 is resolved by AI-CONV-13; #1202 by AI-UPLOAD-19 to
 AI-UPLOAD-25; #1279 by AI-UPLOAD-8; #1280 by AI-TURN-9; #1409 by AI-UPLOAD-26 to
@@ -4417,8 +4425,9 @@ written.
 - The page cannot tell that a value was given to the wrong device: a value that stands
   as a word anywhere in the text carries no mark (AI-PLAN-7), and the page says above the
   list that a value without the mark can belong to another device (AI-PLAN-20).
-- No evaluation suite scores how well a real model fills a plan; the tests marked `ai_model`
-  in `tests/integration/test_admin_assistant_devices.py` ask one, outside every gate.
+- No evaluation suite scores how well a real model fills a plan or maps the columns of a
+  table (issue #2633); the tests marked `ai_model` in
+  `tests/integration/test_admin_assistant_devices.py` ask one for a plan, outside every gate.
 
 ### Rules with no test
 

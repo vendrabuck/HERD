@@ -1694,7 +1694,8 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
 - **TOPO-BULK-13.** A 503 raised while judging a row (`l3_config_unavailable`) stops the
   whole request with that 503. Previously committed rows keep their writes. A group of
   CSV records still being judged (TOPO-BULK-25) rolls back together. A dry run rolls back
-  the whole rehearsal as always. \
+  the whole rehearsal as always.
+  Known gap, see #2644. \
   Enforced in: `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_import_topology_groups`, `_import_topology_rows`) \
   Pinned by: `services/cabling/tests/test_bulk.py` (`test_a_failure_validating_the_second_csv_record_rolls_back_its_group`); `services/cabling/tests/test_route_handlers_direct.py` (`test_import_l3_config_unavailable_aborts_whole_request`)
 - **TOPO-BULK-14.** A row updates only the topology it came from, or none (issue #2382).
@@ -4352,6 +4353,9 @@ TOPO-BULK-4.
 - Issue #2611: in a CSV import a quotation mark that is never closed takes the rest of the
   file into one cell, so the lines after it are not read, and an import can store a topology
   without them, or one named after the text that was taken in, and not say so (TOPO-BULK-22).
+- Issue #2644: a committing import that stops with 503 `l3_config_unavailable` leaves the
+  topologies before that row stored, and the import dialog shows `Failed to import
+  topologies`, as though nothing had been stored (TOPO-BULK-13).
 
 ### Limits by decision
 

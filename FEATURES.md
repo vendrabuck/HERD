@@ -497,7 +497,9 @@ one per area; all ten areas are written.
 - **AI generation evaluation harness** (Shipped, issue #826): an opt-in, scored
   measurement (`make ai-eval`, skipped unless `HERD_AI_EVAL=1`) of how often a generated
   proposal resolves to a wireable set of devices on a seeded stack with a configured
-  provider. It is in no gate and no CI job.
+  provider. The same target also counts how many of the secrets that a description names a
+  model proposes as plain text in a device template (issue #2622). It is in no gate and no
+  CI job.
 - **Reservation assistant** (Shipped): a multi-turn tool-use loop lets the
   reservation owner ask read-only questions about a running reservation
   (device state, config history, paths, recent executions), with every device
@@ -548,6 +550,13 @@ one per area; all ten areas are written.
   is which field, and HERD copies every value from the table itself. No page takes a table
   yet (issue #2608). Off by default behind `AI_ADMIN_ASSISTANT_ENABLED`. See section 8.17 of
   [the AI features specification](docs/specs/ai-features.md).
+- **Template proposals, through the API** (Shipped): `POST /api/ai/admin/plans/template/proposal`
+  proposes the structure of a new device template from an admin's description: its name,
+  vendor, model, and part number, and its sections and fields. The AI picks no driver,
+  default value, or group, and it cannot say that a field is not a secret. Nothing is stored
+  and the inventory is asked nothing. No page asks for a proposal yet, and no plan can be
+  made from one yet (issue #2622). Off by default behind `AI_ADMIN_ASSISTANT_ENABLED`. See
+  section 8.18 of [the AI features specification](docs/specs/ai-features.md).
 - **Pluggable LLM provider** (Shipped): decouple the AI features from a single
   proprietary provider. Set `AI_PROVIDER=openai_compat` and `AI_BASE_URL` to
   point HERD at any OpenAI-compatible chat-completions endpoint (vLLM, Ollama,

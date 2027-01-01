@@ -2752,7 +2752,8 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   calendar, the one route that answers another user's reservation to a non-admin,
   answers it as null on every reservation the caller does not own, and every other
   route that answers a reservation answers only its owner or an admin. The v1 facade
-  does not carry it. \
+  does not carry it.
+  Known gap, see #2635. \
   Enforced in: `services/reservations/app/models/reservation.py` (`Reservation`, `wiring_refusal_answer`, `WIRING_REFUSAL_MAX_PORTS`, `WIRING_REFUSAL_PORT_MAX_LENGTH`); `services/reservations/app/services/reservation_service.py` (`_wiring_refusal_record`, `_claimed_ports`, `_record_wiring_refusal`, `_create_reservation_fork_best_effort`, `_lazy_create_reservation_fork`); `services/reservations/app/tasks/expiration.py` (`_backstop_missing_forks`); `services/reservations/app/routers/reservations.py` (`get_calendar_reservations`, `_withhold_from_other_users`); `services/reservations/app/schemas/reservation.py` (`WiringRefusal`, `ReservationResponse`); `services/reservations/migrations/versions/0025_wiring_refusal.py` (`upgrade`) \
   Pinned by: `services/reservations/tests/test_wiring_refusal.py` (`test_a_port_claim_records_each_port_once_canonical_and_sorted_and_never_the_holder`, `test_a_membership_refusal_records_device_not_in_reservation`, `test_every_other_refusal_or_malformed_answer_is_other_and_final`, `test_the_record_keeps_at_most_the_bound_and_counts_the_rest`, `test_activation_records_each_reason_on_its_row_alone`, `test_an_identical_refusal_writes_nothing_and_logs_at_info`, `test_a_changed_refusal_is_written_and_warned_again`, `test_the_sweep_clears_a_stored_refusal_once_cabling_lists_a_fork`, `test_the_sweep_leaves_a_listed_row_with_no_refusal_unwritten`, `test_a_fork_created_at_activation_clears_the_stored_refusal_alone`, `test_only_an_active_row_is_written`, `test_no_refusal_and_a_cleared_refusal_are_sql_null_never_json_null`, `test_a_database_failure_while_recording_is_logged_and_swallowed`, `test_a_database_failure_while_clearing_never_breaks_activation_or_the_sweep`, `test_the_answer_names_only_ports_on_the_reservations_own_devices_and_counts_the_rest`, `test_the_answer_is_null_unless_active`, `test_the_answer_says_retrying_only_for_a_port_claim_the_sweep_can_retry`, `test_a_stored_value_of_another_shape_never_breaks_the_answer`, `test_the_owner_reads_the_refusal_on_the_detail_and_the_list`, `test_the_calendar_shows_a_refusal_to_its_owner_and_an_admin_and_to_no_other_user`, `test_an_ended_reservation_shows_no_refusal`, `test_every_route_that_answers_a_reservation_is_known`, `test_a_refused_lazy_create_records_the_refusal_and_still_answers_503`, `test_a_lazy_create_cabling_accepts_clears_the_refusal`, `test_a_lazy_create_whose_record_fails_still_answers_503`); `services/reservations/tests/test_wiring_refusal_race_live_pg.py` (`test_a_write_racing_a_status_change_waits_and_leaves_the_ended_row_alone`, `test_two_writers_of_one_refusal_take_turns_and_tell_the_owner_once`); `services/reservations/tests/test_wiring_refusal_migration.py` (`test_upgrade_adds_two_nullable_columns_every_existing_row_reads_as_sql_null`, `test_downgrade_drops_both_columns_and_keeps_the_rows_then_upgrades_again`, `test_offline_sql_on_postgres_is_two_adds_and_two_drops`, `test_the_migration_adds_the_columns_the_model_declares`, `test_0025_revises_0024`)
 - **RES-FORK-22.** The user interface tells the user why an `ACTIVE` reservation has no
@@ -3850,6 +3851,10 @@ than an integration test's bound.
   exclusive while its devices already hold overlapping bookings from when they were
   shared gives the same state with no writer involved, and nothing refuses or reports
   that change.
+- Issue #2635: a fork refusal that is stored after another step of the same reservation has
+  made the fork is kept all the same, and the owner is told that the wiring is not set up.
+  For a reservation with a topology the sweep clears it once it finds the fork in cabling's
+  list (RES-FORK-21).
 
 ### Limits by decision
 
