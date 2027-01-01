@@ -363,6 +363,18 @@ describe("an answer belongs to the table it was asked for (AI-TABLE-16)", () => 
     draft.release();
   });
 
+  it("no draft can be sent while the columns are read again", async () => {
+    const tables = fakeTables();
+    const { user } = renderCreateWithAI();
+    await toDraft(user);
+    const late = held(columns());
+    tables.columns = late.answer;
+    await user.click(button("Read the columns again"));
+    await waitFor(() => expect(tables.sentColumns).toHaveLength(2));
+    expect(draftButton()).toBeDisabled();
+    late.release();
+  });
+
   it("the tab hidden and shown again sends nothing and keeps what is there", async () => {
     const tables = fakeTables();
     const { user } = renderCreateWithAI();
@@ -694,6 +706,34 @@ describe("the mapping of a plan is corrected (AI-TABLE-19)", () => {
     late.release();
     await waitFor(() => expect(toastCalls.map(([message]) => toastText(message)).join()).toMatch(/plan of 2 devices is ready/));
     expect(screen.getByTestId("location")).toHaveTextContent(PLAN_B);
+  });
+
+  it("brings the form of a table back with the plan's own topology type, and waits for a draft that is out", async () => {
+    const tables = fakeTables();
+    const { user } = renderCreateWithAI();
+    await user.selectOptions(await screen.findByLabelText("Topology type"), "CLOUD");
+    await toDraft(user);
+    tables.table = () => {
+      tables.service.stored.set(PLAN_A, tablePlan({ topology_type: "CLOUD" }));
+      return HttpResponse.json(tablePlan({ topology_type: "CLOUD" }), { status: 201 });
+    };
+    await user.click(button("Draft plan"));
+    await user.click(await screen.findByRole("link", { name: "Back to all plans" }));
+    await user.selectOptions(screen.getByLabelText("Topology type"), "PHYSICAL");
+    const late = held(coded(422, "no_name_column", "No column was recognized."));
+    tables.table = late.answer;
+    await user.click(button("Draft plan"));
+    await waitFor(() => expect(tables.sentTables).toHaveLength(2));
+    await user.click(screen.getByRole("link", { name: "2 devices from Leaf switch" }));
+    expect(await screen.findByRole("button", { name: "Change the columns" })).toBeDisabled();
+    late.release();
+    await waitFor(() => expect(button("Change the columns")).toBeEnabled());
+    await user.click(screen.getByRole("link", { name: "Back to all plans" }));
+    await user.click(screen.getByLabelText("In your own words"));
+    await user.click(screen.getByRole("link", { name: "2 devices from Leaf switch" }));
+    await user.click(await screen.findByRole("button", { name: "Change the columns" }));
+    expect(screen.getByLabelText("Table")).toHaveValue(TABLE);
+    expect(screen.getByLabelText("Topology type")).toHaveValue("CLOUD");
   });
 
   it("another template asks for the table to be read again, and a deleted one takes the columns away", async () => {
