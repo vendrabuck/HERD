@@ -223,8 +223,15 @@ def _sanitize_schema_for_openai(schema: dict[str, Any]) -> dict[str, Any]:
 
 
 def _response_from_openai(resp: Any, model: str) -> ProviderResponse:
+    reported = getattr(resp, "usage", None)
+    usage = Usage(
+        input_tokens=getattr(reported, "prompt_tokens", 0) if reported else 0,
+        output_tokens=getattr(reported, "completion_tokens", 0) if reported else 0,
+    )
     if not resp.choices:
-        raise AIError("OpenAI response had no choices")
+        # A count of tokens is the one sign that a model read the request: a gateway sends
+        # the same empty body, without it, for an outage behind it.
+        raise AIError("OpenAI response had no choices", usage=usage if reported else None)
     choice = resp.choices[0]
     msg = choice.message
 
@@ -241,14 +248,10 @@ def _response_from_openai(resp: Any, model: str) -> ProviderResponse:
             )
         )
 
-    usage = getattr(resp, "usage", None)
     return ProviderResponse(
         content=content,
         stop_reason=_stop_reason_of_reply(getattr(choice, "finish_reason", None), content),
-        usage=Usage(
-            input_tokens=getattr(usage, "prompt_tokens", 0) if usage else 0,
-            output_tokens=getattr(usage, "completion_tokens", 0) if usage else 0,
-        ),
+        usage=usage,
         raw_model=model,
         input_fault=_worst_fault(
             [_input_fault(tc.function.arguments) for tc in getattr(msg, "tool_calls", None) or []]
