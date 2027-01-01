@@ -3908,10 +3908,12 @@ AI-TABLE-20); every other rule of that section holds for a plan from a table too
   alone: not in the address, browser storage, the query or mutation cache, or a log, nor in a
   toast, but for a name that a refusal of the service repeats. They are gone when the person
   starts over, leaves the page, or confirms a plan the page knows to be of the table, which one
-  found after a lost answer is not (#2623). A plan confirmed while another draft of the table is
-  out leaves the table there for that draft. \
-  Enforced in: `frontend/src/hooks/useTableDraft.ts` (`useTableDraft`); `frontend/src/api/devicePlans.ts` (`readTableColumns`); `frontend/src/components/admin/device-plans/PlanReview.tsx` (`PlanReview`) \
-  Pinned by: `frontend/src/test/pages/CreateWithAIPageTable.test.tsx` (`is nowhere but on screen while it is there, and nowhere at all once it is started over or left`, `left and opened again, the page holds nothing of it`, `is forgotten when a plan of it was confirmed`, `the whole of both requests: the table, the choices, and nothing else of the page`, `stays while another draft of it is out, whose refusal is then told on the form`, `stays for the plan another draft of it makes, also when the person waited on the written one`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_file_becomes_devices_after_its_mapping_was_read_and_corrected`)
+  found after a lost answer is not (#2623). That holds also when the confirm is answered after the
+  person went back to the list; one whose answer was lost counts once the page shows the plan as
+  written. A plan confirmed while another draft of the table is out leaves the table there for
+  that draft. \
+  Enforced in: `frontend/src/hooks/useTableDraft.ts` (`useTableDraft`); `frontend/src/api/devicePlans.ts` (`readTableColumns`); `frontend/src/components/admin/device-plans/PlanReview.tsx` (`PlanReview`); `frontend/src/hooks/useConfirmPlan.ts` (`useConfirmPlan`) \
+  Pinned by: `frontend/src/test/pages/CreateWithAIPageTable.test.tsx` (`is nowhere but on screen while it is there, and nowhere at all once it is started over or left`, `left and opened again, the page holds nothing of it`, `is forgotten when a plan of it was confirmed`, `is gone once a plan of it was written, also when the person went back to the list before the answer`, `the whole of both requests: the table, the choices, and nothing else of the page`, `stays while another draft of it is out, whose refusal is then told on the form`, `stays for the plan another draft of it makes, also when the person waited on the written one`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_file_becomes_devices_after_its_mapping_was_read_and_corrected`)
 
 **Out of scope.** Excel files, a table fetched from an address, rows of more than one
 template or topology type, columns split or joined into a value, changing a device that
