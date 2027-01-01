@@ -44,7 +44,7 @@ describe("a table is given and its columns are read (AI-TABLE-14, AI-TABLE-15)",
     await toColumns(user);
     expect(tables.sentColumns).toEqual([{ file: [TABLE], template_id: [withFields().id] }]);
     expect(tables.sentTables).toEqual([]);
-    expect(screen.getByRole("heading", { name: "Columns HERD read" })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Columns HERD read" })).toHaveFocus());
   });
 
   it("sends a chosen file in place of the text, without its name, and the text again once it is removed", async () => {
@@ -118,7 +118,7 @@ describe("the line of the headers is the person's answer (AI-TABLE-13, AI-TABLE-
     expect(draftButton()).toBeDisabled();
     await user.click(screen.getByLabelText(/^Line 1, as shown/));
     await user.click(button("Draft plan"));
-    expect(await screen.findByRole("heading", { name: "Plan of 2 devices from the template Leaf switch" })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Plan of 2 devices from the template Leaf switch" })).toHaveFocus());
     expect(tables.sentTables).toEqual([
       { file: [TABLE], template_id: [withFields().id], separator: ["comma"], header_line: ["1"], topology_type: ["PHYSICAL"] },
     ]);
@@ -438,7 +438,7 @@ describe("how each request of a table ends (AI-TABLE-18)", () => {
     late.release();
     const told = await screen.findByRole("alert");
     expect(told).toHaveTextContent(COLUMNS_LOST_TEXT);
-    expect(told.parentElement).toHaveFocus();
+    await waitFor(() => expect(told.parentElement).toHaveFocus());
     await flushPending();
     expect(tables.sentColumns).toHaveLength(1);
     tables.columns = columns();
@@ -647,7 +647,7 @@ describe("the mapping of a plan is corrected (AI-TABLE-19)", () => {
     await user.click(button("Draft plan"));
     expect(screen.queryByRole("button", { name: "Refine plan" })).toBeNull();
     await user.click(await screen.findByRole("button", { name: "Change the columns" }));
-    expect(screen.getByRole("heading", { name: "Columns HERD read" })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Columns HERD read" })).toHaveFocus());
     expect(screen.getByLabelText("Name of the device, from column")).toHaveValue("1");
     expect(screen.getByLabelText("IP address, from column")).toHaveValue("2");
     await user.selectOptions(screen.getByLabelText("Login, from column"), "3");
