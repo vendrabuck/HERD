@@ -10,7 +10,7 @@ import logging
 
 import pytest
 from app.database import Base
-from app.services import wiring_settle
+from app.services import nats_consumer, wiring_settle
 from app.services.wiring_due import STARTED_REASONS
 from app.services.wiring_settle import SettleRefused
 from app.services.wiring_step import is_being_driven
@@ -205,6 +205,50 @@ async def test_a_save_beside_a_provision_of_other_routes_is_applied_again(sessio
     await stage.pass_is(lambda: stage.save(0, 1), Trouble("stopped_after", 1))
     ended = await stage.pass_is(lambda: stage.save(*picked))
     assert ended == ("WiringPairHeld" if picked == (0,) else "returned")
+    await stage.settle()
+    assert stage.wrong == []
+
+
+@pytest.mark.parametrize("picked", [(1,), (0, 1)], ids=["other_routes", "one_route_more"])
+async def test_a_save_that_a_retry_overtook_is_applied_again(sessions, picked):
+    """The retry read the fork before the save, and recorded the pin with the routes of that
+    time after the save had read the ledger and before it started its own change."""
+    stage = StepStage(sessions, "l3")
+    stage.answers = {"configure_route": "refused"}
+    await stage.pass_is(lambda: stage.save(0))
+    stage.answers, overtaken = {}, []
+
+    async def _load(*_args):
+        if not overtaken:
+            overtaken.append(True)
+            newer, stage.wanted = stage.wanted, stage.lines((0,))
+            await stage.tick()
+            stage.wanted = newer
+        return "/tmp/driver"
+
+    stage._load_driver = _load
+    assert await stage.pass_is(lambda: stage.save(*picked)) == "WiringPairHeld"
+    assert overtaken and not await stage.stamped()
+    await stage.settle()
+    assert stage.wrong == []
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+async def test_a_save_beside_a_removal_of_a_route_it_asks_for_is_applied_again(sessions, when):
+    """The pin names the routes of a change until it is recorded, those it removes too, so equal
+    routes do not say that the other pass leaves what the save asks for."""
+    stage = StepStage(sessions, "l3")
+    await stage.pass_is(lambda: stage.save(0, 1))
+    stage.answers = {"remove_route": "refused"}
+    await stage.pass_is(lambda: stage.save(0))
+    stage.answers = {}
+
+    async def _save():
+        with pytest.raises(nats_consumer.WiringPairHeld):
+            await stage.save(0, 1)
+
+    assert await stage.pass_is(stage.tick, meanwhile=(when, 1, _save)) == "returned"
+    assert not await stage.stamped()
     await stage.settle()
     assert stage.wrong == []
 

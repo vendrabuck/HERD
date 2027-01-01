@@ -959,9 +959,9 @@ wiring, so no driver call ran. The reason tells the two cases apart (issue #1002
 ### A wiring row's last error ends in `started; its result is not recorded yet`
 
 The text before it names the change: `connect`, `disconnect`, `join`, `removal from the VLAN`,
-`route change`, or `route removal`. HERD writes the row just before it asks the switch, so an
-ordinary save makes such rows too, for the seconds each call takes, and the Wiring tab reads
-`CONNECTING` or `DISCONNECTING` for them.
+`route change`, `route replacement` (one that removes routes too), or `route removal`. HERD
+writes the row just before it asks the switch, so an ordinary save makes such rows too, for the
+seconds each call takes, and the Wiring tab reads `CONNECTING` or `DISCONNECTING` for them.
 
 A row that still says so when its `claimed_until` has passed belongs to a pass that ended before
 it recorded the answer: execution stopped or lost its database at that moment. What the switch

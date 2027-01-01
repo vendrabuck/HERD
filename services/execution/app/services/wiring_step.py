@@ -86,6 +86,7 @@ from app.services.wiring_due import (
     DISCONNECT_STARTED,
     PROVISION_STARTED,
     ROUTE_REMOVAL_STARTED,
+    ROUTE_REPLACEMENT_STARTED,
     VLAN_REMOVAL_STARTED,
 )
 
@@ -443,17 +444,29 @@ def _same_routes(one: list[dict] | None, other: list[dict] | None) -> bool:
 def _may_take_pin(row, key, intended, row_id, claims, holds, *, configures, removes) -> bool:
     """`_may_take` for a whole switch's pin, whose routes are compared too. A drive that leaves
     a route of the pin out was planned before the pin gained it: it starts nothing, so a later
-    pass reads the pin again. A save is told of that, and when another pass builds the switch
-    with other routes than it asks for: that pass may record a pin nothing would look at again."""
+    pass reads the pin again. A save is told of that, and when another pass has built the switch
+    with other routes than it asks for since the save read the pin, or is building it: unless
+    that pass configures exactly these and removes none, it may record a pin nothing would look
+    at again."""
     planned = union_routes(configures, removes)
     may = _may_take(row, key, intended, row_id, claims, holds)
-    if row is None or row.status != "FAILED":
+    if row is None or (row.status == "ACTIVE" and intended == "RELEASED"):
         return may
     left_out = may and bool(routes_not_in(row.routes, planned))
-    builds_others = not may and intended == "ACTIVE" and not _same_routes(row.routes, configures)
-    if holds is not None and (left_out or (builds_others and is_being_driven(row))):
+    others = not may and intended == "ACTIVE" and not _same_routes(row.routes, configures)
+    replaces = is_being_driven(row) and not may and row.last_error != PROVISION_STARTED
+    if holds is not None and (left_out or others or (replaces and intended == "ACTIVE")):
         holds.opposed.add(key)
     return may and not left_out
+
+
+def _is_as_planned(row, device: uuid.UUID, routes: list[dict], holds: ParkHolds | None) -> bool:
+    """Whether the switch's pin is still the `ACTIVE` one with exactly `routes`, which a delta was
+    computed from. A save is told when it is not."""
+    planned = row is not None and (row.status, row.routes) == ("ACTIVE", routes)
+    if holds is not None and not planned:
+        holds.opposed.add((str(device),) if row is None else (str(device), str(row.id)))
+    return planned
 
 
 async def start_l3_step(
@@ -477,8 +490,9 @@ async def start_l3_step(
     as on L1; `pin_id` is the pin a removal is for when the caller names one (issue #1987).
 
     `previous_routes` is given for a delta, which changes an `ACTIVE` pin: the routes it was
-    computed from. A pin that is not `ACTIVE` with exactly those was written since, and nothing
-    is driven. For every other drive see `_may_take_pin`."""
+    computed from. A pin that is not `ACTIVE` with exactly those was written since: nothing is
+    driven, and a save is told, so that it is applied again. For every other drive see
+    `_may_take_pin`."""
     model = RouteAssignment
     res, device = as_uuid(reservation_id), as_uuid(device_id)
     configures = [route for method, route in drive if method == "configure_route"]
@@ -493,7 +507,7 @@ async def start_l3_step(
         row = await db.scalar(read.execution_options(populate_existing=True))
         key = (str(device), str(row.id)) if row is not None else ()
         if previous_routes is not None:
-            may = row is not None and (row.status, row.routes) == ("ACTIVE", previous_routes)
+            may = _is_as_planned(row, device, previous_routes, holds)
         else:
             may = _may_take_pin(
                 row, key, intended, row_id, claims, holds, configures=configures, removes=removes
@@ -503,7 +517,8 @@ async def start_l3_step(
         values = {"last_error": _removal_reason(row, ROUTE_REMOVAL_STARTED)}
         if intended == "ACTIVE":
             had = row.routes if row is not None else None
-            values = {"last_error": PROVISION_STARTED, "routes": union_routes(had, configures)}
+            reason = ROUTE_REPLACEMENT_STARTED if removes else PROVISION_STARTED
+            values = {"last_error": reason, "routes": union_routes(had, configures)}
         step = await commit_start(
             db,
             row,

@@ -24,6 +24,7 @@ from app.services.wiring_due import (
     DISCONNECT_STARTED,
     PROVISION_STARTED,
     ROUTE_REMOVAL_STARTED,
+    ROUTE_REPLACEMENT_STARTED,
 )
 from app.services.wiring_step import (
     StartedStep,
@@ -379,7 +380,8 @@ async def test_a_provision_names_what_the_pin_had_and_what_it_configures():
     await _pin("FAILED", intended="RELEASED", last_error="boom", attempts=1)
     step = await _start_pin("ACTIVE", [B], [A])
     row = await _get(RouteAssignment, step.row_id)
-    assert (row.intended, row.last_error, row.routes) == ("ACTIVE", PROVISION_STARTED, [A, B])
+    assert row.intended == "ACTIVE" and row.routes == [A, B]
+    assert row.last_error == ROUTE_REPLACEMENT_STARTED  # it removes one of them
 
 
 async def test_a_deprovision_leaves_the_pin_s_routes():
@@ -405,12 +407,30 @@ async def test_a_drive_that_leaves_out_a_route_of_the_pin_starts_nothing(
     assert (await _get(RouteAssignment, row_id)).last_error == "boom"
 
 
-@pytest.mark.parametrize("asked, told", [([A], False), ([A, B], True), ([B], True)])
-async def test_a_save_is_told_of_a_provision_with_other_routes(asked, told):
-    row_id = await _pin("FAILED", claimed_until=_in(300), last_error=PROVISION_STARTED)
+@pytest.mark.parametrize(
+    "asked, pin, told",
+    [
+        ([A], {"last_error": PROVISION_STARTED}, False),
+        ([A, B], {"last_error": PROVISION_STARTED}, True),
+        ([B], {"last_error": PROVISION_STARTED}, True),
+        ([A], {"last_error": ROUTE_REPLACEMENT_STARTED}, True),
+        ([A], {"last_error": "boom"}, True),  # claimed by a retry, and not started yet
+        ([A], {"status": "ACTIVE", "claimed_until": None}, False),
+        ([B], {"status": "ACTIVE", "claimed_until": None}, True),
+    ],
+)
+async def test_a_save_is_told_of_a_provision_with_other_routes(asked, pin, told):
+    row_id = await _pin(**{"status": "FAILED", "claimed_until": _in(300), **pin})
     holds = ParkHolds()
     assert await _start_pin("ACTIVE", asked, holds=holds) is None
     assert holds.opposed == ({(str(SWITCH), str(row_id))} if told else set())
+
+
+async def test_a_save_is_told_when_the_pin_its_delta_was_planned_on_moved():
+    row_id = await _pin(routes=[A, B])
+    holds = ParkHolds()
+    assert await _start_pin("ACTIVE", [B], holds=holds, previous_routes=[A]) is None
+    assert holds.opposed == {(str(SWITCH), str(row_id))}
 
 
 # --- a VLAN's definition: the allocation is the record ---

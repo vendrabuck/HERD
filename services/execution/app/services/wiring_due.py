@@ -87,6 +87,9 @@ DISCONNECT_STARTED = f"disconnect {_NOT_RECORDED_YET}"
 JOIN_STARTED = f"join {_NOT_RECORDED_YET}"
 VLAN_REMOVAL_STARTED = f"removal from the VLAN {_NOT_RECORDED_YET}"
 PROVISION_STARTED = f"route change {_NOT_RECORDED_YET}"
+# A route change that removes routes too: until it is recorded the pin names them as well, so its
+# routes do not say what the switch will hold.
+ROUTE_REPLACEMENT_STARTED = f"route replacement {_NOT_RECORDED_YET}"
 ROUTE_REMOVAL_STARTED = f"route removal {_NOT_RECORDED_YET}"
 STARTED_REASONS = (
     CONNECT_STARTED,
@@ -94,6 +97,7 @@ STARTED_REASONS = (
     JOIN_STARTED,
     VLAN_REMOVAL_STARTED,
     PROVISION_STARTED,
+    ROUTE_REPLACEMENT_STARTED,
     ROUTE_REMOVAL_STARTED,
 )
 
