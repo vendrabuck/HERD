@@ -5318,6 +5318,176 @@ async def _drive_l3_route(
     return ok, attempts, err
 
 
+class _LoadedL3Switch(NamedTuple):
+    """One switch of `_apply_l3_adjacency` with its driver loaded: what each of its driver calls
+    needs."""
+
+    res_uuid: uuid.UUID
+    switch_uuid: uuid.UUID
+    driver_id: uuid.UUID
+    driver_sha256: str
+    driver_path: str
+    context: dict
+    password_keys: set
+    redacted: dict
+    supports_vrf: bool
+
+
+async def _log_in_to_l3_switch(db, switch: _LoadedL3Switch) -> tuple[bool, int, str | None]:
+    """The login before one switch's route calls, with its run."""
+    from datetime import datetime, timezone
+
+    from app.services.execution_service import create_execution_run, store_run_result
+
+    run = await create_execution_run(
+        db,
+        switch.switch_uuid,
+        switch.driver_id,
+        switch.driver_sha256,
+        "login",
+        WIRING_SYSTEM_USER,
+        switch.redacted,
+        switch.res_uuid,
+        initiator=RunInitiator.WIRING,
+    )
+    started = datetime.now(timezone.utc)
+    ok, attempts, err, result = await _run_driver_with_retry(
+        switch.driver_path,
+        "login",
+        switch.context,
+        switch.password_keys,
+        device_id=switch.switch_uuid,
+    )
+    await store_run_result(
+        db,
+        run,
+        "SUCCESS" if ok else "FAILED",
+        output=json.dumps(result["output"], default=str) if ok and result else None,
+        error=None if ok else err,
+        started_at=started,
+        completed_at=datetime.now(timezone.utc),
+    )
+    return ok, attempts, err
+
+
+async def _log_out_of_l3_switch(db, switch: _LoadedL3Switch) -> tuple[bool, int, str | None]:
+    """The logout after one switch's route calls, with its run."""
+    from datetime import datetime, timezone
+
+    from app.services.execution_service import create_execution_run, store_run_result
+
+    run = await create_execution_run(
+        db,
+        switch.switch_uuid,
+        switch.driver_id,
+        switch.driver_sha256,
+        "logout",
+        WIRING_SYSTEM_USER,
+        switch.redacted,
+        switch.res_uuid,
+        initiator=RunInitiator.WIRING,
+    )
+    started = datetime.now(timezone.utc)
+    ok, attempts, err, result = await _run_driver_with_retry(
+        switch.driver_path,
+        "logout",
+        switch.context,
+        switch.password_keys,
+        device_id=switch.switch_uuid,
+    )
+    await store_run_result(
+        db,
+        run,
+        "SUCCESS" if ok else "FAILED",
+        output=json.dumps(result["output"], default=str)
+        if ok and result and result.get("output")
+        else None,
+        error=None if ok else err,
+        started_at=started,
+        completed_at=datetime.now(timezone.utc),
+    )
+    return ok, attempts, err
+
+
+async def _drive_l3_switch(
+    db,
+    switch: _LoadedL3Switch,
+    intended: str,
+    item: dict,
+    drive_sequence: list[tuple[str, dict]],
+    *,
+    routes: list[dict],
+    residue: list[dict],
+    step: StartedStep,
+    claims: "WiringRowClaims",
+) -> None:
+    """One switch of `_apply_l3_adjacency`, whose pin `step` has started: the login, the calls
+    of `drive_sequence` in order, the logout, and the record of what came of them. A call that
+    fails does not stop the ones after it; a failed login does."""
+    from app.services.route_service import record_route_failed, union_routes
+
+    switch_id = str(switch.switch_uuid)
+    login_ok, login_attempts, login_err = await _log_in_to_l3_switch(db, switch)
+    if not login_ok:
+        # Nothing was asked of the switch, so the pin records what it did before.
+        await record_route_failed(
+            db,
+            switch.res_uuid,
+            switch_id,
+            union_routes(item.get("previous_routes"), routes, residue),
+            login_attempts,
+            f"driver login failed: {login_err}",
+            intended=intended,
+            row_id=step.row_id,
+            claims=claims,
+        )
+        return
+
+    switch_ok = True
+    switch_attempts = 0
+    switch_last_error: str | None = None
+
+    # Removals that did not confirm (issue #1001): with the routes this pass
+    # configured, they are what may still be installed if the switch fails.
+    unremoved: list[dict] = []
+    for op_method, route in drive_sequence:
+        ok, attempts, err = await _drive_l3_route(
+            db,
+            switch.switch_uuid,
+            switch.driver_id,
+            switch.driver_sha256,
+            switch.driver_path,
+            op_method,
+            switch.context,
+            switch.password_keys,
+            switch.redacted,
+            switch.res_uuid,
+            route,
+            switch.supports_vrf,
+            step=step,
+        )
+        if not ok:
+            switch_ok = False
+            switch_attempts += attempts
+            switch_last_error = err
+            if op_method == "remove_route":
+                unremoved.append(route)
+
+    await _log_out_of_l3_switch(db, switch)
+    await _record_l3_outcome(
+        db,
+        switch.res_uuid,
+        switch_id,
+        intended,
+        item,
+        (switch_ok, switch_attempts, switch_last_error),
+        routes=routes,
+        unremoved=unremoved,
+        step=step,
+        claims=claims,
+    )
+
+
 async def _apply_l3_adjacency(
     reservation_id: str,
     deprovisions: list[dict],
@@ -5439,15 +5609,11 @@ async def _apply_l3_adjacency(
     login, route operations, and logout), and an item whose pin the renewal found no
     longer held by this pass (`ParkHolds.is_lost`) is driven and written nothing for.
     """
-    from datetime import datetime, timezone
-
     from app.services.driver_loader import get_driver_metadata, load_driver
     from app.services.execution_service import (
         build_context,
-        create_execution_run,
         extract_password_keys,
         redact_context_for_logging,
-        store_run_result,
     )
     from app.services.route_service import (
         possibly_installed_routes,
@@ -5673,119 +5839,26 @@ async def _apply_l3_adjacency(
         if step is None:
             continue
 
-        redacted = redact_context_for_logging(context, password_keys)
+        switch = _LoadedL3Switch(
+            res_uuid,
+            switch_uuid,
+            driver_id,
+            driver_sha256,
+            driver_path,
+            context,
+            password_keys,
+            redact_context_for_logging(context, password_keys),
+            supports_vrf,
+        )
         async with get_db_session() as db:
-            login_run = await create_execution_run(
+            await _drive_l3_switch(
                 db,
-                switch_uuid,
-                driver_id,
-                driver_sha256,
-                "login",
-                WIRING_SYSTEM_USER,
-                redacted,
-                res_uuid,
-                initiator=RunInitiator.WIRING,
-            )
-            login_started = datetime.now(timezone.utc)
-            login_ok, login_attempts, login_err, login_result = await _run_driver_with_retry(
-                driver_path, "login", context, password_keys, device_id=switch_uuid
-            )
-            await store_run_result(
-                db,
-                login_run,
-                "SUCCESS" if login_ok else "FAILED",
-                output=(
-                    json.dumps(login_result["output"], default=str)
-                    if login_ok and login_result
-                    else None
-                ),
-                error=None if login_ok else login_err,
-                started_at=login_started,
-                completed_at=datetime.now(timezone.utc),
-            )
-            if not login_ok:
-                # Nothing was asked of the switch, so the pin records what it did before.
-                await record_route_failed(
-                    db,
-                    res_uuid,
-                    switch_id,
-                    union_routes(previous_routes, routes, residue),
-                    login_attempts,
-                    f"driver login failed: {login_err}",
-                    intended=intended,
-                    row_id=step.row_id,
-                    claims=step_claims,
-                )
-                continue
-
-            switch_ok = True
-            switch_attempts = 0
-            switch_last_error: str | None = None
-
-            # Removals that did not confirm (issue #1001): with the routes this pass
-            # configured, they are what may still be installed if the switch fails.
-            unremoved: list[dict] = []
-            for op_method, route in drive_sequence:
-                ok, attempts, err = await _drive_l3_route(
-                    db,
-                    switch_uuid,
-                    driver_id,
-                    driver_sha256,
-                    driver_path,
-                    op_method,
-                    context,
-                    password_keys,
-                    redacted,
-                    res_uuid,
-                    route,
-                    supports_vrf,
-                    step=step,
-                )
-                if not ok:
-                    switch_ok = False
-                    switch_attempts += attempts
-                    switch_last_error = err
-                    if op_method == "remove_route":
-                        unremoved.append(route)
-
-            logout_run = await create_execution_run(
-                db,
-                switch_uuid,
-                driver_id,
-                driver_sha256,
-                "logout",
-                WIRING_SYSTEM_USER,
-                redacted,
-                res_uuid,
-                initiator=RunInitiator.WIRING,
-            )
-            logout_started = datetime.now(timezone.utc)
-            logout_ok, _la, logout_err, logout_result = await _run_driver_with_retry(
-                driver_path, "logout", context, password_keys, device_id=switch_uuid
-            )
-            await store_run_result(
-                db,
-                logout_run,
-                "SUCCESS" if logout_ok else "FAILED",
-                output=(
-                    json.dumps(logout_result["output"], default=str)
-                    if logout_ok and logout_result and logout_result.get("output")
-                    else None
-                ),
-                error=None if logout_ok else logout_err,
-                started_at=logout_started,
-                completed_at=datetime.now(timezone.utc),
-            )
-
-            await _record_l3_outcome(
-                db,
-                res_uuid,
-                switch_id,
+                switch,
                 intended,
                 item,
-                (switch_ok, switch_attempts, switch_last_error),
+                drive_sequence,
                 routes=routes,
-                unremoved=unremoved,
+                residue=residue,
                 step=step,
                 claims=step_claims,
             )
