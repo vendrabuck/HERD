@@ -272,6 +272,24 @@ describe("RecipeDraftPanel", () => {
     );
   });
 
+  it("keeps the draft and the request on screen when a refinement is cut off (issue #2634)", async () => {
+    const sentence =
+      "The AI's answer was too long and was cut off, so the draft was not changed. " +
+      "Ask for a shorter recipe, or ask an administrator to raise AI_MAX_TOKENS.";
+    render(<RecipeDraftPanel open onClose={vi.fn()} />);
+    await draftInPanel(draftResponse());
+    mockRefineMutate.mockRejectedValue({ response: { status: 502, data: { detail: sentence } } });
+    fireEvent.change(await screen.findByLabelText("Request changes"), {
+      target: { value: "add a retry" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Refine", hidden: true }));
+    await waitFor(() => expect(mockToastError).toHaveBeenCalledWith(sentence));
+    expect(screen.getByText(/class Driver:/)).toBeInTheDocument();
+    expect(screen.getByText("Validation passed (1 attempt)")).toBeInTheDocument();
+    expect(screen.getByLabelText("Request changes")).toHaveValue("add a retry");
+    expect(screen.getByRole("button", { name: "Approve and upload", hidden: true })).toBeEnabled();
+  });
+
   it("requires a driver name before approving", async () => {
     render(<RecipeDraftPanel open onClose={vi.fn()} />);
     await draftInPanel(draftResponse({ driver_metadata: { name: "", version: "0.1.0" } }));

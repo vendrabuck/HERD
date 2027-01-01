@@ -46,7 +46,7 @@ async def test_an_identity_that_is_cut_is_not_suggested(admin_client):
 
 async def test_a_template_that_is_cut_is_not_proposed(admin_client):
     body = {"text": f"field: IP address\n{CUT}"}
-    resp = await admin_client.post("/ai/admin/templates/propose", json=body)
+    resp = await admin_client.post("/ai/admin/plans/template/proposal", json=body)
     assert resp.status_code == 502, resp.text
     assert resp.json()["detail"]["code"] == "answer_cut"
 

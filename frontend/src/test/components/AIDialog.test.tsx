@@ -352,14 +352,12 @@ describe("AIDialog", () => {
     expect((await toastFor(answer))[0]).toBe(FALLBACK);
   });
 
-  it("toasts the 502 upstream detail", async () => {
+  it.each([
+    "AI returned no usable response",
+    "The AI's answer was too long and was cut off, so no topology was generated. Ask for a smaller topology.",
+  ])("toasts the service's 502 sentence: %s", async (detail) => {
     server.use(
-      http.post("/api/ai/generate", () =>
-        HttpResponse.json(
-          { detail: "model timeout" },
-          { status: 502 },
-        ),
-      ),
+      http.post("/api/ai/generate", () => HttpResponse.json({ detail }, { status: 502 })),
     );
     renderDialog();
     fireEvent.change(screen.getByLabelText("Prompt"), {
@@ -367,7 +365,7 @@ describe("AIDialog", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Generate" }));
     await waitFor(() => expect(toastError).toHaveBeenCalled());
-    expect(toastError.mock.calls[0][0]).toMatch(/model timeout/);
+    expect(toastError.mock.calls[0][0]).toBe(`AI proposal rejected: ${detail}`);
   });
 
   it("toasts the service's 504 sentence when the model did not answer in time (issue #2034)", async () => {
