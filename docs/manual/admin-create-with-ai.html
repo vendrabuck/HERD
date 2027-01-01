@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>HERD Manual: Create with AI (admin)</title>
+<link rel="icon" type="image/svg+xml" href="assets/herd-logo.svg" />
+<link rel="stylesheet" href="assets/manual.css" />
+<link rel="stylesheet" href="assets/app.css" />
+</head>
+<body>
+
+<header class="manualbar">
+  <a class="wm" href="index.html"><img src="assets/herd-logo.svg#on-dark" alt="" /><span>HERD<br><small>User manual</small></span></a>
+  <button class="navtoggle" aria-label="Menu"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h18M3 6h18M3 18h18"/></svg></button>
+  <nav>
+    <a href="quickstart.html">Quick start</a>
+    <a href="user-reservations.html">Reservations</a>
+    <a href="user-topology.html">Topology</a>
+    <a href="admin-setup.html" class="active">Admin setup</a>
+    <a href="troubleshooting.html">Troubleshooting</a>
+    <a href="glossary.html">Glossary</a>
+    <a href="release-0-9-0.html">Release 0.9.0</a>
+  </nav>
+</header>
+
+<div class="shell">
+  <aside class="side">
+    <p class="eyebrow">On this page</p>
+    <ul>
+      <li><a href="#where">Where it lives</a></li>
+      <li><a href="#describe">Describe the devices</a></li>
+      <li><a href="#sent">What the AI model is sent</a></li>
+      <li><a href="#review">Read the plan</a></li>
+      <li><a href="#refine">Refine it</a></li>
+      <li><a href="#passwords">Passwords, then create</a></li>
+      <li><a href="#results">Read the results</a></li>
+      <li><a href="#plans">Earlier plans</a></li>
+      <li><a href="#limits">Limits and cost</a></li>
+    </ul>
+    <p class="eyebrow">Admin track</p>
+    <ul>
+      <li><a href="admin-setup.html">A · First-day setup</a></li>
+      <li><a href="admin-equipment.html">B · Equipment &amp; cabling</a></li>
+      <li><a href="admin-health-config.html">C · Health &amp; config</a></li>
+      <li><a href="admin-reporting.html">D · Reporting</a></li>
+      <li><a href="admin-ldap-sync.html">E · LDAP sync</a></li>
+      <li><a href="admin-purpose-review.html">F · Purpose review</a></li>
+      <li><a href="admin-create-with-ai.html" class="active">G · Create with AI</a></li>
+    </ul>
+  </aside>
+
+  <main class="main">
+    <span class="kicker admin">Admin track · Setup G · Optional</span>
+    <h1 class="title">Create with AI</h1>
+    <p class="dek">You have a list of new devices in an email or on a wiki page, and a template they all fit. Paste the list: an AI model turns it into rows, HERD checks them against the inventory, and you read every value before one button creates the devices.</p>
+
+    <div class="lost">
+      <div class="h"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3"/><path d="M12 17h.01"/><circle cx="12" cy="12" r="10"/></svg> The shape of this</div>
+      <p><strong>Nothing is created until you press the create button</strong>, and what is created is exactly the plan on your screen. The AI model only fills in rows: it cannot write to HERD, and it never sees a password that a template holds or that you type in the review. The page creates devices and does nothing else. It never changes or deletes a device that exists.</p>
+    </div>
+
+    <h2 class="sec" id="where">Finding it</h2>
+    <p class="sectitle">Where it lives, and who sees it</p>
+    <p>Go to <b>Administration, Create with AI</b> (<code>/admin/create-with-ai</code>). It is for admins and the superadmin. Each works with their own rights, and the devices a plan creates name the person who confirmed it as their creator.</p>
+    <p>The page is off by default, and while it is off the menu has no entry for it. Whoever runs your deployment turns it on: set <code>AI_ADMIN_ASSISTANT_ENABLED=true</code> in <code>.env</code> and run <code>make up</code> (<code>make prod</code> on a production host), which recreates the service that reads it. The configuration page has no control for it. An admin who opens the address while it is off reads "The AI assistant for administrators is off.", followed by the name of this setting.</p>
+    <p>You also need a device template whose vendor and model are known, since HERD makes no device from any other; see <a href="admin-setup.html#templates">setup step 2</a>.</p>
+
+    <h2 class="sec" id="describe">Step one</h2>
+    <p class="sectitle">Describe the devices</p>
+
+    <figure class="shot">
+      <div class="shot-frame">
+        <!-- shot:admin-create-with-ai/describe:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/admin-create-with-ai/describe.png" width="1280" height="892" alt="The Create with AI page with nothing typed yet: the Describe the devices card with the Template and Topology type selects, the Devices box with its hint, its warning about secrets, and its character count, and the Draft plan button; below it the Plans list with one plan not confirmed and one done, each with its topology, state, result, maker, and time." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:5.08%;top:22.23%;width:44.3%;height:4.04%" data-anno="1" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:50.62%;top:22.23%;width:44.3%;height:4.04%" data-anno="2" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:5.08%;top:39.27%;width:89.84%;height:19.96%" data-anno="3" data-anno-pin="l" data-anno-shape="bracket" aria-hidden="true"></span>
+          <span class="shot-pin" style="left:5.08%;top:63.71%;width:6.93%;height:4.04%" data-anno="4" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:3.83%;top:86.02%;width:92.34%;height:5.1%" data-anno="5" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
+        </div>
+        <a class="shot-full" href="assets/shots/admin-create-with-ai/describe.png">Open the full-size image</a>
+        <!-- shot:admin-create-with-ai/describe:end -->
+      </div>
+      <p class="shotcap"><b>The page as it opens</b> (Administration, Create with AI), on a deployment where two plans were made before: the empty form, and the list of plans under it.</p>
+    </figure>
+
+    <ol class="legend">
+      <li><b>Template.</b> One template for the whole plan. The select offers the device templates with a known vendor and model.</li>
+      <li><b>Topology type.</b> Physical or Cloud, the same for every device of the plan, as on the <a href="admin-equipment.html#add">add-device form</a>.</li>
+      <li><b>Devices.</b> Describe or paste up to 50 devices: their names, and the values the template asks for. The line under the box counts the characters, of 20000 at most. A longer text is not cut: the line says "Shorten the text to send it.", and the button stays off.</li>
+      <li><b>Draft plan.</b> Sends the text. The AI model can take several minutes; you can look at another page meanwhile, and a plan that is made will be in the list.</li>
+      <li><b>Plans.</b> What was planned before. Click one to open it; see <a href="#plans">Earlier plans</a>.</li>
+    </ol>
+    <p>There is no fixed format. One device on a line, with its name first, is the easiest to compare with the plan afterwards:</p>
+    <div class="cmd"><code>rack12-leaf-01 192.0.2.121 rack=12<br>rack12-leaf-02 192.0.2.122 rack=12 port=2222</code></div>
+    <p>When no plan can be made, the page says why above the button and keeps your text. A text that names no device answers "The assistant found no device in the text, so no plan was made. Name the devices to create." More than 50 devices answers "The text describes more than 50 devices, and one plan holds at most 50. No plan was made. Split the list and draft each part." No device is ever left out of a plan because the list was too long.</p>
+
+    <h2 class="sec" id="sent">Before you paste</h2>
+    <p class="sectitle">What the AI model is sent</p>
+    <ul class="list">
+      <li><b>Sent:</b> your text, the template's name, and its fields (label, key, type, options, whether a field is required, and whether the template fills it). When you refine a plan, its rows and your remark go too.</li>
+      <li><b>Never sent:</b> the template's password fields, the default value of any field, the passwords you type in the review, and the devices you already have.</li>
+      <li><b>Your text is not stored.</b> HERD keeps the rows, not what you pasted. The assistant's own explanation can repeat a part of your text; only you can read it, and it is removed when you confirm the plan.</li>
+    </ul>
+    <p><b>Leave passwords out of the text.</b> HERD looks for a word such as "password" and hides everything from the credential after it to the end of that line. This has two limits. It cannot know a password with no such word before it on the line, for example one in a column of a pasted table, so that one reaches the model. And where it does hide one, the rest of the line is lost too, an address included. The plan then says "HERD hid a credential from the AI model, and with it the rest of its line", with the number of each line that was cut, and shows those lines as you typed them while the page still has your text. Check what the plan says of them.</p>
+
+    <h2 class="sec" id="review">Step two</h2>
+    <p class="sectitle">Read the plan</p>
+    <p>The plan opens by itself once it is made. Before you see it, the inventory has rehearsed it: it ran each row through the checks it makes for a real device, and stored nothing. At the top, <b>What the assistant wrote</b> holds the AI model's own words, when it wrote any. They are an explanation, not a check. The list under it is what counts.</p>
+
+    <figure class="shot">
+      <div class="shot-frame">
+        <!-- shot:admin-create-with-ai/review:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/admin-create-with-ai/review.png" width="1280" height="640" alt="The list of a drafted plan of 5 devices: the sentence on how to compare it, the part The same for every device with the rack and the password to be typed below, then five rows with name, what the inventory said, and values. Three rows read Accepted by inventory, one of them with its address marked not found in the text; two read Left out, one with its IP Address missing, the other because a device of that name exists." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:5.08%;top:21.14%;width:89.84%;height:2.5%" data-anno="1" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:27.92%;top:41.3%;width:10.16%;height:3.12%" data-anno="2" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:62.98%;top:43.95%;width:11.21%;height:2.5%" data-anno="3" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:46.39%;top:67.86%;width:9.17%;height:3.12%" data-anno="4" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:46.39%;top:77.7%;width:3.71%;height:2.5%" data-anno="5" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:27.92%;top:85.98%;width:4.06%;height:3.12%" data-anno="6" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+        </div>
+        <a class="shot-full" href="assets/shots/admin-create-with-ai/review.png">Open the full-size image</a>
+        <!-- shot:admin-create-with-ai/review:end -->
+      </div>
+      <p class="shotcap"><b>The list of a drafted plan</b>, not confirmed yet. The text gave five devices of rack 12; it held no address for the third and the fourth, and the fifth has the name of a device that exists.</p>
+    </figure>
+
+    <ol class="legend">
+      <li><b>The same for every device.</b> Values that all rows share stand here once. A password field is here too: "you type it below" when the plan waits for it, "from the template" when the template fills it (the value is never shown), or "not set" for an optional one that stays empty.</li>
+      <li><b>"Accepted by inventory".</b> The rehearsal took this row. It does not say that the row is right: the inventory cannot know that an address belongs to another switch.</li>
+      <li><b>"from the template".</b> Your text gave no value, so the device gets the template's default, shown beside it.</li>
+      <li><b>"not found in the text".</b> HERD did not find this value as a word of its own in what you wrote, so look at it: the AI model may have made it up, as it did this address. You may have typed it all the same, inside a longer entry such as <code>10,20</code>. A value without the mark can still be wrong or stand on the wrong row.</li>
+      <li><b>"missing".</b> The template requires a value here, and the plan has none. An optional field with no value reads "not given".</li>
+      <li><b>"Left out".</b> The inventory refused the row, with its reason under the badge. This row is not sent when you confirm, and the create button does not count it.</li>
+    </ol>
+    <p>Two more marks can stand under a name or a value: "starts or ends with a space" and "holds characters that do not show". Both are easy to paste and hard to see. When two names differ only in upper and lower case, a line above the list names them, since to HERD they are different devices.</p>
+    <p>A row can also be left out because it "could not be checked": the inventory's database was busy at that moment. Draft or refine again in a moment.</p>
+
+    <h2 class="sec" id="refine">Step three, if you need it</h2>
+    <p class="sectitle">Refine it</p>
+    <p>You do not edit a plan by hand. Under <b>Refine the plan</b>, write in <b>What should change</b> what is wrong, for example "rack12-leaf-04 has 192.0.2.124", at most 4000 characters, and click <b>Refine plan</b>. The AI model answers with the whole list again, HERD rehearses it again, and the new plan takes the place of the old one on the page.</p>
+    <p>Read the whole list again, not only the row you asked about, because the model may have changed another. HERD marks what is different:</p>
+    <ul class="list">
+      <li>"changed, was" and the value before, on each value that changed.</li>
+      <li>"new row" on a device the plan before did not have. A device that is gone is named above the list, after "No longer in the plan:".</li>
+      <li>"a remark of yours has this value", and how many rows the assistant put it on. HERD cannot tell which row you meant, so every row that holds the value says so.</li>
+      <li>"not found in your earlier text, but a remark of yours has the same value", on a value that had the mark "not found in the text" until your remark happened to contain it.</li>
+    </ul>
+
+    <h2 class="sec" id="passwords">Step four</h2>
+    <p class="sectitle">Type the passwords, then create</p>
+    <p>If the template requires a password and has no default for it, the <b>Passwords</b> card asks for it here. It is stored with the devices that are created, and nowhere else: not with the plan, and not in a log.</p>
+
+    <figure class="shot">
+      <div class="shot-frame">
+        <!-- shot:admin-create-with-ai/passwords:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/admin-create-with-ai/passwords.png" width="1280" height="510" alt="The Passwords card of a plan: a Password for every other device box and a Password for row 2: rack12-leaf-02 box, both filled and drawn as dots, the Use the shared password button, the select A device with a password of its own with its Add button, and under the card the Create 3 devices button beside the words 2 devices left out. The list says why." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:5.08%;top:30.25%;width:44.3%;height:7.45%" data-anno="1" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:5.08%;top:48.88%;width:44.3%;height:7.45%" data-anno="2" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:5.08%;top:57.9%;width:14.28%;height:6.27%" data-anno="3" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:5.08%;top:75.35%;width:14.3%;height:7.06%" data-anno="4" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
+        </div>
+        <a class="shot-full" href="assets/shots/admin-create-with-ai/passwords.png">Open the full-size image</a>
+        <!-- shot:admin-create-with-ai/passwords:end -->
+      </div>
+      <p class="shotcap"><b>The end of the review.</b> One device was given a password of its own, both boxes are filled, and the create button under the card is ready. It counts three of the five devices, and the words beside it say that two are left out.</p>
+    </figure>
+
+    <ol class="legend">
+      <li><b>One box for each password field</b>, for every device of the plan. It reads "for every other device" once a device has its own.</li>
+      <li><b>A box of its own</b>, for one device, named by its row.</li>
+      <li><b>Use the shared password</b> takes that box away again.</li>
+      <li><b>A device with a password of its own.</b> Pick the device and click <b>Add</b>.</li>
+    </ol>
+    <p><b>The one button.</b> <b>Create 3 devices</b> is the only control that creates anything; Enter in a password box does nothing. Its number leaves out the rows that are left out, and when every row is, there is no button. While it is greyed out, the words beside it say what it waits for, for example "Type the missing password first."</p>
+    <p>When you click it, HERD first checks that the template is still the one the plan was made on. If somebody changed it meanwhile, nothing is created and the page says "Refine the plan or draft it again." Whatever the answer, the password boxes are emptied, so after a refusal you type them again.</p>
+
+    <h2 class="sec" id="results">Step five</h2>
+    <p class="sectitle">Read the results</p>
+    <p>Each device is created by itself, so a plan can end in part. HERD takes nothing back: what was created stays, and every row says what became of it.</p>
+
+    <figure class="shot">
+      <div class="shot-frame">
+        <!-- shot:admin-create-with-ai/results:start -->
+        <div class="shot-stage shot-real">
+          <img src="assets/shots/admin-create-with-ai/results.png" width="1256" height="667" alt="A confirmed plan of 4 devices, marked Done: who made and confirmed it and when, the line 2 created, 1 refused, 1 not tried, the values the devices share, then four rows whose Result column reads Created, Created, Refused because a device of that name exists, and Not tried because a required field is missing, and the Plan the rest again button." loading="lazy" decoding="async" />
+          <span class="shot-pin" style="left:3.82%;top:13.84%;width:94.27%;height:3%" data-anno="1" data-anno-pin="l" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:28.45%;top:47.27%;width:4.36%;height:3%" data-anno="2" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:28.45%;top:66.46%;width:4.51%;height:3%" data-anno="3" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:28.45%;top:79.95%;width:4.57%;height:3%" data-anno="4" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+          <span class="shot-pin" style="left:3.82%;top:90.9%;width:11.52%;height:5.4%" data-anno="5" data-anno-pin="r" data-anno-noring aria-hidden="true"></span>
+        </div>
+        <a class="shot-full" href="assets/shots/admin-create-with-ai/results.png">Open the full-size image</a>
+        <!-- shot:admin-create-with-ai/results:end -->
+      </div>
+      <p class="shotcap"><b>A confirmed plan.</b> Two devices were created. Another admin had taken the third name between the draft and the confirm, and the fourth row had no address, so it was never sent.</p>
+    </figure>
+
+    <ol class="legend">
+      <li><b>The count</b> of each result.</li>
+      <li><b>Created.</b> The device is in the inventory, in the group <code>No Pool</code> and with no ports. Give it <a href="admin-equipment.html#ports">ports</a> and a <a href="admin-setup.html#groups">device group</a> next.</li>
+      <li><b>Refused.</b> The inventory would not create it, and its reason stands under the badge. Here a device of that name exists by now, and this page left that device as it was.</li>
+      <li><b>Not tried.</b> The row was never sent, because it was left out in the review. All rows say this when the inventory could not be reached or refused the whole request; the reason says which.</li>
+      <li><b>Plan the rest again</b> makes a new plan from the rows that were refused or not tried, and checks them again. Refine that plan to correct them, then confirm it. Only the person who made the plan has this button.</li>
+    </ol>
+    <p>Two results are not in this figure:</p>
+    <ul class="list">
+      <li><b>Not known.</b> The inventory's answer did not arrive, or its database failed on that device. This is not a failure: the device may exist. HERD looks for it each time the plan is opened, and <b>Look again</b> does so at once. Do not enter the device by hand before you have looked.</li>
+      <li><b>Existing device changed.</b> This must never happen, since the page asks the inventory only for new devices. If you see it, check the devices that the red line above the results names, and tell whoever runs your HERD.</li>
+    </ul>
+    <p>If the connection drops while you draft or confirm, the page does not say that it failed, because it cannot know. It says "No usable answer came back", keeps reading, and shows the results, or a link to the plan, once HERD has them. Confirming again is safe: a plan is written once.</p>
+
+    <h2 class="sec" id="plans">Afterwards</h2>
+    <p class="sectitle">Earlier plans</p>
+    <p>The <b>Plans</b> list on the page holds your own plans and every confirmed one, newest first, 20 to a page. Another admin's plan appears there once it is confirmed, and you can read it but not act on it, except for <b>Look again</b>. Nobody else sees your plan while it is open.</p>
+    <ul class="list">
+      <li><b>Not confirmed.</b> An open plan. It is deleted 24 hours after it was made, and then it cannot be confirmed any more. One that you refined reads "replaced by a later plan"; it is still there, and it can still be confirmed as it is.</li>
+      <li><b>Being created.</b> Confirmed, with results still to come. The page shows each when it is known.</li>
+      <li><b>Done.</b> Every row has a result. HERD keeps a confirmed plan as the record of who created what and when, with every value but the passwords.</li>
+    </ul>
+
+    <h2 class="sec" id="limits">Small print</h2>
+    <p class="sectitle">Limits, cost, and no AI provider</p>
+    <ul class="list">
+      <li><b>One plan</b> holds 50 devices at most, all of one template and one topology type. It makes no template, port, cable, or device group.</li>
+      <li><b>What counts as AI use.</b> <b>Draft plan</b> and <b>Refine plan</b> ask the AI model and count toward your daily AI limit, if your deployment sets one (<code>AI_DAILY_TOKEN_QUOTA</code>; the default sets none). An answer that made no plan counts as well. Reading a plan, creating its devices, <b>Look again</b>, and <b>Plan the rest again</b> ask no model and cost nothing.</li>
+      <li><b>Without an AI provider</b> the page still opens, lists and shows the plans, creates the devices of an open one, and plans the rest again. <b>Draft plan</b> and <b>Refine plan</b> stay off, and the page says how to set a provider: "AI is not set up. To turn it on, set AI_PROVIDER and AI_API_KEY or AI_BASE_URL in .env or on the HERD Configuration page (/config); docs/AI_PROVIDERS.md has the steps."</li>
+    </ul>
+
+    <div class="foot">
+      <p>HERD User Manual &middot; Create with AI (admin)</p>
+      <div class="pagenav">
+        <a href="admin-purpose-review.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 12H5M12 19l-7-7 7-7"/></svg> Purpose review</a>
+        <a href="index.html">Home <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M12 5l7 7-7 7"/></svg></a>
+      </div>
+    </div>
+  </main>
+</div>
+
+<button id="totop" aria-label="Back to top"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m18 15-6-6-6 6"/></svg></button>
+<script src="assets/manual.js"></script>
+<script src="assets/annotate.js"></script>
+</body>
+</html>

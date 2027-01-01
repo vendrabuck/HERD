@@ -135,8 +135,8 @@ change because another piece took a device):
   topologies filtered to Mine, admin2's topology search "Partial Mesh Gap", admin3's
   inventory search naming the sample firewall, admin4's naming the sample
   router, each written only when it differs.
-- `held-port` (admin, user8, and user5; the week rule; last, since it has the most
-  ways to stop and a stop in it then skips no piece): `Manual sample transit switch
+- `held-port` (admin, user8, and user5; the week rule; after the others, since it has the
+  most ways to stop and a stop in it then skips only the last): `Manual sample transit switch
   1` and `2` on the sample patch switch's template, with no failure knob, joined by
   one trunk, 0/0/8 to 0/0/8, and `Manual sample host 1` to `6` on `Helix HF-3300`, each
   eth1 cabled to 0/0/1, 0/0/2, or 0/0/3 of a transit switch, one host of each pair on
@@ -163,6 +163,22 @@ change because another piece took a device):
   between runs (a fork live-edited, a draft edited, a booking released, cancelled,
   expired, refused, or wired), the next run puts the story back and the run after it
   sends no write; `tests/unit/test_seed_manual_held_port.py` enumerates the changes.
+- `device-plans` (admin1 and admin2; last, since it needs the scripted AI mock and a stop
+  in it then skips no piece a stack without the mock can hold): the two plans of the
+  Create with AI page, both on the piece's own template `Manual sample leaf switch`. The
+  written plan, rack11-leaf-01 to -04: admin1 drafts it, admin2 creates a device named
+  rack11-leaf-03, and admin1 confirms it, so two devices are created, one row is refused,
+  and the row with no address is not tried. The plan under review: rack12-leaf-01 to -04
+  and a second rack11-leaf-01, with an address the text does not hold, a row with no
+  address, and a name that exists. Marker of each: admin1's own, on that template, the
+  rows' names in order, and exactly the sample's rows left out; the written one also by
+  how its rows ended. The time rule: the written plan is kept for good, as the product
+  keeps it; the one under review is kept while it is REVIEW_MAX_AGE old at most, since the
+  product deletes an open plan after 24 hours, and else drafted again. The three devices
+  (rack11-leaf-01 to -03) stay, in `No Pool`, where no user of the story sees them. A
+  stack with the assistant for administrators off, or, where a plan must be drafted, with
+  an AI that is not the mock, is refused before anything is drafted, and so is one that
+  holds a device of a name the plan is to create.
 
 Every piece follows the rules of the first: a marker, a time rule, a lookup before any
 create, no write to a row its marker does not name, every account signed in once per
@@ -2753,6 +2769,251 @@ def seed_accounts_and_prefs(story: Story) -> str:
     return ", ".join(done) if done else "nothing to do"
 
 
+# -- device-plans: Create with AI, a plan that was confirmed and one under review --------
+
+PLANNER = "admin1"
+# Who takes a name of the first plan between its review and its confirm.
+NAME_TAKER = "admin2"
+LEAF_TEMPLATE_NAME = "Manual sample leaf switch"
+LEAF_SECTIONS = [
+    {
+        "name": "Login",
+        "fields": [
+            {"key": "ip", "label": "IP Address", "type": "string", "required": True},
+            {"key": "port", "label": "SSH Port", "type": "number", "default": 22},
+            {"key": "password", "label": "Password", "type": "password", "required": True},
+        ],
+    },
+    {"name": "Place", "fields": [{"key": "rack", "label": "Rack", "type": "string"}]},
+]
+# The simulated leaf switches' login, as of the rest of the sample gear (no real host).
+LEAF_LOGIN = {"password": "admin123"}
+# The scripted AI mock's model name (docker-compose.ai-mock.yml): its draft is a function
+# of the text, so the rows, the marks, and the left-out devices are the figures' own.
+MOCK_MODEL = "herd-ai-mock"
+PLAN_PAGE = 100  # the plans listing's largest `limit`
+PLAN_WAIT_SECONDS = 150  # a stopped confirm reads as done after 120 s (AI-PLAN-14)
+# An open plan is deleted 24 hours after it was made (AI-PLAN-16); one older than this is
+# left to that, and a new one drafted.
+REVIEW_MAX_AGE = timedelta(hours=12)
+
+
+@dataclass(frozen=True)
+class PlanSample:
+    """One plan of the story: the text it is drafted from, its rows' names in order, and
+    the names of the rows the rehearsal refuses."""
+
+    what: str
+    text: str
+    names: tuple[str, ...]
+    left_out: tuple[str, ...]
+
+    @property
+    def to_create(self) -> tuple[str, ...]:
+        return tuple(name for name in self.names if name not in self.left_out)
+
+
+# Confirmed: rows 1 and 2 are created, row 3 is refused, since NAME_TAKER makes a device of
+# its name after the draft, and row 4, whose address the text does not give, is not tried.
+WRITTEN_PLAN = PlanSample(
+    what="written",
+    text="""\
+rack11-leaf-01 192.0.2.111 rack=11
+rack11-leaf-02 192.0.2.112 rack=11
+rack11-leaf-03 192.0.2.113 rack=11
+rack11-leaf-04 rack=11""",
+    names=("rack11-leaf-01", "rack11-leaf-02", "rack11-leaf-03", "rack11-leaf-04"),
+    left_out=("rack11-leaf-04",),
+)
+TAKEN_NAME = "rack11-leaf-03"
+WRITTEN_OUTCOMES = {"created": 2, "refused": 1, "not_tried": 1}
+# Under review: row 2 has a port of its own, row 3 an address the text does not hold (the
+# mock's `invent-value`), row 4 no address, and row 5 the name of a device of rack 11.
+REVIEW_PLAN = PlanSample(
+    what="review",
+    text="""\
+rack12-leaf-01 192.0.2.121 rack=12
+rack12-leaf-02 192.0.2.122 rack=12 port=2222
+rack12-leaf-03 rack=12
+rack12-leaf-04 rack=12
+rack11-leaf-01 192.0.2.125 rack=12
+herd-ai-mock:invent-value rack12-leaf-03""",
+    names=(
+        "rack12-leaf-01",
+        "rack12-leaf-02",
+        "rack12-leaf-03",
+        "rack12-leaf-04",
+        "rack11-leaf-01",
+    ),
+    left_out=("rack12-leaf-04", "rack11-leaf-01"),
+)
+
+
+def seed_device_plans(story: Story) -> str:
+    """The `device-plans` piece; returns its summary line. The written plan comes first:
+    the one under review names a device it created."""
+    client = story.account(PLANNER)
+    status = expect(client.get(f"{BASE}/ai/status"), {200}).json()
+    if status.get("admin_assistant") is not True:
+        raise ManualSeedRefused(
+            "the stack's AI assistant for administrators is off, so it has no Create with AI "
+            "page; start the stack with docker-compose.ai-mock.yml, as `make stack-up` does"
+        )
+    template_id = _leaf_template(story)
+    listed = fetch_all_items(client, f"{BASE}/ai/admin/plans", page_size=PLAN_PAGE)
+    plans = [p for p in listed if p["mine"] and p["template_name"] == LEAF_TEMPLATE_NAME]
+    written, did = _written_plan(story, client, plans, template_id, status)
+    review, drafted = _plan_under_review(story, client, plans, template_id, status)
+    return (
+        f"{PLANNER}'s written plan {_short(written)} {did} (2 created, 1 refused, 1 not "
+        f"tried); the plan under review {_short(review)} {drafted} "
+        f"({len(REVIEW_PLAN.to_create)} devices to create, {len(REVIEW_PLAN.left_out)} left "
+        "out)"
+    )
+
+
+def _leaf_template(story: Story) -> str:
+    client = story.admin
+    driver = _ensure_package_driver(client, L2_DRIVER_NAME, "Layer 2 Switch", L2_DRIVER_DIR)
+    return _ensure_template(
+        client,
+        fetch_all_items(client, f"{BASE}/inventory/templates"),
+        {
+            "name": LEAF_TEMPLATE_NAME,
+            "template_type": "device",
+            "description": "A simulated leaf switch (the manual's sample plans)",
+            "sections": LEAF_SECTIONS,
+            "driver_id": driver,
+            "vendor": "Generic",
+            "model": "L2-Leaf-8",
+            "icon": icon_for(SWITCH),
+        },
+    )
+
+
+def is_plan_of(plan: dict, sample: PlanSample) -> bool:
+    """The marker: the planner's plan on the story's own template (the caller's filter)
+    whose rows are the sample's by name, in order, with exactly its rows left out."""
+    rows = plan["rows"]
+    return (
+        tuple(r["name"] for r in rows) == sample.names
+        and tuple(r["name"] for r in rows if r["refused"] is not None) == sample.left_out
+    )
+
+
+def _plan(client: httpx.Client, plan_id: str) -> dict:
+    return expect(client.get(f"{BASE}/ai/admin/plans/{plan_id}"), {200}).json()
+
+
+def _plans_of(client: httpx.Client, plans: list[dict], sample: PlanSample, state: str):
+    """The sample's plans in one state of the listing, newest first, each read whole."""
+    for summary in plans:
+        if summary["state"] == state and summary["devices"] == len(sample.names):
+            plan = _plan(client, summary["id"])
+            if is_plan_of(plan, sample):
+                yield plan
+
+
+def _written_plan(
+    story: Story, client: httpx.Client, plans: list[dict], template_id: str, status: dict
+) -> tuple[dict, str]:
+    """The confirmed plan, kept when one ended as the figure shows; else drafted, or taken
+    up where a stopped run left it, and confirmed after NAME_TAKER took one of its names."""
+    for state in ("done", "confirmed"):
+        for plan in _plans_of(client, plans, WRITTEN_PLAN, state):
+            plan = _when_done(story, client, plan)
+            if plan["outcomes"] == WRITTEN_OUTCOMES:
+                return plan, "kept"
+    plan = next(_plans_of(client, plans, WRITTEN_PLAN, "open"), None)
+    if plan is None:
+        plan = _draft(story, client, WRITTEN_PLAN, template_id, status)
+    _take_name(story, template_id)
+    body = {"fingerprint": plan["fingerprint"], "passwords": LEAF_LOGIN}
+    url = f"{BASE}/ai/admin/plans/{plan['id']}/confirm"
+    plan = _when_done(story, client, expect(client.post(url, json=body), {200}).json())
+    if plan["outcomes"] != WRITTEN_OUTCOMES:
+        raise ManualSeedRefused(
+            f"the confirmed plan {_short(plan)} ended as {plan['outcomes']}, not as "
+            f"{WRITTEN_OUTCOMES}, which the results figure shows; remove the devices "
+            f"{', '.join(WRITTEN_PLAN.to_create)} and run again"
+        )
+    print(f"  Confirmed plan {_short(plan)}: 2 devices created")
+    return plan, "made"
+
+
+def _when_done(story: Story, client: httpx.Client, plan: dict) -> dict:
+    """The plan once each of its rows has a result: at once, unless a run was stopped
+    during its confirm."""
+    waited = 0.0
+    while plan["state"] != "done":
+        if waited >= PLAN_WAIT_SECONDS:
+            raise ManualSeedRefused(
+                f"the confirmed plan {_short(plan)} has no result after {PLAN_WAIT_SECONDS} "
+                "s; see the ai-orchestrator service's log"
+            )
+        story.pause(POLL_SECONDS)
+        waited += POLL_SECONDS
+        plan = _plan(client, plan["id"])
+    return plan
+
+
+def _take_name(story: Story, template_id: str) -> None:
+    """NAME_TAKER's device of the one name, unless a stopped run made it."""
+    if _by_name(fetch_all_items(story.admin, f"{BASE}/inventory/devices"), TAKEN_NAME):
+        return
+    client = story.account(NAME_TAKER)
+    body = {
+        "name": TAKEN_NAME,
+        "template_id": template_id,
+        "topology_type": "PHYSICAL",
+        "field_data": {"ip": "192.0.2.113", "rack": "11", **LEAF_LOGIN},
+    }
+    expect(client.post(f"{BASE}/inventory/devices", json=body), {201})
+    print(f"  Created device: {TAKEN_NAME} (by {NAME_TAKER}, before the confirm)")
+
+
+def _plan_under_review(
+    story: Story, client: httpx.Client, plans: list[dict], template_id: str, status: dict
+) -> tuple[dict, str]:
+    """The open plan: the newest one of the sample that is REVIEW_MAX_AGE old at most, or a
+    new one. An older one is left alone; the service deletes it after its day."""
+    for plan in _plans_of(client, plans, REVIEW_PLAN, "open"):
+        if story.clock() - parse_time(plan["created_at"]) <= REVIEW_MAX_AGE:
+            return plan, "kept"
+    return _draft(story, client, REVIEW_PLAN, template_id, status), "drafted"
+
+
+def _draft(
+    story: Story, client: httpx.Client, sample: PlanSample, template_id: str, status: dict
+) -> dict:
+    """A new plan of the sample; refused before the model is asked where its rows could not
+    be the figure's: on a real model, or while a device of a name it is to create exists."""
+    if status.get("model") != MOCK_MODEL:
+        raise ManualSeedRefused(
+            "the stack's AI answers are not the scripted mock's, so a drafted plan would not "
+            "be the one the figures show; start the stack with docker-compose.ai-mock.yml, "
+            "as `make stack-up` does"
+        )
+    devices = fetch_all_items(story.admin, f"{BASE}/inventory/devices")
+    there = [name for name in sample.to_create if _by_name(devices, name)]
+    if there:
+        raise ManualSeedRefused(
+            f"{', '.join(there)} exist(s) already, so the {sample.what} plan of the Create "
+            "with AI figures cannot be drafted; seed-manual changes no device, so remove "
+            "what is named and run again"
+        )
+    body = {"template_id": template_id, "topology_type": "PHYSICAL", "text": sample.text}
+    plan = expect(client.post(f"{BASE}/ai/admin/plans", json=body), {201}).json()
+    if not is_plan_of(plan, sample):
+        raise ManualSeedRefused(
+            f"the drafted plan {_short(plan)} is not the {sample.what} plan of the Create with "
+            "AI figures (other rows, or other rows left out); see draft_devices in "
+            "infra/ai-mock/ai_mock.py"
+        )
+    print(f"  Drafted plan {_short(plan)}: {plan['devices']} devices")
+    return plan
+
+
 STORY: tuple[Piece, ...] = (
     Piece("reservation-detail", ("user-reservations/detail-modal",), seed_reservation_detail),
     Piece(
@@ -2784,8 +3045,8 @@ STORY: tuple[Piece, ...] = (
         ("quickstart/empty-inventory", "user-topology/list", "admin-equipment/expanded-row"),
         seed_accounts_and_prefs,
     ),
-    # Last: the piece with the most ways to stop (a topology, a refusal, and a
-    # notification it waits for), so a stop in it skips no other piece.
+    # After the others: the piece with the most ways to stop (a topology, a refusal, and a
+    # notification it waits for), so a stop in it skips no piece but the last.
     Piece(
         "held-port",
         (
@@ -2795,4 +3056,7 @@ STORY: tuple[Piece, ...] = (
         ),
         seed_held_port,
     ),
+    # Last: it stops on every stack whose AI is not the scripted mock, and then skips no
+    # piece such a stack can hold.
+    Piece("device-plans", ("admin-create-with-ai/*",), seed_device_plans),
 )

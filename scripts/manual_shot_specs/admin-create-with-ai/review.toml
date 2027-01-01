@@ -1,0 +1,56 @@
+# The list of a drafted plan (admin-create-with-ai.html, "Read the plan"): the values every
+# device shares, then one row for each device with its marks and what the inventory said.
+#
+# Needs `make seed`, then `make seed-manual` (seedtools/manual.py, piece device-plans):
+# admin1's open plan of five devices, whose third address the text did not hold, whose
+# fourth is missing, and whose fifth name exists. An open plan is deleted after 24 hours,
+# so run `make seed-manual` again on a stack seeded the day before.
+#
+# The assistant's own words, in the card above this list, are the scripted mock's on every
+# stack this runs on, so the clip leaves that card out.
+alt = "The list of a drafted plan of 5 devices: the sentence on how to compare it, the part The same for every device with the rack and the password to be typed below, then five rows with name, what the inventory said, and values. Three rows read Accepted by inventory, one of them with its address marked not found in the text; two read Left out, one with its IP Address missing, the other because a device of that name exists."
+user = "admin1"
+route = "/admin/create-with-ai"
+clip = 'div:has(> table[aria-label="Devices of this plan"])'
+viewport = [1280, 1300]
+margin = [12, 48, 12, 48]
+css = "header { visibility: hidden; }"
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="5 devices from Manual sample leaf switch" s] >> nth=0'
+
+[[steps]]
+action = "expect"
+selector = 'tr:has(th:has-text("rack12-leaf-03")) >> text="not found in the text"'
+
+[[pins]]
+n = 1
+selector = 'h4:text-is("The same for every device")'
+mark = "pin"
+side = "l"
+
+[[pins]]
+n = 2
+selector = 'tr:has(th:has-text("rack12-leaf-01")) >> text="Accepted by inventory"'
+side = "r"
+
+[[pins]]
+n = 3
+selector = 'tr:has(th:has-text("rack12-leaf-01")) >> text=/^from the template/'
+side = "r"
+
+[[pins]]
+n = 4
+selector = 'tr:has(th:has-text("rack12-leaf-03")) >> text="not found in the text"'
+side = "r"
+
+[[pins]]
+n = 5
+selector = 'tr:has(th:has-text("rack12-leaf-04")) >> text="missing"'
+side = "r"
+
+[[pins]]
+n = 6
+selector = 'tr:has(th:has-text("rack11-leaf-01")) >> text="Left out"'
+side = "r"
