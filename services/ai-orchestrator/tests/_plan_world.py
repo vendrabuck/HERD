@@ -463,9 +463,12 @@ class World:
         assert resp.status_code == 201, resp.text
         return resp.json()
 
-    async def confirm_template(self, plan: dict[str, Any], **body: Any):
+    async def confirm_template(
+        self, plan: dict[str, Any], sent_headers: dict | None = None, **body: Any
+    ):
         """A confirm that names the one template, with nothing typed."""
-        return await self.confirm(plan, **{"passwords": {}, "writes": ONE_TEMPLATE, **body})
+        body = {"passwords": {}, "writes": ONE_TEMPLATE, **body}
+        return await self.confirm(plan, sent_headers, **body)
 
     async def confirm(self, plan: dict[str, Any], sent_headers: dict | None = None, **body: Any):
         body = {"fingerprint": plan["fingerprint"], "passwords": {"password": TYPED}, **body}
