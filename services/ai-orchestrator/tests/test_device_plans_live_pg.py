@@ -40,7 +40,7 @@ from app.services.device_plan_results import (
     LOST_ANSWER_TEXT,
     NOT_LOOKED_UP_TEXT,
 )
-from app.services.device_plan_steps import DEVICES, read_steps
+from app.services.device_plan_steps import DEVICES, Step, read_steps, stored_steps
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from sqlalchemy import event, select, text, update
 from sqlalchemy.exc import InvalidRequestError
@@ -482,6 +482,36 @@ async def test_a_mark_and_a_close_at_the_same_moment_exclude_each_other(world):
         ahead += 0.0005 if won else -0.0005
     assert not world.inventory.writes
     assert 0 < marks_won < ROUNDS, "both have to win sometimes for this to prove anything"
+
+
+async def test_what_is_recorded_while_a_mark_waits_for_the_row_is_kept(world):
+    """A mark writes the whole record, so it reads it under the row lock: another step that was
+    marked, and an end that was stored, are still on it, and the same step is marked once."""
+    plan = await _stopped_after(world, "first", "w")
+    key, done = uuid.UUID(plan["id"]), store.StepEnd(Outcome.DONE, ids={"a": "1"})
+
+    async def mark(step):
+        async with world.factory() as db:
+            return await store.mark_step(db, key, step, seconds=30)
+
+    async with world.factory() as db:
+        held = (await db.execute(select(DevicePlan).with_for_update())).scalar_one()
+        marking = [asyncio.create_task(mark("group:2"))]
+        await _until_one_waits_for_the_row(world)
+        now = datetime.now(UTC)
+        steps = read_steps(held.steps)
+        steps["first"] = Step(steps["first"].sent_at, steps["first"].runs_until, done)
+        steps["group:1"] = Step(now, now + timedelta(seconds=30))
+        held.steps = stored_steps(steps)
+        await db.commit()
+    assert await marking[0] is not None
+    recorded = read_steps((await _plan_row(world, plan)).steps)
+    assert list(recorded) == ["first", "group:1", "group:2"]
+    assert recorded["first"].end == done
+
+    for number in range(ROUNDS // 2):
+        twice = await asyncio.gather(*(mark(f"members:{number}") for _ in range(2)))
+        assert twice.count(None) == 1, "one step, marked twice, would be sent twice"
 
 
 async def test_readers_of_a_stopped_plan_at_the_same_moment_say_the_same(world):

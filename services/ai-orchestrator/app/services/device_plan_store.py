@@ -179,8 +179,11 @@ async def mark_step(
 async def _mark(
     db: AsyncSession, plan_id: uuid.UUID, step: str, seconds: float, allowed, **confirms
 ) -> float | None:
-    """One UPDATE that asks for `allowed` under the plan's row lock, committed. The first one
-    also writes `confirms`, and its own time as `confirmed_at`.
+    """One UPDATE that asks for `allowed`, committed. The first one also writes `confirms`, and
+    its own time as `confirmed_at`.
+
+    The record is read under the plan's row lock, which the UPDATE keeps: it writes the whole
+    record, so a mark or an end that was stored between the two would be lost.
 
     The times of the record are the database's own, the clock inventory's `created_at` comes
     from. The step's time is counted here from before that clock is read, in a transaction
@@ -189,15 +192,13 @@ async def _mark(
     deadline = asyncio.get_running_loop().time() + seconds
     await end_read_transaction(db)
     query = select(func.now(), DevicePlan.steps).where(DevicePlan.id == plan_id)
-    now, stored = (await db.execute(query)).one_or_none() or (None, None)
+    now, stored = (await db.execute(query.with_for_update())).one_or_none() or (None, None)
     steps = read_steps(stored)
     marked = None
     if now is not None and step not in steps:
         now = in_utc(now)
         if confirms:
             confirms["confirmed_at"] = now
-        # Only the plan's one confirm marks steps, and a reader writes a plan only when it
-        # is closed, so nobody changed the record since it was read above.
         steps[step] = Step(now, now + timedelta(seconds=seconds))
         swap = (
             update(DevicePlan)

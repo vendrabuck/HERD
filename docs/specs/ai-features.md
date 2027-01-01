@@ -3854,14 +3854,15 @@ close, take any number of steps, for the plans that will also create a template 
 
 - **AI-NEW-7.** A confirm marks each step before it sends the step's request: one UPDATE,
   committed, that asks that the plan is still `open` for the first step and still `confirmed`
-  for each later one. So when a request arrives at inventory, the stored plan already names the
-  person and that step. The record holds of each marked step when it was sent, until when the
+  for each later one. It reads the record under the plan's row lock and keeps the lock to its
+  commit, so a mark or an end that is stored at the same moment is not lost. When a request
+  arrives at inventory, the stored plan therefore names the person and that step. The record holds of each marked step when it was sent, until when the
   confirm may be busy with it, and then how its request ended (`done`, `refused`, `not_sent`,
   or `not_known`, AI-COMMIT-23), with the reason, the ids it learned, and the ends of rows that
   are kept nowhere else. A step that is not in the record was not sent. A step is marked once;
   one that could not be marked is not sent. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_store.py` (`mark_confirmed`, `mark_step`, `_mark`, `store_results`); `services/ai-orchestrator/app/services/device_plan_steps.py` (`Step`, `ended`); `services/ai-orchestrator/app/services/device_plan_results.py` (`StepEnd`, `results_of_import`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`, `_write_devices`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_steps.py` (`test_the_step_is_on_record_when_its_request_arrives_and_its_end_after`, `test_the_record_says_how_the_request_ended`, `test_the_record_carries_a_template_the_devices_a_group_and_its_members`, `test_no_step_is_marked_twice_out_of_turn_or_for_somebody_else`, `test_a_step_reads_back_as_it_was_stored`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_the_committed_record_names_the_person_and_the_step_when_a_request_arrives`, `test_two_confirms_at_the_same_moment_send_one_import`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_steps.py` (`test_the_step_is_on_record_when_its_request_arrives_and_its_end_after`, `test_the_record_says_how_the_request_ended`, `test_the_record_carries_a_template_the_devices_a_group_and_its_members`, `test_no_step_is_marked_twice_out_of_turn_or_for_somebody_else`, `test_a_step_reads_back_as_it_was_stored`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_the_committed_record_names_the_person_and_the_step_when_a_request_arrives`, `test_what_is_recorded_while_a_mark_waits_for_the_row_is_kept`, `test_two_confirms_at_the_same_moment_send_one_import`)
 - **AI-NEW-8.** A plan whose confirm stopped is closed by the first read of it, the list's too,
   after the time of the last step that was marked. The close makes the plan `done` under its
   row lock: a marked step with no answer is `not_known` and so are its rows, and the rows of an
