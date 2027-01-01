@@ -2659,10 +2659,10 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   module's own text. With the line endings and the field limit handled, no input tried
   on Python 3.12 or 3.14 reaches that answer; it covers any refusal the module still
   has or adds later. A NUL character, an unterminated quote, or a quote inside an
-  unquoted cell is read, not refused, and the row is judged by the row rules. Before
-  issue #1574 a cell over 131,072 characters or a bare `\r` outside quotes answered
-  500, so a template whose icon is a data URL over that length exported to CSV and
-  could not be imported back. \
+  unquoted cell is read, not refused, and the row is judged by the row rules. Known
+  gap, see #2611. Before issue #1574 a cell over 131,072 characters or a bare `\r`
+  outside quotes answered 500, so a template whose icon is a data URL over that length
+  exported to CSV and could not be imported back. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`_parse_csv`); `services/common/herd_common/csv_import.py` (`read_csv_rows`, `CSV_UNREADABLE_DETAIL`, `_field_limit_for`, `_FIELD_LIMIT_LOCK`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_a_device_name_past_the_field_limit_is_judged_not_a_500`, `test_a_field_data_cell_past_the_field_limit_is_read`, `test_a_template_description_past_the_field_limit_is_read`, `test_a_template_with_a_large_icon_round_trips_through_csv`, `test_every_line_ending_imports_the_same_devices`, `test_a_bare_cr_in_an_unquoted_cell_ends_the_line`, `test_csv_the_module_reads_leniently_is_judged_not_a_500`, `test_a_csv_the_module_refuses_is_a_fixed_422_and_writes_nothing`); `services/inventory/tests/test_bulk_service_unit.py` (`test_parse_csv_reads_every_line_ending`, `test_parse_csv_reads_a_cell_past_the_default_field_limit`, `test_parse_import_answers_the_fixed_422_for_a_csv_error`); `services/common/tests/test_csv_import.py` (`test_every_line_ending_reads_the_same_rows`, `test_a_bare_cr_in_an_unquoted_cell_ends_the_line`, `test_a_line_break_inside_a_quoted_cell_is_kept`, `test_a_cell_past_the_default_field_limit_reads`, `test_the_limit_is_raised_only_during_the_read`, `test_a_csv_error_answers_the_fixed_422_naming_the_line`, `test_a_csv_error_puts_the_previous_limit_back`, `test_input_the_csv_module_reads_leniently`, `test_two_overlapping_reads_never_put_the_limit_back_under_each_other`)
 - **INV-BULK-26.** A JSON import item that is not an object (a list, string, number,
