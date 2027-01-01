@@ -422,6 +422,7 @@ async def _write_devices(
     deadline: float,
 ) -> DevicePlan:
     """The devices' step, which is marked as sent: its import, and what became of it stored."""
+    await end_read_transaction(db)
     rows = plan.rows
     end = await inventory.send_import(person.token, items, dry_run=False, deadline=deadline)
     step_end, results = results_of_import(rows, end)
