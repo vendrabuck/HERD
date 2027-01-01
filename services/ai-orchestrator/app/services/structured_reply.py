@@ -2,7 +2,8 @@
 (AI-PROV-23).
 
 `AIClient._structured_call` passes each reply through `whole_reply` and hands its callers
-nothing else, so no caller looks at why a reply stopped or counts its calls.
+nothing else, so no caller judges again what is refused here. One caller refuses more:
+`AIClient._one_whole_call`, for the admin assistant (AI-PLAN-6).
 """
 
 from __future__ import annotations
