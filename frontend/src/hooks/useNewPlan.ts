@@ -25,12 +25,15 @@ export function useNewPlan({
   lost,
   onPlan,
   isHere = () => true,
+  failureText = planFailureText,
 }: {
   kind: NewPlanKind;
   from: string | null;
   lost: LostAnswers;
   onPlan: (plan: DevicePlan) => void;
   isHere?: () => boolean;
+  /** The words of a failed request, where a kind of draft has more to say than `planFailureText`. */
+  failureText?: typeof planFailureText;
 }) {
   const queryClient = useQueryClient();
   const oneSend = useOneSend();
@@ -55,7 +58,7 @@ export function useNewPlan({
           }
         } catch (err: unknown) {
           const isLost = REFUSES_WITH_A_CODE(err);
-          const text = planFailureText(err, NEW_PLAN_LOST_TEXT);
+          const text = failureText(err, NEW_PLAN_LOST_TEXT);
           if (isLost) planLost(request);
           else planEnded(request, null);
           if (!(isShown() && isHere())) toastErrorUntilDismissed(`Create with AI: ${text}`, { className: BREAK_ANYWHERE_CLASS });
@@ -64,7 +67,7 @@ export function useNewPlan({
           setIsPending(false);
         }
       }),
-    [oneSend, queryClient, planAsked, planLost, planEnded, kind, from, onPlan, isHere],
+    [oneSend, queryClient, planAsked, planLost, planEnded, kind, from, onPlan, isHere, failureText],
   );
   return { ask, refusal, isPending };
 }

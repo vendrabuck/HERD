@@ -78,6 +78,38 @@ const isRecordOf = (entry: FieldCheck): FieldCheck => (value) => hasFields(value
 const isMarks: FieldCheck = (value) => isListOf(value, oneOf(["not_in_text", "outer_space", "hidden_characters"]));
 const isOutcome = oneOf(OUTCOME_ORDER);
 
+const isSource: FieldCheck = (source) =>
+  hasFields(source, {
+    line: isNumber,
+    last_line: isNumber,
+    written: isRecordOf(isString),
+    looks_like_credential: isStringList,
+    short_line: isBoolean,
+    long_line: isBoolean,
+    extra_cells: isBoolean,
+  });
+
+const isSourceTable: FieldCheck = (table) =>
+  hasFields(table, {
+    separator: oneOf(["comma", "tab", "semicolon"]),
+    header_line: isNumber,
+    empty_lines: isNumber,
+    lines_above: isNumber,
+    mapped_by: oneOf(["assistant", "person"]),
+    filled: isRecordOf(isString),
+    columns: (columns) =>
+      isListOf(columns, (column) =>
+        hasFields(column, {
+          number: isNumber,
+          use: oneOf(["used", "not_used", "held_back"]),
+          header: isStringOrNull,
+          is_name: isBoolean,
+          fields: isStringList,
+          trimmed: isNumber,
+        }),
+      ),
+  });
+
 const isRow: FieldCheck = (row) =>
   hasFields(row, {
     number: isNumber,
@@ -117,10 +149,13 @@ const SUMMARY_FIELDS: Record<string, FieldCheck> = {
 };
 
 /**
- * Whether the page can show all of a plan: as many rows as it counts, and no value under a
- * password field, whose column the page leaves out.
+ * Whether the page can show all of a plan: as many rows as it counts, no value under a
+ * password field, whose column the page leaves out, and for a plan from a table, and no other,
+ * where each row stood in it.
  */
-function isWhole({ devices, rows, fields }: DevicePlan): boolean {
+function isWhole({ devices, rows, fields, source_table }: DevicePlan): boolean {
+  const isFromTable = source_table !== undefined;
+  if ((isFromTable && !isSourceTable(source_table)) || !rows.every(({ source }) => (isFromTable ? isSource(source) : source === undefined))) return false;
   const passwords = fields.filter(isPasswordField).map((field) => field.key);
   return rows.length === devices && !rows.some((row) => passwords.some((key) => ownValue(row.values, key) !== undefined));
 }
@@ -231,6 +266,10 @@ export const PAGE_WORDS = {
   leftOut: "Left out",
   accepted: "Accepted by inventory",
   beingCreated: "Being created",
+  written: "written in the table as",
+  typedForAll: "typed for every device as",
+  credential: "looks like a password or a key; it is stored as plain text, and every administrator can read it",
+  unread: "No name and no value was taken from this line.",
 } as const;
 
 export const OUTCOME_LABELS: Record<DevicePlanOutcome, string> = {
@@ -269,16 +308,31 @@ export interface PlanColumn {
   isFallbackExact: boolean;
 }
 
+/** What HERD says of a value it copied from a table, where there is something to say. */
+export interface CellSource {
+  /** The cell, where the value is not that cell letter for letter. */
+  written: string | null;
+  looksLikeCredential: boolean;
+}
+
 export type PlanCell =
-  | { kind: "value"; text: string; marks: DevicePlanMark[]; isExact: boolean }
+  | { kind: "value"; text: string; marks: DevicePlanMark[]; isExact: boolean; source?: CellSource }
   | { kind: "template"; text: string | null; isExact: boolean }
   | { kind: "missing" }
   | { kind: "none" };
 
+function cellSource({ source }: DevicePlanRow, key: string): CellSource | null {
+  const written = source === undefined ? undefined : ownValue(source.written, key);
+  const looksLikeCredential = source?.looks_like_credential.includes(key) ?? false;
+  return written === undefined && !looksLikeCredential ? null : { written: written ?? null, looksLikeCredential };
+}
+
 export function cellOf(row: DevicePlanRow, column: PlanColumn): PlanCell {
   const value = ownValue(row.values, column.key);
   if (value !== undefined) {
+    const source = cellSource(row, column.key);
     return {
+      ...(source === null ? {} : { source }),
       kind: "value",
       text: String(value),
       marks: ownValue(row.marks.values, column.key) ?? [],
@@ -298,6 +352,8 @@ export interface PlanChanges {
   before: ReadonlyMap<number, DevicePlanRow>;
   /** The names the earlier plan had and this one has not, but for rows it wrote or may have. */
   removed: string[];
+  /** The lines of its table that the earlier plan had refused, which no later plan holds. */
+  unreadLines: number[];
   /** What the names and values say that a remark of the person's has, by `placeOf`. */
   remarkNotes: ReadonlyMap<string, string>;
 }
@@ -315,15 +371,16 @@ export function planChanges(earlier: readonly DevicePlan[], plan: DevicePlan): P
   return { ...rowsBefore(earlier[0], plan), remarkNotes: remarkNotes(earlier, plan) };
 }
 
-function rowsBefore(earlier: DevicePlan, plan: DevicePlan): Pick<PlanChanges, "before" | "removed"> {
-  const left = [...earlier.rows];
+function rowsBefore(earlier: DevicePlan, plan: DevicePlan): Omit<PlanChanges, "remarkNotes"> {
+  const left = earlier.rows.filter((row) => !isUnread(row));
+  const unreadLines = earlier.rows.flatMap((row) => (isUnread(row) && row.source ? [row.source.line] : []));
   const before = new Map<number, DevicePlanRow>();
   for (const row of plan.rows) {
     const at = left.findIndex((candidate) => candidate.name === row.name);
     if (at !== -1) before.set(row.number, left.splice(at, 1)[0]);
   }
   const unwritten = left.filter((row) => row.result === null || row.result === "refused" || row.result === "not_tried");
-  return { before, removed: unwritten.map((row) => row.name) };
+  return { before, removed: unwritten.map((row) => row.name), unreadLines };
 }
 
 /**
@@ -437,8 +494,10 @@ export function planColumns(plan: DevicePlan, changes: PlanChanges | null = null
   for (const key of new Set(plan.rows.flatMap((row) => Object.keys(row.values)))) {
     if (!known.has(key)) columns.push({ key, label: key, fallback: null, isFallbackExact: true });
   }
+  // A line with too many cells holds no value at all, and its row says so.
+  const rows = plan.rows.filter((row) => !isUnread(row));
   const isShared = (column: PlanColumn) => {
-    const cells = plan.rows.map((row) => JSON.stringify(cellOf(row, column)));
+    const cells = rows.map((row) => JSON.stringify(cellOf(row, column)));
     // Two whole numbers can read alike here and be stored apart.
     if (plan.rows.some((row) => !isExact(ownValue(row.values, column.key)))) return false;
     const isChanged = plan.rows.some(
@@ -458,6 +517,13 @@ export function namesByCaseAlone(plan: DevicePlan): string[][] {
   }
   return [...groups.values()].filter((names) => names.size > 1).map((names) => [...names]);
 }
+
+/** A line of a table HERD refused for its count of cells: it has no name and no value. */
+export const isUnread = (row: DevicePlanRow) => row.source?.long_line === true;
+
+/** The rows a plan of the rest would hold, as the service picks them (AI-PLAN-15). */
+export const restOf = (plan: DevicePlan) =>
+  plan.rows.filter((row) => (row.result === "refused" || row.result === "not_tried") && !isUnread(row));
 
 /** A template inventory lets a device be created from; the service refuses any other. */
 export const canBePlanned = (template: DeviceTemplate) =>

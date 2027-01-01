@@ -154,7 +154,7 @@ describe("Create with AI: what may be the plan of a lost request (AI-PLAN-25)", 
     expect(notice).toHaveTextContent(`Open the plan of 1 device from Leaf switch, made on ${new Date(old.created_at).toLocaleString()}.`);
 
     await user.click(screen.getByRole("link", { name: "Open the plan of 1 device from Leaf switch" }));
-    expect(await screen.findByRole("heading", { name: /Plan of 1 device/ })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole("heading", { name: /Plan of 1 device/ })).toHaveFocus());
     expect(service.bodiesOf("confirm")).toEqual([]);
     await user.click(screen.getByRole("link", { name: "Back to all plans" }));
     // Looking at it settles nothing: the one that was paid for is still looked for.

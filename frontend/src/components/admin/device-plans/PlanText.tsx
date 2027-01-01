@@ -1,6 +1,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { cn } from "@/lib/cn";
 import { NO_SECRETS_TEXT, textLength } from "@/lib/devicePlans";
+import { isFocusLoose } from "@/lib/looseFocus";
 import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 
 const TONES = {
@@ -29,8 +30,7 @@ export function PlanNotice({ tone, children }: { tone: keyof typeof TONES; child
 export function EndNotice({ tone = "error", children }: { tone?: keyof typeof TONES; children: ReactNode }) {
   const notice = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const at = document.activeElement;
-    if (at === null || at === document.body || at.matches(":disabled")) notice.current?.focus();
+    if (isFocusLoose()) notice.current?.focus();
   }, []);
   return (
     <div ref={notice} tabIndex={-1} className="rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500">

@@ -21,7 +21,8 @@ function inferFormat(name: string): BulkFormat {
 
 /**
  * What a failed import says. A refusal of the file itself (413, 422) names its reason
- * (issue #1575), and every other refusal is the fixed sentence.
+ * (issue #1575), and so does one for what another request held (409, issue #2600); every
+ * other refusal is the fixed sentence.
  */
 function importFailureText(err: unknown, resourceLabel: string, dryRun: boolean): string {
   const lostText = dryRun

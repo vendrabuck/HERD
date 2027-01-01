@@ -164,17 +164,21 @@ change because another piece took a device):
   expired, refused, or wired), the next run puts the story back and the run after it
   sends no write; `tests/unit/test_seed_manual_held_port.py` enumerates the changes.
 - `device-plans` (admin1 and admin2; last, since it needs the scripted AI mock and a stop
-  in it then skips no piece a stack without the mock can hold): the two plans of the
-  Create with AI page, both on the piece's own template `Manual sample leaf switch`. The
+  in it then skips no piece a stack without the mock can hold): the three plans of the
+  Create with AI page, all on the piece's own template `Manual sample leaf switch`. The
   written plan, rack11-leaf-01 to -04: admin1 drafts it, admin2 creates a device named
   rack11-leaf-03, and admin1 confirms it, so two devices are created, one row is refused,
   and the row with no address is not tried. The plan under review: rack12-leaf-01 to -04
   and a second rack11-leaf-01, with an address the text does not hold, a row with no
-  address, and a name that exists. Marker of each: admin1's own, on that template, the
-  rows' names in order, and exactly the sample's rows left out; the written one also by
-  how its rows ended. The time rule: the written plan is kept for good, as the product
-  keeps it; the one under review is kept while it is REVIEW_MAX_AGE old at most, since the
-  product deletes an open plan after 24 hours, and else drafted again. The three devices
+  address, and a name that exists. The plan from a table, under review too: the lines of
+  TABLE_PLAN, which the columns figure gives the page as a file, with one rack typed for
+  every device; HERD reads a port differently than it is written, one line has too few
+  cells, one too many, and one no address. Marker of each: admin1's own, on that template,
+  the rows' names in order, exactly the sample's rows left out, and, for the one from a
+  table, the typed value; the written one also by how its rows ended. The time rule: the
+  written plan is kept for good, as the product keeps it; the two under review are kept
+  while they are REVIEW_MAX_AGE old at most, since the product deletes an open plan after
+  24 hours, and else drafted again. The three devices
   (rack11-leaf-01 to -03) stay, in `No Pool`, where no user of the story sees them. A
   stack with the assistant for administrators off, or, where a plan must be drafted, with
   an AI that is not the mock, is refused before anything is drafted, and so is one that
@@ -217,6 +221,7 @@ created, reused, or replaced.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -2770,7 +2775,7 @@ def seed_accounts_and_prefs(story: Story) -> str:
     return ", ".join(done) if done else "nothing to do"
 
 
-# -- device-plans: Create with AI, a plan that was confirmed and one under review --------
+# -- device-plans: Create with AI, a plan that was confirmed and two under review --------
 
 PLANNER = "admin1"
 # Who takes a name of the first plan between its review and its confirm.
@@ -2802,7 +2807,8 @@ REVIEW_MAX_AGE = timedelta(hours=12)
 @dataclass(frozen=True)
 class PlanSample:
     """One plan of the story: the text it is drafted from, its rows' names in order, and
-    the names of the rows the rehearsal refuses."""
+    the names of the rows left out: the ones the rehearsal refuses, and a line of a table
+    with too many cells, whose row has no name."""
 
     what: str
     text: str
@@ -2810,6 +2816,9 @@ class PlanSample:
     left_out: tuple[str, ...]
     # The left-out names that exist already, on which the rehearsal's refusal depends.
     existing: tuple[str, ...] = ()
+    # For a plan from a table, whose first line holds the headers: the one value typed for
+    # every device, by field. None for a plan from a text.
+    filled: dict[str, str] | None = None
 
     @property
     def to_create(self) -> tuple[str, ...]:
@@ -2851,6 +2860,32 @@ herd-ai-mock:invent-value rack12-leaf-03""",
     left_out=("rack12-leaf-04", "rack11-leaf-01"),
     existing=("rack11-leaf-01",),
 )
+# Under review, from a table: line 2 has a port HERD reads as 22, line 4 fewer cells than the
+# header, line 5 a note with a comma of its own and so one cell too many, line 6 no address.
+# The same text stands beside the figure specs as TABLE_FILE, which the columns figure uploads.
+TABLE_FILE = "admin-create-with-ai/rack13.csv"
+TABLE_PLAN = PlanSample(
+    what="table",
+    text="""\
+Name,IP Address,SSH Port,Note,Password
+rack13-leaf-01,192.0.2.131,0022,top of the rack,sample-1
+rack13-leaf-02,192.0.2.132,,,sample-2
+rack13-leaf-03,192.0.2.133
+rack13-leaf-04,192.0.2.134,,left, at the back,sample-4
+rack13-leaf-05,,,,sample-5
+rack13-leaf-06,192.0.2.136,2222,,sample-6
+""",
+    names=(
+        "rack13-leaf-01",
+        "rack13-leaf-02",
+        "rack13-leaf-03",
+        "",
+        "rack13-leaf-05",
+        "rack13-leaf-06",
+    ),
+    left_out=("", "rack13-leaf-05"),
+    filled={"rack": "13"},
+)
 
 
 def seed_device_plans(story: Story) -> str:
@@ -2867,12 +2902,16 @@ def seed_device_plans(story: Story) -> str:
     listed = fetch_all_items(client, f"{BASE}/ai/admin/plans", page_size=PLAN_PAGE)
     plans = [p for p in listed if p["mine"] and p["template_name"] == LEAF_TEMPLATE_NAME]
     written, did = _written_plan(story, client, plans, template_id, status)
-    review, drafted = _plan_under_review(story, client, plans, template_id, status)
+    under_review = []
+    for what, sample in (("under review", REVIEW_PLAN), ("from a table", TABLE_PLAN)):
+        plan, drafted = _plan_under_review(story, client, plans, sample, template_id, status)
+        under_review.append(
+            f"; the plan {what} {_short(plan)} {drafted} ({len(sample.to_create)} devices to "
+            f"create, {len(sample.left_out)} left out)"
+        )
     return (
         f"{PLANNER}'s written plan {_short(written)} {did} (2 created, 1 refused, 1 not "
-        f"tried); the plan under review {_short(review)} {drafted} "
-        f"({len(REVIEW_PLAN.to_create)} devices to create, {len(REVIEW_PLAN.left_out)} left "
-        "out)"
+        f"tried){''.join(under_review)}"
     )
 
 
@@ -2897,11 +2936,13 @@ def _leaf_template(story: Story) -> str:
 
 def is_plan_of(plan: dict, sample: PlanSample) -> bool:
     """The marker: the planner's plan on the story's own template (the caller's filter)
-    whose rows are the sample's by name, in order, with exactly its rows left out."""
+    whose rows are the sample's by name, in order, with exactly its rows left out, and for a
+    plan from a table with the sample's value typed for every device."""
     rows = plan["rows"]
     return (
         tuple(r["name"] for r in rows) == sample.names
         and tuple(r["name"] for r in rows if r["refused"] is not None) == sample.left_out
+        and (plan.get("source_table") or {}).get("filled") == sample.filled
     )
 
 
@@ -2977,14 +3018,19 @@ def _take_name(story: Story, template_id: str) -> None:
 
 
 def _plan_under_review(
-    story: Story, client: httpx.Client, plans: list[dict], template_id: str, status: dict
+    story: Story,
+    client: httpx.Client,
+    plans: list[dict],
+    sample: PlanSample,
+    template_id: str,
+    status: dict,
 ) -> tuple[dict, str]:
     """The open plan: the newest one of the sample that is REVIEW_MAX_AGE old at most, or a
     new one. An older one is left alone; the service deletes it after its day."""
-    for plan in _plans_of(client, plans, REVIEW_PLAN, "open"):
+    for plan in _plans_of(client, plans, sample, "open"):
         if story.clock() - parse_time(plan["created_at"]) <= REVIEW_MAX_AGE:
             return plan, "kept"
-    return _draft(story, client, REVIEW_PLAN, template_id, status), "drafted"
+    return _draft(story, client, sample, template_id, status), "drafted"
 
 
 def _draft(
@@ -3014,16 +3060,31 @@ def _draft(
             "plan of the Create with AI figures would not show a name that exists; create a "
             "device of that name and run again"
         )
-    body = {"template_id": template_id, "topology_type": "PHYSICAL", "text": sample.text}
-    plan = expect(client.post(f"{BASE}/ai/admin/plans", json=body), {201}).json()
+    plan = expect(_send_draft(client, sample, template_id), {201}).json()
     if not is_plan_of(plan, sample):
         raise ManualSeedRefused(
             f"the drafted plan {_short(plan)} is not the {sample.what} plan of the Create with "
-            "AI figures (other rows, or other rows left out); see draft_devices in "
-            "infra/ai-mock/ai_mock.py"
+            "AI figures (other rows, or other rows left out); see draft_devices and "
+            "map_columns in infra/ai-mock/ai_mock.py"
         )
     print(f"  Drafted plan {_short(plan)}: {plan['devices']} devices")
     return plan
+
+
+def _send_draft(client: httpx.Client, sample: PlanSample, template_id: str) -> httpx.Response:
+    body = {"template_id": template_id, "topology_type": "PHYSICAL"}
+    if sample.filled is None:
+        return client.post(f"{BASE}/ai/admin/plans", json={**body, "text": sample.text})
+    return client.post(
+        f"{BASE}/ai/admin/plans/table",
+        data={
+            **body,
+            "separator": "comma",  # the lines differ in their commas, so HERD would ask for it
+            "header_line": "1",
+            "fill": json.dumps(sample.filled),
+        },
+        files={"file": ("table.csv", sample.text.encode(), "text/csv")},
+    )
 
 
 STORY: tuple[Piece, ...] = (

@@ -1,4 +1,5 @@
-"""Playwright e2e: devices from a description, on the page Create with AI (ADR 0020, #2592).
+"""Playwright e2e: devices from a description, and from a table, on the page Create with AI
+(ADR 0020, #2592, #2608).
 
 In a real browser, against the real services and the scripted AI mock, whose
 `draft_devices` answer is built from the text line by line (`infra/ai-mock/ai_mock.py`):
@@ -15,6 +16,13 @@ In a real browser, against the real services and the scripted AI mock, whose
   and a device's name and what inventory said of it stay in view beside its values;
 - a confirm whose answer was lost, and the reads after it for a while, still ends in what was
   recorded, and a refused one leaves the focus where the refusal is told;
+- a CSV file is chosen, a column is held back, the mapping the mock answers is read and
+  corrected by hand, and the plan is confirmed: the devices hold the file's own values, and no
+  cell of the file is in the page or the browser's storage after that;
+- a table with no headers loses no device once the person says so, and a file that is not
+  UTF-8 is refused in the service's words;
+- a list of 500 rows is on the page whole, can be filtered by what asks for a look, and stays
+  within a limit on the time it takes;
 - the page is not there for a regular user, and says that it is off while it is.
 
 Every device, template, and driver carries a mark of its own run and is removed at the
@@ -30,7 +38,15 @@ from playwright.sync_api import expect
 
 from tests.integration._ai_helpers import AI_MOCK_REQUIRED_REASON, ai_mock_active
 
-from ._plan_layout import HELD_JS, MEASURE_JS, PLAN_ID, texts_of, wide_plan
+from ._plan_layout import (
+    HELD_JS,
+    MEASURE_JS,
+    PLAN_ID,
+    as_from_table,
+    table_texts_of,
+    texts_of,
+    wide_plan,
+)
 from .conftest import HOST_BASE_URL, driver_tarball, pw_api, pw_click_for_response, pw_login
 from .test_admin_guard_redirect_playwright import _register_non_admin
 
@@ -409,6 +425,233 @@ def test_a_plan_is_seen_whole_at_every_width(pw_page, differing, rows):
         assert measured["wrong"] == [], width
         assert Counter(texts_of(plan)) - Counter(measured["seen"]) == Counter(), width
         assert page.evaluate(HELD_JS) == [], width
+
+
+def test_a_plan_from_a_table_is_seen_whole_at_every_width(pw_page):
+    page = pw_page
+    pw_login(page)
+    plan = as_from_table(wide_plan(8, 12))
+    page.route(f"**/api/ai/admin/plans/{PLAN_ID}", lambda route: route.fulfill(json=plan))
+    for width in (1024, 1440):
+        page.set_viewport_size({"width": width, "height": 900})
+        page.goto(f"{PAGE}?plan={PLAN_ID}")
+        expect(page.get_by_role("button", name="Every device (12)", exact=True)).to_be_visible(
+            timeout=WAIT_MS
+        )
+        measured = page.evaluate(MEASURE_JS)
+        assert measured["wrong"] == [], width
+        needed = Counter([*texts_of(plan), *table_texts_of(plan)])
+        assert needed - Counter(measured["seen"]) == Counter(), width
+        assert page.evaluate(HELD_JS) == [], width
+
+
+# --- From a table (#2608) -----------------------------------------------------------------
+
+
+def _open_table(page, template: dict) -> None:
+    page.goto(PAGE)
+    page.get_by_label("As a table or a CSV file", exact=True).check()
+    picker = page.get_by_label("Template", exact=True)
+    expect(picker.locator(f"option[value='{template['id']}']")).to_have_count(1, timeout=WAIT_MS)
+    picker.select_option(template["id"])
+
+
+def _choose_file(page, content: bytes, name: str = "devices.csv") -> None:
+    page.get_by_label("CSV file", exact=True).set_input_files(
+        {"name": name, "mimeType": "text/csv", "buffer": content}
+    )
+
+
+def _read_columns(page):
+    page.get_by_role("button", name="Read the columns", exact=True).click()
+    heading = page.get_by_role("heading", name="Columns HERD read", exact=True)
+    expect(heading).to_be_visible(timeout=WAIT_MS)
+    return page.get_by_role("table", name="Columns HERD read", exact=True)
+
+
+def _draft_table(page, count: int) -> None:
+    page.get_by_role("button", name="Draft plan", exact=True).click()
+    heading = page.get_by_role("heading", name=re.compile(f"^Plan of {count} devices? from"))
+    expect(heading).to_be_visible(timeout=2 * WAIT_MS)
+
+
+def test_a_file_becomes_devices_after_its_mapping_was_read_and_corrected(pw_page, lab):
+    page, template, names = pw_page, lab["template"], lab["names"]
+    secret, kept_back = f"hush-{uuid.uuid4().hex}", f"owner-{uuid.uuid4().hex}"
+    lines = ["name;ip;ssh;pw;contact"]
+    lines += [
+        f"{name};192.0.2.{at};0{at}22;{secret};{kept_back}" for at, name in enumerate(names, 1)
+    ]
+    sent = []
+    page.on(
+        "request",
+        lambda r: sent.append(r.url.rsplit("/", 1)[1]) if "/plans/table" in r.url else None,
+    )
+    page.add_init_script(FILE_NAMES_JS)
+    _open_table(page, template)
+    _choose_file(page, ("\ufeff" + "\r\n".join(lines) + "\r\n").encode(), "the customer.csv")
+    expect(page.get_by_text("the customer.csv")).to_be_visible()
+    columns = _read_columns(page)
+    expect(page.get_by_role("heading", name="Columns HERD read", exact=True)).to_be_focused()
+    expect(page.get_by_text("Semicolon between the columns.")).to_be_visible()
+    expect(columns.get_by_role("row").nth(2)).to_contain_text("IPv4 address (3)")
+    expect(columns.get_by_role("row").nth(4)).to_contain_text("Nothing: its header")
+    expect(columns.get_by_role("row").nth(5)).to_contain_text("one word (3)")
+    page.get_by_label("Hold back column 5", exact=True).check()
+    expect(columns.get_by_role("row").nth(5)).to_contain_text("Nothing: you hold it back.")
+    for cell in (secret, kept_back, "192.0.2.1"):
+        assert cell not in page.content(), "a cell is shown before the plan"
+    draft = page.get_by_role("button", name="Draft plan", exact=True)
+    expect(draft).to_be_disabled()
+    page.get_by_label(re.compile("^Line 1, as shown")).check()
+    _draft_table(page, 3)
+
+    # The mock maps by header: `ssh` is no name of a field, so the port comes from the template.
+    used = page.get_by_role("table", name="Columns of the table", exact=True)
+    expect(used.get_by_role("row").nth(1)).to_contain_text("Name of the device")
+    expect(used.get_by_role("row").nth(2)).to_contain_text("IP Address")
+    expect(used.get_by_role("row").nth(3)).to_contain_text("Not used")
+    for held in (4, 5):
+        expect(used.get_by_role("row").nth(held)).to_contain_text("Held back")
+    assert "contact" not in page.content(), "the plan names a header that was held back"
+    first_plan = page.url
+
+    page.get_by_role("button", name="Change the columns", exact=True).click()
+    expect(page.get_by_label("IP Address, from column", exact=True)).to_have_value("2")
+    page.get_by_label("Port, from column", exact=True).select_option("3")
+    _draft_table(page, 3)
+    assert page.url != first_plan, "another mapping is another plan"
+    expect(page.get_by_text("matched to the fields by hand")).to_be_visible()
+    expect(_row(page, names[0])).to_contain_text("122")
+    expect(_row(page, names[0])).to_contain_text("written in the table as value 0122")
+    page.get_by_role("button", name="Read differently than written (3)", exact=True).click()
+    assert sent == ["columns", "table", "table"]
+    # The file goes under a name of the page's own, which the service needs no other of.
+    assert page.evaluate("window.fileNames") == ["table.csv"] * 3
+
+    typed = f"typed-{uuid.uuid4().hex}"
+    _password(page).fill(typed)
+    page.get_by_role("button", name="Create 3 devices", exact=True).click()
+    expect(page.get_by_text("3 created.", exact=True)).to_be_visible(timeout=WAIT_MS)
+    stored = {d["name"]: d["field_data"] for d in _devices_of(page, template)}
+    assert {n: (f["ip"], f["port"]) for n, f in stored.items()} == {
+        name: (f"192.0.2.{at}", int(f"{at}22")) for at, name in enumerate(names, 1)
+    }
+    for one in (secret, kept_back, typed):
+        assert one not in page.content() + page.url, "the page holds what it should not"
+        assert one not in page.evaluate(STORED_JS), "the browser stored what it should not"
+    plan = page.url.split("?plan=")[1]
+    answer = pw_api(page, "GET", f"/ai/admin/plans/{plan}").text
+    assert not any(one in answer for one in (secret, kept_back, typed, "contact"))
+    # The table has done its work, so the page holds it no more.
+    page.get_by_role("link", name="Back to all plans", exact=True).click()
+    expect(page.get_by_label("Table", exact=True)).to_have_value("")
+
+
+def test_a_table_without_headers_loses_no_device(pw_page, lab):
+    page, template, names = pw_page, lab["template"], lab["names"]
+    _open_table(page, template)
+    page.get_by_label("Table", exact=True).fill(
+        "\n".join(f"{name}\t192.0.2.{at}" for at, name in enumerate(names, 1))
+    )
+    columns = _read_columns(page)
+    expect(page.get_by_text("Line 1 reads like one of the devices.")).to_be_visible()
+    expect(columns.get_by_role("row").nth(1)).to_contain_text(names[0])
+    page.get_by_label("None: every line is a device", exact=True).check()
+    expect(page.get_by_role("button", name="Draft plan", exact=True)).to_be_disabled()
+    page.get_by_role("button", name="Read the table without headers", exact=True).click()
+    expect(page.get_by_text("You said that the table has no headers.")).to_be_visible(
+        timeout=WAIT_MS
+    )
+    expect(columns.get_by_role("row").nth(1)).to_contain_text("Column 1")
+
+    # The assistant gets no cell, so without headers it cannot tell the name; the person can.
+    page.get_by_role("button", name="Draft plan", exact=True).click()
+    refused = page.get_by_role("alert").filter(has_text="No column was recognized")
+    expect(refused).to_be_visible(timeout=WAIT_MS)
+    expect(refused.locator("xpath=..")).to_be_focused()
+    page.get_by_label(re.compile("^I do")).check()
+    page.get_by_label("Name of the device, from column", exact=True).select_option("1")
+    page.get_by_label("IP Address, from column", exact=True).select_option("2")
+    page.get_by_label("Port, the same for every device", exact=True).fill("830")
+    _draft_table(page, 3)
+    for at, name in enumerate(names, 1):
+        expect(_row(page, name)).to_contain_text(f"192.0.2.{at}")
+    expect(page.get_by_text("Typed once, for every device:")).to_contain_text("830")
+
+
+def test_a_file_that_is_no_utf_8_text_is_refused_and_another_is_taken(pw_page, lab):
+    page, template, (first, *_) = pw_page, lab["template"], lab["names"]
+    _open_table(page, template)
+    _choose_file(page, f"name,ip,site\n{first},192.0.2.1,K\u00f6ln\n".encode("cp1252"))
+    page.get_by_role("button", name="Read the columns", exact=True).click()
+    refused = page.get_by_role("alert")
+    expect(refused).to_contain_text("This is not UTF-8 text", timeout=WAIT_MS)
+    expect(refused.locator("xpath=..")).to_be_focused()
+    _choose_file(page, f"name,ip,site\n{first},192.0.2.1,K\u00f6ln\n".encode())
+    expect(refused).to_have_count(0)
+    columns = _read_columns(page)
+    expect(columns.get_by_role("row").nth(3)).to_contain_text("site")
+
+
+# Chromium shows a test no body that holds a file, so the page's own call is listened to.
+FILE_NAMES_JS = """
+  window.fileNames = [];
+  const { append } = FormData.prototype;
+  FormData.prototype.append = function (...part) {
+    if (part[0] === 'file') window.fileNames.push(part[2]);
+    return append.apply(this, part);
+  };
+"""
+# What a person waits for, far above what it takes (0.1 s and 0.6 s on one core of this
+# project's own host), and far below what a list drawn again for each letter typed would cost.
+FILTER_MS = 2_000
+TYPE_MS = 1_000
+# The time from `press` to the end of the frame that shows what it changed.
+TIMED_JS = """async ([kind, name]) => {
+  const at = kind === 'press'
+    ? [...document.querySelectorAll('button')].find((each) => each.textContent === name)
+    : document.querySelector('input[type=password]');
+  const start = performance.now();
+  if (kind === 'press') at.click();
+  else {
+    const { set } = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    set.call(at, name);
+    at.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  await new Promise((done) => requestAnimationFrame(() => setTimeout(done)));
+  return performance.now() - start;
+}"""
+
+
+def test_five_hundred_rows_are_shown_filtered_and_found(pw_page, lab):
+    page, template, (mark, *_) = pw_page, lab["template"], lab["names"]
+    lines = ["name,ip,port"]
+    for number in range(1, 501):
+        port = "0022" if number % 100 == 0 else "22"
+        more = ",x" if number == 250 else ""
+        lines.append(f"{mark}-{number:03d},10.9.{number // 250}.{number % 250},{port}{more}")
+    _open_table(page, template)
+    _choose_file(page, "\n".join(lines).encode())
+    page.get_by_label("Separator", exact=True).select_option("comma")
+    _read_columns(page)
+    expect(page.get_by_text("Line 251: more cells than the header has.")).to_be_visible()
+    page.get_by_label(re.compile("^Line 1, as shown")).check()
+    _draft_table(page, 500)
+
+    rows = page.get_by_role("table", name="Devices of this plan", exact=True).locator("tbody tr")
+    expect(rows).to_have_count(500)
+    expect(_row(page, f"{mark}-500")).to_contain_text("10.9.2.0")
+    expect(page.get_by_role("button", name="Create 499 devices", exact=True)).to_be_visible()
+    expect(page.get_by_text("1 device left out. The list says why.")).to_be_visible()
+    for look, count in (("Read differently than written", 5), ("Too many cells", 1)):
+        took = page.evaluate(TIMED_JS, ["press", f"{look} ({count})"])
+        expect(rows).to_have_count(count)
+        expect(page.get_by_text(f"The list shows {count} of 500 devices;")).to_be_visible()
+        assert took < FILTER_MS
+    assert page.evaluate(TIMED_JS, ["press", "Every device (500)"]) < FILTER_MS
+    expect(rows).to_have_count(500)
+    assert page.evaluate(TIMED_JS, ["type", "x"]) < TYPE_MS
 
 
 def test_the_page_is_not_there_for_a_user_and_says_that_it_is_off(pw_page, pw_contexts):
