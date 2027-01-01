@@ -44,8 +44,13 @@ the object and its string `top_category`, and the classifier refuses these as we
 because the store, Postgres's `json` operators, or the response models would refuse
 them later (see `_suggestion_refusal`).
 
-The outcome words are the six `classify_purpose_one`'s docstring names: `ok`,
-`feature_off`, `forbidden`, `timeout`, `transient`, `failed`.
+The outcome words are the nine `classify_purpose_one`'s docstring names: `ok`,
+`feature_off`, `forbidden`, `timeout`, `transient`, `failed`, `unusable`,
+`model_timeout`, `owner_quota`. Classify now answers the last two as `transient`.
+
+`REFUSALS_WITH_A_REASON` holds every word of the shared `PurposeRefusal` (issue #2648), by
+hand, with the status ai-orchestrator sends it under (its own
+`tests/test_purpose_refusal_reasons.py` runs the route for each pair).
 
 Enumerated from the library rather than listed by hand, so a member added later is
 covered without an edit here: every `http.HTTPStatus` member the rules do not name is
@@ -68,12 +73,37 @@ from datetime import datetime, timezone
 
 import httpx
 
-OUTCOME_WORDS = frozenset({"ok", "feature_off", "forbidden", "timeout", "transient", "failed"})
+OUTCOME_WORDS = frozenset(
+    {
+        "ok",
+        "feature_off",
+        "forbidden",
+        "timeout",
+        "transient",
+        "failed",
+        "unusable",
+        "model_timeout",
+        "owner_quota",
+    }
+)
 
 # The outcomes RES-PURPOSE-6 says end the tick.
 TICK_ENDING = frozenset({"feature_off", "transient", "forbidden"})
 # The outcomes RES-PURPOSE-7 says count one attempt on the row.
-COUNTS_AN_ATTEMPT = frozenset({"timeout", "failed"})
+COUNTS_AN_ATTEMPT = frozenset({"timeout", "failed", "unusable", "model_timeout", "owner_quota"})
+
+# Every (reason, status) ai-orchestrator's internal route refuses with, and the outcome.
+REFUSALS_WITH_A_REASON = (
+    ("answer_unusable", 502, "unusable"),
+    # The model answered, and the retry did not reach the provider.
+    ("answer_unusable", 503, "unusable"),
+    ("answer_cut", 502, "unusable"),
+    ("model_timeout", 502, "model_timeout"),
+    ("owner_quota", 429, "owner_quota"),
+    ("not_configured", 503, "transient"),
+    ("provider_unreachable", 503, "transient"),
+    ("provider_error", 502, "transient"),
+)
 
 SUGGESTION_BODY = {
     "distribution": [
@@ -178,6 +208,10 @@ class Answer:
     @property
     def counts_attempt(self) -> bool:
         return self.outcome in COUNTS_AN_ATTEMPT
+
+    @property
+    def classify_now_word(self) -> str:
+        return "transient" if self.outcome in ("model_timeout", "owner_quota") else self.outcome
 
 
 def _response(status: int, **kwargs) -> Callable[[], httpx.Response]:
@@ -335,6 +369,32 @@ def _answers() -> list[Answer]:
     cases += [
         Answer(f"{code}-transient", _response(code, text="unavailable"), "transient")
         for code in TRANSIENT_STATUSES
+    ]
+    cases += [
+        Answer(
+            f"{status}-{reason}",
+            _response(status, json={"detail": "refused", "reason": reason}),
+            outcome,
+        )
+        for reason, status, outcome in REFUSALS_WITH_A_REASON
+    ]
+    # No word of ours, whatever stands in its place: an orchestrator of before issue #2648
+    # sends none, and one newer than this service may send a word it does not know.
+    cases += [
+        Answer(f"502-{name}", _response(502, **body), "transient")
+        for name, body in {
+            "no-reason": {"json": {"detail": "AI classification failed"}},
+            "unknown-reason": {"json": {"detail": "x", "reason": "a_later_word"}},
+            "reason-of-another-case": {"json": {"detail": "x", "reason": "ANSWER_CUT"}},
+            "reason-null": {"json": {"detail": "x", "reason": None}},
+            "reason-list": {"json": {"detail": "x", "reason": ["answer_cut"]}},
+            "reason-object": {"json": {"detail": "x", "reason": {"answer_cut": 1}}},
+            "reason-inside-the-detail": {"json": {"detail": {"reason": "answer_cut"}}},
+            "a-sentence-that-names-it": {"json": {"detail": "answer_cut"}},
+            "body-is-a-list": {"json": ["answer_cut"]},
+            "body-is-the-word": {"json": "answer_cut"},
+            "body-is-deep": {"content": b"[" * DEEP + b"]" * DEEP},
+        }.items()
     ]
     # Each carries a well-formed suggestion body, so a status read as a success
     # (any 2xx, say) would store it rather than fail on the body.

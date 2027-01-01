@@ -48,6 +48,7 @@ from herd_common.error_details import unknown_value_detail
 from herd_common.internal_client import InternalTokenAuth, call_service
 from herd_common.json_depth import nested_deeper_than
 from herd_common.pagination import paginate
+from herd_common.purpose_refusal import PurposeRefusal
 from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -113,16 +114,22 @@ def stamp_purpose_classify_requested(reservation: Reservation) -> None:
         reservation.purpose_classify_requested_at = datetime.now(timezone.utc)
 
 
-# Purpose-classify reconciler (issue #646 phase 2, ADR 0013; issue #706
-# amendment; 2026-09-05 timeout-is-per-row amendment). Status codes the
-# orchestrator can answer that mean "try again later", never a per-row
-# rejection: a 429 (this caller's or the daily quota's rate limit), a
-# 502/503/504 (misconfiguration or an outage, including the
-# AI_NOT_CONFIGURED_DETAIL 503 from ai_is_configured()), or any transport
-# error OTHER than a timeout (a connection error, most likely). A per-call
-# timeout is deliberately excluded from this transient set: see
-# classify_purpose_one's "timeout" outcome for why.
-_PURPOSE_CLASSIFY_TRANSIENT_STATUS_CODES = frozenset({429, 502, 503, 504})
+# The statuses an orchestrator refusal can carry for a reservation's own reason or for a
+# reason no reservation has a part in. The word beside the detail says which, never the
+# status. With no word (an orchestrator of before issue #2648, or a gateway in front of it)
+# or one this table does not hold, the refusal is "transient": a row is not charged for what
+# is not known to be its own, at the price that a row whose own answer it was stays first in
+# the queue until the orchestrator is upgraded.
+_STATUSES_WITH_A_REASON = frozenset({429, 502, 503, 504})
+_OUTCOME_OF_REASON = {
+    PurposeRefusal.ANSWER_UNUSABLE: "unusable",
+    PurposeRefusal.ANSWER_CUT: "unusable",
+    PurposeRefusal.MODEL_TIMEOUT: "model_timeout",
+    PurposeRefusal.OWNER_QUOTA: "owner_quota",
+    PurposeRefusal.NOT_CONFIGURED: "transient",
+    PurposeRefusal.PROVIDER_UNREACHABLE: "transient",
+    PurposeRefusal.PROVIDER_ERROR: "transient",
+}
 # The structured 403 marker the orchestrator's flag refusal carries (issue
 # #706): only this detail shape (or, for a pre-fix orchestrator image, the
 # exact legacy plain-string detail below) means "the feature is off there".
@@ -158,16 +165,30 @@ def _dynamic_requests_classify_payload(
 # The outcomes that belong to the row: each counts an attempt of that row, and the sweep
 # goes on to the next one. Every other outcome but "ok" says nothing about the row, so it
 # ends the tick and counts no attempt. This one set decides both.
-PURPOSE_CLASSIFY_ROW_OUTCOMES = frozenset({"timeout", "failed"})
+PURPOSE_CLASSIFY_ROW_OUTCOMES = frozenset(
+    {"timeout", "failed", "unusable", "model_timeout", "owner_quota"}
+)
+
+# The outcomes Classify now answers by another word: to the admin who asks for one
+# reservation, both are a request the orchestrator could not take right now.
+_ANSWERED_AS = {"model_timeout": "transient", "owner_quota": "transient"}
+
+
+def outcome_for_classify_now(outcome: str) -> str:
+    """The word Classify now answers for an outcome of `classify_purpose_one`."""
+    return _ANSWERED_AS.get(outcome, outcome)
 
 
 async def _bump_purpose_classify_attempts(reservation_id: uuid.UUID) -> None:
-    """Increment purpose_classify_attempts for one row, in its own transaction."""
+    """Count one attempt of one row, in its own transaction and in the database, so two
+    that end together (the sweep and Classify now) are two."""
     async with AsyncSessionLocal() as db:
-        res = await db.get(Reservation, reservation_id)
-        if res is None:
-            return
-        res.purpose_classify_attempts += 1
+        await db.execute(
+            update(Reservation)
+            .where(Reservation.id == reservation_id)
+            .values(purpose_classify_attempts=Reservation.purpose_classify_attempts + 1)
+            .execution_options(synchronize_session=False)
+        )
         await db.commit()
 
 
@@ -306,22 +327,40 @@ async def _classify_payload(reservation_id: uuid.UUID) -> dict | None:
         }
 
 
+def _refusal_reason(resp: httpx.Response) -> PurposeRefusal | None:
+    """The word a refusal carries, or None when it carries none of ours."""
+    body, _unreadable = _read_classify_body(resp)
+    word = body.get("reason") if isinstance(body, dict) else None
+    try:
+        return PurposeRefusal(word)
+    except ValueError:
+        return None
+
+
 def _outcome_of_refusal(reservation_id: uuid.UUID, resp: httpx.Response) -> str:
     """The outcome of an answer that is not a 200, logged once."""
-    if resp.status_code in _PURPOSE_CLASSIFY_TRANSIENT_STATUS_CODES:
+    if resp.status_code in _STATUSES_WITH_A_REASON:
+        reason = _refusal_reason(resp)
+        outcome = _OUTCOME_OF_REASON[reason] if reason else "transient"
+        of_the_row = outcome in PURPOSE_CLASSIFY_ROW_OUTCOMES
         logger.warning(
-            "Purpose classify reconcile: orchestrator returned %s for %s "
-            "(rate limit, misconfiguration, or an outage); treating this as "
-            "transient for this tick, no attempt counted",
+            "Purpose classify reconcile: orchestrator returned %s for %s (%s); %s",
             resp.status_code,
             reservation_id,
+            reason or "no reason given",
+            "this counts an attempt of this row and the reconciler continues to the next row"
+            if of_the_row
+            else "treating this as transient for this tick, no attempt counted",
             extra={
-                "action": "purpose_classify_transient",
+                "action": "purpose_classify_row_refused"
+                if of_the_row
+                else "purpose_classify_transient",
                 "reservation_id": str(reservation_id),
                 "status_code": resp.status_code,
+                "reason": reason,
             },
         )
-        return "transient"
+        return outcome
 
     if resp.status_code == 403:
         is_feature_off, detail = _purpose_classify_403_is_feature_off(resp)
@@ -507,9 +546,14 @@ async def classify_purpose_one(reservation_id: uuid.UUID) -> str:
       recovers from; the alternative (the pre-fix behavior, treating a
       timeout as tick-ending) instead let one slow row stall the whole queue
       behind it forever, which is worse.
+    - "unusable", "model_timeout", "owner_quota" (issue #2648): the orchestrator answered
+      429, 502, or 503 with a `reason` that makes the refusal this row's own or its
+      owner's (_OUTCOME_OF_REASON): the model answered and the answer cannot be used, its
+      request ran out of time, or the owner's daily quota is spent. Each can come back at
+      every tick, so each counts an attempt, as a timeout does.
     - "transient" (issue #706): the orchestrator answered 429, 502, 503, or
-      504 (rate limit, misconfiguration, or an outage, including the
-      AI_NOT_CONFIGURED_DETAIL 503 case), or the call raised a transport
+      504 with any other `reason` or none (the provider's own error or rate limit, an
+      outage, no provider configured), or the call raised a transport
       error OTHER than a timeout (e.g. httpx.ConnectError). The row is left
       untouched and no attempt is counted: a sustained transient condition
       would otherwise burn a row's whole attempt cap before it ever gets a

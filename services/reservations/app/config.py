@@ -129,14 +129,12 @@ class Settings(HerdBaseSettings):
     # fails every tick). Below 1 stops the service at startup.
     purpose_classify_interval_seconds: int = Field(default=60, ge=1)
     purpose_classify_batch_size: int = Field(default=20, ge=1)
-    # Per-row cap on sweep attempts. A "failed" outcome (a non-transient
-    # non-200 status, or an unparseable 200 body) increments this. Issue
-    # #706: a "transient" outcome (429/502/503/504, or a transport error
-    # OTHER than a timeout) and a "feature_off" or "forbidden" 403/404 do NOT
-    # count as an attempt, since none of those are per-row problems. A
-    # "timeout" outcome (2026-09-05 amendment) DOES count as an attempt: it
-    # is per-row evidence, not a provider-wide outage, so it costs this row
-    # its own try rather than ending the tick for everyone behind it. A row
+    # Per-row cap on sweep attempts. Every outcome that belongs to the row or to its
+    # owner counts one (PURPOSE_CLASSIFY_ROW_OUTCOMES in
+    # app/services/purpose_service.py): a timeout, an answer the model gave that
+    # cannot be used, the owner's spent daily quota, and any other failure. What says
+    # nothing about the row (the provider's own error or rate limit, an outage, the
+    # feature off, a refused internal token) ends the tick and counts none. A row
     # at the cap is skipped until an admin backfill or a taxonomy/config
     # change makes it worth retrying by hand; there is no automatic reset. At
     # least 1 (issue #1736): a cap below 1 lets no row be tried, so no requested

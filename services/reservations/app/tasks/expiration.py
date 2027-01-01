@@ -1211,19 +1211,14 @@ async def _run_purpose_classify_reconcile() -> None:
     directly and deliberately bypasses this cap, since it is the operator's
     way to retry one exhausted row without running the global backfill.
 
-    A "feature_off" outcome (403 carrying the disabled marker, or 404), a
-    "transient" outcome (429/502/503/504, or a transport error OTHER than a
-    timeout), or a "forbidden" outcome (403 without the disabled marker, most
-    likely a bad internal token) ends the WHOLE tick immediately without
-    touching any row, including ones later in the batch: none of these are
-    per-row problems, so there is no point spending N more round trips
-    confirming the same condition, and none of them should count as a
-    consumed attempt. A "timeout" outcome (2026-09-05 amendment) is
-    different: it is per-row evidence, not provider-wide evidence, so it
-    bumps that row's own attempt count and the loop continues to the next
-    candidate rather than ending the tick. Any other failure (an ordinary
-    per-row rejection) also only affects its own row; the loop continues to
-    the next candidate. Every per-row failure is caught inside
+    One row never stands in the way of the rows behind it (issue #2648). An
+    outcome of PURPOSE_CLASSIFY_ROW_OUTCOMES belongs to the row or to its
+    owner: it has counted an attempt of that row, and the loop goes on, so a
+    row is in at most purpose_classify_max_attempts ticks. Any other outcome
+    but "ok" says that nothing could be asked: it ends the WHOLE tick without
+    touching any row, including ones later in the batch, since N more round
+    trips would only confirm it, and an outage must not burn the attempts of
+    the rows it meets. Every per-row failure is caught inside
     app.services.purpose_service.classify_purpose_one, a 200 whose body is not a
     usable suggestion included (issues #1543 and #1577: one nested past the JSON
     decoder's recursion limit used to raise RecursionError out of it, which ended
