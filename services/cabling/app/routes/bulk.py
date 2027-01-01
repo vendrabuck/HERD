@@ -24,9 +24,20 @@ POST /topologies/{id}/validate does.
 
 import uuid
 
-from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    status,
+)
 from fastapi.responses import Response
 from herd_common.bulk_work import run_bulk_work
+from herd_common.rehearsal import while_client_waits
 from herd_common.validation_errors import body_too_large_error, extends_body_limit
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -128,6 +139,7 @@ async def export_topologies(
 @router.post("/import", response_model=BulkImportReport)
 @extends_body_limit(lambda: IMPORT_UPLOAD_BYTES)
 async def import_topologies_endpoint(
+    request: Request,
     file: UploadFile = File(...),
     format: str = Query("json", pattern="^(csv|json)$"),
     dry_run: bool = Query(False),
@@ -166,6 +178,7 @@ async def import_topologies_endpoint(
     actor_id = uuid.UUID(payload["sub"])
     actor_name = payload.get("username", "")
     actor_role = payload.get("role", "user")
-    return await import_topologies(
+    work = import_topologies(
         db, raw, format, dry_run, actor_id, actor_name, actor_role, authorization=authorization
     )
+    return await (while_client_waits(request, work) if dry_run else work)

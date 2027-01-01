@@ -39,6 +39,7 @@ from app.models.device import Device
 from app.models.device_group import DeviceGroup, DeviceGroupDevice
 from app.models.template import DeviceTemplate
 from app.services import bulk_service
+from herd_common import rehearsal
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -294,7 +295,10 @@ _RIVALS = {
 @pytest.mark.parametrize("rival", _RIVALS)
 async def test_beside_another_request_on_its_names(client, sessions, schema, monkeypatch, rival):
     """The rehearsal goes on once the rival is answered or waits for one of its locks, so
-    in each round the two overlap at the round's step."""
+    in each round the two overlap at the round's step. Another rehearsal comes as from
+    another process: in this one it would wait in the queue, which PostgreSQL does not show
+    (INV-BULK-33)."""
+    monkeypatch.setattr(rehearsal, "_queue", lambda turn: asyncio.Lock())
     steps, waited, met = _Steps(monkeypatch), 0, Counter()
     for n in range(RACE_ROUNDS):
         template, held, free = f"T{n}", f"T{n} a", f"T{n} b"

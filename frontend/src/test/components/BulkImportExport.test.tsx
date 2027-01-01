@@ -101,9 +101,10 @@ describe("BulkImportExport", () => {
 });
 
 // Issue #1575: a refused import says why, inside the dialog. A 413 or 422 is
-// the server refusing the file itself, in fixed copy written for the user, so
-// its detail is shown through the shared errorDetail; every other failure is
-// the fixed sentence, whatever its body holds.
+// the server refusing the file itself, and a 409 is a dry run whose turn did not
+// come (issue #2600) or a deadlock the database ended, each in fixed copy
+// written for the user, so its detail is shown through the shared errorDetail;
+// every other failure is the fixed sentence, whatever its body holds.
 describe("BulkImportExport refused import (issue #1575)", () => {
   function refusal(status: number | undefined, body?: unknown) {
     const err = new Error("Request failed") as Error & { response?: unknown };
@@ -133,6 +134,12 @@ describe("BulkImportExport refused import (issue #1575)", () => {
   // "open" and its contents are hidden from role queries without `hidden`.
   const alertText = async () =>
     (await screen.findByRole("alert", { hidden: true })).textContent;
+
+  // The two 409s these routes answer: `TURN_NOT_REACHED_DETAIL` (herd_common.rehearsal)
+  // and `DEADLOCK_DETAIL` (inventory's db_refusal).
+  const TURN_NOT_REACHED =
+    "Other dry runs are still running, so this one was not started and nothing was stored. Send it again in a minute.";
+  const DEADLOCK = "Another request held what this one needed; nothing was stored. Send it again";
 
   it.each([
     [
@@ -174,10 +181,13 @@ describe("BulkImportExport refused import (issue #1575)", () => {
       "Failed to import devices",
     ],
     [
-      "a 409 with a string detail",
-      refusal(409, { detail: "Conflict" }),
-      "Failed to import devices",
+      "a 409 of a dry run whose turn did not come",
+      refusal(409, { detail: TURN_NOT_REACHED }),
+      TURN_NOT_REACHED,
     ],
+    ["a 409 of a deadlock the database ended", refusal(409, { detail: DEADLOCK }), DEADLOCK],
+    ["a 409 with no usable detail", refusal(409, { detail: { error: "x" } }), "Failed to import devices"],
+    ["the 499 of a client that left, which reaches no page", refusal(499, { detail: "The client left" }), "Failed to import devices"],
     [
       "a 403 with a string detail",
       refusal(403, { detail: "Admin or superadmin role required" }),
@@ -191,6 +201,12 @@ describe("BulkImportExport refused import (issue #1575)", () => {
 
     expect(await alertText()).toBe(expected);
     expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("an import the database refused to end a deadlock says so", async () => {
+    openWithFile(vi.fn().mockRejectedValue(refusal(409, { detail: DEADLOCK })));
+    fireEvent.click(screen.getByText("Import now"));
+    expect(await alertText()).toBe(DEADLOCK);
   });
 
   it("names the resource in the fallback (topologies)", async () => {

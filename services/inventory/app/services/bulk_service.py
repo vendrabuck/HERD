@@ -9,7 +9,8 @@ proceeds. A `dry_run` import is a full rehearsal (issue #1017): it runs the
 same create/update service functions on a
 `herd_common.rehearsal.rehearsal_session`, inside a transaction that is rolled
 back at the end, so the dry-run report matches the committing run row for row
-and nothing is written. `rehearse_import` runs both importers' rows in one such
+and nothing is written. Rehearsals take turns, so one never refuses a row of
+another (issue #2600). `rehearse_import` runs both importers' rows in one such
 rehearsal, the templates first, so devices can be judged on templates that are not
 stored yet (issue #2610).
 
@@ -227,6 +228,10 @@ _SQLSTATE_CLASS_REASONS = {
 }
 # Any other failure of a row: no exception text, only the fact.
 ROW_UNEXPECTED_REASON = "the row could not be imported"
+
+# The one turn that every rehearsal of this service waits for: a device file and a
+# template file can want names and rows of a document that holds both.
+REHEARSAL_TURN = "inventory"
 
 logger = logging.getLogger(__name__)
 
@@ -779,7 +784,7 @@ async def import_devices(
     rejected and changes nothing, where it would otherwise update that device."""
     rows = await run_bulk_work(_read_device_import, raw, fmt)
     if dry_run:
-        async with rehearsal_session(db) as rehearsal:
+        async with rehearsal_session(db, REHEARSAL_TURN) as rehearsal:
             report = await _import_device_rows(rehearsal, rows, actor_id, actor_name, create_only)
     else:
         report = await _import_device_rows(db, rows, actor_id, actor_name, create_only)
@@ -971,7 +976,7 @@ async def import_templates(
     rejected and changes nothing, where it would otherwise update that template."""
     rows = await run_bulk_work(_read_template_import, raw, fmt)
     if dry_run:
-        async with rehearsal_session(db) as rehearsal:
+        async with rehearsal_session(db, REHEARSAL_TURN) as rehearsal:
             report = await _import_template_rows(rehearsal, rows, actor_id, create_only)
     else:
         report = await _import_template_rows(db, rows, actor_id, create_only)
@@ -1181,7 +1186,7 @@ async def rehearse_import(
     name, or none. It then creates nothing, so a later row can take its device name, which it
     could not where the import created the refused row."""
     templates, devices = await run_bulk_work(_read_rehearsal, raw)
-    async with rehearsal_session(db) as rehearsal:
+    async with rehearsal_session(db, REHEARSAL_TURN) as rehearsal:
         template_report = await _import_template_rows(
             rehearsal, templates, actor_id, create_only=True
         )

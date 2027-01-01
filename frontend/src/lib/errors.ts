@@ -964,13 +964,16 @@ export function configSaveRefusalText(err: unknown): string | null {
  * the import bound) or a 422 (the file is not UTF-8, not readable JSON, or not
  * the expected shape) is the server's refusal of the file itself, in fixed
  * copy written for the user to act on, so its detail is shown through
- * `errorDetail`, and a body with no usable detail is the fallback. Any other
- * failure (a 403, a 503 from an upstream lookup, a 5xx, no answer at all) is
- * not about the file, and is the fallback whatever its detail says.
+ * `errorDetail`, and a body with no usable detail is the fallback. The detail of
+ * a 409 is shown the same way: the file is not at fault, another request was in
+ * the way (a dry run whose turn did not come, INV-BULK-33, or a deadlock the
+ * database ended, INV-ERR-1), and it says that nothing was stored and to send
+ * it again. Any other failure (a 403, a 503 from an upstream lookup, a 5xx, no
+ * answer at all) is the fallback whatever its detail says.
  */
 export function importErrorText(err: unknown, fallback: string): string {
   const status = (err as { response?: { status?: unknown } } | null | undefined)?.response?.status;
-  if (status !== 413 && status !== 422) return fallback;
+  if (status !== 409 && status !== 413 && status !== 422) return fallback;
   return errorDetail(err, fallback);
 }
 
