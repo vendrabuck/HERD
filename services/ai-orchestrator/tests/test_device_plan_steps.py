@@ -21,8 +21,9 @@ from app.models.device_plan import DevicePlan
 from app.services import device_plan_flow as flow
 from app.services import device_plan_inventory as inventory
 from app.services import device_plan_store as store
-from app.services.committer import Outcome
+from app.services.committer import Outcome, outcome_of
 from app.services.device_plan_results import (
+    HELD_UP_TEXT,
     LOST_ANSWER_TEXT,
     NOT_REACHED_TEXT,
     NOT_SENT_TEXT,
@@ -216,8 +217,13 @@ async def test_a_confirm_whose_process_ends_after_the_end_is_stored_is_done(worl
     assert outcomes((await world.get(plan)).json()) == [CREATED, CREATED]
 
 
-async def test_a_confirm_that_wakes_up_after_its_time_sends_nothing(world, monkeypatch):
-    """Alive, and held up between the mark and the request until a reader has closed it."""
+@pytest.mark.parametrize("closed_first", [True, False])
+async def test_a_confirm_that_wakes_up_after_its_time_sends_nothing(
+    world, monkeypatch, closed_first
+):
+    """Alive, and held up between the mark and the request until its time is over. It knows that
+    nothing was sent, says so even when a reader has closed the plan as not known, and the
+    devices can be planned again."""
     monkeypatch.setattr(inventory, "IMPORT_TIMEOUT_SECONDS", 0.05)
     plan, mark, closed = await world.plan(), store.mark_confirmed, []
 
@@ -225,14 +231,19 @@ async def test_a_confirm_that_wakes_up_after_its_time_sends_nothing(world, monke
         deadline = await mark(*args, **kwargs)
         await let_time_pass(AsyncSessionLocal, plan)
         await asyncio.sleep(0.06)
-        closed.append((await world.get(plan)).json())
+        if closed_first:
+            closed.append(outcomes((await world.get(plan)).json()))
         return deadline
 
     monkeypatch.setattr(store, "mark_confirmed", held_up)
     late = (await world.confirm(plan)).json()
     assert not world.inventory.writes
-    assert outcomes(closed[0]) == outcomes(late) == [LOST, LOST]
+    assert closed == ([[LOST, LOST]] if closed_first else [])
+    assert outcomes(late) == [("not_tried", HELD_UP_TEXT)] * 2
+    assert await _end_of(plan) == StepEnd(Outcome.NOT_SENT, HELD_UP_TEXT)
     assert (await world.get(plan)).json() == late
+    again = await world.client.post(f"/admin/plans/{plan['id']}/again", headers=headers())
+    assert (again.status_code, again.json()["devices"]) == (201, 2)
 
 
 async def test_a_cancelled_confirm_is_closed_like_one_that_stopped(world):
@@ -310,7 +321,7 @@ async def test_an_import_is_sent_only_before_its_deadline(world, seconds, sent):
         headers()["Authorization"].split()[1], [], dry_run=False, deadline=deadline
     )
     assert len(world.inventory.writes) == sent
-    assert isinstance(end, httpx.Response if sent else TimeoutError)
+    assert outcome_of(end) is (Outcome.DONE if sent else Outcome.NOT_SENT)
 
 
 @pytest.mark.parametrize("seconds", [0.05, 30.0])
@@ -326,7 +337,9 @@ async def test_an_import_ends_by_its_deadline_or_its_own_limit(world, monkeypatc
     sending = inventory.send_import(
         headers()["Authorization"].split()[1], [], dry_run=False, deadline=deadline
     )
-    assert isinstance(await asyncio.wait_for(sending, 10), TimeoutError)
+    end = await asyncio.wait_for(sending, 10)
+    # It was sent, so nobody may call it not sent.
+    assert isinstance(end, TimeoutError) and outcome_of(end) is Outcome.NOT_KNOWN
 
 
 # --- A confirm of several steps ------------------------------------------------------------

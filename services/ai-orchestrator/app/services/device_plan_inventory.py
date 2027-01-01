@@ -25,7 +25,7 @@ from herd_common.upstream_body import (
 
 from app.config import settings
 from app.services.device_plan import PlanRefused
-from app.services.device_plan_results import FoundDevice, found_device, refusal_reason
+from app.services.device_plan_results import FoundDevice, HeldUp, found_device, refusal_reason
 
 logger = logging.getLogger(__name__)
 
@@ -90,8 +90,8 @@ async def send_import(
     """THE one import request: how it ended, never raised, for `outcome_of` to judge. It
     is sent once. Always create-only: a name inventory has is a refused row.
 
-    It ends by `deadline`, a time of the event loop's clock, and is not sent after it: for a
-    step of a confirm, the time up to which readers leave the plan alone."""
+    It ends by `deadline`, a time of the event loop's clock, and is not sent after it
+    (`HeldUp`): for a step of a confirm, the time up to which readers leave the plan alone."""
     file = {"file": ("devices.json", json.dumps(items), "application/json")}
     clock = asyncio.get_running_loop().time
     own_limit = clock() + IMPORT_TIMEOUT_SECONDS
@@ -102,7 +102,7 @@ async def send_import(
             httpx.AsyncClient(timeout=IMPORT_TIMEOUT_SECONDS) as client,
         ):
             if clock() >= deadline:
-                raise TimeoutError
+                raise HeldUp("the time of the step was over")
             return await client.post(
                 _url("/devices/import"),
                 params={

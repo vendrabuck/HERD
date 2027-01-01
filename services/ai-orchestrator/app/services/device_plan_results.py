@@ -61,6 +61,9 @@ NOT_LOOKED_UP_TEXT = (
     "created all the same. HERD looks again each time this plan is opened."
 )
 NOT_SENT_TEXT = "The inventory could not be reached, so nothing was sent."
+HELD_UP_TEXT = (
+    "HERD was held up for too long before it could send the request, so nothing was sent."
+)
 NOT_REACHED_TEXT = "HERD stopped before it came to this device, so nothing was sent."
 CHANGED_EXISTING_TEXT = (
     "The inventory changed the device that already had this name, which this page never "
@@ -108,6 +111,11 @@ class StepEnd:
     ids: Mapping[str, str] = field(default_factory=dict)
     # For a step over rows of the plan whose ends are not in `DevicePlan.results`.
     rows: Results = field(default_factory=dict)
+
+
+class HeldUp(httpx.ConnectTimeout):
+    """What a request of a step ends with when the step's time was over before it was sent: no
+    connection was made for it, so `outcome_of` judges it as not sent."""
 
 
 @dataclass(frozen=True)
@@ -194,8 +202,9 @@ def results_of_import(
     lost = StepEnd(Outcome.NOT_KNOWN), results_of_stopped(rows, devices_sent=True)
     outcome = outcome_of(end)
     if outcome is Outcome.NOT_SENT:
-        not_sent = RowResult(RowOutcome.NOT_TRIED, NOT_SENT_TEXT)
-        return StepEnd(outcome, NOT_SENT_TEXT), unsent | _of_every_row(sent, not_sent)
+        reason = HELD_UP_TEXT if isinstance(end, HeldUp) else NOT_SENT_TEXT
+        not_sent = RowResult(RowOutcome.NOT_TRIED, reason)
+        return StepEnd(outcome, reason), unsent | _of_every_row(sent, not_sent)
     if outcome is Outcome.NOT_KNOWN or isinstance(end, Exception):
         return lost
     if outcome is Outcome.REFUSED:
