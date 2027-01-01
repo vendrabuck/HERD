@@ -804,8 +804,15 @@ class AIClient:
     async def _structured_call(
         self, *, system: str, user_content: str, tool: ToolSchema
     ) -> tuple[ProviderResponse, Usage]:
-        """The request, or requests, of one structured call (AI-PROV-21): the reply to
-        read the `tool` call from, and the tokens of every answered request.
+        """One structured call: the reply to read the `tool` call from, and the tokens of
+        every answered request."""
+        return await self._ask_for_the_call(system=system, user_content=user_content, tool=tool)
+
+    async def _ask_for_the_call(
+        self, *, system: str, user_content: str, tool: ToolSchema
+    ) -> tuple[ProviderResponse, Usage]:
+        """The request, or requests, of one structured call (AI-PROV-21): the last reply,
+        and the tokens of every answered request.
 
         THE one place the seven structured calls (propose_topology,
         suggest_template_identity, draft_recipe, draft_devices, map_columns,
