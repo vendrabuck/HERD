@@ -1965,8 +1965,8 @@ dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   run asks other services while it has the turn: inventory, for a canvas that holds layer 3,
   and reservations, once for each row that changes a stored topology, when the caller is no
   administrator. While reservations takes requests and does not answer, each such row lasts 5
-  seconds more, so a dry run of thirteen changed topologies makes the others wait past their
-  60 seconds, and they answer the 409; one of twelve ended just in time.
+  seconds more, so a dry run of twelve or more changed topologies can make the others wait past
+  their 60 seconds, and they answer the 409.
   An import that commits takes no turn; a row of it that changes a topology a dry run has
   changed waits until the dry run ends, and then ends as it would have alone. The CSV records
   of one name, which commit together, are judged in the order of their ids, whatever order the

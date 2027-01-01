@@ -2635,8 +2635,9 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   So a rehearsal also waits for one with which it has no name in common, and a long one
   refuses work that is in order: a dry run took about 4.7 ms for each device on the stack
   where it was measured, so beside one of more than about 12,500 devices every other
-  rehearsal can wait its 60 seconds and answer the 409. One of about 97,000 devices (about 10
-  MiB) had not ended after 15 minutes. The import page leaves after 5 minutes
+  rehearsal can wait its 60 seconds and answer the 409 (at other
+  times a device took about two to three times as long, and fewer are enough then). One of
+  about 97,000 devices (about 10 MiB) had not ended after 15 minutes. The import page leaves after 5 minutes
   (`LONG_WRITE_LIMIT_MS`), which ends its dry run, but not when its dialog is closed.
   A rehearsal whose client leaves ends at once, waiting or at work, and gives back its turn
   or its place; its answer, 499, reaches nobody and is in the request log. An import that

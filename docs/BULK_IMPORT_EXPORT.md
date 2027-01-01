@@ -204,9 +204,10 @@ or a row it needs, and until that dry run ends.
 
 So a dry run also waits for one with which it has no name in common, and a large one keeps
 all the others of its kind waiting. On the stack where this was measured, a dry run of 2,000
-devices took about 10 seconds, one of 8,000 about 40, and one of 20,000 about 90. While one
-of more than about 12,500 devices runs, every other dry run of devices or templates can wait
-its 60 seconds and be refused, and so can a draft in Create with AI, which has its list
+devices took about 10 seconds, one of 8,000 about 40, and one of 20,000 about 90; at other
+times such dry runs took about two to three times as long. While one of more than about 12,500
+devices runs (fewer when it runs slower), every other dry run of devices or templates can
+wait its 60 seconds and be refused, and so can a draft in Create with AI, which has its list
 checked by such a dry run:
 
 - If yours is refused, nothing is wrong with your file. Send it again when the large one has
