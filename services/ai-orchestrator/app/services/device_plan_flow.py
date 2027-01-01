@@ -21,7 +21,7 @@ from typing import Any
 import httpx
 from fastapi import HTTPException, status
 from herd_common.read_transaction import end_read_transaction
-from herd_common.upstream_body import UpstreamBodyUnusable
+from herd_common.upstream_body import UpstreamBodyUnusable, read_json_body
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.device_plan import OPEN, DevicePlan
@@ -323,7 +323,8 @@ async def _rehearse(
     if outcome is not Outcome.DONE:
         raise _not_checked("The inventory did not answer.")
     try:
-        report = read_report(end, [row["name"] for row in rows], dry_run=True)
+        body = read_json_body(end, expect=dict)
+        report = read_report(body, [row["name"] for row in rows], dry_run=True)
     except UpstreamBodyUnusable as exc:
         logger.warning("device_plan_rehearsal_unusable", extra={"reason": exc.reason})
         raise _not_checked("The inventory's answer could not be read.") from exc

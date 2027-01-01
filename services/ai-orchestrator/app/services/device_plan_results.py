@@ -127,14 +127,14 @@ class ReportRow:
 _ACTIONS = frozenset({"create", "update", "skip", "reject"})
 
 
-def read_report(resp: httpx.Response, names: Sequence[str], *, dry_run: bool) -> list[ReportRow]:
-    """The rows of an import report that answers exactly the rows sent, in their order, or
-    UpstreamBodyUnusable. A report with another number of rows, a row out of its place or
-    under another name, or of the other kind of run answers some other request: none of it
-    is used."""
-    body = read_json_body(resp, expect=dict)
-    rows = body.get("rows")
-    if body.get("dry_run") is not dry_run or not isinstance(rows, list) or len(rows) != len(names):
+def read_report(body: Any, names: Sequence[str], *, dry_run: bool) -> list[ReportRow]:
+    """The rows of one import report that answers exactly the rows sent, in their order, or
+    UpstreamBodyUnusable. `body` is the whole answer of an import, or one half of the answer of
+    a rehearsal of templates and devices together. A report with another number of rows, a row
+    out of its place or under another name, or of the other kind of run answers some other
+    request: none of it is used."""
+    rows = body.get("rows") if isinstance(body, dict) else None
+    if not isinstance(rows, list) or body.get("dry_run") is not dry_run or len(rows) != len(names):
         raise UpstreamBodyUnusable(WRONG_FIELD)
     report = []
     for index, (row, name) in enumerate(zip(rows, names, strict=True)):
@@ -212,7 +212,8 @@ def results_of_import(
         not_tried = RowResult(RowOutcome.NOT_TRIED, reason)
         return StepEnd(outcome, reason), unsent | _of_every_row(sent, not_tried)
     try:
-        report = read_report(end, [row["name"] for row in sent], dry_run=False)
+        body = read_json_body(end, expect=dict)
+        report = read_report(body, [row["name"] for row in sent], dry_run=False)
     except UpstreamBodyUnusable:
         return lost
     judged = zip(sent, report, strict=True)
