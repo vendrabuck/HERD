@@ -74,6 +74,7 @@ NEED_NOT_ASK = {
     "wiring_claim.py::ParkHolds.clear": "compares the stamp this pass wrote",
     "wiring_claim.py::ParkHolds.renew": "compares the stamp this pass wrote",
     "wiring_claim.py::WiringRowClaims.give_back": "compares the stamp this pass wrote",
+    "wiring_claim.py::WiringRowClaims.renew": "compares the stamp this pass wrote",
     "wiring_step.py::commit_start": (
         "its callers ask, through `_may_start` or `_may_take`, under the row's lock, and it "
         "compares the revision they read"
