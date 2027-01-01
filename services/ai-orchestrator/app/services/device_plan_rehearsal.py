@@ -45,12 +45,22 @@ async def rehearse_devices(
     return _reasons(rows, report)
 
 
-async def rehearse_template(token: str, planned: PlannedTemplate) -> None:
-    """Inventory's rehearsal of the template. It returns only when inventory would create it."""
-    end = await inventory.send_rehearsal(token, [import_row(planned)], [])
-    asked = {"templates": [planned.name], "devices": []}
-    [[answer], _no_device] = _rehearsed(end, "template", asked)
-    _refuse_unless_created(planned, answer)
+async def rehearse_template(
+    token: str,
+    planned: PlannedTemplate,
+    rows: list[dict[str, Any]],
+    topology_type: str | None,
+) -> dict[int, str]:
+    """Inventory's rehearsal of the template together with the devices on it, none among them:
+    the reason of each device it refused, as `rehearse_devices`. It returns only when inventory
+    would create the template, so no device is judged on a stored one of its name."""
+    items = rehearsal_items(rows, planned.name, topology_type) if rows else []
+    end = await inventory.send_rehearsal(token, [import_row(planned)], items)
+    what = "template with its devices" if rows else "template"
+    asked = {"templates": [planned.name], "devices": [row["name"] for row in rows]}
+    [[answer], report] = _rehearsed(end, what, asked)
+    _refuse_unless_created(planned, answer, what)
+    return _reasons(rows, report)
 
 
 def _reasons(rows: list[dict[str, Any]], report: list[ReportRow]) -> dict[int, str]:
@@ -72,7 +82,7 @@ def _reasons(rows: list[dict[str, Any]], report: list[ReportRow]) -> dict[int, s
     }
 
 
-def _refuse_unless_created(planned: PlannedTemplate, answer: ReportRow) -> None:
+def _refuse_unless_created(planned: PlannedTemplate, answer: ReportRow, what: str) -> None:
     if answer.action == "create":
         return
     if answer.action != "reject":
@@ -84,7 +94,7 @@ def _refuse_unless_created(planned: PlannedTemplate, answer: ReportRow) -> None:
             f"{planned.name}. No plan was made and nothing was changed.",
         )
     if is_database_failure(answer.reason):
-        raise _not_checked("The inventory could not finish the check.", "template")
+        raise _not_checked("The inventory could not finish the check.", what)
     reason = bounded(answer.reason, SENTENCE_MAX_LENGTH)
     raise PlanRefused(
         422,

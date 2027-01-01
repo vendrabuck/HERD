@@ -231,3 +231,10 @@ def template_now(plan: DevicePlan) -> TemplateNow | None:
     if row.outcome is RowOutcome.CREATED:
         reason = end.reason if end.ids or end.reason else TEMPLATE_UNREAD_TEXT
     return TemplateNow(row.outcome, reason, uuid.UUID(end.ids[ID]) if end.ids else None)
+
+
+def stored_template_id(plan: DevicePlan) -> uuid.UUID | None:
+    """The stored template the devices of a plan that is done are on: the one it was made on, or
+    the one its own confirm created and read back. None while HERD has not found that one."""
+    now = template_now(plan)
+    return plan.template_id if now is None else now.id

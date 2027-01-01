@@ -20,6 +20,7 @@ from app.database import get_db
 from app.routes.bearer import bearer_token
 from app.schemas.device_plan import (
     ConfirmPlanRequest,
+    DraftDevicesRequest,
     DraftPlanRequest,
     PlanPage,
     PlanResponse,
@@ -89,6 +90,26 @@ async def draft_plan(
             template_id=body.template_id,
             topology_type=body.topology_type,
             text=body.text,
+        )
+    except PlanRefused as exc:
+        raise refusal_of(exc) from exc
+    return plan_response(plan, None, person.id)
+
+
+@router.post("/{plan_id}/devices", response_model=PlanResponse, status_code=status.HTTP_201_CREATED)
+async def draft_devices_on_new_template(
+    plan_id: uuid.UUID,
+    body: DraftDevicesRequest,
+    person: flow.Person = Depends(the_person),
+    _provider: None = Depends(require_provider),
+    ai: AIClient = Depends(get_ai_client),
+    db: AsyncSession = Depends(get_db),
+) -> PlanResponse:
+    """Draft up to 50 devices from a text on the template one of the caller's open plans creates.
+    Makes a new plan of both and creates nothing. The old one stays."""
+    try:
+        plan = await flow.draft_on_planned(
+            db, ai, person, plan_id, topology_type=body.topology_type, text=body.text
         )
     except PlanRefused as exc:
         raise refusal_of(exc) from exc

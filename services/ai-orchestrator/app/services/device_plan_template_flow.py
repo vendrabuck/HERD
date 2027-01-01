@@ -8,17 +8,14 @@ is asked. The confirm is `device_plan_flow.confirm`.
 from __future__ import annotations
 
 import uuid
-from dataclasses import asdict
 
 from herd_common.read_transaction import end_read_transaction
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.device_plan import OPEN, DevicePlan
+from app.models.device_plan import DevicePlan
 from app.services import device_plan_inventory as inventory
-from app.services import device_plan_store as store
-from app.services.device_plan import PlanRefused, fingerprint, template_fields
-from app.services.device_plan_flow import Person, content_of
-from app.services.device_plan_rehearsal import rehearse_template
+from app.services.device_plan import PlanRefused, template_fields
+from app.services.device_plan_flow import Basis, Person, rehearse_and_store
 from app.services.device_plan_template import (
     HYPERVISOR_DRIVER,
     Driver,
@@ -33,23 +30,9 @@ async def plan_template(db: AsyncSession, person: Person, given: TemplatePlanReq
     await end_read_transaction(db)
     sections = planned_sections(given.sections)
     planned = planned_template(given, sections, await _driver(person, given.driver_id))
-    await rehearse_template(person.token, planned)
     stored = planned.stored()
-    plan = DevicePlan(
-        person_id=person.id,
-        person_name=person.name,
-        template_name=planned.name,
-        new_template=stored,
-        fields=[asdict(field) for field in template_fields(stored["sections"])],
-        rows=[],
-        explanation="",
-        masked_lines=[],
-        device_count=0,
-        refused_count=0,
-        state=OPEN,
-    )
-    plan.fingerprint = fingerprint(content_of(plan))
-    return await store.insert(db, plan)
+    basis = Basis(None, stored, template_fields(stored["sections"]), topology_type=None)
+    return await rehearse_and_store(db, person, basis, [], "", [])
 
 
 async def _driver(person: Person, driver_id: uuid.UUID) -> Driver:

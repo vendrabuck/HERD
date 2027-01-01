@@ -15,7 +15,7 @@ import json
 import logging
 import uuid
 from collections.abc import Awaitable, Mapping
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 from typing import Any
 
@@ -57,7 +57,7 @@ from app.services.device_plan import (
     with_refusals,
 )
 from app.services.device_plan_bodies import confirmed_items
-from app.services.device_plan_rehearsal import rehearse_devices
+from app.services.device_plan_rehearsal import rehearse_devices, rehearse_template
 from app.services.device_plan_results import (
     FoundDevice,
     Results,
@@ -71,12 +71,21 @@ from app.services.device_plan_results import (
     settled,
 )
 from app.services.device_plan_steps import DEVICES, TEMPLATE, read_steps
-from app.services.device_plan_template import PlannedTemplate, import_row
+from app.services.device_plan_template import (
+    HYPERVISOR_DRIVER,
+    PlannedTemplate,
+    import_row,
+    is_as_planned,
+)
 from app.services.device_plan_template_ends import (
+    TEMPLATE_GONE_TEXT,
+    FoundTemplate,
     end_of_import,
     has_changed_existing,
     is_to_be_read,
     settled_template,
+    stored_template_id,
+    template_now,
     why_no_device,
 )
 from app.services.llm_provider import Usage
@@ -99,14 +108,18 @@ class Person:
 
 @dataclass(frozen=True)
 class Basis:
-    """What a new plan is made on: the template as inventory answered it just now, the
-    topology type, and the plan it comes from. Read before the model is asked: a booking of
-    tokens that fails lets go of every row the session loaded (`usage_repo._book`)."""
+    """What a new plan is made on: its template, the topology type, and the plan it comes from.
+    Read before the model is asked: a booking of tokens that fails lets go of every row the
+    session loaded (`usage_repo._book`)."""
 
-    template_id: uuid.UUID
+    # None: the plan creates its template.
+    template_id: uuid.UUID | None
+    # As inventory answered it just now, or as the plan keeps the one it creates
+    # (`PlannedTemplate.stored`).
     template: Mapping[str, Any]
     fields: list[PlanField]
-    topology_type: str
+    # None for a plan that holds no devices.
+    topology_type: str | None
     from_plan_id: uuid.UUID | None = None
     # How the table was read and mapped, for a plan from one.
     source_table: dict[str, Any] | None = None
@@ -126,26 +139,86 @@ async def draft(
 ) -> DevicePlan:
     await usage_repo.enforce_quota(db, person.id)
     await end_read_transaction(db)
-    template = await template_to_draft_on(person, template_id)
-    basis = Basis(template_id, template, usable_template_fields(template), topology_type)
+    basis = await stored_basis(person, template_id, topology_type)
+    return await _draft_on(db, ai, person, basis, text)
+
+
+async def draft_on_planned(
+    db: AsyncSession,
+    ai: AIClient,
+    person: Person,
+    plan_id: uuid.UUID,
+    *,
+    topology_type: str,
+    text: str,
+) -> DevicePlan:
+    """A plan of the template an open plan creates, with devices on it. That plan stays."""
+    basis = await planned_basis(db, person, plan_id, topology_type)
+    await usage_repo.enforce_quota(db, person.id)
+    return await _draft_on(db, ai, person, basis, text)
+
+
+async def _draft_on(
+    db: AsyncSession, ai: AIClient, person: Person, basis: Basis, text: str
+) -> DevicePlan:
     shown, cut = masked_text(text)
-    message = user_message(template["name"], basis.fields, shown)
+    message = user_message(basis.template["name"], basis.fields, shown)
     devices, explanation = await _ask_for_rows(db, ai, person, basis.fields, message)
     rows = plan_rows(devices, basis.fields, KnownText(text))
     return await rehearse_and_store(db, person, basis, rows, explanation, cut)
 
 
-async def template_to_draft_on(person: Person, template_id: uuid.UUID) -> dict[str, Any]:
+async def stored_basis(
+    person: Person, template_id: uuid.UUID, topology_type: str | None = None
+) -> Basis:
+    """To draft devices on a stored template, as inventory answers it now."""
     template = await inventory.read_template(person.token, template_id)
     if template is None:
         raise PlanRefused(404, "template_not_found", "This template does not exist any more.")
-    return template
+    return Basis(template_id, template, usable_template_fields(template), topology_type)
+
+
+async def planned_basis(
+    db: AsyncSession, person: Person, plan_id: uuid.UUID, topology_type: str | None = None
+) -> Basis:
+    """To draft devices on the template an open plan creates. Ends the transaction it reads the
+    plan in."""
+    plan = await _own_plan(db, plan_id, person)
+    if plan.new_template is None:
+        raise PlanRefused(
+            409,
+            "plan_creates_no_template",
+            "This plan creates no template. Draft the devices on the stored template instead.",
+        )
+    _refuse_unless_open(plan)
+    basis = _on_its_own_template(plan, topology_type)
+    await end_read_transaction(db)
+    return basis
+
+
+def _on_its_own_template(plan: DevicePlan, topology_type: str | None) -> Basis:
+    """THE basis of devices on a planned template: the template as the plan keeps it and the
+    person reviewed it. Inventory is not asked, whatever it holds under the name by now."""
+    template = plan.new_template
+    return Basis(None, template, usable_template_fields(template), topology_type, plan.id)
+
+
+def _refuse_unless_open(plan: DevicePlan) -> None:
+    """A confirm uses a planned template up: it is a stored one then, or was refused."""
+    if plan.state != OPEN:
+        raise PlanRefused(
+            409,
+            "plan_not_open",
+            "This plan is confirmed already, so no other devices are drafted on the template it "
+            "creates. Plan the rest again, or draft on the stored template.",
+        )
 
 
 async def refine(
     db: AsyncSession, ai: AIClient, person: Person, plan_id: uuid.UUID, remark: str
 ) -> DevicePlan:
-    """A new plan from a stored one and a remark. The stored one stays as it was."""
+    """A new plan from a stored one and a remark. The stored one stays as it was, and a
+    template it creates is the new one's, unchanged."""
     plan = await _own_plan(db, plan_id, person)
     if plan.source_table is not None:
         raise PlanRefused(
@@ -154,15 +227,21 @@ async def refine(
             "This plan was made from a table. Change the mapping or the table and draft it again.",
         )
     if plan.new_template is not None:
-        raise PlanRefused(
-            409,
-            "plan_has_no_devices",
-            "This plan creates a template and holds no devices, so there is nothing to refine. "
-            "To change the template, plan it again.",
-        )
+        if not plan.rows:
+            raise PlanRefused(
+                409,
+                "plan_has_no_devices",
+                "This plan creates a template and holds no devices, so there is nothing to "
+                "refine. To change the template, plan it again.",
+            )
+        _refuse_unless_open(plan)
     await usage_repo.enforce_quota(db, person.id)
     await end_read_transaction(db)
-    basis, earlier = await _basis_of(person, plan), plan.rows
+    earlier = plan.rows
+    if plan.new_template is None:
+        basis = await _basis_of(person, plan, plan.template_id)
+    else:
+        basis = _on_its_own_template(plan, plan.topology_type)
     shown, cut = masked_text(remark)
     message = user_message(basis.template["name"], basis.fields, shown, current_rows=earlier)
     devices, explanation = await _ask_for_rows(db, ai, person, basis.fields, message)
@@ -183,7 +262,7 @@ async def again(db: AsyncSession, person: Person, plan_id: uuid.UUID) -> DeviceP
             if plan.new_template is None
             else "This plan is not confirmed, or it is still being written.",
         )
-    if plan.new_template is not None:
+    if plan.new_template is not None and not plan.rows:
         raise PlanRefused(
             409,
             "nothing_left",
@@ -207,7 +286,7 @@ async def again(db: AsyncSession, person: Person, plan_id: uuid.UUID) -> DeviceP
             "columns. Correct them and draft the table again.",
         )
     await end_read_transaction(db)
-    basis = await _basis_of(person, plan)
+    basis = await _basis_to_plan_again(person, plan)
     known = {field.key for field in model_fields(basis.fields)}
     if not all(set(row["values"]) <= known for row in left):
         raise _template_changed(plan)
@@ -219,16 +298,54 @@ async def again(db: AsyncSession, person: Person, plan_id: uuid.UUID) -> DeviceP
     return await rehearse_and_store(db, person, basis, rows, "", [])
 
 
-async def _basis_of(person: Person, plan: DevicePlan) -> Basis:
-    template = await _template_of(person, plan)
+async def _basis_of(person: Person, plan: DevicePlan, template_id: uuid.UUID) -> Basis:
+    """The stored template as it is now, and the rest as the plan has it."""
+    template = await _template_of(person, plan, template_id)
     return Basis(
-        plan.template_id,
+        template_id,
         template,
         usable_template_fields(template),
         plan.topology_type,
         plan.id,
         plan.source_table,
     )
+
+
+async def _basis_to_plan_again(person: Person, plan: DevicePlan) -> Basis:
+    """What the rest of a confirmed plan stands on. A template the plan created is a stored one
+    by now and is read by its id. One that HERD has no id of is looked for by its name, and is
+    planned again only where inventory has none of the name and never said that it created it."""
+    template_id = stored_template_id(plan)
+    if template_id is not None:
+        return await _basis_of(person, plan, template_id)
+    planned = PlannedTemplate.read(plan.new_template)
+    found = await _template_named(person, planned.name)
+    if found is not None:
+        basis = await _basis_of(person, plan, found.id)
+        if is_as_planned(planned, basis.template):
+            return basis
+        raise PlanRefused(
+            409,
+            "template_name_taken",
+            f"The inventory has another template named '{planned.name}' now than the one this "
+            "plan creates. Plan the template again under another name.",
+        )
+    if template_now(plan).outcome is RowOutcome.CREATED:
+        raise PlanRefused(
+            409,
+            "template_gone",
+            f"{TEMPLATE_GONE_TEXT} If it was renamed, draft the devices on it. Nothing was "
+            "created now.",
+        )
+    return replace(_on_its_own_template(plan, plan.topology_type), source_table=plan.source_table)
+
+
+async def _template_named(person: Person, name: str) -> FoundTemplate | None:
+    """The stored template of exactly this name, or None. PlanRefused when it cannot be read."""
+    try:
+        return await _find_template(person, name)
+    except (httpx.HTTPError, UpstreamBodyUnusable, TimeoutError) as exc:
+        raise inventory.not_read("template", exc) from exc
 
 
 async def _ask_for_rows(
@@ -301,9 +418,14 @@ async def rehearse_and_store(
     masked_lines: list[int],
 ) -> DevicePlan:
     await end_read_transaction(db)
-    reasons = await rehearse_devices(
-        person.token, accepted_rows(rows), basis.template["name"], basis.topology_type
-    )
+    sent, topology_type, new_template = accepted_rows(rows), basis.topology_type, None
+    if basis.template_id is None:
+        new_template = basis.template
+        planned = PlannedTemplate.read(new_template)
+        reasons = await rehearse_template(person.token, planned, sent, topology_type)
+    else:
+        name = basis.template["name"]
+        reasons = await rehearse_devices(person.token, sent, name, topology_type)
     rows = with_refusals(rows, reasons)
     plan = DevicePlan(
         person_id=person.id,
@@ -311,8 +433,9 @@ async def rehearse_and_store(
         from_plan_id=basis.from_plan_id,
         template_id=basis.template_id,
         template_name=basis.template["name"],
-        template_updated_at=basis.template["updated_at"],
-        topology_type=basis.topology_type,
+        template_updated_at=basis.template["updated_at"] if new_template is None else None,
+        new_template=new_template,
+        topology_type=topology_type,
         fields=[asdict(field) for field in basis.fields],
         rows=rows,
         explanation=explanation,
@@ -388,8 +511,9 @@ async def confirm(
 
     In order: the fingerprint, the counts, the stored template or the new one's driver again,
     the passwords, the mark of the first step (a compare-and-swap, committed), its import, the
-    results. A confirm of a plan that is confirmed already sends nothing and answers what
-    became of it.
+    results. A plan that creates its template has two steps: the devices' is marked and sent
+    only after the template was read back as it was reviewed. A confirm of a plan that is
+    confirmed already sends nothing and answers what became of it.
     """
     plan = await _own_plan(db, plan_id, person)
     if shown_fingerprint != fingerprint(content_of(plan)):
@@ -422,8 +546,9 @@ async def confirm(
         plan = await _own_plan(db, plan_id, person)
         return plan, await settle(db, plan, person)
     if creates_template:
-        plan = await _write_template(db, person, plan, deadline)
-        return plan, store.results_now(plan)
+        plan, deadline = await _write_template(db, person, plan, deadline, has_devices=bool(items))
+        if deadline is None:
+            return plan, store.results_now(plan)
     plan = await _write_devices(db, person, plan, items, deadline)
     return plan, await settle(db, plan, person)
 
@@ -432,7 +557,7 @@ async def _refuse_if_changed(person: Person, plan: DevicePlan) -> None:
     """What the plan stands on, read again: the stored template, or the driver of a new one,
     which the import finds by its name."""
     if plan.new_template is None:
-        template = await _template_of(person, plan)
+        template = await _template_of(person, plan, plan.template_id)
         shown = (plan.template_name, plan.template_updated_at)
         if (template["name"], template["updated_at"]) != shown:
             raise _template_changed(plan)
@@ -446,13 +571,22 @@ async def _refuse_if_changed(person: Person, plan: DevicePlan) -> None:
             f"The driver '{planned.driver_name}' was renamed or deleted since this plan was "
             "made. Nothing was created. Pick a driver and plan the template again.",
         )
+    if driver.connection_type == HYPERVISOR_DRIVER:
+        raise PlanRefused(
+            409,
+            "driver_changed",
+            f"The driver '{planned.driver_name}' runs a hypervisor and no device since it was "
+            "changed. Nothing was created. Pick a driver and plan the template again.",
+        )
 
 
 async def _write_template(
-    db: AsyncSession, person: Person, plan: DevicePlan, deadline: float
-) -> DevicePlan:
+    db: AsyncSession, person: Person, plan: DevicePlan, deadline: float, *, has_devices: bool
+) -> tuple[DevicePlan, float | None]:
     """The template's step, which is marked as sent: its import, its end stored, and the
-    template read back, which alone says whether anything may be made on it."""
+    template read back, which alone says whether anything may be made on it. Then the mark of
+    the devices' step, whose deadline it returns, or None when no step follows: the plan is
+    done then, and every row has its result."""
     await end_read_transaction(db)
     row, rows = import_row(PlannedTemplate.read(plan.new_template)), plan.rows
     end = await inventory.send_template_import(person.token, row, deadline=deadline)
@@ -467,9 +601,18 @@ async def _write_template(
     plan = await store.store_results(db, plan.id, {}, problem, ends=ends, steps_follow=True)
     await end_read_transaction(db)
     step_end = await _look_for_template(plan, person)
-    # No step follows, so every row gets its result here.
-    results = results_of_stopped(rows, devices_sent=False, because=why_no_device(step_end))
-    return await store.store_results(db, plan.id, results, ends={TEMPLATE: step_end})
+    because, ends = why_no_device(step_end), {TEMPLATE: step_end}
+    if because is not None or not has_devices:
+        results = results_of_stopped(rows, devices_sent=False, because=because)
+        return await store.store_results(db, plan.id, results, ends=ends), None
+    # The template's id is stored before the devices are sent: whoever settles them needs it.
+    await store.store_results(db, plan.id, {}, ends=ends, steps_follow=True)
+    follows = await store.mark_step(db, plan.id, DEVICES, seconds=inventory.IMPORT_TIMEOUT_SECONDS)
+    if follows is None:
+        # The template took all of its time, and a reader closed the plan.
+        plan = await _own_plan(db, plan.id, person)
+        await settle(db, plan, person)
+    return plan, follows
 
 
 async def _write_devices(
@@ -513,8 +656,8 @@ def _found(plan: DevicePlan | None) -> DevicePlan:
     return plan
 
 
-async def _template_of(person: Person, plan: DevicePlan) -> dict[str, Any]:
-    template = await inventory.read_template(person.token, plan.template_id)
+async def _template_of(person: Person, plan: DevicePlan, template_id: uuid.UUID) -> dict[str, Any]:
+    template = await inventory.read_template(person.token, template_id)
     if template is None:
         raise PlanRefused(
             409,
@@ -526,11 +669,12 @@ async def _template_of(person: Person, plan: DevicePlan) -> dict[str, Any]:
 
 
 def _template_changed(plan: DevicePlan) -> PlanRefused:
+    can_be_refined = plan.source_table is None and plan.new_template is None
     return PlanRefused(
         409,
         "template_changed",
         f"The template '{plan.template_name}' was changed since this plan was made. Nothing "
-        f"was created. {'Draft' if plan.source_table else 'Refine the plan or draft'} it again.",
+        f"was created. {'Refine the plan or draft' if can_be_refined else 'Draft'} it again.",
     )
 
 
@@ -581,28 +725,35 @@ async def _look_for_template(plan: DevicePlan, person: Person) -> StepEnd:
         return step.end
     planned = PlannedTemplate.read(plan.new_template)
     try:
-        async with (
-            asyncio.timeout(SETTLE_DEADLINE_SECONDS),
-            httpx.AsyncClient(timeout=inventory.READ_TIMEOUT_SECONDS) as client,
-        ):
-            found = await inventory.find_template(client, person.token, planned.name)
+        found = await _find_template(person, planned.name)
     except (httpx.HTTPError, UpstreamBodyUnusable, TimeoutError) as exc:
         logger.warning("device_plan_template_not_read", extra={"error_class": type(exc).__name__})
         return step.end
     return settled_template(planned, step.end, found, plan.confirmed_by, step.sent_at)
 
 
+async def _find_template(person: Person, name: str) -> FoundTemplate | None:
+    """`inventory.find_template` within one opening's time."""
+    async with (
+        asyncio.timeout(SETTLE_DEADLINE_SECONDS),
+        httpx.AsyncClient(timeout=inventory.READ_TIMEOUT_SECONDS) as client,
+    ):
+        return await inventory.find_template(client, person.token, name)
+
+
 async def _look_up(plan: DevicePlan, results: Results, person: Person) -> tuple[Results, int]:
     """The results with the rows that are not known read again, and the number of the last row
     whose name was asked for.
 
-    First the template's devices created since the confirm, which finds all the plan made in
+    First the template's devices created since they were sent, which finds all the plan made in
     a request or two; then one name after the other, from the row after the one the last
     opening stopped at, so every row is reached in the end. The first name that cannot be
     read ends it: the rows after it stay as they are.
     """
     learned = dict(results)
-    confirmed_at = in_utc(plan.confirmed_at)
+    step = read_steps(plan.steps).get(DEVICES)
+    # Confirmed before steps were recorded: the devices were sent at once.
+    sent_at = step.sent_at if step else in_utc(plan.confirmed_at)
     unknown = [r for r in plan.rows if results[r["number"]].outcome is RowOutcome.NOT_KNOWN]
     begin = asked_to = plan.looked_up_to
     in_turn = [r for r in unknown if r["number"] > begin]
@@ -610,16 +761,14 @@ async def _look_up(plan: DevicePlan, results: Results, person: Person) -> tuple[
 
     def learn(row: dict[str, Any], found: FoundDevice | None) -> None:
         number = row["number"]
-        learned[number] = settled(
-            row["name"], results[number], found, plan.confirmed_by, confirmed_at
-        )
+        learned[number] = settled(row["name"], results[number], found, plan.confirmed_by, sent_at)
 
     try:
         async with (
             asyncio.timeout(SETTLE_DEADLINE_SECONDS),
             httpx.AsyncClient(timeout=inventory.READ_TIMEOUT_SECONDS) as client,
         ):
-            listed = await _created_since(client, plan, person, confirmed_at)
+            listed = await _created_since(client, plan, person, sent_at)
             for row in unknown:
                 if row["name"] in listed:
                     learn(row, listed[row["name"]])
@@ -634,12 +783,12 @@ async def _look_up(plan: DevicePlan, results: Results, person: Person) -> tuple[
 
 
 async def _created_since(
-    client: httpx.AsyncClient, plan: DevicePlan, person: Person, confirmed_at: datetime
+    client: httpx.AsyncClient, plan: DevicePlan, person: Person, since: datetime
 ) -> dict[str, FoundDevice]:
-    """The template's devices since the confirm, or none when they cannot be listed: each
-    name is then read by itself."""
+    """The template's devices `since` then, or none when they cannot be listed: each name is
+    then read by itself."""
     try:
-        return await inventory.devices_since(client, person.token, plan.template_id, confirmed_at)
+        return await inventory.devices_since(client, person.token, stored_template_id(plan), since)
     except (httpx.HTTPError, UpstreamBodyUnusable) as exc:
         logger.warning("device_plan_devices_not_listed", extra={"error_class": type(exc).__name__})
         return {}
