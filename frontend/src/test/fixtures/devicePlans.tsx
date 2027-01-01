@@ -71,12 +71,35 @@ export function plan(over: Partial<DevicePlan> = {}): DevicePlan {
   };
 }
 
+/** A plan that creates a template, as the service answers it: no page shows one yet. */
+export const templatePlan = (over: Partial<DevicePlan> = {}) => ({
+  ...plan({ rows: [], fields: [FIELDS[0]] }),
+  template_name: "Arista 7280",
+  creates_template: true as const,
+  topology_type: null,
+  new_template: {
+    name: "Arista 7280",
+    driver_id: "dddddddd-4444-4444-8444-444444444444",
+    driver_name: "eos-ssh",
+    exclusive: true,
+    description: null,
+    vendor: "Arista",
+    model: "7280SR3",
+    part_number: null,
+    sections: [{ name: "Login", fields: [{ key: "ip", label: "IP address", type: "string" as const, required: true, default: null, options: null, warning: null }] }],
+    result: null,
+    reason: null,
+    template_id: null,
+  },
+  ...over,
+});
+
 export const done = (over: Partial<DevicePlan> = {}) =>
   plan({ rows: [row(1, { result: "created" }), row(2, { result: "created" })], ...over });
 
 const summaryOf = (whole: DevicePlan): DevicePlanSummary => {
-  const { fingerprint, fields, rows, explanation, masked_lines, problem, ...summary } = whole;
-  void [fingerprint, fields, rows, explanation, masked_lines, problem];
+  const { fingerprint, fields, rows, explanation, masked_lines, problem, new_template, ...summary } = whole;
+  void [fingerprint, fields, rows, explanation, masked_lines, problem, new_template];
   return summary;
 };
 

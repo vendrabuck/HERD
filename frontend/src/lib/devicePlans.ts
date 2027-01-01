@@ -138,7 +138,8 @@ const SUMMARY_FIELDS: Record<string, FieldCheck> = {
   mine: isBoolean,
   person: isString,
   template_name: isString,
-  topology_type: isString,
+  // Null in a plan that creates a template and holds no devices.
+  topology_type: isStringOrNull,
   from_plan_id: isStringOrNull,
   devices: isNumber,
   refused: isNumber,
@@ -149,11 +150,13 @@ const SUMMARY_FIELDS: Record<string, FieldCheck> = {
 };
 
 /**
- * Whether the page can show all of a plan: as many rows as it counts, no value under a
- * password field, whose column the page leaves out, and for a plan from a table, and no other,
- * where each row stood in it.
+ * Whether the page can show all of a plan: devices and nothing else, since it cannot show a
+ * template the plan creates and so must not confirm one; as many rows as it counts, no value
+ * under a password field, whose column the page leaves out, and for a plan from a table, and no
+ * other, where each row stood in it.
  */
-function isWhole({ devices, rows, fields, source_table }: DevicePlan): boolean {
+function isWhole({ devices, rows, fields, source_table, topology_type, creates_template, new_template }: DevicePlan): boolean {
+  if (topology_type === null || creates_template !== undefined || new_template !== undefined) return false;
   const isFromTable = source_table !== undefined;
   if ((isFromTable && !isSourceTable(source_table)) || !rows.every(({ source }) => (isFromTable ? isSource(source) : source === undefined))) return false;
   const passwords = fields.filter(isPasswordField).map((field) => field.key);
