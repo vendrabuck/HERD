@@ -203,7 +203,12 @@ Adding or converting a figure, end to end:
    future bookings, user5's booking, three Purpose Review rows, the `newcomer` account,
    and saved list settings for user2 and admin2 to admin4 (DEVELOPMENT.md, "Seeding"),
    and the `held-port` piece's transit switches, six hosts, three topologies, and
-   three week-long bookings of user8 and user5, one of them refused its wiring.
+   three week-long bookings of user8 and user5, one of them refused its wiring. The tenth
+   piece, `device-plans`, adds a template, three devices in `No Pool`, and admin1's two
+   plans on the Create with AI page. It needs a stack that answers AI requests from the
+   scripted mock, as `make stack-up` starts one, and runs last, so on any other stack the
+   target stops there with every other piece in place. Its open plan lives 24 hours: run
+   `make seed-manual` again before a capture on a later day.
 2. The data. If the standard seed lacks the figure's state, add a `Piece` to `STORY` in
    `seedtools/manual.py`, with its own marker, its idempotency, and its tests
    (`tests/unit/seed_fake_stack.py`, `Audited` in `tests/unit/test_seed_failures.py`, and
@@ -238,7 +243,8 @@ Adding or converting a figure, end to end:
    refusal certain. A request that writes on the path a figure takes never joins it:
    `POST /api/ai/generate` records AI usage and the assistant stores its conversation,
    so the AI proposal, the Commit AI proposal dialog, and the assistant figures stay
-   drawn. Tests in `tests/unit/test_manual_shots.py` pin both directions: the save is
+   drawn. (A Create with AI plan is stored by the service, so its figures are real: the
+   seed drafts the plan and the capture only opens it.) Tests in `tests/unit/test_manual_shots.py` pin both directions: the save is
    blocked for every other spec, every near miss of its path, and before the proving
    read, and the expected refusal reaches the page.
 3. The spec. Write `scripts/manual_shot_specs/<page>/<figure>.toml`, modeled on
