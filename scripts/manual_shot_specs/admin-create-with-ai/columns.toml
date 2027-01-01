@@ -1,0 +1,83 @@
+# The columns of a table, before a draft (admin-create-with-ai.html, "Give a table"): what
+# HERD read, which line holds the headers, and what the AI model would get of each column.
+#
+# Needs `make seed`, then `make seed-manual` (seedtools/manual.py, piece device-plans) for the
+# template alone: the table is rack13.csv beside this spec, the same text that piece drafts
+# its plan from (a test holds the two equal). HERD stores no table, so the figure gives it to
+# the page itself; the read of its columns is a POST that only reads (READ_ONLY_POSTS of
+# scripts/manual_shots.py). The separator is named, since the lines of the file differ in
+# their number of commas and HERD then asks for it. Nothing is drafted.
+alt = "The step Columns HERD read for a table of six devices: the separator and the counts, a warning that line 5 has more cells than the header and line 4 fewer, the question which line of the table holds the headers with Line 1 as shown below chosen, and the five columns Name, IP Address, SSH Port, Note, and Password. Note is ticked as held back by the person; Password says By HERD, and that the AI model gets nothing of it because its header is a password field of the template. Of the other three it gets the header and the kinds of text in the first cells."
+user = "admin1"
+route = "/admin/create-with-ai"
+clip = 'section[aria-labelledby="plan-columns"]'
+viewport = [1280, 1800]
+margin = [0, 48, 12, 48]
+css = "header { visibility: hidden; }"
+
+[[steps]]
+action = "click"
+selector = 'role=radio[name="As a table or a CSV file" s]'
+
+[[steps]]
+action = "select"
+selector = '#plan-template'
+# The page sets a template's name apart with two characters that do not show.
+option = "\u2068Manual sample leaf switch\u2069"
+
+[[steps]]
+action = "upload"
+selector = 'css=input[type="file"]'
+file = "rack13.csv"
+
+[[steps]]
+action = "expect"
+selector = 'text="Remove the file"'
+
+[[steps]]
+action = "select"
+selector = '#plan-separator'
+option = "comma"
+
+[[steps]]
+action = "click"
+selector = 'role=button[name="Read the columns" s]'
+
+[[steps]]
+action = "click"
+selector = 'role=radio[name="Line 1, as shown below" s]'
+
+[[steps]]
+action = "click"
+selector = 'role=checkbox[name="Hold back column 4" s]'
+
+[[steps]]
+action = "expect"
+selector = 'text="Nothing: you hold it back."'
+
+[[pins]]
+n = 1
+selector = 'role=list'
+mark = "pin"
+side = "l"
+
+[[pins]]
+n = 2
+selector = 'text="Which line of the table holds the headers?"'
+side = "r"
+
+[[pins]]
+n = 3
+selector = 'role=columnheader[name="What the assistant gets" s]'
+mark = "pin"
+side = "r"
+
+[[pins]]
+n = 4
+selector = 'role=checkbox[name="Hold back column 4" s]'
+side = "l"
+
+[[pins]]
+n = 5
+selector = 'text="By HERD"'
+side = "l"

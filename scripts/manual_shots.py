@@ -125,10 +125,11 @@ the stack's own origin (its scheme, host, and port) do:
 
 - the sign-in (`/api/auth/login`) and the token refresh (`/api/auth/refresh`), at
   exactly that path and with no query string, as the frontend sends them;
-- three POSTs that only read, at exactly their path and with no query string
+- four POSTs that only read, at exactly their path and with no query string
   (`READ_ONLY_POSTS`): `/api/inventory/devices/batch` (the topology editor loads its
   devices), `/api/cabling/pathfind/batch` (the editor's and the Routes tab's paths),
-  and `/api/reservations/availability` (the reservation forms' availability check);
+  `/api/reservations/availability` (the reservation forms' availability check), and
+  `/api/ai/admin/plans/table/columns` (Create with AI shows the columns of a table);
   each route's service code was read and writes nothing;
 - the device import `/api/inventory/devices/import` only as a dry run
   (`DRY_RUN_POSTS`): its query string must be exactly `format=csv&dry_run=true` or
@@ -307,11 +308,15 @@ ALLOWED_WRITES = ("/api/auth/login", "/api/auth/refresh")
 # - inventory `POST /devices/batch` (get_devices_batch): the editor hydrates its canvas;
 # - cabling `POST /pathfind/batch` (pathfind_batch_endpoint): the editor's and the
 #   Routes tab's edge paths;
-# - reservations `POST /availability` (get_availability): the new-reservation form.
+# - reservations `POST /availability` (get_availability): the new-reservation form;
+# - ai-orchestrator `POST /admin/plans/table/columns` (read_table_columns): the columns of a
+#   table on Create with AI. It reads the template and the table, asks no model, and books
+#   no tokens (AI-TABLE-1); `POST /admin/plans/table`, which stores a plan, stays blocked.
 READ_ONLY_POSTS = (
     "/api/inventory/devices/batch",
     "/api/cabling/pathfind/batch",
     "/api/reservations/availability",
+    "/api/ai/admin/plans/table/columns",
 )
 # The device import, allowed only as a dry run (inventory `import_devices_endpoint`,
 # which reads `dry_run` from the query string alone and, when it is true, runs the

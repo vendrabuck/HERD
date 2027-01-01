@@ -2,12 +2,12 @@
 # form, and under it the list of plans.
 #
 # Needs `make seed`, then `make seed-manual` (seedtools/manual.py, piece device-plans) on a
-# stack with the assistant for administrators on and the scripted AI mock: admin1's two
-# plans, one confirmed and one open. A used stack lists the confirmed plans of its other
+# stack with the assistant for administrators on and the scripted AI mock: admin1's three
+# plans, one confirmed and two open. A used stack lists the confirmed plans of its other
 # admins too, and an older plan of the sample, so each pin takes the first match, the newest,
 # and the viewport is tall enough for a full page of the list, 20 plans; the image is the
 # clip's size, not the viewport's.
-alt = "The Create with AI page with nothing typed yet: the Describe the devices card with the Template and Topology type selects, the Devices box with its hint, its warning about secrets, and its character count, and the Draft plan button; below it the Plans list with one plan not confirmed and one done, each with its topology, state, result, maker, and time."
+alt = "The Create with AI page with nothing typed yet: the Describe the devices card with the choice between In your own words and As a table or a CSV file, the Template and Topology type selects, the Devices box with its hint, its warning about secrets, and its character count, and the Draft plan button; below it the Plans list with two plans not confirmed and one done, each with its topology, state, result, maker, and time."
 user = "admin1"
 route = "/admin/create-with-ai"
 clip = 'div.px-6:has(> h2:text-is("Create with AI"))'
@@ -20,27 +20,32 @@ selector = 'role=link[name="5 devices from Manual sample leaf switch" s] >> nth=
 
 [[pins]]
 n = 1
+selector = 'label:has-text("As a table or a CSV file")'
+side = "r"
+
+[[pins]]
+n = 2
 selector = '#plan-template'
 mark = "pin"
 side = "l"
 
 [[pins]]
-n = 2
+n = 3
 selector = '#plan-topology-type'
 mark = "pin"
 side = "r"
 
 [[pins]]
-n = 3
+n = 4
 selector = '#plan-text'
 side = "l"
 
 [[pins]]
-n = 4
+n = 5
 selector = 'role=button[name="Draft plan" s]'
 side = "l"
 
 [[pins]]
-n = 5
+n = 6
 selector = 'tr:has(a:has-text("5 devices from Manual sample leaf switch")) >> nth=0'
 side = "l"

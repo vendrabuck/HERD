@@ -204,18 +204,19 @@ Adding or converting a figure, end to end:
    and saved list settings for user2 and admin2 to admin4 (DEVELOPMENT.md, "Seeding"),
    and the `held-port` piece's transit switches, six hosts, three topologies, and
    three week-long bookings of user8 and user5, one of them refused its wiring. The tenth
-   piece, `device-plans`, adds a template, three devices in `No Pool`, and admin1's two
+   piece, `device-plans`, adds a template, three devices in `No Pool`, and admin1's three
    plans on the Create with AI page. It needs a stack that answers AI requests from the
    scripted mock, as `make stack-up` starts one, and runs last, so on any other stack the
-   target stops there with every other piece in place. Its open plan lives 24 hours: run
+   target stops there with every other piece in place. Its two open plans live 24 hours: run
    `make seed-manual` again before a capture on a later day.
 2. The data. If the standard seed lacks the figure's state, add a `Piece` to `STORY` in
    `seedtools/manual.py`, with its own marker, its idempotency, and its tests
    (`tests/unit/seed_fake_stack.py`, `Audited` in `tests/unit/test_seed_failures.py`, and
    tests beside `tests/unit/test_seed_manual.py`). A figure's state is never made by a
    write from the capture: the tool blocks every request that is not GET, HEAD, or
-   OPTIONS, save the sign-in, the token refresh, three POSTs that only read (the
-   topology editor's device and path loads, the new-reservation form's availability),
+   OPTIONS, save the sign-in, the token refresh, four POSTs that only read (the
+   topology editor's device and path loads, the new-reservation form's availability,
+   the columns of a table on Create with AI),
    and the device import as a dry run (DEVELOPMENT.md, "Real screenshots", lists them
    exactly). A step that types into a list's search box fails the figure, since the box
    saves the search as a preference; a filtered list comes from the seed.

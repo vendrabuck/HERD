@@ -1210,6 +1210,7 @@ def test_the_allowlists_are_exactly_these():
         "/api/inventory/devices/batch",
         "/api/cabling/pathfind/batch",
         "/api/reservations/availability",
+        "/api/ai/admin/plans/table/columns",
     )
     assert ms.DRY_RUN_POSTS == {
         "/api/inventory/devices/import": ("format=csv&dry_run=true", "format=json&dry_run=true"),
@@ -1268,6 +1269,11 @@ def test_each_read_only_post_is_allowed_at_its_exact_path(url):
         ("POST", "https://h/api/ai/classify-purpose/preview"),
         ("POST", "https://h/api/cabling/topologies/1/validate"),
         ("POST", "https://h/api/reservations/"),
+        # The routes beside the one that reads a table's columns: each stores or writes a plan.
+        ("POST", "https://h/api/ai/admin/plans/table"),
+        ("POST", "https://h/api/ai/admin/plans/table/columns/"),
+        ("POST", "https://h/api/ai/admin/plans"),
+        ("POST", "https://h/api/ai/admin/plans/1/confirm"),
     ],
 )
 def test_a_near_miss_of_a_read_only_post_is_refused(method, url):

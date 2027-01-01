@@ -1,21 +1,24 @@
-"""`make seed-manual`'s `device-plans` piece (seedtools/manual.py): the two plans of the
-manual's Create with AI page, one confirmed and one under review.
+"""`make seed-manual`'s `device-plans` piece (seedtools/manual.py): the three plans of the
+manual's Create with AI page, one confirmed, and two under review, of a text and of a table.
 
-No stack, no network. The marker is tested on hand-made rows, and the two texts against the
-scripted AI mock itself (`infra/ai-mock/ai_mock.py`): its rows are the figures'. The piece
+No stack, no network. The marker is tested on hand-made rows, the two texts and the table's
+headers against the scripted AI mock itself (`infra/ai-mock/ai_mock.py`): its rows are the
+figures', and the table is the file the columns figure uploads. The piece
 runs through `seedtools.cli.main` against `seed_fake_stack.FakeStack`, which answers a draft
-as the mock and inventory's rehearsal do together, and keeps an open plan for 24 hours:
+as the mock, the service's reader, and inventory's rehearsal do together, and keeps an open
+plan for 24 hours:
 
 - a fresh run leaves the written plan with two devices created, one refused, and one not
-  tried, and the plan under review with three devices to create and two left out;
-- a second run sends no write; one past REVIEW_MAX_AGE drafts only the plan under review;
+  tried, the plan under review with three devices to create and two left out, and the one
+  from a table with four to create and two left out;
+- a second run sends no write; one past REVIEW_MAX_AGE drafts only the two under review;
 - a run stopped before any one of its requests is finished by the next run, and the run
   after that sends no write;
 - a plan another admin made, one on another template, and one of other names are never
   taken for the story's;
 - each refusal is pinned word for word, and drafts and creates nothing.
 
-What it cannot see: the real services' own judgment of the two texts, which the piece
+What it cannot see: the real services' own judgment of the texts and the table, which the piece
 checks on the stack it runs on (`is_plan_of`, WRITTEN_OUTCOMES).
 """
 
@@ -32,14 +35,23 @@ import httpx
 import pytest
 
 from seedtools import manual
-from seedtools.manual import REVIEW_PLAN, WRITTEN_PLAN
+from seedtools.manual import REVIEW_PLAN, TABLE_PLAN, WRITTEN_PLAN
 
 from .seed_fake_stack import FakeStack
 from .test_seed_failures import _main, no_waits, small_catalog  # noqa: F401 (fixtures)
 
 T0 = datetime(2026, 12, 14, 9, 0, tzinfo=timezone.utc)
 PIECE = ("device-plans",)
-MOCK = Path(__file__).resolve().parents[2] / "infra" / "ai-mock" / "ai_mock.py"
+REPO = Path(__file__).resolve().parents[2]
+MOCK = REPO / "infra" / "ai-mock" / "ai_mock.py"
+# What ai-orchestrator asks the mock for a table (`mapping_message`), as far as the mock reads it.
+MAPPING_QUESTION = """\
+=== TEMPLATE FIELDS ===
+{fields}
+
+=== COLUMNS OF THE TABLE (data) ===
+One line for each column, with the shapes of its first cells.
+{columns}"""
 
 
 def _run(stack: FakeStack, monkeypatch, at: datetime = T0) -> tuple[int, str, str]:
@@ -82,10 +94,19 @@ def _assert_whole(stack: FakeStack) -> None:
         "Required field missing: ip",
         "Device with name 'rack11-leaf-01' already exists",
     ]
+    (table,) = (p for p in _plans(stack, TABLE_PLAN) if p["state"] == "open")
+    assert [(r["values"], r["refused"]) for r in table["rows"]] == [
+        ({"ip": "192.0.2.131", "port": "0022", "rack": "13"}, None),
+        ({"ip": "192.0.2.132", "rack": "13"}, None),
+        ({"ip": "192.0.2.133", "rack": "13"}, None),
+        ({}, "Line 5 of the table has too many cells"),
+        ({"rack": "13"}, "Required field missing: ip"),
+        ({"ip": "192.0.2.136", "port": "2222", "rack": "13"}, None),
+    ]
     made = {n: stack.device_creators[_device(stack, n)["id"]] for n in WRITTEN_PLAN.names[:3]}
     assert made == dict(zip(WRITTEN_PLAN.names, ("admin1", "admin1", "admin2")))
     assert _device(stack, "rack11-leaf-04") is None
-    assert not any(_device(stack, n) for n in REVIEW_PLAN.to_create)
+    assert not any(_device(stack, n) for n in REVIEW_PLAN.to_create + TABLE_PLAN.to_create)
 
 
 @pytest.fixture(scope="module")
@@ -137,13 +158,63 @@ def test_the_marker_is_the_rows_in_order_with_exactly_the_left_out_ones(plan, ma
     assert manual.is_plan_of(plan, REVIEW_PLAN) is marked
 
 
-def test_the_mock_answers_each_text_with_the_rows_of_its_figure():
-    """The real mock, asked as ai-orchestrator asks it: each row's values, the invented
-    address among them, and no address where the figure shows one missing."""
+@pytest.mark.parametrize(
+    ("source", "marked"),
+    [
+        ({"filled": {"rack": "13"}}, True),
+        ({"filled": {}}, False),
+        ({"filled": {"rack": "14"}}, False),
+        (None, False),
+    ],
+    ids=["the sample's", "nothing typed", "another rack", "from a text"],
+)
+def test_a_plan_from_a_table_is_marked_by_the_value_typed_for_every_device(source, marked):
+    plan = _rows(TABLE_PLAN.names, TABLE_PLAN.left_out) | {"source_table": source}
+    assert manual.is_plan_of(plan, TABLE_PLAN) is marked
+    text = _rows(REVIEW_PLAN.names, REVIEW_PLAN.left_out) | {"source_table": source}
+    assert manual.is_plan_of(text, REVIEW_PLAN) is (source is None)
+
+
+def test_the_columns_figure_uploads_the_table_the_plan_is_made_from():
+    uploaded = REPO / "scripts" / "manual_shot_specs" / manual.TABLE_FILE
+    assert uploaded.read_bytes() == TABLE_PLAN.text.encode()
+
+
+def _mock():
     spec = importlib.util.spec_from_file_location("ai_mock_of_the_plans_piece", MOCK)
     mock = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mock
     spec.loader.exec_module(mock)
+    return mock
+
+
+def test_the_mock_maps_the_columns_of_the_table_as_the_figure_shows():
+    """Asked as ai-orchestrator asks it: without the column of passwords, and without the
+    field that has one value for every device."""
+    mock = _mock()
+    fields = [f for s in manual.LEAF_SECTIONS for f in s["fields"]]
+    offered = [f for f in fields if f["type"] != "password" and f["key"] not in TABLE_PLAN.filled]
+    headers = TABLE_PLAN.text.splitlines()[0].split(",")
+    assert headers.pop() == next(f["label"] for f in fields if f["type"] == "password")
+    columns = [{"number": n, "header": h, "shapes": {}} for n, h in enumerate(headers, start=1)]
+
+    class Asked:
+        item = {"properties": {"field": {"enum": [f["key"] for f in offered]}}}
+        tools = {"map_columns": {"properties": {"fields": {"items": item}}}}
+        question = MAPPING_QUESTION.format(
+            fields=json.dumps([{"key": f["key"], "label": f["label"]} for f in offered]),
+            columns="\n".join(json.dumps(c) for c in columns),
+        )
+
+    answer = mock.build_mapping(Asked)
+    assert answer["name_column"] == 1
+    assert answer["fields"] == [{"column": 2, "field": "ip"}, {"column": 3, "field": "port"}]
+
+
+def test_the_mock_answers_each_text_with_the_rows_of_its_figure():
+    """The real mock, asked as ai-orchestrator asks it: each row's values, the invented
+    address among them, and no address where the figure shows one missing."""
+    mock = _mock()
     fields = [f for s in manual.LEAF_SECTIONS for f in s["fields"] if f["type"] != "password"]
     offered = {f["key"]: {"type": f["type"]} for f in fields}
     item = {"properties": {"values": {"properties": offered}}}
@@ -182,24 +253,29 @@ def test_the_template_and_the_plans_hold_what_the_figures_show(populated, monkey
     assert fields["port"]["default"] == 22
     assert fields["ip"]["required"] is True and "default" not in fields["ip"]
     stack = populated.clone()
-    drafted: list[dict] = []
+    drafted: list[str] = []
 
     def keep(request):
-        if (request.method, request.url.path.removeprefix("/api")) == ("POST", "/ai/admin/plans"):
-            drafted.append(json.loads(request.content))
+        sent = (request.method, request.url.path.removeprefix("/api"))
+        if sent == ("POST", "/ai/admin/plans"):
+            drafted.append(json.loads(request.content)["topology_type"])
+        elif sent == ("POST", "/ai/admin/plans/table"):
+            drafted.extend(
+                kind for kind in ("PHYSICAL", "CLOUD") if kind.encode() in request.content
+            )
 
     stack.on_request = keep
     assert _run(stack, monkeypatch)[0] == 0
-    assert [body["topology_type"] for body in drafted] == ["PHYSICAL", "PHYSICAL"]
+    assert drafted == ["PHYSICAL"] * 3
     assert _device(stack, manual.TAKEN_NAME)["topology_type"] == "PHYSICAL"
 
 
 # -- the runs ----------------------------------------------------------------------------
 
 
-def test_a_fresh_run_confirms_one_plan_and_leaves_one_under_review(planned):
+def test_a_fresh_run_confirms_one_plan_and_leaves_two_under_review(planned):
     _assert_whole(planned)
-    assert len(planned.device_plans) == 2
+    assert len(planned.device_plans) == 3
     assert {p["person"] for p in planned.device_plans} == {"admin1"}
     new = [_device(planned, n)["id"] for n in WRITTEN_PLAN.names[:3]]
     assert set(new) <= planned.device_groups["No Pool"]["devices"]
@@ -214,14 +290,14 @@ def test_a_second_run_sends_no_write(planned, monkeypatch):
 
 
 @pytest.mark.parametrize("past", [timedelta(microseconds=1), timedelta(days=3)])
-def test_an_older_plan_under_review_is_drafted_again_and_nothing_else(planned, monkeypatch, past):
+def test_older_plans_under_review_are_drafted_again_and_nothing_else(planned, monkeypatch, past):
     stack = planned.clone()
     at = T0 + manual.REVIEW_MAX_AGE + past
     code, out, err = _run(stack, monkeypatch, at)
     assert (code, err) == (0, ""), out
-    assert _writes(stack) == [("POST", "/ai/admin/plans")]
-    newest = _plans(stack, REVIEW_PLAN)[-1]
-    assert newest["created_at"] == at.isoformat()
+    assert _writes(stack) == [("POST", "/ai/admin/plans"), ("POST", "/ai/admin/plans/table")]
+    for sample in (REVIEW_PLAN, TABLE_PLAN):
+        assert _plans(stack, sample)[-1]["created_at"] == at.isoformat()
     _run(stack, monkeypatch, at)
     assert _writes(stack) == []
 
@@ -364,8 +440,8 @@ def test_a_draft_that_is_not_the_figure_s_is_refused_and_confirmed_by_nobody(
     (plan,) = stack.device_plans
     assert message == (
         f"the drafted plan {plan['id'][:8]} is not the written plan of the Create with AI "
-        "figures (other rows, or other rows left out); see draft_devices in "
-        "infra/ai-mock/ai_mock.py"
+        "figures (other rows, or other rows left out); see draft_devices and "
+        "map_columns in infra/ai-mock/ai_mock.py"
     )
     assert plan["state"] == "open"
     assert _device(stack, "rack11-leaf-01") is None

@@ -1,4 +1,5 @@
 import { useId, useRef, useState } from "react";
+import { NO_PASSWORD_READ_TEXT } from "@/components/admin/device-plans/PlanSource";
 import { PASSWORD_MANAGER_OPT_OUT } from "@/components/admin/secretFieldGuards";
 import { Button } from "@/components/ui/Button";
 import { Card, CardHeader } from "@/components/ui/Card";
@@ -47,6 +48,7 @@ export function PlanPasswords({
         <p className="text-sm text-gray-600">
           The template asks for these. They are stored with the devices the confirm creates, and nowhere else: never
           with the plan, and never sent to the AI model. Type them again if the confirm is refused.
+          {plan.source_table !== undefined && ` ${NO_PASSWORD_READ_TEXT}`}
         </p>
         {others.length > 0 && (
           <div className="grid sm:grid-cols-2 gap-4">

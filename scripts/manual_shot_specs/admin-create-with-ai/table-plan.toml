@@ -1,0 +1,47 @@
+# The devices of a plan made from a table (admin-create-with-ai.html, "A plan from a table"):
+# the counts that filter the list, and what stands on each line of the table.
+#
+# Needs `make seed`, then `make seed-manual` (seedtools/manual.py, piece device-plans):
+# admin1's open plan of six lines of rack13.csv. An open plan is deleted after 24 hours, so
+# run `make seed-manual` again on a stack seeded the day before.
+alt = "The list of a plan made from a table, 6 devices: a row of filter buttons, Every device (6), Left out (2), A name or value is missing (1), Read differently than written (1), Too many cells (1), and Fewer cells than the header or most lines (1); the line The list shows every device of the plan: 6; the rack, typed once for every device; then six rows, each with the line of the table it stood on. Row 1 says that its SSH Port 22 was written as 0022, row 3 that its line has fewer cells, row 4 is left out because its line has six cells and the header five, and row 5 because its IP Address is missing."
+user = "admin1"
+route = "/admin/create-with-ai"
+clip = 'div:has(> table[aria-label="Devices of this plan"])'
+viewport = [1280, 1700]
+margin = [12, 48, 12, 48]
+css = "header { visibility: hidden; }"
+
+[[steps]]
+action = "click"
+selector = 'role=link[name="6 devices from Manual sample leaf switch" s] >> nth=0'
+
+[[steps]]
+action = "expect"
+selector = 'role=button[name="Too many cells (1)" s]'
+
+[[pins]]
+n = 1
+selector = 'role=group[name="Show" s]'
+mark = "pin"
+side = "l"
+
+[[pins]]
+n = 2
+selector = 'text="Line 2 of the table"'
+side = "l"
+
+[[pins]]
+n = 3
+selector = 'li:has-text("written in the table as")'
+side = "l"
+
+[[pins]]
+n = 4
+selector = 'text=/^fewer cells than/'
+side = "l"
+
+[[pins]]
+n = 5
+selector = 'text="too many cells"'
+side = "l"

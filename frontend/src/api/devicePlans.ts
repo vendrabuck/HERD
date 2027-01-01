@@ -1,5 +1,6 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { isDevicePlan, isDevicePlanPage, planInFlightSince, type EarlierPlans } from "@/lib/devicePlans";
+import { isColumnsAnswerTo, type DraftFromTableRequest, type ReadColumnsRequest } from "@/lib/devicePlanTables";
 import { hasFields, responseDetail, responseStatus } from "@/lib/errors";
 import { usableAnswer } from "@/lib/removalOutcome";
 import { pollUntilKnown } from "@/lib/statusPolling";
@@ -7,6 +8,7 @@ import type {
   ConfirmDevicePlanRequest,
   DevicePlan,
   DevicePlanPage,
+  DevicePlanTableColumns,
   DraftDevicePlanRequest,
   RefineDevicePlanRequest,
 } from "@/types/devicePlan.types";
@@ -165,6 +167,52 @@ async function refineDevicePlan({ id, body }: { id: string; body: RefineDevicePl
   return resp.data;
 }
 
+// --- From a table (AI-TABLE-1) --------------------------------------------------------
+
+/** The table and how it is to be read. The file goes under one name: its own is the person's. */
+function tableForm({ template_id, file, separator, header_line }: ReadColumnsRequest): FormData {
+  const form = new FormData();
+  form.append("file", file, "table.csv");
+  form.append("template_id", template_id);
+  if (separator !== null) form.append("separator", separator);
+  if (header_line !== null) form.append("header_line", String(header_line));
+  return form;
+}
+
+const MULTIPART = { "Content-Type": "multipart/form-data" };
+
+/**
+ * What HERD reads in a table. It asks no model and stores nothing, and its answer holds
+ * headers of the person's table, so it is handed to its caller and kept in no cache.
+ */
+export async function readTableColumns(request: ReadColumnsRequest, signal: AbortSignal): Promise<DevicePlanTableColumns> {
+  const resp = await apiClient.post<DevicePlanTableColumns>("/ai/admin/plans/table/columns", tableForm(request), {
+    headers: MULTIPART,
+    signal,
+  });
+  return usableAnswer(resp.data, isColumnsAnswerTo(request));
+}
+
+/** What a draft of a table needs its sender's token for when no model is asked: the template and the rehearsal. */
+const DRAFT_BY_HAND_NEEDS_TOKEN_MS = DRAFT_NEEDS_TOKEN_MS - 600_000;
+
+async function draftDevicePlanFromTable(request: DraftFromTableRequest): Promise<DevicePlan> {
+  const form = tableForm(request);
+  form.append("topology_type", request.topology_type);
+  for (const column of request.held_back) form.append("held_back", String(column));
+  if (Object.keys(request.fill).length > 0) form.append("fill", JSON.stringify(request.fill));
+  if (request.mapping === null) {
+    await keepSignedInFor(DRAFT_NEEDS_TOKEN_MS);
+    return (await apiClient.post<DevicePlan>("/ai/admin/plans/table", form, { headers: MULTIPART, limitMs: MODEL_LIMIT_MS })).data;
+  }
+  form.append("mapping", JSON.stringify(request.mapping));
+  await keepSignedInFor(DRAFT_BY_HAND_NEEDS_TOKEN_MS);
+  return (await apiClient.post<DevicePlan>("/ai/admin/plans/table", form, { headers: MULTIPART, limitMs: LONG_WRITE_LIMIT_MS })).data;
+}
+
+/** A plan from a table says so; an answer without `source_table` is not the one asked for. */
+const isPlanFromTable = (answer: unknown) => isDevicePlan(answer) && (answer as DevicePlan).source_table !== undefined;
+
 // The rehearsal alone may take 120 s, after the template and the names not known (AI-PLAN-8).
 async function planDevicesAgain(id: string): Promise<DevicePlan> {
   const resp = await apiClient.post<DevicePlan>(`${planPath(id)}/again`, undefined, { limitMs: LONG_WRITE_LIMIT_MS });
@@ -178,6 +226,8 @@ async function confirmDevicePlan({ id, body }: { id: string; body: ConfirmDevice
 }
 
 export const useDraftDevicePlan = () => useOneTimeSecretRequest(draftDevicePlan, DEVICE_PLANS_KEY, isDevicePlan);
+export const useDraftDevicePlanFromTable = () =>
+  useOneTimeSecretRequest(draftDevicePlanFromTable, DEVICE_PLANS_KEY, isPlanFromTable);
 export const useRefineDevicePlan = () => useOneTimeSecretRequest(refineDevicePlan, DEVICE_PLANS_KEY, isDevicePlan);
 export const usePlanDevicesAgain = () => useOneTimeSecretRequest(planDevicesAgain, DEVICE_PLANS_KEY, isDevicePlan);
 export const useConfirmDevicePlan = () => useOneTimeSecretRequest(confirmDevicePlan, DEVICE_PLANS_KEY, isDevicePlan);

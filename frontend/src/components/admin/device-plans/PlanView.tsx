@@ -1,7 +1,7 @@
 import { useDevicePlan } from "@/api/devicePlans";
 import { ReadAgainNote } from "@/components/admin/device-plans/LostAnswers";
 import { EndNotice } from "@/components/admin/device-plans/PlanText";
-import { PlanReview, type HeldText } from "@/components/admin/device-plans/PlanReview";
+import { PlanReview, type HeldTable, type HeldText } from "@/components/admin/device-plans/PlanReview";
 import { ReadFailure } from "@/components/ui/ReadFailure";
 import { useHeldFailure } from "@/hooks/useHeldFailure";
 import type { LostAnswers } from "@/hooks/useLostAnswers";
@@ -16,12 +16,14 @@ export function PlanView({
   onNewPlan,
   aiOffReason,
   lost,
+  heldTable,
 }: {
   id: string;
   heldText: HeldText | null;
   onNewPlan: (plan: DevicePlan, text: string | null) => void;
   aiOffReason: string | null;
   lost: LostAnswers;
+  heldTable: HeldTable;
 }) {
   const confirmLostAt = lost.confirms.get(id) ?? null;
   const { query, isGone } = useDevicePlan(id, confirmLostAt);
@@ -40,6 +42,7 @@ export function PlanView({
           onNewPlan={onNewPlan}
           aiOffReason={aiOffReason}
           lost={lost}
+          heldTable={heldTable}
           onLookAgain={() => void query.refetch()}
           isReading={query.isFetching}
         />

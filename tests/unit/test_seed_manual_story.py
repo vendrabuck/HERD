@@ -723,7 +723,8 @@ def test_a_second_run_sends_no_write_and_signs_each_account_in_once(storied, mon
         "accounts-and-prefs: nothing to do",
         "held-port: hold 00000000 kept; save 00000000 kept; refused 00000000 kept",
         "device-plans: admin1's written plan 00000000 kept (2 created, 1 refused, 1 not tried); "
-        "the plan under review 00000000 kept (3 devices to create, 2 left out)",
+        "the plan under review 00000000 kept (3 devices to create, 2 left out); the plan from a "
+        "table 00000000 kept (4 devices to create, 2 left out)",
     ]
 
 

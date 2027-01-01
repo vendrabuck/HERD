@@ -547,12 +547,15 @@ one per area; all ten areas are written.
   Off by default behind `AI_ADMIN_ASSISTANT_ENABLED`. The manual's page is
   [Create with AI](https://vendrabuck.github.io/HERD/manual/admin-create-with-ai.html); the design is
   [docs/design/0020-an-assistant-for-administrators.md](docs/design/0020-an-assistant-for-administrators.md).
-- **Devices from a table, through the API** (Shipped): `POST /api/ai/admin/plans/table`
-  makes the same kind of plan for up to 500 devices of an existing template from a CSV file
-  or a pasted table. The AI, or the request's own `mapping` without any AI, says which column
-  is which field, and HERD copies every value from the table itself. No page takes a table
-  yet (issue #2608). Off by default behind `AI_ADMIN_ASSISTANT_ENABLED`. See section 8.17 of
-  [the AI features specification](docs/specs/ai-features.md).
+- **Devices from a table** (Shipped): on the same page an admin pastes a table or chooses a
+  CSV file of up to 500 devices of an existing template. HERD shows the columns it read and
+  what the AI would be told of each, which is never a cell; the admin says which line holds the
+  headers and can hold columns back. The AI, or the admin without any AI, says which column is
+  which field, and HERD copies the values of the columns from the table itself. The plan counts what asks
+  for a look, and each count filters the list; the rest is as above. Scripts use
+  `POST /api/ai/admin/plans/table`. Off by default behind `AI_ADMIN_ASSISTANT_ENABLED`. The manual's
+  part is [Give a table](https://vendrabuck.github.io/HERD/manual/admin-create-with-ai.html#table); see also
+  section 8.17 of [the AI features specification](docs/specs/ai-features.md).
 - **Template proposals, through the API** (Shipped): `POST /api/ai/admin/plans/template/proposal`
   proposes the structure of a new device template from an admin's description: its name,
   vendor, model, and part number, and its sections and fields. The AI picks no driver,

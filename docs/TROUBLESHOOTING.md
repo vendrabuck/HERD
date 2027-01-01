@@ -672,7 +672,7 @@ By design: when no AI provider is configured (for `anthropic`, neither `AI_API_K
 
 ### Create with AI is not in the Administration menu
 
-By design: the page is off until `AI_ADMIN_ASSISTANT_ENABLED` is `true` (the default is `false`), and `GET /api/ai/status` reports it as `admin_assistant`. An admin who opens `/admin/create-with-ai` meanwhile reads that the assistant is off. Set the variable in `.env` and run `make up` (`make prod` on a production host); `make restart` does not pick up a `.env` edit. The configuration page has no control for it. When the menu says instead that the AI status could not be loaded, ai-orchestrator did not answer: press Retry, then read its log. With the page on and no AI provider, **Draft plan** and **Refine plan** stay off with the reason beside them, and the plans already made can still be read and confirmed.
+By design: the page is off until `AI_ADMIN_ASSISTANT_ENABLED` is `true` (the default is `false`), and `GET /api/ai/status` reports it as `admin_assistant`. An admin who opens `/admin/create-with-ai` meanwhile reads that the assistant is off. Set the variable in `.env` and run `make up` (`make prod` on a production host); `make restart` does not pick up a `.env` edit. The configuration page has no control for it. When the menu says instead that the AI status could not be loaded, ai-orchestrator did not answer: press Retry, then read its log. With the page on and no AI provider, **Draft plan** for a text and **Refine plan** stay off with the reason beside them; a table can still be drafted when the admin matches its columns to the fields by hand, and the plans already made can still be read and confirmed.
 
 ### `400` on `POST /generate` naming an uploaded file
 

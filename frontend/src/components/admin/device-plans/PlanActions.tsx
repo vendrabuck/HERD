@@ -2,7 +2,7 @@ import { EndNotice, ModelTextBox } from "@/components/admin/device-plans/PlanTex
 import { Button } from "@/components/ui/Button";
 import { Card, CardHeader } from "@/components/ui/Card";
 import type { useConfirmPlan } from "@/hooks/useConfirmPlan";
-import { acceptedRows, countedDevices, isSendable, missingPasswords, PLAN_REMARK_MAX } from "@/lib/devicePlans";
+import { acceptedRows, countedDevices, isSendable, missingPasswords, PLAN_REMARK_MAX, restOf } from "@/lib/devicePlans";
 import type { DevicePlan } from "@/types/devicePlan.types";
 
 /** The remark that asks for a new plan in place of an open one. */
@@ -69,6 +69,10 @@ export function ConfirmBar({
 }) {
   const accepted = acceptedRows(plan).length;
   const missing = missingPasswords(plan, confirming.typed);
+  const refused = plan.rows.length - accepted;
+  const hint = confirmHint(accepted, refused, missing, isRefining, isReadingEarlier);
+  // In a long list the devices left out are far from the button, so what else holds it does not hide their count.
+  const isCountOwed = plan.source_table !== undefined && accepted > 0 && refused > 0 && hint !== leftOutText(refused);
   return (
     <div className="flex flex-wrap items-center gap-3">
       {accepted > 0 && (
@@ -82,7 +86,8 @@ export function ConfirmBar({
         </Button>
       )}
       <p id="plan-confirm-hint" className="text-sm text-gray-600">
-        {confirmHint(accepted, plan.rows.length - accepted, missing, isRefining, isReadingEarlier)}
+        {isCountOwed && `${leftOutText(refused)} `}
+        {hint}
       </p>
     </div>
   );
@@ -93,8 +98,10 @@ function confirmHint(accepted: number, refused: number, missing: number, isRefin
   if (isRefining) return "Wait for the new plan, or for the refinement to end.";
   if (isReadingEarlier) return "Wait until the list shows what changed.";
   if (missing > 0) return missing === 1 ? "Type the missing password first." : "Type the missing passwords first.";
-  return refused === 0 ? "" : `${countedDevices(refused)} left out. The list says why.`;
+  return refused === 0 ? "" : leftOutText(refused);
 }
+
+const leftOutText = (refused: number) => `${countedDevices(refused)} left out. The list says why.`;
 
 /** What is left to do with a plan that was written: its rest, and its rows not known. */
 export function EndedPlan({
@@ -112,12 +119,11 @@ export function EndedPlan({
   onLookAgain: () => void;
   isReading: boolean;
 }) {
-  const notCreated = (plan.outcomes.refused ?? 0) + (plan.outcomes.not_tried ?? 0);
   return (
     <div className="space-y-4">
       {refusal && <EndNotice>{refusal}</EndNotice>}
       <div className="flex flex-wrap items-center gap-3">
-        {plan.mine && notCreated > 0 && (
+        {plan.mine && restOf(plan).length > 0 && (
           <Button
             disabled={isPlanning}
             aria-busy={isPlanning}
