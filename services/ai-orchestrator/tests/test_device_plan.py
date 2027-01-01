@@ -240,6 +240,54 @@ def test_a_row_names_what_the_template_fills_what_is_missing_and_what_waits():
     assert (row["waits_for"], row["marks"]["missing"]) == ([], [])
 
 
+# --- The cost of the marks ------------------------------------------------------------------
+
+
+class _Counted(str):
+    """A text that counts how often a value was looked for in it."""
+
+    asked = 0
+
+    def find(self, *args):
+        type(self).asked += 1
+        return super().find(*args)
+
+
+@pytest.mark.parametrize(
+    ("text", "value", "most"),
+    [("a" * 20000, "a", 2), ("a-" * 10000, "a", 2), ("x " + "a" * 20000, "aa", 3)],
+)
+def test_a_short_value_is_not_looked_for_at_every_character(text, value, most, monkeypatch):
+    """Nor twice, however often an answer holds it: 2000 choices "a" beside the first text once
+    held the service for twelve seconds."""
+    monkeypatch.setattr(_Counted, "asked", 0)
+    known = plans.KnownText(_Counted(text))
+    assert not any(known.holds(value) for _ in range(2000))
+    assert _Counted.asked <= most
+
+
+def test_a_value_is_found_where_a_word_begins_and_ends_with_it():
+    """Against the rule read letter by letter, on short texts of every sign it knows."""
+    rng = random.Random(22)
+    signs = "aab1 01,.:/-'()[]\n;x"
+    found = 0
+    for _ in range(20000):
+        text = "".join(rng.choice(signs) for _ in range(rng.randrange(24)))
+        start = rng.randrange(len(text) + 1)
+        value = text[start : start + rng.randrange(1, 6)]
+        ends = plans.word_ends(text)
+        after = plans._AFTER_AN_ADDRESS if plans.is_address(value) else plans._AFTER_A_VALUE
+        expected = bool(value) and any(
+            text.startswith(value, at)
+            and (at == 0 or ends[at - 1])
+            and ((rest := after.match(text, at + len(value)).end()) == len(text) or ends[rest])
+            for at in range(len(text))
+        )
+        assert plans.occurs_in(text, ends, value) is bool(expected), (text, value)
+        found += bool(expected)
+    assert found > 2000
+
+
 # --- The fingerprint ---------------------------------------------------------------------
 
 CONTENT = plans.PlanContent(
