@@ -114,7 +114,7 @@ async def _insert_live_pin(db: AsyncSession, row: RouteAssignment) -> bool:
             raise
         logger.info(
             "L3 route pin insert for switch %s, reservation %s lost to a concurrent "
-            "writer's live pin; writing on that pin instead",
+            "writer's live pin",
             dev_uuid,
             res_uuid,
         )
@@ -514,18 +514,16 @@ async def owe_routes_of_a_lost_drive(
     """What a pass records that lost its claim on a switch's pin among its route calls
     (`wiring_step.keep_l3_step`), `routes` being those it asked the switch to configure.
 
-    Nothing while the key has a live pin: the pass that took it over read every route of this
-    drive on it. None left means that pass has removed them and released the pin. The last call
-    of this drive may have outlived the claim and landed after that, so its routes are recorded
-    as a pending removal, which the retry drives."""
-    res_uuid, dev_uuid = _as_uuid(reservation_id), _as_uuid(device_id)
-    live = await db.scalar(_key_pin_for_write(res_uuid, dev_uuid)) if routes else None
-    if live is not None or not routes:
-        await db.commit()
+    Nothing while the key has a live pin, which the one-live-pin index refuses a second beside:
+    the pass that took it over read every route of this drive on it. None left means that pass has
+    removed them and released the pin. The last call of this drive may have outlived the claim
+    and landed after that, so its routes are recorded as a pending removal, which the retry
+    drives."""
+    if not routes:
         return None
     row = RouteAssignment(
-        reservation_id=res_uuid,
-        device_id=dev_uuid,
+        reservation_id=_as_uuid(reservation_id),
+        device_id=_as_uuid(device_id),
         routes=routes,
         status="FAILED",
         intended="RELEASED",
