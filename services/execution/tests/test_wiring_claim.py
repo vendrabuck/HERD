@@ -1366,7 +1366,7 @@ async def test_a_holder_whose_claim_was_taken_over_before_its_call_drives_nothin
         driver = await _drive_l3(row_id, stale, provision=build, routes=routes, asked=False)
         assert driver.call_count == 0
     else:
-        with patch("app.services.nats_consumer.create_execution_run", create=True) as run:
+        with patch("app.services.execution_service.create_execution_run") as run:
             await _drive_one(layer, row_id, stale, SUCCESS, build=build)
         run.assert_not_called()
     assert await _ledger_state(layer, row_id) == before

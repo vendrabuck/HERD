@@ -70,11 +70,11 @@ services/execution/app/services/l2_membership_service.py::_record_l2_membership_
 
 services/execution/app/services/l2_membership_service.py::record_l2_failed 136 36 be2757ef
 
-services/execution/app/services/nats_consumer.py::_apply_l2_memberships 245 57 176e3709
+services/execution/app/services/nats_consumer.py::_apply_l2_memberships 241 56 a9d0f5bf
 
 services/execution/app/services/nats_consumer.py::_apply_l3_adjacency 297 59 f2a260cf
 
-services/execution/app/services/nats_consumer.py::_apply_wiring_pairs 294 43 8cd1a7cc
+services/execution/app/services/nats_consumer.py::_apply_wiring_pairs 291 43 e8bc7aba
 
 services/execution/app/services/nats_consumer.py::_provision_one_instance 236 32 44379d61
 
