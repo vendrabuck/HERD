@@ -155,6 +155,12 @@ def _dynamic_requests_classify_payload(
     return [{"template_id": tid, "count": counts[tid]} for tid in order]
 
 
+# The outcomes that belong to the row: each counts an attempt of that row, and the sweep
+# goes on to the next one. Every other outcome but "ok" says nothing about the row, so it
+# ends the tick and counts no attempt. This one set decides both.
+PURPOSE_CLASSIFY_ROW_OUTCOMES = frozenset({"timeout", "failed"})
+
+
 async def _bump_purpose_classify_attempts(reservation_id: uuid.UUID) -> None:
     """Increment purpose_classify_attempts for one row, in its own transaction."""
     async with AsyncSessionLocal() as db:
@@ -278,79 +284,15 @@ def _purpose_classify_403_is_feature_off(resp) -> tuple[bool, object]:
     return False, detail
 
 
-async def classify_purpose_one(reservation_id: uuid.UUID) -> str:
-    """Classify one reservation's purpose via the AI orchestrator; never raises.
-
-    Returns one of:
-
-    - "ok": a suggestion was stored, or the row was already resolved by a
-      concurrent writer.
-    - "feature_off": the orchestrator answered 403 carrying the
-      purpose-classification-disabled marker (or, for a pre-fix orchestrator
-      image, the legacy plain-string detail), meaning
-      AI_PURPOSE_CLASSIFICATION_ENABLED is off there; or answered 404,
-      meaning the running orchestrator image predates POST
-      /internal/classify-purpose (a mixed-version deployment where only
-      reservations has been upgraded). Either way the row is left untouched
-      and no attempt is counted.
-    - "forbidden" (issue #706): the orchestrator answered 403 WITHOUT the
-      feature-off marker, most likely an internal-token mismatch on this
-      side. Not "not available yet" and not a per-row rejection either: the
-      row is left untouched, no attempt counted, but this is logged at
-      WARNING (not the feature_off case's INFO) since it is a configuration
-      problem an operator needs to see and fix.
-    - "timeout" (2026-09-05 amendment, issue #706 follow-up): the call raised
-      httpx.TimeoutException. A timeout is per-row evidence, not
-      provider-wide evidence: it costs the provider up to
-      purpose_classify_timeout_seconds trying to answer THIS row, so it
-      counts against the row's own attempt cap (purpose_classify_attempts is
-      incremented) and the reconciler loop CONTINUES to the next row rather
-      than ending the tick. A row that never finishes in time stops being
-      retried once purpose_classify_attempts reaches
-      purpose_classify_max_attempts; the admin backfill endpoint resets a
-      row's attempts to give it another try. Trade-off, stated honestly: a
-      provider that is uniformly slower than the timeout burns every eligible
-      row's attempts before ever finishing one, which the backfill endpoint
-      recovers from; the alternative (the pre-fix behavior, treating a
-      timeout as tick-ending) instead let one slow row stall the whole queue
-      behind it forever, which is worse.
-    - "transient" (issue #706): the orchestrator answered 429, 502, 503, or
-      504 (rate limit, misconfiguration, or an outage, including the
-      AI_NOT_CONFIGURED_DETAIL 503 case), or the call raised a transport
-      error OTHER than a timeout (e.g. httpx.ConnectError). The row is left
-      untouched and no attempt is counted: a sustained transient condition
-      would otherwise burn a row's whole attempt cap before it ever gets a
-      real classification try.
-    - "failed": any other non-200 status, or a 200 whose body is not a usable
-      suggestion (issue #1543, and #1577 for the depth): one that does not parse
-      (not JSON, not UTF-8, or nested past the decoder's recursion limit), or that
-      parses to anything but a JSON object with a string `top_category`, nested no
-      deeper than _PURPOSE_SUGGESTION_MAX_DEPTH, holding no non-finite number, and
-      holding no string or key with a NUL or an unpaired surrogate
-      (_suggestion_refusal). purpose_classify_attempts is incremented and
-      nothing is stored, so a JSON `null` counts an attempt like any other.
-
-    Each outcome that mutates the row does so in its own session/commit, so
-    one row's failure never affects another row in the same batch.
-
-    Two callers (issue #808): app/tasks/expiration.py's
-    _run_purpose_classify_reconcile (the sweep, which enforces
-    purpose_classify_max_attempts before calling this at all) and
-    routers/purpose_review.py's POST /admin/purpose-review/{id}/classify (the
-    on-demand trigger, which does not check that cap: it is the operator's
-    way to retry one exhausted row directly). Concurrency between the two is
-    accepted, not locked: if the sweep and the trigger classify the same row
-    at the same time, both write the same suggestion shape and the last
-    commit wins; there is no claim column.
-    """
+async def _classify_payload(reservation_id: uuid.UUID) -> dict | None:
+    """The orchestrator's request body for one row, or None when there is nothing to ask:
+    the row is gone, or a concurrent writer (another instance's sweep tick, or an admin
+    action) resolved it since it was selected for the batch."""
     async with AsyncSessionLocal() as db:
         res = await db.get(Reservation, reservation_id)
         if res is None or res.purpose_suggestion is not None:
-            # Already resolved by a concurrent writer (another instance's
-            # sweep tick, or an admin action) since this row was selected for
-            # the batch: nothing to do.
-            return "ok"
-        payload = {
+            return None
+        return {
             "reservation_id": str(res.id),
             "categories": list(settings.purpose_categories),
             "purpose": res.purpose,
@@ -363,46 +305,9 @@ async def classify_purpose_one(reservation_id: uuid.UUID) -> str:
             "status": res.status.value,
         }
 
-    try:
-        resp = await call_service(
-            settings.ai_orchestrator_service_url,
-            "POST",
-            "/internal/classify-purpose",
-            json_body=payload,
-            timeout=settings.purpose_classify_timeout_seconds,
-            auth=InternalTokenAuth(token=settings.internal_api_token),
-        )
-    except httpx.TimeoutException:
-        logger.warning(
-            "Purpose classify reconcile: call to the orchestrator timed out for "
-            "%s after %s seconds; a timeout is per-row evidence, not a "
-            "provider-wide outage, so it counts against this row's attempt cap "
-            "and the reconciler continues to the next row",
-            reservation_id,
-            settings.purpose_classify_timeout_seconds,
-            extra={
-                "action": "purpose_classify_timeout",
-                "reservation_id": str(reservation_id),
-                "timeout_seconds": settings.purpose_classify_timeout_seconds,
-            },
-        )
-        await _bump_purpose_classify_attempts(reservation_id)
-        return "timeout"
-    except Exception as exc:
-        logger.warning(
-            "Purpose classify reconcile: call to the orchestrator failed for %s "
-            "(a transport error, not a timeout); treating this as transient for "
-            "this tick, no attempt counted",
-            reservation_id,
-            exc_info=traceback_for(exc),
-            extra={
-                "action": "purpose_classify_transient",
-                "reservation_id": str(reservation_id),
-                "status_code": None,
-            },
-        )
-        return "transient"
 
+def _outcome_of_refusal(reservation_id: uuid.UUID, resp: httpx.Response) -> str:
+    """The outcome of an answer that is not a 200, logged once."""
     if resp.status_code in _PURPOSE_CLASSIFY_TRANSIENT_STATUS_CODES:
         logger.warning(
             "Purpose classify reconcile: orchestrator returned %s for %s "
@@ -469,19 +374,63 @@ async def classify_purpose_one(reservation_id: uuid.UUID) -> str:
         )
         return "feature_off"
 
-    if resp.status_code != 200:
+    logger.warning(
+        "Purpose classify reconcile: orchestrator returned %s for %s",
+        resp.status_code,
+        reservation_id,
+        extra={
+            "action": "purpose_classify_bad_status",
+            "reservation_id": str(reservation_id),
+            "status_code": resp.status_code,
+        },
+    )
+    return "failed"
+
+
+async def _ask_for_suggestion(reservation_id: uuid.UUID, payload: dict) -> tuple[str, object]:
+    """Ask the orchestrator once: (`ok`, the suggestion to store), or (the outcome that
+    says why there is none, None). Writes nothing."""
+    try:
+        resp = await call_service(
+            settings.ai_orchestrator_service_url,
+            "POST",
+            "/internal/classify-purpose",
+            json_body=payload,
+            timeout=settings.purpose_classify_timeout_seconds,
+            auth=InternalTokenAuth(token=settings.internal_api_token),
+        )
+    except httpx.TimeoutException:
         logger.warning(
-            "Purpose classify reconcile: orchestrator returned %s for %s",
-            resp.status_code,
+            "Purpose classify reconcile: call to the orchestrator timed out for "
+            "%s after %s seconds; a timeout is per-row evidence, not a "
+            "provider-wide outage, so it counts against this row's attempt cap "
+            "and the reconciler continues to the next row",
             reservation_id,
+            settings.purpose_classify_timeout_seconds,
             extra={
-                "action": "purpose_classify_bad_status",
+                "action": "purpose_classify_timeout",
                 "reservation_id": str(reservation_id),
-                "status_code": resp.status_code,
+                "timeout_seconds": settings.purpose_classify_timeout_seconds,
             },
         )
-        await _bump_purpose_classify_attempts(reservation_id)
-        return "failed"
+        return "timeout", None
+    except Exception as exc:
+        logger.warning(
+            "Purpose classify reconcile: call to the orchestrator failed for %s "
+            "(a transport error, not a timeout); treating this as transient for "
+            "this tick, no attempt counted",
+            reservation_id,
+            exc_info=traceback_for(exc),
+            extra={
+                "action": "purpose_classify_transient",
+                "reservation_id": str(reservation_id),
+                "status_code": None,
+            },
+        )
+        return "transient", None
+
+    if resp.status_code != 200:
+        return _outcome_of_refusal(reservation_id, resp), None
 
     suggestion, refusal = _read_classify_body(resp)
     # The parsed top-level type's name (None when the body did not parse).
@@ -503,13 +452,15 @@ async def classify_purpose_one(reservation_id: uuid.UUID) -> str:
                 "body_type": body_type,
             },
         )
-        await _bump_purpose_classify_attempts(reservation_id)
-        return "failed"
+        return "failed", None
+    return "ok", suggestion
 
+
+async def _store_suggestion(reservation_id: uuid.UUID, suggestion: object) -> None:
     async with AsyncSessionLocal() as db:
         res = await db.get(Reservation, reservation_id)
         if res is None:
-            return "ok"
+            return
         res.purpose_suggestion = suggestion
         res.purpose_suggested_at = datetime.now(timezone.utc)
         await db.commit()
@@ -518,7 +469,82 @@ async def classify_purpose_one(reservation_id: uuid.UUID) -> str:
         reservation_id,
         extra={"action": "purpose_classify_stored", "reservation_id": str(reservation_id)},
     )
-    return "ok"
+
+
+async def classify_purpose_one(reservation_id: uuid.UUID) -> str:
+    """Classify one reservation's purpose via the AI orchestrator; never raises.
+
+    Returns one of:
+
+    - "ok": a suggestion was stored, or the row was already resolved by a
+      concurrent writer.
+    - "feature_off": the orchestrator answered 403 carrying the
+      purpose-classification-disabled marker (or, for a pre-fix orchestrator
+      image, the legacy plain-string detail), meaning
+      AI_PURPOSE_CLASSIFICATION_ENABLED is off there; or answered 404,
+      meaning the running orchestrator image predates POST
+      /internal/classify-purpose (a mixed-version deployment where only
+      reservations has been upgraded). Either way the row is left untouched
+      and no attempt is counted.
+    - "forbidden" (issue #706): the orchestrator answered 403 WITHOUT the
+      feature-off marker, most likely an internal-token mismatch on this
+      side. Not "not available yet" and not a per-row rejection either: the
+      row is left untouched, no attempt counted, but this is logged at
+      WARNING (not the feature_off case's INFO) since it is a configuration
+      problem an operator needs to see and fix.
+    - "timeout" (2026-09-05 amendment, issue #706 follow-up): the call raised
+      httpx.TimeoutException. A timeout is per-row evidence, not
+      provider-wide evidence: it costs the provider up to
+      purpose_classify_timeout_seconds trying to answer THIS row, so it
+      counts against the row's own attempt cap (purpose_classify_attempts is
+      incremented) and the reconciler loop CONTINUES to the next row rather
+      than ending the tick. A row that never finishes in time stops being
+      retried once purpose_classify_attempts reaches
+      purpose_classify_max_attempts; the admin backfill endpoint resets a
+      row's attempts to give it another try. Trade-off, stated honestly: a
+      provider that is uniformly slower than the timeout burns every eligible
+      row's attempts before ever finishing one, which the backfill endpoint
+      recovers from; the alternative (the pre-fix behavior, treating a
+      timeout as tick-ending) instead let one slow row stall the whole queue
+      behind it forever, which is worse.
+    - "transient" (issue #706): the orchestrator answered 429, 502, 503, or
+      504 (rate limit, misconfiguration, or an outage, including the
+      AI_NOT_CONFIGURED_DETAIL 503 case), or the call raised a transport
+      error OTHER than a timeout (e.g. httpx.ConnectError). The row is left
+      untouched and no attempt is counted: a sustained transient condition
+      would otherwise burn a row's whole attempt cap before it ever gets a
+      real classification try.
+    - "failed": any other non-200 status, or a 200 whose body is not a usable
+      suggestion (issue #1543, and #1577 for the depth): one that does not parse
+      (not JSON, not UTF-8, or nested past the decoder's recursion limit), or that
+      parses to anything but a JSON object with a string `top_category`, nested no
+      deeper than _PURPOSE_SUGGESTION_MAX_DEPTH, holding no non-finite number, and
+      holding no string or key with a NUL or an unpaired surrogate
+      (_suggestion_refusal). purpose_classify_attempts is incremented and
+      nothing is stored, so a JSON `null` counts an attempt like any other.
+
+    Each outcome that mutates the row does so in its own session/commit, so
+    one row's failure never affects another row in the same batch.
+
+    Two callers (issue #808): app/tasks/expiration.py's
+    _run_purpose_classify_reconcile (the sweep, which enforces
+    purpose_classify_max_attempts before calling this at all) and
+    routers/purpose_review.py's POST /admin/purpose-review/{id}/classify (the
+    on-demand trigger, which does not check that cap: it is the operator's
+    way to retry one exhausted row directly). Concurrency between the two is
+    accepted, not locked: if the sweep and the trigger classify the same row
+    at the same time, both write the same suggestion shape and the last
+    commit wins; there is no claim column.
+    """
+    payload = await _classify_payload(reservation_id)
+    if payload is None:
+        return "ok"
+    outcome, suggestion = await _ask_for_suggestion(reservation_id, payload)
+    if outcome == "ok":
+        await _store_suggestion(reservation_id, suggestion)
+    elif outcome in PURPOSE_CLASSIFY_ROW_OUTCOMES:
+        await _bump_purpose_classify_attempts(reservation_id)
+    return outcome
 
 
 async def list_purpose_review_items(

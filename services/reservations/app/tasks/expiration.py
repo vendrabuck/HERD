@@ -22,7 +22,11 @@ from app.models.reservation import (
     ReservationStatus,
 )
 from app.services import owed_release
-from app.services.purpose_service import classify_purpose_one, stamp_purpose_classify_requested
+from app.services.purpose_service import (
+    PURPOSE_CLASSIFY_ROW_OUTCOMES,
+    classify_purpose_one,
+    stamp_purpose_classify_requested,
+)
 from app.services.reservation_service import (
     DeviceStatusWriteFailed,
     _archive_reservation_fork_best_effort,
@@ -1191,17 +1195,6 @@ async def _run_pending_prune_reconcile() -> None:
         await _prune_removed_devices_from_fork_best_effort(row.id, device_ids, attempts=1)
 
 
-# Outcomes that end the WHOLE tick immediately without touching any row,
-# including ones later in the batch (issue #706): all three mean "this is not
-# a per-row problem", so there is no point spending N more round trips
-# confirming the same condition, and none of them should count as a consumed
-# attempt on the rows they never got to. "timeout" (2026-09-05 amendment) is
-# deliberately NOT in this set: a per-call timeout is per-row evidence, not a
-# provider-wide outage, so it counts an attempt on its own row and the loop
-# continues to the next candidate instead of ending the tick.
-_PURPOSE_CLASSIFY_TICK_ENDING_OUTCOMES = frozenset({"feature_off", "transient", "forbidden"})
-
-
 async def _run_purpose_classify_reconcile() -> None:
     """End-of-reservation background purpose classification (issue #646 phase 2,
     ADR 0013 point 8's second pass; issue #706 amendment).
@@ -1259,7 +1252,7 @@ async def _run_purpose_classify_reconcile() -> None:
 
     for reservation_id in reservation_ids:
         outcome = await classify_purpose_one(reservation_id)
-        if outcome in _PURPOSE_CLASSIFY_TICK_ENDING_OUTCOMES:
+        if outcome != "ok" and outcome not in PURPOSE_CLASSIFY_ROW_OUTCOMES:
             # classify_purpose_one already logged the specific reason; this
             # is just the tick-level "stopped here" note.
             logger.info(
