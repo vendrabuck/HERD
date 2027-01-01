@@ -2,3 +2,4 @@
 - Fixed: Marking the values that are not in the admin's own text no longer holds ai-orchestrator for seconds when a long answer repeats a short value (AI-PLAN-7, issue #2622).
 - Changed: A device draft or a mapping of columns in which the AI gave one key twice is refused instead of read by its last value, where the provider shows it (OpenAI-compatible; AI-PLAN-6, issue #2622).
 - Tests: The AI mock proposes a template, and `make ai-eval` also measures which secrets a real model proposes as plain text; no gate calls it (issue #2622).
+- Fixed: With an OpenAI-compatible provider, a tool call that holds a whole number of more than 4300 digits is read as one without arguments, and the tokens of its reply are booked (AI-PROV-18, issue #2622).

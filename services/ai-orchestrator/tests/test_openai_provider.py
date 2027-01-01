@@ -587,6 +587,17 @@ def test_safe_json_loads_returns_empty_dict_on_malformed():
     assert _safe_json_loads("not { json }") == {}
 
 
+def test_a_number_python_cannot_read_is_malformed_and_its_reply_keeps_its_tokens():
+    """A ValueError that is no JSONDecodeError: let through, it took the reply's token counts
+    with it, and nothing was booked."""
+    call = _sdk_tool_call("c1", "propose_template", {})
+    call.function.arguments = '{"sections": [], "name": 1' + "0" * 5000 + "}"
+    answer = _response_from_openai(_sdk_completion(tool_calls=[call]), "m")
+    assert [block.input for block in answer.content] == [{}]
+    assert answer.usage.input_tokens + answer.usage.output_tokens > 0
+    assert answer.repeats_a_key is False
+
+
 def test_safe_json_loads_returns_empty_on_none():
     assert _safe_json_loads(None) == {}
 

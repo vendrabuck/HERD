@@ -235,7 +235,7 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   an empty object, which the dispatcher then refuses as missing arguments; a response
   with no choices raises `AIError`. \
   Enforced in: `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_safe_json_loads`, `_response_from_openai`) \
-  Pinned by: `services/ai-orchestrator/tests/test_openai_provider.py` (`test_safe_json_loads_returns_empty_dict_on_malformed`, `test_safe_json_loads_returns_empty_on_non_dict`, `test_malformed_tool_arguments_surface_as_empty_input`, `test_response_raises_on_empty_choices`)
+  Pinned by: `services/ai-orchestrator/tests/test_openai_provider.py` (`test_safe_json_loads_returns_empty_dict_on_malformed`, `test_safe_json_loads_returns_empty_on_non_dict`, `test_malformed_tool_arguments_surface_as_empty_input`, `test_a_number_python_cannot_read_is_malformed_and_its_reply_keeps_its_tokens`, `test_response_raises_on_empty_choices`)
 - **AI-PROV-19.** `ANTHROPIC_API_KEY` is never used as a credential; when it is set and
   `AI_API_KEY` is blank, one warning is logged at startup. \
   Enforced in: `services/ai-orchestrator/app/config.py` (`warn_if_anthropic_api_key_unused`) \

@@ -312,7 +312,8 @@ def _safe_json_loads(raw: str | None, *, tool_name: str | None = None) -> dict[s
     the decoder's error position (JSONDecodeError only; other decode
     failures have none), the exception class, and the tool name. Arguments
     nested past the JSON parser's own limit (about 10000 levels) raise
-    RecursionError, which is handled the same way (issue #1914). The tool
+    RecursionError, which is handled the same way (issue #1914), as is the plain
+    ValueError of a whole number with more digits than Python reads (4300). The tool
     name is the function name from the provider response, logged before any
     check against the advertised tools, so it is model output too.
     """
@@ -320,7 +321,7 @@ def _safe_json_loads(raw: str | None, *, tool_name: str | None = None) -> dict[s
         return {}
     try:
         parsed = json.loads(raw)
-    except (json.JSONDecodeError, TypeError, RecursionError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:
         # TypeError (a non-str/bytes argument, the SDK misbehaving) has no
         # meaningful length; guard with getattr rather than assuming raw
         # supports len().
