@@ -86,6 +86,11 @@ LIVE_PIN_INSERT_ATTEMPTS = 3
 _ROUND_LOST = object()
 
 
+# What `record_route_active` answers, with nothing written, when the pin it was asked to record
+# is no longer under the claim its pass drove it under (WIRE-CLAIM-13).
+CLAIM_LOST = object()
+
+
 class LivePinInsertRefused(RuntimeError):
     """Every one of the `LIVE_PIN_INSERT_ATTEMPTS` rounds of a call lost to a concurrent
     writer (issue #2007): an insert refused by the one-live-pin index, or a lost round's
@@ -261,8 +266,14 @@ async def record_route_active(
     reservation_id: uuid.UUID | str,
     device_id: uuid.UUID | str,
     routes: list[dict],
-) -> RouteAssignment | None:
+    *,
+    held: tuple[uuid.UUID, datetime] | None = None,
+) -> RouteAssignment | object | None:
     """Pin an L3 switch ACTIVE after a clean provision (all pinned routes configured).
+
+    `held` is the pin the pass drove and the stamp of its claim. The pin is then recorded only
+    while it has that stamp, read under its row lock that is held to the commit; otherwise the
+    answer is `CLAIM_LOST` and nothing is written (WIRE-CLAIM-13).
 
     Idempotent under redelivery, mirroring record_l2_membership_active: an existing
     ACTIVE row for (reservation, device) short-circuits and returns it, and a concurrent
@@ -334,10 +345,25 @@ async def record_route_active(
     res_uuid = _as_uuid(reservation_id)
     dev_uuid = _as_uuid(device_id)
     for attempt in range(LIVE_PIN_INSERT_ATTEMPTS):
+        if held is not None and not await _is_held(db, res_uuid, *held):
+            await db.commit()
+            return CLAIM_LOST
         row = await _record_route_active_once(db, res_uuid, dev_uuid, routes, lost_race=attempt > 0)
         if row is not _ROUND_LOST:
             return row
     raise LivePinInsertRefused("route pin write lost to a concurrent writer on every round")
+
+
+async def _is_held(
+    db: AsyncSession, res_uuid: uuid.UUID, pin_id: uuid.UUID, stamp: datetime
+) -> bool:
+    """Whether the pin still has the claim that ends at `stamp`. The pin is then locked to the end
+    of the transaction, after the wiring state, which every writer locks first (WIRE-LEDGER-4)."""
+    await hold_wiring_state(db, res_uuid)
+    pin = select(RouteAssignment.id).where(
+        RouteAssignment.id == pin_id, RouteAssignment.claimed_until == stamp
+    )
+    return await db.scalar(pin.with_for_update()) is not None
 
 
 async def _record_route_active_once(

@@ -1427,11 +1427,9 @@ async def test_a_refused_failure_write_is_rolled_back_on_postgres(session_factor
         await _cleanup(session_factory, reservation_id)
 
 
-# Issue #1479: a retry holder's success and release flips stay unconditional, exactly
-# as on main (any change belongs to issue #1481), so a driver action that succeeded is
-# recorded even after a writer that does not claim cleared the holder's claim. These
-# two pin that main behaviour on the paths a review found an earlier form of #1479
-# broke.
+# Issue #1479: the end of the reservation, or a reconcile's failure, beside a retry that is
+# inside its driver call: what the call did is still recorded. These two pin that on the paths
+# an earlier form of #1479 broke.
 
 
 @pytest.mark.asyncio

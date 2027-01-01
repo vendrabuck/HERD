@@ -17,9 +17,10 @@ from unittest.mock import patch
 import pytest
 from app.database import Base
 from app.models.route_assignment import RouteAssignment
-from app.services import nats_consumer
+from app.services import nats_consumer, route_service
+from app.services.l1_assignment_service import freeze_reservation_wiring
 from app.services.route_service import LOST_DRIVE_PENDING_REMOVAL, owe_routes_of_a_lost_drive
-from app.services.wiring_claim import ParkHolds, WiringRowClaims, l3_call_margin
+from app.services.wiring_claim import ParkHolds, WiringRowClaims, in_utc, l3_call_margin
 from app.services.wiring_settle import CLAIMED, NOT_ENDED
 from app.services.wiring_step import keep_l3_step, start_l3_step
 from sqlalchemy import event, update
@@ -334,6 +335,49 @@ async def test_a_retry_that_lost_its_claim_says_in_progress(sessions, clock, cal
     assert result["outcome"] == "in_progress"
     (said,) = [r for r in caplog.records if getattr(r, "action", "") == "l3_pin_claim_lost"]
     assert said.levelname == "WARNING"
+
+
+@pytest.mark.parametrize("who", ["a retry", "a save", "a save, and then the end"])
+async def test_a_pass_that_lost_its_claim_after_the_last_check_records_nothing(
+    sessions, clock, who
+):
+    """The pass stalls between its last check and its record, and another one takes the pin
+    meanwhile. The record is then refused: the pin stays as that pass wrote it."""
+    stage = RouteStage(sessions, clock, 2)
+    others = [dict(stage._route("10.0.9.0/24"))]
+    body, answers = await _start_of(stage, "provision"), []
+    if who == "a retry":
+        stage.answers = {"login": "refused"}
+        await stage.pass_is(body)
+        stage.answers = {}
+
+        async def body():
+            answers.append(await stage.by_hand())
+
+    taken = clock.now + timedelta(hours=1)
+    real = route_service.record_route_active
+
+    async def _record_late(db, *args, **kwargs):
+        pin = await stage.pin()
+        async with stage.sessions() as s:
+            await s.execute(
+                update(RouteAssignment)
+                .where(RouteAssignment.id == pin.id)
+                .values(claimed_until=taken, routes=others)
+            )
+            if who.endswith("the end"):
+                await freeze_reservation_wiring(s, stage.a)
+            await s.commit()
+        return await real(db, *args, **kwargs)
+
+    with patch.object(route_service, "record_route_active", _record_late):
+        ended = await stage.pass_is(body)
+    pin = await stage.pin()
+    assert (pin.status, pin.routes, in_utc(pin.claimed_until)) == ("FAILED", others, taken)
+    if who == "a retry":
+        assert [r["outcome"] for r in answers[0]["results"]] == ["in_progress"]
+    else:
+        assert ended == "WiringPairHeld"
 
 
 async def test_a_renewal_the_database_refuses_stops_the_pass(sessions, clock):

@@ -973,8 +973,8 @@ switch, whatever the number of its routes) and one `WIRING_RETRY_INTERVAL_SECOND
 whether the tick runs (`wiring_retry_tick` in execution's log).
 
 A WARNING with action `l3_pin_claim_lost` says that a pass found another one driving the routes of
-its switch and stopped: one of its driver calls took longer than the claim, for example because
-the host was suspended. The other pass, or the next save or retry, finishes the switch, but the
+its switch and stopped: one of its driver calls, or the time up to its record, took longer than
+the claim, for example because the host was suspended. The other pass, or the next save or retry, finishes the switch, but the
 late call may have changed one route after that: compare the switch with the topology. A row whose
 last error is `another pass took the switch over; pending route removal` names the routes the
 first pass had configured after that other pass had removed them all; the retry removes them.

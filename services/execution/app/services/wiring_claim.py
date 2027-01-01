@@ -1020,10 +1020,11 @@ def claim_write_clauses(
     does not claim (the reconcile, a teardown park) cleared this pass's stamp.
 
     Not covered, by design: the reconcile's writes (`claims` is never passed on that
-    path), a retry holder's success and release flips (they are unconditional, as on
-    main, issue #1481; an L2 join's flip compares the direction of the retry's own row,
-    not the claim, `record_l2_membership_active`), and an ACTIVE row (a claim is only
-    ever taken on a FAILED row, and every flip out of FAILED clears it, so no ACTIVE row
+    path), a holder's success flips on L1 and L2 (they do not compare the claim, issue
+    #1481; an L3 pin's does, `record_route_active`; an L2 join's flip compares the
+    direction of the retry's own row, not the claim, `record_l2_membership_active`), and an
+    ACTIVE row (a claim is only ever taken on a FAILED row, and every flip out of FAILED clears
+    it, so no ACTIVE row
     is held).
     """
     now = datetime.now(timezone.utc)

@@ -562,6 +562,16 @@ async def keep_l3_step(
         if holds is not None:
             holds.record(RouteAssignment, step.row_id, claims.held[step.row_id])
         return True
+    lose_l3_step(step, claims, holds)
+    return False
+
+
+def lose_l3_step(step: StartedStep, claims: WiringRowClaims, holds: ParkHolds | None) -> None:
+    """Another pass has taken the pin of `step`, found by a renewal or by the record: the pass is
+    told, and nothing of it is written on the pin any more."""
+    claims.held.pop(step.row_id, None)
+    claims.held_direction.pop(step.row_id, None)
+    claims.lost.add(step.row_id)
     if holds is not None:
         holds.opposed.add((str(step.device_id), str(step.row_id)))
     logger.warning(
@@ -571,7 +581,6 @@ async def keep_l3_step(
         step.device_id,
         extra={"action": "l3_pin_claim_lost", "device_id": str(step.device_id)},
     )
-    return False
 
 
 async def start_vlan_create(

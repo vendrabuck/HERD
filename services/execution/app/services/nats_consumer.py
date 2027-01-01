@@ -149,6 +149,7 @@ from app.services.wiring_step import (
     SESSION_ACTIONS,
     StartedStep,
     keep_l3_step,
+    lose_l3_step,
     owe_a_started_step,
     start_l1_step,
     start_l2_removal,
@@ -5426,7 +5427,8 @@ async def _drive_l3_switch(
     """One switch of `_apply_l3_adjacency`, whose pin `step` has started: the login, the calls
     of `drive_sequence` in order, the logout, and the record of what came of them. A call that
     fails does not stop the ones after it; a failed login does, and so does a claim that is
-    lost: `keep` is asked before each call and before the record (`_keep_l3_pins`)."""
+    lost: `keep` is asked before each call and before the record (`_keep_l3_pins`), and a
+    success is recorded only under the claim."""
     from app.services.route_service import (
         owe_routes_of_a_lost_drive,
         record_route_failed,
@@ -5490,7 +5492,7 @@ async def _drive_l3_switch(
         if await keep(db):
             await _log_out_of_l3_switch(db, switch)
             if await keep(db):
-                await _record_l3_outcome(
+                if await _record_l3_outcome(
                     db,
                     switch.res_uuid,
                     switch_id,
@@ -5501,8 +5503,9 @@ async def _drive_l3_switch(
                     unremoved=unremoved,
                     step=step,
                     claims=claims,
-                )
-                return
+                ):
+                    return
+                await keep(db, lost=True)
     # The claim is lost: the pin is another pass's now.
     await owe_routes_of_a_lost_drive(db, switch.res_uuid, switch_id, configured)
 
@@ -5514,11 +5517,17 @@ async def _keep_l3_pins(
     holds: "ParkHolds | None",
     later: list[tuple[str, dict]],
     db,
+    *,
+    lost: bool = False,
 ) -> bool:
     """Whether `_drive_l3_switch` may go on under `step` (`wiring_step.keep_l3_step`). First the
     holds this pass has on the pins of the `later` switches, which only the terminal teardown
-    has, are renewed by the same margin."""
+    has, are renewed by the same margin. `lost`: the record found that it may not."""
     from app.services.wiring_claim import l3_call_margin
+
+    if lost:
+        lose_l3_step(step, claims, holds)
+        return False
 
     if holds is not None:
         waiting = {str(item["device_id"]) for _direction, item in later}
@@ -5898,12 +5907,14 @@ async def _record_l3_outcome(
     unremoved: list[dict],
     step: StartedStep,
     claims: "WiringRowClaims",
-) -> None:
+) -> bool:
     """Record one switch's route calls of `_apply_l3_adjacency`, after its logout, on the pin
     their start wrote. `outcome` is whether every call succeeded, the attempts of those that
     did not, and the last error; `routes` is the set of a provision or a deprovision, and
-    `unremoved` the removals that did not confirm."""
+    `unremoved` the removals that did not confirm. False when a success was not recorded, because
+    another pass has taken the pin since the last check of the claim."""
     from app.services.route_service import (
+        CLAIM_LOST,
         record_route_active,
         record_route_failed,
         release_route_membership,
@@ -5932,9 +5943,14 @@ async def _record_l3_outcome(
         )
     elif intended == "ACTIVE":
         # A delta's switch now holds the fork's whole intent.
-        await record_route_active(db, res_uuid, switch_id, item.get("intent") or routes)
+        held = (step.row_id, claims.held[step.row_id])
+        recorded = await record_route_active(
+            db, res_uuid, switch_id, item.get("intent") or routes, held=held
+        )
+        return recorded is not CLAIM_LOST
     else:
         await release_route_membership(db, res_uuid, switch_id, row_id=step.row_id, claims=claims)
+    return True
 
 
 def _route_set_identity_keys(routes: list[dict]) -> set[str]:

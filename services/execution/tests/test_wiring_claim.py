@@ -1337,20 +1337,27 @@ def _claim_gone_during_the_call(layer, row_id, **values):
         yield
 
 
-@pytest.mark.parametrize("layer", ["l1", "l3"])
-async def test_a_holder_whose_claim_is_gone_records_its_success(layer):
-    """The holder's successful connect or provision is recorded ACTIVE by the unconditional
-    writer (issue #1481 owns any change)."""
-    row_id = await _seed_layer(layer, intended="ACTIVE")
+async def test_an_l1_holder_whose_claim_is_gone_records_its_success():
+    """The holder's successful connect is recorded ACTIVE by the unconditional writer (issue
+    #1481 owns any change)."""
+    row_id = await _seed_layer("l1", intended="ACTIVE")
     holder = WiringRowClaims()
-    with _claim_gone_during_the_call(layer, row_id):
-        if layer == "l3":
-            routes = [{"destination": "10.0.0.0/24"}]
-            await _drive_l3(row_id, holder, provision=True, routes=routes)
-        else:
-            await _drive_one(layer, row_id, holder, SUCCESS)
-    assert (await _ledger_state(layer, row_id))[0] == "ACTIVE"
+    with _claim_gone_during_the_call("l1", row_id):
+        await _drive_one("l1", row_id, holder, SUCCESS)
+    assert (await _ledger_state("l1", row_id))[0] == "ACTIVE"
     assert holder.lost == set()
+
+
+async def test_an_l3_holder_whose_claim_is_gone_records_no_success():
+    """Whoever ended the claim may have written other routes, so the pin stays as it is, for the
+    next pass to drive (WIRE-CLAIM-13)."""
+    row_id = await _seed_layer("l3", intended="ACTIVE")
+    holder = WiringRowClaims()
+    with _claim_gone_during_the_call("l3", row_id):
+        routes = [{"destination": "10.0.0.0/24"}]
+        await _drive_l3(row_id, holder, provision=True, routes=routes)
+    assert (await _ledger_state("l3", row_id))[0] == "FAILED"
+    assert holder.lost == {row_id}
 
 
 async def test_an_l1_holder_whose_claim_is_gone_records_no_failure():
