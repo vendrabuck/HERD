@@ -190,12 +190,14 @@ describe("the fields a table can fill", () => {
 
 describe("an answer about the columns", () => {
   const asked = { separator: null, header_line: null };
-  it.each(Object.keys(columnsAnswer()))("without %s is no answer", (key) => {
+  const KEYS = Object.keys(columnsAnswer());
+  it.each(KEYS)("without %s is no answer", (key) => {
     const answer: Record<string, unknown> = { ...columnsAnswer() };
     delete answer[key];
     expect(isColumnsAnswerTo(asked)(answer)).toBe(false);
   });
-  it.each(Object.keys(column(1, "a")))("with a column without %s is no answer", (key) => {
+  const COLUMN_KEYS = Object.keys(column(1, "a"));
+  it.each(COLUMN_KEYS)("with a column without %s is no answer", (key) => {
     const broken: Record<string, unknown> = { ...column(1, "a") };
     delete broken[key];
     expect(isColumnsAnswerTo(asked)({ ...columnsAnswer(), columns: [broken] })).toBe(false);

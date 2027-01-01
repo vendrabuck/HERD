@@ -382,22 +382,23 @@ describe("how each request of a table ends (AI-TABLE-18)", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it.each([...LOST, ["a plan from a text", () => HttpResponse.json({ ...tablePlan(), source_table: undefined, rows: [] , devices: 0 }, { status: 201 })] as [string, Answer]])(
-    "%s to the draft is never called failed, is not sent again, and the table stays",
-    async (_what, answer) => {
-      const tables = fakeTables();
-      const { user } = renderCreateWithAI();
-      await toDraft(user);
-      tables.table = answer;
-      await user.click(button("Draft plan"));
-      expect(await screen.findByText(new RegExp(NEW_PLAN_LOST_TEXT.slice(0, 50)))).toBeVisible();
-      await flushPending();
-      expect(tables.sentTables).toHaveLength(1);
-      expect(screen.getByLabelText("Table")).toHaveValue(TABLE);
-    },
-  );
+  const LOST_DRAFTS: [string, Answer][] = [
+    ...LOST,
+    ["a plan from a text", () => HttpResponse.json({ ...tablePlan(), source_table: undefined, rows: [], devices: 0 }, { status: 201 })],
+  ];
+  it.each(LOST_DRAFTS)("%s to the draft is never called failed, is not sent again, and the table stays", async (_what, answer) => {
+    const tables = fakeTables();
+    const { user } = renderCreateWithAI();
+    await toDraft(user);
+    tables.table = answer;
+    await user.click(button("Draft plan"));
+    expect(await screen.findByText(new RegExp(NEW_PLAN_LOST_TEXT.slice(0, 50)))).toBeVisible();
+    await flushPending();
+    expect(tables.sentTables).toHaveLength(1);
+    expect(screen.getByLabelText("Table")).toHaveValue(TABLE);
+  });
 
-  it("a plan of 500 made behind a lost answer is found in the list", async () => {
+  it("a plan made behind a lost answer is found in the list", async () => {
     const tables = fakeTables();
     const { user } = renderCreateWithAI();
     await toDraft(user);
