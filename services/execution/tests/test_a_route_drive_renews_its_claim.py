@@ -467,7 +467,8 @@ async def test_a_renewal_writes_only_its_own_row(sessions, clock):
 
 
 async def test_a_success_is_recorded_under_the_claim_of_its_own_row(sessions, clock):
-    """Another reservation's pin with the same stamp does not stand for the one that was lost."""
+    """Another reservation's pin with the same stamp does not stand for the one that was lost. The
+    wiring state is read before the pin, and a record that is refused holds neither."""
     stage, beside = (RouteStage(sessions, clock, 1) for _ in range(2))
     claims = WiringRowClaims()
     step = await _started(stage, claims)
@@ -480,9 +481,19 @@ async def test_a_success_is_recorded_under_the_claim_of_its_own_row(sessions, cl
             .values(claimed_until=taken)
         )
         await s.commit()
-        held = (step.row_id, claims.held[step.row_id])
-        said = await route_service.record_route_active(s, stage.a, stage.switch, [], held=held)
-    assert said is route_service.CLAIM_LOST
+        held, read = (step.row_id, claims.held[step.row_id]), []
+
+        def _note(_conn, _cursor, statement, *_rest):
+            read.append("state" if "_wiring_state" in statement else "pin")
+
+        engine = stage.sessions.kw["bind"].sync_engine
+        event.listen(engine, "before_cursor_execute", _note)
+        try:
+            said = await route_service.record_route_active(s, stage.a, stage.switch, [], held=held)
+        finally:
+            event.remove(engine, "before_cursor_execute", _note)
+        assert said is route_service.CLAIM_LOST and not s.in_transaction()
+        assert read == ["state", "pin"]
     pin = await stage.pin()
     assert (pin.status, in_utc(pin.claimed_until)) == ("FAILED", taken)
     assert await beside.held_for() == LEASE
