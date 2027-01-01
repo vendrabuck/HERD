@@ -116,10 +116,10 @@ None. This area publishes no event and consumes none.
 
 | Method | Path | Auth | Caller | Answers | Rules |
 |---|---|---|---|---|---|
-| POST | `/internal/classify-purpose` | `X-Internal-Token` | reservations (the purpose sweep and the Classify now route) | `PurposeClassification` with `pass` = `end` | AI-PURPOSE-1, AI-PURPOSE-2, AI-PURPOSE-3, AI-PURPOSE-4, AI-PURPOSE-6 to AI-PURPOSE-13 |
+| POST | `/internal/classify-purpose` | `X-Internal-Token` | reservations (the purpose sweep and the Classify now route) | `PurposeClassification` with `pass` = `end` | AI-PURPOSE-1, AI-PURPOSE-2, AI-PURPOSE-3, AI-PURPOSE-4, AI-PURPOSE-6 to AI-PURPOSE-14 |
 
-How reservations reads each answer (feature off, transient, timeout, attempt counting) is
-specified in `reservations.md` (RES-PURPOSE-5 to RES-PURPOSE-8 and RES-PURPOSE-13).
+How reservations reads each answer (feature off, the word of AI-PURPOSE-14, timeout, attempt
+counting) is specified in `reservations.md` (RES-PURPOSE-5 to RES-PURPOSE-8 and RES-PURPOSE-13).
 
 ## 8. Features
 
@@ -2810,13 +2810,16 @@ preview (section 8.12), and the reservations sweep and Classify now route
   auto where the endpoint refuses a forced choice, AI-PROV-21) with the sorted,
   de-duplicated categories as an enum; unknown categories are dropped, negatives clamped
   to 0, the rest normalized to sum to 1, missing categories appended at 0, and the
-  rationale cut to 500 characters. A whole answer (AI-PROV-23) without a usable distribution is
+  rationale cut to 500 characters. An entry whose category is no string or whose
+  probability is no number a float can hold is dropped, and scores without a finite sum
+  are no distribution (issue #2648: the first two were a 500 whose tokens were not
+  booked). A whole answer (AI-PROV-23) without a usable distribution is
   retried once and then answers 502 `Purpose classifier returned no usable distribution`. The system prompt tells the
   model to treat the signals and the transcript as untrusted data, never as
   instructions, and, since the rationale is shown to people, to call a device by its
   name as the signals give it and never to write an id (issue #2149). \
   Enforced in: `services/ai-orchestrator/app/services/purpose_classifier.py` (`build_classify_purpose_tool`, `normalize_distribution`, `classify_purpose`, `CLASSIFY_PURPOSE_MAX_ATTEMPTS`, `CLASSIFY_PURPOSE_SYSTEM_PROMPT`) \
-  Pinned by: `services/ai-orchestrator/tests/test_purpose_signals.py` (`test_the_classifier_prompt_asks_for_names_and_treats_signals_as_data`); `services/ai-orchestrator/tests/test_purpose_classifier.py` (`test_tool_schema_dedupes_and_sorts_categories`, `test_normalize_drops_unknown_categories_and_normalizes`, `test_normalize_clamps_negative_probabilities_to_zero`, `test_normalize_missing_categories_get_zero_and_sort_last`, `test_normalize_caps_rationale_length`, `test_classify_purpose_retries_once_then_succeeds`, `test_classify_purpose_raises_pinned_error_after_exhausting_retries`); `services/ai-orchestrator/tests/test_purpose_classification_routes.py` (`test_preview_502_when_no_usable_distribution_after_retry`)
+  Pinned by: `services/ai-orchestrator/tests/test_purpose_signals.py` (`test_the_classifier_prompt_asks_for_names_and_treats_signals_as_data`); `services/ai-orchestrator/tests/test_purpose_classifier.py` (`test_tool_schema_dedupes_and_sorts_categories`, `test_normalize_drops_unknown_categories_and_normalizes`, `test_normalize_clamps_negative_probabilities_to_zero`, `test_normalize_missing_categories_get_zero_and_sort_last`, `test_normalize_caps_rationale_length`, `test_an_entry_that_cannot_be_scored_is_no_answer`, `test_an_entry_that_names_no_category_leaves_the_others_as_they_are`, `test_classify_purpose_retries_once_then_succeeds`, `test_classify_purpose_raises_pinned_error_after_exhausting_retries`); `services/ai-orchestrator/tests/test_purpose_classification_routes.py` (`test_preview_502_when_no_usable_distribution_after_retry`)
 - **AI-PURPOSE-11.** The answer is `{distribution, top_category, pass, model, rationale, generated_at, signals_used}`
   with `pass` = `creation` for the preview and `end` for the internal route. \
   Enforced in: `services/ai-orchestrator/app/routes/purpose_classification.py` (`_run_classification`); `services/ai-orchestrator/app/schemas/purpose.py` (`PurposeClassification`) \
@@ -2832,6 +2835,27 @@ preview (section 8.12), and the reservations sweep and Classify now route
   as the tokens its attempts reported (AI-QUOTA-5). \
   Enforced in: `services/ai-orchestrator/app/routes/purpose_classification.py` (`_run_classification`); `services/ai-orchestrator/app/services/purpose_classifier.py` (`PurposeClassifierError`) \
   Pinned by: `services/ai-orchestrator/tests/test_purpose_classification_routes.py` (`test_preview_meters_usage`, `test_preview_no_usable_distribution_meters_both_attempts`)
+- **AI-PURPOSE-14.** Every 429, 502, and 503 of the internal route carries `reason` beside its
+  `detail`, one word of the closed set `PurposeRefusal`, which says whose the refusal is
+  (issue #2648); the status and the `detail` are those of the rules above. The preview
+  answers without it. \
+
+  | `reason` | Status | When |
+  |---|---|---|
+  | `answer_unusable` | 502, or 503 | the model answered and the answer cannot be used: no usable distribution after the retry, no call, two calls that differ, a reply its provider says not to use, or nothing at all with a count of tokens; also when the retry after such an answer met any failure of the provider, whose status and `detail` it then has |
+  | `answer_cut` | 502 | the answer stopped at a limit |
+  | `model_timeout` | 502 | the request ran out of the time of AI-PROV-22 and none was answered |
+  | `owner_quota` | 429 | the owner's daily quota is spent |
+  | `not_configured` | 503 | no provider is configured |
+  | `provider_unreachable` | 503 | the provider could not be reached and no request was answered |
+  | `provider_error` | 502 | any other error of the provider, its own rate limit included, and no request was answered |
+
+  Whether a request was answered is read from the error's `usage`, which is null only when
+  none was, so an ask the provider gave a readable reply to is never one of the last three.
+  The `openai_compat` reply without choices counts as answered only when it reports
+  tokens. The word is fixed: nothing of the model's or the provider's text is in it. \
+  Enforced in: `services/common/herd_common/purpose_refusal.py` (`PurposeRefusal`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`PurposeRefused`, `_reason_of_failure`, `_gate_before_gather`, `classify_purpose_internal`); `services/ai-orchestrator/app/services/purpose_classifier.py` (`classify_purpose`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_response_from_openai`) \
+  Pinned by: `services/ai-orchestrator/tests/test_purpose_refusal_reasons.py` (`test_every_refusal_says_whose_it_is`, `test_the_owners_quota_is_the_owners`, `test_no_provider_is_configured`, `test_the_table_holds_every_word`, `test_no_refusal_of_the_route_goes_out_without_its_word`)
 
 **Out of scope.** Storing, reviewing, accepting, or dismissing a suggestion, the sweep's
 schedule and attempt counting, and the Classify now route (`reservations.md`). Reporting by
@@ -4440,7 +4464,7 @@ availability chunk (200) and timeout (15 s).
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/ai-orchestrator/tests/` (providers, client, resolver, generator, extractor, committer helpers, tools, docs, recipes, device plans, purpose, usage, conversation repo, all with stub providers and mocked HTTP); `tests/unit/test_ai_eval_scoring.py`, `tests/unit/test_template_proposal_parity.py`, `tests/unit/test_planned_template_parity.py`, `tests/unit/test_compose_settings_wiring.py`, `tests/unit/test_no_yield_inside_cancel_scope.py`, `tests/unit/test_ai_no_wait_in_a_transaction.py`; frontend `frontend/src/test/components/AIDialog.test.tsx`, `AICommitDialog.test.tsx`, `AIAssistantTab.test.tsx`, `AIApplyConfirmModal.test.tsx`, `RecipeDraftPanel.test.tsx`, `frontend/src/test/pages/CreateWithAIPage.test.tsx`, `CreateWithAIPageTable.test.tsx`, `CreateWithAIPageTableShown.test.tsx`, `CreateWithAIPageTruth.test.tsx`, `frontend/src/test/lib/devicePlans.test.ts`, `frontend/src/test/lib/errors.test.ts`, `frontend/src/test/hooks/usePurposeSuggestion.test.tsx` | No unit test calls a real provider |
-| Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_device_plan_routes.py`, `test_device_plan_table_routes.py`, `test_device_plan_proposal_routes.py`, `test_device_plan_template_routes.py`, `test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_assistant_turn_ends_once.py`, `test_assistant_deep_tool_input_route.py`, `test_assistant_loop_ending_tool_call_route.py`, `test_assistant_run_names_route.py`, `test_assistant_unreadable_answers_route.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
+| Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_device_plan_routes.py`, `test_device_plan_table_routes.py`, `test_device_plan_proposal_routes.py`, `test_device_plan_template_routes.py`, `test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_assistant_turn_ends_once.py`, `test_assistant_deep_tool_input_route.py`, `test_assistant_loop_ending_tool_call_route.py`, `test_assistant_run_names_route.py`, `test_assistant_unreadable_answers_route.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_purpose_refusal_reasons.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
 | Integration (running stack) | `tests/integration/test_admin_assistant_devices.py`, `test_admin_assistant_tables.py`, `test_admin_assistant_templates.py`, `test_ai_status.py`, `test_ai_provider_wiring.py`, `test_ai_commit_route.py`, `test_ai_commit_outcomes_live.py`, `test_ai_assistant_multi_turn.py`, `test_ai_assistant_tools.py`, `test_ai_assistant_path_names.py`, `test_ai_assistant_run_names.py`, `test_ai_generate_uploads.py`, `test_ai_generate_window.py`, `test_template_identity.py`, `test_recipe_authoring_gate.py`, `test_execution_configure_gate.py`, `test_purpose_review_flow.py` | The gates, CI's integration job, and the nightly run the stack on the scripted AI mock (issue #1408; `docker-compose.ai-mock.yml`, `infra/ai-mock/ai_mock.py`, docs/specs/TESTING.md): every AI path runs there against fixed answers, and the tests named `*_on_the_mock` and the upload tests assert those answers exactly; the unconfigured 503 tests skip there. The tests that judge a real model's own tool-call choices carry `@pytest.mark.ai_model`, skip on the mock, and run only in the opt-in `make test-integration-ai` against a stack whose `.env` names a real provider; no gate runs them (`tests/unit/test_ai_model_marker_wiring.py`, `tests/unit/test_ai_mock_wiring.py`) |
 | Stress and load | `tests/load/locustfile.py` (`DevicePlanner`, `make test-load-device-plans`, and `AssistantCrowd`, `make test-load-assistant-turns`, both in no gate) | Thirty slow device drafts at once beside a quota read, a confirmed plan of 50 devices, and one of 500 from a table, beside device lists, the list of 100 plans of 500 (AI-PLAN-10, AI-PLAN-14), and a new template of 60 fields planned and confirmed (AI-NEW-15); thirty slow assistant turns at once beside a quota read (AI-POOL-1). No other AI route is called and no archive uploaded. `find_path`'s hop names cost one inventory batch read per call, whatever the hop count, pinned at unit level (`test_a_path_with_many_hops_is_named_in_one_read_of_at_most_the_batch_cap`, AI-TOOL-16); a run list costs one such read and one driver read per distinct driver, at most 8 at once (`test_the_name_reads_are_few_and_carry_the_callers_own_token`, `test_many_distinct_drivers_are_read_once_each_and_a_few_at_a_time`, AI-TOOL-17), and a conversation's seed one topology read. A windowed generation's upstream calls are bounded instead, at unit level: one inventory read and at most three availability requests per template (`test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, AI-GEN-18). The PDF and tgz readers' concurrency caps (AI-UPLOAD-22) are exercised at unit level only (`test_at_most_the_cap_of_children_run_at_once`, `test_at_most_the_cap_of_tgz_children_run_at_once`); a locust scenario of concurrent uploads against the mock (issue #1408's optional item) was left out |
 | Browser end-to-end | `tests/e2e/test_create_with_ai_playwright.py`, `test_ai_feature_gate.py`, `test_ai_generate_dialog.py`, `test_ai_generate_window_playwright.py`, `test_ai_commit_outcome_playwright.py`, `test_recipe_panel_gate.py`, `test_purpose_classify_playwright.py`, `test_tier2_playwright.py` (`test_assistant_stream_token_by_token`), `test_ai_chat_multi_turn.py` | On the AI mock stack all of them run (each skips only on a stack with no AI provider): the classify test asserts the mock's category exactly, and the chat and stream tests assert the mock's `DEFAULT_ANSWER` in each assistant bubble. `tests/e2e/test_device_config_apply_playwright.py` also opens the tab, with both assistant routes answered in the page |

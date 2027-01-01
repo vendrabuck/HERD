@@ -1214,7 +1214,7 @@ async def _run_purpose_classify_reconcile() -> None:
     One row never stands in the way of the rows behind it (issue #2648). An
     outcome of PURPOSE_CLASSIFY_ROW_OUTCOMES belongs to the row or to its
     owner: it has counted an attempt of that row, and the loop goes on, so a
-    row is in at most purpose_classify_max_attempts ticks. Any other outcome
+    row has at most purpose_classify_max_attempts of them. Any other outcome
     but "ok" says that nothing could be asked: it ends the WHOLE tick without
     touching any row, including ones later in the batch, since N more round
     trips would only confirm it, and an outage must not burn the attempts of

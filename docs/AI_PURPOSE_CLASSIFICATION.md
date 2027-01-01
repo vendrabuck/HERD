@@ -130,20 +130,28 @@ as feature-off; any other 403 is logged at WARNING as a likely internal-token
 mismatch, not silently folded into "the feature is off there".
 
 The reconciler's outcome taxonomy, all documented in
-`services/reservations/app/tasks/expiration.py`'s `_classify_purpose_one`:
+`services/reservations/app/services/purpose_service.py`'s `classify_purpose_one`:
 
 - `ok`: a suggestion was stored, or the row was already resolved.
 - `feature_off`: 403 with the disabled marker (or the legacy string), or 404
   (a mixed-version deployment where reservations was upgraded first and the
   running orchestrator does not expose this route yet). Ends the tick; no
   attempt counted.
-- `transient`: 429 (a rate limit, including this route's own daily-quota
-  429), 502/503/504 (misconfiguration or an outage, including the
-  `AI_NOT_CONFIGURED_DETAIL` 503 from `ai_is_configured()`), or any transport
-  error OTHER than a timeout. Ends the tick; no attempt counted. Without this
-  class, a quota 429 that lasts until UTC midnight would burn a row's whole
-  `purpose_classify_max_attempts` cap in three ticks despite never having had
-  a real classification attempt.
+- `unusable`, `model_timeout`, `owner_quota` (issue #2648): a 429, 502, or 503
+  whose `reason` says that the refusal is this row's own or its owner's: the
+  model answered and the answer cannot be used (`answer_unusable`,
+  `answer_cut`), its request ran out of time (`model_timeout`), or the owner's
+  daily quota is spent (`owner_quota`). Increments `purpose_classify_attempts`
+  and the tick continues: each can come back at every tick, and before, the
+  first such row stopped the classification of every row behind it. A row
+  whose owner's quota stays spent for `purpose_classify_max_attempts` ticks is
+  left alone, and needs Classify now or the backfill once the quota is back.
+- `transient`: 429/502/503/504 with any other `reason` or none (the
+  provider's own error or rate limit, an outage, no provider configured), or
+  any transport error OTHER than a timeout. Ends the tick; no attempt counted,
+  so an outage costs no row anything. An orchestrator of before issue #2648
+  sends no `reason`: until it is upgraded too, a row with an unusable answer
+  still ends every tick.
 - `timeout` (2026-09-05 amendment, issue #706 follow-up): the call raised
   `httpx.TimeoutException`. Unlike the other transient outcomes, a timeout is
   per-row evidence, not provider-wide evidence: it costs the provider up to
@@ -167,8 +175,12 @@ The reconciler's outcome taxonomy, all documented in
   finite, and no string or key holding a NUL or an unpaired surrogate), a JSON
   `null` included (issues #1543 and #1577; RES-PURPOSE-7 in
   `docs/specs/reservations.md`). Nothing is stored and the tick continues.
-  Increments `purpose_classify_attempts`; this and `timeout` are the only
-  outcomes that affect the row's attempt cap.
+  Increments `purpose_classify_attempts`.
+
+`reason` is a word of a closed set, `herd_common.purpose_refusal.PurposeRefusal`,
+beside the `detail` of every 429, 502, and 503 of the internal route:
+`{"detail": "AI classification failed", "reason": "provider_error"}`. The table
+of the words is AI-PURPOSE-14 in `docs/specs/ai-features.md`.
 
 ## The on-demand per-reservation trigger (issue #808)
 
@@ -195,8 +207,9 @@ No request body; the path carries the reservation id. Response:
 }
 ```
 
-`outcome` is exactly the taxonomy above (`ok`, `timeout`, `transient`,
-`forbidden`, `failed`); `purpose_suggestion` is the stored suggestion after
+`outcome` is the taxonomy above (`ok`, `timeout`, `transient`, `unusable`,
+`forbidden`, `failed`), with `model_timeout` and `owner_quota` answered as
+`transient`; `purpose_suggestion` is the stored suggestion after
 this call (only `ok` ever sets one) or null. Every one of those outcomes is
 still a 200: the endpoint call itself succeeded, the classification attempt
 did or did not, and `outcome` says which. The one exception is
@@ -231,7 +244,7 @@ the response is rendered as follows (wording in
 | Response | What the admin sees |
 |---|---|
 | 200 `ok` | Success toast naming the suggested category; the button leaves and the reservation and Purpose Review queries refetch |
-| 200 `timeout`, `transient`, `failed`, `forbidden` | A neutral toast with a plain sentence for that outcome and a hint to check the AI orchestrator; the button stays for a retry |
+| 200 `timeout`, `transient`, `unusable`, `failed`, `forbidden` | A neutral toast with a plain sentence for that outcome and a hint to check the AI orchestrator; the button stays for a retry |
 | 503 `purpose_classification_disabled` | The toast "Purpose classification is disabled."; the button stays |
 | 409 `already_suggested` or `not_eligible` | A plain toast; the button leaves and the queries refetch |
 | 404 or anything else | The response's string detail, else "Failed to classify purpose" |

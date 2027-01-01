@@ -2219,19 +2219,35 @@ routes in section 5; background work `purpose_classify_loop` every
   Pinned by: `services/reservations/tests/test_purpose_classify_marker.py` (`test_cancel_reservation_stamps_marker`, `test_release_reservation_stamps_marker`, `test_expiry_autocomplete_stamps_marker`, `test_provision_result_failed_stamps_marker`, `test_timeout_backstop_failed_stamps_marker`, `test_stamp_is_idempotent_on_cancel`, `test_create_flip_failure_stamps_marker`, `test_every_terminal_status_write_stamps_the_marker`, `test_no_terminal_status_is_written_outside_the_cas_helpers`); `services/reservations/tests/test_expiration_hold_invariant.py` (`test_expired_pending_row_is_failed_not_activated`)
 - **RES-PURPOSE-5.** Each sweep tick takes up to `PURPOSE_CLASSIFY_BATCH_SIZE` stamped
   rows with no suggestion and fewer than `PURPOSE_CLASSIFY_MAX_ATTEMPTS` attempts,
-  oldest stamp first. \
+  oldest stamp first. A row whose category a person has set is taken like any other: the
+  review list compares the category with the suggestion (RES-PURPOSE-9). \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_purpose_classify_reconcile`) \
-  Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_skips_rows_at_attempt_cap`, `test_reconcile_respects_batch_size`, `test_reconcile_oldest_requested_first`, `test_reconcile_ignores_rows_not_yet_requested`, `test_reconcile_batch_is_filled_only_by_eligible_rows`)
-- **RES-PURPOSE-6.** A feature-off answer (403 with the disabled marker, or 404), a
-  transient answer (429, 502, 503, 504, or a transport error other than a timeout), or
-  a 403 without the marker ends the tick and counts no attempt. A 403 whose body does
+  Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_skips_rows_at_attempt_cap`, `test_reconcile_respects_batch_size`, `test_reconcile_oldest_requested_first`, `test_reconcile_ignores_rows_not_yet_requested`, `test_reconcile_batch_is_filled_only_by_eligible_rows`, `test_a_row_whose_category_a_person_set_is_still_classified`)
+- **RES-PURPOSE-6.** When nothing could be asked, the tick ends and no row has an attempt
+  counted, however long that lasts: a feature-off answer (403 with the disabled marker, or
+  404), a 403 without the marker, a transport error other than a timeout, and a 429, 502,
+  503, or 504 whose `reason` (AI-PURPOSE-14) is `not_configured`, `provider_unreachable`, or
+  `provider_error`, or is missing or no word of the set. So while an ai-orchestrator
+  of before issue #2648 runs beside this service, a row whose own answer is a 502 still
+  ends every tick, as it did; no row loses an attempt to it. A 403 whose body does
   not parse (not JSON, not UTF-8, or nested deeper than the decoder's recursion limit)
-  carries no marker (issue #1577). \
-  Enforced in: `services/reservations/app/tasks/expiration.py` (`_PURPOSE_CLASSIFY_TICK_ENDING_OUTCOMES`); `services/reservations/app/services/purpose_service.py` (`classify_purpose_one`) \
-  Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_403_structured_marker_ends_tick_without_touching_any_row`, `test_reconcile_transient_status_ends_tick_without_bump`, `test_reconcile_403_bad_token_is_not_feature_off`, `test_reconcile_transport_error_ends_tick_without_bump`, `test_classify_one_maps_each_answer_to_its_outcome`, `test_reconcile_ends_or_continues_the_tick_by_answer`)
-- **RES-PURPOSE-7.** A timeout, any other non-200, or a 200 whose body is not a usable
+  carries no marker (issue #1577). The provider's refusal of one reservation's own request (a
+  prompt longer than the model's context window, answered with a 400) is a `provider_error`
+  too, so that row still ends each tick. \
+  Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_purpose_classify_reconcile`); `services/reservations/app/services/purpose_service.py` (`PURPOSE_CLASSIFY_ROW_OUTCOMES`, `_OUTCOME_OF_REASON`, `_refusal_reason`, `_outcome_of_refusal`, `classify_purpose_one`) \
+  Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_403_structured_marker_ends_tick_without_touching_any_row`, `test_reconcile_transient_status_ends_tick_without_bump`, `test_reconcile_403_bad_token_is_not_feature_off`, `test_reconcile_transport_error_ends_tick_without_bump`, `test_classify_one_maps_each_answer_to_its_outcome`, `test_reconcile_ends_or_continues_the_tick_by_answer`, `test_an_hour_of_outage_costs_no_row_an_attempt`, `test_an_outage_that_begins_after_a_refused_row_costs_only_that_row`, `test_every_word_of_the_orchestrator_has_its_row`)
+- **RES-PURPOSE-7.** One row never stands in the way of the rows behind it (issue #2648).
+  A timeout, a 429, 502, 503, or 504 whose `reason` (AI-PURPOSE-14) is `answer_unusable`,
+  `answer_cut`, `model_timeout`, or `owner_quota`, any other non-200, or a 200 whose body is
+  not a usable
   suggestion counts one attempt on that row, stores nothing, and the tick continues to
-  the next row. Nothing is stored that the store, Postgres's `json` operators, or the
+  the next row. So the sweep asks for one row at most `PURPOSE_CLASSIFY_MAX_ATTEMPTS` times
+  in which the model answered, each of at most two answered model requests, until a backfill
+  gives it its attempts back; a reservation whose owner's quota stays spent for that many
+  ticks is left alone too, and needs the backfill or Classify now afterwards. The count is
+  made in the database, so two that end at the same moment are two. A refusal is logged as
+  one WARNING with its `reason`, and the action `purpose_classify_row_refused` when it
+  counts, `purpose_classify_transient` when it does not. Nothing is stored that the store, Postgres's `json` operators, or the
   response models refuse later: a 200 is a usable suggestion only when its body parses
   to a JSON object whose `top_category` is a string (issue #1543), nested no deeper than
   32 levels (the response models refuse nesting past about 255 levels, and the JSON encoder that stores the column refuses it past its recursion limit), holding no number that is not finite
@@ -2251,8 +2267,8 @@ routes in section 5; background work `purpose_classify_loop` every
   string `top_category` is judged for depth first, with the one depth walk
   (`nested_deeper_than`, issue #1906), so one nested past 32 levels that also holds a
   NUL is logged `too_deep`, never `bad_text`. \
-  Enforced in: `services/reservations/app/services/purpose_service.py` (`classify_purpose_one`, `_read_classify_body`, `_suggestion_refusal`, `_unstorable_text`, `_bump_purpose_classify_attempts`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`) \
-  Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_timeout_bumps_attempts_and_does_not_end_tick`, `test_reconcile_500_increments_attempts`, `test_classify_one_maps_each_answer_to_its_outcome`, `test_reconcile_ends_or_continues_the_tick_by_answer`, `test_reconcile_unusable_200_reaches_the_attempt_cap_without_stalling`, `test_classify_one_logs_an_unusable_200_with_fixed_fields_only`, `test_the_unusable_200_table_covers_every_json_type_and_reason`, `test_a_body_too_deep_with_another_problem_is_refused_too_deep`)
+  Enforced in: `services/reservations/app/services/purpose_service.py` (`classify_purpose_one`, `_read_classify_body`, `_suggestion_refusal`, `_unstorable_text`, `PURPOSE_CLASSIFY_ROW_OUTCOMES`, `_OUTCOME_OF_REASON`, `_outcome_of_refusal`, `_bump_purpose_classify_attempts`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`) \
+  Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_timeout_bumps_attempts_and_does_not_end_tick`, `test_reconcile_500_increments_attempts`, `test_classify_one_maps_each_answer_to_its_outcome`, `test_reconcile_ends_or_continues_the_tick_by_answer`, `test_reconcile_unusable_200_reaches_the_attempt_cap_without_stalling`, `test_classify_one_logs_an_unusable_200_with_fixed_fields_only`, `test_the_unusable_200_table_covers_every_json_type_and_reason`, `test_a_body_too_deep_with_another_problem_is_refused_too_deep`, `test_a_row_refused_for_its_own_reason_lets_the_others_through`, `test_a_batch_of_refused_rows_gives_way_once_their_attempts_are_used`, `test_a_refusal_is_logged_once_with_its_word_and_nothing_of_the_body`); `services/reservations/tests/test_purpose_classify_sweep_live_pg.py` (`test_every_owners_row_is_reached_past_every_refused_one`, `test_two_refusals_at_the_same_moment_are_two_attempts`, `test_another_writer_between_the_question_and_the_count_loses_nothing`); `tests/integration/test_purpose_review_flow.py` (`test_a_refused_reservation_does_not_stop_the_one_behind_it`)
 - **RES-PURPOSE-8.** A 200 whose body is a usable suggestion (RES-PURPOSE-7) stores it
   verbatim as the suggestion; it never writes `purpose_category`. Migration 0019 resets
   every stored suggestion that RES-PURPOSE-7's rule would refuse today, as a copy of
@@ -2265,7 +2281,7 @@ routes in section 5; background work `purpose_classify_loop` every
   sweep classifies the row again (issue #1543); every other row is left as it was.
   Until `make migrate` runs it, such a row still answers 500 on the routes that read
   it. \
-  Enforced in: `services/reservations/app/services/purpose_service.py` (`classify_purpose_one`); `services/reservations/migrations/versions/0019_purpose_suggestion_unusable_reset.py` (`upgrade`) \
+  Enforced in: `services/reservations/app/services/purpose_service.py` (`classify_purpose_one`, `_store_suggestion`); `services/reservations/migrations/versions/0019_purpose_suggestion_unusable_reset.py` (`upgrade`) \
   Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_stores_suggestion_on_200`, `test_classify_one_maps_each_answer_to_its_outcome`); `services/reservations/tests/test_purpose_suggestion_unusable_reset_migration.py` (`test_upgrade_resets_exactly_the_unusable_rows_and_runs_twice`, `test_upgrade_resets_every_unusable_row_across_batches`, `test_upgrade_honours_db_schema`); `services/reservations/tests/test_purpose_classify_trigger.py` (`test_a_row_stored_before_the_fix_answers_after_migration_0019`); `services/reservations/tests/test_purpose_suggestion_reset_live_pg.py` (`test_migration_0019_resets_exactly_the_unusable_suggestions_on_postgres`)
 - **RES-PURPOSE-9.** The review list holds rows with an undismissed suggestion whose
   category is unset or differs from the suggestion's `top_category`. \
@@ -2287,12 +2303,15 @@ routes in section 5; background work `purpose_classify_loop` every
   Pinned by: `services/reservations/tests/test_purpose_review.py` (`test_backfill_marks_terminal_rows_without_suggestion`, `test_backfill_resets_capped_rows_without_suggestion`, `test_backfill_counts_newly_marked_and_reset_rows_together`)
 - **RES-PURPOSE-13.** Classify now runs the same single-row classifier immediately,
   ignores the attempt cap, and answers 200 with the outcome word for every outcome except
-  feature-off: a 200 whose body is not a usable suggestion (RES-PURPOSE-7) is `failed`
+  feature-off. An answer of the model that cannot be used (`answer_unusable`, `answer_cut`)
+  is `unusable`, for which the user interface says that the AI's answer could not be used and
+  that it may be cut off at `AI_MAX_TOKENS`; `model_timeout` and `owner_quota` count an
+  attempt (RES-PURPOSE-7) and are answered `transient`. A 200 whose body is not a usable suggestion (RES-PURPOSE-7) is `failed`
   and stores nothing, so afterwards the review list (filtered or not), accept, dismiss,
   and the owner's `GET /{id}` and `GET /` answer as for a row with no suggestion, and
   Classify now can be run on it again (issues #1543 and #1577). \
-  Enforced in: `services/reservations/app/routers/purpose_review.py` (`trigger_purpose_classify`) \
-  Pinned by: `services/reservations/tests/test_purpose_classify_trigger.py` (`test_trigger_ignores_the_attempt_cap`, `test_trigger_200_timeout_bumps_attempts`, `test_trigger_503_feature_off`, `test_trigger_answers_the_outcome_word_for_every_answer`, `test_every_reader_answers_after_classify_now_gets_an_unusable_200`)
+  Enforced in: `services/reservations/app/routers/purpose_review.py` (`trigger_purpose_classify`); `services/reservations/app/services/purpose_service.py` (`outcome_for_classify_now`); `frontend/src/lib/purposeClassify.ts` (`PURPOSE_CLASSIFY_OUTCOME_MESSAGES`) \
+  Pinned by: `services/reservations/tests/test_purpose_classify_trigger.py` (`test_trigger_ignores_the_attempt_cap`, `test_trigger_200_timeout_bumps_attempts`, `test_trigger_503_feature_off`, `test_trigger_answers_the_outcome_word_for_every_answer`, `test_every_reader_answers_after_classify_now_gets_an_unusable_200`); `frontend/src/test/lib/purposeClassify.test.ts` (`the sentence of an answer that could not be used (RES-PURPOSE-13)`)
 - **RES-PURPOSE-14.** Every purpose review route is admin-only. \
   Enforced in: `services/reservations/app/routers/purpose_review.py` (`require_admin`) \
   Pinned by: `services/reservations/tests/test_purpose_review.py` (`test_review_list_is_admin_only`, `test_accept_is_admin_only`, `test_backfill_is_admin_only`, `test_every_purpose_review_route_refuses_a_non_admin`); `services/reservations/tests/test_purpose_classify_trigger.py` (`test_trigger_is_admin_only`)
