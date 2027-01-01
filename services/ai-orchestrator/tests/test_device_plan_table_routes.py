@@ -7,6 +7,7 @@ import logging
 import re
 import uuid
 from collections import Counter
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import anthropic
@@ -350,6 +351,7 @@ FOREIGN = "10.66.66.66"
         (_reply(("draft_devices", {"devices": [{"name": FOREIGN}]})), "mapping_unreadable"),
         (_reply(MAP, stop_reason="max_tokens"), "answer_cut"),
         (_reply(MAP, stop_reason="other"), "mapping_unreadable"),
+        (replace(_reply((MAP[0], {})), input_fault="unreadable"), "mapping_unreadable"),
         ({**HONEST, "rows": [{"name": "x", "ip": FOREIGN}]}, "mapping_unreadable"),
         (
             {**HONEST, "fields": [{"column": 2, "field": "ip", "value": FOREIGN}]},

@@ -162,10 +162,13 @@ async def test_nothing_of_a_cut_reply_is_read_whatever_it_holds(build, reason, n
 
 @pytest.mark.parametrize("name", sorted(METHODS))
 @pytest.mark.parametrize("reason", UNKNOWN)
-async def test_an_unknown_reason_over_arguments_that_end_in_the_middle_is_no_answer(reason, name):
+@pytest.mark.parametrize("build", [_anthropic_reply, _openai_reply])
+async def test_an_unknown_reason_over_arguments_that_end_in_the_middle_is_no_answer(
+    build, reason, name
+):
     whole = json.dumps(METHODS[name][2])
     for given in (whole[:-4], "", None, "[]"):
-        answer = await _ask(name, _openai_reply(name, reason, given))
+        answer = await _ask(name, build(name, reason, given))
         assert type(answer) is AIReplyNotWholeError
 
 
@@ -186,11 +189,21 @@ async def test_an_unknown_reason_over_a_key_given_twice_is_read_as_any_such_call
         assert answer == METHODS[name][3] | {"explanation": "e"}
 
 
-@pytest.mark.parametrize("reason", ["stop", "tool_calls"])
-async def test_arguments_that_are_no_json_in_a_reply_that_ended_are_read_as_empty(reason):
-    """As before (AI-PROV-18): the loops of a recipe and of a classification ask again."""
-    for name in ("draft_recipe", "classify_purpose"):
-        assert await _ask(name, _openai_reply(name, reason, '{"a": 1, "b"')) == {}
+@pytest.mark.parametrize(
+    ("build", "reason"),
+    [
+        *((_openai_reply, reason) for reason in ("stop", "tool_calls", "function_call")),
+        *((_anthropic_reply, reason) for reason in ("end_turn", "tool_use", "stop_sequence")),
+    ],
+)
+async def test_arguments_that_are_no_json_in_a_reply_that_ended_are_read_as_empty(build, reason):
+    """On both classes, and the reply says so (AI-PROV-18): the loops of a recipe and of a
+    classification ask again."""
+    for given in ('{"a": 1, "b"', "", None, [], [["driver_py", "x"]], 7):
+        for name in ("draft_recipe", "classify_purpose"):
+            reply = build(name, reason, given)
+            assert reply.input_fault == "unreadable"
+            assert await _ask(name, reply) == {}
 
 
 TEXT = json.dumps(METHODS["propose_topology"][2])
@@ -204,12 +217,6 @@ async def test_a_topology_in_text_is_read_unless_the_reply_is_refused(build, rea
         assert type(answer) is AIError
     else:
         _assert_is(answer, READ if judged is DOUBTED else judged, "propose_topology")
-
-
-async def test_an_input_of_another_shape_in_a_reply_that_ended_is_the_providers_error():
-    """Only of a cut reply is an input of no use left out of sight."""
-    with pytest.raises(ValueError):
-        _anthropic_reply("draft_recipe", "tool_use", '{"driver_py": "x"}')
 
 
 # --- Equal calls ------------------------------------------------------------------------

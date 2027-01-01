@@ -3,9 +3,11 @@
 The bounded draft-validate-repair loop: ask the model for a recipe package,
 assemble it, send it to execution's internal validate-package endpoint, and
 on a red report feed the errors back to the model, up to
-settings.ai_recipe_max_attempts total attempts. The final draft persists
-regardless of color; a red report is presentable and the reviewing admin
-sees exactly what failed.
+settings.ai_recipe_max_attempts total attempts. The last draft the model gave
+persists regardless of color; a red report is presentable and the reviewing
+admin sees exactly what failed. An answer without a readable driver.py is no
+draft: it is never validated or stored, and a run with no draft at all stores
+nothing (AI-RECIPE-9).
 
 Trust properties enforced here rather than trusted from the model:
 - connection_type, supports_dry_run, and provenance (generated_by,
@@ -39,6 +41,21 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 RECIPE_VALIDATOR_UNREACHABLE_DETAIL = "Recipe validator is unreachable"
+
+# No attempt of the run gave a draft (AI-RECIPE-13).
+RECIPE_DRAFT_UNREADABLE_DETAIL = (
+    "The AI gave no draft that could be read, so no draft was stored. Try again, or ask for a "
+    "shorter recipe."
+)
+RECIPE_REFINE_UNREADABLE_DETAIL = (
+    "The AI gave no draft that could be read, so the draft was not changed. Try again, or ask "
+    "for a shorter recipe."
+)
+# What the model is told after an answer that held no draft.
+_NO_DRAFT_FEEDBACK = (
+    "your last draft_recipe call could not be read: its arguments were not a JSON object that "
+    "holds the text of driver_py"
+)
 
 # A compact, complete reference recipe modeled on drivers/mock_hypervisor/,
 # embedded so the drafting prompt is self-contained in the container (the
@@ -323,7 +340,7 @@ async def author_recipe(
 
     await end_read_transaction(db)
     try:
-        driver_py, metadata, explanation, report, attempts = await _draft_until_valid(
+        drafted = await _draft_until_valid(
             ai,
             draft_id=draft_id,
             prompt=prompt,
@@ -333,6 +350,11 @@ async def author_recipe(
             feedback=feedback,
             total_usage=total_usage,
         )
+        if drafted is None:
+            raise RecipeAuthorError(
+                502,
+                RECIPE_REFINE_UNREADABLE_DETAIL if existing else RECIPE_DRAFT_UNREADABLE_DETAIL,
+            )
     except (RecipeAuthorError, AIError) as exc:
         # Issue #1034: attach everything the run spent (earlier attempts plus
         # whatever the failing call reported) so the route meters it.
@@ -343,7 +365,8 @@ async def author_recipe(
         exc.usage = spent
         raise
 
-    valid = bool(report and report.get("valid"))
+    driver_py, metadata, explanation, report, attempts = drafted
+    valid = bool(report.get("valid"))
     if existing:
         draft = existing
         draft.prompt = prompt
@@ -351,7 +374,7 @@ async def author_recipe(
         draft.driver_py = driver_py
         draft.driver_metadata_json = json.dumps(metadata)
         draft.explanation = explanation
-        draft.validation_json = json.dumps(report) if report is not None else None
+        draft.validation_json = json.dumps(report)
         draft.valid = valid
         draft.attempts = draft.attempts + attempts
         draft.model = settings.ai_model
@@ -364,7 +387,7 @@ async def author_recipe(
             driver_py=driver_py,
             driver_metadata_json=json.dumps(metadata),
             explanation=explanation,
-            validation_json=json.dumps(report) if report is not None else None,
+            validation_json=json.dumps(report),
             valid=valid,
             attempts=attempts,
             model=settings.ai_model,
@@ -390,14 +413,18 @@ async def _draft_until_valid(
     previous_meta: str | None,
     feedback: str,
     total_usage: Usage,
-) -> tuple[str, dict, str | None, dict | None, int]:
+) -> tuple[str, dict, str | None, dict, int] | None:
     """The draft, validate, repair loop. Adds each attempt's usage to
     `total_usage` as it goes and returns (driver_py, metadata, explanation,
-    report, attempts) for the last attempt."""
-    driver_py = ""
-    metadata: dict = {}
-    explanation: str | None = None
-    report: dict | None = None
+    report, attempts): the last draft the model gave and the number of attempts
+    made, or None when no attempt gave one.
+
+    An answer without the text of a driver.py is no draft: arguments that were no
+    JSON object are read as an empty call (AI-PROV-18). It leaves the draft before
+    it standing, here and in what the next attempt is asked to correct.
+    """
+    drafted: tuple[str, dict, str | None, dict] | None = None
+    correction = feedback
     attempts = 0
 
     for attempt in range(1, settings.ai_recipe_max_attempts + 1):
@@ -407,11 +434,20 @@ async def _draft_until_valid(
             hypervisor_type=hypervisor_type,
             previous_driver_py=previous_py,
             previous_metadata_json=previous_meta,
-            repair_feedback=feedback,
+            repair_feedback=correction,
         )
         total_usage.add(usage)
 
-        driver_py = str(data.get("driver_py") or "")
+        driver_py = data.get("driver_py")
+        if not isinstance(driver_py, str) or not driver_py.strip():
+            correction = "\n".join(filter(None, [feedback, _NO_DRAFT_FEEDBACK]))
+            logger.warning(
+                "recipe draft attempt %s held no readable driver.py",
+                attempt,
+                extra={"draft_id": str(draft_id)},
+            )
+            continue
+
         explanation = str(data.get("explanation") or "") or None
         model_metadata = data.get("driver_metadata")
         metadata = build_metadata(
@@ -420,17 +456,18 @@ async def _draft_until_valid(
 
         package_b64 = assemble_package_b64(driver_py, metadata)
         report = await validate_with_execution(package_b64)
+        drafted = (driver_py, metadata, explanation, report)
         if report.get("valid"):
             break
 
         # Seed the next round with this attempt's files and the report.
         previous_py = driver_py
         previous_meta = json.dumps(metadata)
-        feedback = _report_feedback(report)
+        feedback = correction = _report_feedback(report)
         logger.info(
             "recipe draft attempt %s failed validation",
             attempt,
             extra={"draft_id": str(draft_id)},
         )
 
-    return driver_py, metadata, explanation, report, attempts
+    return (*drafted, attempts) if drafted else None

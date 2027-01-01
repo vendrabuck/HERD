@@ -239,6 +239,11 @@ BROKEN_REPLIES = {
         (502, "proposal_unreadable"),
         12,
     ),
+    "arguments that are no JSON": (
+        ProviderResponse([ToolUseBlock("t1", ONE, {})], "tool_use", Usage(7, 5), "m", "unreadable"),
+        (502, "proposal_unreadable"),
+        12,
+    ),
     "text alone": (_reply(text="Which?", stop_reason="end_turn"), (502, "assistant_failed"), 12),
     "nothing": (_reply(stop_reason="end_turn"), (502, "assistant_failed"), 12),
     "cut": (_reply(ONE, stop_reason="max_tokens"), (502, "answer_cut"), 12),

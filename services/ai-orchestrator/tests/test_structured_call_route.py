@@ -51,6 +51,11 @@ from app.services.ai_client import (
 from app.services.inventory_client import InventorySummary
 from app.services.providers.anthropic_provider import AnthropicProvider
 from app.services.providers.openai_provider import OpenAICompatProvider
+from app.services.purpose_classifier import NO_USABLE_DISTRIBUTION_DETAIL
+from app.services.recipe_author import (
+    RECIPE_DRAFT_UNREADABLE_DETAIL,
+    RECIPE_REFINE_UNREADABLE_DETAIL,
+)
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
@@ -677,3 +682,95 @@ async def test_a_cut_second_attempt_ends_the_run_and_the_stored_draft_stays(wire
     after, booked = await _stored()
     assert after == before and after["recipe_drafts"]
     assert booked - spent == 20
+
+
+# --- A call whose arguments are no JSON object, in a reply that ended by itself -----------
+
+BAD_REPORT = {**GOOD_REPORT, "valid": False, "structural": {"passed": False, "errors": ["no"]}}
+# Every word under which the judgment reads a reply as whole.
+ENDINGS = {
+    "anthropic": ["end_turn", "tool_use", "stop_sequence"],
+    "openai": ["stop", "tool_calls", "function_call"],
+}
+# What the person reads, and how many requests the model got. A call of the plans of devices is
+# refused the same way in their own files.
+UNREADABLE = {
+    "generate": ("AI returned a response that did not match the expected schema", 1),
+    "suggest-identity": ("AI returned a malformed suggestion", 1),
+    "recipe-draft": (
+        "The AI gave no draft that could be read, so no draft was stored. Try again, or ask for "
+        "a shorter recipe.",
+        3,
+    ),
+    "recipe-refine": (
+        "The AI gave no draft that could be read, so the draft was not changed. Try again, or "
+        "ask for a shorter recipe.",
+        3,
+    ),
+    "classify-preview": (NO_USABLE_DISTRIBUTION_DETAIL, 2),
+    "classify-internal": (NO_USABLE_DISTRIBUTION_DETAIL, 2),
+}
+
+
+def _validator(*reports: dict):
+    return patch(
+        "app.services.recipe_author.validate_with_execution", new=AsyncMock(side_effect=reports)
+    )
+
+
+def test_the_sentences_of_an_unreadable_draft_are_the_ones_the_routes_answer():
+    assert UNREADABLE["recipe-draft"][0] == RECIPE_DRAFT_UNREADABLE_DETAIL
+    assert UNREADABLE["recipe-refine"][0] == RECIPE_REFINE_UNREADABLE_DETAIL
+
+
+@pytest.mark.parametrize("wire_name", sorted(WIRES))
+@pytest.mark.parametrize("route", sorted(UNREADABLE))
+async def test_nothing_of_a_call_without_readable_arguments_is_stored(
+    wire_name, route, monkeypatch
+):
+    """Arguments that stop before their end, none, and JSON that is no object, one of them a
+    list Python would take for an object."""
+    monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 10**6)
+    tool, whole, *_ = ROUTES["recipe-draft" if route == "recipe-refine" else route]
+    detail, requests = UNREADABLE[route]
+    for reason in ENDINGS[wire_name]:
+        for given in (json.dumps(whole)[:-5], "", None, [], [list(whole.items())[0]]):
+            replies = [Calls((given,), reason)] * requests
+            wire, request = await _request_of(wire_name, route, replies)
+            before, spent = await _stored()
+            with _validator():  # It is asked about nothing.
+                status, body = await _post(request)
+            assert (status, body) == (502, {"detail": detail}), (reason, given)
+            assert len(wire.requests) == requests
+            after, booked = await _stored()
+            assert after == before
+            assert booked - spent == 10 * requests
+
+
+@pytest.mark.parametrize("wire_name", sorted(WIRES))
+@pytest.mark.parametrize("place", [0, 1, 2])
+async def test_a_refinement_with_one_unreadable_attempt_stores_the_last_readable_one(
+    wire_name, place, monkeypatch
+):
+    monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 10**6)
+    end = ENDED[wire_name]
+    replies = [
+        Calls(({**RECIPE, "driver_py": f"draft {n}", "explanation": f"about {n}"},), end)
+        for n in range(3)
+    ]
+    replies[place] = Calls((json.dumps(RECIPE)[:-5],), end)
+    wire, request = await _request_of(wire_name, "recipe-refine", replies)
+    _before, spent = await _stored()
+    with _validator(*[BAD_REPORT] * 2):
+        status, body = await _post(request)
+    last = 1 if place == 2 else 2
+    assert (status, body["driver_py"], body["explanation"]) == (
+        200,
+        f"draft {last}",
+        f"about {last}",
+    )
+    assert body["valid"] is False and body["validation"] == BAD_REPORT
+    assert body["attempts"] == 4, "one of the first run, and every attempt of this one"
+    assert len(wire.requests) == 3
+    _after, booked = await _stored()
+    assert booked - spent == 30

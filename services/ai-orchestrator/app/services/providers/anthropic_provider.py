@@ -28,6 +28,7 @@ from app.services.llm_provider import (
     AIError,
     AIProviderUnavailableError,
     ContentBlock,
+    InputFault,
     Message,
     ProviderResponse,
     StopReason,
@@ -282,21 +283,26 @@ def _tool_choice_to_anthropic(c: ToolChoice) -> dict[str, Any] | None:
 
 def _response_from_anthropic(sdk_msg: Any, model: str) -> ProviderResponse:
     content: list[ContentBlock] = []
-    stop_reason = _stop_reason_from_anthropic(getattr(sdk_msg, "stop_reason", None))
+    input_fault: InputFault | None = None
     for block in sdk_msg.content:
         block_type = getattr(block, "type", None)
         if block_type == "text":
             content.append(TextBlock(text=block.text))
         elif block_type == "tool_use":
+            # An endpoint that could not parse what the model wrote may send the text it had,
+            # a null, or a list (AI-PROV-18).
+            readable = isinstance(block.input, dict)
+            if not readable:
+                input_fault = "unreadable"
             content.append(
                 ToolUseBlock(
-                    id=block.id, name=block.name, input=_input_of_call(block.input, stop_reason)
+                    id=block.id, name=block.name, input=dict(block.input) if readable else {}
                 )
             )
         # Unknown block types are dropped silently, matching prior behavior.
     return ProviderResponse(
         content=content,
-        stop_reason=stop_reason,
+        stop_reason=_stop_reason_from_anthropic(getattr(sdk_msg, "stop_reason", None)),
         usage=Usage(
             input_tokens=getattr(sdk_msg.usage, "input_tokens", 0),
             output_tokens=getattr(sdk_msg.usage, "output_tokens", 0),
@@ -310,15 +316,8 @@ def _response_from_anthropic(sdk_msg: Any, model: str) -> ProviderResponse:
             cache_read_input_tokens=getattr(sdk_msg.usage, "cache_read_input_tokens", 0) or 0,
         ),
         raw_model=model,
+        input_fault=input_fault,
     )
-
-
-def _input_of_call(given: Any, stop_reason: StopReason) -> dict[str, Any]:
-    """The input of a call as the endpoint sent it. Of a cut call an endpoint may send the
-    text it had; that is no input, and the reply must still be told as a cut one."""
-    if stop_reason == "max_tokens" and not isinstance(given, dict):
-        return {}
-    return dict(given or {})
 
 
 # Every reason of the SDK's `StopReason` (anthropic/types/stop_reason.py).

@@ -209,8 +209,8 @@ class ProviderResponse:
     stop_reason: StopReason
     usage: Usage
     raw_model: str
-    # The worst fault of the calls' inputs. Seen where the provider hands the input over as
-    # the text the model wrote (OpenAI).
+    # The worst fault of the calls' inputs. A repeated key is seen only where the provider
+    # hands the input over as the text the model wrote (OpenAI).
     input_fault: InputFault | None = None
 
 

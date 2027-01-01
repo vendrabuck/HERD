@@ -335,6 +335,12 @@ def _reply(*tools: str, stop_reason: str = "tool_use", text: str = "") -> Provid
     )
 
 
+def _unreadable(tool: str, stop_reason: str = "tool_use") -> ProviderResponse:
+    """A call whose arguments were no JSON object, as both provider classes hand it on."""
+    call = ToolUseBlock("t1", tool, {})
+    return ProviderResponse([call], stop_reason, Usage(7, 5), "m", "unreadable")
+
+
 @pytest.mark.parametrize(
     ("answer", "code"),
     [
@@ -346,8 +352,20 @@ def _reply(*tools: str, stop_reason: str = "tool_use", text: str = "") -> Provid
         (_reply("import_devices"), "answer_unreadable"),
         (_reply("draft_devices", "draft_devices", stop_reason="max_tokens"), "answer_cut"),
         (_reply(text="Which rack?", stop_reason="end_turn"), "assistant_failed"),
+        (_unreadable("draft_devices"), "answer_unreadable"),
+        (_unreadable("draft_devices", "end_turn"), "answer_unreadable"),
     ],
-    ids=["two", "three", "another-first", "another-last", "another-alone", "two-cut", "text"],
+    ids=[
+        "two",
+        "three",
+        "another-first",
+        "another-last",
+        "another-alone",
+        "two-cut",
+        "text",
+        "no-json",
+        "no-json-ended",
+    ],
 )
 async def test_a_reply_that_is_not_one_whole_list_is_never_a_shorter_plan(
     world, monkeypatch, answer, code
