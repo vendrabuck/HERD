@@ -24,7 +24,7 @@ from fastapi import HTTPException
 from herd_common import rehearsal as rehearsal_module
 from herd_common.pg_live_suite import pg_live_target
 from herd_common.rehearsal import TURN_NOT_REACHED_DETAIL, rehearsal_session, turn_key
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -34,6 +34,8 @@ PG_DSN = _PG.dsn
 pytestmark = pytest.mark.skipif(_PG.skip_reason is not None, reason=_PG.skip_reason or "")
 
 RACE_ROUNDS = 20
+# The queue of this process, which the fixture below takes away from the other tests.
+_process_queue = rehearsal_module._queue
 
 
 @pytest.fixture(autouse=True)
@@ -197,6 +199,28 @@ async def test_the_bound_is_for_the_turn_and_not_for_the_rows(sessions, turn, mo
         assert (refused.value.status_code, refused.value.detail) == (409, TURN_NOT_REACHED_DETAIL)
         assert time.monotonic() - begun >= 0.25
         assert await _locks(sessions, turn) == [True]
+
+
+async def test_the_wait_in_the_queue_counts_for_the_bound(sessions, turn, monkeypatch):
+    """What the queue took of the bound is not given again to the wait for the lock."""
+    monkeypatch.setattr(rehearsal_module, "_queue", _process_queue)
+    monkeypatch.setattr(rehearsal_module, "REHEARSAL_TURN_SECONDS", 30)
+    bounds = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if "set_config" in statement:
+            bounds.append(parameters[0])
+
+    event.listen(sessions.kw["bind"].sync_engine, "before_cursor_execute", record)
+    queue = _process_queue(turn)
+    await queue.acquire()
+    waiting = asyncio.create_task(_rehearse(sessions, turn))
+    await asyncio.sleep(0.5)
+    queue.release()
+    await asyncio.wait_for(waiting, 20)
+    bound, rows = bounds
+    assert rows == "7s"
+    assert 1 <= int(bound.removesuffix("ms")) <= 29_600
 
 
 async def test_another_service_does_not_wait(sessions, turn):

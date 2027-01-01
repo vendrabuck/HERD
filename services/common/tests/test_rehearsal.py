@@ -275,7 +275,7 @@ async def test_work_ends_with_its_client_and_is_cleaned_up_first():
     asyncio.get_running_loop().call_later(0.01, client.gone.set)
     with pytest.raises(HTTPException) as raised:
         await asyncio.wait_for(while_client_waits(client.request, work.run()), 5)
-    assert raised.value.status_code == CLIENT_LEFT_STATUS
+    assert raised.value.status_code == CLIENT_LEFT_STATUS == 499
     assert work.log == ["cleaned up"]
     assert len(asyncio.all_tasks()) == 1
 

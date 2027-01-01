@@ -1968,7 +1968,7 @@ inside the dialog) is INV-BULK-17 in `inventory.md`, not a rule here.
   beside a dry run: a JSON dry run that changes two topologies of one name in the opposite
   order of their ids, beside a CSV commit of both. \
   Enforced in: `services/common/herd_common/rehearsal.py` (`rehearsal_session`, `while_client_waits`); `services/cabling/app/services/bulk_service.py` (`import_topologies`, `_import_topology_groups`, `REHEARSAL_TURN`); `services/cabling/app/routes/bulk.py` (`import_topologies_endpoint`) \
-  Pinned by: `services/cabling/tests/test_rehearsals_take_turns_live_pg.py` (`test_two_dry_runs_at_once_each_say_what_they_say_alone`, `test_a_commit_beside_a_dry_run_gets_what_it_gets_alone`, `test_topologies_of_one_name_are_locked_in_one_order`, `test_a_dry_run_that_lost_its_connection_takes_a_new_turn`, `test_a_turn_that_does_not_come_and_a_client_that_leaves`)
+  Pinned by: `services/cabling/tests/test_rehearsals_take_turns_live_pg.py` (`test_two_dry_runs_at_once_each_say_what_they_say_alone`, `test_a_commit_beside_a_dry_run_gets_what_it_gets_alone`, `test_topologies_of_one_name_are_locked_in_one_order`, `test_a_dry_run_that_lost_its_connection_takes_a_new_turn`, `test_a_turn_that_does_not_come_and_a_client_that_leaves`); `tests/unit/test_rehearsal_turns.py` (`test_each_service_has_one_turn_of_its_own`)
 
 **Out of scope.** Device and inventory template import is `inventory.md`.
 
