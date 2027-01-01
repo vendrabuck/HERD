@@ -1,6 +1,6 @@
 # Configuring HERD's AI provider
 
-HERD's AI features (`/api/ai/generate`, `/api/ai/templates/suggest-identity`, `/api/ai/reservations/{id}/assistant`, recipe drafting, and purpose classification) are powered by a pluggable LLM provider. You select the backend with `AI_PROVIDER` and HERD adapts: `anthropic` calls the Anthropic API; `openai_compat` calls any OpenAI-compatible chat-completions endpoint, including vLLM, Ollama, LM Studio, OpenAI proper, and Azure OpenAI.
+HERD's AI features (`/api/ai/generate`, `/api/ai/templates/suggest-identity`, `/api/ai/reservations/{id}/assistant`, recipe drafting, device plans, and purpose classification) are powered by a pluggable LLM provider. You select the backend with `AI_PROVIDER` and HERD adapts: `anthropic` calls the Anthropic API; `openai_compat` calls any OpenAI-compatible chat-completions endpoint, including vLLM, Ollama, LM Studio, OpenAI proper, and Azure OpenAI.
 
 This document covers the operational steps to switch providers on a running deployment. For the env-var reference, see [ENV_VARS.md](ENV_VARS.md). For the user-facing flows, see [AI_GENERATE.md](AI_GENERATE.md) and [AI_ASSISTANT.md](AI_ASSISTANT.md).
 

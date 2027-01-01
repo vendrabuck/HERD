@@ -95,20 +95,21 @@
     </ol>
     <p>There is no fixed format. One device on a line, with its name first, is the easiest to compare with the plan afterwards:</p>
     <div class="cmd"><code>rack12-leaf-01 192.0.2.121 rack=12<br>rack12-leaf-02 192.0.2.122 rack=12 port=2222</code></div>
-    <p>When no plan can be made, the page says why above the button and keeps your text. A text that names no device answers "The assistant found no device in the text, so no plan was made. Name the devices to create." More than 50 devices answers "The text describes more than 50 devices, and one plan holds at most 50. No plan was made. Split the list and draft each part." No device is ever left out of a plan because the list was too long.</p>
+    <p>When no plan can be made, the page says why above the button and keeps your text. A text that names no device answers "The assistant found no device in the text, so no plan was made. Name the devices to create." More than 50 devices answers "The text describes more than 50 devices, and one plan holds at most 50. No plan was made. Split the list and draft each part."</p>
 
     <h2 class="sec" id="sent">Before you paste</h2>
     <p class="sectitle">What the AI model is sent</p>
     <ul class="list">
-      <li><b>Sent:</b> your text, the template's name, and its fields (label, key, type, options, whether a field is required, and whether the template fills it). When you refine a plan, its rows and your remark go too.</li>
+      <li><b>Sent:</b> your text, the template's name, and its fields (label, key, type, options, whether a field is required, and whether the template fills it). When you refine a plan, its rows and your remark are sent in place of your text, which HERD no longer has.</li>
       <li><b>Never sent:</b> the template's password fields, the default value of any field, the passwords you type in the review, and the devices you already have.</li>
       <li><b>Your text is not stored.</b> HERD keeps the rows, not what you pasted. The assistant's own explanation can repeat a part of your text; only you can read it, and it is removed when you confirm the plan.</li>
     </ul>
-    <p><b>Leave passwords out of the text.</b> HERD looks for a word such as "password" and hides everything from the credential after it to the end of that line. This has two limits. It cannot know a password with no such word before it on the line, for example one in a column of a pasted table, so that one reaches the model. And where it does hide one, the rest of the line is lost too, an address included. The plan then says "HERD hid a credential from the AI model, and with it the rest of its line", with the number of each line that was cut, and shows those lines as you typed them while the page still has your text. Check what the plan says of them.</p>
+    <p><b>Leave passwords out of the text.</b> HERD looks for a word such as "password" and hides everything from the credential after it to the end of that line. This has two limits. It cannot know a password with no such word before it on the line, for example one in a column of a pasted table, so that one reaches the model. If the model then puts it in a value, it is stored with the plan, which every admin can read once you confirm it. And where it does hide one, the rest of the line is lost too, an address included. The plan then says "HERD hid a credential from the AI model, and with it the rest of its line", with the number of each line that was cut, and shows those lines as you typed them while the page still has your text. Check what the plan says of them.</p>
 
     <h2 class="sec" id="review">Step two</h2>
     <p class="sectitle">Read the plan</p>
     <p>The plan opens by itself once it is made. Before you see it, the inventory has rehearsed it: it ran each row through the checks it makes for a real device, and stored nothing. At the top, <b>What the assistant wrote</b> holds the AI model's own words, when it wrote any. They are an explanation, not a check. The list under it is what counts.</p>
+    <p><b>Count the rows first.</b> HERD cannot tell when the AI model leaves out a device that your text names, so no mark shows it. The number of devices stands above the list; compare it with yours.</p>
 
     <figure class="shot">
       <div class="shot-frame">
@@ -136,12 +137,12 @@
       <li><b>"missing".</b> The template requires a value here, and the plan has none. An optional field with no value reads "not given".</li>
       <li><b>"Left out".</b> The inventory refused the row, with its reason under the badge. This row is not sent when you confirm, and the create button does not count it.</li>
     </ol>
-    <p>Two more marks can stand under a name or a value: "starts or ends with a space" and "holds characters that do not show". Both are easy to paste and hard to see. When two names differ only in upper and lower case, a line above the list names them, since to HERD they are different devices.</p>
+    <p>Two more marks can stand under a name or a value: "starts or ends with a space" and "holds characters that do not show". Both are easy to paste and hard to see. A third, "the browser cannot show this number exactly", stands under a very long number: the page shows it rounded, and the device gets the number the plan holds. When two names differ only in upper and lower case, a line above the list names them, since to HERD they are different devices.</p>
     <p>A row can also be left out because it "could not be checked": the inventory's database was busy at that moment. Draft or refine again in a moment.</p>
 
     <h2 class="sec" id="refine">Step three, if you need it</h2>
     <p class="sectitle">Refine it</p>
-    <p>You do not edit a plan by hand. Under <b>Refine the plan</b>, write in <b>What should change</b> what is wrong, for example "rack12-leaf-04 has 192.0.2.124", at most 4000 characters, and click <b>Refine plan</b>. The AI model answers with the whole list again, HERD rehearses it again, and the new plan takes the place of the old one on the page.</p>
+    <p>You do not edit a plan by hand. Under <b>Refine the plan</b>, write in <b>What should change</b> what is wrong, for example "rack12-leaf-04 has 192.0.2.124", at most 4000 characters, and click <b>Refine plan</b>. The AI model answers with the whole list again, HERD rehearses it again, and the new plan takes the place of the old one on the page. The model does not get your first text again, so a remark that adds a device gives its name and its values.</p>
     <p>Read the whole list again, not only the row you asked about, because the model may have changed another. HERD marks what is different:</p>
     <ul class="list">
       <li>"changed, was" and the value before, on each value that changed.</li>
@@ -209,7 +210,7 @@
     </ol>
     <p>Two results are not in this figure:</p>
     <ul class="list">
-      <li><b>Not known.</b> The inventory's answer did not arrive, or its database failed on that device. This is not a failure: the device may exist. HERD looks for it each time the plan is opened, and <b>Look again</b> does so at once. Do not enter the device by hand before you have looked.</li>
+      <li><b>Not known.</b> The inventory's answer did not arrive, or its database failed on that device. This is not a failure: the device may exist. HERD looks for it each time the plan is opened, and <b>Look again</b> does so at once. Do not enter the device by hand before you have looked. A device the inventory does not have can stay Not known for good, and <b>Plan the rest again</b> does not take it: if it is still not in the inventory some minutes later, draft it again. That makes no second device, since the inventory refuses a name it has.</li>
       <li><b>Existing device changed.</b> This must never happen, since the page asks the inventory only for new devices. If you see it, check the devices that the red line above the results names, and tell whoever runs your HERD.</li>
     </ul>
     <p>If the connection drops while you draft or confirm, the page does not say that it failed, because it cannot know. It says "No usable answer came back", keeps reading, and shows the results, or a link to the plan, once HERD has them. Confirming again is safe: a plan is written once.</p>
