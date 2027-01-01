@@ -201,6 +201,23 @@ async def test_the_bound_is_for_the_turn_and_not_for_the_rows(sessions, turn, mo
         assert await _locks(sessions, turn) == [True]
 
 
+async def test_a_connection_lost_while_it_waits_is_no_turn_not_reached(sessions, turn):
+    """Only the bound is answered with the 409; any other failure stays what it is."""
+    async with sessions() as holder:
+        await holder.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": turn_key(turn)})
+        waiting = asyncio.create_task(_rehearse(sessions, turn))
+        await _until_locks_are(sessions, turn, [True, False])
+        await holder.execute(
+            text(
+                "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' "
+                "AND NOT granted AND objid::bigint = :low AND classid::bigint = :high"
+            ),
+            {"low": turn_key(turn) & 0xFFFFFFFF, "high": turn_key(turn) >> 32},
+        )
+        with pytest.raises(DBAPIError):
+            await asyncio.wait_for(waiting, 20)
+
+
 async def test_the_wait_in_the_queue_counts_for_the_bound(sessions, turn, monkeypatch):
     """What the queue took of the bound is not given again to the wait for the lock."""
     monkeypatch.setattr(rehearsal_module, "_queue", _process_queue)
