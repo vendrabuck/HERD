@@ -15,6 +15,9 @@ Shape, and why it is this shape:
     held that long would pin a connection and a transaction per row in flight. A
     stamp costs one short transaction, and a process that dies mid-drive leaves a
     stamp that expires by itself: no reaper, no heartbeat, no liveness protocol.
+  - An L3 pin is driven with one call for each of its routes under one claim. The claim is no
+    longer for it: the pass that drives the pin renews it between its calls
+    (`l3_call_margin`, `wiring_step.keep_l3_step`, WIRE-CLAIM-13).
   - An L2 join is claimed by the write that starts it, in every pass, the reconcile's too
     (`l2_join_start`, WIRE-L2-9); what follows is the claim of every other drive.
   - The claim is taken PER ROW, immediately before that row's own driver call, not

@@ -23,6 +23,10 @@ claim ends with the record of the outcome, or with a save or a teardown that rai
 (`ParkHolds.driven`). A pass that was cancelled leaves it, since the call may still be running on
 its worker thread, and so does a retry that raised.
 
+An L3 step is every route call of one switch under one claim, which is as short as any row's. So
+the pass asks `keep_l3_step` before each call, which renews the claim when little is left of it
+and stops the pass when another one has taken the pin (WIRE-CLAIM-13).
+
 An L2 join is started by `l2_join_start.start_l2_join`, which also picks the allocation, and
 commits through `commit_start` here. A VLAN's definition has no row of its own: the
 allocation says it, in `switch_device_ids` before the create and in `created_switch_ids`

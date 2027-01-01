@@ -3442,22 +3442,21 @@ RES-FORK-18).
 
 **What it does.** The automatic retry and the owner's Retry button never send the same
 command to a switch at the same time: whichever reaches a row first holds it for as long
-as its drive can take (a few minutes for one row, longer for a switch with many routes),
+as its claim lasts (a few minutes, renewed between the calls of a switch with many routes),
 and the other skips it.
 
 **Surfaces.** `services/execution/app/services/wiring_claim.py`; the claim calls in
 `_apply_one_port_action`, `_apply_one_vlan_action`, and `_apply_l3_adjacency`. The stamp
-transitions are WIRE-CLAIM-1 to WIRE-CLAIM-3.
+transitions are WIRE-CLAIM-1 to WIRE-CLAIM-3 and WIRE-CLAIM-13.
 
 **Rules.**
 
 - **WIRE-CLAIM-4.** A retried row is claimed immediately before its own driver call (an
-  L3 pin once, before its switch's login), never at selection. Every L2 join is claimed by
-  the write that starts it, on the reconcile path as on a retry (WIRE-L2-9); the reconcile
-  claims nothing else through `WiringRowClaims`. What it holds instead is only the stale rows it
-  parks itself, through the park's hold, from the row's own step until that row's
-  removal is recorded or the pass ends (WIRE-STALE-1 to WIRE-STALE-3, #1823), and on L1
-  the FAILED rows of the pairs it connects, the same way (WIRE-CLAIM-11). \
+  L3 pin once, before its switch's login), never at selection. In every pass, a save and the
+  terminal teardown included, the write that starts a change claims its row (WIRE-STEP-1,
+  WIRE-L2-9). The reconcile also holds the stale rows it parks itself, through the park's hold,
+  from the row's own step until that row's removal is started, and the teardown the rows it
+  parked and has not reached (WIRE-STALE-1 to WIRE-STALE-3, WIRE-TEARDOWN-6, #1823). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_one_port_action`, `_apply_one_vlan_action`, `_apply_l3_adjacency`); `services/execution/app/services/wiring_claim.py` (`WiringRowClaims`) \
   Pinned by: `services/execution/tests/test_wiring_retry_claim_race_live_pg.py` (`test_a_row_selected_before_it_was_claimed_loses_the_drive_time_cas`); `services/execution/tests/test_wiring_claim.py` (`test_claim_of_none_row_id_is_always_granted`)
 - **WIRE-CLAIM-5.** A row whose claim is lost gets no execution run, no driver call, and
@@ -3621,7 +3620,7 @@ transitions are WIRE-CLAIM-1 to WIRE-CLAIM-3.
   execution runs on. Replicas on several hosts need clocks that agree to well within the
   margin. \
   Enforced in: `services/execution/app/services/wiring_claim.py` (`l3_call_margin`, `claim_left`, `WiringRowClaims`, `ParkHolds`, `renew`); `services/execution/app/services/wiring_step.py` (`keep_l3_step`, `start_l3_step`); `services/execution/app/services/nats_consumer.py` (`_drive_l3_switch`, `_keep_l3_pins`); `services/execution/app/services/route_service.py` (`owe_routes_of_a_lost_drive`, `park_stale_route_build`) \
-  Pinned by: `services/execution/tests/test_a_route_drive_renews_its_claim.py` (`test_a_pass_cut_off_after_its_first_route_frees_the_pin_after_one_claim`, `test_a_slow_pass_cut_off_later_frees_the_pin_as_soon`, `test_a_drive_of_quick_calls_renews_nothing`, `test_the_claim_of_a_live_slow_pass_never_ends`, `test_another_pass_beside_a_renewal_of_a_retry`, `test_the_end_of_the_reservation_beside_a_renewal_of_a_save`, `test_a_save_that_lost_its_claim_stops_and_is_applied_again`, `test_a_retry_that_lost_its_claim_says_in_progress`, `test_a_renewal_the_database_refuses_stops_the_pass`, `test_the_margin_decides_to_the_microsecond_whether_a_claim_is_renewed`, `test_a_claim_past_its_end_is_renewed_while_nobody_has_taken_it`, `test_a_renewal_writes_only_over_its_own_stamp`, `test_the_routes_of_a_lost_drive_are_owed_only_when_no_pin_names_them`); `services/execution/tests/test_a_route_drive_renews_its_claim_live_pg.py` (`test_a_renewal_and_another_writer_one_after_the_other`, `test_a_renewal_and_another_writer_at_the_end_of_the_claim`, `test_whole_passes_at_the_same_moment`); `services/execution/tests/test_wiring_claim.py` (`test_the_margin_an_l3_holder_keeps_at_the_defaults`, `test_the_l3_margin_covers_a_call_and_its_result_and_is_shorter_than_a_claim`, `test_an_l3_pins_claim_is_still_held_when_its_last_driver_action_finishes`, `test_with_pip_install_on_an_l3_pins_claim_outlives_one_install_per_action`, `test_a_raised_driver_timeout_still_keeps_an_l3_pins_claim_through_its_drive`, `test_an_l3_claim_ends_after_one_rows_budget_whatever_its_routes`, `test_an_l3_pins_claim_outlives_its_drive_with_overhead_just_under_the_allowance`, `test_known_limit_one_call_that_outlives_the_margin_lets_a_rival_claim`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_a_teardown_that_dies_on_a_switch_leaves_the_rows_ahead_held_one_switch_walk`, `test_a_teardown_slower_than_a_row_budget_per_switch_still_holds_the_last_row`)
+  Pinned by: `services/execution/tests/test_a_route_drive_renews_its_claim.py` (`test_a_pass_cut_off_after_its_first_route_frees_the_pin_after_one_claim`, `test_a_slow_pass_cut_off_later_frees_the_pin_as_soon`, `test_a_drive_of_quick_calls_renews_nothing`, `test_the_claim_of_a_live_slow_pass_never_ends`, `test_random_histories_on_the_clock`, `test_another_pass_beside_a_renewal_of_a_retry`, `test_the_end_of_the_reservation_beside_a_renewal_of_a_save`, `test_a_save_that_lost_its_claim_stops_and_is_applied_again`, `test_a_retry_that_lost_its_claim_says_in_progress`, `test_a_renewal_the_database_refuses_stops_the_pass`, `test_the_margin_decides_to_the_microsecond_whether_a_claim_is_renewed`, `test_a_claim_past_its_end_is_renewed_while_nobody_has_taken_it`, `test_a_renewal_writes_only_over_its_own_stamp`, `test_the_routes_of_a_lost_drive_are_owed_only_when_no_pin_names_them`); `services/execution/tests/test_a_route_drive_renews_its_claim_live_pg.py` (`test_a_renewal_and_another_writer_one_after_the_other`, `test_a_renewal_and_another_writer_at_the_end_of_the_claim`, `test_whole_passes_at_the_same_moment`); `services/execution/tests/test_wiring_claim.py` (`test_the_margin_an_l3_holder_keeps_at_the_defaults`, `test_the_l3_margin_covers_a_call_and_its_result_and_is_shorter_than_a_claim`, `test_an_l3_pins_claim_is_still_held_when_its_last_driver_action_finishes`, `test_with_pip_install_on_an_l3_pins_claim_outlives_one_install_per_action`, `test_a_raised_driver_timeout_still_keeps_an_l3_pins_claim_through_its_drive`, `test_an_l3_claim_ends_after_one_rows_budget_whatever_its_routes`, `test_an_l3_pins_claim_outlives_its_drive_with_overhead_just_under_the_allowance`, `test_known_limit_one_call_that_outlives_the_margin_lets_a_rival_claim`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_a_teardown_that_dies_on_a_switch_leaves_the_rows_ahead_held_one_switch_walk`, `test_a_teardown_slower_than_a_row_budget_per_switch_still_holds_the_last_row`)
 
 **Out of scope.** The L2 `create_vlan` pre-pass of a retry runs before any row claim (see
 section 13).

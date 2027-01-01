@@ -26,7 +26,7 @@ from sqlalchemy import event, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from tests._route_drive_stage import LEASE, ROUTE_COUNTS, Clock, RouteStage
+from tests._route_drive_stage import LEASE, ROUTE_COUNTS, Clock, ClockHistory, RouteStage
 from tests._step_stage import LONG_AGO, Trouble
 
 A_SECOND = timedelta(seconds=1)
@@ -209,6 +209,17 @@ async def test_the_end_of_the_reservation_beside_a_renewal_of_a_save(sessions, c
     stage.seconds = 0
     await stage.settle()
     assert stage.wrong == [] and stage.on_switch == set()
+
+
+@pytest.mark.parametrize("seed", range(20))
+async def test_random_histories_on_the_clock(sessions, clock, seed):
+    """Saves, retries, cuts, refused statements, and the end, with calls of any length: five
+    minutes after the last of them every pin can be driven, and no live pass loses its own."""
+    history = ClockHistory(sessions, clock, seed)
+    with history.beside_each_renewal():
+        await history.run(seed)
+    assert history.wrong == [], history.story()
+    assert history.lost == 0
 
 
 # --- a claim that was lost ---

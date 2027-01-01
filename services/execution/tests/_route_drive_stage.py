@@ -8,6 +8,7 @@ that clock, so a claim is as old as the calls since it was written. `beside_each
 another pass right before or right after the holder's renewals.
 """
 
+import random
 import sys
 import uuid
 from collections.abc import Awaitable, Callable
@@ -21,7 +22,7 @@ from app.services import nats_consumer
 from app.services.wiring_claim import WiringRowClaims, claim_budget, in_utc
 from app.services.wiring_settle import SettleRefused, settle_token, settle_wiring_row
 
-from tests._step_stage import StepStage
+from tests._step_stage import History, StepStage
 
 ROUTE_COUNTS = (1, 10, 50, 200)
 _WHO: ContextVar[str] = ContextVar("who", default="alone")
@@ -139,6 +140,24 @@ class RouteStage(StepStage):
 
         with patch.object(WiringRowClaims, "renew", _renew):
             yield
+
+
+class ClockHistory(RouteStage, History):
+    """`_step_stage.History` on the clock: every call takes up to its worst case, and the claims
+    end because their time has passed, not because a test writes them."""
+
+    def __init__(self, sessions, clock: Clock, seed: int):
+        super().__init__(sessions, clock)
+        self.times = random.Random(f"times {seed}")
+
+    def takes(self, _action: str) -> float:
+        return self.times.choice((0, self.times.uniform(0, 91)))
+
+    async def claims_end(self) -> None:
+        for action, line in self.landing:
+            self._act(action, line)
+        self.landing = []
+        self.clock.advance(LEASE.total_seconds())
 
 
 LEASE = claim_budget()
