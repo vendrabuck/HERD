@@ -22,7 +22,7 @@ import {
 } from "@/lib/devicePlans";
 import { ADMIN_NAV } from "@/lib/adminNav";
 import type { DevicePlan } from "@/types/devicePlan.types";
-import { done, FIELDS, plan, row } from "../fixtures/devicePlans";
+import { done, FIELDS, plan, row, templatePlan } from "../fixtures/devicePlans";
 
 const typed = (all: Record<string, string>, own: Record<number, Record<string, string>> = {}): TypedPasswords => ({
   all: new Map(Object.entries(all)),
@@ -104,6 +104,19 @@ describe("whether an answer is a plan (AI-PLAN-25)", () => {
     ["number", "1"],
   ])("a row whose %s is %j is not", (key, value) => {
     expect(isDevicePlan(plan({ rows: [{ ...row(1), [key]: value } as never] }))).toBe(false);
+  });
+
+  // The page would show its devices alone and confirm a template nobody saw (AI-NEW-14).
+  const creatingATemplate: [string, unknown][] = [
+    ["alone", templatePlan()],
+    ["with devices on it", templatePlan({ rows: [row(1)], devices: 1, topology_type: "PHYSICAL" })],
+    ["when only the template tells", templatePlan({ creates_template: undefined, topology_type: "PHYSICAL" })],
+    ["when only the summary tells", templatePlan({ new_template: undefined, topology_type: "PHYSICAL" })],
+    ["when only the topology type tells", { ...plan(), topology_type: null }],
+  ];
+  it.each(creatingATemplate)("a plan that creates a template is none the page can show, %s, and the list still reads it", (_how, answer) => {
+    expect(isDevicePlan(answer)).toBe(false);
+    expect(isDevicePlanPage({ items: [plan(), answer as never], total: 2, skip: 0, limit: 20 })).toBe(true);
   });
 
   it.each([null, undefined, "text", 5, [], { items: [] }, { items: [{}], total: 1 }])("%j is neither", (answer) => {
