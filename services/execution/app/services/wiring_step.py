@@ -19,8 +19,9 @@ owed already, why it is (`_removal_reason`):
   attempts cap too (`wiring_due.due_again`), and for the next save.
 
 A start counts no attempt and logs nothing: an ordinary save makes one for each change. Its
-claim ends with the record of the outcome, or with a pass that raised (`ParkHolds.driven`); a
-pass that was cancelled leaves it, since the call may still be running on its worker thread.
+claim ends with the record of the outcome, or with a save or a teardown that raised
+(`ParkHolds.driven`). A pass that was cancelled leaves it, since the call may still be running on
+its worker thread, and so does a retry that raised.
 
 An L2 join is started by `l2_join_start.start_l2_join`, which also picks the allocation, and
 commits through `commit_start` here. A VLAN's definition has no row of its own: the

@@ -1,10 +1,10 @@
 """Playwright e2e test for the Wiring tab while a switch is being asked to connect a port pair,
 and then to take it apart (WIRE-STATUS-4, WIRE-STEP-1), driven by real provisioning.
 
-The mock L1 switch takes four seconds for each driver call. The tab is opened while the connect
-is on the wire and is never reloaded: the row reads CONNECTING, turns ACTIVE, reads
-DISCONNECTING once the line is dropped, and ends RELEASED. It never reads as failed in between,
-and no retry is offered.
+The mock L1 switch takes eight seconds for each driver call. The tab is opened while the connect
+is on the wire: the row reads CONNECTING and turns ACTIVE with no reload. After a save that
+drops the line the page is loaded again: the row reads DISCONNECTING and ends RELEASED. It never
+reads as failed in between, and no retry is offered.
 """
 
 import io

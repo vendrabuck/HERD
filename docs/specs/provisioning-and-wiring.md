@@ -139,10 +139,11 @@ These are the only two status writes on an allocation; no transition leaves `REL
 
 | From | To | Performed by | Guard | Stages | Rule |
 |---|---|---|---|---|---|
-| null or in the past | now plus the claim budget (an L3 pin's sized for its whole drive) | `WiringRowClaims.claim` | row status `FAILED`, and the direction the call site drives is admitted (the row intends it, or it is a release on a frozen reservation) | nothing | WIRE-CLAIM-1, WIRE-CLAIM-3 |
-| (no row), null, in the past, or the pass's own hold or claim | the start's time plus the budget of the drive (one row's, `claim_budget(4)` for an L2 join, an L3 pin's `l3_pin_claim_budget`), never earlier than the pass's own stamp on the row | `commit_start`, in the write of a started step | the guards of the started step above | nothing | WIRE-STEP-1, WIRE-CLAIM-3 |
-| null or in the past | the park's time plus the hold: the terminal teardown's, one switch's walk of its layer's largest switch (`switch_walk_budget`); the reconcile's, one row's claim budget (an L3 pin's sized for a deprovision of its recorded routes) | `park_stale_l1_build`, `park_stale_l2_build`, `park_stale_route_build` called with `hold`, the pass's `ParkHolds` ledger, which records the row and the stamp: by the terminal teardown before its layer's first driver call, and by the wiring_changed reconcile at the row's own step in the apply (`RemovalParks.park`); on L1 and L2 also over a FAILED row already intended `RELEASED`, a lost join's owed removal included, whose other values it keeps | row status `FAILED`, read under its row lock; teardown L1 and L2: inside `write_guard` with an empty ledger, so unclaimed; L3: still intended `ACTIVE` | nothing | WIRE-CLAIM-2, WIRE-STALE-1, WIRE-STALE-2, WIRE-STALE-3, WIRE-TEARDOWN-6 |
-| the stamp the terminal teardown last wrote on a row it has not reached | the renewal's time plus one switch's walk (`switch_walk_budget` of the switch about to be driven) | `ParkHolds.renew`, called by the shared apply at the start of each switch (L3: each deprovision) with that switch and every switch not started yet, one compare-and-swap UPDATE per row; a row it matches nothing on is no longer the pass's (`ParkHolds.is_lost`) and the apply drives and writes nothing for it | `claimed_until` still equals the stamp this pass last wrote | nothing | WIRE-TEARDOWN-6 |
+| null or in the past | now plus the claim budget | `WiringRowClaims.claim` | row status `FAILED`, and the direction the call site drives is admitted (the row intends it, or it is a release on a frozen reservation) | nothing | WIRE-CLAIM-1, WIRE-CLAIM-3 |
+| (no row), null, in the past, or the pass's own hold or claim | the start's time plus the budget of the drive (one row's, `claim_budget(4)` for an L2 join), never earlier than the pass's own stamp on the row | `commit_start`, in the write of a started step | the guards of the started step above | nothing | WIRE-STEP-1, WIRE-CLAIM-3 |
+| null or in the past | the park's time plus the hold: the terminal teardown's, one switch's walk of its layer's largest switch (`switch_walk_budget`), on L3 one row's claim budget; the reconcile's, one row's claim budget | `park_stale_l1_build`, `park_stale_l2_build`, `park_stale_route_build` called with `hold`, the pass's `ParkHolds` ledger, which records the row and the stamp: by the terminal teardown before its layer's first driver call, and by the wiring_changed reconcile at the row's own step in the apply (`RemovalParks.park`); on L1 and L2 also over a FAILED row already intended `RELEASED`, a lost join's owed removal included, whose other values it keeps | row status `FAILED`, read under its row lock; teardown L1 and L2: inside `write_guard` with an empty ledger, so unclaimed; L3: still intended `ACTIVE` | nothing | WIRE-CLAIM-2, WIRE-STALE-1, WIRE-STALE-2, WIRE-STALE-3, WIRE-TEARDOWN-6 |
+| the stamp the pass that drives an L3 pin last wrote on it | the renewal's time plus one row's claim budget | `WiringRowClaims.renew`, through `keep_l3_step`, before a driver call or the record when less than `l3_call_margin` is left | `claimed_until` still equals the stamp this pass last wrote | nothing | WIRE-CLAIM-13 |
+| the stamp the terminal teardown last wrote on a row it has not reached | the renewal's time plus one switch's walk (`switch_walk_budget` of the switch about to be driven), on L3 one row's claim budget | `ParkHolds.renew`, called by the shared apply at the start of each switch (L3: each deprovision, and between its calls when less than `l3_call_margin` is left) with that switch and every switch not started yet, one compare-and-swap UPDATE per row; a row it matches nothing on is no longer the pass's (`ParkHolds.is_lost`) and the apply drives and writes nothing for it | `claimed_until` still equals the stamp this pass last wrote | nothing | WIRE-TEARDOWN-6 |
 | the stamp a retry pass's claim wrote | null | `WiringRowClaims.give_back`, when the step may not be started after all: another pass is joining the port in the same number, the reservation has ended, or the row was written since the pass read it | `claimed_until` still equals that exact stamp | nothing | WIRE-STEP-2, WIRE-L2-10 |
 | the stamp a pass's park or start wrote | null | `ParkHolds.clear`, when that teardown or reconcile pass ends (`park_holds_cleared_at_end`): a park's hold however it ended, the claim of a started step only when the pass raised | `claimed_until` still equals that exact stamp | nothing | WIRE-CLAIM-2, WIRE-STEP-1, WIRE-STALE-4, WIRE-TEARDOWN-6 |
 | null, in the past, or the writing pass's own stamp | null | every success flip, release, and failure write; never a release, a failure write, or a park over another pass's live claim. The flip `ACTIVE` of a build that landed is the exception (issue #1481) | none | nothing | WIRE-CLAIM-2, WIRE-STEP-2 |
@@ -1117,7 +1118,7 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   Pinned by: `services/execution/tests/test_l1_assignment_service.py` (`test_freeze_inserts_row_when_absent`, `test_freeze_is_idempotent`, `test_freeze_loses_race_flips_winners_row_frozen`); `services/execution/tests/test_frozen_wiring_warning.py` (`test_the_first_freeze_stamps_frozen_at_and_a_redelivery_keeps_it`, `test_freezing_a_row_that_was_not_frozen_stamps_it`, `test_a_row_frozen_before_the_column_existed_keeps_no_time`, `test_a_freeze_that_loses_its_insert_race_stamps_only_an_unfrozen_winner`); `services/execution/tests/test_wiring_record_under_state_live_pg.py` (`test_the_end_of_a_reservation_follows_a_record_that_read_it_as_not_ended`, `test_two_records_and_a_freeze_end_in_order`)
 - **WIRE-CLAIM-1.** A claim is one `UPDATE` matching the row id, status `FAILED`, and
   `claimed_until` null or in the past, which sets `claimed_until` to now plus the
-  budget (the pass's own, or the per-call budget the L3 apply passes, WIRE-CLAIM-3)
+  budget (WIRE-CLAIM-3)
   only when the direction its call site is about to drive is admitted, and returns the row's
   `claimed_until` (#1496). The directions are ACTIVE for `connect_ports` and an L3 provision
   (an `add_to_vlan` is claimed by the write that starts it, WIRE-L2-9), and RELEASED for
@@ -1178,8 +1179,8 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   with no claim, are the exception: the terminal teardown's (#1814) and the
   wiring_changed reconcile's stale parks (#1823). Called with `hold` (the pass's
   `ParkHolds`), a park of a row no other pass holds sets `claimed_until` to the park's
-  time plus the hold (the teardown's one switch walk, renewed switch by switch,
-  WIRE-TEARDOWN-6; the reconcile's one row's claim budget, WIRE-CLAIM-3,
+  time plus the hold (the teardown's one switch walk, renewed switch by switch, on L3 one
+  row's claim budget, WIRE-TEARDOWN-6; the reconcile's one row's claim budget, WIRE-CLAIM-3,
   WIRE-STALE-1) and records the row and that stamp;
   a park with `hold` of a FAILED row already intended `RELEASED` under another pass's
   live claim writes nothing and answers None, and one of a row still intended `ACTIVE`
@@ -1215,56 +1216,28 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   seconds more. With the flag off that is 2 minutes in place of 1 for a timeout of 1 to 6
   seconds, and for an L2 add 3 in place of 1 or 2 for 1 to 9 seconds and 4 in place of 3 for
   10 to 14; at every other whole-second timeout, and with the flag on, it changes nothing.
-  An L3 pin is claimed once for its whole drive, so `_apply_l3_adjacency` counts the route
-  operations R it is about to drive (the residue removals plus one call per route, or a
-  reconcile's removals plus additions) after the driver load and immediately before the
-  login, then claims with `l3_pin_claim_budget(R)` as a per-call budget of
-  `WiringRowClaims.claim`; the stamp is the claim instant plus that budget. That budget is
-  the sum for N = R plus 2 actions plus an allowance of 1 second per action
-  (`L3_ACTION_UNTIMED_OVERHEAD_ALLOWANCE_MS`, an allowance, not a measured bound), rounded
-  the same way, and never less than the three-action budget. Pinned at the defaults: 5
-  minutes for R of 0 or 1, 7 for 2, 19 for 10, 75 for 47, 309 for 200, 1,530 for 1,000,
-  3,057 for 2,000, and 76,337 (about 53 days) for 50,000. The sum counts every attempt's
-  sandbox timeout, every backoff sleep, and with the flag on each action's install timeout;
-  time outside it is each action's time outside those timers (the two execution-run writes,
-  of which the result's can take a minute, the worker-thread hops, the sandbox's temp-file
-  I/O, the fork and exec of the install and driver children before their timers start, the
-  kill and reap after a timeout). Before #1495 the install ran on every attempt and no
-  budget counted it, so one action could spend 180 seconds outside the sum. A 60-second
+  An L3 pin is claimed for the same three-action budget, whatever the number of its routes, and
+  the pass that drives it renews the claim between its calls (WIRE-CLAIM-13). \
+  The sum counts every attempt's sandbox timeout, every backoff sleep, and with the flag on each
+  action's install timeout; time outside it is each action's time outside those timers (the two
+  execution-run writes, of which the result's can take a minute, the worker-thread hops, the
+  sandbox's temp-file I/O, the fork and exec of the install and driver children before their
+  timers start, the kill and reap after a timeout). Before #1495 the install ran on every attempt
+  and no budget counted it, so one action could spend 180 seconds outside the sum. A 60-second
   install per action adds a whole number of minutes to every row, so the slack figures in
-  this rule hold with the flag on as with it off. The guarantee for an L3 pin: its claim
-  outlives the drive when every attempt runs to its timeout as long as the drive's time
-  outside the sum stays under N seconds (the allowance) plus the rounding slack; the slack
-  is a multiple of 0.2 seconds and at least 0.2 seconds at any whole-second timeout, and at
-  the default timeout at least 0.4 seconds, first at R of 129 and every 150 after. A larger
-  overhead lets a second pass claim the pin before its logout ends (a pinned known limit); a
-  result tried for its whole 60 seconds is one, in a drive that came within about a minute
-  of its budget without it. Nothing caps the budget itself: a pin is held for at most one
-  minute more than its sum plus N seconds, or for the three-action budget if that is longer,
-  and a holder that dies mid-drive leaves it unclaimable for no longer than that (#1482).
-  What bounds R is the per-switch route limit (WIRE-L3-20, #1493): one provision configures
-  at most 1,000 distinct routes. On L1 and L3, and for an L2 removal, only a retry pass
-  claims (the reconcile's own drives take no claim; on L1 it holds the row of a pair it
-  connects for the three-action budget, WIRE-CLAIM-11), driving a provision (its residue
-  removals, then its route set) or a deprovision (the row's recorded routes); the
-  wiring_changed reconcile's stale park, made at the row's own step, holds a pin for
-  `l3_pin_claim_budget` of its recorded routes, the budget of the same deprovision, and an
-  L1 row or L2 membership for the three-action budget (#1823, WIRE-STALE-1 to WIRE-STALE-3),
-  while the terminal teardown's park, made before its layer's first driver call, holds a row
-  one switch's walk at a time (`switch_walk_budget`: the worst case of the switch's login,
-  removals, and logout, each with the per-action allowance, plus two switches' reads and
+  this rule hold with the flag on as with it off. \
+  Every pass claims the row of each change it starts for the budget of that change (WIRE-STEP-1),
+  a save and the teardown as a retry does. The wiring_changed reconcile's stale park, made at the
+  row's own step, holds the row for the three-action budget on every layer (#1823, WIRE-STALE-1 to
+  WIRE-STALE-3). The terminal teardown's park, made before its layer's first driver call, holds an
+  L1 row or an L2 membership one switch's walk at a time (`switch_walk_budget`: the worst case of
+  the switch's login, removals, and logout, each with an allowance of 1 second
+  (`L3_ACTION_UNTIMED_OVERHEAD_ALLOWANCE_MS`, not a measured bound), plus two switches' reads and
   driver load, `switch_preparation_ms`, 251.6 s at the defaults; 13 minutes for a switch of
-  one row, 88 for one of 50, 1,539 for an L3 pin of 1,000 routes), renewed at the start of
-  every switch (WIRE-TEARDOWN-6). So at the defaults a retry provision that removes nothing
-  holds its claim at most 1,530 minutes (about 25.5 hours), and one that removes a residue
-  of 1,000 routes and configures a disjoint 1,000 at most 3,057 minutes (about 51 hours).
-  Removals are never limited, so a claimed drive that removes more is bounded only by what
-  it removes: a FAILED pin's recorded routes (a provision's residue, or a deprovision's
-  whole set) exceed the limit when the pin was stored before the limit existed, and can grow
-  past it because each failed provision records its own set plus the removals that did not
-  confirm (a known limit). \
-  Enforced in: `services/execution/app/services/wiring_claim.py` (`claim_budget`, `l3_pin_claim_budget`, `install_ms_per_action`, `WiringRowClaims`, `switch_walk_budget`, `switch_preparation_ms`); `services/execution/app/services/nats_consumer.py` (`_apply_l3_adjacency`, `_run_driver_with_retry`); `services/execution/app/services/route_service.py` (`park_stale_route_build`) \
-  Pinned by: `services/execution/tests/test_wiring_claim.py` (`test_with_pip_install_on_the_budget_counts_one_install_per_action`, `test_with_pip_install_on_an_l3_pins_budget_counts_one_install_per_action`, `test_with_pip_install_on_an_l3_pins_claim_outlives_one_install_per_action`, `test_claim_budget_covers_one_row_worst_case_drive`, `test_claim_budget_scales_with_the_driver_timeout`, `test_the_one_row_budget_is_unchanged_for_l1_and_l2`, `test_a_rows_budget_outlives_its_calls_and_the_tries_for_their_results`, `test_no_other_pass_takes_a_row_while_its_result_is_tried_for`, `test_l3_pin_claim_budget_is_r_plus_two_actions_rounded_up`, `test_l3_pin_claim_budget_outlives_every_drive_and_by_at_most_a_minute`, `test_an_l3_pins_claim_is_still_held_when_its_last_driver_action_finishes`, `test_a_raised_driver_timeout_still_keeps_an_l3_pins_claim_through_its_drive`, `test_l1_and_l2_rows_claim_with_their_row_budget`, `test_a_per_call_budget_sets_only_that_claims_stamp`, `test_a_sized_l3_claim_still_expires_at_its_stamp`, `test_the_smallest_l3_slack_at_the_default_timeout_is_four_tenths_of_a_second`, `test_an_l3_pins_claim_outlives_its_drive_with_overhead_just_under_the_allowance`, `test_known_limit_overhead_far_over_the_allowance_lets_a_rival_claim`, `test_the_route_limit_puts_a_number_on_the_longest_claim_at_the_defaults`); `services/execution/tests/test_frozen_wiring_settles.py` (`test_an_l3_holding_park_is_held_for_the_deprovision_of_its_routes`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_the_switch_walk_budget_at_the_defaults`, `test_the_switch_walk_budget_covers_the_switch_and_never_less_than_a_row`)
+  one row, 88 for one of 50), renewed at the start of every switch, and an L3 pin for the
+  three-action budget, renewed between the calls too (WIRE-TEARDOWN-6). \
+  Enforced in: `services/execution/app/services/wiring_claim.py` (`claim_budget`, `install_ms_per_action`, `WiringRowClaims`, `switch_walk_budget`, `switch_preparation_ms`); `services/execution/app/services/nats_consumer.py` (`_apply_l3_adjacency`, `_run_driver_with_retry`); `services/execution/app/services/route_service.py` (`park_stale_route_build`) \
+  Pinned by: `services/execution/tests/test_wiring_claim.py` (`test_with_pip_install_on_the_budget_counts_one_install_per_action`, `test_claim_budget_covers_one_row_worst_case_drive`, `test_claim_budget_scales_with_the_driver_timeout`, `test_the_one_row_budget_is_unchanged_for_l1_and_l2`, `test_a_rows_budget_outlives_its_calls_and_the_tries_for_their_results`, `test_no_other_pass_takes_a_row_while_its_result_is_tried_for`, `test_l1_and_l2_rows_claim_with_their_row_budget`); `services/execution/tests/test_frozen_wiring_settles.py` (`test_an_l3_holding_park_is_held_for_one_rows_budget_whatever_its_routes`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_the_switch_walk_budget_at_the_defaults`, `test_the_switch_walk_budget_covers_the_switch_and_never_less_than_a_row`)
 
 ## 5. API surface
 
@@ -2728,7 +2701,7 @@ switch.
   Pinned by: `services/execution/tests/test_nats_consumer_l2_reconcile.py` (`test_reconcile_settles_stale_failed_join_through_remove`, `test_reconcile_still_rebuilds_failed_join_that_is_still_intended`, `test_reconcile_stale_nil_allocation_join_flips_released_with_no_driver_call`, `test_a_wiring_change_keeps_a_number_another_reservation_holds_on_the_port`); `services/execution/tests/test_a_refused_number_stops_only_its_own_joins.py` (`test_a_save_without_the_port_is_applied_again_when_a_tick_joins_it_meanwhile`, `test_a_save_without_the_port_removes_it_when_a_tick_moved_its_join_to_a_new_number`); `services/execution/tests/test_wiring_retry_l2.py` (`test_the_reconcile_never_removes_a_number_another_membership_holds_live_on_the_port`, `test_the_reconcile_leaves_a_started_join_to_its_holder`, `test_a_save_that_drops_the_port_waits_for_a_join_in_flight`, `test_a_holder_committed_after_the_reconcile_read_still_keeps_the_port`, `test_a_holder_committed_at_the_rows_own_step_still_keeps_the_port`, `test_a_stale_row_moved_after_the_reconcile_read_is_left_as_it_stands`, `test_a_row_settled_for_a_live_holder_has_its_expired_claim_cleared`, `test_the_settlement_releases_the_row_it_checked_not_the_keys_first`); `services/execution/tests/test_vlan_join_release_race_live_pg.py` (`test_the_reconcile_keeps_a_number_a_foreign_membership_holds_live_on_a_used_ledger`, `test_a_holder_committed_after_the_reconcile_read_keeps_the_port_on_postgres`, `test_a_save_that_drops_the_port_waits_for_a_join_in_flight_on_postgres`, `test_the_reconciles_check_waits_for_a_claim_being_written_on_postgres`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_a_row_a_pass_parked_is_held_through_its_own_removal`, `test_the_reconcile_parks_a_stale_row_only_at_its_own_step`, `test_a_declined_l2_park_does_not_bring_its_allocation_into_the_pass_check`, `test_a_stale_row_built_since_the_reconciles_read_is_removed_once`, `test_a_stale_row_on_a_switch_whose_driver_cannot_load_goes_to_the_retry_channels`, `test_a_stale_row_on_a_switch_whose_login_fails_goes_to_the_retry_channels`)
 - **WIRE-STALE-3.** The L3 reconcile does the same for pins of switches no longer
   adjacent, removing the routes the pin records when it is parked. The pin is parked
-  and held (for `l3_pin_claim_budget` of its routes) right after its switch's reads and
+  and held (for one row's claim budget, WIRE-CLAIM-13) right after its switch's reads and
   driver load, where a retry pass would claim it, before the failure write of an
   undrivable switch or the login; its deprovision skips the `route_needs_remove` gate
   (the pin is still intended `ACTIVE` until the park). A pin still FAILED but no longer
@@ -2818,8 +2791,8 @@ WIRE-FREEZE-1.
   under `TEARDOWN_PENDING_VLAN_REMOVAL`, `park_stale_route_build` under
   `TEARDOWN_PENDING_REMOVAL`), then removes it with the ACTIVE rows: a disconnect, a
   `remove_from_vlan` against the row's own allocation (which then joins the emptied
-  allocation check, WIRE-VLAN-4), or a deprovision of the stored routes. The removal
-  takes no claim, and a parked row is the shape the retry channels drive on a frozen
+  allocation check, WIRE-VLAN-4), or a deprovision of the stored routes. Each removal is
+  started under its own claim when its turn comes (WIRE-STEP-1), and a parked row is the shape the retry channels drive on a frozen
   reservation, so since #1814 the park also leaves the row held. The parks run before
   the layer's first driver call (so a pass that dies before it reaches a row still
   leaves that row in the shape the retry channels finish on a frozen reservation), and
@@ -2832,7 +2805,9 @@ WIRE-FREEZE-1.
   handed the pass's `ParkHolds`, renews at the start of every switch (on L3, every
   deprovision) the holds of the rows on that switch and every switch not started yet
   to the renewal's time plus that switch's walk (`ParkHolds.renew`), by a
-  compare-and-swap on the stamp the pass last wrote. A renewal that matches nothing
+  compare-and-swap on the stamp the pass last wrote. On L3 the park and each renewal write one
+  row's claim budget instead, and the pins not reached yet are renewed between the calls of a
+  switch too, when less than `l3_call_margin` is left (WIRE-CLAIM-13). A renewal that matches nothing
   means the row is no longer this pass's (its hold lapsed and another pass claimed or
   parked it, or a writer changed its stamp): the stamp is left as it is, and the apply
   drives and writes nothing for that row (`ParkHolds.is_lost`; on L2 it does not bring
@@ -2852,8 +2827,8 @@ WIRE-FREEZE-1.
   SystemExit, which run no clear) leaves a hold, and the tick drives the row once it
   expires: at most one switch's walk after the start of the switch the pass died on,
   or after the park when it died before its layer's first switch (at the defaults 13
-  minutes for a switch of one row, 88 for a switch of 50 rows, about 25.7 hours for an
-  L3 pin of 1,000 routes), with the manual retry reporting the row `in_progress`
+  minutes for a switch of one row, 88 for a switch of 50 rows), and on L3 at most one row's claim
+  budget after the last renewal (5 minutes, whatever the number of routes), with the manual retry reporting the row `in_progress`
   meanwhile. On L2 a FAILED row another writer
   moved into the release direction between
   the teardown's read and its park, and a row that owes a lost or a landed join's removal,
@@ -3621,6 +3596,32 @@ transitions are WIRE-CLAIM-1 to WIRE-CLAIM-3.
   (WIRE-RETRY-28), since a claim raises it and changes nothing the admin checked. \
   Enforced in: `services/execution/app/services/wiring_claim.py` (`settle_guard`, `write_guard`); `services/execution/app/models/row_revision.py` (`RowRevision`); `services/execution/app/services/wiring_retry_service.py` (`_reattempt_rows`, `_reattempt_l2_rows`, `_settle_unwanted_join`, `_reattempt_l3_rows`); `services/execution/app/services/l2_join_numbers.py` (`record_refused_join`); `services/execution/migrations/versions/0038_wiring_rows_count_their_writes.py` (`upgrade`) \
   Pinned by: `services/execution/tests/test_a_row_written_since_a_retry_read_it.py` (`test_a_build_a_newer_save_still_wants_stays_a_build`, `test_a_build_no_newer_save_wrote_is_settled`, `test_a_pin_with_no_routes_a_newer_save_wrote_is_not_released`, `test_a_removal_written_since_is_not_judged_superseded`, `test_a_settle_is_refused_after_any_write`, `test_a_row_another_pass_holds_is_lost_as_before`, `test_no_answer_of_the_service_shows_the_revision`); `services/execution/tests/test_a_row_written_since_a_retry_read_it_live_pg.py` (`test_a_build_a_newer_save_still_wants_stays_a_build`, `test_the_save_s_failure_stands_in_both_orders`, `test_the_migration_adds_the_number_to_rows_that_are_there`); `services/execution/tests/test_a_refused_number_stops_only_its_own_joins.py` (`test_a_tick_that_read_an_older_fork_leaves_the_refused_port_a_join`)
+- **WIRE-CLAIM-13.** The claim on an L3 pin lasts the three-action budget (`claim_budget()`, 5
+  minutes at the defaults) from its start or from its last renewal, whatever the number of routes,
+  and so does a hold that the teardown or the reconcile's stale park writes on one. So a pass
+  that no longer runs keeps a pin for at most that time, and the next tick then drives it. \
+  The pass that drives the pin asks `keep_l3_step` before the login, before each route call,
+  before the logout, and before its record. While at least `l3_call_margin` is left of the claim,
+  nothing is read or written. With less, the claim is renewed to now plus the budget, by one
+  compare-and-swap `UPDATE` on the stamp the pass last wrote (`WiringRowClaims.renew`). The margin
+  is two calls' worst case, or one call's and the 60 seconds its result is tried for
+  (CFG-EXEC-25) when that is longer, each call with an allowance of 1 second for the time outside
+  its timers: 183.2 seconds at the defaults. So the claim never ends under a call that keeps to
+  its timeouts, a drive that ends within 116 seconds renews nothing, and a drive renews at most
+  once for each of its calls and once for its record. A pass cannot renew while it waits for a
+  call: the call's own timeout bounds that. \
+  A renewal that finds another stamp, or none, has lost the pin. The pass starts no further call,
+  the logout included, records no outcome, and logs one WARNING, `l3_pin_claim_lost`; a save is
+  applied again (WIRE-STEP-2), and a retry reports the row `in_progress`. The pass that took the
+  pin over read on it every route of the drive (WIRE-STEP-1). When that pass has released the pin
+  already, the routes the first pass had asked the switch to configure are recorded as a `FAILED`
+  pin intended `RELEASED` (`owe_routes_of_a_lost_drive`), since its last call may have landed after
+  the removal. A claim past its end that nobody has taken is renewed like any other. \
+  One clock judges every claim and dates every stamp and renewal: the UTC clock of the host
+  execution runs on. Replicas on several hosts need clocks that agree to well within the
+  margin. \
+  Enforced in: `services/execution/app/services/wiring_claim.py` (`l3_call_margin`, `claim_left`, `WiringRowClaims`, `ParkHolds`, `renew`); `services/execution/app/services/wiring_step.py` (`keep_l3_step`, `start_l3_step`); `services/execution/app/services/nats_consumer.py` (`_drive_l3_switch`, `_keep_l3_pins`); `services/execution/app/services/route_service.py` (`owe_routes_of_a_lost_drive`, `park_stale_route_build`) \
+  Pinned by: `services/execution/tests/test_a_route_drive_renews_its_claim.py` (`test_a_pass_cut_off_after_its_first_route_frees_the_pin_after_one_claim`, `test_a_slow_pass_cut_off_later_frees_the_pin_as_soon`, `test_a_drive_of_quick_calls_renews_nothing`, `test_the_claim_of_a_live_slow_pass_never_ends`, `test_another_pass_beside_a_renewal_of_a_retry`, `test_the_end_of_the_reservation_beside_a_renewal_of_a_save`, `test_a_save_that_lost_its_claim_stops_and_is_applied_again`, `test_a_retry_that_lost_its_claim_says_in_progress`, `test_a_renewal_the_database_refuses_stops_the_pass`, `test_the_margin_decides_to_the_microsecond_whether_a_claim_is_renewed`, `test_a_claim_past_its_end_is_renewed_while_nobody_has_taken_it`, `test_a_renewal_writes_only_over_its_own_stamp`, `test_the_routes_of_a_lost_drive_are_owed_only_when_no_pin_names_them`); `services/execution/tests/test_a_route_drive_renews_its_claim_live_pg.py` (`test_a_renewal_and_another_writer_one_after_the_other`, `test_a_renewal_and_another_writer_at_the_end_of_the_claim`, `test_whole_passes_at_the_same_moment`); `services/execution/tests/test_wiring_claim.py` (`test_the_margin_an_l3_holder_keeps_at_the_defaults`, `test_the_l3_margin_covers_a_call_and_its_result_and_is_shorter_than_a_claim`, `test_an_l3_pins_claim_is_still_held_when_its_last_driver_action_finishes`, `test_with_pip_install_on_an_l3_pins_claim_outlives_one_install_per_action`, `test_a_raised_driver_timeout_still_keeps_an_l3_pins_claim_through_its_drive`, `test_an_l3_claim_ends_after_one_rows_budget_whatever_its_routes`, `test_an_l3_pins_claim_outlives_its_drive_with_overhead_just_under_the_allowance`, `test_known_limit_one_call_that_outlives_the_margin_lets_a_rival_claim`); `services/execution/tests/test_wiring_pass_park_holds.py` (`test_a_teardown_that_dies_on_a_switch_leaves_the_rows_ahead_held_one_switch_walk`, `test_a_teardown_slower_than_a_row_budget_per_switch_still_holds_the_last_row`)
 
 **Out of scope.** The L2 `create_vlan` pre-pass of a retry runs before any row claim (see
 section 13).
@@ -4126,15 +4127,17 @@ next pass finishes it.
   `wiring_action_without_a_start` is logged. When the write is refused by the database, the switch
   is not asked. \
   The row is the line's live row, or a new one when a build finds none: `FAILED`, intended in the
-  direction of the call, under the pass's claim (WIRE-CLAIM-3). Its reason is one of
+  direction of the call, under the pass's claim (WIRE-CLAIM-3), which the pass renews while it
+  makes an L3 switch's route calls (WIRE-CLAIM-13). Its reason is one of
   `STARTED_REASONS` and replaces any other, a pinned one too, so no retry passes the row over;
   a removal that was owed already keeps the retryable reason why. An L3 pin also takes the routes
   the step configures, so it names every route that may be installed. Attempts are not counted
   and no line is logged, since an ordinary save makes one start for each change. \
   While the claim stands the row reads as in progress (WIRE-STATUS-1), and no tick, manual retry,
   re-drive, settle by hand, or settle of an ended reservation takes it. The claim ends with the
-  record, and with a pass that raised, since its call is over (`ParkHolds.driven`). A pass that
-  was cancelled leaves it, since the call may still run on its worker thread, and so does a
+  record, and with a save or a teardown that raised, since its call is over
+  (`ParkHolds.driven`). A retry that raised keeps it to its time. A pass that was cancelled
+  leaves it, since the call may still run on its worker thread, and so does a
   process that ended. Once it has ended, the row is ordinary work in its direction: the next tick
   drives it, at the attempts cap too while its reason is a started step's (`due_again`,
   WIRE-RETRY-13), and so do a manual retry and a save. \
@@ -4671,8 +4674,12 @@ driver call or request is added, and no answer changes.
  `_release_reservation_orphaned_allocations`.
 - A line whose pass died while the switch was asked for it waits for the end of that pass's
   claim before any other pass drives it (WIRE-STEP-1): at the defaults up to 300 seconds from the
-  start for a port pair or a removal from a VLAN, 420 for a join, and for an L3 switch the
-  budget of its whole drive (WIRE-CLAIM-3), and then the next retry tick. By the owner's decision
+  start for a port pair or a removal from a VLAN, 420 for a join, and for an L3 switch 300 from
+  the start or from the last renewal, whatever the number of routes (WIRE-CLAIM-13). Then the next
+  retry tick drives it. Until then the Wiring tab
+  reads `CONNECTING` or `DISCONNECTING`, the event that is delivered again leaves the line to
+  that claim, and neither a manual retry nor an admin's settle takes the row. A restart of
+  execution during a save ends the save so. By the owner's decision
   of 2026-12-28 on joins the wait is not shortened: the claim covers the worst case of the driver
   call once a worker thread has taken it, and the call may still be running. Recorded in the
   docstrings of `start_l2_join` and `wiring_step`.
@@ -4823,9 +4830,16 @@ driver call or request is added, and no answer changes.
     after the park, before the layer's first switch), and the tick removes them only
     then, while the manual retry reports them `in_progress`. At the defaults that is 13
     minutes for a switch of one row and 88 minutes for a switch of 50 rows (where one
-    hold for a layer of ten such switches was about 14 hours), and 1,539 minutes, about
-    25.7 hours, for an L3 pin of 1,000 routes (where ten such pins were held about 10.7
-    days).
+    hold for a layer of ten such switches was about 14 hours). An L3 pin is held for 5
+    minutes from the last renewal, whatever the number of routes (WIRE-CLAIM-13). With
+    `EXECUTION_TIMEOUT_SECONDS` under 27 that hold is shorter than the worst case of one
+    switch's reads and driver load, in which nothing is renewed, so a retry may take a pin the
+    teardown has not reached; the teardown then finds it lost and leaves it to that retry.
+  - Nothing can renew an L3 pin's claim while its pass waits for one driver call. A call that
+    waits for a free worker thread, or whose process is paused, past the end of the claim lets
+    another pass take the pin and drive it. The first pass starts nothing more, but that one call
+    may land beside the other pass's, on a switch whose pin names that route or, for a removal
+    that other pass has undone, does not show that it is gone (WIRE-CLAIM-13).
   - The reconcile parks a stale row only when it reaches the row (#1823), so a pass
     that ends before that leaves the row FAILED intended `ACTIVE` with its attempts.
     The redelivered reconcile settles it again, and so does a retry's intent

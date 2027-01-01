@@ -968,9 +968,15 @@ it recorded the answer: execution stopped or lost its database at that moment. W
 did is then not known. The next retry tick asks for the change again, whatever attempts the row
 has, and records the answer; after the end of the reservation it removes the change instead. So
 there is nothing to do, unless the row stays for longer than the claim (at the defaults 5 minutes
-for a port pair or a removal from a VLAN, 7 for a join, and longer for an L3 switch with many
-routes) and one `WIRING_RETRY_INTERVAL_SECONDS`: then look whether the tick runs
-(`wiring_retry_tick` in execution's log).
+for a port pair or a removal from a VLAN, 7 for a join, and 5 from the last renewal for an L3
+switch, whatever the number of its routes) and one `WIRING_RETRY_INTERVAL_SECONDS`: then look
+whether the tick runs (`wiring_retry_tick` in execution's log).
+
+A WARNING with action `l3_pin_claim_lost` says that a pass found another one driving the routes of
+its switch and stopped: one of its driver calls took longer than the claim, for example because
+the host was suspended. The other pass, or the next save or retry, finishes the switch. A row whose
+last error is `another pass took the switch over; pending route removal` names the routes the
+first pass had configured after that other pass had removed them all; the retry removes them.
 
 An ERROR line with action `wiring_action_without_a_start` is a defect in HERD and names a driver
 action that was refused because no row was written for it. The switch was not asked. Report it.

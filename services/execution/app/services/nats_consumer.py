@@ -5563,7 +5563,7 @@ async def _apply_l3_adjacency(
 
     A clean provision records the switch ACTIVE (record_route_active); a clean
     removal releases the pin (release_route_membership); a clean reconcile advances
-    the pin to the new set (record_route_reconciled). A per-switch failure (any
+    the pin to the new set (record_route_active). A per-switch failure (any
     route failed, a login failure, or an undrivable switch) lands a FAILED row
     tagged with its direction (issue #369) and the pass continues (Decision 6,
     never NAKs). This one apply is shared by the reconcile and both retry
@@ -5578,26 +5578,14 @@ async def _apply_l3_adjacency(
     then configure_route for its set, in the one login/logout, so a rebuild never
     forgets a route an earlier failed pass left on the switch.
 
-    Review fix P2 (issue #34 phase 3 review, the #412 extension): both
-    record_route_reconciled and record_route_reconcile_failed are called with
-    `previous_routes` and compare it against the row's CURRENT `.routes` before
-    writing anything; a mismatch means a faster concurrent writer already moved
-    this row (reachable only with more than one process pulling the durable
-    wiring_changed consumer, EXECUTION_POLLER_ONLY), and the call is a logged,
-    silent no-op rather than downgrading or corrupting what the faster writer
-    established. See both functions' docstrings in route_service.py.
+    A reconcile item was computed from `previous_routes`. Its start (`start_l3_step`), and
+    `record_route_reconcile_failed` when nothing could be started, compare them with the
+    pin's current routes under its lock and do nothing when another writer moved the pin.
 
-    Direction scoping for a reconcile item (ADR 0014 addendum X3, ADR 0009 Decision
-    5): when the reservation's wiring is frozen at the START of processing this
-    switch, `remove_routes` still drives (a release is always permitted) and
-    `add_routes` does not; a frozen reconcile whose `remove_routes` is empty (only
-    additions) is skipped entirely with one INFO log, no driver call. Since freeze
-    is monotonic (never reverts), a reconcile that saw frozen at the start of this
-    switch's processing still sees it frozen at record time, so
-    record_route_reconciled parks the row FAILED intended RELEASED with the prior
-    routes this function hands it (a superset of what is left, which is safe: removing
-    an already-removed route is idempotent). One that saw it frozen only at record time
-    hands it the full target, and the parked pin keeps the prior routes and those.
+    Once the reservation's wiring is frozen no provision and no reconcile item is started,
+    its removals included: the terminal teardown removes what the pin records. One that was
+    started before goes on to its last route, and its record parks the pin FAILED intended
+    RELEASED with every route that may be installed (WIRE-STEP-2).
 
     `retry_row_ids` (issue #814) is passed ONLY by the retry channels, which call this
     per reservation and only ever with deprovisions/provisions (never reconciles): it
