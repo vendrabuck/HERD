@@ -32,7 +32,7 @@ from app.models.driver_package import DriverPackage
 from app.models.template import DeviceTemplate
 from app.routers import apply_jobs
 from httpx import ASGITransport, AsyncClient, Response
-from sqlalchemy import event, func, select
+from sqlalchemy import event, func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
@@ -542,19 +542,35 @@ async def test_an_apply_whose_device_is_deleted_meanwhile_names_its_run(
 
 
 @pytest.mark.asyncio
-async def test_an_apply_records_its_run_on_its_own_version_alone(caplog):
+@pytest.mark.parametrize(("named", "stored"), [(RUN_ID, RUN_ID), ("no-uuid", None)])
+async def test_an_apply_records_its_run_on_its_own_version_alone(caplog, named, stored):
+    """Not on another version of the device, and not on another device's, whatever its
+    number; an earlier run is replaced, by null too."""
     caplog.set_level(logging.INFO, logger="app.services.apply_outcome")
+    earlier = uuid.uuid4()
+    runs = select(DeviceConfigVersion.description, DeviceConfigVersion.last_apply_run_id)
+
+    class Execution(_ExecutionAnswersSuccess):
+        async def post(self, *_args, **_kwargs):
+            return Response(200, json={"id": named, "status": "SUCCESS"})
+
     async with _client_as(ADMIN_PAYLOAD) as ac:
         device_id = await _seed_device(ac)
-        applied = await _add_version(ac, device_id, 100, "first")
-        await _add_version(ac, device_id, 200, "second")
-        with patch(
-            "app.routers.device_configs.httpx.AsyncClient",
-            lambda **_kw: _ExecutionAnswersSuccess(),
-        ):
+        applied = await _add_version(ac, device_id, 100, "applied")
+        await _add_version(ac, device_id, 200, "newer")
+        await _add_version(ac, await _seed_device(ac), 100, "another device's")
+        async with TestSessionLocal() as session:
+            await session.execute(update(DeviceConfigVersion).values(last_apply_run_id=earlier))
+            await session.commit()
+        with patch("app.routers.device_configs.httpx.AsyncClient", lambda **_kw: Execution()):
             answer = await ac.post(f"/devices/{device_id}/config-versions/{applied['id']}/apply")
         listing = await ac.get(f"/devices/{device_id}/config-versions")
-    runs = {v["description"]: v["last_apply_run_id"] for v in listing.json()["items"]}
-    assert runs == {"first": answer.json()["run_id"], "second": None}
+    assert answer.json()["run_id"] == stored
+    async with TestSessionLocal() as session:
+        assert dict((await session.execute(runs)).all()) == {
+            "applied": stored and uuid.UUID(stored),
+            "newer": earlier,
+            "another device's": earlier,
+        }
     assert listing.json()["current_config_version_id"] == applied["id"]
     assert "apply_run_not_recorded" not in [getattr(r, "action", None) for r in caplog.records]
