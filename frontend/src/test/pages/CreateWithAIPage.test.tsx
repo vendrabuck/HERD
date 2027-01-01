@@ -406,10 +406,11 @@ describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
     expect(states).toEqual(["Not confirmed", "Not confirmedreplaced by a later plan", "Done"]);
   });
 
-  it.each([
+  const creatingATemplate: [string, unknown][] = [
     ["alone", templatePlan()],
     ["with devices on it", templatePlan({ rows: [row(1)], devices: 1, topology_type: "PHYSICAL" })],
-  ])("a plan that creates a template, %s, is in the list, and opened it is neither shown nor confirmed", async (_how, made) => {
+  ];
+  it.each(creatingATemplate)("a plan that creates a template, %s, is in the list, and opened it is neither shown nor confirmed", async (_how, made) => {
     const service = fakeService(plan({ id: PLAN_B }), made as never);
     const { user } = renderCreateWithAI(PLAN_A);
     expect(await screen.findByText(/Could not load the plan.*could not be read/)).toBeInTheDocument();

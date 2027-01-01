@@ -107,15 +107,16 @@ describe("whether an answer is a plan (AI-PLAN-25)", () => {
   });
 
   // The page would show its devices alone and confirm a template nobody saw (AI-NEW-14).
-  it.each([
+  const creatingATemplate: [string, unknown][] = [
     ["alone", templatePlan()],
     ["with devices on it", templatePlan({ rows: [row(1)], devices: 1, topology_type: "PHYSICAL" })],
     ["when only the template tells", templatePlan({ creates_template: undefined, topology_type: "PHYSICAL" })],
     ["when only the summary tells", templatePlan({ new_template: undefined, topology_type: "PHYSICAL" })],
     ["when only the topology type tells", { ...plan(), topology_type: null }],
-  ])("a plan that creates a template is none the page can show, %s, and the list still reads it", (_how, answer) => {
+  ];
+  it.each(creatingATemplate)("a plan that creates a template is none the page can show, %s, and the list still reads it", (_how, answer) => {
     expect(isDevicePlan(answer)).toBe(false);
-    expect(isDevicePlanPage({ items: [plan(), answer], total: 2, skip: 0, limit: 20 })).toBe(true);
+    expect(isDevicePlanPage({ items: [plan(), answer as never], total: 2, skip: 0, limit: 20 })).toBe(true);
   });
 
   it.each([null, undefined, "text", 5, [], { items: [] }, { items: [{}], total: 1 }])("%j is neither", (answer) => {

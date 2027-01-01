@@ -194,7 +194,7 @@ def read_proposal(answer: Any) -> TemplateAnswer:
             422,
             "too_many_fields",
             f"The text describes more than {MAX_FIELDS} fields or {MAX_SECTIONS} sections, and "
-            "one template made here holds no more than that. Nothing was proposed. Describe "
+            "one proposal holds no more than that. Nothing was proposed. Describe "
             "fewer fields; more can be added in the template editor.",
         )
     return read
