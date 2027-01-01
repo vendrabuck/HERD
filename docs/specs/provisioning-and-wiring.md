@@ -3130,7 +3130,8 @@ interface in section 8.15.
   `still_failed`, `in_progress`, `skipped_upstream` (WIRE-RETRY-13), `skipped_error`
   (WIRE-RETRY-26), the two skip counts
   (WIRE-RETRY-19), the two excluded counts (WIRE-RETRY-20),
-  `frozen_unsettled_reservations` (WIRE-RETRY-25), and per-layer retried counts. \
+  `frozen_unsettled_reservations` (WIRE-RETRY-25), the two counts of what ended
+  reservations owed nothing for (WIRE-RETRY-33), and per-layer retried counts. \
   Enforced in: `services/execution/app/services/wiring_retry_service.py` (`run_wiring_retry_tick`) \
   Pinned by: `services/execution/tests/test_wiring_retry_service.py` (`test_tick_reports_released_stat_for_release_direction_rows`, `test_tick_reports_superseded_stat`); `services/execution/tests/test_wiring_retry_l2.py` (`test_tick_labels_layers_and_counts_per_layer`); `services/execution/tests/test_wiring_retry_l3.py` (`test_tick_labels_layers_and_counts_l3`)
 - **WIRE-RETRY-17.** The loop ticks every `WIRING_RETRY_INTERVAL_SECONDS` (at least 1); a
@@ -3153,8 +3154,9 @@ interface in section 8.15.
   three ledgers, the FAILED rows under the attempts cap that the selects leave out
   (claimed rows included; a row with a pinned reason on a frozen reservation counts as
   not retryable). A count that cannot be read is logged, reports both as null, and does
-  not fail the tick. The tick line is logged at INFO when `rows_due` or either excluded
-  count is above zero, and at DEBUG otherwise. \
+  not fail the tick. The tick line is logged at INFO when `rows_due`, either excluded
+  count, `settled_owing_nothing`, or `ended_allocations` (WIRE-RETRY-33) is above zero,
+  and at DEBUG otherwise. \
   Enforced in: `services/execution/app/services/wiring_retry_service.py` (`run_wiring_retry_tick`); `services/execution/app/services/wiring_due.py` (`count_tick_excluded`) \
   Pinned by: `services/execution/tests/test_wiring_due.py` (`test_count_tick_excluded_counts_failed_under_cap_rows_by_reason`, `test_tick_excluded_stats_sum_the_three_ledgers`, `test_tick_excluded_stats_leave_out_rows_at_and_above_the_cap`, `test_tick_log_level_follows_each_excluded_count`, `test_a_failed_exclusion_count_does_not_fail_the_tick`, `test_tick_log_stays_at_info_while_only_excluded_rows_exist`); `services/execution/tests/test_wiring_retry_due_predicate_live_pg.py` (`test_count_tick_excluded_counts_the_case_product`)
 
@@ -4183,7 +4185,7 @@ full list.
 | `EXECUTION_TIMEOUT_SECONDS` | `30` | Timeout of each driver action, and the base of the claim budget |
 | `WIRING_RETRY_ENABLED` | `true` | Run the background retry loop in this replica |
 | `WIRING_RETRY_INTERVAL_SECONDS` | `60` | Seconds between retry ticks |
-| `WIRING_RETRY_BATCH_SIZE` | `20` | Rows per ledger per tick |
+| `WIRING_RETRY_BATCH_SIZE` | `20` | Per tick: rows per ledger selected to retry; for ended reservations, rows per ledger settled as owing nothing, and VLAN allocations asked to release (WIRE-RETRY-13, WIRE-RETRY-33) |
 | `WIRING_RETRY_MAX_ATTEMPTS` | `10` | Attempts after which the tick stops retrying a row (manual retry ignores it) |
 | `EXECUTION_POLLER_ONLY` | `false` | When true, the internal routes are not mounted; the consumer and the retry loop still run |
 | `INTERNAL_API_TOKEN` | empty | Token for the internal routes and every outgoing internal call; empty makes the internal routes answer 500 |
