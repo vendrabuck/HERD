@@ -59,7 +59,13 @@ def test_every_honest_structure_is_answered_as_it_was_given():
     rng = random.Random(2622)
     for _ in range(2000):
         answer = honest(rng)
-        assert without_additions(_proposal(answer)) == as_answered(answer)
+        shown = _proposal(answer)
+        assert without_additions(shown) == as_answered(answer)
+        # What is said beforehand of each field is what `secret_beforehand` says, for every kind.
+        for proposed, given in zip(shown["sections"], answer["sections"]):
+            assert [field["secret"] for field in proposed["fields"]] == [
+                secret_beforehand(FieldAnswer(**field)) for field in given["fields"]
+            ]
 
 
 def test_an_explanation_is_cut_at_its_bound_and_nothing_else_is():

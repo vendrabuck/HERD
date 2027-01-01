@@ -110,6 +110,8 @@ def with_an_extra_key() -> Iterator[tuple[str, Any]]:
 
 
 _WRONG = [None, True, 0, 1.5, "x", [], ["x"], [["x"]], {}, {"x": "x"}, float("nan")]
+# One part of a list of another type.
+_WRONG += [["x", None], ["x", 1]]
 _RIGHT = {
     "a text or null": lambda v: v is None or isinstance(v, str),
     "a text": lambda v: isinstance(v, str),

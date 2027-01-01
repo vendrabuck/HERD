@@ -286,6 +286,8 @@ def test_a_value_is_found_where_a_word_begins_and_ends_with_it():
         assert plans.occurs_in(text, ends, value) is bool(expected), (text, value)
         found += bool(expected)
     assert found > 2000
+    # One that begins inside the one before it, which the text goes on after.
+    assert plans.KnownText("a a a ").holds("a a ")
 
 
 # --- The fingerprint ---------------------------------------------------------------------
