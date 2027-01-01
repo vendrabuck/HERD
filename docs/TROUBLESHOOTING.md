@@ -974,7 +974,8 @@ whether the tick runs (`wiring_retry_tick` in execution's log).
 
 A WARNING with action `l3_pin_claim_lost` says that a pass found another one driving the routes of
 its switch and stopped: one of its driver calls took longer than the claim, for example because
-the host was suspended. The other pass, or the next save or retry, finishes the switch. A row whose
+the host was suspended. The other pass, or the next save or retry, finishes the switch, but the
+late call may have changed one route after that: compare the switch with the topology. A row whose
 last error is `another pass took the switch over; pending route removal` names the routes the
 first pass had configured after that other pass had removed them all; the retry removes them.
 
@@ -1059,8 +1060,8 @@ reservation in the batch is still driven. A known limit by decision, WIRE-RETRY-
   mid-teardown does the tick wait for the hold to expire: the teardown renews the
   holds of the rows it has not reached at the start of every switch, so they expire
   one switch's walk after the start of the switch it died on, 13 minutes at the
-  defaults for a switch of one row, 88 minutes for a switch of 50 rows, and about 25.7
-  hours for an L3 pin of 1,000 routes, and a manual retry reports such a row
+  defaults for a switch of one row and 88 minutes for a switch of 50 rows (an L3 pin 5
+  minutes after the last renewal, whatever the number of its routes), and a manual retry reports such a row
   `in_progress` until then, issues #1814 and #1823). In a retry, the tick leaves the
   rows of a reservation whose apply hit the error unchanged and counts them in
   `skipped_upstream`; a build row whose endpoint read fails while the tick re-checks its

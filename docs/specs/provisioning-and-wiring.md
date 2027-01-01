@@ -4831,14 +4831,19 @@ driver call or request is added, and no answer changes.
     minutes for a switch of one row and 88 minutes for a switch of 50 rows (where one
     hold for a layer of ten such switches was about 14 hours). An L3 pin is held for 5
     minutes from the last renewal, whatever the number of routes (WIRE-CLAIM-13). With
-    `EXECUTION_TIMEOUT_SECONDS` under 27 that hold is shorter than the worst case of one
-    switch's reads and driver load, in which nothing is renewed, so a retry may take a pin the
+    `EXECUTION_TIMEOUT_SECONDS` under 20 and `ALLOW_DRIVER_PIP_INSTALL` off, its default, that
+    hold is shorter than the worst case of one switch's reads and driver load, in which nothing
+    is renewed, so a retry may take a pin the
     teardown has not reached; the teardown then finds it lost and leaves it to that retry.
   - Nothing can renew an L3 pin's claim while its pass waits for one driver call. A call that
     waits for a free worker thread, or whose process is paused, past the end of the claim lets
     another pass take the pin and drive it. The first pass starts nothing more, but that one call
-    may land beside the other pass's, on a switch whose pin names that route or, for a removal
-    that other pass has undone, does not show that it is gone (WIRE-CLAIM-13).
+    may land after the other pass's. The switch then has a route that no pin names, when the other
+    pass built other routes, or removed them all and recorded that only after the first pass had
+    looked; or it misses a route that an `ACTIVE` pin names, when the call was a removal. Nothing
+    repairs that by itself (WIRE-CLAIM-13). A second execution host whose clock is ahead by more
+    than the margin without one call's worst case, 91.6 seconds at the defaults, can take a pin in
+    the same way while its holder waits for a call that keeps to its timeouts.
   - The reconcile parks a stale row only when it reaches the row (#1823), so a pass
     that ends before that leaves the row FAILED intended `ACTIVE` with its attempts.
     The redelivered reconcile settles it again, and so does a retry's intent
