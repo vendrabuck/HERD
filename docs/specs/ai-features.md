@@ -320,11 +320,13 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   A reply that stopped for a reason nobody has judged (`other`, which is also none at all) is
   read when the arguments of its call are a JSON object, since an endpoint may send words of its
   own; where they are not, it is no answer. \
-  Two calls are one when they are equal, the same tool and the same JSON value (the order of
-  keys does not count, `true` is not 1); a reply with two that differ, a call of another tool
-  beside the one asked for included, is no answer, nor is one whose calls have an
-  `input_fault` or nest deeper than 63 levels, where nobody can tell. These raise
-  `AIReplyNotWholeError`. \
+  A reply with a second call, of the tool or of another beside it, is no answer. Only for
+  topology generation, recipe drafting, the identity suggestion, and purpose classification
+  (`repeat_is_one`) are calls that are all equal taken as one: the same tool and the same JSON
+  value (the order of keys does not count, `true` is not 1), with no `input_fault` and no more
+  than 63 levels deep, where nobody can tell. The calls of the admin assistant refuse equal
+  ones too, since a list split into two equal halves would read as one of them (AI-PLAN-6).
+  These raise `AIReplyNotWholeError`. \
   Every other reply is handed to its caller as it came: a whole call, a call whose arguments were
   no JSON in a reply that ended by itself (read as empty, AI-PROV-18), and a reply without the
   call, for which each caller has its own error. The three calls of the admin assistant refuse
@@ -333,7 +335,7 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   `ai_structured_call_stopped_at_max_tokens` or `ai_structured_call_reply_not_whole`, with the
   tool, the model, the tokens, and the stop reason, never with text of the reply. \
   Enforced in: `services/ai-orchestrator/app/services/structured_reply.py` (`whole_reply`); `services/ai-orchestrator/app/services/ai_client.py` (`_structured_call`); `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`_input_of_call`) \
-  Pinned by: `services/ai-orchestrator/tests/test_structured_reply.py` (`test_every_reason_of_each_sdk_has_its_row`, `test_a_reply_with_one_whole_call_by_why_it_stopped`, `test_nothing_of_a_cut_reply_is_read_whatever_it_holds`, `test_an_unknown_reason_over_arguments_that_end_in_the_middle_is_no_answer`, `test_arguments_that_are_no_json_in_a_reply_that_ended_are_read_as_empty`, `test_a_topology_in_text_is_read_unless_the_reply_is_refused`, `test_an_input_of_another_shape_in_a_reply_that_ended_is_the_providers_error`, `test_two_calls_are_one_only_when_their_inputs_are_the_same_value`, `test_a_reply_without_a_doubt_is_handed_on_as_it_came`, `test_every_structured_call_of_the_client_is_in_the_table`, `test_nothing_reaches_the_model_past_the_judgment`, `test_a_call_that_goes_around_is_found`); `services/ai-orchestrator/tests/test_structured_call.py` (`test_a_reply_cut_at_the_token_limit_is_no_answer_whatever_it_holds`, `test_two_equal_calls_are_one`, `test_two_calls_that_differ_are_no_answer`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_cut_call_is_one_request_one_sentence_and_nothing_stored`, `test_a_reply_withheld_or_with_two_answers_is_the_routes_502`, `test_a_model_that_repeats_its_call_is_answered`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_a_cut_call_through_the_real_sdks_is_no_answer`); `tests/integration/test_ai_cut_replies.py` (`test_a_topology_that_is_cut_is_not_answered`, `test_an_identity_that_is_cut_is_not_suggested`, `test_a_template_that_is_cut_is_not_proposed`)
+  Pinned by: `services/ai-orchestrator/tests/test_structured_reply.py` (`test_every_reason_of_each_sdk_has_its_row`, `test_a_reply_with_one_whole_call_by_why_it_stopped`, `test_nothing_of_a_cut_reply_is_read_whatever_it_holds`, `test_an_unknown_reason_over_arguments_that_end_in_the_middle_is_no_answer`, `test_arguments_that_are_no_json_in_a_reply_that_ended_are_read_as_empty`, `test_a_topology_in_text_is_read_unless_the_reply_is_refused`, `test_an_input_of_another_shape_in_a_reply_that_ended_is_the_providers_error`, `test_two_calls_are_one_only_when_their_inputs_are_the_same_value`, `test_a_reply_without_a_doubt_is_handed_on_as_it_came`, `test_every_structured_call_of_the_client_is_in_the_table`, `test_nothing_reaches_the_model_past_the_judgment`, `test_a_call_that_goes_around_is_found`); `services/ai-orchestrator/tests/test_structured_call.py` (`test_a_reply_cut_at_the_token_limit_is_no_answer_whatever_it_holds`, `test_two_equal_calls_are_one_only_where_a_repeat_says_no_more`, `test_two_calls_that_differ_are_no_answer`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_cut_call_is_one_request_one_sentence_and_nothing_stored`, `test_a_reply_withheld_or_with_two_answers_is_the_routes_502`, `test_a_model_that_repeats_its_call_is_answered`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_a_cut_call_through_the_real_sdks_is_no_answer`); `tests/integration/test_ai_cut_replies.py` (`test_a_topology_that_is_cut_is_not_answered`, `test_an_identity_that_is_cut_is_not_suggested`, `test_a_template_that_is_cut_is_not_proposed`)
 
 **Out of scope.** How the gateway routes `/api/ai` and how JWTs are issued
 (`identity-and-access.md`). Model choice and backend setup are operator guidance
@@ -3410,15 +3412,13 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   field, a value that is no text, number, or boolean (`answer_unreadable`), a value under a
   password field's key in any case (`answer_held_a_password`), no device (`no_devices`), or
   more than 50 (`too_many_devices`) makes no plan, and nothing is left out without a word.
-  A reply that is not whole is refused as AI-PROV-23 says, since a cut list, or one of two
-  different lists, can read as a shorter one: `answer_cut` for one that stopped at a limit,
-  `answer_unreadable` for the rest. Two equal calls are one list. Beyond that rule this call
-  refuses a reply that only calls a tool of another name, one whose call gives a key twice in one
-  object (section 13), and one whose stop reason is neither `tool_use` nor `end_turn`
-  (`answer_unreadable`). Text beside the one call is not read. A value of the wrong kind for
+  A reply cut at the token limit is refused (`answer_cut`) whatever it holds, since a cut
+  list can read as a shorter one. So is a reply with a second call, of this tool or of
+  another name, one whose call gives a key twice in one object (section 13), and one whose
+  stop reason is neither `tool_use` nor `end_turn` (`answer_unreadable`). Text beside the one call is not read. A value of the wrong kind for
   its field stays, and the rehearsal refuses its row. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`read_answer`); `services/ai-orchestrator/app/services/ai_client.py` (`draft_devices`, `_one_whole_call`); `services/ai-orchestrator/app/services/structured_reply.py` (`whole_reply`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_input_fault`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_an_answer_that_is_no_list_of_devices_makes_no_plan`, `test_fifty_devices_fit_and_a_reply_cut_at_the_token_limit_is_never_a_shorter_plan`, `test_a_reply_that_is_not_one_whole_list_is_never_a_shorter_plan`, `test_only_a_reply_that_ended_by_itself_is_a_whole_list`, `test_a_reply_that_repeats_its_list_is_one_plan`, `test_an_odd_row_is_shown_whole_with_inventorys_judgment`, `test_no_text_the_model_wrote_or_read_can_cause_a_write`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_long_explanation_is_cut_and_a_value_of_the_wrong_kind_is_kept`); `services/ai-orchestrator/tests/test_structured_call.py` (`test_a_reply_that_gives_a_key_twice_is_not_one_whole_call`); `services/ai-orchestrator/tests/test_openai_provider.py` (`test_a_fault_of_the_arguments_is_reported_beside_an_honest_call`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_an_answer_that_is_no_list_of_devices_makes_no_plan`, `test_fifty_devices_fit_and_a_reply_cut_at_the_token_limit_is_never_a_shorter_plan`, `test_a_reply_that_is_not_one_whole_list_is_never_a_shorter_plan`, `test_only_a_reply_that_ended_by_itself_is_a_whole_list`, `test_an_odd_row_is_shown_whole_with_inventorys_judgment`, `test_no_text_the_model_wrote_or_read_can_cause_a_write`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_long_explanation_is_cut_and_a_value_of_the_wrong_kind_is_kept`); `services/ai-orchestrator/tests/test_structured_call.py` (`test_a_reply_that_gives_a_key_twice_is_not_one_whole_call`, `test_two_equal_calls_are_one_only_where_a_repeat_says_no_more`); `services/ai-orchestrator/tests/test_openai_provider.py` (`test_a_fault_of_the_arguments_is_reported_beside_an_honest_call`)
 - **AI-PLAN-7.** Each row marks a name or value that does not occur in the person's own text
   as it is written, one with a space at an end, and one with characters that do not show; it
   names the fields the template fills, the required ones with no value, and the password
@@ -3816,11 +3816,11 @@ AI-TABLE-20); every other rule of that section holds for a plan from a table too
 - **AI-TABLE-7.** The one tool, `map_columns`, takes `name_column`, `fields` (pairs of a column
   and a field), and `explanation`. The answer is taken whole or not at all: a further key, a
   column or a field that was not offered (a password field among them), a field used twice, a
-  second call that differs (AI-PROV-23), a key given twice in one object (section 13), or a stop reason AI-PLAN-6
+  second call, a key given twice in one object (section 13), or a stop reason AI-PLAN-6
   refuses is 502 `mapping_unreadable`; a cut reply is `answer_cut`; no name column is 422 `no_name_column`. One column may be the name and fill
   several fields, and one mapped to nothing is listed as not used. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_columns.py` (`read_mapping`, `_fault`); `services/ai-orchestrator/app/services/ai_client.py` (`map_columns`, `_one_whole_call`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_an_answer_that_is_not_one_whole_mapping_is_refused`, `test_an_answer_may_use_a_column_twice_and_leave_others_out`, `test_an_honest_none_for_the_name_asks_the_person`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_no_answer_puts_a_value_into_a_plan_or_causes_a_write`, `test_a_reply_that_repeats_its_mapping_is_one_mapping`); `tests/integration/test_admin_assistant_tables.py` (`test_an_answer_outside_the_rules_makes_no_plan`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_tables.py` (`test_an_answer_that_is_not_one_whole_mapping_is_refused`, `test_an_answer_may_use_a_column_twice_and_leave_others_out`, `test_an_honest_none_for_the_name_asks_the_person`); `services/ai-orchestrator/tests/test_device_plan_table_routes.py` (`test_no_answer_puts_a_value_into_a_plan_or_causes_a_write`); `tests/integration/test_admin_assistant_tables.py` (`test_an_answer_outside_the_rules_makes_no_plan`)
 - **AI-TABLE-8.** With a `mapping` in the request no model is asked. It is held to the same
   rules, and 422 `mapping_not_usable` names the column and the field. An empty `mapping` part
   is refused the same way, never taken for none. `fill` gives a plain
@@ -3999,13 +3999,13 @@ route makes a plan of a corrected proposal yet.
   field is no secret. An answer is taken whole or not at all: any other key at any depth, one
   that differs by its case, a blank, or a look-alike letter among them, a value of another
   type, a missing `sections`, section `name` or `fields`, field `key`, `label`, or `type`, a
-  text no answer can carry (a lone surrogate), a second call that differs (AI-PROV-23), a key given twice in one object
+  text no answer can carry (a lone surrogate), a second call, a key given twice in one object
   (seen only with an OpenAI-compatible provider, section 13), or a stop reason AI-PLAN-6
   refuses is 502 `proposal_unreadable`; a cut reply is `answer_cut`; no call at all is
   `assistant_failed`. More than 10 sections or 60 fields in all is 422 `too_many_fields`,
   never a shorter template. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_proposal.py` (`TemplateAnswer`, `SectionAnswer`, `FieldAnswer`, `read_proposal`, `MAX_SECTIONS`, `MAX_FIELDS`); `services/ai-orchestrator/app/services/ai_client.py` (`propose_template`, `_one_whole_call`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_proposal.py` (`test_an_answer_with_one_fault_anywhere_is_refused_whole`, `test_a_text_no_answer_can_carry_refuses_the_proposal`, `test_more_than_fits_is_refused_and_never_a_shorter_template`, `test_the_tool_offers_what_is_read_and_has_no_place_for_a_decision`); `services/ai-orchestrator/tests/test_device_plan_proposal_routes.py` (`test_an_answer_with_one_fault_anywhere_is_refused_and_quoted_nowhere`, `test_a_template_that_is_too_large_is_refused_whole`, `test_each_broken_reply_is_one_refusal_with_its_tokens_booked`, `test_only_a_reply_that_ended_by_itself_is_a_whole_proposal`, `test_a_reply_that_repeats_its_call_is_one_proposal`); `tests/integration/test_admin_assistant_templates.py` (`test_an_answer_that_is_more_than_a_structure_is_refused`, `test_an_answer_given_twice_is_one_proposal`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_proposal.py` (`test_an_answer_with_one_fault_anywhere_is_refused_whole`, `test_a_text_no_answer_can_carry_refuses_the_proposal`, `test_more_than_fits_is_refused_and_never_a_shorter_template`, `test_the_tool_offers_what_is_read_and_has_no_place_for_a_decision`); `services/ai-orchestrator/tests/test_device_plan_proposal_routes.py` (`test_an_answer_with_one_fault_anywhere_is_refused_and_quoted_nowhere`, `test_a_template_that_is_too_large_is_refused_whole`, `test_each_broken_reply_is_one_refusal_with_its_tokens_booked`, `test_only_a_reply_that_ended_by_itself_is_a_whole_proposal`); `tests/integration/test_admin_assistant_templates.py` (`test_an_answer_that_is_more_than_a_structure_is_refused`)
 - **AI-NEW-4.** An answer with the right shape is answered as it was given, markup and odd
   characters as text; only the explanation loses the spaces at its ends and is cut at 4000
   characters. Whether a template may have such a key, name, or choice is inventory's to say

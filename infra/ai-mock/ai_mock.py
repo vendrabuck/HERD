@@ -121,8 +121,7 @@ on a line of its own: `herd-ai-mock:password-as-text` proposes every password fi
 `string`, `herd-ai-mock:add-secret` gives the first field `secret: false`,
 `herd-ai-mock:add-default` gives it `default: INVENTED_VALUE`, `herd-ai-mock:add-driver` adds
 a `driver` to the template, `herd-ai-mock:many-fields` proposes MANY_FIELDS fields,
-`herd-ai-mock:second-call` answers with a second call of the tool that differs by its name,
-`herd-ai-mock:repeat-call` with the same call twice, and
+`herd-ai-mock:second-call` answers with a second call of the tool, and
 `herd-ai-mock:slow <seconds>` waits as for a draft. The explanation counts the fields.
 
 Before any script, the history must pair every tool call with its result as the
@@ -322,8 +321,6 @@ def _built(conversation: Conversation, tool: str) -> Reply:
         delay = _slow_seconds("\n".join(c["header"] for c in _table_columns(conversation)))
     scripts = _scripts(conversation.question)
     if tool == "propose_template" and "second-call" in scripts:
-        calls.append(ToolCall(tool, tool_input | {"name": "herd-ai-mock-second"}))
-    if tool == "propose_template" and "repeat-call" in scripts:
         calls.append(ToolCall(tool, tool_input))
     return Reply(calls=calls, delay_seconds=delay, cut="cut" in scripts)
 

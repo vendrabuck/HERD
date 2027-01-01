@@ -155,6 +155,8 @@ METHODS = {
 }
 # The methods that refuse every reply about which anything leaves a doubt (AI-PLAN-6).
 ONE_WHOLE_CALL = {"draft_devices", "map_columns", "propose_template"}
+# The methods that take calls which are all equal as one (AI-PROV-23).
+REPEAT_IS_ONE = {"propose_topology", "suggest_identity", "draft_recipe", "classify_purpose"}
 SDKS = {"anthropic": anthropic, "openai": openai}
 
 
@@ -565,14 +567,22 @@ def _calls(name: str, *inputs: Any, **fields: Any) -> ProviderResponse:
 
 
 @pytest.mark.parametrize("name", sorted(METHODS))
-async def test_two_equal_calls_are_one(name):
-    """A model that repeats itself leaves no doubt about which call is meant."""
+async def test_two_equal_calls_are_one_only_where_a_repeat_says_no_more(name):
+    """Of a list split into two equal halves one half would read as the whole, so a call
+    that is not in `REPEAT_IS_ONE` refuses any second call (AI-PLAN-6)."""
     given = METHODS[name][2]
     again = json.loads(json.dumps(dict(reversed(given.items()))))
     for inputs in ([given, again], [given, again, given]):
-        provider = _Provider([_calls(name, *inputs)])
-        result, usage = await METHODS[name][0](AIClient(provider=provider, max_tokens=64))
-        assert result == METHODS[name][3]
+        provider = _Provider([_calls(name, *inputs), _call(name)])
+        asked = METHODS[name][0](AIClient(provider=provider, max_tokens=64))
+        if name in REPEAT_IS_ONE:
+            result, usage = await asked
+            assert result == METHODS[name][3]
+        else:
+            with pytest.raises(AIReplyNotWholeError) as raised:
+                await asked
+            usage = raised.value.usage
+        assert len(provider.calls) == 1
         assert (usage.input_tokens, usage.output_tokens) == _usage([7])
 
 

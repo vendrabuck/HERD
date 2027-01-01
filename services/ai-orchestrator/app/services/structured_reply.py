@@ -22,15 +22,18 @@ from app.services.llm_provider import (
 )
 
 
-def whole_reply(resp: ProviderResponse, tool_name: str, usage: Usage) -> ProviderResponse:
+def whole_reply(
+    resp: ProviderResponse, tool_name: str, usage: Usage, *, repeat_is_one: bool = False
+) -> ProviderResponse:
     """`resp` with at most one call, or an AIError that carries `usage`.
 
     A reply that stopped at a limit is no answer, whatever it holds: the end of it is
     missing, and what is left can read as a shorter answer nobody gave. Nor is one whose
     provider says that it is not to be used as it is. A reply that stopped for a reason
     nobody knows is read when the input of its call is whole, since an endpoint may have
-    words of its own. Of two calls nothing says which is meant, unless they are equal: then
-    they are one.
+    words of its own. Of two calls nothing says which is meant, so a reply with a second call
+    is no answer. With `repeat_is_one`, calls that are all equal are one: only for a call
+    where a repeat says no more than one of them does.
 
     A reply with no call of the tool, and no stop reason that refuses it, is returned as it
     came: what that means is the caller's to say.
@@ -48,7 +51,11 @@ def whole_reply(resp: ProviderResponse, tool_name: str, usage: Usage) -> Provide
     first, *others = calls
     if not others:
         return resp
-    if resp.input_fault is not None or not all(_equal_calls(first, call) for call in others):
+    if (
+        not repeat_is_one
+        or resp.input_fault is not None
+        or not all(_equal_calls(first, call) for call in others)
+    ):
         raise AIReplyNotWholeError(f"AI reply is not one {tool_name} call", usage=usage)
     texts = [block for block in resp.content if not isinstance(block, ToolUseBlock)]
     return replace(resp, content=[*texts, first])

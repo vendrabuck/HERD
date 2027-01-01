@@ -234,11 +234,13 @@ def test_two_calls_are_one_only_when_their_inputs_are_the_same_value(one, other,
         calls = [ToolUseBlock(f"t{n}", "a_tool", given) for n, given in enumerate(pair)]
         reply = ProviderResponse([TextBlock("x"), *calls], "tool_use", Usage(7, 8), "m")
         if equal:
-            read = structured_reply.whole_reply(reply, "a_tool", reply.usage)
+            read = structured_reply.whole_reply(reply, "a_tool", reply.usage, repeat_is_one=True)
             assert read.content == [TextBlock("x"), calls[0]]
-        else:
+        for repeat_is_one in {False, not equal}:
             with pytest.raises(AIReplyNotWholeError):
-                structured_reply.whole_reply(reply, "a_tool", reply.usage)
+                structured_reply.whole_reply(
+                    reply, "a_tool", reply.usage, repeat_is_one=repeat_is_one
+                )
 
 
 def test_a_reply_without_a_doubt_is_handed_on_as_it_came():

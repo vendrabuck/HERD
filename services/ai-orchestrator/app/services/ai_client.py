@@ -803,7 +803,7 @@ class AIClient:
         return final
 
     async def _structured_call(
-        self, *, system: str, user_content: str, tool: ToolSchema
+        self, *, system: str, user_content: str, tool: ToolSchema, repeat_is_one: bool = False
     ) -> tuple[ProviderResponse, Usage]:
         """One structured call: the reply to read the `tool` call from, and the tokens of
         every answered request.
@@ -812,13 +812,14 @@ class AIClient:
         draft_recipe, draft_devices, map_columns, propose_template, classify_purpose) reach
         the model. A reply that is not whole never leaves here: it raises AIReplyCutError or
         AIReplyNotWholeError with the tokens (`whole_reply`, AI-PROV-23). A reply without the
-        call does leave, and each caller has its own error for it.
+        call does leave, and each caller has its own error for it. `repeat_is_one` is for a
+        call of which equal repeats say no more than one of them.
         """
         resp, usage = await self._ask_for_the_call(
             system=system, user_content=user_content, tool=tool
         )
         try:
-            return whole_reply(resp, tool.name, usage), usage
+            return whole_reply(resp, tool.name, usage, repeat_is_one=repeat_is_one), usage
         except AIError as exc:
             cut = isinstance(exc, AIReplyCutError)
             logger.warning(
@@ -973,6 +974,7 @@ class AIClient:
             system=system_prompt,
             user_content=user_content,
             tool=build_topology_tool(template_names),
+            repeat_is_one=True,
         )
 
         for block in resp.content:
@@ -1034,6 +1036,7 @@ class AIClient:
             system=IDENTITY_SUGGEST_SYSTEM_PROMPT,
             user_content=user_content,
             tool=IDENTITY_SUGGEST_TOOL,
+            repeat_is_one=True,
         )
 
         for block in resp.content:
@@ -1105,6 +1108,7 @@ class AIClient:
             system=RECIPE_SYSTEM_PROMPT,
             user_content=user_content,
             tool=DRAFT_RECIPE_TOOL,
+            repeat_is_one=True,
         )
 
         for block in resp.content:
@@ -1230,6 +1234,7 @@ class AIClient:
             system=CLASSIFY_PURPOSE_SYSTEM_PROMPT,
             user_content=signals_block,
             tool=build_classify_purpose_tool(categories),
+            repeat_is_one=True,
         )
 
         for block in resp.content:

@@ -228,15 +228,9 @@ def _reply(*tools: str, stop_reason="tool_use", text: str = "", **more) -> Provi
 
 
 ONE = "propose_template"
-DIFFERENT = ProviderResponse(
-    [ToolUseBlock("t1", ONE, full()), ToolUseBlock("t2", ONE, full() | {"name": "y"})],
-    "tool_use",
-    Usage(7, 5),
-    "m",
-)
 # What the model's reply was, the refusal of it, and the tokens that are booked.
 BROKEN_REPLIES = {
-    "two calls": (DIFFERENT, (502, "proposal_unreadable"), 12),
+    "two calls": (_reply(ONE, ONE), (502, "proposal_unreadable"), 12),
     "a second of another name": (_reply(ONE, "create_template"), (502, "proposal_unreadable"), 12),
     "a first of another name": (_reply("create_template", ONE), (502, "proposal_unreadable"), 12),
     "another tool alone": (_reply("create_template"), (502, "proposal_unreadable"), 12),
@@ -281,15 +275,6 @@ async def test_only_a_reply_that_ended_by_itself_is_a_whole_proposal(world, stop
     else:
         code = "answer_cut" if stop_reason == "max_tokens" else "proposal_unreadable"
         assert _refusal(resp) == (502, code)
-
-
-async def test_a_reply_that_repeats_its_call_is_one_proposal(world, monkeypatch):
-    monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 10**6)
-    world.model.answer = _reply(ONE)
-    once = (await _propose(world)).json()
-    world.model.answer = _reply(ONE, ONE, ONE)
-    assert (await _propose(world)).json() == once
-    assert once["name"] == "x" and await _booked() == 24
 
 
 async def test_an_unreachable_provider_is_the_shared_503_and_books_nothing(world, monkeypatch):

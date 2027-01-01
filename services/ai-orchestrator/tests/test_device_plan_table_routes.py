@@ -340,20 +340,12 @@ MAP = ("map_columns", HONEST)
 FOREIGN = "10.66.66.66"
 
 
-async def test_a_reply_that_repeats_its_mapping_is_one_mapping(world):
-    world.model.answer = _reply(MAP)
-    once = (await _draft(world)).json()
-    world.model.answer = _reply(MAP, MAP)
-    twice = (await _draft(world)).json()
-    assert twice["rows"] == once["rows"] and once["rows"]
-
-
 @pytest.mark.parametrize(
     ("answer", "code"),
     [
         (AIError(f"provider said {FOREIGN}"), "assistant_failed"),
         (_reply(words=f"Sure: {FOREIGN}", stop_reason="end_turn"), "assistant_failed"),
-        (_reply(MAP, (MAP[0], {**HONEST, "name_column": 2})), "mapping_unreadable"),
+        (_reply(MAP, MAP), "mapping_unreadable"),
         (_reply(MAP, ("create_device", {"ip": FOREIGN})), "mapping_unreadable"),
         (_reply(("draft_devices", {"devices": [{"name": FOREIGN}]})), "mapping_unreadable"),
         (_reply(MAP, stop_reason="max_tokens"), "answer_cut"),

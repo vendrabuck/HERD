@@ -600,10 +600,8 @@ def test_the_directives_of_the_whole_template():
     assert answer["driver"] and "driver" not in _propose("field: IP").calls[0].input
     many = _proposed_fields("field: IP\nherd-ai-mock:many-fields")
     assert len({field["key"] for field in many}) == len(many) == ai_mock.MANY_FIELDS == 61
-    for directive, equal in (("second-call", False), ("repeat-call", True)):
-        calls = _propose(f"field: IP\nherd-ai-mock:{directive}").calls
-        assert [call.name for call in calls] == ["propose_template"] * 2
-        assert (calls[0].input == calls[1].input) is equal
+    calls = _propose("field: IP\nherd-ai-mock:second-call").calls
+    assert [call.name for call in calls] == ["propose_template"] * 2
     assert _propose("field: IP\nherd-ai-mock:slow 2.5").delay_seconds == 2.5
 
 
