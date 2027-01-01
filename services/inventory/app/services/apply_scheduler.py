@@ -69,6 +69,7 @@ from app.services.apply_outcome import (
     judge_success_answer,
     move_current_config_pointer,
     not_started,
+    record_run_on_version,
     refusal_error,
     stored_config_too_deep,
     unreachable_error,
@@ -623,14 +624,13 @@ async def _record_outcome(
         await db.commit()
         return
     if sent.status == "success":
-        version = await db.get(DeviceConfigVersion, job.version_id)
-        if version is not None and sent.run_id is not None:
-            version.last_apply_run_id = sent.run_id
         # The device now has this version applied (issue #1094), the same record
         # an immediate apply writes. A dry run pushed nothing, so it leaves the
         # pointer where it was.
         if not job.dry_run:
             await move_current_config_pointer(db, job.device_id, job.version_id, sent.started_at)
+        if sent.run_id is not None:
+            await record_run_on_version(db, job.version_id, sent.run_id)
     await db.commit()
 
 

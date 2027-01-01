@@ -1313,6 +1313,34 @@ async def test_scheduled_apply_moves_pointer_only_on_a_real_success(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize(
+    ("named", "status"), [(True, "SUCCESS"), (False, "SUCCESS"), (True, "FAILED")]
+)
+async def test_a_scheduled_success_that_names_no_run_leaves_the_versions_last_run(
+    monkeypatch, named, status, dry_run
+):
+    """CFG-SCHED-10: the version's last run is replaced only by a run the answer names, a
+    dry run's too, and only by a success."""
+    earlier, run_id = uuid.uuid4(), uuid.uuid4()
+    answer = FakeResponse(201, {"id": str(run_id) if named else None, "status": status})
+    async with TestSessionLocal() as db:
+        device, version, job = await _seed_device_version_and_job(
+            db, connection_type="Management", scheduled_for=datetime.now(timezone.utc)
+        )
+        version.last_apply_run_id, job.dry_run = earlier, dry_run
+        await db.commit()
+        db.expire(device)
+        _patch_creator_authorized(monkeypatch)
+        await fire_job(db, job, FakeClient(post_responses={"/execute/internal": answer}))
+        await db.refresh(job)
+        await db.refresh(version)
+    assert job.status == status.lower()
+    replaced = named and status == "SUCCESS"
+    assert version.last_apply_run_id == (run_id if replaced else earlier)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("body", [["SUCCESS"], "SUCCESS", 7])
 async def test_post_internal_execute_non_object_json_records_failed(monkeypatch, body):
     async with TestSessionLocal() as db:
