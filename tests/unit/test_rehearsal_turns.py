@@ -6,11 +6,14 @@ rehearsals of one service with different turns could refuse each other's rows, a
 services with one turn would wait for each other for nothing. So every call named
 `rehearsal_session` passes the name `REHEARSAL_TURN` as its second argument, and each
 service that has such a call assigns that name once, a string no other service uses. A
-call under another name (an import alias, a reference handed on) is not seen.
+call under another name (an import alias, a reference handed on) is not seen. One more
+test holds the longest wait for a turn to half of the time ai-orchestrator gives an import.
 """
 
 import ast
 from pathlib import Path
+
+from herd_common.rehearsal import REHEARSAL_TURN_SECONDS
 
 SERVICES = Path(__file__).resolve().parents[2] / "services"
 
@@ -69,3 +72,19 @@ def test_the_scan_finds_each_way_to_break_it():
         "rehearsal_session(db, REHEARSAL_TURN)\n",
     ):
         assert len(_problems({"one": [broken]})) == 1, broken
+
+
+def test_the_wait_for_a_turn_leaves_half_of_an_imports_time_for_its_rows():
+    """ai-orchestrator gives its import, the wait for the turn included, a limit of its own
+    (`IMPORT_TIMEOUT_SECONDS`). A turn that is waited for longer than that would end as an
+    inventory that did not answer, never in the words of the 409. 60 seconds is also what
+    the documents and the rules tell a person."""
+    caller = SERVICES / "ai-orchestrator/app/services/device_plan_inventory.py"
+    [limit] = [
+        ast.literal_eval(node.value)
+        for node in ast.parse(caller.read_text()).body
+        if isinstance(node, ast.Assign)
+        and getattr(node.targets[0], "id", None) == "IMPORT_TIMEOUT_SECONDS"
+    ]
+    assert REHEARSAL_TURN_SECONDS == 60
+    assert REHEARSAL_TURN_SECONDS <= limit / 2
