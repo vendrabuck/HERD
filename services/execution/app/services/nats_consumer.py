@@ -148,6 +148,7 @@ from app.services.wiring.upstream import (
 from app.services.wiring_step import (
     SESSION_ACTIONS,
     StartedStep,
+    keep_l3_step,
     owe_a_started_step,
     start_l1_step,
     start_l2_removal,
@@ -5420,13 +5421,21 @@ async def _drive_l3_switch(
     residue: list[dict],
     step: StartedStep,
     claims: "WiringRowClaims",
+    keep: Callable[..., Awaitable[bool]],
 ) -> None:
     """One switch of `_apply_l3_adjacency`, whose pin `step` has started: the login, the calls
     of `drive_sequence` in order, the logout, and the record of what came of them. A call that
-    fails does not stop the ones after it; a failed login does."""
-    from app.services.route_service import record_route_failed, union_routes
+    fails does not stop the ones after it; a failed login does, and so does a claim that is
+    lost: `keep` is asked before each call and before the record (`_keep_l3_pins`)."""
+    from app.services.route_service import (
+        owe_routes_of_a_lost_drive,
+        record_route_failed,
+        union_routes,
+    )
 
     switch_id = str(switch.switch_uuid)
+    if not await keep(db):
+        return
     login_ok, login_attempts, login_err = await _log_in_to_l3_switch(db, switch)
     if not login_ok:
         # Nothing was asked of the switch, so the pin records what it did before.
@@ -5450,7 +5459,12 @@ async def _drive_l3_switch(
     # Removals that did not confirm (issue #1001): with the routes this pass
     # configured, they are what may still be installed if the switch fails.
     unremoved: list[dict] = []
+    configured: list[dict] = []
     for op_method, route in drive_sequence:
+        if not await keep(db):
+            break
+        if op_method == "configure_route":
+            configured.append(route)
         ok, attempts, err = await _drive_l3_route(
             db,
             switch.switch_uuid,
@@ -5472,20 +5486,46 @@ async def _drive_l3_switch(
             switch_last_error = err
             if op_method == "remove_route":
                 unremoved.append(route)
+    else:
+        if await keep(db):
+            await _log_out_of_l3_switch(db, switch)
+            if await keep(db):
+                await _record_l3_outcome(
+                    db,
+                    switch.res_uuid,
+                    switch_id,
+                    intended,
+                    item,
+                    (switch_ok, switch_attempts, switch_last_error),
+                    routes=routes,
+                    unremoved=unremoved,
+                    step=step,
+                    claims=claims,
+                )
+                return
+    # The claim is lost: the pin is another pass's now.
+    await owe_routes_of_a_lost_drive(db, switch.res_uuid, switch_id, configured)
 
-    await _log_out_of_l3_switch(db, switch)
-    await _record_l3_outcome(
-        db,
-        switch.res_uuid,
-        switch_id,
-        intended,
-        item,
-        (switch_ok, switch_attempts, switch_last_error),
-        routes=routes,
-        unremoved=unremoved,
-        step=step,
-        claims=claims,
-    )
+
+async def _keep_l3_pins(
+    get_db_session,
+    step: StartedStep,
+    claims: "WiringRowClaims",
+    holds: "ParkHolds | None",
+    later: list[tuple[str, dict]],
+    db,
+) -> bool:
+    """Whether `_drive_l3_switch` may go on under `step` (`wiring_step.keep_l3_step`). First the
+    holds this pass has on the pins of the `later` switches, which only the terminal teardown
+    has, are renewed by the same margin."""
+    from app.services.wiring_claim import l3_call_margin
+
+    if holds is not None:
+        waiting = {str(item["device_id"]) for _direction, item in later}
+        await holds.renew(
+            get_db_session, RouteAssignment, waiting, claims.budget, margin=l3_call_margin()
+        )
+    return await keep_l3_step(db, step, claims, holds)
 
 
 async def _apply_l3_adjacency(
@@ -5575,9 +5615,8 @@ async def _apply_l3_adjacency(
     other retry channel already holds is skipped with no driver call and no ledger
     write, and so is a pin that no longer intends the item's direction (issue #1496). A
     reconcile item never carries a retry row id, so it never claims. The
-    claim's budget is `l3_pin_claim_budget` of the switch's drive sequence, counted
-    before the claim, so the one claim outlives the login, every route operation, and
-    the logout (issue #1482).
+    claim lasts `claim_budget()`, whatever the number of routes, and is renewed between
+    the switch's calls while this pass runs (`_keep_l3_pins`, WIRE-CLAIM-13).
 
     A provision's route set is deduplicated by route identity and then held to the
     per-switch route limit (issue #1493) before anything else is read: over the limit,
@@ -5605,8 +5644,8 @@ async def _apply_l3_adjacency(
     before this apply and whose deprovision of a parked pin carries the pin's id
     (`row_id`): at the start of each work item, after its gate and before its reads,
     the holds of the pins of that item and the items not started yet are renewed for
-    this item's walk (`wiring_claim.ParkHolds.renew`, `switch_walk_budget` of its
-    login, route operations, and logout), and an item whose pin the renewal found no
+    `claim_budget()` (`wiring_claim.ParkHolds.renew`), as they are again between this
+    item's calls (`_keep_l3_pins`), and an item whose pin the renewal found no
     longer held by this pass (`ParkHolds.is_lost`) is driven and written nothing for.
     """
     from app.services.driver_loader import get_driver_metadata, load_driver
@@ -5623,10 +5662,7 @@ async def _apply_l3_adjacency(
         routes_not_in,
         union_routes,
     )
-    from app.services.wiring_claim import (
-        WiringRowClaims,
-        switch_walk_budget,
-    )
+    from app.services.wiring_claim import WiringRowClaims, claim_budget
 
     res_uuid = uuid.UUID(reservation_id)
     retry_ids = retry_row_ids or {}
@@ -5726,14 +5762,13 @@ async def _apply_l3_adjacency(
                     )
 
         # Issue #1823: the terminal teardown's held pins are renewed at the start of
-        # each item, for this item's walk, and a pin no longer held is left alone.
+        # each item, and a pin no longer held is left alone.
         if holds is not None:
-            operations = len(routes) + len(residue) + len(remove_routes) + len(add_routes)
             await holds.renew(
                 get_db_session,
                 RouteAssignment,
                 {str(later["device_id"]) for _direction, later in work[index:]},
-                switch_walk_budget(2 + operations),
+                claim_budget(),
             )
             held_id = item.get("row_id")
             if held_id is not None and holds.is_lost(RouteAssignment, (switch_id, str(held_id))):
@@ -5808,9 +5843,7 @@ async def _apply_l3_adjacency(
                     )
             continue
 
-        # The route operations this switch's drive makes between its login and logout,
-        # fixed here, before the claim, so the claim is sized from the exact sequence
-        # driven below (issue #1482).
+        # The route operations this switch's drive makes between its login and logout.
         if direction == "reconcile":
             drive_sequence = [("remove_route", r) for r in remove_routes] + [
                 ("configure_route", r) for r in add_routes
@@ -5818,10 +5851,8 @@ async def _apply_l3_adjacency(
         else:
             drive_sequence = [("remove_route", r) for r in residue] + [(method, r) for r in routes]
 
-        # The pin is claimed and written before the switch's login, and that one claim covers
-        # the login, every route operation, and the logout, so it is sized for all of them
-        # (issue #1482). From here on the pin records what may be installed (WIRE-STEP-1); one
-        # another pass holds is left alone.
+        # The pin is claimed and written before the switch's login. From here on it records what
+        # may be installed (WIRE-STEP-1); one another pass holds is left alone.
         step_claims = claims if claims is not None else WiringRowClaims()
         async with get_db_session() as db:
             step = await start_l3_step(
@@ -5861,6 +5892,9 @@ async def _apply_l3_adjacency(
                 residue=residue,
                 step=step,
                 claims=step_claims,
+                keep=partial(
+                    _keep_l3_pins, get_db_session, step, step_claims, pass_holds, work[index + 1 :]
+                ),
             )
 
 
@@ -6693,17 +6727,20 @@ async def _teardown_from_ledgers(
     reads and driver load), and the apply, given this pass's ledger, renews the holds
     of the rows on each switch and the switches after it at that switch's start, to
     that switch's walk (`ParkHolds.renew`, a compare-and-swap on the stamp this pass
-    last wrote). A row whose renewal matches nothing is no longer this pass's (its
-    hold lapsed and another pass took it, or a writer changed its stamp), and the apply
-    drives and writes nothing for it (`ParkHolds.is_lost`).
+    last wrote). An L3 pin is held for `claim_budget()` instead, by its park and by each
+    renewal, and is renewed between the calls of a switch too (`_keep_l3_pins`), since one
+    switch's walk may be a thousand routes. A row whose renewal matches nothing is no longer
+    this pass's (its hold lapsed and another pass took it, or a writer changed its stamp), and
+    the apply drives and writes nothing for it (`ParkHolds.is_lost`).
     This pass's release or failure write clears the stamp; and when the pass ends, by
     returning, by an exception, or by a cancellation, `ParkHolds.clear` sets each stamp
     this pass wrote back to null where it is still that stamp
     (`park_holds_cleared_at_end`), so a row the pass did not reach (an upstream read
     that raised, the message nacked) is due for the next tick at once. Only a process
-    that dies mid-pass leaves a hold, which then expires by time: at most one switch's
-    walk after the start of the switch it died on (or after the park, when it died
-    before its layer's first switch). GeneratorExit, KeyboardInterrupt, and SystemExit run no
+    that dies mid-pass leaves a hold, which then expires by time: on L1 and L2 at most one
+    switch's walk after the start of the switch it died on (or after the park, when it died
+    before its layer's first switch), on L3 at most `claim_budget()` after the last renewal.
+    GeneratorExit, KeyboardInterrupt, and SystemExit run no
     clear (the coroutine is being closed or the process is ending; nothing may be
     awaited), as in `record_l2_membership_active`'s owed-removal write.
 
@@ -6805,7 +6842,7 @@ async def _teardown_ledger_rows(
         park_stale_route_build,
         release_route_membership,
     )
-    from app.services.wiring_claim import switch_walk_budget
+    from app.services.wiring_claim import claim_budget, switch_walk_budget
 
     res_str = str(reservation_id)
 
@@ -7039,16 +7076,12 @@ async def _teardown_ledger_rows(
     # teardown of the reservation parked it first and holds it, issue #1814): the park
     # answers None for it. Issue #1814: the park leaves the pin held for its
     # deprovision, as on L1; a pin another pass is building owes its removal under that
-    # pass's claim, also as on L1. Issue #1823: held for one switch's walk and renewed
-    # by the apply at the start of every deprovision, as on L1; the first hold is sized
-    # for the largest deprovision the layer may drive (its login, routes, and logout).
-    # A parked pin's deprovision carries its id, so a renewal that loses the pin skips
-    # exactly that deprovision.
+    # pass's claim, also as on L1. Issue #1823: held for `claim_budget()`, whatever the
+    # number of routes, and renewed by the apply at the start of every deprovision and
+    # between its calls. A parked pin's deprovision carries its id, so a renewal that loses
+    # the pin skips exactly that deprovision.
     l3_to_park = [row for row in l3_failed if row.intended == "ACTIVE"]
-    l3_routes = [len(item["routes"] or []) for item in deprovisions] + [
-        len(row.routes or []) for row in l3_to_park
-    ]
-    l3_hold = switch_walk_budget(2 + max(l3_routes, default=0))
+    l3_hold = claim_budget()
     for row in l3_to_park:
         parked = await _park_for_teardown(
             row, park_stale_route_build, TEARDOWN_PENDING_REMOVAL, holds, l3_hold, get_db_session

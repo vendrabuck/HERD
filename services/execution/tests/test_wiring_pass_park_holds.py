@@ -52,7 +52,6 @@ from app.services.wiring_claim import (
     ParkHolds,
     WiringRowClaims,
     claim_budget,
-    l3_pin_claim_budget,
     switch_walk_budget,
 )
 from sqlalchemy import select
@@ -327,17 +326,15 @@ async def _run_pass(pass_name: str, on_call) -> None:
 
 
 def _row_budget(layer: str) -> timedelta:
-    """The reconcile's hold: one row's claim budget, an L3 pin's for its one route."""
-    return l3_pin_claim_budget(1) if layer == "l3" else claim_budget()
+    """The reconcile's hold: one row's claim budget."""
+    return claim_budget()
 
 
 def _walk_budget(layer: str) -> timedelta:
-    """The teardown's hold of the seeded parked row at its own switch: one switch's
-    walk, the ACTIVE row and the parked row on one switch on L1 and L2 (a login, two
-    removals, a logout), the parked pin's own switch of one route on L3."""
-    if layer == "l3":
-        return switch_walk_budget(1 + 2)
-    return switch_walk_budget(2 + 2)
+    """The teardown's hold of the seeded parked row at its own switch: on L1 and L2 one
+    switch's walk, the ACTIVE row and the parked row on one switch (a login, two
+    removals, a logout); on L3 one row's claim budget, whatever the switch's routes."""
+    return claim_budget() if layer == "l3" else switch_walk_budget(2 + 2)
 
 
 def _parked(pass_name: str, layer: str) -> tuple:
@@ -428,13 +425,14 @@ async def test_the_reconcile_parks_a_stale_row_only_at_its_own_step(layer):
     assert (await _row(layer, row_id))[:2] == ("RELEASED", "RELEASED")
 
 
-@pytest.mark.parametrize("layer", LAYERS)
+@pytest.mark.parametrize("layer", ["l1", "l2"])
 async def test_the_teardowns_hold_outlasts_one_row_budget_of_removals_ahead(layer):
     """The teardown parks before the layer's first driver call, so a row reached last
     must stay held for everything the layer drives ahead of it. At the instant a hold
     of one row's budget would have lapsed (one row budget and a second after the row's
     own call began), the due select still leaves the row out. (Hours of switches ahead
-    of the row, beyond a hold written once, are the renewal tests below.)"""
+    of the row, beyond a hold written once, are the renewal tests below; an L3 pin is held for
+    one row's budget and renewed between the calls.)"""
     row_id = await _seed_case("teardown", layer)
     observed: dict = {}
 
@@ -1087,11 +1085,10 @@ async def test_the_teardowns_park_holds_one_walk_of_the_layers_largest_switch(la
     from every row the layer may remove there: on L1 an ACTIVE pair and a parked build
     on one switch and a lone build on another (four actions); on L2 an ACTIVE
     membership, a parked build, and three rows that owe a lost join's removal on one
-    switch (seven actions: the owed rows count) and a lone build on another; on L3 a
-    parked pin of one route, a parked pin of four, and an ACTIVE pin of six on a third
-    switch (eight actions: the ACTIVE deprovision counts, and it is the largest). Not
+    switch (seven actions: the owed rows count) and a lone build on another. Not
     the sum of the layer, not the smaller switch. The renewal at each switch's start
-    then sizes its own walk."""
+    then sizes its own walk. On L3, with a parked pin of one route, a parked pin of four,
+    and an ACTIVE pin of six on a third switch, the hold is one row's claim budget."""
     from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL
 
     big, small = WALK[layer][0], WALK[layer][1]
@@ -1117,16 +1114,15 @@ async def test_the_teardowns_park_holds_one_walk_of_the_layers_largest_switch(la
         await _seed_row(
             layer, WALK[layer][2], key=2, routes=6, status="ACTIVE", attempts=0, last_error=None
         )
-        actions = 8
     await _freeze()
     real_renew = ParkHolds.renew
     observed: dict = {}
 
-    async def _renew(self, get_db_session, model, switch_ids, budget):
+    async def _renew(self, get_db_session, model, switch_ids, budget, **how):
         if model is MODEL[layer] and "stamps" not in observed:
             observed["now"] = datetime.now(timezone.utc)
             observed["stamps"] = await _stamps(layer, parked)
-        return await real_renew(self, get_db_session, model, switch_ids, budget)
+        return await real_renew(self, get_db_session, model, switch_ids, budget, **how)
 
     async def on_call(action, method_kwargs, switch):
         return None
@@ -1134,8 +1130,10 @@ async def test_the_teardowns_park_holds_one_walk_of_the_layers_largest_switch(la
     started = datetime.now(timezone.utc)
     with patch.object(ParkHolds, "renew", new=_renew):
         await _run_teardown(on_call)
-    walk = switch_walk_budget(actions)
-    assert walk > switch_walk_budget(actions - 1)
+    walk = claim_budget()
+    if layer != "l3":
+        walk = switch_walk_budget(actions)
+        assert walk > switch_walk_budget(actions - 1)
     for stamp in observed["stamps"].values():
         assert started + walk <= stamp <= observed["now"] + walk
     for row_id in parked:
@@ -1150,10 +1148,11 @@ async def test_a_teardown_that_dies_on_a_switch_leaves_the_rows_ahead_held_one_s
     the second switch (simulated: the call raises and the end-of-pass clear does
     nothing, as for a dead process). The first switch's row is RELEASED. The two rows
     it had not finished (the dying switch's own and the third switch's) are parked and
-    held by the one renewal made at the dying switch's start: the same stamp on both, at
-    most one switch's walk (three actions, 13 minutes) after the death, not a walk of
-    the layer. The due select leaves them out until that stamp and answers both from
-    it on."""
+    held, on L1 and L2 by the one renewal made at the dying switch's start, the same stamp
+    on both, at most one switch's walk (three actions, 13 minutes) after the death, not a walk
+    of the layer. On L3 the dying switch's pin was started since, and both stamps end at most
+    one row's claim budget (5 minutes) after the death. The due select leaves them out until
+    that stamp and answers both from it on."""
     rows = await _seed_walk(layer)
     removed: list[str] = []
     observed: dict = {}
@@ -1174,13 +1173,16 @@ async def test_a_teardown_that_dies_on_a_switch_leaves_the_rows_ahead_held_one_s
     assert (await _row(layer, rows[first]))[:2] == ("RELEASED", "RELEASED")
     ahead = [rows[dying], rows[third]]
     stamps = await _stamps(layer, ahead)
-    assert len(set(stamps.values())) == 1, "one renewal at the dying switch's start"
-    (stamp,) = set(stamps.values())
-    assert observed["death"] < stamp <= observed["death"] + switch_walk_budget(3)
+    if layer != "l3":
+        assert len(set(stamps.values())) == 1, "one renewal at the dying switch's start"
+    held_for = claim_budget() if layer == "l3" else switch_walk_budget(3)
+    for stamp in stamps.values():
+        assert observed["death"] < stamp <= observed["death"] + held_for
     for row_id in ahead:
         assert await _row(layer, row_id) == ("FAILED", "RELEASED", 0, TEARDOWN_REASON[layer])
-    assert not set(ahead) & await _due_ids(layer, now=stamp - timedelta(microseconds=1))
-    assert set(ahead) <= await _due_ids(layer, now=stamp)
+    first_end, last_end = min(stamps.values()), max(stamps.values())
+    assert not set(ahead) & await _due_ids(layer, now=first_end - timedelta(microseconds=1))
+    assert set(ahead) <= await _due_ids(layer, now=last_end)
 
 
 class _Clock(datetime):
@@ -1202,17 +1204,23 @@ async def test_a_teardown_slower_than_a_row_budget_per_switch_still_holds_the_la
     twenty minutes after its parks, past the park's own hold. The third switch's row is
     still held when its removal starts: renewed at that switch's start (after the second
     switch's removal ended), the due select at that instant leaves it out and a claim
-    of it is lost. The row is then removed once and released."""
+    of it is lost. The row is then removed once and released. On L3, where a hold is one
+    row's budget and no call lasts so long, every call takes 90 seconds instead: nine minutes
+    for the first two switches, and the pins ahead are renewed between their calls."""
     rows = await _seed_walk(layer)
     removed: list[str] = []
     observed: dict = {}
 
     async def on_call(action, method_kwargs, switch):
+        if layer == "l3":
+            for row_id in {rows[s] for s in rows if s not in removed}:
+                assert row_id not in await _due_ids(layer, now=_Clock.now(timezone.utc))
+            _Clock.offset += timedelta(seconds=90)
         if action != RELEASE_ACTION[layer]:
             return
         removed.append(switch)
         if len(removed) < 3:
-            _Clock.offset += timedelta(minutes=10)
+            _Clock.offset += timedelta(minutes=0 if layer == "l3" else 10)
             observed["ahead_done"] = _Clock.now(timezone.utc)
             return
         now = _Clock.now(timezone.utc)
@@ -1226,11 +1234,15 @@ async def test_a_teardown_slower_than_a_row_budget_per_switch_still_holds_the_la
     _Clock.offset = timedelta(0)
     with patch("app.services.wiring_claim.datetime", _Clock):
         await _run_teardown(on_call)
-    walk = switch_walk_budget(3)
     last = rows[removed[2]]
     assert len(set(removed)) == 3
-    assert observed["offset"] == timedelta(minutes=20), "the switches ahead took 20 minutes"
-    assert observed["ahead_done"] + walk <= observed["stamp"] <= observed["now"] + walk
+    if layer == "l3":
+        assert observed["offset"] == timedelta(minutes=12), "eight calls of 90 s before its end"
+        assert observed["now"] < observed["stamp"] <= observed["now"] + claim_budget()
+    else:
+        walk = switch_walk_budget(3)
+        assert observed["offset"] == timedelta(minutes=20), "the switches ahead took 20 minutes"
+        assert observed["ahead_done"] + walk <= observed["stamp"] <= observed["now"] + walk
     assert last not in observed["due"]
     assert observed["claim"] == (False, True)
     for row_id in rows.values():

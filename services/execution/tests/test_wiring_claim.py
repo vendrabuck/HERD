@@ -76,12 +76,11 @@ from app.services.route_service import (
     release_route_membership,
 )
 from app.services.wiring_claim import (
-    L3_ACTION_UNTIMED_OVERHEAD_ALLOWANCE_MS,
     ROW_DRIVER_ACTIONS,
     WiringRowClaims,
     claim_budget,
     claimable_row_ids,
-    l3_pin_claim_budget,
+    l3_call_margin,
     write_guard,
 )
 from app.services.wiring_retry_service import reattempt_reservation
@@ -406,111 +405,27 @@ def test_with_pip_install_on_the_budget_counts_one_install_per_action():
         assert min(slacks) == 1200
 
 
-@pytest.mark.parametrize(
-    ("route_operations", "minutes"),
-    [
-        # (R + 2) x (60s + 90.6s + the 1s allowance), never under the one-row 8 minutes.
-        (0, 8),  # 303.2s, held at the one-row 8 minutes (451.8s with the install)
-        (1, 8),  # 454.8s
-        (2, 11),  # 606.4s
-        (10, 31),  # 1819.2s
-        (1_000, 2_532),  # 151,903.2s
-    ],
-)
-def test_with_pip_install_on_an_l3_pins_budget_counts_one_install_per_action(
-    route_operations, minutes
-):
-    """The L3 pin's budget takes the install into every one of its R + 2 actions."""
-    with patch.object(settings, "allow_driver_pip_install", True):
-        assert l3_pin_claim_budget(route_operations) == timedelta(minutes=minutes)
-        budget = l3_pin_claim_budget(route_operations) // timedelta(milliseconds=1)
-        drive = (route_operations + 2) * (INSTALL_MS + _worst_case_action_ms(30) + ALLOWANCE_MS)
-        assert budget > drive
-
-
-@pytest.mark.parametrize(
-    ("route_operations", "timeout", "minutes"),
-    [
-        # (R + 2) x (90.6s + the 1s allowance) at the default timeout, never under the
-        # 3-action 5 minutes.
-        (0, 30, 5),  # login, logout: 183.2s, held at the one-row 5 minutes
-        (1, 30, 5),  # 274.8s
-        (2, 30, 7),  # 366.4s, the issue's first overrun of 300s
-        (3, 30, 8),  # 458.0s
-        (10, 30, 19),  # 1099.2s, the issue's second example
-        (47, 30, 75),  # 4488.4s
-        # 131 actions are 11,999.6s: the smallest slack at this timeout, 0.4s.
-        (129, 30, 200),
-        # 150 actions are 13,740s, exactly 229 minutes: a stamp at the drive's end
-        # would be reclaimable at that instant, so the budget is the minute after.
-        (148, 30, 230),
-        (200, 30, 309),  # 18,503.2s
-        (1_000, 30, 1_530),  # the per-switch route limit (#1493): about 25.5 hours
-        # A retry provision removing a residue of 1,000 and configuring a disjoint
-        # 1,000 (reconcile deltas take no claim).
-        (2_000, 30, 3_057),
-        # 4,580,183.2s, about 53 days: the arithmetic only; since #1493 only unlimited
-        # removals (a FAILED pin's residue, or a deprovision) can reach a count like this.
-        (50_000, 30, 76_337),
-        # The same arithmetic at a raised timeout: (R + 2) x 361.6s.
-        (0, 120, 19),
-        (2, 120, 25),  # 1446.4s
-        (10, 120, 73),  # 4339.2s
-    ],
-)
-def test_l3_pin_claim_budget_is_r_plus_two_actions_rounded_up(route_operations, timeout, minutes):
-    """An L3 pin's one claim covers the login, every route operation, and the logout:
-    (R + 2) worst-case actions plus the per-action allowance, rounded up to the next
-    whole minute, never under the one-row budget (issue #1482)."""
-    assert L3_ACTION_UNTIMED_OVERHEAD_ALLOWANCE_MS == ALLOWANCE_MS
-    with patch.object(settings, "execution_timeout_seconds", timeout):
-        assert l3_pin_claim_budget(route_operations) == timedelta(minutes=minutes)
-
-
-@pytest.mark.parametrize("timeout", [1, 30, 120])
-def test_l3_pin_claim_budget_outlives_every_drive_and_by_at_most_a_minute(timeout):
-    """The invariant, enumerated: for every route-operation count R from 0 to 300 and
-    a few far larger ones, the budget is strictly longer than the worst case of the
-    whole drive (R + 2 actions) plus the allowance for each action, never under the
-    one-row budget, and at most one minute longer than that sum unless it is the one-row
-    budget: the bound on how long a dead holder can keep a pin."""
-    per_action = _worst_case_action_ms(timeout)
-    with patch.object(settings, "execution_timeout_seconds", timeout):
-        one_row = claim_budget() // timedelta(milliseconds=1)
-        for route_operations in [*range(301), 1_000, 10_000, 50_000]:
-            budget = l3_pin_claim_budget(route_operations) // timedelta(milliseconds=1)
-            drive = (route_operations + 2) * (per_action + ALLOWANCE_MS)
-            assert budget > drive, route_operations
-            assert budget >= one_row, route_operations
-            assert budget <= max(drive + 60_000, one_row), route_operations
-
-
-def test_the_route_limit_puts_a_number_on_the_longest_claim_at_the_defaults():
-    """Issue #1493: one provision configures at most MAX_ROUTES_PER_SWITCH routes, so a
-    retry provision that removes nothing holds its claim at most 1,530 minutes at the
-    default timeout, and one that removes a residue of 1,000 and configures a disjoint
-    1,000 at most 3,057 minutes (WIRE-CLAIM-3; reconcile deltas take no claim). Tied to
-    the shared constant, so a new limit fails here until the stated numbers move with
-    it."""
-    from herd_common.l3_route_limit import MAX_ROUTES_PER_SWITCH
-
+def test_the_margin_an_l3_holder_keeps_at_the_defaults():
+    """Two calls' worst case, 183.2 s: a drive that ends within 116 s of its start renews
+    nothing."""
     with patch.object(settings, "execution_timeout_seconds", 30):
-        assert l3_pin_claim_budget(MAX_ROUTES_PER_SWITCH) == timedelta(minutes=1_530)
-        assert l3_pin_claim_budget(2 * MAX_ROUTES_PER_SWITCH) == timedelta(minutes=3_057)
+        assert l3_call_margin() == timedelta(seconds=183.2)
+        assert claim_budget() - l3_call_margin() == timedelta(seconds=116.8)
 
 
-def test_the_smallest_l3_slack_at_the_default_timeout_is_four_tenths_of_a_second():
-    """The rounding slack left over the drive plus the allowance, at the default
-    timeout, over every R up to 30,000: never under 0.4s, reached first at R = 129
-    and then every 150 route operations, as WIRE-CLAIM-3 states."""
-    per_action = _worst_case_action_ms(30) + ALLOWANCE_MS
-    slack = {
-        r: l3_pin_claim_budget(r) // timedelta(milliseconds=1) - (r + 2) * per_action
-        for r in range(30_001)
-    }
-    smallest = min(slack.values())
-    assert smallest == 400
-    assert [r for r, ms in slack.items() if ms == smallest][:3] == [129, 279, 429]
+@pytest.mark.parametrize("install", [False, True])
+def test_the_l3_margin_covers_a_call_and_its_result_and_is_shorter_than_a_claim(install):
+    """At every driver timeout: what may pass between two checks (one call at its worst, with
+    its allowance, and the window its result is tried for, CFG-EXEC-25) fits in the margin, and
+    so do two calls; and a claim just taken or renewed has more than the margin left, or every
+    call would renew."""
+    with patch.object(settings, "allow_driver_pip_install", install):
+        for timeout in range(1, 3601):
+            with patch.object(settings, "execution_timeout_seconds", timeout):
+                call = _worst_case_action_ms(timeout) + ALLOWANCE_MS + install * INSTALL_MS
+                margin = l3_call_margin() // timedelta(milliseconds=1)
+                assert margin == max(2 * call, call + 60_000), timeout
+                assert margin < claim_budget() // timedelta(milliseconds=1), timeout
 
 
 # --- A claimed row is invisible to the other channel's per-tick select --------
@@ -1926,11 +1841,11 @@ def _routes(count: int) -> list[dict]:
 async def test_an_l3_pins_claim_is_still_held_when_its_last_driver_action_finishes(
     provision, through_retry, route_count, route_operations
 ):
-    """The invariant, driven: with every action at its worst case, the stamp the L3
-    apply writes is the claim instant plus the budget of its exact drive sequence,
-    the drive's last action (the logout) finishes before that stamp, and a second
-    pass that tries to claim the pin at that instant loses (issue #1482). Afterwards
-    the holder's own record clears the claim, the normal release path."""
+    """The invariant, driven: with every action at its worst case, whatever the number of
+    routes, the drive's last action (the logout) finishes before the stamp the holder last
+    wrote, a second pass that tries to claim the pin at that instant loses (issue #1482), and
+    that stamp is at most one row's budget ahead. Afterwards the holder's own record clears the
+    claim, the normal release path."""
     routes = _routes(route_count)
     row_id = await _seed_l3_failed(
         intended="ACTIVE" if provision else "RELEASED",
@@ -1954,9 +1869,8 @@ async def test_an_l3_pins_claim_is_still_held_when_its_last_driver_action_finish
         seconds=DEVICE_READ_S + TEMPLATE_READ_S + DRIVER_LOAD_S
     )
     assert observed["first_call_at"] == observed["loaded_at"]
-    stamp = holder.held[row_id]
-    assert stamp > observed["logout_finished_at"]
-    assert stamp == observed["loaded_at"] + l3_pin_claim_budget(route_operations)
+    finished = observed["logout_finished_at"]
+    assert finished < holder.held[row_id] <= finished + timedelta(minutes=5)
     assert await _claimed_until(RouteAssignment, row_id) is None
     if through_retry:
         # A removal with no route calls succeeds; one whose route calls all failed
@@ -1974,8 +1888,8 @@ async def test_with_pip_install_on_an_l3_pins_claim_outlives_one_install_per_act
     installed again, 270.6s per action, and the 5-minute claim of a pin with no
     routes ran out after its first action."""
     row_id = await _seed_l3_failed(intended="RELEASED", routes=_routes(route_count))
-    holder = WiringRowClaims()
     with patch.object(settings, "allow_driver_pip_install", True):
+        holder = WiringRowClaims()
         observed = await _drive_l3_worst_case(
             row_id,
             holder,
@@ -1984,7 +1898,7 @@ async def test_with_pip_install_on_an_l3_pins_claim_outlives_one_install_per_act
             through_retry=True,
             install_s=INSTALL_MS / 1000,
         )
-        budget = l3_pin_claim_budget(route_count)
+        budget = claim_budget()
 
     actions = route_count + 2
     assert observed["installs"] == actions, "one install per action, not per attempt"
@@ -1992,26 +1906,24 @@ async def test_with_pip_install_on_an_l3_pins_claim_outlives_one_install_per_act
     drive = observed["logout_finished_at"] - observed["loaded_at"]
     assert drive == timedelta(milliseconds=actions * (INSTALL_MS + _worst_case_action_ms(30)))
     assert observed["rival_claimed"] is False, "a second pass claimed the pin mid-drive"
-    assert holder.held[row_id] == observed["loaded_at"] + budget
-    assert holder.held[row_id] > observed["logout_finished_at"]
+    finished = observed["logout_finished_at"]
+    assert finished < holder.held[row_id] <= finished + budget
 
 
 async def test_a_raised_driver_timeout_still_keeps_an_l3_pins_claim_through_its_drive():
-    """The budget scales with EXECUTION_TIMEOUT_SECONDS and so does the drive: at 120s
-    a pin of five routes is still held when its logout finishes."""
+    """The claim and the margin scale with EXECUTION_TIMEOUT_SECONDS and so does the drive: at
+    120s a pin of five routes is still held when its logout finishes."""
     row_id = await _seed_l3_failed(intended="RELEASED", routes=_routes(5))
-    holder = WiringRowClaims()
     with patch.object(settings, "execution_timeout_seconds", 120):
+        holder = WiringRowClaims()
         observed = await _drive_l3_worst_case(
             row_id, holder, provision=False, routes=_routes(5), through_retry=False
         )
-        expected_budget = l3_pin_claim_budget(5)
-    assert expected_budget == timedelta(minutes=43)  # 7 x 361.6s = 2531.2s, rounded up
     drive = observed["logout_finished_at"] - observed["loaded_at"]
     assert drive == timedelta(milliseconds=7 * _worst_case_action_ms(120))
     assert observed["rival_claimed"] is False, "a second pass claimed the pin mid-drive"
-    assert holder.held[row_id] > observed["logout_finished_at"]
-    assert holder.held[row_id] == observed["loaded_at"] + expected_budget
+    finished = observed["logout_finished_at"]
+    assert finished < holder.held[row_id] <= finished + timedelta(minutes=19)
 
 
 @pytest.mark.parametrize(
@@ -2019,8 +1931,8 @@ async def test_a_raised_driver_timeout_still_keeps_an_l3_pins_claim_through_its_
     [("l1", True, 5), ("l1", False, 5), ("l2", False, 5), ("l2", True, 7)],
 )
 async def test_l1_and_l2_rows_claim_with_their_row_budget(layer, build, minutes):
-    """The L1 apply and an L2 remove pass no per-call budget: the stamp is the claim
-    instant plus the unchanged 5-minute one-row budget. An L2 add is sized for one more
+    """The stamp of an L1 row and of an L2 remove is the claim
+    instant plus the 5-minute one-row budget. An L2 add is sized for one more
     driver action, the undo of a join that lost its allocation (issue #1413):
     `claim_budget(4)`, 7 minutes at the defaults. On the virtual clock exactly."""
     from app.services.wiring_claim import claim_budget
@@ -2036,39 +1948,16 @@ async def test_l1_and_l2_rows_claim_with_their_row_budget(layer, build, minutes)
         assert claim_budget(4) == timedelta(minutes=7)
 
 
-async def test_a_per_call_budget_sets_only_that_claims_stamp(db):
-    """`claim(..., budget=)` stamps now plus that budget; the ledger's own budget is
-    untouched for the next claim, and a row the pass already holds keeps its stamp."""
-    sized = await _seed_l3_failed(device_id=uuid.uuid4())
-    plain = await _seed_l3_failed(device_id=uuid.uuid4())
-    holder = WiringRowClaims()
-    clock = _VirtualClock()
-    with ExitStack() as stack:
-        _virtual_clock_patches(clock, stack)
-        assert await holder.claim(
-            db, RouteAssignment, sized, intended="ACTIVE", budget=timedelta(minutes=42)
-        )
-        assert await holder.claim(db, RouteAssignment, plain, intended="ACTIVE")
-        assert await holder.claim(
-            db, RouteAssignment, sized, intended="ACTIVE", budget=timedelta(minutes=1)
-        )
-    assert holder.held[sized] == clock.started + timedelta(minutes=42)
-    assert holder.held[plain] == clock.started + timedelta(minutes=5)
-    assert holder.budget == timedelta(minutes=5)
-
-
-async def test_a_sized_l3_claim_still_expires_at_its_stamp(db):
-    """Conservation: a longer claim is still a claim that ends. A holder that dies
-    after claiming a pin of 50 routes leaves it unclaimable until exactly its stamp
-    and no longer; at the stamp a new pass takes it, with no reaper."""
-    row_id = await _seed_l3_failed()
+async def test_an_l3_claim_ends_after_one_rows_budget_whatever_its_routes(db):
+    """A holder that dies after claiming a pin of 50 routes leaves it unclaimable until exactly
+    its stamp, five minutes at the defaults; at the stamp a new pass takes it, with no reaper."""
+    row_id = await _seed_l3_failed(routes=_routes(50))
     dead = WiringRowClaims()
     clock = _VirtualClock()
-    budget = l3_pin_claim_budget(50)
-    assert budget == timedelta(minutes=80)  # 52 x 91.6s = 4763.2s, rounded up
+    budget = timedelta(minutes=5)
     with ExitStack() as stack:
         _virtual_clock_patches(clock, stack)
-        assert await dead.claim(db, RouteAssignment, row_id, intended="ACTIVE", budget=budget)
+        assert await dead.claim(db, RouteAssignment, row_id, intended="ACTIVE")
         clock.advance(budget.total_seconds() - 1)
         async with TestSessionLocal() as s:
             assert (
@@ -2090,8 +1979,7 @@ async def test_an_l3_pins_claim_outlives_its_drive_with_overhead_just_under_the_
     """The guarantee the per-action allowance buys, driven for every R from 0 to 300:
     each driver action spends 999 ms outside its sandbox timers on top of its worst
     case, and the second pass that tries to claim the pin when the logout ends still
-    loses (issue #1482). Without the allowance R = 47 already loses its claim at 13 ms
-    per action (0.6s of rounding slack over 49 actions)."""
+    loses (issue #1482)."""
     row_id = await _seed_l3_failed(intended="RELEASED", routes=_routes(route_operations))
     holder = WiringRowClaims()
 
@@ -2112,12 +2000,13 @@ async def test_an_l3_pins_claim_outlives_its_drive_with_overhead_just_under_the_
     assert holder.held[row_id] > observed["logout_finished_at"]
 
 
-async def test_known_limit_overhead_far_over_the_allowance_lets_a_rival_claim():
+async def test_known_limit_one_call_that_outlives_the_margin_lets_a_rival_claim():
     """KNOWN LIMIT, pinned so it stays visible: the allowance is an allowance, not a
-    bound. When each of the 49 actions of a 47-route pin spends 5s outside its sandbox
-    timers, 4s over the allowance, the drive overruns the stamp by far more than the
-    rounding slack (11.6s) and a second pass claims the pin before the logout ends.
-    This is what shows the allowance, and nothing else, is what holds the claim."""
+    bound, and nothing can be renewed inside a call. When each action of a 47-route pin
+    spends 250s outside its sandbox timers, one call outlasts the 300 s claim, which ends
+    under it. A rival that comes then takes the pin, and the holder finds that out
+    before its record and writes nothing. With nobody there the holder renews at its next call,
+    since the stamp is still its own."""
     row_id = await _seed_l3_failed(intended="RELEASED", routes=_routes(47))
     holder = WiringRowClaims()
 
@@ -2127,8 +2016,12 @@ async def test_known_limit_overhead_far_over_the_allowance_lets_a_rival_claim():
         provision=False,
         routes=_routes(47),
         through_retry=True,
-        overhead_ms=5000,
+        overhead_ms=250_000,
     )
 
-    assert holder.held[row_id] < observed["logout_finished_at"]
     assert observed["rival_claimed"] is True
+    assert row_id not in holder.held and row_id in holder.lost
+    async with TestSessionLocal() as s:
+        row = await s.get(RouteAssignment, row_id)
+    assert (row.status, row.intended) == ("FAILED", "RELEASED")
+    assert row.claimed_until is not None, "the rival's claim stands"

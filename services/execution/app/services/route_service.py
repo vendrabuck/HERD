@@ -25,11 +25,11 @@ from app.services.l1_assignment_service import hold_wiring_state
 from app.services.wiring_claim import (
     ParkHolds,
     WiringRowClaims,
+    claim_budget,
     claim_is_live,
     claim_write_clauses,
     direction_guarded_values,
     held_by_another_pass,
-    l3_pin_claim_budget,
     park_hold_stamp,
     unclaimed,
 )
@@ -49,6 +49,10 @@ FROZEN_PROVISION_PENDING_REMOVAL = "routes landed after wiring freeze; pending r
 # should it fail, the release-direction retry channels, which run while frozen) removes
 # its recorded routes. Deliberately outside the non-retryable prefixes.
 TEARDOWN_PENDING_REMOVAL = "reservation ended; pending route removal"
+
+# Reason of the pin of a pass that lost its claim among a switch's route calls, when the pass
+# that took the pin over has released it (`owe_routes_of_a_lost_drive`).
+LOST_DRIVE_PENDING_REMOVAL = "another pass took the switch over; pending route removal"
 
 # Issue #1987: the one order a key's (reservation, switch) pins are ranked in wherever a
 # reader or a key-based writer takes one of them. Before issue #2007 one key could hold
@@ -502,6 +506,33 @@ async def _record_added_routes_when_frozen(
     # Nothing is written: end the transaction so the wiring state is not held.
     await db.commit()
     return None
+
+
+async def owe_routes_of_a_lost_drive(
+    db: AsyncSession, reservation_id, device_id, routes: list[dict]
+) -> RouteAssignment | None:
+    """What a pass records that lost its claim on a switch's pin among its route calls
+    (`wiring_step.keep_l3_step`), `routes` being those it asked the switch to configure.
+
+    Nothing while the key has a live pin: the pass that took it over read every route of this
+    drive on it. None left means that pass has removed them and released the pin. The last call
+    of this drive may have outlived the claim and landed after that, so its routes are recorded
+    as a pending removal, which the retry drives."""
+    res_uuid, dev_uuid = _as_uuid(reservation_id), _as_uuid(device_id)
+    live = await db.scalar(_key_pin_for_write(res_uuid, dev_uuid)) if routes else None
+    if live is not None or not routes:
+        await db.commit()
+        return None
+    row = RouteAssignment(
+        reservation_id=res_uuid,
+        device_id=dev_uuid,
+        routes=routes,
+        status="FAILED",
+        intended="RELEASED",
+        attempts=0,
+        last_error=LOST_DRIVE_PENDING_REMOVAL,
+    )
+    return row if await _insert_live_pin(db, row) else None
 
 
 async def record_route_reconcile_failed(
@@ -1115,8 +1146,8 @@ async def park_stale_route_build(
         ACTIVE pin); the teardown never parks an ACTIVE pin;
       - a pin still intended ACTIVE that no pass holds is parked and left held for the
         deprovision's drive (`claimed_until` now plus `hold_budget`, or, when none is
-        given, `wiring_claim.l3_pin_claim_budget` of its recorded routes, the budget a
-        retry's claim of that deprovision takes, `wiring_claim.park_hold_stamp`), so
+        given, `wiring_claim.claim_budget()`, the time a retry's claim of that
+        deprovision takes, `wiring_claim.park_hold_stamp`), so
         neither the retry tick's due select nor a claim takes it while the pass drives
         it; the stamp is recorded in `hold` after the commit;
       - a pin still intended ACTIVE under a live claim is left as it is and None is
@@ -1152,7 +1183,7 @@ async def park_stale_route_build(
     row.intended = "RELEASED"
     row.attempts = 0
     row.last_error = reason
-    budget = hold_budget if hold_budget is not None else l3_pin_claim_budget(len(row.routes or []))
+    budget = hold_budget if hold_budget is not None else claim_budget()
     stamp = park_hold_stamp(row.claimed_until, budget) if hold is not None else None
     row.claimed_until = stamp
     await db.commit()

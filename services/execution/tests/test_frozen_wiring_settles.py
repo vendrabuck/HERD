@@ -1043,12 +1043,11 @@ async def _stamp(layer: str, row_id):
         return _utc((await s.get(MODEL[layer], row_id)).claimed_until)
 
 
-def _hold_budget(layer: str, routes: int = 1):
-    """The hold a teardown park writes: one row's claim budget on L1 and L2, the
-    budget of a deprovision of the pin's routes on L3."""
-    from app.services.wiring_claim import claim_budget, l3_pin_claim_budget
+def _hold_budget():
+    """The hold a park writes when its caller names none: one row's claim budget."""
+    from app.services.wiring_claim import claim_budget
 
-    return l3_pin_claim_budget(routes) if layer == "l3" else claim_budget()
+    return claim_budget()
 
 
 async def _due_ids(layer: str, now=None) -> set:
@@ -1143,7 +1142,8 @@ def _transient_reader(before_raise=None) -> StubUpstreamReader:
 async def test_while_the_teardown_drives_a_parked_row_no_retry_can_take_it(case):
     """Inside the teardown's removal driver call of a row it parked (or, for an owed
     row, held), the row is held for one switch's walk (issue #1823; a login, the
-    row's removal, a logout), renewed at the start of its switch, so the stamp lies
+    row's removal, a logout; an L3 pin for one row's claim budget), renewed at the start of its
+    switch, so the stamp lies
     between the pass's start and the row's removal call plus that walk: the tick's due
     select does not answer it (while it answers another reservation's due release
     row), a claim of it is lost, and the manual retry reports it `in_progress` with no
@@ -1201,7 +1201,7 @@ async def test_while_the_teardown_drives_a_parked_row_no_retry_can_take_it(case)
     assert (observed["claimed"], observed["lost"]) == (False, True)
     assert observed["manual"][str(row_id)] == "in_progress"
     now, stamp = observed["now"], observed["stamp"]
-    walk = switch_walk_budget(3)
+    walk = _hold_budget() if layer == "l3" else switch_walk_budget(3)
     assert stamp is not None and started + walk <= stamp <= now + walk
     assert (await _row(layer, row_id))[:2] == ("RELEASED", "RELEASED")
     assert await _stamp(layer, row_id) is None, "the release clears the hold"
@@ -1502,20 +1502,17 @@ async def test_only_a_holding_park_keeps_the_row_held(layer, hold, prior):
     stamp = await _stamp(layer, row_id)
     if hold:
         assert stamp is not None
-        assert before + _hold_budget(layer) <= stamp <= after + _hold_budget(layer)
+        assert before + _hold_budget() <= stamp <= after + _hold_budget()
         assert holds.held == [(MODEL[layer], row_id, stamp)]
     else:
         assert stamp is None
 
 
-async def test_an_l3_holding_park_is_held_for_the_deprovision_of_its_routes():
-    """With no `hold_budget` (the reconcile's park, at the pin's own step), an L3 pin's
-    hold is sized as a retry's claim of the same deprovision: the pin's recorded routes
-    (here ten, 19 minutes at the defaults), not one row's three actions. The teardown
-    passes one switch's walk instead and renews it switch by switch (issue #1823)."""
+async def test_an_l3_holding_park_is_held_for_one_rows_budget_whatever_its_routes():
+    """With no `hold_budget` (the reconcile's park, at the pin's own step), an L3 pin is
+    held as a retry claims it: for one row's budget, here with ten routes. The pass that
+    removes them renews it between its calls (WIRE-CLAIM-13)."""
     from datetime import datetime, timezone
-
-    from app.services.wiring_claim import claim_budget, l3_pin_claim_budget
 
     routes = [{"destination": f"10.8.{i}.0/24", "next_hop": "10.8.0.1"} for i in range(10)]
     row_id = await _seed("l3", "FAILED", "ACTIVE")
@@ -1524,9 +1521,9 @@ async def test_an_l3_holding_park_is_held_for_the_deprovision_of_its_routes():
         await s.commit()
     before = datetime.now(timezone.utc)
     await _park("l3", row_id, hold=True)
+    after = datetime.now(timezone.utc)
     stamp = await _stamp("l3", row_id)
-    assert l3_pin_claim_budget(10) > claim_budget()
-    assert stamp is not None and stamp >= before + l3_pin_claim_budget(10)
+    assert before + _hold_budget() <= stamp <= after + _hold_budget()
 
 
 async def test_an_l3_park_leaves_a_pin_another_pass_is_building():
@@ -1662,7 +1659,7 @@ async def test_an_l2_park_of_a_row_already_in_the_release_direction(hold):
     assert await _row("l2", row_id) == ("FAILED", "RELEASED", 2, JOIN_UNDO_PENDING_REMOVAL)
     stamp = await _stamp("l2", row_id)
     if hold:
-        assert stamp is not None and stamp >= before + _hold_budget("l2")
+        assert stamp is not None and stamp >= before + _hold_budget()
         assert holds.held == [(L2PortAssignment, row_id, stamp)]
     else:
         assert stamp is None

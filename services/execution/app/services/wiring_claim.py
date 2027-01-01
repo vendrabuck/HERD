@@ -119,14 +119,13 @@ ROW_DRIVER_ACTIONS = 3
 # write that ends it.
 _SWITCH_SESSION_ACTIONS = 2
 
-# Issue #1482: an ALLOWANCE, not a measured bound, added per driver action to an L3
-# pin's claim budget only, for the time each action spends outside its sandbox
-# timeouts and backoff sleeps: the two execution-run writes around it, the worker
-# thread hop, the sandbox's temp-file I/O, the child's fork and exec before the
-# subprocess timer starts, and the kill and reap after a timeout. That time grows with
-# the number of actions while the rounding slack does not, so a pin of many routes
-# needs it; one second per action is far above what those steps take on a healthy
-# host. L1 and L2 budgets do not include it.
+# Issue #1482: an ALLOWANCE, not a measured bound, added per driver action to the margin
+# of an L3 pin's claim (`l3_call_margin`) and to a switch's walk (`switch_walk_budget`),
+# for the time each action spends outside its sandbox timeouts and backoff sleeps: the two
+# execution-run writes around it, the worker thread hop, the sandbox's temp-file I/O, the
+# child's fork and exec before the subprocess timer starts, and the kill and reap after a
+# timeout. One second per action is far above what those steps take on a healthy host. One
+# row's claim (`claim_budget`) does not include it: its rounding covers it.
 L3_ACTION_UNTIMED_OVERHEAD_ALLOWANCE_MS = 1000
 
 
@@ -227,9 +226,9 @@ def claim_budget(driver_actions: int = ROW_DRIVER_ACTIONS) -> timedelta:
     `logout`. The login and logout are shared by every row on the switch, so charging
     all three to each row is deliberately generous. That is 3 * 3 * 30s = 270s plus
     1.8s of backoff, which rounds to 5 minutes at the default timeout; with the flag
-    on, 3 * 60s more, 451.8s, which rounds to 8 minutes. An L3 pin
-    drives more than one op under its one claim, so it is sized by
-    `l3_pin_claim_budget` instead (issue #1482).
+    on, 3 * 60s more, 451.8s, which rounds to 8 minutes. An L3 pin is claimed
+    for the same time, whatever the number of its routes, and its holder renews the
+    claim between its calls (`l3_call_margin`).
 
     A deployment that raises `execution_timeout_seconds` gets a proportionally
     longer budget for free, which is the point of deriving it rather than pinning it.
@@ -241,63 +240,26 @@ def claim_budget(driver_actions: int = ROW_DRIVER_ACTIONS) -> timedelta:
     return _next_whole_minute_after(max(_worst_case_ms(driver_actions), held_ms))
 
 
-def l3_pin_claim_budget(route_operations: int) -> timedelta:
-    """The claim budget of one L3 pin whose drive makes `route_operations` route calls.
+def l3_call_margin() -> timedelta:
+    """What must be left of an L3 pin's claim when its holder starts one more driver call; with
+    less, the holder renews the claim first (`wiring_step.keep_l3_step`, WIRE-CLAIM-13).
 
-    Issue #1482. An L3 row is a whole per-switch route pin, claimed once before the
-    switch's login, and that one claim must outlive the whole drive: the login, every
-    route operation (the residue removals and one call per route of the pin, or a
-    reconcile's removals and additions), and the logout, `route_operations + 2`
-    driver actions in all. The caller counts the exact sequence it is about to drive,
-    before it claims.
+    An L3 row is a whole switch's pin, driven with one call for each route, so no fixed claim
+    covers the drive without standing for hours after a holder that died. Its claim is one row's
+    (`claim_budget()`), and the holder renews it between its calls.
 
-    The budget is N = `route_operations + 2` actions' worst case (`claim_budget`'s
-    sum) plus `L3_ACTION_UNTIMED_OVERHEAD_ALLOWANCE_MS` per action, rounded up to the
-    next whole minute strictly after, and never shorter than the one-row budget
-    (`claim_budget()`), so a pin of zero or one route operation keeps the budget it
-    always had (5 minutes at the defaults). The guarantee: the claim outlives the drive
-    as long as the time the drive spends outside its sandbox timers and backoff sleeps
-    stays under N times the allowance plus the rounding slack (at least 0.4s at the
-    default timeout, first at 129 route operations; at least 0.2s at any whole-second
-    timeout), that is, under one second per action on average plus that slack. With
-    `ALLOW_DRIVER_PIP_INSTALL` on, each action's sum includes its one dependency
-    install (`install_ms_per_action`, issue #1495), and the time the install child
-    spends outside its own timer is part of what the allowance covers.
+    The margin is two calls' worst case, or, with a short driver timeout, one call's and the
+    time its result is tried for (`execution_service.RESULT_WRITE_WINDOW_SECONDS`, CFG-EXEC-25),
+    whichever is longer: the time from one of these checks to the next is at most the second of
+    the two. Each call carries `L3_ACTION_UNTIMED_OVERHEAD_ALLOWANCE_MS` for what its timers do
+    not see. At the defaults that is 183.2 s of a claim of 300 s, so a drive that ends within
+    116 s renews nothing. `claim_budget()` is longer than the margin at any driver timeout, with
+    the dependency install on or off, so a claim just taken is not renewed at once."""
+    from app.services.execution_service import RESULT_WRITE_WINDOW_SECONDS
 
-    The window a run's result is tried for (CFG-EXEC-25) is not in the sum: a drive that
-    comes within about a minute of this budget outlasts it when one result is tried for
-    to the end.
-
-    No cap, deliberately: a cap below the worst-case drive would let a second pass
-    claim the pin while this one is still inside the driver, which is the double
-    drive the claim exists to prevent. So a claim lasts at most one minute more than
-    N actions' worst case plus N seconds, or the one-row budget if that is longer.
-    What bounds `route_operations` is the per-switch route limit (issue #1493,
-    `herd_common.l3_route_limit.MAX_ROUTES_PER_SWITCH`, 1,000): one provision
-    configures at most that many routes. Only a retry pass claims (the reconcile's own
-    drives, deltas included, take no claim), and it drives a provision (the residue
-    removals, then its route set) or a deprovision (the row's recorded routes); the
-    wiring_changed reconcile's stale park, made at the pin's own step, holds the pin
-    for this budget of its recorded routes, a deprovision too (`park_hold_stamp`,
-    issue #1823), while the terminal teardown holds it one switch's walk at a time
-    (`switch_walk_budget`, renewed by `ParkHolds.renew`). So at
-    the defaults a retry provision that removes nothing holds its claim at most 1,530
-    minutes (about 25.5 hours), and one that removes a residue of 1,000 routes and
-    configures a disjoint 1,000 at most 3,057 minutes (about 51 hours). Removals are not
-    limited, since refusing one would leave routes installed, so a claimed drive that
-    removes more is bounded only by what it removes: a FAILED pin's recorded routes,
-    removed first as a provision's residue or whole by a deprovision, exceed the limit
-    when the pin was stored before the limit existed, and can grow past it, since each
-    failed provision records its own set plus the removals that did not confirm. At
-    50,000 route operations the
-    budget is 76,337 minutes, about 53 days. A holder that dies mid-drive leaves the pin
-    unclaimable for at most its budget.
-    """
-    driver_actions = route_operations + 2
-    sized = _next_whole_minute_after(
-        _worst_case_ms(driver_actions, L3_ACTION_UNTIMED_OVERHEAD_ALLOWANCE_MS)
-    )
-    return max(sized, claim_budget())
+    allowance = L3_ACTION_UNTIMED_OVERHEAD_ALLOWANCE_MS
+    with_its_result = _worst_case_ms(1, allowance + RESULT_WRITE_WINDOW_SECONDS * 1000)
+    return timedelta(milliseconds=max(_worst_case_ms(2, allowance), with_its_result))
 
 
 def unclaimed(model, now: datetime):
@@ -329,7 +291,8 @@ def switch_preparation_ms() -> int:
 
 def switch_walk_budget(driver_actions: int) -> timedelta:
     """The hold the terminal teardown keeps on the rows it parked and has not reached
-    yet, for one switch of its walk (issue #1823).
+    yet, for one switch of its walk (issue #1823), on L1 and L2. On L3 it keeps them for
+    `claim_budget()` and renews them between its calls too (`l3_call_margin`).
 
     The teardown parks a layer's FAILED rows before any driver call of that layer
     (WIRE-TEARDOWN-6: a row a dying pass never reaches is then left in a shape the
@@ -349,16 +312,14 @@ def switch_walk_budget(driver_actions: int) -> timedelta:
     switch's, so the stamp still stands while the next switch is prepared and
     renewed), rounded up to the next whole minute strictly after, and never shorter
     than the one-row budget (`claim_budget()`). At the defaults one switch with one
-    row (three actions) is 13 minutes, one with 50 rows 88 minutes, and an L3 pin of
-    1,000 routes 1,539 minutes (about 25.7 hours).
+    row (three actions) is 13 minutes, and one with 50 rows 88 minutes.
 
     What it costs: a process that dies mid-teardown leaves the rows it had not
     reached held for at most this budget of the switch it died on, counted from that
     switch's start (or the park's budget, when it died before its first switch), and
     the retry tick takes them only after that (a pass that ends any other way clears
     its holds at once, `ParkHolds.clear`). The bound holds as long as each action's
-    time outside its timers stays inside the allowance, the same condition
-    `l3_pin_claim_budget` states for a claim.
+    time outside its timers stays inside the allowance.
     """
     total_ms = (
         _worst_case_ms(driver_actions, L3_ACTION_UNTIMED_OVERHEAD_ALLOWANCE_MS)
@@ -372,6 +333,12 @@ def claim_until(budget: timedelta, own: datetime | None = None) -> datetime:
     already, when that is later."""
     until = datetime.now(timezone.utc) + budget
     return in_utc(own) if claim_is_live(own, until) else until
+
+
+def claim_left(stamp: datetime) -> timedelta:
+    """How much is left of a claim that ends at `stamp`, on the clock every claim is taken,
+    renewed, and judged by: this process's host's, in UTC. Nothing or less once it has ended."""
+    return stamp - datetime.now(timezone.utc)
 
 
 def park_hold_stamp(
@@ -487,9 +454,16 @@ class ParkHolds:
         return (model, key) in self.lost
 
     async def renew(
-        self, get_db_session, model, switch_ids: Iterable[str], budget: timedelta
+        self,
+        get_db_session,
+        model,
+        switch_ids: Iterable[str],
+        budget: timedelta,
+        *,
+        margin: timedelta | None = None,
     ) -> None:
-        """Renew the holds of `model`'s rows on `switch_ids` (issue #1823).
+        """Renew the holds of `model`'s rows on `switch_ids` (issue #1823), or, given a
+        `margin`, those of them with less than that left.
 
         Called by the apply at the start of a switch with that switch and every switch
         it has not started yet, so only rows the pass has not reached are renewed. Each
@@ -510,6 +484,7 @@ class ParkHolds:
             if entry_model is model
             and (key := self.keys.get((model, row_id))) is not None
             and key[0] in wanted
+            and (margin is None or claim_left(stamp) < margin)
         ]
         if not targets:
             return
@@ -637,8 +612,7 @@ class RemovalParks:
     gate on its switch (after the switch's login and any earlier removal on it; on an
     undrivable switch or a failed login, right before the failure write), on L3 right
     after the switch's driver load, before its login. The park writes the hold
-    (`park_hold_stamp`, one row's budget: `claim_budget()`, an L3 pin's
-    `l3_pin_claim_budget` of its routes) into the pass's `ParkHolds`, so the hold
+    (`park_hold_stamp`, one row's budget, `claim_budget()`) into the pass's `ParkHolds`, so the hold
     starts at the row's own drive and lasts until its release or failure write, or
     until the pass ends (the ledger's clear), or, when the process dies, one row's
     budget.
@@ -808,8 +782,8 @@ class WiringRowClaims:
 
     One instance is created per retry pass and handed to the shared applies, which
     call `claim` immediately before each retried row's own driver call (an L3 pin
-    once, before its switch's login, with a budget sized for its whole drive). `held` maps
-    each row this pass claimed to the exact `claimed_until` stamp the claim wrote, so
+    before its switch's login, and `renew` between its calls). `held` maps
+    each row this pass claimed to the exact `claimed_until` stamp it last wrote, so
     whether the pass STILL holds a row is judged by the database (the row's stamp is
     still this one), never by in-process belief: a claim that expired and was taken by
     another pass no longer matches (issue #1479). The caller reads `lost` afterwards to
@@ -859,7 +833,6 @@ class WiringRowClaims:
         row_id: uuid.UUID | None,
         *,
         intended: str,
-        budget: timedelta | None = None,
     ) -> bool:
         """Claim one row for this pass's driver call. True iff we may drive it.
 
@@ -900,12 +873,8 @@ class WiringRowClaims:
         atomically, and while this pass holds the row only a writer that never claims
         (the reconcile, issue #1481) can change it.
 
-        `budget`, when given, replaces this pass's `self.budget` for this one claim:
-        the stamp written is now plus `budget`. The L3 apply passes it, sized by
-        `l3_pin_claim_budget` from the pin's drive sequence (issue #1482); the L1 apply and
-        an L2 remove claim with `self.budget`. A row this pass already holds is
-        answered without a write, so a later, larger `budget` for it is not
-        applied: its stamp stays the one the first claim wrote.
+        The stamp is now plus `self.budget`. A row this pass already holds is answered
+        without a write: its stamp stays the one this pass last wrote.
 
         An L2 join is claimed by its start instead, in the write that names its allocation
         (`l2_join_start.start_l2_join`), so on L2 this takes removals only.
@@ -920,7 +889,7 @@ class WiringRowClaims:
             self.refuse_wrong_direction(model, row_id, intended)
             return False
         now = datetime.now(timezone.utc)
-        stamp = now + (budget if budget is not None else self.budget)
+        stamp = now + self.budget
         result = await db.execute(
             update(model)
             .where(
@@ -964,6 +933,28 @@ class WiringRowClaims:
         an L2 join's start (`l2_join_start`), which stamps the row itself."""
         self.held[row_id] = stamp
         self.held_direction[row_id] = intended
+
+    async def renew(self, db: AsyncSession, model, row_id: uuid.UUID) -> bool:
+        """Move the end of a claim this pass holds to `self.budget` from now: a compare-and-swap
+        on the stamp this pass last wrote, in a transaction of its own. False when the row has
+        another stamp, or none: the claim is lost, the row joins `lost`, and the pass may drive
+        nothing more for it. A claim past its end that nobody has taken is still this pass's."""
+        stamp = self.held[row_id]
+        until = claim_until(self.budget)
+        renewed = await db.execute(
+            update(model)
+            .where(model.id == row_id, model.claimed_until == stamp)
+            .values(claimed_until=until)
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+        if renewed.rowcount == 1:
+            self.held[row_id] = until
+            return True
+        del self.held[row_id]
+        del self.held_direction[row_id]
+        self.lost.add(row_id)
+        return False
 
     async def give_back(self, db: AsyncSession, model, row_id: uuid.UUID) -> None:
         """End a claim this pass took and will not drive under, because another pass is driving

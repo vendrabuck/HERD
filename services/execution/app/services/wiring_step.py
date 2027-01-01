@@ -30,6 +30,7 @@ before the delete (`start_vlan_create`, `start_vlan_delete`).
 
 from __future__ import annotations
 
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import timedelta
@@ -75,9 +76,10 @@ from app.services.wiring_claim import (
     ParkHolds,
     WiringRowClaims,
     claim_is_live,
+    claim_left,
     claim_until,
     held_by_another_pass,
-    l3_pin_claim_budget,
+    l3_call_margin,
     same_instant,
     write_guard,
 )
@@ -89,6 +91,8 @@ from app.services.wiring_due import (
     ROUTE_REPLACEMENT_STARTED,
     VLAN_REMOVAL_STARTED,
 )
+
+logger = logging.getLogger(__name__)
 
 # The actions that open and close a switch session. They change nothing, so they need no step.
 SESSION_ACTIONS = frozenset({"login", "logout"})
@@ -485,9 +489,10 @@ async def start_l3_step(
     """Start the route calls of one switch, before its login: `drive` is every one, the method
     and its route. For a provision or a delta (`intended` ACTIVE) the pin then records
     every route that may be installed until the outcome is known, its own and the new ones; a
-    deprovision (RELEASED) leaves them as they are. The claim covers the whole drive, the login
-    and the logout included (`l3_pin_claim_budget`). A retry's pin (`row_id`) is claimed first,
-    as on L1; `pin_id` is the pin a removal is for when the caller names one (issue #1987).
+    deprovision (RELEASED) leaves them as they are. The claim is one row's, whatever the number
+    of routes, so the pass asks `keep_l3_step` before each call. A retry's pin (`row_id`) is
+    claimed first, as on L1; `pin_id` is the pin a removal is for when the caller names one
+    (issue #1987).
 
     `previous_routes` is given for a delta, which changes an `ACTIVE` pin: the routes it was
     computed from. A pin that is not `ACTIVE` with exactly those was written since: nothing is
@@ -497,8 +502,7 @@ async def start_l3_step(
     res, device = as_uuid(reservation_id), as_uuid(device_id)
     configures = [route for method, route in drive if method == "configure_route"]
     removes = [route for method, route in drive if method != "configure_route"]
-    budget = l3_pin_claim_budget(len(drive))
-    if not await claims.claim(db, model, row_id, intended=intended, budget=budget):
+    if not await claims.claim(db, model, row_id, intended=intended):
         return None
     for _round in range(LIVE_ROW_ROUNDS):
         if intended == "ACTIVE" and await hold_wiring_state(db, res):
@@ -525,7 +529,7 @@ async def start_l3_step(
             model(reservation_id=res, device_id=device, attempts=0),
             values,
             intended=intended,
-            budget=budget,
+            budget=claims.budget,
             claims=claims,
             holds=holds,
             device_id=device,
@@ -533,6 +537,36 @@ async def start_l3_step(
         if step is not None:
             return step
     raise LiveRowWriteRefused("L3 step start lost to a concurrent writer on every round")
+
+
+async def keep_l3_step(
+    db: AsyncSession, step: StartedStep, claims: WiringRowClaims, holds: ParkHolds | None
+) -> bool:
+    """Whether the pass may go on with the started route calls of a switch (WIRE-CLAIM-13). It
+    asks before each driver call and before the record. While the claim has `l3_call_margin`
+    left nothing is read or written. With less, the claim is renewed for `claims.budget` from
+    now (`WiringRowClaims.renew`).
+
+    False when the row has another stamp, or none: this pass has lost the pin, starts no
+    further call, and does not record an outcome on it. A save is then applied again
+    (`ParkHolds.opposed`), and a retry reports the row `in_progress`. A database error is
+    raised, and nothing more may be driven then either."""
+    if claim_left(claims.held[step.row_id]) >= l3_call_margin():
+        return True
+    if await claims.renew(db, RouteAssignment, step.row_id):
+        if holds is not None:
+            holds.record(RouteAssignment, step.row_id, claims.held[step.row_id])
+        return True
+    if holds is not None:
+        holds.opposed.add((str(step.device_id), str(step.row_id)))
+    logger.warning(
+        "L3 route pin %s of switch %s is no longer held by this pass; its remaining calls are "
+        "not started",
+        step.row_id,
+        step.device_id,
+        extra={"action": "l3_pin_claim_lost", "device_id": str(step.device_id)},
+    )
+    return False
 
 
 async def start_vlan_create(
