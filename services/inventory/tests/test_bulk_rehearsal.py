@@ -414,10 +414,10 @@ async def test_no_connection_is_held_while_the_document_is_read(client, monkeypa
         order.append("read")
         return await read(*args)
 
-    def rehearsing(db):
+    def rehearsing(db, turn):
         order.append("rehearsal")
         assert not db.in_transaction()
-        return session(db)
+        return session(db, turn)
 
     monkeypatch.setattr(bulk_service, "run_bulk_work", reading)
     monkeypatch.setattr(bulk_service, "rehearsal_session", rehearsing)

@@ -3401,8 +3401,9 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   its device import with `create_only=true` (INV-BULK-31), carrying a fixed stand-in for each
   password nobody has typed; only the function that builds that body knows the stand-in. A
   row inventory refuses keeps its reason and is never sent by a confirm. A row its database
-  did not judge says that it could not be checked, not that it was refused: two rehearsals
-  of the same names at once can wait on each other (issue #2600). When the rehearsal gets no
+  did not judge says that it could not be checked, not that it was refused. Another
+  rehearsal at the same time is no cause of that: inventory runs them one after the other
+  (INV-BULK-33). When the rehearsal gets no
   answer, an unreadable one, or a refusal of the whole request, no plan is stored and the
   answer is 502 `list_not_checked`, for a 401 too, since the page answers a 401 by sending
   the request again. \

@@ -2165,6 +2165,7 @@ def _assistant_turns_quitting(environment, **kwargs):
 IMPORT_REHEARSALS_SELECTOR_ENV = "HERD_LOAD_IMPORT_REHEARSALS"
 IMPORT_REHEARSALS_LOAD = os.getenv(IMPORT_REHEARSALS_SELECTOR_ENV) == "1"
 REHEARSED_DEVICES = 50
+REHEARSED_NAMES = f"load-{uuid.uuid4().hex[:8]}"
 REHEARSAL_SETUP_ROW = "/api/inventory [import rehearsal setup]"
 REHEARSAL_ROW = "/api/inventory/import/rehearsal [50 devices]"
 BESIDE_REHEARSAL_ROW = "/api/inventory/devices [beside a rehearsal]"
@@ -2177,8 +2178,9 @@ class ImportRehearser(HerdUser):
     """Rehearses one new template with REHEARSED_DEVICES devices on it, listing devices
     meanwhile, and then reads that none of them is stored.
 
-    Abstract unless HERD_LOAD_IMPORT_REHEARSALS=1 (see the section comment above). Each
-    rehearsal has names of its own: two of the same names wait for each other (#2600).
+    Abstract unless HERD_LOAD_IMPORT_REHEARSALS=1 (see the section comment above). Every
+    user rehearses the same names, each time in another order: rehearsals take turns
+    (#2600), so each still reports `create` for every row.
     on_start creates the driver the template names; on_stop deletes it.
     """
 
@@ -2220,7 +2222,7 @@ class ImportRehearser(HerdUser):
                 "topology_type": "PHYSICAL",
                 "field_data": {"ip": f"192.0.2.{n}"},
             }
-            for n in range(REHEARSED_DEVICES)
+            for n in random.sample(range(REHEARSED_DEVICES), REHEARSED_DEVICES)
         ]
         return json.dumps({"templates": [template], "devices": devices})
 
@@ -2245,14 +2247,13 @@ class ImportRehearser(HerdUser):
         if self._driver is None:
             gevent.sleep(1)
             return
-        run = f"load-{uuid.uuid4().hex[:8]}"
-        rehearsal = gevent.spawn(self._rehearse, run)
+        rehearsal = gevent.spawn(self._rehearse, REHEARSED_NAMES)
         while not rehearsal.ready():
             self._auth_get("/api/inventory/devices", name=BESIDE_REHEARSAL_ROW)
             gevent.sleep(0.1)
         with self._auth_get(
             "/api/inventory/devices",
-            params={"search": run},
+            params={"search": REHEARSED_NAMES},
             name=REHEARSAL_SETUP_ROW,
             catch_response=True,
         ) as resp:

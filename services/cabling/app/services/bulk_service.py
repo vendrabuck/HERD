@@ -28,7 +28,8 @@ line may belong to another record of its name (issue #2497). A dry_run import
 is a full rehearsal (issue #1064). Every row runs through the same checks and
 writes as a committing import, on a
 `herd_common.rehearsal.rehearsal_session` whose outer transaction is always
-rolled back, so a later row sees an earlier row's write and nothing is kept.
+rolled back, so a later row sees an earlier row's write and nothing is kept. Dry runs
+take turns, so one never refuses a row of another (issue #2600).
 
 Visibility (issue #908): the internal resolve-by-name call to inventory stays
 unfiltered (it still answers "does this name exist anywhere", the contract
@@ -179,6 +180,9 @@ NO_CANVAS_REASON = (
 # A row whose handling raised something other than an HTTPException: the reason and
 # the log carry the exception's class name.
 ROW_FAILED_REASON_PREFIX = "row could not be imported: "
+
+# The one turn that every rehearsal of this service waits for.
+REHEARSAL_TURN = "cabling"
 
 # The resolve-by-name call to inventory failed (TOPO-BULK-9): a fixed answer, and the
 # log carries the exception's class name.
@@ -870,7 +874,7 @@ async def import_topologies(
 
             async def restart_rehearsal() -> AsyncSession:
                 await stack.aclose()
-                return await stack.enter_async_context(rehearsal_session(db))
+                return await stack.enter_async_context(rehearsal_session(db, REHEARSAL_TURN))
 
             report = await _import_topology_groups(
                 await restart_rehearsal(), *rows_args, restart_rehearsal=restart_rehearsal
@@ -1002,6 +1006,11 @@ async def _import_topology_groups(
             rows, _ = await _import_topology_rows(db, indices, *row_args)
             report.rows.extend(rows)
             continue
+
+        # The group holds each topology it changed until its commit, so every import takes
+        # them in the order of their ids: two that took them in the order of their files
+        # could each hold what the other needs.
+        indices = sorted(indices, key=lambda index: str(_topology_id(records[index].get("id"))))
 
         # Keep each row's commit and rollback local to a savepoint, including
         # version retries. The enclosing savepoint also works inside a dry run.

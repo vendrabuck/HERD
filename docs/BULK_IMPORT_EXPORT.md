@@ -190,10 +190,17 @@ then `reject` in a [create-only](#creating-only) import). (Two
 topologies of one name in one file are told apart by their ids, or rejected.) On the same starting
 data, the dry-run report equals the committing report row for row. Run a dry run
 first to preview a migration; a committing import can still differ only when the
-data changes between the two runs. One known exception (issue #2600): two dry runs of a
-device import at once that hold the same new names wait on each other, and a row that a
-commit would create can then read `reject` with `the database was unavailable or busy;
-run the import again`. Run that dry run again by itself.
+data changes between the two runs.
+
+Dry runs take turns. Those of devices, of templates, and of
+[both together](#rehearsing-templates-and-devices-together) run one after the other, and so
+do those of topologies among themselves, so two people who preview the same names get the
+report each would get alone; the second waits for the first. A dry run that has waited 60
+seconds for its turn answers HTTP 409 `Other dry runs are still running, so this one was not
+started and nothing was stored. Send it again in a minute`. A dry run ends when the client
+that sent it closes its connection. An import that writes does not wait for a turn. It waits
+only where a dry run that is running holds a name or a row it needs, and until that dry run
+ends.
 
 ## File schemas
 
@@ -346,8 +353,9 @@ wants one of its new names waits for it to end. A rename of a stored template th
 document's devices use to one of its new template names can be refused with 409 `Another
 request held what this one needed; nothing was stored. Send it again`, or can make the
 device rows on that template read `reject` with `the database was unavailable or busy; run
-the import again`: send the one that was refused again. Do not run two at once on the same
-names: issue #2600 holds here as it does for two dry runs.
+the import again`: send the one that was refused again. It takes turns with every other dry
+run of devices or templates, as the section on
+[dry runs](#dry-run-and-the-per-row-report) says.
 
 ### Devices
 
