@@ -112,7 +112,7 @@ is called.
 | 403 `AI recipe authoring is disabled` | The flag is off on ai-orchestrator. |
 | 503 `AI orchestrator is not configured` | No usable AI provider (same as every AI feature). |
 | 503 `AI provider is unreachable` | Provider transport failure. |
-| 502 `AI recipe drafting failed` | The model's answer held no draft, the provider refused the request, or the time limit passed. |
+| 502 `AI recipe drafting failed` | The model's answer did not call the tool, held a second call that differs, or is one its provider says not to use; the provider refused the request; or the time limit passed. |
 | 502 `The AI's answer was too long and was cut off, so ...` | The model's answer reached `AI_MAX_TOKENS`, or the model's context window. Nothing was stored. Ask for a shorter recipe, or raise the limit that was met: `AI_MAX_TOKENS` on ai-orchestrator, which is then recreated, or the context window on the model's server. The log line `ai_structured_call_stopped_at_max_tokens` carries the answer's `output_tokens`: fewer than `AI_MAX_TOKENS` points to the context window. |
 | 502 `The AI gave no draft that could be read, so ...` | No attempt of the run held a `driver.py`: the arguments of the model's calls were no JSON object, or the object had no `driver_py` text. Nothing was stored. Try again; if it stays so, the model or its server writes broken calls. The log has the line `recipe draft attempt <n> held no readable driver.py` for each attempt. |
 | 503 `Recipe validator is unreachable` | Execution's validate-package endpoint could not be reached, or its report could not be read; a draft is never presented as reviewed when it was not validated. |

@@ -11,11 +11,15 @@ model past `_structured_call` in a way `ways_around` sees.
 
 import ast
 import json
+import uuid
 from pathlib import Path
 from typing import Any, get_args
+from unittest.mock import AsyncMock
 
 import anthropic.types
+import httpx
 import pytest
+from app.config import settings
 from app.services import structured_reply
 from app.services.ai_client import (
     AIClient,
@@ -25,6 +29,7 @@ from app.services.ai_client import (
 )
 from app.services.llm_provider import (
     InputFault,
+    Message,
     ProviderResponse,
     StopReason,
     TextBlock,
@@ -33,6 +38,7 @@ from app.services.llm_provider import (
 )
 from app.services.providers.anthropic_provider import _response_from_anthropic
 from app.services.providers.openai_provider import _response_from_openai
+from app.services.tools import ToolDispatcher
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH
 from openai.types.chat import ChatCompletion
 from openai.types.chat.chat_completion import Choice
@@ -204,6 +210,55 @@ async def test_arguments_that_are_no_json_in_a_reply_that_ended_are_read_as_empt
             reply = build(name, reason, given)
             assert reply.input_fault == "unreadable"
             assert await _ask(name, reply) == {}
+
+
+@pytest.mark.parametrize("build", [_anthropic_reply, _openai_reply])
+def test_an_empty_object_is_an_honest_input(build):
+    """A call of a tool that needs no argument: empty as the model wrote it, and no fault."""
+    reply = build("a_tool", "tool_use" if build is _anthropic_reply else "tool_calls", {})
+    assert (reply.content[-1].input, reply.input_fault) == ({}, None)
+
+
+DEVICE = str(uuid.uuid4())
+RUNS = "list_executions_for_reservation"
+
+
+@pytest.mark.parametrize("build", [_anthropic_reply, _openai_reply])
+@pytest.mark.parametrize("given", ['{"device_id": 1, "b"', None, [], [["device_id", DEVICE]], 7])
+async def test_the_assistants_call_without_readable_arguments_reaches_no_write(
+    build, given, monkeypatch
+):
+    """The assistant's loop takes the same empty call: a tool that needs an argument refuses
+    it, nothing is sent, and the turn goes on. The one tool that needs none runs without its
+    filters (AI-PROV-18)."""
+    monkeypatch.setattr(settings, "ai_write_tools_enabled", True)
+    sent = []
+
+    def _peer(request: httpx.Request) -> httpx.Response:
+        sent.append((request.method, request.url.path, dict(request.url.params)))
+        return httpx.Response(200, json={"items": []})
+
+    for tool in ("propose_config_change", "schedule_config_apply", RUNS):
+        reason = "tool_use" if build is _anthropic_reply else "tool_calls"
+        provider = AsyncMock()
+        provider.call.side_effect = [build(tool, reason, given), build(None, "stop", None, "Done.")]
+        reservation = uuid.uuid4()
+        peer = httpx.AsyncClient(transport=httpx.MockTransport(_peer))
+        async with ToolDispatcher(token="t", reservation_id=reservation, http_client=peer) as tools:
+            turn = await AIClient(
+                provider=provider, max_tokens=64
+            ).answer_reservation_question_with_tools(
+                messages=[Message(role="user", content=[TextBlock("q")])], dispatcher=tools
+            )
+        assert (turn.answer, turn.usage.input_tokens, turn.usage.output_tokens) == ("Done.", 14, 16)
+        [call] = tools.call_log
+        assert call.side_effect is None
+        if tool == RUNS:
+            params = {"reservation_id": str(reservation), "limit": "20"}
+            assert (call.error, sent.pop()) == (None, ("GET", "/runs", params))
+        else:
+            assert call.error == "missing required argument: device_id"
+        assert sent == []
 
 
 @pytest.mark.parametrize("inputs", [('{"a": 1', {}), ({}, '{"a": 1'), (None, {}, {})])

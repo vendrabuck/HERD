@@ -233,14 +233,17 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   flag. \
   Enforced in: `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_message_to_openai`, `_TOOL_ERROR_SENTINEL`) \
   Pinned by: `services/ai-orchestrator/tests/test_openai_provider.py` (`test_user_with_tool_results_emits_separate_tool_messages`, `test_tool_result_is_error_true_prepends_sentinel`)
-- **AI-PROV-18.** Tool-call arguments that are not a JSON object are read as an empty object,
-  which the dispatcher then refuses as missing arguments: on openai_compat a text that does
-  not parse to one, on anthropic an input that is none (a text, a null, a list). The reply says
+- **AI-PROV-18.** Tool-call arguments that are not a JSON object are read as an empty object:
+  on openai_compat a text that does not parse to one, on anthropic an input that is none (a text,
+  a null, a list). The dispatcher then refuses the assistant's call as missing arguments, both
+  write tools among them; `list_executions_for_reservation`, which needs none, runs without its
+  filters. Of a streamed anthropic reply the SDK parses the arguments before HERD sees them: a
+  broken text is read up to its break, or fails the turn. The reply says
   so beside the empty object (`input_fault` `unreadable`). On openai_compat it also says where
   an object of the arguments holds one key twice (`repeated_key`), of which the last value is
   read, and a response with no choices raises `AIError`. \
   Enforced in: `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_safe_json_loads`, `_input_fault`, `_response_from_openai`); `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`_response_from_anthropic`) \
-  Pinned by: `services/ai-orchestrator/tests/test_openai_provider.py` (`test_safe_json_loads_returns_empty_dict_on_malformed`, `test_safe_json_loads_returns_empty_on_non_dict`, `test_malformed_tool_arguments_surface_as_empty_input`, `test_a_number_python_cannot_read_is_malformed_and_its_reply_keeps_its_tokens`, `test_response_raises_on_empty_choices`, `test_a_fault_of_the_arguments_is_reported_beside_an_honest_call`, `test_of_two_faults_the_unreadable_one_is_reported`); `services/ai-orchestrator/tests/test_structured_reply.py` (`test_arguments_that_are_no_json_in_a_reply_that_ended_are_read_as_empty`)
+  Pinned by: `services/ai-orchestrator/tests/test_openai_provider.py` (`test_safe_json_loads_returns_empty_dict_on_malformed`, `test_safe_json_loads_returns_empty_on_non_dict`, `test_malformed_tool_arguments_surface_as_empty_input`, `test_a_number_python_cannot_read_is_malformed_and_its_reply_keeps_its_tokens`, `test_response_raises_on_empty_choices`, `test_a_fault_of_the_arguments_is_reported_beside_an_honest_call`, `test_of_two_faults_the_unreadable_one_is_reported`); `services/ai-orchestrator/tests/test_structured_reply.py` (`test_arguments_that_are_no_json_in_a_reply_that_ended_are_read_as_empty`, `test_the_assistants_call_without_readable_arguments_reaches_no_write`)
 - **AI-PROV-19.** `ANTHROPIC_API_KEY` is never used as a credential; when it is set and
   `AI_API_KEY` is blank, one warning is logged at startup. \
   Enforced in: `services/ai-orchestrator/app/config.py` (`warn_if_anthropic_api_key_unused`) \
