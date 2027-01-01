@@ -5,7 +5,8 @@ Three things are held here. Every stop reason that each provider class can hand 
 row, taken from the installed SDK's own types, so a reason an SDK adds is a red build until
 somebody has judged it. Each row goes through the real translation of the provider class and
 each of the structured calls. And the structured calls are read from the code: one that is not
-in the table of test_structured_call.py, or that asks the model past `_structured_call`, fails.
+in the table of test_structured_call.py fails, and so does a function that takes a step to the
+model past `_structured_call` in a way `ways_around` sees.
 """
 
 import ast
@@ -260,12 +261,16 @@ def test_a_reply_without_a_doubt_is_handed_on_as_it_came():
 
 APP = Path(structured_reply.__file__).parents[1]
 CLIENT = "ai_client.py"
-# Who may use each step to the model. The last of the structured steps is `_structured_call`;
-# the rest of the callers are the assistant's loop, which reads its replies by AI-LOOP-2.
+# Who may use each step to the model, in the client's file; in another file nobody may. The
+# last of the structured steps is `_structured_call`; the rest of the callers are the
+# assistant's loop, which reads its replies by AI-LOOP-2.
 STEPS = {
     "call": {"_call_provider"},
     "call_stream": {"_turn_events"},
     "_call_provider": {"_structured_request", "_closing_call", "_whole_reply"},
+    "_whole_reply": {"_turn_events"},
+    "_closing_call": {"_closing_reply"},
+    "_closing_reply": {"_turn_events"},
     "_structured_request": {"_ask_for_the_call"},
     "_ask_for_the_call": {"_structured_call"},
 }
@@ -293,15 +298,23 @@ def structured_calls(source: str) -> set[str]:
     return {name for name in reached if not name.startswith("_")}
 
 
-def ways_around(source: str) -> set[tuple[str, str]]:
-    """Each (function, step) of a source in which a function takes a step to the model that
-    `STEPS` does not give it, or forces a tool outside the one place that asks. It reads the
-    names a function uses: a step taken through `getattr`, or outside a function, is not
-    seen."""
+def ways_around(source: str, *, client: bool = True) -> set[tuple[str, str]]:
+    """Each (function, step) of a source in which a function names a step to the model that
+    `STEPS` does not give it, or one of the two classes of a forced choice outside `CHOOSERS`.
+    With `client` false, for a file that is not the client's, `STEPS` gives nobody a step.
+
+    It reads names, so it refuses any attribute called as a step is, on whatever object (an
+    `x.call` that is no provider's), and any mention of the two classes, an annotation too. It
+    does not see: a step or a forced choice outside a function; a step through `getattr`; a
+    second function in the client's file with the name of an allowed one, a subclass's for
+    example; a forced choice under another name, as an attribute of its module, or written as
+    the provider's own JSON; a request through a provider's SDK or through a provider method
+    that is no step here. Nor does it read what the allowed functions do, which the tests above
+    hold."""
     found = set()
     for function in _functions(ast.parse(source)):
         for step in _used(function) & STEPS.keys():
-            if function.name not in STEPS[step]:
+            if not client or function.name not in STEPS[step]:
                 found.add((function.name, step))
         names = {n.id for n in ast.walk(function) if isinstance(n, ast.Name)}
         for choice in names & {"ToolChoiceTool", "ToolChoiceRequired"}:
@@ -326,7 +339,7 @@ async def test_every_structured_call_of_the_client_is_in_the_table():
 
 def test_nothing_reaches_the_model_past_the_judgment():
     for path in sorted(APP.rglob("*.py")):
-        assert ways_around(path.read_text()) == set(), path
+        assert ways_around(path.read_text(), client=path.name == CLIENT) == set(), path
 
 
 AROUND = """
@@ -344,12 +357,22 @@ class AIClient:
         "return await self._call_provider(tools=[tool])",
         "return await self._provider.call(tools=[tool])",
         "ask = self._provider.call\n        return await ask(tools=[tool])",
+        "return [event async for event in self._whole_reply(tools=[tool])]",
+        "return await self._closing_call(tools=[tool])",
         "return ToolChoiceTool(name=tool.name)",
         "return ToolChoiceRequired()",
     ],
 )
 def test_a_call_that_goes_around_is_found(body):
     assert ways_around(AROUND.format(name="summarize", body=body))
+
+
+def test_the_name_of_an_allowed_function_allows_nothing_in_another_file():
+    source = AROUND.format(
+        name="_structured_call", body="return await self._ask_for_the_call(tool=tool)"
+    )
+    assert ways_around(source) == set()
+    assert ways_around(source, client=False) == {("_structured_call", "_ask_for_the_call")}
 
 
 def test_a_new_call_that_goes_through_is_found_by_its_name():

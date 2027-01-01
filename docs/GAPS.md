@@ -285,6 +285,13 @@ nightly say nothing about them.
   deselects the first (`-m "not ai_model"`), and no gate calls either. No measurement
   scores how a real model fills a plan of devices or maps the columns of a table (issue
   #2633).
+- **[LOW] A cut recipe refinement through a stack.**
+  `test_a_refinement_that_is_cut_leaves_the_draft_as_it_was` in
+  `tests/integration/test_ai_cut_replies.py` skips where recipe authoring is off, and the AI
+  mock stacks of the gates and of CI hold it off. Its in-process twin
+  (`test_stack_twin_a_cut_refinement_leaves_the_draft`, with a canned validator) runs with the
+  ai-orchestrator suite. Target: a phase that recreates ai-orchestrator with
+  `AI_RECIPE_AUTHORING_ENABLED` on.
 - **[LOW] Live OpenAI-compatible provider smoke.**
   `services/ai-orchestrator/tests/integration/test_vllm_live.py` (2 tests) skips
   through its module `pytestmark` unless `HERD_VLLM_BASE_URL` is set; no workflow,
