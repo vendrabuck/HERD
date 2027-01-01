@@ -397,7 +397,7 @@ async def test_a_plan_closed_between_two_steps_says_what_was_never_sent(world, d
             2: RowResult(RowOutcome.NOT_TRIED, taken[1]),
         }
         await _store(plan, known, ends={DEVICES: StepEnd(Outcome.DONE)}, steps_follow=True)
-    # Each step has a time of its own: what matters is the last one that was marked.
+    # Each step has a time of its own, and here the last one that was marked ends last.
     await let_time_pass(AsyncSessionLocal, plan, 25)
     assert (await _stored(plan)).state == "confirmed"
     assert (await world.get(plan)).json()["state"] == "confirmed"
@@ -437,6 +437,21 @@ async def test_a_later_step_gives_the_plan_time_again(world):
     assert await _mark(plan, DEVICES) is not None
     await let_time_pass(AsyncSessionLocal, plan, 29)
     assert (await world.get(plan)).json()["state"] == "confirmed"
+
+
+@pytest.mark.parametrize("seconds", [(90, 30), (30, 90)])
+async def test_a_plan_is_not_closed_while_any_marked_step_may_still_be_sent(world, seconds):
+    """Two groups sent side by side, whose times differ: the one marked last says nothing of
+    how long the other may take."""
+    plan = await world.plan()
+    assert await _mark(plan, TEMPLATE) is not None
+    for step, its_time in zip((GROUP, "group:2"), seconds, strict=True):
+        assert await _mark(plan, step, its_time) is not None
+    await let_time_pass(AsyncSessionLocal, plan, 85)
+    assert (await world.get(plan)).json()["state"] == "confirmed"
+    assert (await _listed(world, plan))["state"] == "confirmed"
+    await let_time_pass(AsyncSessionLocal, plan, 10)
+    assert (await world.get(plan)).json()["state"] == "done"
 
 
 async def test_no_step_is_marked_twice_out_of_turn_or_for_somebody_else(world):

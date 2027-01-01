@@ -65,10 +65,6 @@ def stored_steps(steps: Steps) -> dict[str, Any]:
     return {name: step.stored() for name, step in steps.items()}
 
 
-def last_step(steps: Steps) -> Step | None:
-    return list(steps.values())[-1] if steps else None
-
-
 def ended(steps: Steps, ends: Mapping[str, StepEnd]) -> Steps:
     """The record with what was learned of some of its steps (`merged_end`)."""
     return steps | {

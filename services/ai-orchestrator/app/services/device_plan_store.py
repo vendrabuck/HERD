@@ -46,7 +46,6 @@ from app.services.device_plan_steps import (
     Steps,
     closed,
     ended,
-    last_step,
     read_steps,
     stored_steps,
 )
@@ -213,9 +212,10 @@ async def _mark(
 
 
 def _runs_until(steps: Steps, confirmed_at: datetime) -> datetime:
-    """When the confirm of a plan can no longer be busy with the last step it marked."""
-    if last := last_step(steps):
-        return last.runs_until
+    """When the confirm of a plan can no longer be busy with any step it marked. Two that were
+    sent side by side may have different times, and the one marked last the shorter."""
+    if steps:
+        return max(step.runs_until for step in steps.values())
     # Confirmed before steps were recorded: the import, sent at the confirm, was all.
     return in_utc(confirmed_at) + timedelta(seconds=IMPORT_TIMEOUT_SECONDS)
 
@@ -224,8 +224,8 @@ async def close_if_stopped(db: AsyncSession, plan: DevicePlan) -> DevicePlan:
     """The plan, closed when its confirm stopped: no step of it is sent any more, one that
     was marked and has no answer is not known, and one that was not marked was not tried.
 
-    A confirm stopped when the last step it marked is past its time (`Step.runs_until`). That
-    is asked first without a lock, and again under it, with the time read before: a step
+    A confirm stopped when every step it marked is past its time (`Step.runs_until`). That is
+    asked first without a lock, and again under it, with the time read before: a step
     marked since then keeps the plan from being closed.
     """
     if plan.state != CONFIRMED:

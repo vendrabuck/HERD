@@ -66,7 +66,7 @@ A device plan has a `state` (issue #2592):
 |---|---|---|---|
 | (new) | `open` | a draft, a refinement, or a plan of the rest, once it is rehearsed | AI-PLAN-8 |
 | `open` | `confirmed` | its person's confirm, by a compare-and-swap committed before the import is sent | AI-PLAN-11 |
-| `confirmed` | `done` | the confirm, once its last request ended; or the first reader after the time of the last step it marked, who closes it | AI-PLAN-14, AI-NEW-8 |
+| `confirmed` | `done` | the confirm, once its last request ended; or the first reader after the time of every step it marked, who closes it | AI-PLAN-14, AI-NEW-8 |
 | `open` | deleted | the sweeper, 24 hours after the plan was made | AI-PLAN-16 |
 
 Nothing else in this area carries a status column or guards a status write. A conversation is
@@ -3864,7 +3864,7 @@ close, take any number of steps, for the plans that will also create a template 
   Enforced in: `services/ai-orchestrator/app/services/device_plan_store.py` (`mark_confirmed`, `mark_step`, `_mark`, `store_results`); `services/ai-orchestrator/app/services/device_plan_steps.py` (`Step`, `ended`); `services/ai-orchestrator/app/services/device_plan_results.py` (`StepEnd`, `results_of_import`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`, `_write_devices`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_steps.py` (`test_the_step_is_on_record_when_its_request_arrives_and_its_end_after`, `test_the_record_says_how_the_request_ended`, `test_the_record_carries_a_template_the_devices_a_group_and_its_members`, `test_no_step_is_marked_twice_out_of_turn_or_for_somebody_else`, `test_a_step_reads_back_as_it_was_stored`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_the_committed_record_names_the_person_and_the_step_when_a_request_arrives`, `test_what_is_recorded_while_a_mark_waits_for_the_row_is_kept`, `test_two_confirms_at_the_same_moment_send_one_import`)
 - **AI-NEW-8.** A plan whose confirm stopped is closed by the first read of it, the list's too,
-  after the time of the last step that was marked. The close makes the plan `done` under its
+  after the time of every step that was marked. The close makes the plan `done` under its
   row lock: a marked step with no answer is `not_known` and so are its rows, and the rows of an
   import that was never marked are `not_tried`. The mark and the close exclude each other, in
   both orders and at the same moment, so after a close no step is marked any more, and
@@ -3881,7 +3881,7 @@ close, take any number of steps, for the plans that will also create a template 
   `not_known`. A later step gives the plan time again. A plan confirmed before steps were
   recorded has the import's 120 seconds from its confirm. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_store.py` (`_mark`, `_runs_until`, `close_if_stopped`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`send_import`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_steps.py` (`test_a_confirm_that_stopped_is_closed_by_the_first_read_after_its_time`, `test_a_later_step_gives_the_plan_time_again`, `test_a_confirm_that_wakes_up_after_its_time_sends_nothing`, `test_an_import_is_sent_only_before_its_deadline`, `test_an_import_ends_by_its_deadline_or_its_own_limit`, `test_the_time_is_judged_by_the_databases_clock`, `test_the_time_of_a_step_is_over_for_the_confirm_before_it_is_for_a_reader`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_plans_confirmed_before_steps_were_recorded_read_as_they_did`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_steps.py` (`test_a_confirm_that_stopped_is_closed_by_the_first_read_after_its_time`, `test_a_later_step_gives_the_plan_time_again`, `test_a_plan_is_not_closed_while_any_marked_step_may_still_be_sent`, `test_a_confirm_that_wakes_up_after_its_time_sends_nothing`, `test_an_import_is_sent_only_before_its_deadline`, `test_an_import_ends_by_its_deadline_or_its_own_limit`, `test_the_time_is_judged_by_the_databases_clock`, `test_the_time_of_a_step_is_over_for_the_confirm_before_it_is_for_a_reader`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_plans_confirmed_before_steps_were_recorded_read_as_they_did`)
 
 **Out of scope.** Going on with a plan that stopped: the passwords live as long as the confirm
 request (AI-PLAN-12), so what was not tried is planned again (AI-PLAN-15).
