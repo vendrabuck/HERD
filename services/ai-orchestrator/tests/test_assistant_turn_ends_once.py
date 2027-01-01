@@ -75,7 +75,7 @@ BOUNDARIES = (*BEFORE_THE_WRITE, "writing", "wrote", *IN_THE_END)
 
 # What ends a wait for a request that never ends: this process's own processor time, to which
 # a wait for a core adds nothing. A turn takes at most 0.2 s of it; a hang reaches the limit
-# after about a minute.
+# after about half a minute.
 HUNG_CPU_SECONDS = 5.0
 
 
