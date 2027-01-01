@@ -39,7 +39,7 @@ tasks against a live Postgres.
 """
 
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -53,6 +53,7 @@ from app.models.route_assignment import RouteAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services import l1_assignment_service as l1svc
 from app.services import l2_membership_service as l2svc
+from app.services import nats_consumer
 from app.services.l1_assignment_service import (
     due_failed_rows,
     park_stale_l1_build,
@@ -654,8 +655,8 @@ async def test_l1_row_identity_failure_write_clears_the_claim(db):
     assert await _claimed_until(L1ConnectionAssignment, row_id) is None
 
 
-async def test_l1_key_upsert_failure_write_clears_the_claim(db):
-    row_id = await _seed_l1_failed(claimed_until=_future())
+async def test_l1_key_upsert_failure_write_clears_an_ended_claim(db):
+    row_id = await _seed_l1_failed(claimed_until=_past())
     await record_l1_failed(db, RES_ID, SWITCH_ID, "0/0/1", "0/0/2", 1, "again", intended="ACTIVE")
     assert await _claimed_until(L1ConnectionAssignment, row_id) is None
 
@@ -750,8 +751,8 @@ async def test_l3_row_identity_failure_write_clears_the_claim(db):
     assert await _claimed_until(RouteAssignment, row_id) is None
 
 
-async def test_l3_key_upsert_failure_write_clears_the_claim(db):
-    row_id = await _seed_l3_failed(claimed_until=_future())
+async def test_l3_key_upsert_failure_write_clears_an_ended_claim(db):
+    row_id = await _seed_l3_failed(claimed_until=_past())
     await record_route_failed(db, RES_ID, SWITCH_ID, None, 1, "again", intended="ACTIVE")
     assert await _claimed_until(RouteAssignment, row_id) is None
 
@@ -1244,7 +1245,7 @@ async def _drive_one(layer, row_id, claims, result, *, build=True):
                 )
 
 
-async def _drive_l3(row_id, claims, *, provision, routes, failing=()):
+async def _drive_l3(row_id, claims, *, provision, routes, failing=(), asked=True):
     """The holder's own L3 per-switch apply; `failing` names actions or route
     destinations whose driver call fails."""
     import httpx
@@ -1282,7 +1283,7 @@ async def _drive_l3(row_id, claims, *, provision, routes, failing=()):
                 retry_row_ids={str(SWITCH_ID): row_id},
                 claims=claims,
             )
-    assert driver.call_count > 0
+    assert (driver.call_count > 0) is asked
     return driver
 
 
@@ -1304,7 +1305,7 @@ async def test_an_l2_holder_whose_claim_was_taken_over_during_its_call(result):
             await s.execute(update(L2PortAssignment).values(claimed_until=_past()))
             await s.commit()
             started = await start_l2_join(s, RES_ID, va, SWITCH_ID, "0/0/1", claims=second)
-        assert started == row_id
+        assert started.row_id == row_id
         before.append(await _ledger_state("l2", row_id))
         return await real(*args, **kwargs)
 
@@ -1319,130 +1320,150 @@ async def test_an_l2_holder_whose_claim_was_taken_over_during_its_call(result):
         assert after[0] == "ACTIVE"
 
 
-@pytest.mark.parametrize("layer", ["l1"])
-async def test_a_superseded_holders_failure_is_refused_but_its_success_is_recorded(layer):
-    """A holder that believes it holds the row (it is in `held`) but whose claim another
-    pass took over: its FAILURE write needs its own stamp and is refused (the row and the
-    new holder's claim stay, the row reads in_progress); its SUCCESS flip is the
-    unconditional writer, exactly as on main (issue #1481), so it is recorded."""
-    row_id, stale = await _superseded_holder(layer)
-    before = await _ledger_state(layer, row_id)
-
-    await _drive_one(layer, row_id, stale, FAILURE)
-    assert await _ledger_state(layer, row_id) == before
-    assert stale.lost == {row_id}
-
-    await _drive_one(layer, row_id, stale, SUCCESS)
-    assert (await _ledger_state(layer, row_id))[0] == "ACTIVE", "the success flip is main's"
-
-
-@pytest.mark.parametrize("failing", ["login", "remove_route", None])
-async def test_a_superseded_l3_holder_records_only_its_success(failing):
-    """The L3 per-switch apply, the same rule: a superseded holder's login failure and
-    route failure are refused (another pass holds a live claim, so even the partial-
-    failure write, which lands over a merely cleared claim, is refused); its successful
-    release is main's unconditional writer."""
-    row_id, stale = await _superseded_holder("l3", intended="RELEASED")
-    before = await _ledger_state("l3", row_id)
-
-    await _drive_l3(
-        row_id,
-        stale,
-        provision=False,
-        routes=[{"destination": "10.0.0.0/24"}],
-        failing=(failing,) if failing else (),
-    )
-    if failing:
-        assert await _ledger_state("l3", row_id) == before
-        assert stale.lost == {row_id}
+@pytest.mark.parametrize("result", [FAILURE, SUCCESS], ids=["fails", "lands"])
+async def test_an_l1_holder_whose_claim_was_taken_over_during_its_call(result):
+    """A holder whose claim ended during its call, and whose row another pass took: its FAILURE
+    write needs its own stamp and is refused, so the row and the new holder's claim stay; its
+    SUCCESS flip is the unconditional writer (issue #1481), so it is recorded."""
+    row_id = await _seed_layer("l1", intended="ACTIVE")
+    holder, taken = WiringRowClaims(), _future()
+    with _claim_gone_during_the_call("l1", row_id, claimed_until=taken):
+        await _drive_one("l1", row_id, holder, result)
+    status, *_rest = await _ledger_state("l1", row_id)
+    if result is FAILURE:
+        assert await _claimed_until(L1ConnectionAssignment, row_id) == taken.replace(tzinfo=None)
+        assert status == "FAILED" and holder.lost == {row_id}
     else:
-        assert (await _ledger_state("l3", row_id))[0] == "RELEASED"
-
-
-async def _cleared_by_the_reconcile(layer, row_id, how):
-    """A writer that never claims clears the holder's claim: the reconcile's key-based
-    failure write (`failure`) or its stale-build park (`park`)."""
-    from app.services.nats_consumer import WIRING_STALE_BUILD_REASON
-
-    async with TestSessionLocal() as s:
-        if how == "park":
-            park = {
-                "l1": park_stale_l1_build,
-                "l2": park_stale_l2_build,
-                "l3": park_stale_route_build,
-            }[layer]
-            await park(s, row_id, WIRING_STALE_BUILD_REASON)
-        elif layer == "l1":
-            await record_l1_failed(
-                s, RES_ID, SWITCH_ID, "0/0/1", "0/0/2", 1, "reconcile", intended="ACTIVE"
-            )
-        elif layer == "l2":
-            await record_l2_failed(
-                s, RES_ID, None, SWITCH_ID, "0/0/1", 1, "reconcile", intended="ACTIVE"
-            )
-        else:
-            await record_route_failed(s, RES_ID, SWITCH_ID, None, 1, "reconcile", intended="ACTIVE")
-    assert await _claimed_until(_MODEL[layer], row_id) is None
+        assert status == "ACTIVE"
 
 
 @pytest.mark.parametrize("layer", ["l1", "l3"])
-async def test_after_the_reconcile_clears_the_claim_the_holders_success_is_recorded(layer):
-    """Main's behaviour, pinned (issue #1481 owns any change): the holder's successful
-    connect, join, or provision is recorded ACTIVE by the unconditional writer even
-    though the reconcile's failure write cleared its claim during the drive."""
+@pytest.mark.parametrize("result", [FAILURE, SUCCESS], ids=["fails", "lands"])
+async def test_a_removal_whose_claim_was_taken_over_during_its_call_is_not_recorded(layer, result):
+    """The pass that took the row may have connected the line again since, so it alone says what
+    is on the switch: neither the release nor the failure is written over its claim."""
+    row_id = await _seed_layer(layer, intended="RELEASED")
+    holder, taken = WiringRowClaims(), _future()
+    with _claim_gone_during_the_call(layer, row_id, claimed_until=taken):
+        if layer == "l3":
+            failing = ("remove_route",) if result is FAILURE else ()
+            routes = (await _ledger_row(RouteAssignment, row_id)).routes
+            await _drive_l3(row_id, holder, provision=False, routes=routes, failing=failing)
+        else:
+            await _drive_one(layer, row_id, holder, result, build=False)
+    row = await _ledger_row(_MODEL[layer], row_id)
+    assert (row.status, row.intended) == ("FAILED", "RELEASED")
+    assert row.claimed_until == taken.replace(tzinfo=None)
+
+
+@pytest.mark.parametrize("layer", ["l1", "l3"])
+@pytest.mark.parametrize("intended", ["ACTIVE", "RELEASED"])
+async def test_a_holder_whose_claim_was_taken_over_before_its_call_drives_nothing(layer, intended):
+    row_id, stale = await _superseded_holder(layer, intended=intended)
+    before, build = await _ledger_state(layer, row_id), intended == "ACTIVE"
+    if layer == "l3":
+        routes = [{"destination": "10.0.0.0/24"}]
+        driver = await _drive_l3(row_id, stale, provision=build, routes=routes, asked=False)
+        assert driver.call_count == 0
+    else:
+        with patch("app.services.nats_consumer.create_execution_run", create=True) as run:
+            await _drive_one(layer, row_id, stale, SUCCESS, build=build)
+        run.assert_not_called()
+    assert await _ledger_state(layer, row_id) == before
+    assert stale.lost == {row_id}
+
+
+@pytest.mark.parametrize("intended", ["ACTIVE", "RELEASED"])
+@pytest.mark.parametrize("held_for", ["ACTIVE", "RELEASED"])
+@pytest.mark.parametrize("layer", ["l1", "l2", "l3"])
+async def test_a_failure_written_by_key_leaves_a_row_another_pass_holds(layer, held_for, intended):
+    """WIRE-STEP-2: the holder is driving the row and records what became of it. The save is
+    told when it wanted the other direction."""
+    from app.services.wiring_claim import ParkHolds
+
+    row_id = await _seed_layer(layer, intended=held_for)
+    holder, holds = WiringRowClaims(), ParkHolds()
+    async with TestSessionLocal() as s:
+        assert await holder.claim(s, _MODEL[layer], row_id, intended=held_for) is True
+    before = await _ledger_state(layer, row_id)
+    how = {"intended": intended, "holds": holds}
+    async with TestSessionLocal() as s:
+        if layer == "l1":
+            await record_l1_failed(s, RES_ID, SWITCH_ID, "0/0/1", "0/0/2", 1, "save", **how)
+        elif layer == "l2":
+            va = (await _ledger_row(L2PortAssignment, row_id)).vlan_assignment_id
+            await record_l2_failed(s, RES_ID, va, SWITCH_ID, "0/0/1", 1, "save", **how)
+        else:
+            await record_route_failed(s, RES_ID, SWITCH_ID, None, 1, "save", **how)
+        assert not s.in_transaction()
+    assert await _ledger_state(layer, row_id) == before
+    if held_for != intended:
+        assert len(holds.opposed) == 1
+    elif intended == "RELEASED":
+        assert holds.opposed == set()
+
+
+@contextmanager
+def _claim_gone_during_the_call(layer, row_id, **values):
+    """The holder's claim is no longer on its row when the switch has answered."""
+    real = nats_consumer._run_driver_with_retry
+
+    async def _call(driver_path, action, *args, **kwargs):
+        answer = await real(driver_path, action, *args, **kwargs)
+        if action not in ("login", "logout"):
+            model = _MODEL[layer]
+            async with TestSessionLocal() as s:
+                gone = {"claimed_until": None, **values}
+                await s.execute(update(model).where(model.id == row_id).values(**gone))
+                await s.commit()
+        return answer
+
+    with patch.object(nats_consumer, "_run_driver_with_retry", new=_call):
+        yield
+
+
+@pytest.mark.parametrize("layer", ["l1", "l3"])
+async def test_a_holder_whose_claim_is_gone_records_its_success(layer):
+    """The holder's successful connect or provision is recorded ACTIVE by the unconditional
+    writer (issue #1481 owns any change)."""
     row_id = await _seed_layer(layer, intended="ACTIVE")
     holder = WiringRowClaims()
-    async with TestSessionLocal() as s:
-        assert await holder.claim(s, _MODEL[layer], row_id, intended="ACTIVE") is True
-    await _cleared_by_the_reconcile(layer, row_id, "failure")
-
-    if layer == "l3":
-        await _drive_l3(row_id, holder, provision=True, routes=[{"destination": "10.0.0.0/24"}])
-    else:
-        await _drive_one(layer, row_id, holder, SUCCESS)
-
+    with _claim_gone_during_the_call(layer, row_id):
+        if layer == "l3":
+            routes = [{"destination": "10.0.0.0/24"}]
+            await _drive_l3(row_id, holder, provision=True, routes=routes)
+        else:
+            await _drive_one(layer, row_id, holder, SUCCESS)
     assert (await _ledger_state(layer, row_id))[0] == "ACTIVE"
     assert holder.lost == set()
 
 
-@pytest.mark.parametrize("how", ["failure", "park"])
-@pytest.mark.parametrize("layer", ["l1"])
-async def test_after_the_reconcile_clears_the_claim_the_holders_failure_is_refused(layer, how):
-    """The one difference from main on the holder's side: an L1 driver call that
-    failed changed nothing on the device, so its failure write needs the holder's own
-    stamp. After the reconcile's failure write or stale park cleared it, the reconcile's
-    record stands (main overwrote it: a park became intended ACTIVE again)."""
-    row_id = await _seed_layer(layer, intended="ACTIVE")
+async def test_an_l1_holder_whose_claim_is_gone_records_no_failure():
+    """An L1 driver call that failed changed nothing on the device, so its failure write needs
+    the holder's own stamp, and what was written meanwhile stands."""
+    row_id = await _seed_layer("l1", intended="ACTIVE")
     holder = WiringRowClaims()
-    async with TestSessionLocal() as s:
-        assert await holder.claim(s, _MODEL[layer], row_id, intended="ACTIVE") is True
-    await _cleared_by_the_reconcile(layer, row_id, how)
-    after_reconcile = await _ledger_state(layer, row_id)
-
-    await _drive_one(layer, row_id, holder, FAILURE)
-
-    assert await _ledger_state(layer, row_id) == after_reconcile
+    parked = {"intended": "RELEASED", "attempts": 0, "last_error": "parked"}
+    with _claim_gone_during_the_call("l1", row_id, **parked):
+        await _drive_one("l1", row_id, holder, FAILURE)
+    row = await _ledger_row(L1ConnectionAssignment, row_id)
+    assert {name: getattr(row, name) for name in parked} == parked
+    assert row.status == "FAILED" and holder.lost == {row_id}
 
 
-@pytest.mark.parametrize("how", ["failure", "park"])
-async def test_after_the_reconcile_clears_the_claim_an_l3_partial_failure_is_recorded(how):
-    """An L3 switch whose route calls partly failed may have configured routes only its
-    failure write records (#1001), so that write lands as on main over a claim the
-    reconcile cleared: FAILED intended ACTIVE, with every route it may have installed."""
+async def test_an_l3_holder_whose_claim_is_gone_records_what_may_be_installed():
+    """An L3 switch whose route calls partly failed may have configured routes only its failure
+    write records (#1001), so that write lands: FAILED intended ACTIVE, with every one."""
     row_id = await _seed_layer("l3", intended="ACTIVE")
     holder = WiringRowClaims()
-    async with TestSessionLocal() as s:
-        assert await holder.claim(s, RouteAssignment, row_id, intended="ACTIVE") is True
-    await _cleared_by_the_reconcile("l3", row_id, how)
-
-    await _drive_l3(
-        row_id,
-        holder,
-        provision=True,
-        routes=[{"destination": "10.0.1.0/24"}, {"destination": "10.0.2.0/24"}],
-        failing=("10.0.2.0/24",),
-    )
-
+    with _claim_gone_during_the_call("l3", row_id):
+        await _drive_l3(
+            row_id,
+            holder,
+            provision=True,
+            routes=[{"destination": "10.0.1.0/24"}, {"destination": "10.0.2.0/24"}],
+            failing=("10.0.2.0/24",),
+        )
     row = await _ledger_row(RouteAssignment, row_id)
     assert (row.status, row.intended, row.last_error) == ("FAILED", "ACTIVE", "boom")
     assert {r["destination"] for r in row.routes} >= {"10.0.1.0/24", "10.0.2.0/24"}
@@ -1978,7 +1999,7 @@ async def test_with_pip_install_on_an_l3_pins_claim_outlives_one_install_per_act
 async def test_a_raised_driver_timeout_still_keeps_an_l3_pins_claim_through_its_drive():
     """The budget scales with EXECUTION_TIMEOUT_SECONDS and so does the drive: at 120s
     a pin of five routes is still held when its logout finishes."""
-    row_id = await _seed_l3_failed(intended="RELEASED")
+    row_id = await _seed_l3_failed(intended="RELEASED", routes=_routes(5))
     holder = WiringRowClaims()
     with patch.object(settings, "execution_timeout_seconds", 120):
         observed = await _drive_l3_worst_case(

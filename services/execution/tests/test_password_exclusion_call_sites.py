@@ -283,11 +283,22 @@ async def test_the_l1_wiring_apply_keeps_password_fields_named_like_recipe_keys_
 
 async def test_the_vlan_definition_op_keeps_password_fields_named_like_recipe_keys_out(children):
     device = _switch("Layer 2 Switch")
+    async with TestSessionLocal() as s:
+        allocation = VlanAssignment(
+            reservation_id=uuid.UUID(RES_ID),
+            fabric_id=FABRIC,
+            vlan_id=100,
+            switch_device_ids=[SWITCH_ID],
+            defined_switch_ids=[],
+            status="ACTIVE",
+        )
+        s.add(allocation)
+        await s.commit()
+        await s.refresh(allocation)
     ok, _attempts, error, _created = await _run_vlan_definition_op(
         SWITCH_ID,
         "create_vlan",
-        100,
-        uuid.UUID(RES_ID),
+        allocation,
         _reader(device, _password_template(DEVICE_FIELDS)),
         _db_session_factory(),
     )

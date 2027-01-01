@@ -1287,15 +1287,11 @@ async def test_a_frozen_join_on_the_nil_row_survives_the_reallocation_failure():
     assert (await _state("l2", row_id))[0] == "RELEASED"
 
 
-# --- Known limit: a frozen release drives what it planned ---------------------
+# --- A removal of a pin that gained routes since the pass read it ------------
 #
-# On a frozen reservation a release is admitted whatever the row intends, and it drives
-# the content the pass PLANNED. For L1 (one wire per row) that settles the row
-# correctly. For L3 (a pin's route set) and L2 (a membership's allocation), content a
-# writer that does not compare direction added in the window (a newer route, a
-# re-pointed allocation) is neither driven nor kept in the record. Main behaves the
-# same (its claim and writers compare nothing). This is the stale-content window issue
-# #1481 tracks; these tests pin today's behaviour so a fix there shows up here.
+# On a frozen reservation a release is admitted whatever the row intends. For L1 (one wire per
+# row) what the pass planned settles the row. An L3 pin's route set can have grown in between,
+# and every route it names must be removed before it is released.
 
 R2 = {"destination": "10.77.0.0/24", "next_hop": "10.77.0.1"}
 
@@ -1311,15 +1307,16 @@ async def _key_based_provision_failure(routes):
         )
 
 
-async def test_known_limit_a_frozen_l3_release_removes_only_the_routes_it_planned():
-    """Known limit (#1481). A frozen reservation's pin is FAILED intended RELEASED with
-    routes [R1]. The tick selects it and plans the deprovision of [R1]. Inside the
-    tick's driver load a key-based provision failure records [R2, R1]; since #1501 it
-    records them intended RELEASED on the frozen reservation (WIRE-LEDGER-17), so the
-    tick's release claim is admitted because the pin intends RELEASED. The tick removes
-    R1 only, the content it planned, and the pin is recorded RELEASED with [R2, R1]: R2
-    stays on the switch under a RELEASED pin. Pinned: a frozen release drives the routes
-    its pass planned, not the row's current ones."""
+async def _pin_now(row_id) -> tuple:
+    async with TestSessionLocal() as s:
+        row = await s.get(RouteAssignment, row_id)
+        return row.status, sorted(r["destination"] for r in row.routes), row.claimed_until
+
+
+async def test_a_removal_of_a_pin_that_gained_a_route_is_left_to_the_next_tick():
+    """A frozen reservation's pin is FAILED intended RELEASED with [R1]. The tick plans the
+    deprovision of [R1], and inside its driver load a provision failure records [R2, R1]. The
+    tick removes nothing and gives its claim back; the next one removes both."""
     from app.services.wiring_retry_service import run_wiring_retry_tick
 
     row_id = await _seed("l3", "RELEASED", attempts=1)
@@ -1339,6 +1336,7 @@ async def test_known_limit_a_frozen_l3_release_removes_only_the_routes_it_planne
             removed.append((kwargs.get("method_kwargs") or {}).get("destination"))
         return SUCCESS
 
+    both = sorted([R2["destination"], ROUTE["destination"]])
     with ExitStack() as stack:
         _, reader = _staged_park("l3", [], AsyncMock(return_value=[]), stack)
         stack.enter_context(
@@ -1347,25 +1345,17 @@ async def test_known_limit_a_frozen_l3_release_removes_only_the_routes_it_planne
         stack.enter_context(
             patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn)
         )
+        stats = await run_wiring_retry_tick(_db_session_factory(), reader=reader)
+        assert (flipped, removed, stats["in_progress"]) == ({"done": True}, [], 1)
+        assert await _pin_now(row_id) == ("FAILED", both, None)
         await run_wiring_retry_tick(_db_session_factory(), reader=reader)
-
-    assert flipped.get("done")
-    assert removed == [ROUTE["destination"]], "only the planned route is removed"
-    async with TestSessionLocal() as s:
-        row = await s.get(RouteAssignment, row_id)
-        final = (row.status, sorted(r["destination"] for r in row.routes))
-    assert final == ("RELEASED", sorted([R2["destination"], ROUTE["destination"]]))
+    assert sorted(removed) == both
+    assert (await _pin_now(row_id))[0] == "RELEASED"
 
 
-async def test_known_limit_an_admitted_frozen_release_failure_records_only_its_routes():
-    """Known limit (#1481), the failure-write form. Same frozen pin and the same
-    key-based write of [R2, R1], which since #1501 records intended RELEASED on the
-    frozen reservation (WIRE-LEDGER-17); the release pass then fails before its claim
-    (for example its driver load) and records its failure by row id with the routes it
-    planned, [R1]. The write is admitted (the pin intends RELEASED), so the pin is FAILED
-    intended RELEASED with [R1] only: R2 is gone from the record, and the next release
-    removes R1 alone. Pinned: an admitted release failure records the routes its pass
-    planned, not the row's current ones."""
+async def test_a_removal_that_failed_before_its_claim_keeps_the_pin_s_own_routes():
+    """The same pin and write of [R2, R1], and the pass's driver load fails: nothing was asked
+    of the switch, so the pin goes on naming both routes."""
     from app.services.route_service import record_route_failed
 
     row_id = await _seed("l3", "RELEASED", attempts=1)
@@ -1383,67 +1373,6 @@ async def test_known_limit_an_admitted_frozen_release_failure_records_only_its_r
             row_id=row_id,
             claims=WiringRowClaims(),
         )
-    assert written is not None
-    async with TestSessionLocal() as s:
-        row = await s.get(RouteAssignment, row_id)
-        final = (row.status, row.intended, [r["destination"] for r in row.routes])
-    assert final == ("FAILED", "RELEASED", [ROUTE["destination"]])
-
-
-async def test_known_limit_a_teardown_deprovision_removes_only_the_routes_it_read():
-    """Known limit (#1481), the teardown form; it flips when #1481 is fixed. A frozen
-    reservation's ACTIVE pin holds [R1]. The terminal teardown reads it and plans the
-    deprovision of [R1]. Inside the teardown's driver load an intent-delta reconcile
-    that passed its frozen gate before the freeze records its failure on the pin
-    (`record_route_reconcile_failed`, possibly installed [R1, R2]): since #1501 that is a
-    pending release on the frozen reservation (WIRE-LEDGER-17), so the teardown's
-    removal gate still admits the pin. The teardown removes R1 only, the routes it read,
-    and records the pin RELEASED with [R1, R2]: R2 stays on the switch under a RELEASED
-    pin. Before #1501 the failure recorded intended ACTIVE, the gate skipped the pin, and
-    it stayed FAILED intended ACTIVE with nothing removed."""
-    from app.services.nats_consumer import _teardown_from_ledgers
-    from app.services.route_service import record_route_reconcile_failed
-
-    row_id = await _seed("l3", "ACTIVE", attempts=0, last_error=None)
-    async with TestSessionLocal() as s:
-        row = await s.get(RouteAssignment, row_id)
-        row.status = "ACTIVE"
-        await s.commit()
-    await _freeze()
-    landed: dict = {}
-
-    async def _load(*args, **kwargs):
-        if "done" not in landed:
-            landed["done"] = True
-            async with TestSessionLocal() as s:
-                landed["row"] = await record_route_reconcile_failed(
-                    s, RES_ID, str(SWITCH_ID), 3, "boom", [ROUTE], possibly_installed=[ROUTE, R2]
-                )
-        return "/tmp/d"
-
-    removed: list = []
-
-    def execute_fn(driver_path, action, context, **kwargs):
-        if action == "remove_route":
-            removed.append((kwargs.get("method_kwargs") or {}).get("destination"))
-        return SUCCESS
-
-    async def _device(device_id, client=None):
-        return _switch("l3") if str(device_id) == str(SWITCH_ID) else None
-
-    with ExitStack() as stack:
-        stack.enter_context(
-            patch("app.services.driver_loader.load_driver", AsyncMock(side_effect=_load))
-        )
-        stack.enter_context(
-            patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn)
-        )
-        reader = StubUpstreamReader(devices=_device, templates=always(TEMPLATE))
-        await _teardown_from_ledgers(str(RES_ID), reader, _db_session_factory())
-
-    assert landed.get("row") is not None and landed["row"].intended == "RELEASED"
-    assert removed == [ROUTE["destination"]], "only the routes the teardown read are removed"
-    async with TestSessionLocal() as s:
-        row = await s.get(RouteAssignment, row_id)
-        final = (row.status, sorted(r["destination"] for r in row.routes))
-    assert final == ("RELEASED", sorted([R2["destination"], ROUTE["destination"]]))
+    assert (written.status, written.intended) == ("FAILED", "RELEASED")
+    both = sorted([R2["destination"], ROUTE["destination"]])
+    assert await _pin_now(row_id) == ("FAILED", both, None)

@@ -306,6 +306,7 @@ async def _run_pass(pass_name: str, on_call) -> None:
         *,
         device_id,
         clearance=None,
+        step=None,
     ):
         await on_call(action, method_kwargs)
         return True, 1, None, SUCCESS
@@ -684,6 +685,7 @@ async def test_a_failed_reconcile_removal_clears_the_hold_for_the_next_tick(laye
         *,
         device_id,
         clearance=None,
+        step=None,
     ):
         if _is_row_call(layer, action, method_kwargs):
             return False, 3, "boom", None
@@ -924,6 +926,7 @@ async def _reconcile_lone_stale_row(layer: str, *, load_error=None, login_error=
         *,
         device_id,
         clearance=None,
+        step=None,
     ):
         calls.append(action)
         if action == "login" and login_error is not None:
@@ -1060,6 +1063,7 @@ async def _run_teardown(on_call) -> None:
         *,
         device_id,
         clearance=None,
+        step=None,
     ):
         await on_call(action, method_kwargs, _switch_of(context))
         return True, 1, None, SUCCESS

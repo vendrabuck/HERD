@@ -32,10 +32,11 @@ from app.services.wiring_claim import (
     claim_budget,
     claim_write_clauses,
     direction_guarded_values,
+    held_by_another_pass,
     park_hold_stamp,
     unclaimed,
 )
-from app.services.wiring_due import frozen_build_failure_values, tick_would_drive
+from app.services.wiring_due import due_again, frozen_build_failure_values, tick_would_drive
 
 logger = logging.getLogger(__name__)
 
@@ -374,6 +375,9 @@ async def release_l1_connection(
     switch_device_id: uuid.UUID | str,
     port_a: str,
     port_b: str,
+    *,
+    row_id: uuid.UUID | None = None,
+    claims: WiringRowClaims | None = None,
 ) -> L1ConnectionAssignment | None:
     """Flip this reservation's ACTIVE (or retried-FAILED) row for a pair to RELEASED.
 
@@ -394,6 +398,11 @@ async def release_l1_connection(
     can no longer release another live row of the key instead. Should a key hold more
     than one (a ledger below the guard), the ACTIVE row is released and a FAILED twin is
     left as it is; of two FAILED rows the oldest.
+
+    `row_id` and `claims` are given after a disconnect: only the row its start wrote is
+    released, and only while no other pass holds it (`wiring_claim.claim_write_clauses`). A
+    pass that took the row once this one's claim had ended may have connected the pair again,
+    and then it is the one to say what is on the switch.
     """
     res_uuid = _as_uuid(reservation_id)
     switch_uuid = _as_uuid(switch_device_id)
@@ -402,8 +411,11 @@ async def release_l1_connection(
     # Issue #2008: read under the row lock (nothing on SQLite), held to the commit below,
     # the release_l2_membership shape: a row released meanwhile is not loaded, and a
     # writer holding the row commits first.
-    result = await db.execute(_key_row_for_write(res_uuid, switch_uuid, ca, cb))
-    row = result.scalars().first()
+    read = _key_row_for_write(res_uuid, switch_uuid, ca, cb)
+    if row_id is not None:
+        model = L1ConnectionAssignment
+        read = read.where(model.id == row_id, *claim_write_clauses(model, row_id, claims))
+    row = (await db.execute(read)).scalars().first()
     if row is None:
         return None
     row.status = "RELEASED"
@@ -782,7 +794,7 @@ async def due_failed_rows(
         select(L1ConnectionAssignment)
         .where(
             L1ConnectionAssignment.status == "FAILED",
-            L1ConnectionAssignment.attempts < max_attempts,
+            due_again(L1ConnectionAssignment, max_attempts),
             unclaimed(L1ConnectionAssignment, now),
             tick_would_drive(L1ConnectionAssignment),
         )
@@ -791,33 +803,6 @@ async def due_failed_rows(
         .with_for_update(skip_locked=True, of=L1ConnectionAssignment.__table__)
     )
     return list(result.scalars().all())
-
-
-async def is_pair_active(
-    db: AsyncSession,
-    reservation_id: uuid.UUID | str,
-    switch_device_id: uuid.UUID | str,
-    port_a: str,
-    port_b: str,
-) -> bool:
-    """True when this reservation already holds an ACTIVE row for the pair.
-
-    The idempotency gate for a build (ADR 0007 Decision 4/5): a build whose pair is
-    already ACTIVE for this reservation is a convergent no-op, not a driver call.
-    """
-    res_uuid = _as_uuid(reservation_id)
-    switch_uuid = _as_uuid(switch_device_id)
-    ca, cb = canonical_port_pair(port_a, port_b)
-    result = await db.execute(
-        select(L1ConnectionAssignment.id).where(
-            L1ConnectionAssignment.reservation_id == res_uuid,
-            L1ConnectionAssignment.switch_device_id == switch_uuid,
-            L1ConnectionAssignment.port_a == ca,
-            L1ConnectionAssignment.port_b == cb,
-            L1ConnectionAssignment.status == "ACTIVE",
-        )
-    )
-    return result.first() is not None
 
 
 async def pair_needs_release(
@@ -829,11 +814,11 @@ async def pair_needs_release(
 ) -> bool:
     """True when this pair is believed to still be live and a disconnect belongs.
 
-    The idempotency gate for a release (issue #369): unlike is_pair_active (build's
-    ACTIVE-only convergence check), this is also true for a FAILED row whose
+    The idempotency gate for a release (issue #369): unlike the start of a build, which finds
+    nothing to do on an ACTIVE row alone, this is also true for a FAILED row whose
     intended is RELEASED. Such a row IS a disconnect attempt that never confirmed
     success, so the pair may still be physically connected; treating it as "nothing
-    to release" (is_pair_active would say False, since status != ACTIVE) would make
+    to release" would make
     a release-direction retry a silent no-op, never reaching the driver. A FAILED
     row whose intended is ACTIVE (a build that never connected) is correctly
     excluded: there is nothing live to release.
@@ -935,58 +920,6 @@ async def settle_release_if_port_held(
         )
     ).scalar_one_or_none()
     return row is not None and await supersede_release_if_reclaimed(db, row)
-
-
-async def hold_l1_build(
-    db: AsyncSession,
-    reservation_id: uuid.UUID | str,
-    switch_device_id: uuid.UUID | str,
-    port_a: str,
-    port_b: str,
-    holds: ParkHolds,
-) -> bool:
-    """Take a pair's FAILED row for the wiring_changed reconcile's own connect; True when
-    the reconcile may drive it (issue #2283).
-
-    The reconcile builds every intended pair that is not ACTIVE, so it meets rows a retry
-    channel may be driving at that moment. The row is read under its lock:
-
-      - no FAILED row: nothing a retry could hold, so True with nothing written;
-      - a FAILED row nobody holds: `claimed_until` is set to now plus one row's
-        `claim_budget()` and recorded in `holds`, so neither the retry tick's due select
-        nor a claim takes it while the reconcile connects it. Its direction, attempts, and
-        reason stay as they are: the connect's record writes them, and clears the stamp;
-      - a FAILED row under a live claim: False, nothing written. The holder drives it. When
-        it drives the pair's disconnect, the pair's key joins `holds.opposed`: the holder
-        undoes what the pass wants, so the pass may not count as done.
-    """
-    row = (
-        (
-            await db.execute(
-                _key_row_for_write(
-                    _as_uuid(reservation_id),
-                    _as_uuid(switch_device_id),
-                    *canonical_port_pair(port_a, port_b),
-                )
-            )
-        )
-        .scalars()
-        .first()
-    )
-    if row is None or row.status != "FAILED":
-        await db.commit()
-        return True
-    key = (str(row.switch_device_id), row.port_a, row.port_b)
-    stamp = park_hold_stamp(row.claimed_until, claim_budget())
-    if stamp is None:
-        if row.intended != "ACTIVE":
-            holds.opposed.add(key)
-        await db.commit()
-        return False
-    row.claimed_until = stamp
-    await db.commit()
-    holds.record(L1ConnectionAssignment, row.id, stamp, key)
-    return True
 
 
 async def _record_l1_failed_for_row(
@@ -1096,6 +1029,36 @@ async def _record_l1_failed_for_row(
     ).scalar_one_or_none()
 
 
+def _is_left_by_a_key_failure(
+    row: L1ConnectionAssignment, intended: str, holds: ParkHolds | None
+) -> bool:
+    """Whether a failure written by key leaves the key's row as it stands.
+
+    A row another pass holds is that pass's (WIRE-STEP-2), and a save is told of a drive the
+    other way. A build failure leaves an ACTIVE row, the issue #412 guard: a racing writer (a
+    manual retry, or a concurrent apply) proved this pair connects after our failed attempt
+    began, so the failure is stale and never downgrades the winner (the #276/#318 CAS
+    discipline), nor adds to its attempts, which would push a healthy pair toward the retry cap.
+    That does not extend to a release failure: an ACTIVE row there is the normal starting state
+    of a disconnect that failed, and recording it is the point of issue #369."""
+    key = (str(row.switch_device_id), row.port_a, row.port_b)
+    if row.status == "FAILED" and held_by_another_pass(row, key, holds):
+        if holds is not None and row.intended != intended:
+            holds.opposed.add(key)
+        return True
+    if row.status != "ACTIVE" or intended != "ACTIVE":
+        return False
+    logger.warning(
+        "Ignoring stale L1 build failure for switch %s pair (%s, %s), "
+        "reservation %s: row is ACTIVE (a concurrent writer won)",
+        row.switch_device_id,
+        row.port_a,
+        row.port_b,
+        row.reservation_id,
+    )
+    return True
+
+
 async def record_l1_failed(
     db: AsyncSession,
     reservation_id: uuid.UUID | str,
@@ -1110,6 +1073,7 @@ async def record_l1_failed(
     row_id: uuid.UUID | None = None,
     expected_status: str = "FAILED",
     claims: WiringRowClaims | None = None,
+    holds: ParkHolds | None = None,
 ) -> L1ConnectionAssignment | None:
     """Write (or update) a FAILED row for a cross-connect that could not be applied.
 
@@ -1153,6 +1117,11 @@ async def record_l1_failed(
     was taken over can rewrite the row under the current holder's drive. A refused
     write changes nothing on the row, returns None, and adds the row to `claims.lost`.
     The key-based upsert ignores `claims`.
+
+    The key-based path never writes on a row another pass holds (WIRE-STEP-2): that pass is
+    driving the pair, and records what became of it. `holds` is the ledger of the save or the
+    teardown that writes by key: a row under its own park's hold is its own, and a save is told
+    of a drive the other way, so that it is applied again (`ParkHolds.opposed`).
 
     Issue #1501, the key-based path: a BUILD failure (`intended` ACTIVE) with a
     hardware-retryable reason that lands on a reservation whose wiring is frozen is
@@ -1230,30 +1199,7 @@ async def record_l1_failed(
         result = await db.execute(_key_row_for_write(res_uuid, switch_uuid, ca, cb))
         row = result.scalars().first()
         if row is not None:
-            if row.status == "ACTIVE" and intended == "ACTIVE":
-                # The issue #412 guard, scoped to the direction it actually protects:
-                # a racing writer (manual retry, phase-4 reattempt, or a concurrent
-                # apply) proved this pair connects AFTER our failed BUILD attempt
-                # began, so this failure is stale information: never downgrade the
-                # winner (the #276/#318 CAS discipline). attempts and intended stay
-                # untouched by the refused write: an ACTIVE row is immutable to a
-                # stale connect-direction failure writer, and inflating attempts
-                # would push a healthy pair toward the retry cap for no reason.
-                #
-                # This does NOT extend to a RELEASE-direction failure (intended
-                # RELEASED): an ACTIVE row there is not a race, it is the normal,
-                # expected starting state of a disconnect that failed (the pair is
-                # still genuinely connected), and recording that as a retryable
-                # FAILED row is the entire point of issue #369. See
-                # pair_needs_release for the matching release-side idempotency gate.
-                logger.warning(
-                    "Ignoring stale L1 build failure for switch %s pair (%s, %s), "
-                    "reservation %s: row is ACTIVE (a concurrent writer won)",
-                    switch_uuid,
-                    ca,
-                    cb,
-                    res_uuid,
-                )
+            if _is_left_by_a_key_failure(row, intended, holds):
                 # Nothing is written: end the transaction so the row lock is not held.
                 await db.commit()
                 return row

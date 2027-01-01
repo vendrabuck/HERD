@@ -310,13 +310,6 @@ def unclaimed(model, now: datetime):
     return or_(model.claimed_until.is_(None), model.claimed_until <= now)
 
 
-def join_claim_until() -> datetime:
-    """When the claim of an L2 join started now ends (`l2_join_start`, WIRE-L2-9): the budget
-    of one more driver action than a row's own, for the undo a lost join may drive (issue
-    #1413). 7 minutes at the defaults. A call's wait for a free worker thread is not in it."""
-    return datetime.now(timezone.utc) + claim_budget(ROW_DRIVER_ACTIONS + 1)
-
-
 def switch_preparation_ms() -> int:
     """The worst case, in whole milliseconds, of what a wiring apply does for one switch
     before that switch's login (issue #1823): the switch read and the template read,
@@ -374,6 +367,13 @@ def switch_walk_budget(driver_actions: int) -> timedelta:
     return max(_next_whole_minute_after(total_ms), claim_budget())
 
 
+def claim_until(budget: timedelta, own: datetime | None = None) -> datetime:
+    """When a claim of `budget` taken now ends, or `own`, the one the asking pass has on the row
+    already, when that is later."""
+    until = datetime.now(timezone.utc) + budget
+    return in_utc(own) if claim_is_live(own, until) else until
+
+
 def park_hold_stamp(
     current: datetime | None, budget: timedelta, now: datetime | None = None
 ) -> datetime | None:
@@ -411,13 +411,14 @@ def park_hold_stamp(
 def claim_is_live(current: datetime | None, now: datetime | None = None) -> bool:
     """True when `current`, a row's `claimed_until`, is after `now`: another pass holds a
     live claim on the row. False for a row never claimed (null) and for one whose claim
-    has expired, the rows the `unclaimed` predicate admits. SQLite drops the time zone a
-    Postgres `timestamptz` keeps; both are UTC here."""
-    if current is None:
-        return False
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=timezone.utc)
-    return current > (now or datetime.now(timezone.utc))
+    has expired, the rows the `unclaimed` predicate admits."""
+    return current is not None and in_utc(current) > (now or datetime.now(timezone.utc))
+
+
+def in_utc(stored: datetime) -> datetime:
+    """A time read back from the database, with its zone: SQLite drops the one a Postgres
+    `timestamptz` keeps, and both are UTC here."""
+    return stored if stored.tzinfo is not None else stored.replace(tzinfo=timezone.utc)
 
 
 class ParkHolds:
@@ -447,11 +448,16 @@ class ParkHolds:
     dropped from `held`, and its key joins `lost`, which the apply reads at the row's
     own step (`is_lost`) to drive and write nothing for it.
 
-    On L1 the wiring_changed reconcile holds the FAILED rows it connects the same way
-    (`l1_assignment_service.hold_l1_build`, issue #2283). `opposed` is the L1 pairs and the L2
-    ports (WIRE-L2-9) it left to another pass that was driving them the other way: building
-    one the fork no longer asks for, or removing one it asks for. The reconcile stamps no
-    version while there is one (`nats_consumer.WiringPairHeld`).
+    `opposed` is the rows a save left to another pass that was driving them to something else
+    than the fork asks for (WIRE-STEP-2): building a line it no longer asks for, removing one it
+    asks for, or connecting another pair on a port of one. The reconcile stamps no version while
+    there is one (`nats_consumer.WiringPairHeld`).
+
+    The claim of a step the pass has started (`wiring_step.commit_start`) is recorded here too
+    (`driven`). It ends with the step's record, so a pass that returned has none left. One that
+    raised has: its call is over and its outcome is not recorded, so `clear` ends the claim and
+    another pass may act on the row at once. One that was cancelled keeps it, since the call may
+    still be running on its worker thread.
     """
 
     def __init__(self) -> None:
@@ -459,6 +465,7 @@ class ParkHolds:
         self.keys: dict[tuple[type, uuid.UUID], tuple] = {}
         self.lost: set[tuple[type, tuple]] = set()
         self.opposed: set[tuple] = set()
+        self.driven: set[tuple[type, uuid.UUID]] = set()
 
     def record(self, model, row_id: uuid.UUID, stamp: datetime, key: tuple | None = None) -> None:
         """Remember a hold a park of this pass committed on `row_id`, with the row's
@@ -543,21 +550,27 @@ class ParkHolds:
                 extra={"action": "park_hold_renewal_lost"},
             )
 
-    async def clear(self, get_db_session) -> int:
+    async def clear(self, get_db_session, *, raised: bool = False) -> int:
         """Set each recorded row's `claimed_until` back to null where it is still this
-        pass's stamp; answer how many rows were cleared.
+        pass's stamp; answer how many rows were cleared. The claims of started steps are left
+        alone unless the pass `raised` (see the class docstring).
 
         Never raises an Exception: the pass is ending, often with an exception of its
         own that must not be replaced, and a hold this cannot clear still expires by
         time. A failure is logged once, with the action `park_hold_clear_failed` and
         the class name only. A cancellation of the clear itself propagates.
         """
-        if not self.held:
+        left = [
+            (model, row_id, stamp)
+            for model, row_id, stamp in self.held
+            if raised or (model, row_id) not in self.driven
+        ]
+        if not left:
             return 0
         cleared = 0
         try:
             async with get_db_session() as db:
-                for model, row_id, stamp in self.held:
+                for model, row_id, stamp in left:
                     result = await db.execute(
                         update(model)
                         .where(model.id == row_id, model.claimed_until == stamp)
@@ -570,7 +583,7 @@ class ParkHolds:
             logger.error(
                 "wiring pass: could not clear the holds its parks wrote on %d wiring "
                 "rows (%s); each expires by time (issues #1814, #1823)",
-                len(self.held),
+                len(left),
                 type(exc).__name__,
                 extra={
                     "action": "park_hold_clear_failed",
@@ -579,6 +592,13 @@ class ParkHolds:
             )
             return 0
         return cleared
+
+
+def held_by_another_pass(row, key: tuple, holds: ParkHolds | None) -> bool:
+    """Whether another pass holds `row`: its claim is live and is not the hold the asking pass
+    wrote, which `holds` has under `key`."""
+    own = holds.stamp_of(type(row), key) if holds is not None else None
+    return claim_is_live(row.claimed_until) and not same_instant(row.claimed_until, own)
 
 
 @asynccontextmanager
@@ -596,8 +616,8 @@ async def park_holds_cleared_at_end(get_db_session) -> AsyncIterator[ParkHolds]:
     holds = ParkHolds()
     try:
         yield holds
-    except (Exception, asyncio.CancelledError):
-        await holds.clear(get_db_session)
+    except (Exception, asyncio.CancelledError) as exc:
+        await holds.clear(get_db_session, raised=isinstance(exc, Exception))
         raise
     await holds.clear(get_db_session)
 
@@ -748,12 +768,8 @@ def direction_guarded_values(model, values: dict, intended: str) -> dict:
 
 def same_instant(stored: datetime | None, stamp: datetime | None) -> bool:
     """True when a `claimed_until` read back from the database is `stamp`; False when either
-    is None. SQLite drops the time zone a Postgres `timestamptz` keeps; both are UTC here."""
-    if stored is None or stamp is None:
-        return False
-    if stored.tzinfo is None:
-        return stored == stamp.astimezone(timezone.utc).replace(tzinfo=None)
-    return stored == stamp
+    is None."""
+    return stored is not None and stamp is not None and in_utc(stored) == in_utc(stamp)
 
 
 async def claimable_row_ids(
@@ -811,21 +827,17 @@ class WiringRowClaims:
     retry drives (as on main).
 
     `superseded` holds the release rows the pass settled with no driver call once it had
-    claimed them (`nats_consumer._claimed_release_is_due`, WIRE-LEDGER-16); the read-back
+    claimed them (`wiring_step._is_settled_under_the_claim`, WIRE-LEDGER-16); the read-back
     reports them `superseded`.
 
     `left_by_error` (issue #2232) holds the rows still as loaded after their reservation's
     L2 apply raised anything but a TransientUpstreamError; the tick reports their number.
 
-    The ordinary consumer path claims only the L2 joins it starts (`l2_join_start`), so on L3
-    a reconcile can still write a row a retry pass holds (its key-based failure write clears
-    `claimed_until`, and so does its stale park of a row still intended ACTIVE under a retry
-    pass's build claim; a stale park of a row another pass holds in the release direction
-    writes nothing, issue #1823). On L1 it drives and records no pair a retry pass holds
-    (issue #2283: `hold_l1_build`, `park_stale_l1_build`), but for a refused protected port,
-    whose failure write drives nothing. On L2 no pass but the holder writes, parks, or
-    releases a started join (WIRE-L2-9). See `claim_write_clauses` for exactly what is and is
-    not covered.
+    Every pass claims the row of each change it makes, the ordinary consumer path in the write
+    that starts it (`wiring_step`, WIRE-STEP-1), and no pass but the holder writes, parks, or
+    releases that row while the claim is live (WIRE-STEP-2): the key-based writers of the three
+    layers and the stale parks leave it, and the terminal teardown changes its direction alone.
+    See `claim_write_clauses` for the writes by row id.
     """
 
     def __init__(self, budget: timedelta | None = None) -> None:

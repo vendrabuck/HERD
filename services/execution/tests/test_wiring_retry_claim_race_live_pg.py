@@ -107,6 +107,7 @@ from app.models.vlan_assignment import VlanAssignment
 from app.services.l1_assignment_service import due_failed_rows as _real_due_failed_rows
 from app.services.l2_membership_service import due_failed_l2_rows as _real_due_failed_l2_rows
 from app.services.route_service import due_failed_route_rows as _real_due_failed_route_rows
+from app.services.wiring_due import CONNECT_STARTED
 from app.services.wiring_retry_service import reattempt_reservation, run_wiring_retry_tick
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target
 from sqlalchemy import delete, select
@@ -1209,7 +1210,7 @@ async def test_a_stale_tick_cannot_park_a_row_the_manual_channel_is_driving(sess
         "FAILED",
         "ACTIVE",
         HIDDEN_ATTEMPTS,
-        "driver timeout",
+        CONNECT_STARTED,
     ), "the stale tick's park must change nothing on a row M is driving"
     assert claimed_until is not None, "M's claim must survive the stale tick"
     assert [r["outcome"] for r in manual_result["results"]] == ["reconnected"]
@@ -1437,16 +1438,11 @@ async def test_a_refused_failure_write_is_rolled_back_on_postgres(session_factor
 async def test_teardown_during_a_held_l3_provision_leaves_its_routes_recorded_for_removal(
     session_factory,
 ):
-    """Main's behaviour, pinned, staged with events.
-
-    A retry pass holds L3 pin X and is inside its configure of route R when the
-    reservation ends: the real teardown freezes the wiring, parks X
-    (TEARDOWN_PENDING_REMOVAL, which clears the claim), deprovisions it, and leaves it
-    RELEASED. The holder's configure then succeeds on the switch. Its success flip is
-    unconditional, so `record_route_active` runs and its own record-time freeze branch
-    (issue #461, WIRE-LEDGER-4) records R FAILED intended RELEASED for the release
-    channel. An earlier form of #1479 refused this flip for the cleared claim and left R
-    on the switch with no ledger row.
+    """Staged with events. A retry pass holds L3 pin X and is inside its configure of route R
+    when the reservation ends: the real teardown freezes the wiring and drives nothing for X,
+    which owes its removal from then on under the holder's claim (WIRE-TEARDOWN-6). The
+    holder's configure then succeeds, and its record leaves X FAILED intended RELEASED with R
+    (issue #461, WIRE-LEDGER-4), for the release channel.
     """
     from app.services.l1_assignment_service import freeze_reservation_wiring
     from app.services.nats_consumer import (
@@ -1520,32 +1516,27 @@ async def test_teardown_during_a_held_l3_provision_leaves_its_routes_recorded_fo
             p.stop()
         await _cleanup(session_factory, reservation_id)
 
-    assert _row_calls(calls) == ["configure_route", "remove_route"]
-    by_id = {r.id: r for r in rows}
-    assert by_id[row_id].status == "RELEASED", "teardown released the pin it parked"
-    parked = [r for r in rows if r.id != row_id]
-    assert len(parked) == 1, "the holder's configure must be recorded"
-    assert (parked[0].status, parked[0].intended, parked[0].last_error) == (
+    assert _row_calls(calls) == ["configure_route"]
+    (pin,) = rows
+    assert (pin.id, pin.claimed_until) == (row_id, None)
+    assert (pin.status, pin.intended, pin.last_error) == (
         "FAILED",
         "RELEASED",
         FROZEN_PROVISION_PENDING_REMOVAL,
     )
-    assert [r["destination"] for r in parked[0].routes] == ["203.0.113.0/24"]
+    assert [r["destination"] for r in pin.routes] == ["203.0.113.0/24"]
     foreign_after = await _foreign_ledger_snapshot(session_factory, reservation_id)
     assert foreign_after == foreign_before
 
 
 @pytest.mark.asyncio
-async def test_a_reconcile_failure_write_during_a_held_l1_connect_still_records_it(
+async def test_a_reconcile_failure_write_during_a_held_l1_connect_leaves_the_row_to_it(
     session_factory,
 ):
-    """Main's behaviour, pinned, staged with events.
-
-    The manual channel holds build row X and is inside its connect. The reconcile drives
-    the same pair, fails, and records its failure by key, which clears X's claim. The
-    holder's connect then succeeds on the switch; its success flip is unconditional, so
-    X reads ACTIVE and the manual call `reconnected` (an earlier form of #1479 refused
-    the flip and left X FAILED with the reconcile's reason, reading `in_progress`).
+    """Staged with events. The manual channel holds build row X and is inside its connect. The
+    reconcile fails on the same pair before it asks the switch, and records its failure by key:
+    the row stays the holder's (WIRE-STEP-2). The holder's connect then succeeds, so X reads
+    ACTIVE and the manual call `reconnected`.
     """
     from app.services.l1_assignment_service import record_l1_failed
 
@@ -1604,7 +1595,7 @@ async def test_a_reconcile_failure_write_during_a_held_l1_connect_still_records_
             p.stop()
         await _cleanup(session_factory, reservation_id)
 
-    assert cleared is None, "the reconcile's key-based failure write cleared the claim"
+    assert cleared is not None, "the reconcile's key-based failure write cleared the claim"
     assert final_state == ("ACTIVE", "ACTIVE", None)
     assert [r["outcome"] for r in manual_result["results"]] == ["reconnected"]
     assert _row_calls(calls) == ["connect_ports"]
@@ -1829,9 +1820,9 @@ async def test_a_build_failure_landing_after_the_freeze_and_teardown_is_released
             await _wait_entered(entered, builder)
             await _reservation_ends()
             seen = await _reservation_rows(session_factory, model, reservation_id)
-            assert [r[1:] for r in seen] == (
-                [("FAILED", "RELEASED", 0)] if layer == "l2" else []
-            ), "the teardown must run before the build's failure is recorded"
+            assert [r[1:] for r in seen] == ([("FAILED", "RELEASED", 0)]), (
+                "the teardown must run before the build's failure is recorded"
+            )
         finally:
             release.set()
             await asyncio.wait_for(builder, COORDINATION_TIMEOUT)

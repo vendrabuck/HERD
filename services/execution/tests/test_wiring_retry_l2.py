@@ -2300,8 +2300,8 @@ async def test_a_removal_planned_on_one_number_never_settles_a_row_that_owes_ano
     loaded; or the reconcile, from its delta). Before it drives, another writer records
     a lost join's owed removal from N2. Inside #1413's own flow (the other channel
     settled the owed row on N1 into a pending join, whose re-allocated join then lost
-    on N2) that write moves the pending join onto N2: the removal of N1 succeeds, the
-    row is neither settled into a pending join nor released, and still owes N2. Over a
+    on N2) that write moves the pending join onto N2: nothing is driven for N1, whose
+    removal the other channel made, and the row still owes N2. Over a
     plain failed leave, since #2132 the owed write records a row of its own on N2 and
     the leave keeps N1: the removal of N1 releases the leave, and the row on N2 is left
     owing. Either way the next pass removes the port from N2 and settles the row that
@@ -2353,7 +2353,9 @@ async def test_a_removal_planned_on_one_number_never_settles_a_row_that_owes_ano
             await _reattempt_l2_rows(
                 [loaded], _db_session_factory(), claims=WiringRowClaims(), ctx=up.reader.fresh()
             )
-    assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", 1402)]
+    # A row that names N2 now says nothing of N1, so nothing is removed from N1 for it.
+    drives = [("remove_from_vlan", "0/0/1", 1402)] if planned_from != "owed_undo" else []
+    assert _membership_ops(calls) == drives
     owing = rid
     if planned_from != "owed_undo":
         leave = await _l2_row(rid)
@@ -3016,12 +3018,10 @@ async def test_a_supersession_never_releases_a_row_moved_onto_another_allocation
 
 @pytest.mark.parametrize("on", ["another", "same"])
 async def test_a_removal_planned_on_one_number_leaves_a_row_recorded_active_on_another(on):
-    """Through the apply (the reconcile's shape): a removal planned from N1 succeeds.
-    The row is ACTIVE: on N1 it is the ordinary leave and is released; on N2 (another
-    pass's join recorded it there after the removal was planned) it is left ACTIVE on
-    N2, since on a device that keeps one membership per number (the SR Linux driver)
-    the port is still in N2, and releasing the row would leave N2 with no row naming
-    it (WIRE-LEDGER-9)."""
+    """Through the apply (the reconcile's shape): a removal planned from N1. The row is ACTIVE:
+    on N1 it is the ordinary leave and is released; on N2 (another pass's join recorded it there
+    after the removal was planned) it is left ACTIVE on N2, and nothing is removed from N1,
+    which no row of the port names (WIRE-STEP-1, WIRE-LEDGER-9)."""
     from app.services.nats_consumer import _apply_one_vlan_action
 
     n1 = await _seed_alloc(vlan_id=1402)
@@ -3045,7 +3045,8 @@ async def test_a_removal_planned_on_one_number_leaves_a_row_recorded_active_on_a
                 n1,
                 clearance=cleared("remove_from_vlan", uuid.UUID(SW_L2), "0/0/1"),
             )
-    assert _membership_ops(calls) == [("remove_from_vlan", "0/0/1", 1402)]
+    drives = [("remove_from_vlan", "0/0/1", 1402)] if on == "same" else []
+    assert _membership_ops(calls) == drives
     row = await _l2_row(rid)
     if on == "same":
         assert (row.status, row.vlan_assignment_id) == ("RELEASED", n1)

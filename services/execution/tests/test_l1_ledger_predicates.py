@@ -22,7 +22,6 @@ from app.services.l1_assignment_service import (
     failed_assignments_for_reservation,
     freeze_reservation_wiring,
     get_wiring_state,
-    is_pair_active,
     pair_needs_release,
     record_l1_connect,
     record_l1_failed,
@@ -130,18 +129,6 @@ KEY = (RES, SW, CA, CB)
 
 
 # --- the readers ----------------------------------------------------------------
-
-
-@pytest.mark.parametrize("order", ["as-given", "reversed"])
-async def test_is_pair_active_answers_only_for_its_own_active_row(order):
-    neighbors = await _seed_neighbors("ACTIVE")
-    a, b = (CA, CB) if order == "as-given" else (CB, CA)
-    async with TestSessionLocal() as s:
-        assert await is_pair_active(s, RES, SW, a, b) is False
-    await _drop(neighbors["other-reservation"])
-    await _seed(KEY, "ACTIVE")
-    async with TestSessionLocal() as s:
-        assert await is_pair_active(s, RES, SW, a, b) is True
 
 
 async def test_pair_needs_release_answers_only_for_its_own_live_row():

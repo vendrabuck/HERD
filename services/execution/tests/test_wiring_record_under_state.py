@@ -206,7 +206,9 @@ async def _freeze(reservation_id) -> None:
         await freeze_reservation_wiring(db, reservation_id)
 
 
-@pytest.mark.parametrize("writer", ["l3 provision, failed pin", "l3 delta", "l3 delta failure"])
+@pytest.mark.parametrize(
+    "writer", ["l3 provision, failed pin", "l3 provision, held pin", "l3 failure, held pin"]
+)
 async def test_a_pin_parked_on_a_frozen_reservation_keeps_its_routes_and_gains_the_new(writer):
     layer, before = WRITERS[writer]
     reservation_id = uuid.uuid4()
@@ -218,28 +220,34 @@ async def test_a_pin_parked_on_a_frozen_reservation_keeps_its_routes_and_gains_t
 
 
 @pytest.mark.parametrize("pin", ["released", "pending release"])
-@pytest.mark.parametrize("writer", ["l3 delta", "l3 delta failure"])
-async def test_a_delta_recorded_after_its_pin_left_active_is_a_pending_release(writer, pin):
-    """The end of the reservation removed the pin, or its removal failed, while a delta was at
-    the switch. The routes the delta added are recorded as a pending release, beside the
-    released pin or on the pending one, and the next tick removes what is recorded."""
+@pytest.mark.parametrize("writer", ["l3 provision, held pin", "l3 failure, held pin"])
+async def test_route_calls_recorded_after_their_pin_was_removed_are_a_pending_release(writer, pin):
+    """The end of the reservation removed the pin, or its removal failed, while route calls were
+    at the switch for longer than their claim. What they may have left is recorded as a pending
+    release, beside the released pin or on the pending one, and the next tick removes it."""
     async with Stage(Session) as stage:
-        await seed(Session, stage.res, "l3", "ACTIVE", True)
+        await seed(Session, stage.res, "l3", HELD, True)
         await stage.freeze()
         async with Session() as db:
             row = await db.scalar(
                 select(RouteAssignment).where(RouteAssignment.reservation_id == stage.res)
             )
-            row.status, row.intended = ("RELEASED",) * 2
+            row.status, row.intended, row.claimed_until = "RELEASED", "RELEASED", None
             if pin == "pending release":
                 row.status = "FAILED"
             await db.commit()
-            written = await write(db, writer, stage.res, None)
-        left = NEW[len(OLD) :] if pin == "released" else NEW
-        assert (written.status, written.intended) == ("FAILED", "RELEASED")
-        assert written.routes == left
+            await write(db, writer, stage.res, None)
+            left = await db.scalar(
+                select(RouteAssignment)
+                .where(
+                    RouteAssignment.reservation_id == stage.res,
+                    RouteAssignment.status != "RELEASED",
+                )
+                .execution_options(populate_existing=True)
+            )
+        assert (left.status, left.intended, left.routes) == ("FAILED", "RELEASED", NEW)
         assert (await stage.tick())["released"] == 1
-        assert stage.calls == [("remove_route", route["destination"]) for route in left]
+        assert stage.calls == [("remove_route", route["destination"]) for route in NEW]
 
 
 @pytest.mark.parametrize("frozen", [True, False], ids=["frozen", "not frozen"])
@@ -270,24 +278,17 @@ async def test_a_held_provision_failure_whose_pin_was_released_is_a_pending_rele
         assert stage.calls == ([("remove_route", r["destination"]) for r in NEW] if frozen else [])
 
 
-@pytest.mark.parametrize("frozen", [True, False], ids=["nothing added", "not frozen"])
-async def test_a_delta_with_no_active_pin_records_nothing_else(frozen):
+@pytest.mark.parametrize("frozen", [True, False])
+async def test_a_delta_that_was_not_started_records_nothing_without_an_active_pin(frozen):
     reservation_id = uuid.uuid4()
     await seed(Session, reservation_id, "l3", None, True)
     if frozen:
         await _freeze(reservation_id)
-    routes = OLD if frozen else NEW
     async with Session() as db:
-        assert (
-            await route_service.record_route_reconciled(db, reservation_id, SWITCH_ID, routes, OLD)
-            is None
+        answer = await route_service.record_route_reconcile_failed(
+            db, reservation_id, SWITCH_ID, 1, "timeout", OLD
         )
-        assert (
-            await route_service.record_route_reconcile_failed(
-                db, reservation_id, SWITCH_ID, 1, "timeout", OLD, possibly_installed=routes
-            )
-            is None
-        )
+        assert answer is None and not db.in_transaction()
         assert (await db.scalars(select(RouteAssignment))).all() == []
 
 
@@ -440,7 +441,7 @@ async def test_a_retried_release_is_checked_after_the_switch_login(rows, recorde
     await a_build_is_recorded_during_the_login(Session, layer, recorded, channel, number=number)
 
 
-async def test_a_release_whose_row_moved_to_another_allocation_goes_on_as_planned():
+async def test_a_release_whose_row_moved_to_another_allocation_is_left_to_a_later_pass():
     await a_build_is_recorded_during_the_login(Session, "l2", True, "manual", moved=True)
 
 

@@ -16,7 +16,6 @@ gate, the X-B trunk-override (explicit intent beats the inter-switch "assumed
 provisioned" skip), and the X-F VRF-route refusal.
 """
 
-import asyncio
 import logging
 import uuid
 from contextlib import ExitStack
@@ -1040,7 +1039,8 @@ async def test_intent_removed_keeps_the_applied_set():
 # mirroring the "switch cannot be driven" direct-call tests below.)
 
 
-async def test_apply_l3_adjacency_frozen_reconcile_runs_removes_skips_adds():
+async def test_apply_l3_adjacency_drives_no_delta_once_the_reservation_has_ended():
+    """The pin stays ACTIVE with its routes, for the teardown to remove (WIRE-STEP-2)."""
     async with TestSessionLocal() as s:
         s.add(
             RouteAssignment(
@@ -1087,12 +1087,10 @@ async def test_apply_l3_adjacency_frozen_reconcile_runs_removes_skips_adds():
             ],
         )
 
-    assert {d for a, d in calls if a == "remove_route"} == {"10.20.0.0/24"}
-    assert not any(a == "configure_route" for a, _d in calls), "adds must not drive while frozen"
+    assert calls == []
     row = (await _rows())[0]
-    assert row.status == "FAILED"
-    assert row.intended == "RELEASED"
-    assert {r["destination"] for r in row.routes} == {"10.20.0.0/24"}, "the PRIOR pin survives"
+    assert (row.status, row.intended, row.claimed_until) == ("ACTIVE", "ACTIVE", None)
+    assert {r["destination"] for r in row.routes} == {"10.20.0.0/24"}
 
 
 async def test_apply_l3_adjacency_frozen_reconcile_only_adds_is_noop():
@@ -1804,60 +1802,51 @@ async def test_a_release_retry_on_a_key_that_also_holds_an_active_pin_releases_t
     assert await _pin(ids["active"]) == before
 
 
-async def test_a_provision_racing_another_replicas_failed_build_leaves_one_pin_kept_by_teardown():
+async def test_a_provision_racing_another_replicas_failed_build_reads_its_pin_and_keeps_no_route():
     """Issue #2007, the issue's reproduction through the real consumer: two execution
     replicas handle one reservation's wiring at once; this one's reconcile provisions the
     switch while the other's build of the same switch fails, and the other's failure
-    write commits between this provision's reads and its insert. Before #2007 both
-    inserts landed (the index covered ACTIVE pins only): the key held an ACTIVE and a
-    FAILED pin, and a terminal teardown whose two removals both failed wrote the second
-    failure over the ACTIVE pin's routes. Now the provision's insert is refused, and in
-    its lost round it flips the other replica's FAILED pin ACTIVE with the routes that
-    pin recorded (what the failed pass may have installed) and the routes it configured,
-    since neither writer saw the other's routes; the teardown drives the removal of all
-    of them, and its failed removal leaves that one pin FAILED intended RELEASED with
-    every one, which the wiring-status route reports as the key's one live L3 row."""
+    write commits between this provision's reads and the insert of its start. The insert is
+    refused, and the lost round finds a pin with routes this pass did not read: nothing is
+    driven, and the event is applied again. Then the routes the failed pass may have installed
+    are configured again, as the pin of a switch without intent is. One pin is left, which a
+    teardown whose removal fails leaves FAILED intended RELEASED, the key's one live L3 row in
+    the wiring-status answer."""
     from app.database import get_db
     from app.main import app
-    from app.services import route_service
+    from app.services import wiring_step
+    from app.services.nats_consumer import WiringPairHeld
     from httpx import ASGITransport, AsyncClient
 
-    real_insert = route_service._insert_live_pin
+    real_insert = wiring_step.insert_live_row
     raced = []
 
-    async def insert_after_the_other_replica(db, row):
+    async def insert_after_the_other_replica(db, row, what):
         if not raced:
             raced.append(row.status)
             async with TestSessionLocal() as other:
                 await record_route_failed(
                     other, RES_ID, SW_L3, FAILED_ROUTES, 1, "boom", intended="ACTIVE"
                 )
-        return await real_insert(db, row)
+        return await real_insert(db, row, what)
 
-    with patch.object(route_service, "_insert_live_pin", new=insert_after_the_other_replica):
-        calls = await _reconcile(L3_WIRES)
-    assert raced == ["ACTIVE"], "the provision reached its insert"
-    configured = [d for a, d in calls if a == "configure_route"]
-    assert sorted(configured) == sorted(r["destination"] for r in ROUTES)
-    live = [r for r in await _rows() if r.status != "RELEASED"]
-    assert len(live) == 1, "one live pin for the key"
-    assert (live[0].status, live[0].routes) == ("ACTIVE", FAILED_ROUTES + ROUTES)
+    with patch.object(wiring_step, "insert_live_row", new=insert_after_the_other_replica):
+        with pytest.raises(WiringPairHeld):
+            await _reconcile(L3_WIRES)
+    assert raced == ["FAILED"], "the start of the provision reached its insert"
+    calls = await _reconcile(L3_WIRES)
+    configured = {d for a, d in calls if a == "configure_route"}
+    assert configured == {r["destination"] for r in FAILED_ROUTES}, "the pin's own routes"
+    (pin,) = await _rows()
+    assert (pin.status, pin.routes) == ("ACTIVE", FAILED_ROUTES)
 
     await _freeze()
     execute_fn, calls = _l3_recorder(fail={"remove_route"})
     await _teardown(execute_fn)
     # Each removal was attempted (the in-line retry drives each one more than once).
-    assert {d for a, d in calls if a == "remove_route"} == {
-        r["destination"] for r in FAILED_ROUTES + ROUTES
-    }
-    rows = await _rows()
-    live = [r for r in rows if r.status != "RELEASED"]
-    assert len(rows) == 1 and len(live) == 1
-    assert (live[0].status, live[0].intended, live[0].routes) == (
-        "FAILED",
-        "RELEASED",
-        FAILED_ROUTES + ROUTES,
-    )
+    assert {d for a, d in calls if a == "remove_route"} == {r["destination"] for r in FAILED_ROUTES}
+    (pin,) = await _rows()
+    assert (pin.status, pin.intended, pin.routes) == ("FAILED", "RELEASED", FAILED_ROUTES)
 
     async def _db():
         async with TestSessionLocal() as session:
@@ -1875,7 +1864,7 @@ async def test_a_provision_racing_another_replicas_failed_build_leaves_one_pin_k
     assert resp.status_code == 200
     l3 = [r for r in resp.json()["connections"] if r["layer"] == "l3"]
     assert [(r["id"], r["status"], r["intended"], r["route_count"]) for r in l3] == [
-        (str(live[0].id), "FAILED", "RELEASED", len(FAILED_ROUTES + ROUTES))
+        (str(pin.id), "FAILED", "RELEASED", len(FAILED_ROUTES))
     ]
 
 
@@ -3049,59 +3038,3 @@ async def test_drive_time_revalidation_judges_a_route_against_the_declared_vrfs(
             "ACTIVE",
             refusal,
         )
-
-
-# --- a key-based failure write racing the retry tick (issue #2008) ---
-
-
-async def test_a_failed_provision_whose_pin_the_tick_flips_active_after_its_read_stays_active():
-    """The consumer's provision of a FAILED build pin fails and records it by key; right
-    after that write reads the pin (under its row lock, FOR UPDATE), the retry tick drives
-    the same pin successfully and flips it ACTIVE. The failure then writes nothing: the
-    pin stays ACTIVE with no reason and the attempts the tick left, as the retry's routes
-    are on the switch. SQLite takes no row lock, so it is the write's compare on the
-    status it read that refuses here; on PostgreSQL the tick's flip waits for the lock
-    (test_wiring_ledger_key_writes_live_pg.py). Before #2008 the failure's reason and
-    attempts were written on the ACTIVE pin."""
-    from app.services import route_service
-
-    intent = {SW_L3: [_intent_route(ROUTE_A, "eth1")]}
-    fail_fn, _calls = _l3_recorder(fail={"configure_route"})
-    await _reconcile(L3_WIRES, fork_version=1, execute_fn=fail_fn, l3_routes=intent)
-    [pin] = await _rows()
-    assert (pin.status, pin.intended) == ("FAILED", "ACTIVE")
-    attempts_before = pin.attempts
-
-    real = route_service.record_route_failed
-    tick: dict = {}
-
-    async def _failure_write_with_the_tick_after_its_read(db, *args, **kwargs):
-        if kwargs.get("row_id") is None and not tick:
-            real_execute = db.execute
-
-            async def _execute(statement, *a, **k):
-                result = await real_execute(statement, *a, **k)
-                lock = getattr(statement, "_for_update_arg", None)
-                if lock is not None and not lock.read and not tick:
-                    ok_fn, ok_calls = _l3_recorder()
-                    # Another replica's, so a task of its own (tests/conftest.py).
-                    tick["stats"] = await asyncio.create_task(_retry_tick(ok_fn, l3_routes=intent))
-                    tick["calls"] = ok_calls
-                return result
-
-            db.execute = _execute
-        return await real(db, *args, **kwargs)
-
-    fail_fn, calls = _l3_recorder(fail={"configure_route"})
-    with patch.object(
-        route_service, "record_route_failed", new=_failure_write_with_the_tick_after_its_read
-    ):
-        await _reconcile(L3_WIRES, fork_version=2, execute_fn=fail_fn, l3_routes=intent)
-
-    assert ("configure_route", ROUTE_A) in calls, "the consumer's provision was driven"
-    assert tick, "the failure write never read its pin FOR UPDATE"
-    assert ("configure_route", ROUTE_A) in tick["calls"], "the tick drove the pin"
-    [pin] = await _rows()
-    assert (pin.status, pin.intended, pin.last_error) == ("ACTIVE", "ACTIVE", None)
-    assert [r["destination"] for r in pin.routes] == [ROUTE_A]
-    assert pin.attempts == attempts_before

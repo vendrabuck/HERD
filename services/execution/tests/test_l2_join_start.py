@@ -4,6 +4,7 @@ long its claim lasts, and what it costs. The histories around it are in
 test_a_join_is_recorded_before_it_is_driven.py."""
 
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -12,25 +13,26 @@ from app.config import settings
 from app.database import Base
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
-from app.services import l2_join_start, nats_consumer
-from app.services.l2_join_start import owe_a_started_join, start_l2_join
+from app.services import l2_join_start, nats_consumer, wiring_step
+from app.services.l2_join_start import start_l2_join
 from app.services.l2_membership_service import (
     JOIN_LOST_ALLOCATION_RELEASED,
     JOIN_MOVED_PENDING_REMOVAL,
-    JOIN_STARTED,
     park_stale_l2_build_unless_number_held,
     record_l2_failed,
     record_l2_membership_active,
 )
-from app.services.l2_port_drive import is_started_join
 from app.services.ledger_live_key import LiveRowWriteRefused
 from app.services.wiring_claim import ParkHolds, WiringRowClaims
+from app.services.wiring_due import JOIN_STARTED
+from app.services.wiring_step import is_being_driven, owe_a_started_step
 from sqlalchemy import event, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from tests._held_allocation_stage import P1, P2
+from tests._port_clearance import under_a_step
 from tests._started_join_stage import NIL, PINNED, JoinStage
 
 test_engine = create_async_engine(
@@ -71,9 +73,10 @@ async def _rows(stage) -> dict[uuid.UUID, L2PortAssignment]:
 async def _start(stage, *, row_id=None, claims=None, holds=None):
     claims = claims if claims is not None else WiringRowClaims()
     async with Sessions() as s:
-        return await start_l2_join(
+        step = await start_l2_join(
             s, stage.a, stage.n1, stage.s1, P1, claims=claims, row_id=row_id, holds=holds
         )
+    return step.row_id if step is not None else None
 
 
 async def _seed(stage, state, allocation, **values):
@@ -98,7 +101,7 @@ async def test_a_first_join_gets_a_row_of_its_own_under_the_pass_s_claim(stage):
     rows = await _rows(stage)
     assert list(rows) == [started]
     assert _facts(rows[started]) == (*PENDING, stage.n1, 0, JOIN_STARTED)
-    assert is_started_join(rows[started])
+    assert is_being_driven(rows[started])
     stamp = claims.held[started]
     assert rows[started].claimed_until == stamp.replace(tzinfo=None)
     assert claims.held_direction[started] == "ACTIVE"
@@ -115,7 +118,7 @@ async def test_a_pending_join_is_the_row_started(stage, allocation, reason, by):
     rows = await _rows(stage)
     assert list(rows) == [row]
     assert _facts(rows[row]) == (*PENDING, stage.n1, 3, JOIN_STARTED)
-    assert is_started_join(rows[row])
+    assert is_being_driven(rows[row])
 
 
 async def test_a_re_add_turns_the_owed_removal_on_this_allocation_into_the_join(stage):
@@ -302,7 +305,7 @@ async def test_the_teardown_s_word_changes_a_started_join_only(stage, state):
     row = await _seed(stage, state, "n1")
     before = _facts((await _rows(stage))[row])
     async with Sessions() as s:
-        await owe_a_started_join(s, row)
+        await owe_a_started_step(s, L2PortAssignment, row)
     assert _facts((await _rows(stage))[row]) == before
 
 
@@ -310,7 +313,7 @@ async def test_a_start_that_cannot_be_written_drives_nothing(stage):
     async def _refused(*_args, **_kwargs):
         raise OperationalError("INSERT", {}, Exception("connection lost"))
 
-    with patch.object(l2_join_start, "insert_live_row", new=_refused):
+    with patch.object(wiring_step, "insert_live_row", new=_refused):
         with pytest.raises(OperationalError):
             await stage.save(P1)
     assert stage._calls == []
@@ -335,7 +338,7 @@ async def test_a_write_by_key_leaves_a_join_started_on_another_allocation(stage,
     async with Sessions() as s:
         await write(stage, s)
     row = (await _rows(stage))[started]
-    assert _facts(row) == before and is_started_join(row)
+    assert _facts(row) == before and is_being_driven(row)
 
 
 async def test_a_save_that_drops_the_port_is_told_of_the_join_also_when_the_number_is_held(stage):
@@ -433,12 +436,11 @@ def test_the_claim_outlives_the_call_and_the_tries_for_its_result(timeout, monke
     add to its timeout with the backoff, and the result tried to the end of its window
     (CFG-EXEC-25); then the same for the undo of a lost join."""
     from app.services.execution_service import RESULT_WRITE_WINDOW_SECONDS
-    from app.services.wiring_claim import _worst_case_ms, join_claim_until
+    from app.services.wiring_claim import _worst_case_ms, claim_budget
 
     monkeypatch.setattr(settings, "execution_timeout_seconds", timeout)
-    before = datetime.now(timezone.utc)
     longest = 2 * (_worst_case_ms(1) / 1000 + RESULT_WRITE_WINDOW_SECONDS)
-    assert (join_claim_until() - before).total_seconds() > longest
+    assert claim_budget(l2_join_start.JOIN_DRIVER_ACTIONS).total_seconds() > longest
 
 
 @pytest.mark.parametrize("ports", [1, 5])
@@ -458,9 +460,11 @@ async def test_a_first_join_costs_one_commit_more_and_a_retry_none(stage, ports)
 
     async def _as_before(db, res, va, switch, port, *, claims, row_id=None, holds=None):
         if row_id is None:
-            return uuid.uuid4()  # a row that is not there: the record inserts its own
-        assert await claims.claim(db, L2PortAssignment, row_id, intended="ACTIVE")
-        return row_id
+            row_id = uuid.uuid4()  # a row that is not there: the record inserts its own
+        else:
+            assert await claims.claim(db, L2PortAssignment, row_id, intended="ACTIVE")
+        step = under_a_step("add_to_vlan", switch, port)
+        return replace(step, row_id=row_id)
 
     event.listen(test_engine.sync_engine, "commit", _count)
     try:

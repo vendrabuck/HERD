@@ -33,7 +33,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from app.database import Base
 from app.models.l2_port_assignment import L2PortAssignment
-from app.services import nats_consumer
 from app.services.l1_assignment_service import hold_wiring_state
 from app.services.l2_join_start import start_l2_join
 from app.services.l2_membership_service import (
@@ -42,6 +41,7 @@ from app.services.l2_membership_service import (
 )
 from app.services.l2_port_drive import live_rows_of_port
 from app.services.wiring_claim import ParkHolds, WiringRowClaims
+from app.services.wiring_step import start_l2_removal
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from sqlalchemy import delete, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -148,9 +148,10 @@ def _starting(stage, holds=None, row_id=None):
 
 def _removing(stage, owed, va, claims=None):
     async def _remove(db):
-        port_key = (uuid.UUID(stage.a), uuid.UUID(stage.s1), P1)
         taken = claims if claims is not None else WiringRowClaims()
-        return await nats_consumer._vlan_removal_is_due(db, port_key, owed, va, stage.vlan, taken)
+        number = (va, stage.vlan)
+        step = await start_l2_removal(db, stage.a, stage.s1, P1, number, claims=taken, row_id=owed)
+        return step is not None
 
     return _remove
 
@@ -192,7 +193,9 @@ async def test_a_join_and_a_removal_at_the_same_moment_never_both_go(makers, sta
             of_a = L2PortAssignment.reservation_id == uuid.UUID(stage.a)
             await s.execute(update(L2PortAssignment).where(of_a).values(claimed_until=None))
             if pending is None and started:
-                await s.execute(delete(L2PortAssignment).where(L2PortAssignment.id == started))
+                await s.execute(
+                    delete(L2PortAssignment).where(L2PortAssignment.id == started.row_id)
+                )
             await s.commit()
     assert sum(seen.values()) == ROUNDS
 
@@ -318,7 +321,7 @@ async def test_a_park_and_a_start_on_two_rows_of_one_number(makers, schema, stag
     one, two = await one_after_the_other(PG_DSN, makers[0], schema, *parties)
     started, parked = (one, two) if first == "the_start" else (two, one)
     if first == "the_start":
-        assert started == pending and parked is None
+        assert started.row_id == pending and parked is None
         assert holds.opposed == {(stage.s1, P1, str(stage.n1))}
         assert (await stage.facts(stale))[:2] == JOIN
     else:

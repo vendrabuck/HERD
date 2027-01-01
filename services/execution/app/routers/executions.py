@@ -60,7 +60,6 @@ from app.services.l1_assignment_service import (
     get_wiring_state,
 )
 from app.services.l2_membership_service import all_memberships_for_reservation
-from app.services.l2_port_drive import is_started_join
 from app.services.nats_consumer import WIRING_SYSTEM_USER
 from app.services.route_service import all_route_assignments_for_reservation
 from app.services.unreleased_ports import unreleased_port_holds
@@ -79,6 +78,7 @@ from app.services.wiring_settle import (
     settle_token,
     settle_wiring_row,
 )
+from app.services.wiring_step import is_being_driven
 
 logger = logging.getLogger(__name__)
 
@@ -789,9 +789,9 @@ class WiringConnectionStatus(BaseModel):
     to connect) from a FAILED teardown (still needs to disconnect) instead of the
     row's status alone, which is FAILED either way.
 
-    `in_progress` (additive field) is true while a pass is joining the row's port to its VLAN
-    (an L2 row FAILED intended ACTIVE under a live claim, WIRE-L2-9): the switch was asked, or
-    is about to be, and the result is not recorded yet, so the row has not failed.
+    `in_progress` (additive field) is true while a pass is driving the row's change, in the
+    direction of `intended` (a FAILED row under a live claim, WIRE-STATUS-4): the switch was
+    asked, or is about to be, and the result is not recorded yet, so the row has not failed.
 
     `switch_name` (issue #2139; additive field) is the name of the switch the row is
     on, read from inventory once per status read (`device_names.fetch_device_names`),
@@ -933,6 +933,7 @@ async def internal_wiring_status(
             port_a=row.port_a,
             port_b=row.port_b,
             physical_connection_id=row.physical_connection_id,
+            in_progress=is_being_driven(row),
             status=row.status,
             intended=row.intended,
             attempts=row.attempts,
@@ -962,7 +963,7 @@ async def internal_wiring_status(
             port=row.port,
             vlan_assignment_id=row.vlan_assignment_id,
             vlan=vlan_by_va.get(row.vlan_assignment_id),
-            in_progress=is_started_join(row),
+            in_progress=is_being_driven(row),
             status=row.status,
             intended=row.intended,
             attempts=row.attempts,
@@ -980,6 +981,7 @@ async def internal_wiring_status(
             switch_device_id=row.device_id,
             layer="l3",
             route_count=len(row.routes or []),
+            in_progress=is_being_driven(row),
             status=row.status,
             intended=row.intended,
             attempts=row.attempts,
