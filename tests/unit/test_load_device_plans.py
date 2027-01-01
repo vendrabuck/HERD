@@ -1,11 +1,12 @@
-"""The load test's device plan run judges itself (issues #2592 and #2608).
+"""The load test's device plan run judges itself (issues #2592, #2608, and #2622).
 
 `tests/load/locustfile.py`'s `DevicePlanner` is in no other run: it is abstract unless its
 selector is set, which `make test-load-device-plans` does. That run has no p95 budgets, so
 `device_plans_problem` judges the quota reads beside slow drafts, the confirm of 50 devices,
-the draft and the confirm of a table of 500, the device lists beside each, and the list of 100
-such plans. Importing locust patches the standard library with gevent,
-so the locustfile is loaded in a child interpreter, as `test_load_p95_budgets.py` does.
+the draft and the confirm of a table of 500, the device lists beside each, the list of 100
+such plans, and the plan and the confirm of a new template. Importing locust patches the
+standard library with gevent, so the locustfile is loaded in a child interpreter, as
+`test_load_p95_budgets.py` does.
 Limits: nothing is sent, and what a stack answers is not checked here.
 """
 
@@ -84,7 +85,7 @@ def test_the_run_is_judged_by_each_of_its_rows():
     assert answers["more_than_the_pool"] and answers["limit_under_a_draft"]
     assert answers["at_the_limits"] is None
     assert answers["too_few_drafts"].endswith("none judged")
-    assert len(answers["rows"]) == 7
+    assert len(answers["rows"]) == 9
     for row, slow, missing in zip(
         answers["rows"], answers["slow"], answers["missing"], strict=True
     ):
