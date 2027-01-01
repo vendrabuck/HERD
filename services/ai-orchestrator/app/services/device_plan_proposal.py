@@ -17,7 +17,6 @@ from dataclasses import dataclass
 from typing import Any, Literal, get_args
 
 from herd_common.field_masking import is_password_type
-from herd_common.read_transaction import end_read_transaction
 from herd_common.validation_errors import holds_lone_surrogate
 from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -231,9 +230,9 @@ class TemplateProposal:
 
 async def propose(db: AsyncSession, ai: AIClient, person: Person, text: str) -> TemplateProposal:
     """One structured call, and its answer if it is whole. Writes the tokens and nothing
-    else; `person` is whose tokens they are, and their bearer token is used for nothing."""
+    else; `person` is whose tokens they are, and their bearer token is used for nothing.
+    `answer_of_the_model` ends the transaction of the quota's read before it waits."""
     await usage_repo.enforce_quota(db, person.id)
-    await end_read_transaction(db)
     shown, cut = masked_text(text)
     message = proposal_message(shown)
     answer = await answer_of_the_model(

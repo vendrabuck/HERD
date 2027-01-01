@@ -62,6 +62,12 @@ def test_every_honest_structure_is_answered_as_it_was_given():
         assert without_additions(_proposal(answer)) == as_answered(answer)
 
 
+def test_an_explanation_is_cut_at_its_bound_and_nothing_else_is():
+    shown = _proposal(full() | {"explanation": " " + "e" * 9000, "description": "d" * 9000})
+    assert shown["explanation"].startswith("eee") and len(shown["explanation"]) == 4000
+    assert shown["description"] == "d" * 9000
+
+
 def test_a_text_no_answer_can_carry_refuses_the_proposal():
     for place in ("name", "explanation"):
         assert _code({**full(), place: "a\ud800"}) == "502 proposal_unreadable"

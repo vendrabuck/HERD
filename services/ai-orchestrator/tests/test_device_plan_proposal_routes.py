@@ -149,13 +149,18 @@ async def test_a_proposal_is_answered_with_its_help_and_nothing_is_kept(world):
                     field,
                     {**field, "key": "snmp_community", "label": "Read"},
                     {**field, "key": "x", "label": "Login", "type": "password"},
-                    {**field, "key": "uplink", "type": "dropdown", "options": ["SX3", "QSFP"]},
+                    {
+                        **field,
+                        "key": "uplink",
+                        "type": "dropdown",
+                        "options": ["SX3", "QSFP", "40G"],
+                    },
                 ],
             }
         ],
         "explanation": " The default port is 22. ",
     }
-    resp = await _propose(world, "Arista 7050SX3, uplink SX3\npassword hunter-77 x")
+    resp = await _propose(world, "Arista 7050SX3, uplink SX3\npassword hunter-77 40G")
     assert resp.status_code == 200, resp.text
     shown = resp.json()
     assert shown.pop("marks") == {
@@ -169,6 +174,8 @@ async def test_a_proposal_is_answered_with_its_help_and_nothing_is_kept(world):
     assert section["fields"][3]["options"] == [
         {"value": "SX3", "marks": []},
         {"value": "QSFP", "marks": ["not_in_text"]},
+        # On the line the mask cut: the person wrote it, whatever the model read.
+        {"value": "40G", "marks": []},
     ]
     assert shown == {
         "name": "Arista 7050SX3",
