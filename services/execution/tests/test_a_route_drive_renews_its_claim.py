@@ -466,6 +466,28 @@ async def test_a_renewal_writes_only_its_own_row(sessions, clock):
     assert await beside.held_for() == LEASE - timedelta(seconds=200)
 
 
+async def test_a_success_is_recorded_under_the_claim_of_its_own_row(sessions, clock):
+    """Another reservation's pin with the same stamp does not stand for the one that was lost."""
+    stage, beside = (RouteStage(sessions, clock, 1) for _ in range(2))
+    claims = WiringRowClaims()
+    step = await _started(stage, claims)
+    await _started(beside, WiringRowClaims())
+    taken = clock.now + timedelta(hours=1)
+    async with stage.sessions() as s:
+        await s.execute(
+            update(RouteAssignment)
+            .where(RouteAssignment.id == step.row_id)
+            .values(claimed_until=taken)
+        )
+        await s.commit()
+        held = (step.row_id, claims.held[step.row_id])
+        said = await route_service.record_route_active(s, stage.a, stage.switch, [], held=held)
+    assert said is route_service.CLAIM_LOST
+    pin = await stage.pin()
+    assert (pin.status, in_utc(pin.claimed_until)) == ("FAILED", taken)
+    assert await beside.held_for() == LEASE
+
+
 @pytest.mark.parametrize("live", ["FAILED", "ACTIVE", None])
 @pytest.mark.parametrize("routes", [0, 2])
 async def test_the_routes_of_a_lost_drive_are_owed_only_when_no_pin_names_them(
