@@ -40,6 +40,7 @@ from app.services.apply_outcome import (
     execute_timeout,
     judge_success_answer,
     move_current_config_pointer,
+    record_run_on_version,
     refusal_error,
     stored_config_too_deep,
     unreachable_error,
@@ -615,12 +616,12 @@ async def apply_config_version(
     outcome = judge_success_answer(resp)
 
     if outcome.succeeded or outcome.run_id is not None:
-        version.last_apply_run_id = outcome.run_id
         # Only a successful apply moves the device's current-config pointer; a
         # failed one leaves it on whatever was applied last (or NULL if none).
         # The scheduled path moves it by the same helper.
         if outcome.succeeded:
             await move_current_config_pointer(db, device.id, version.id, outcome.started_at)
+        await record_run_on_version(db, version.id, outcome.run_id)
         await db.commit()
 
     return DeviceConfigApplyResponse(

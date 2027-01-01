@@ -485,13 +485,11 @@ def _slow_tarball() -> bytes:
     return buf.getvalue()
 
 
-async def test_a_second_configure_of_a_busy_device_is_refused(admin_client):
-    """CFG-EXEC-22 (issue #2296) through the gateway, inventory, and execution: while one
-    configure of a device runs, an immediate apply of another version is answered that
-    nothing was sent, writes no run, and leaves the current version to the first."""
+@pytest.fixture
+async def slow_device(admin_client):
+    """The id of a device whose driver is `SLOW_DRIVER`, all of it gone afterwards."""
     suffix = uuid.uuid4().hex[:8]
     driver_id = template_id = device_id = None
-    first: asyncio.Task | None = None
     try:
         driver = await admin_client.post(
             "/inventory/drivers",
@@ -526,25 +524,56 @@ async def test_a_second_configure_of_a_busy_device_is_refused(admin_client):
         )
         assert created.status_code == 201, created.text
         device_id = created.json()["id"]
-        versions = f"/inventory/devices/{device_id}/config-versions"
-        runs_of_device = {"device_id": device_id}
-        ids = []
-        for name in ("a", "b"):
-            version = await admin_client.post(
-                versions, json={"config": {"hostname": f"int-{name}"}}
-            )
-            assert version.status_code == 201, version.text
-            ids.append(version.json()["id"])
-        first = asyncio.create_task(admin_client.post(f"{versions}/{ids[0]}/apply"))
+        yield device_id
+    finally:
+        if device_id is not None:
+            await delete_device_checked(admin_client, device_id)
+        if template_id is not None:
+            await admin_client.delete(f"/inventory/templates/{template_id}")
+        if driver_id is not None:
+            await admin_client.delete(f"/inventory/drivers/{driver_id}")
+
+
+async def _add_versions(admin_client, device_id: str, *names: str) -> list[str]:
+    ids = []
+    for name in names:
+        version = await admin_client.post(
+            f"/inventory/devices/{device_id}/config-versions",
+            json={"config": {"hostname": f"int-{name}"}},
+        )
+        assert version.status_code == 201, version.text
+        ids.append(version.json()["id"])
+    return ids
+
+
+@contextlib.asynccontextmanager
+async def _applying(admin_client, device_id: str, version_id: str):
+    """An immediate apply as a task, entered once execution says its run is RUNNING."""
+    apply = asyncio.create_task(
+        admin_client.post(f"/inventory/devices/{device_id}/config-versions/{version_id}/apply")
+    )
+    try:
         deadline = time.monotonic() + 9
         while True:
-            runs = await admin_client.get("/execution/runs", params=runs_of_device)
+            runs = await admin_client.get("/execution/runs", params={"device_id": device_id})
             assert runs.status_code == 200, runs.text
             if [run["status"] for run in runs.json()["items"]] == ["RUNNING"]:
                 break
-            assert time.monotonic() < deadline and not first.done(), runs.json()
+            assert time.monotonic() < deadline and not apply.done(), runs.json()
             await asyncio.sleep(0.2)
+        yield apply
+    finally:
+        if not apply.done():
+            await asyncio.wait([apply])
 
+
+async def test_a_second_configure_of_a_busy_device_is_refused(admin_client, slow_device):
+    """CFG-EXEC-22 (issue #2296) through the gateway, inventory, and execution: while one
+    configure of a device runs, an immediate apply of another version is answered that
+    nothing was sent, writes no run, and leaves the current version to the first."""
+    versions = f"/inventory/devices/{slow_device}/config-versions"
+    ids = await _add_versions(admin_client, slow_device, "a", "b")
+    async with _applying(admin_client, slow_device, ids[0]) as first:
         second = await admin_client.post(f"{versions}/{ids[1]}/apply")
         assert second.status_code == 200, second.text
         assert (second.json()["status"], second.json()["run_id"]) == ("failed", None)
@@ -552,16 +581,33 @@ async def test_a_second_configure_of_a_busy_device_is_refused(admin_client):
 
         answer = await first
         assert answer.json()["status"] == "success", answer.text
-        runs = await admin_client.get("/execution/runs", params=runs_of_device)
-        assert [run["status"] for run in runs.json()["items"]] == ["SUCCESS"]
-        listing = await admin_client.get(versions)
-        assert listing.json()["current_config_version_id"] == ids[0]
-    finally:
-        if first is not None and not first.done():
-            await asyncio.wait([first])
-        if device_id is not None:
-            await delete_device_checked(admin_client, device_id)
-        if template_id is not None:
-            await admin_client.delete(f"/inventory/templates/{template_id}")
-        if driver_id is not None:
-            await admin_client.delete(f"/inventory/drivers/{driver_id}")
+    runs = await admin_client.get("/execution/runs", params={"device_id": slow_device})
+    assert [run["status"] for run in runs.json()["items"]] == ["SUCCESS"]
+    listing = await admin_client.get(versions)
+    assert listing.json()["current_config_version_id"] == ids[0]
+
+
+async def test_an_apply_whose_device_is_deleted_while_it_runs_names_its_run(
+    admin_client, slow_device
+):
+    """CFG-APPLY-2 (issue #2629): the device and its versions are deleted while the driver
+    works. The apply still answers how the run ended, and names the run execution stores."""
+    (version_id,) = await _add_versions(admin_client, slow_device, "a")
+    device = f"/inventory/devices/{slow_device}"
+    async with _applying(admin_client, slow_device, version_id) as apply:
+        await delete_device_checked(admin_client, slow_device)
+        assert not apply.done()
+        answer = await apply
+    assert answer.status_code == 200, answer.text
+    runs = await admin_client.get("/execution/runs", params={"device_id": slow_device})
+    (run,) = runs.json()["items"]
+    assert run["status"] == "SUCCESS"
+    assert answer.json() == {
+        "version_id": version_id,
+        "run_id": run["id"],
+        "status": "success",
+        "error": None,
+    }
+    assert (await admin_client.get(device)).status_code == 404
+    again = await admin_client.post(f"{device}/config-versions/{version_id}/apply")
+    assert (again.status_code, again.json()) == (404, {"detail": "Device not found"})
