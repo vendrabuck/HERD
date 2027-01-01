@@ -77,6 +77,56 @@ def wide_plan(differing: int, rows: int) -> dict:
     }
 
 
+# What the page says of a row of a table, by what its `source` says.
+SOURCE_TEXTS = {
+    "short_line": "fewer cells than the rest: a value may be missing or in the wrong column",
+    "extra_cells": "more cells than the rest, the last ones empty: a value may be in the wrong "
+    "column",
+}
+CREDENTIAL_TEXT = (
+    "looks like a password or a key; it is stored as plain text, and every administrator can "
+    "read it"
+)
+
+
+def as_from_table(plan: dict) -> dict:
+    """`plan` as one made from a table, with something to say of each row's line, and the first
+    value of every row read differently than it is written."""
+    for row in plan["rows"]:
+        number = row["number"]
+        row["marks"]["name"] = []
+        row["source"] = {
+            "line": number + 1,
+            "last_line": number + 1,
+            "written": {"f1": f"w{number}" + "z" * (2000 if number == 1 else 0)},
+            "looks_like_credential": ["f1"] if number % 2 else [],
+            "short_line": number % 2 == 0,
+            "long_line": False,
+            "extra_cells": number % 2 == 1,
+        }
+    plan["source_table"] = {
+        "separator": "comma",
+        "header_line": 1,
+        "empty_lines": 0,
+        "lines_above": 0,
+        "mapped_by": "assistant",
+        "filled": {},
+        "columns": [],
+    }
+    return plan
+
+
+def table_texts_of(plan: dict) -> list[str]:
+    """What `texts_of` leaves out: everything the page says of where a row stood."""
+    texts = []
+    for row in plan["rows"]:
+        source = row["source"]
+        texts.append(source["written"]["f1"])
+        texts += [CREDENTIAL_TEXT] * len(source["looks_like_credential"])
+        texts += [text for key, text in SOURCE_TEXTS.items() if source[key]]
+    return texts
+
+
 def texts_of(plan: dict) -> list[str]:
     """Every text of the plan's devices that must be on the page, as often as it must be there:
     each value with its label and its marks, as `MEASURE_JS` reads them."""
@@ -137,7 +187,7 @@ MEASURE_JS = """() => {
       const rects = rectsOf(node);
       const rect = last ? rects[rects.length - 1] : rects[0];
       if (rect === undefined) continue;
-      const cell = holder.closest('td, th, dd, dt, p, h3, h4').getBoundingClientRect();
+      const cell = holder.closest('td, th, dd, dt, p, h3, h4, button').getBoundingClientRect();
       for (const { left, right } of rects) {
         if (left < 0 || right > windowWidth) problems.add('beside the window');
         if (left < cell.left - 1 || right > cell.right + 1) problems.add('outside its cell');

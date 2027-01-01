@@ -1,7 +1,6 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import { HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
-import aiSnapshot from "../../../../tests/contract/snapshots/ai.json";
 import { ROW_LOOKS, rowLooks } from "@/lib/devicePlanLooks";
 import { isDevicePlan, planColumns } from "@/lib/devicePlans";
 import { HELD_BACK_LABELS } from "@/lib/devicePlanTables";
@@ -14,7 +13,11 @@ import { column, columnsAnswer, fakeTables, rowSource, sourceTable, tablePlan, t
  * person reads it (AI-TABLE-18). The keys are read from the contract snapshot, so one the
  * service gains later, with no entry here, is a red test.
  */
-const schemas = aiSnapshot.schemas as unknown as Record<string, { properties: Record<string, unknown> }>;
+type Snapshot = { schemas: Record<string, { properties: Record<string, unknown> }> };
+// Through a glob, since the image of the frontend is built without the rest of the repository.
+const [{ schemas }] = Object.values(
+  import.meta.glob<Snapshot>("../../../../tests/contract/snapshots/ai.json", { import: "default", eager: true }),
+);
 const keysOf = (schema: string) => Object.keys(schemas[schema].properties).sort();
 
 /** The text of the page, without what only a screen reader gets. */
@@ -33,7 +36,7 @@ describe("everything the service says of the columns is on the page before a dra
     empty_lines: [{ empty_lines: 7 }, /7 empty lines skipped/],
     lines_above: [{ lines_above: 2 }, /2 rows above the headers not read/],
     short_lines: [{ short_lines: [5, 6, 9] }, /Lines 5 to 6, 9: fewer cells than/],
-    long_lines: [{ long_lines: [12] }, /Line 12: more cells than the header has\. HERD leaves these devices out/],
+    long_lines: [{ long_lines: [12] }, /Line 12: more cells than the header has\. HERD leaves this device out/],
     extra_lines: [{ extra_lines: [13] }, /Line 13: more cells than the header or most lines have, the last ones empty/],
     rows_over_lines: [{ rows_over_lines: [17] }, /Line 17: a quotation mark carries the row over more than one line/],
     columns: [{ columns: [column(1, "a header of its own")] }, /a header of its own/],
@@ -95,7 +98,7 @@ describe("everything the service says of a plan from a table is on the page befo
   const SOURCE_SAYS: Said<Partial<DevicePlan>> = {
     line: [ofRow({ source: rowSource(77) }), /Line 77 of the table/],
     last_line: [ofRow({ source: rowSource(77, { last_line: 79 }) }), /Lines 77 to 79 of the table.*more than one line/],
-    written: [ofRow({ source: rowSource(3, { written: { ip: "010.0.0.2" } }) }), /read from the table, where it is written value 010\.0\.0\.2/],
+    written: [ofRow({ source: rowSource(3, { written: { ip: "010.0.0.2" } }) }), /written in the table as value 010\.0\.0\.2/],
     looks_like_credential: [ofRow({ source: rowSource(3, { looks_like_credential: ["ip"] }) }), /looks like a password or a key; it is stored as plain text/],
     short_line: [ofRow({ source: rowSource(3, { short_line: true }) }), /fewer cells than the rest/],
     long_line: [
@@ -147,12 +150,12 @@ describe("everything the service says of a plan from a table is on the page befo
     },
   );
 
-  it("a column held back is named by its number alone, and no password is said to come from the table", async () => {
+  it("a column held back is named by its number alone, and no password field is said to be filled from the table", async () => {
     fakeService(tablePlan());
     renderCreateWithAI(PLAN_A);
     const columns = await screen.findByRole("table", { name: "Columns of the table" });
-    expect(within(columns).getAllByRole("row")[4]).toHaveTextContent("4not keptHeld back: used for nothing, and the AI model heard nothing of it.");
-    expect(screen.getAllByText(/HERD takes no password from a table: none was read from this one\./)).toHaveLength(2);
+    expect(within(columns).getAllByRole("row")[4]).toHaveTextContent("4not keptHeld back: used for nothing, and not in the question to the AI model.");
+    expect(screen.getAllByText(/HERD fills no password field from a table\./)).toHaveLength(2);
   });
 
   it("what no column fills is said, with what the template gives", async () => {
@@ -167,8 +170,8 @@ describe("everything the service says of a plan from a table is on the page befo
     fakeService(tablePlan({ rows, source_table: sourceTable({ filled: { login: "0022" } }) }));
     renderCreateWithAI(PLAN_A);
     await screen.findByRole("heading", { name: /^Plan of 2 devices/ });
-    expect(pageText()).toContain("read from what was typed for every device: value 0022");
-    expect(pageText()).not.toContain("where it is written");
+    expect(pageText()).toContain("typed for every device as value 0022");
+    expect(pageText()).not.toContain("written in the table");
   });
 
   it("nothing of a table is said on a plan from a text, and Refine is there", async () => {
@@ -258,6 +261,14 @@ describe("what asks for a look is counted and can be filtered (AI-TABLE-18)", ()
     await user.click(button("Show every device"));
     expect(shown()).toHaveLength(13);
     expect(screen.getByText("The list shows every device of the plan: 13.")).toBeVisible();
+  });
+
+  it("says beside the button how many are left out while a password is still missing", async () => {
+    fakeService(tablePlan({ rows: [row(1, { source: rowSource(2) }), row(2, { refused: "taken", source: rowSource(3) })] }));
+    const { user } = renderCreateWithAI(PLAN_A);
+    expect(await screen.findByText("1 device left out. The list says why. Type the missing password first.")).toBeVisible();
+    await user.type(screen.getByLabelText("Password for every device"), "x");
+    expect(screen.getByText("1 device left out. The list says why.")).toBeVisible();
   });
 
   it("after the confirm the filter is of the results, and one that is gone shows every row", async () => {

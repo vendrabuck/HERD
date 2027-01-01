@@ -15,7 +15,7 @@ export function CellSourceNotes({ source, isTyped }: { source: CellSource | unde
     <>
       {source.written !== null && (
         <Note tone="look">
-          {isTyped ? PAGE_WORDS.typedForAll : PAGE_WORDS.written} <StoredText>{source.written}</StoredText>
+          <span>{isTyped ? PAGE_WORDS.typedForAll : PAGE_WORDS.written}</span> <StoredText>{source.written}</StoredText>
         </Note>
       )}
       {source.looksLikeCredential && <Note tone="look">{PAGE_WORDS.credential}</Note>}
@@ -77,7 +77,7 @@ export function PlanSource({ plan, source }: { plan: DevicePlan; source: DeviceP
                     {column.header === null ? <span className="text-gray-600">not kept</span> : <StoredText>{column.header}</StoredText>}
                   </td>
                   <td className="px-3 py-2">
-                    <ColumnUse column={column} labels={labels} />
+                    <ColumnUse column={column} labels={labels} isAsked={source.mapped_by === "assistant"} />
                     {column.trimmed > 0 && (
                       <p className="text-xs text-gray-600">Spaces removed at the ends of {counted(column.trimmed, "cell")}.</p>
                     )}
@@ -121,10 +121,21 @@ export function PlanSource({ plan, source }: { plan: DevicePlan; source: DeviceP
 }
 
 /** Beside the columns and beside the password boxes: HERD takes none from a table (AI-TABLE-8). */
-export const NO_PASSWORD_READ_TEXT = "HERD takes no password from a table: none was read from this one.";
+export const NO_PASSWORD_READ_TEXT = "HERD fills no password field from a table.";
 
-function ColumnUse({ column, labels }: { column: DevicePlanSourceColumn; labels: ReadonlyMap<string, string> }) {
-  if (column.use === "held_back") return <>Held back: used for nothing, and the AI model heard nothing of it.</>;
+function ColumnUse({
+  column,
+  labels,
+  isAsked,
+}: {
+  column: DevicePlanSourceColumn;
+  labels: ReadonlyMap<string, string>;
+  /** Whether the AI model made this mapping; another draft of the same table may have asked it. */
+  isAsked: boolean;
+}) {
+  if (column.use === "held_back") {
+    return <>Held back: used for nothing{isAsked && ", and not in the question to the AI model"}.</>;
+  }
   if (column.use === "not_used") return <>Not used</>;
   return (
     <span className={BREAK_ANYWHERE_CLASS}>
@@ -160,7 +171,7 @@ export function ChangeMapping({ onChange, isBusy }: { onChange: (() => void) | n
         {onChange === null ? (
           <p>
             A plan made from a table is not refined. Correct the table or its columns and draft again: this page does not hold the table
-            of this plan, so give it again under All plans.
+            of this plan, so go back to all plans and give it again.
           </p>
         ) : (
           <>

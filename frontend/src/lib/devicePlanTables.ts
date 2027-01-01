@@ -352,7 +352,7 @@ export function tableFacts(table: DevicePlanTableColumns): { facts: string[]; wa
     );
   }
   warn(table.lines_like_headers, "a cell reads like the name of a password or a key, so the real headers may be there.");
-  warn(table.long_lines, `more cells than ${table.header_line === 0 ? "most lines have" : "the header has"}. HERD leaves these devices out.`);
+  warn(table.long_lines, `more cells than ${table.header_line === 0 ? "most lines have" : "the header has"}. HERD leaves ${table.long_lines.length === 1 ? "this device" : "these devices"} out.`);
   warn(table.short_lines, `fewer cells than ${others} have. A value may be missing or stand in the wrong column.`);
   warn(table.extra_lines, `more cells than ${others} have, the last ones empty. A value may stand in the wrong column.`);
   warn(

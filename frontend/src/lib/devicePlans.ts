@@ -266,8 +266,8 @@ export const PAGE_WORDS = {
   leftOut: "Left out",
   accepted: "Accepted by inventory",
   beingCreated: "Being created",
-  written: "read from the table, where it is written",
-  typedForAll: "read from what was typed for every device:",
+  written: "written in the table as",
+  typedForAll: "typed for every device as",
   credential: "looks like a password or a key; it is stored as plain text, and every administrator can read it",
   unread: "No name and no value was taken from this line.",
 } as const;

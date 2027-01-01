@@ -51,7 +51,7 @@ export function ColumnsStep({
       <p className="text-sm text-gray-700">
         {mappedBy === "assistant"
           ? "The assistant gets the names of the template's fields, and of each column its number and what the last column here says. It gets nothing else of the table."
-          : "You say below which column is which field, so the AI model is not asked and gets nothing of this table."}
+          : "You say below which column is which field, so no AI model is asked for this plan."}
       </p>
       <div className="overflow-x-auto">
         <table aria-label="Columns HERD read" className="w-full text-sm text-left">
@@ -116,7 +116,7 @@ function ColumnRow({
       </td>
       <td className="px-3 py-2 text-gray-700">
         {why !== null ? (
-          <>Nothing: {HELD_BACK_LABELS[why]}.</>
+          <>{isAsked ? "Nothing" : "Not shown"}: {HELD_BACK_LABELS[why]}.</>
         ) : isAsked ? (
           <>
             The header, and the kinds of text in its first cells: {shapesText(column.shapes)}
