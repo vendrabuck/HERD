@@ -25,6 +25,7 @@ from app.services.ai_client import (
     AIClient,
     AIError,
     AIProviderUnavailableError,
+    AIReplyCutError,
     ai_is_configured,
     get_ai_client,
 )
@@ -32,6 +33,11 @@ from app.services.ai_client import (
 logger = logging.getLogger(__name__)
 
 AI_SUGGESTION_FAILED_DETAIL = "AI suggestion failed"
+AI_SUGGESTION_CUT_DETAIL = (
+    "The AI's answer was too long and was cut off, so nothing was suggested. Enter the vendor "
+    "and model yourself, or ask an administrator to raise the limit (AI_MAX_TOKENS, or the model's "
+    "context window)."
+)
 
 # Pinned 502 detail for a suggestion that does not fit the response schema
 # (issue #1036). The pydantic error text embeds the model's invalid values, so
@@ -99,7 +105,9 @@ async def suggest_identity(
         await usage_repo.record_failed_usage(db, user_id, usage_repo.usage_of(e))
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY,
-            AI_SUGGESTION_FAILED_DETAIL,
+            AI_SUGGESTION_CUT_DETAIL
+            if isinstance(e, AIReplyCutError)
+            else AI_SUGGESTION_FAILED_DETAIL,
         ) from e
 
     await usage_repo.record_usage(

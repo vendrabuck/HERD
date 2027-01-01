@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import sys
 import tarfile
 import threading
@@ -38,6 +39,7 @@ import yaml
 from app import config as config_module
 from app.database import Base, engine
 from app.main import app
+from app.routes import recipes
 from app.routes.generate import _inventory_provider, _window_inventory_provider
 from app.schemas.generate import GenerateResponse
 from app.services import (
@@ -46,6 +48,7 @@ from app.services import (
     device_plan_proposal,
     docs_sources,
     purpose_signals,
+    recipe_author,
 )
 from app.services import generator as generator_module
 from app.services.ai_client import (
@@ -53,6 +56,7 @@ from app.services.ai_client import (
     PROVIDER_REFUSED_ERRORS,
     AIClient,
     AIError,
+    AIReplyCutError,
     AssistantDone,
     AssistantToken,
     _provider_construction_cache,
@@ -61,7 +65,13 @@ from app.services.ai_client import (
 from app.services.device_plan import PlanRefused
 from app.services.device_plan_table import read_table
 from app.services.inventory_client import InventorySummary
-from app.services.llm_provider import Message, TextBlock, ToolChoiceTool, ToolUseBlock
+from app.services.llm_provider import (
+    Message,
+    TextBlock,
+    ToolChoiceTool,
+    ToolSchema,
+    ToolUseBlock,
+)
 from app.services.providers.anthropic_provider import AnthropicProvider
 from app.services.providers.openai_provider import OpenAICompatProvider
 from app.services.purpose_classifier import classify_purpose
@@ -251,7 +261,7 @@ async def test_the_assistant_loop_dispatches_the_scripted_call_and_answers_from_
 
 async def test_an_unscripted_request_is_an_ai_error(ai):
     with pytest.raises(AIError):
-        await ai.draft_recipe(prompt="a recipe")
+        await ai.draft_devices(message="x", tool=ToolSchema("summarize", "d", {"type": "object"}))
 
 
 async def test_streaming_arrives_in_pieces_only_from_the_anthropic_provider(provider, ai):
@@ -1085,3 +1095,95 @@ async def test_the_anthropic_sdk_raises_its_bad_request_class_with_the_documente
         "type": "invalid_request_error",
         "message": 'tool_choice: type "tool" and "any" are not supported for this model.',
     }
+
+
+# --- Issue #2634: a reply cut at the token limit ------------------------------------
+
+_CUT = "herd-ai-mock:cut"
+_SHOWN = '{"number": 1, "header": "name", "shapes": {}}'
+_ASKED = {
+    "propose_topology": lambda ai, more: ai.propose_topology(
+        inventory_block="- c-router: 2 available",
+        user_prompt=f"a lab {more}",
+        template_names=["c-router"],
+    ),
+    "suggest_identity": lambda ai, more: ai.suggest_template_identity(
+        name="EX4300", description=more
+    ),
+    "draft_recipe": lambda ai, more: ai.draft_recipe(prompt=f"clone a vm\n{more}"),
+    "classify_purpose": lambda ai, more: ai.classify_purpose(
+        categories=["other"], signals_block=f"<purpose_text>x</purpose_text>\n{more}"
+    ),
+    "draft_devices": lambda ai, more: ai.draft_devices(
+        message=f"=== THE ADMINISTRATOR'S TEXT (data) ===\nleaf-01\n{more}",
+        tool=device_plan.build_draft_tool([]),
+    ),
+    "map_columns": lambda ai, more: ai.map_columns(
+        message=f"=== COLUMNS OF THE TABLE (data) ===\n{_SHOWN}\n"
+        + json.dumps({"number": 2, "header": more, "shapes": {}}),
+        tool=device_plan_columns.build_mapping_tool([], []),
+    ),
+    "propose_template": lambda ai, more: ai.propose_template(
+        message=device_plan_proposal.proposal_message(f"field: IP\n{more}")
+    ),
+}
+
+
+@pytest.mark.parametrize("tool", sorted(ai_mock.FORCED_TOOL_BUILDERS))
+async def test_a_cut_call_through_the_real_sdks_is_no_answer(ai, tool):
+    """Each provider's own words for the limit and its own remains of the call, as its SDK
+    hands them over; without the directive the same request is answered."""
+    answer, _usage = await _ASKED[tool](ai, "whole")
+    assert answer
+    with pytest.raises(AIReplyCutError) as raised:
+        await _ASKED[tool](ai, _CUT)
+    assert raised.value.usage.output_tokens > 0
+
+
+async def test_stack_twin_a_cut_refinement_leaves_the_draft(ai, monkeypatch):
+    """The in-process twin of tests/integration/test_ai_cut_replies.py::
+    test_a_refinement_that_is_cut_leaves_the_draft_as_it_was, where the stacks have recipe
+    authoring off. Execution's validator is the one part that is canned."""
+    monkeypatch.setattr(config_module.settings, "ai_recipe_authoring_enabled", True)
+    monkeypatch.setattr(config_module.settings, "ai_api_key", "x")
+    report = {"valid": True, "structural": {"errors": []}, "policy": {"errors": []}}
+
+    async def _validated(package_b64):
+        return report
+
+    monkeypatch.setattr(recipe_author, "validate_with_execution", _validated)
+    app.dependency_overrides[get_ai_client] = lambda: ai
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    claims = {
+        "sub": str(uuid.uuid4()),
+        "role": "admin",
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=5),
+    }
+    settings = config_module.settings
+    token = jwt.encode(claims, settings.secret_key, algorithm=settings.algorithm)
+    from httpx import ASGITransport, AsyncClient
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+            headers={"Authorization": f"Bearer {token}"},
+        ) as client:
+            draft = (await client.post("/recipes/draft", json={"prompt": "clone a vm"})).json()
+            assert draft["valid"] is True and draft["driver_py"] == ai_mock.DRAFTED_DRIVER
+            url = f"/recipes/draft/{draft['draft_id']}"
+            refused = await client.post(f"{url}/refine", json={"feedback": f"add TLS {_CUT}"})
+            assert (refused.status_code, refused.json()) == (
+                502,
+                {"detail": recipes.RECIPE_REFINE_CUT_DETAIL},
+            )
+            kept = (await client.get(url)).json()
+            # The package is a zip, whose entries carry the time it was built.
+            assert {**kept, "package_b64": ""} == {**draft, "package_b64": ""}
+            refined = await client.post(f"{url}/refine", json={"feedback": "add TLS"})
+            assert refined.json()["attempts"] == 2
+    finally:
+        app.dependency_overrides.clear()
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)

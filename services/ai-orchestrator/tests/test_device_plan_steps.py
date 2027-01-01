@@ -479,10 +479,12 @@ async def test_a_plan_with_no_row_is_done_when_its_last_step_is_stored(world):
 
 async def test_a_later_step_gives_the_plan_time_again(world):
     plan = await world.plan()
+    # Together more than one step's 30 seconds, and each well short of it: SQLite's clock counts
+    # whole seconds.
     assert await _mark(plan, TEMPLATE) is not None
-    await let_time_pass(AsyncSessionLocal, plan, 29)
+    await let_time_pass(AsyncSessionLocal, plan, 20)
     assert await _mark(plan, DEVICES) is not None
-    await let_time_pass(AsyncSessionLocal, plan, 29)
+    await let_time_pass(AsyncSessionLocal, plan, 20)
     assert (await world.get(plan)).json()["state"] == "confirmed"
 
 

@@ -645,7 +645,7 @@ def test_identity_without_a_template_name_says_unknown():
 @pytest.mark.parametrize(
     ("tools", "choice"),
     [
-        ([_tool("draft_recipe")], "draft_recipe"),
+        ([_tool("summarize")], "summarize"),
         # Forced to a tool the request does not offer.
         ([_tool("propose_topology")], "suggest_identity"),
     ],
@@ -1560,16 +1560,18 @@ def test_a_reply_stored_with_its_unanswered_call_is_refused_on_the_next_turn(wir
             '=== COLUMNS OF THE TABLE (data) ===\n{"number": 1, "header": "x", "shapes": {}}',
         ),
         (_tool("propose_template"), "=== THE ADMINISTRATOR'S TEXT (data) ===\nfield: IP"),
+        (_tool("draft_recipe"), "=== TASK ===\nclone a vm"),
     ],
-    ids=["topology", "purpose", "identity", "draft_devices", "map", "template"],
+    ids=["topology", "purpose", "identity", "draft_devices", "map", "template", "recipe"],
 )
 def test_every_forced_tool_request_passes_the_pairing_check(tool, message):
     """The forced calls of generate, classify, identity, a device draft, a mapping of
-    columns, and a template's proposal send one user message and no history, so the check
+    columns, a template's proposal, and a recipe send one user message and no history, so the check
     never refuses them."""
     assert sorted(ai_mock.FORCED_TOOL_BUILDERS) == [
         "classify_purpose",
         "draft_devices",
+        "draft_recipe",
         "map_columns",
         "propose_template",
         "propose_topology",
@@ -1602,6 +1604,7 @@ STRUCTURED = {
     "propose_topology": (_topology_tool(["a-firewall", "c-router"]), "two routers HERDMARK-X"),
     "classify_purpose": (_CLASSIFY_TOOL, "<purpose_text>weekly qa_regression</purpose_text>"),
     "suggest_identity": (_tool("suggest_identity"), "<template_name>EX4300</template_name>"),
+    "draft_recipe": (_tool("draft_recipe"), "=== TASK ===\nclone a vm"),
 }
 # The tool choices that do not force a call by name, in each wire format; None means
 # no tool_choice field at all.
@@ -1682,7 +1685,7 @@ def test_one_builder_tool_not_forced_is_answered_by_its_builder(wire, name):
     ("tools", "expected"),
     [
         # One tool, but no builder for it: the assistant, which answers its default.
-        ([_tool("draft_recipe")], "assistant"),
+        ([_tool("summarize")], "assistant"),
         # A builder tool among others: the assistant, never the builder, whether the
         # builder comes first in the request, first by name, or both.
         ([_tool("suggest_identity"), _tool("get_device")], "assistant"),
@@ -1914,3 +1917,32 @@ def test_seed_reads_a_line_of_the_reservation_block(key, expected):
     reply = _assistant(_user(text))[1]
     assert reply.text == f"herd-ai-mock answer: {expected}"
     assert reply.calls == []
+
+
+# --- Issue #2634: a call cut at the token limit ---
+
+
+@pytest.mark.parametrize("wire", WIRES)
+@pytest.mark.parametrize("name", sorted(STRUCTURED))
+def test_a_cut_call_is_a_part_under_the_words_of_the_limit(wire, name):
+    """Only the directive cuts, in a forced and in an auto request, and what is left of the
+    call is less than the whole."""
+    write = ai_mock.anthropic_message if wire == "anthropic" else ai_mock.openai_completion
+    for choice in (_forced(wire, name), UNFORCED[wire][1]):
+        sent = {}
+        for extra in ("", "herd-ai-mock:cut"):
+            conversation = _structured(wire, name, choice, extra)
+            sent[extra] = write(conversation, ai_mock.reply_for(conversation)[1], 1)
+        whole, cut = sent[""], sent["herd-ai-mock:cut"]
+        if wire == "anthropic":
+            assert (whole["stop_reason"], cut["stop_reason"]) == ("tool_use", "max_tokens")
+            given, left = whole["content"][0]["input"], cut["content"][0]["input"]
+            assert left.items() < given.items() and left
+        else:
+            [one], [other] = whole["choices"], cut["choices"]
+            assert (one["finish_reason"], other["finish_reason"]) == ("tool_calls", "length")
+            given = one["message"]["tool_calls"][0]["function"]["arguments"]
+            left = other["message"]["tool_calls"][0]["function"]["arguments"]
+            assert given.startswith(left) and json.loads(given)
+            with pytest.raises(ValueError):
+                json.loads(left)

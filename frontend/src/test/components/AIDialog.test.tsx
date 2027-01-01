@@ -370,6 +370,18 @@ describe("AIDialog", () => {
     expect(toastError.mock.calls[0][0]).toMatch(/model timeout/);
   });
 
+  it("toasts the service's 502 sentence when the answer was cut off (issue #2634)", async () => {
+    const detail =
+      "The AI's answer was too long and was cut off, so no topology was generated. " +
+      "Ask for a smaller topology.";
+    server.use(http.post("/api/ai/generate", () => HttpResponse.json({ detail }, { status: 502 })));
+    renderDialog();
+    fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "go" } });
+    fireEvent.click(screen.getByRole("button", { name: "Generate" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    expect(toastError.mock.calls[0][0]).toBe(`AI proposal rejected: ${detail}`);
+  });
+
   it("toasts the service's 504 sentence when the model did not answer in time (issue #2034)", async () => {
     const sentence =
       "The AI model did not answer in time; no topology was generated. Retry the request.";

@@ -70,7 +70,7 @@ function PlanListRow({ plan, isReplaced }: { plan: DevicePlanSummary; isReplaced
         </Link>
       </td>
       <td className="px-4 py-3">
-        <TopoBadge type={plan.topology_type} />
+        {plan.topology_type !== null && <TopoBadge type={plan.topology_type} />}
       </td>
       <td className="px-4 py-3">
         <StatusBadge status={`PLAN_${plan.state}`} label={STATE_LABELS[plan.state]} />

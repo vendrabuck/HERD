@@ -103,8 +103,12 @@ export interface DevicePlanSummary {
   state: DevicePlanState;
   mine: boolean;
   person: string;
+  // Of the stored template, or of the one the plan creates.
   template_name: string;
-  topology_type: DevicePlanTopologyType;
+  // Only in a plan that creates a template.
+  creates_template?: true;
+  // Null only in such a plan, while it holds no devices.
+  topology_type: DevicePlanTopologyType | null;
   devices: number;
   refused: number;
   outcomes: Partial<Record<DevicePlanOutcome, number>>;
@@ -117,7 +121,46 @@ export interface DevicePlanSummary {
   from_plan_id: string | null;
 }
 
+// A field of a template a plan creates. A password field never has a default.
+export interface PlannedTemplateField {
+  key: string;
+  label: string;
+  type: "string" | "number" | "boolean" | "dropdown" | "password";
+  required: boolean;
+  default: string | number | boolean | null;
+  options: string[] | null;
+  // What to say beside a field that is named like a credential and was answered as no secret.
+  warning: string | null;
+}
+
+export interface PlannedTemplateSection {
+  name: string;
+  fields: PlannedTemplateField[];
+}
+
+// The template a plan creates, as it will be stored, and what became of it (issue #2622). No
+// page shows one yet, and `isDevicePlan` refuses a plan that has one.
+export interface PlannedTemplate {
+  name: string;
+  driver_id: string;
+  driver_name: string;
+  exclusive: boolean;
+  description: string | null;
+  vendor: string;
+  model: string;
+  part_number: string | null;
+  sections: PlannedTemplateSection[];
+  // Null until the confirm ended.
+  result: DevicePlanOutcome | null;
+  // Beside "created": why nothing may be made on the template.
+  reason: string | null;
+  // The stored template, once HERD has read it back.
+  template_id: string | null;
+}
+
 export interface DevicePlan extends DevicePlanSummary {
+  // `isDevicePlan` takes no plan without one.
+  topology_type: DevicePlanTopologyType;
   fingerprint: string;
   fields: DevicePlanField[];
   rows: DevicePlanRow[];
@@ -128,6 +171,8 @@ export interface DevicePlan extends DevicePlanSummary {
   problem: string | null;
   // Only in a plan made from a table; such a plan cannot be refined.
   source_table?: DevicePlanSourceTable;
+  // Only in a plan that creates a template.
+  new_template?: PlannedTemplate;
 }
 
 // What kind of text a cell holds. The assistant is told these and never gets a cell.
@@ -222,6 +267,35 @@ export interface ProposedTemplate {
   masked_lines: number[];
 }
 
+// The whole template as the person corrected it, for a plan that creates it.
+export interface GivenTemplateField {
+  key: string;
+  label: string;
+  type: "string" | "number" | "boolean" | "dropdown" | "password";
+  // The person's answer, needed for every type but boolean: does the field hold a secret?
+  secret?: boolean | null;
+  required?: boolean;
+  default?: string | number | boolean | null;
+  options?: string[] | null;
+}
+
+export interface GivenTemplateSection {
+  name: string;
+  fields: GivenTemplateField[];
+}
+
+export interface PlanTemplateRequest {
+  name: string;
+  template_type?: "device";
+  driver_id: string;
+  exclusive?: boolean;
+  description?: string | null;
+  vendor: string;
+  model: string;
+  part_number?: string | null;
+  sections: GivenTemplateSection[];
+}
+
 export interface DevicePlanPage {
   items: DevicePlanSummary[];
   total: number;
@@ -239,8 +313,17 @@ export interface RefineDevicePlanRequest {
   remark: string;
 }
 
+// How many of each kind of thing a confirm creates, as they were shown.
+export interface DevicePlanWrites {
+  template: number;
+  devices: number;
+  groups: number;
+}
+
 export interface ConfirmDevicePlanRequest {
   fingerprint: string;
+  // Needed for a plan that creates more than devices.
+  writes?: DevicePlanWrites;
   // Field key to the password for every row.
   passwords?: Record<string, string>;
   // Row number, as text, to the passwords of that row alone.

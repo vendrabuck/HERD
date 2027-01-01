@@ -18,6 +18,10 @@
     ],
     [
       "POST",
+      "/admin/plans/template"
+    ],
+    [
+      "POST",
       "/admin/plans/template/proposal"
     ],
     [
@@ -248,7 +252,8 @@
       "properties": {
         "fingerprint": "string",
         "passwords": "object",
-        "row_passwords": "object"
+        "row_passwords": "object",
+        "writes": "anyOf"
       },
       "required": [
         "fingerprint"
@@ -365,6 +370,34 @@
       ],
       "type": "object"
     },
+    "GivenField": {
+      "properties": {
+        "default": "anyOf",
+        "key": "string",
+        "label": "string",
+        "options": "anyOf",
+        "required": "boolean",
+        "secret": "anyOf",
+        "type": "string"
+      },
+      "required": [
+        "key",
+        "label",
+        "type"
+      ],
+      "type": "object"
+    },
+    "GivenSection": {
+      "properties": {
+        "fields": "array",
+        "name": "string"
+      },
+      "required": [
+        "fields",
+        "name"
+      ],
+      "type": "object"
+    },
     "InternalClassifyRequest": {
       "properties": {
         "categories": "array",
@@ -386,6 +419,69 @@
         "start_time",
         "status",
         "user_id"
+      ],
+      "type": "object"
+    },
+    "NewTemplate": {
+      "properties": {
+        "description": "anyOf",
+        "driver_id": "string",
+        "driver_name": "string",
+        "exclusive": "boolean",
+        "model": "string",
+        "name": "string",
+        "part_number": "anyOf",
+        "reason": "anyOf",
+        "result": "anyOf",
+        "sections": "array",
+        "template_id": "anyOf",
+        "vendor": "string"
+      },
+      "required": [
+        "description",
+        "driver_id",
+        "driver_name",
+        "exclusive",
+        "model",
+        "name",
+        "part_number",
+        "reason",
+        "result",
+        "sections",
+        "template_id",
+        "vendor"
+      ],
+      "type": "object"
+    },
+    "NewTemplateField": {
+      "properties": {
+        "default": "anyOf",
+        "key": "string",
+        "label": "string",
+        "options": "anyOf",
+        "required": "boolean",
+        "type": "string",
+        "warning": "anyOf"
+      },
+      "required": [
+        "default",
+        "key",
+        "label",
+        "options",
+        "required",
+        "type",
+        "warning"
+      ],
+      "type": "object"
+    },
+    "NewTemplateSection": {
+      "properties": {
+        "fields": "array",
+        "name": "string"
+      },
+      "required": [
+        "fields",
+        "name"
       ],
       "type": "object"
     },
@@ -447,6 +543,7 @@
         "confirmed_at": "anyOf",
         "confirmed_by": "anyOf",
         "created_at": "string",
+        "creates_template": "boolean",
         "devices": "integer",
         "explanation": "string",
         "fields": "array",
@@ -456,6 +553,7 @@
         "id": "string",
         "masked_lines": "array",
         "mine": "boolean",
+        "new_template": "anyOf",
         "outcomes": "object",
         "person": "string",
         "problem": "anyOf",
@@ -464,7 +562,7 @@
         "source_table": "anyOf",
         "state": "string",
         "template_name": "string",
-        "topology_type": "string"
+        "topology_type": "anyOf"
       },
       "required": [
         "confirmed_at",
@@ -517,6 +615,7 @@
         "confirmed_at": "anyOf",
         "confirmed_by": "anyOf",
         "created_at": "string",
+        "creates_template": "boolean",
         "devices": "integer",
         "finished_at": "anyOf",
         "from_plan_id": "anyOf",
@@ -527,7 +626,7 @@
         "refused": "integer",
         "state": "string",
         "template_name": "string",
-        "topology_type": "string"
+        "topology_type": "anyOf"
       },
       "required": [
         "confirmed_at",
@@ -544,6 +643,19 @@
         "state",
         "template_name",
         "topology_type"
+      ],
+      "type": "object"
+    },
+    "PlanWrites": {
+      "properties": {
+        "devices": "integer",
+        "groups": "integer",
+        "template": "integer"
+      },
+      "required": [
+        "devices",
+        "groups",
+        "template"
       ],
       "type": "object"
     },
@@ -854,6 +966,27 @@
         "rows_over_lines",
         "separator",
         "short_lines"
+      ],
+      "type": "object"
+    },
+    "TemplatePlanRequest": {
+      "properties": {
+        "description": "anyOf",
+        "driver_id": "string",
+        "exclusive": "boolean",
+        "model": "string",
+        "name": "string",
+        "part_number": "anyOf",
+        "sections": "array",
+        "template_type": "string",
+        "vendor": "string"
+      },
+      "required": [
+        "driver_id",
+        "model",
+        "name",
+        "sections",
+        "vendor"
       ],
       "type": "object"
     },

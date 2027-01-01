@@ -18,12 +18,14 @@ import pytest
 from app import config as config_module
 from app.database import Base
 from app.main import app
+from app.models.device_plan import DevicePlan
 from app.models.recipe_draft import RecipeDraft
 from app.services.ai_client import get_ai_client
 from herd_common.column_text import (
     CANVAS,
     FILE,
     FORWARDED_TEXT,
+    JSON_COLUMN,
     JSONB_COLUMN,
     NOT_STORED,
     OWN_RULE,
@@ -42,6 +44,11 @@ _CANVAS = (CANVAS, "built into the topology canvas cabling stores (TOPO-SHAPE)")
 _TO_THE_MODEL = (NOT_STORED, "sent to the model only")
 _TABLE = (FILE, "read by `read_table`, which refuses a NUL; to inventory, devices.field_data")
 _TYPED = (FORWARDED_TEXT, "to inventory, devices.field_data")
+_NEW_TEMPLATE = (
+    JSON_COLUMN,
+    "device_plans.new_template, and inventory's device_templates.sections",
+)
+
 CLASSIFICATION = {
     "AssistantRequest.question": (
         JSONB_COLUMN,
@@ -81,6 +88,16 @@ CLASSIFICATION = {
     "DraftPlanRequest.text": _TO_THE_MODEL,
     "RefinePlanRequest.remark": _TO_THE_MODEL,
     "TemplateProposalRequest.text": _TO_THE_MODEL,
+    "TemplatePlanRequest.name": written_to(DevicePlan.template_name),
+    **{
+        f"TemplatePlanRequest.{part}": (FORWARDED_TEXT, f"to inventory, device_templates.{part}")
+        for part in ("vendor", "model", "part_number", "description")
+    },
+    "GivenSection.name": _NEW_TEMPLATE,
+    "GivenField.key": _NEW_TEMPLATE,
+    "GivenField.label": _NEW_TEMPLATE,
+    "GivenField.default": _NEW_TEMPLATE,
+    "GivenField.options[]": _NEW_TEMPLATE,
     "ConfirmPlanRequest.fingerprint": (NOT_STORED, "compared with the plan's own"),
     "ConfirmPlanRequest.passwords{key}": _TYPED,
     "ConfirmPlanRequest.passwords{value}": _TYPED,

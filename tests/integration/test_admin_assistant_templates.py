@@ -1,8 +1,11 @@
-"""A proposed device template, through the gateway (ADR 0020, issue #2622): an administrator
-describes a model and gets a structure to correct, and no template and no plan comes of it.
+"""A new device template from the assistant, through the gateway, with the real inventory (ADR
+0020, issue #2622): an administrator describes a model and gets a structure to correct, of which
+no template and no plan comes; and the whole template as a person gives it is planned, rehearsed,
+confirmed once, and read back.
 
 On the AI mock stack (docker-compose.ai-mock.yml, where the setting is on) the structure comes
-from the scripted `propose_template` answer, so every part is known. The tests marked
+from the scripted `propose_template` answer, so every part is known; planning and confirming
+asks no model. The tests marked
 `ai_model` ask a real provider and judge what it proposes; they skip on the mock, and no gate
 runs them. On a stack whose setting is off, only the refusal is tested.
 """
@@ -117,6 +120,144 @@ async def test_a_slow_answer_is_waited_for(admin_client):
     proposal = await _proposed(admin_client, "field: IP address\nherd-ai-mock:slow 2")
     assert time.monotonic() - started >= 2
     assert list(_fields(proposal)) == ["ip_address"]
+
+
+# --- A plan that creates a template -----------------------------------------------------------
+
+PLANS = "/ai/admin/plans"
+ONE_TEMPLATE = {"template": 1, "devices": 0, "groups": 0}
+
+
+def _given(driver: dict, name: str, **changes) -> dict:
+    """A template as a person sends it: one field of each kind, each answered for."""
+    fields = [
+        {"key": "ip", "label": "IP Address", "type": "string", "required": True, "secret": False},
+        {"key": "port", "label": "Port", "type": "number", "default": 22, "secret": False},
+        {"key": "speed", "label": "Speed", "type": "dropdown", "options": ["10G", "25G"]},
+        {"key": "owned", "label": "Owned", "type": "boolean", "default": True},
+        {"key": "community", "label": "SNMP community", "type": "string", "secret": True},
+    ]
+    fields[2] |= {"default": "10G", "secret": False}
+    return {
+        "name": name,
+        "driver_id": driver["id"],
+        "vendor": "IntegrationVendor",
+        "model": "IntegrationModel",
+        "description": "From a plan",
+        "sections": [{"name": "Login", "fields": fields}],
+        **changes,
+    }
+
+
+async def _named(client, name: str) -> list[dict]:
+    resp = await client.get("/inventory/templates", params={"limit": 500})
+    assert resp.status_code == 200, resp.text
+    return [item for item in resp.json()["items"] if item["name"] == name]
+
+
+@pytest.fixture
+async def template_name(admin_client):
+    name = f"int-new-template-{uuid.uuid4().hex[:8]}"
+    yield name
+    for stored in await _named(admin_client, name):
+        gone = await admin_client.delete(f"/inventory/templates/{stored['id']}")
+        assert gone.status_code in (200, 204), gone.text
+
+
+async def _planned(client, given: dict) -> dict:
+    resp = await client.post(f"{PLANS}/template", json=given)
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+async def _confirm(client, plan: dict, **body):
+    body = {"fingerprint": plan["fingerprint"], "writes": ONE_TEMPLATE, **body}
+    return await client.post(f"{PLANS}/{plan['id']}/confirm", json=body)
+
+
+@needs_mock
+async def test_a_template_is_stored_after_the_confirm_as_it_was_reviewed(
+    admin_client, mgmt_driver, template_name
+):
+    plan = await _planned(admin_client, _given(mgmt_driver, template_name))
+    assert (plan["state"], plan["creates_template"], plan["rows"]) == ("open", True, [])
+    assert await _named(admin_client, template_name) == []
+    # A page that does not know of templates confirms nothing.
+    blind = await _confirm(admin_client, plan, writes=None)
+    assert (blind.status_code, blind.json()["detail"]["code"]) == (409, "not_all_shown")
+    assert await _named(admin_client, template_name) == []
+
+    done = await _confirm(admin_client, plan)
+    assert done.status_code == 200, done.text
+    made = done.json()["new_template"]
+    assert (made["result"], made["reason"]) == ("created", None), made
+    [stored] = await _named(admin_client, template_name)
+    assert stored["id"] == made["template_id"]
+    assert (stored["template_type"], stored["driver_id"]) == ("device", mgmt_driver["id"])
+    parts = ("vendor", "model", "part_number", "description", "exclusive")
+    assert {part: stored[part] for part in parts} == {part: made[part] for part in parts}
+    shown = [
+        {key: value for key, value in field.items() if key != "warning"}
+        for field in made["sections"][0]["fields"]
+    ]
+    assert stored["sections"] == [{"name": "Login", "fields": shown}]
+    assert [(f["key"], f["type"]) for f in shown][-1] == ("community", "password")
+    # A second confirm creates nothing and says the same, as opening the plan does.
+    assert (await _confirm(admin_client, plan)).json() == done.json()
+    assert (await admin_client.get(f"{PLANS}/{plan['id']}")).json() == done.json()
+    assert await _named(admin_client, template_name) == [stored]
+
+
+@needs_mock
+async def test_a_template_name_taken_after_the_review_keeps_its_template(
+    admin_client, mgmt_driver, template_name
+):
+    plan = await _planned(admin_client, _given(mgmt_driver, template_name))
+    by_hand = await admin_client.post(
+        "/inventory/templates",
+        json={
+            "name": template_name,
+            "template_type": "device",
+            "driver_id": mgmt_driver["id"],
+            "vendor": "Another",
+            "model": "One",
+            "sections": [{"name": "A", "fields": []}],
+        },
+    )
+    assert by_hand.status_code == 201, by_hand.text
+    taken = f"Template with name '{template_name}' already exists"
+    done = (await _confirm(admin_client, plan)).json()
+    made = done["new_template"]
+    assert (made["result"], made["reason"], made["template_id"]) == ("refused", taken, None)
+    assert await _named(admin_client, template_name) == [by_hand.json()]
+    # Planned again, the rehearsal already says so, and there is no plan.
+    before = (await admin_client.get(PLANS)).json()["total"]
+    again = await admin_client.post(f"{PLANS}/template", json=_given(mgmt_driver, template_name))
+    assert (again.status_code, again.json()["detail"]["code"]) == (422, "template_refused")
+    assert taken in again.json()["detail"]["message"]
+    assert (await admin_client.get(PLANS)).json()["total"] == before
+
+
+@needs_mock
+async def test_inventory_says_what_a_template_may_not_hold(
+    admin_client, mgmt_driver, template_name
+):
+    """Its rules are not copied: a reserved key, and two keys that differ only in case."""
+    for keys, words in ((["user_id"], "reserved for driver context"), (["a", "A"], "only in case")):
+        fields = [{"key": k, "label": k, "type": "string", "secret": False} for k in keys]
+        given = _given(mgmt_driver, template_name, sections=[{"name": "A", "fields": fields}])
+        resp = await admin_client.post(f"{PLANS}/template", json=given)
+        assert (resp.status_code, resp.json()["detail"]["code"]) == (422, "template_refused")
+        assert words in resp.json()["detail"]["message"]
+
+
+@needs_mock
+async def test_a_user_plans_no_template(user_client, admin_client, mgmt_driver, template_name):
+    given = _given(mgmt_driver, template_name)
+    assert (await user_client.post(f"{PLANS}/template", json=given)).status_code == 403
+    plan = await _planned(admin_client, given)
+    assert (await _confirm(user_client, plan)).status_code == 403
+    assert await _named(admin_client, template_name) == []
 
 
 def _needs_a_real_model():

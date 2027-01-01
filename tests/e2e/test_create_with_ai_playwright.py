@@ -23,6 +23,8 @@ In a real browser, against the real services and the scripted AI mock, whose
   UTF-8 is refused in the service's words;
 - a list of 500 rows is on the page whole, can be filtered by what asks for a look, and stays
   within a limit on the time it takes;
+- a plan that creates a template, which only a script can make, is in the list, and the page,
+  which cannot show its template, neither shows nor confirms it;
 - the page is not there for a regular user, and says that it is off while it is.
 
 Every device, template, and driver carries a mark of its own run and is removed at the
@@ -652,6 +654,34 @@ def test_five_hundred_rows_are_shown_filtered_and_found(pw_page, lab):
     assert page.evaluate(TIMED_JS, ["press", "Every device (500)"]) < FILTER_MS
     expect(rows).to_have_count(500)
     assert page.evaluate(TIMED_JS, ["type", "x"]) < TYPE_MS
+
+
+def test_a_plan_that_creates_a_template_is_listed_and_cannot_be_confirmed_here(pw_page, lab):
+    name = f"{lab['names'][0]}-template"
+    field = {"key": "ip", "label": "IP", "type": "string", "secret": False}
+    given = {
+        "name": name,
+        "driver_id": lab["template"]["driver_id"],
+        "vendor": "E2EVendor",
+        "model": "E2EModel",
+        "sections": [{"name": "Login", "fields": [field]}],
+    }
+    plan = pw_api(pw_page, "POST", "/ai/admin/plans/template", json=given).json()
+    confirms = []
+    pw_page.on("request", lambda sent: "/confirm" in sent.url and confirms.append(sent.url))
+    pw_page.goto(PAGE)
+    pw_page.get_by_role("link", name=re.compile(f"from {name}$")).click(timeout=WAIT_MS)
+    problem = pw_page.get_by_text("Could not load the plan. The server's answer could not be read.")
+    expect(problem).to_be_visible(timeout=WAIT_MS)
+    expect(pw_page.get_by_role("button", name=re.compile("^(Create|Refine)"))).to_have_count(0)
+    assert confirms == []
+    # What the page of an older release would send, which shows devices alone.
+    path = f"/ai/admin/plans/{plan['id']}/confirm"
+    blind = {"fingerprint": plan["fingerprint"], "passwords": {}, "row_passwords": {}}
+    refused = pw_api(pw_page, "POST", path, json=blind, allow_errors=True)
+    assert (refused.status_code, refused.json()["detail"]["code"]) == (409, "not_all_shown")
+    listed = pw_api(pw_page, "GET", "/inventory/templates", params={"limit": 500}).json()
+    assert name not in [template["name"] for template in listed["items"]]
 
 
 def test_the_page_is_not_there_for_a_user_and_says_that_it_is_off(pw_page, pw_contexts):

@@ -3,8 +3,9 @@ is written once however many confirm it at the same moment, a reader that settle
 the confirm that wrote it can end in either order, a stored plan reads back exactly as it was
 shown, and no pooled connection is held while the model or inventory is waited for. The mark
 of a step and a reader's close of the plan exclude each other, in both orders and at the same
-moment. The same holds for a plan of 500 rows from a table, and the migrations that made room
-for tables and for steps leave the plans stored before them as they were.
+moment. The same holds for a plan of 500 rows from a table and for one that creates a template,
+and the migrations that made room for tables, for steps, and for templates leave the plans
+stored before them as they were.
 
 SQLite, which the unit suites run on, has no row lock and no pool to show these with. The
 routes run as they are, each request with a session of its own from a small pool, in a
@@ -32,6 +33,7 @@ from app.config import settings
 from app.database import Base, get_db
 from app.main import app
 from app.models.device_plan import DevicePlan
+from app.services import device_plan_flow as flow
 from app.services import device_plan_store as store
 from app.services import device_plan_table_flow
 from app.services.committer import Outcome
@@ -40,10 +42,11 @@ from app.services.device_plan_results import (
     LOST_ANSWER_TEXT,
     NOT_LOOKED_UP_TEXT,
 )
-from app.services.device_plan_steps import DEVICES, Step, read_steps, stored_steps
+from app.services.device_plan_steps import DEVICES, TEMPLATE, Step, read_steps, stored_steps
+from app.services.device_plan_template_ends import LOST_TEMPLATE_TEXT, TEMPLATE_UNREAD_TEXT
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
-from sqlalchemy import event, select, text, update
-from sqlalchemy.exc import InvalidRequestError
+from sqlalchemy import delete, event, select, text, update
+from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._plan_world import (
@@ -53,6 +56,7 @@ from tests._plan_world import (
     OTHER_ADMIN,
     TYPED,
     device,
+    given_field,
     headers,
     let_time_pass,
     make_world,
@@ -837,3 +841,202 @@ async def test_plans_confirmed_before_steps_were_recorded_read_as_they_did(world
     for mark in ("text-open", "table-open"):
         assert (await world.confirm(made[mark])).json()["outcomes"] == {"created": 2}
         assert list((await _plan_row(world, made[mark])).steps) == [DEVICES]
+
+
+# --- A plan that creates a template (issue #2622) --------------------------------------------
+
+PAST_THE_TEMPLATES_STEP = store.IMPORT_TIMEOUT_SECONDS + flow.SETTLE_DEADLINE_SECONDS + 5
+
+
+def _template_end(plan) -> tuple:
+    made = plan["new_template"]
+    return plan["state"], made["result"], made["reason"]
+
+
+async def test_plans_stored_before_a_plan_could_create_a_template_stay_as_they_were(world):
+    """Plans from a text and from a table in each state, with the record of their steps; then
+    back to the table before, and forth twice. Going back takes only the plans that table has no
+    place for and nobody confirmed, and it refuses, with nothing changed, while a confirmed one
+    is stored."""
+
+    def lose(_sent, _honest):
+        world.inventory.devices.clear()
+        return httpx.ReadTimeout("slow")
+
+    made: dict[str, dict] = {}
+    for kind in ("text", "table"):
+        for state in ("open", "running", "stopped", "lost", "done"):
+            mark = f"{kind}-{state}"
+            if kind == "table":
+                plan = (await _from_table(world, 2, mark)).json()
+            else:
+                names = [device(f"{mark}-{n}", ip="10.0.0.1") for n in "ab"]
+                world.model.answer = {"devices": names}
+                plan = await world.plan(mark)
+            made[mark] = plan
+            if state in ("running", "stopped"):
+                async with world.factory() as db:
+                    key = uuid.UUID(plan["id"])
+                    assert await store.mark_confirmed(db, key, ADMIN, "ada", DEVICES, seconds=120)
+                if state == "stopped":
+                    await let_time_pass(world.factory, plan)
+            elif state in ("lost", "done"):
+                world.inventory.on_import = lose if state == "lost" else None
+                assert (await world.confirm(plan)).status_code == 200
+    templates = [await world.template_plan(name=f"T{n}") for n in range(2)]
+    assert (await world.confirm_template(templates[1])).status_code == 200
+
+    async def kept() -> dict:
+        async with world.factory() as db:
+            query = text(
+                "SELECT id, to_jsonb(p) - 'new_template' AS everything, rows::text, steps::text "
+                "FROM device_plans p"
+            )
+            return {row.id: tuple(row) for row in await db.execute(query)}
+
+    gone = {uuid.UUID(plan["id"]) for plan in templates}
+    before = {key: row for key, row in (await kept()).items() if key not in gone}
+    migration = _migration("device_plans_create_a_template")
+    everything = await kept()
+    with pytest.raises(RuntimeError, match=r"^1 confirmed plan\(s\) in device_plans"):
+        await _run(world, migration.downgrade)
+    assert await kept() == everything
+    assert (await world.get(templates[1])).json()["new_template"]["result"] == "created"
+    async with world.factory() as db:
+        await db.execute(delete(DevicePlan).where(DevicePlan.id == uuid.UUID(templates[1]["id"])))
+        await db.commit()
+    for step in (migration.downgrade, migration.upgrade) * 2:
+        await _run(world, step)
+        assert await kept() == before
+    assert len(before) == len(made)
+    for mark, plan in made.items():
+        read, state = (await world.get(plan)).json(), mark.split("-")[1]
+        assert "new_template" not in read and "creates_template" not in read
+        ends = {"open": {}, "running": {}, "done": {"created": 2}}.get(state, {"not_known": 2})
+        states = {"open": "open", "running": "confirmed"}
+        assert (read["state"], read["outcomes"]) == (states.get(state, "done"), ends), mark
+        if state == "open":
+            assert read == plan
+            assert (await world.confirm(plan)).json()["outcomes"] == {"created": 2}
+
+
+async def test_a_plan_is_on_a_stored_template_or_creates_its_own(world):
+    """The table itself asks for exactly one of the two."""
+    stored, new = await world.plan(), await world.template_plan()
+    for plan, values in (
+        (stored, {"template_id": None}),
+        (stored, {"new_template": {"name": "x"}}),
+        (new, {"template_id": uuid.uuid4()}),
+        (new, {"new_template": None}),
+    ):
+        with pytest.raises(IntegrityError):
+            await _set(world, plan, **values)
+
+
+async def test_two_confirms_of_a_template_at_the_same_moment_send_one_import(world):
+    async def slowly(_row, honest):
+        await asyncio.sleep(0.001)
+        return honest
+
+    world.inventory.on_template_import = slowly
+    for number in range(ROUNDS):
+        plan = await world.template_plan(name=f"r{number}")
+        answers = await asyncio.gather(*(world.confirm_template(plan) for _ in range(2)))
+        assert [resp.status_code for resp in answers] == [200, 200]
+        assert {resp.json()["state"] for resp in answers} <= {"confirmed", "done"}
+        assert len(world.inventory.template_writes) == number + 1
+        assert _template_end((await world.get(plan)).json()) == ("done", "created", None)
+
+
+async def test_the_record_names_the_person_and_the_template_when_its_request_arrives(world):
+    """Read on a second connection, so it is committed."""
+    plan, seen = await world.template_plan(), []
+
+    async def look(_row, honest):
+        row = await _plan_row(world, plan)
+        [(name, step)] = read_steps(row.steps).items()
+        seen.append((row.state, row.confirmed_by, row.confirmed_by_name, name, step.end))
+        assert step.sent_at == row.confirmed_at <= datetime.now(UTC)
+        return honest
+
+    world.inventory.on_template_import = look
+    assert (await world.confirm_template(plan)).status_code == 200
+    assert seen == [("confirmed", ADMIN, "ada", TEMPLATE, None)]
+
+
+async def test_no_connection_is_held_while_a_template_is_planned_and_written(world):
+    held: dict[str, set[int]] = {"check": set(), "write": set(), "read": set()}
+
+    def seen(what, answer=None):
+        def look(_sent, honest):
+            held[what].add(world.held())
+            return answer or honest
+
+        return look
+
+    world.inventory.on_template_rehearsal = seen("check")
+    world.inventory.on_template_import = seen("write", httpx.ReadTimeout("slow"))
+    world.inventory.on_templates = seen("read", httpx.Response(500))
+    plan = await world.template_plan()
+    assert _template_end((await world.confirm_template(plan)).json())[1] == "not_known"
+    assert _template_end((await world.get(plan)).json())[1] == "not_known"
+    assert held == {"check": {0}, "write": {0}, "read": {0}}
+
+
+@pytest.mark.parametrize("reader_knows", [True, False])
+@pytest.mark.parametrize("moment", ["before the answer", "before the read-back"])
+async def test_a_reader_and_the_confirm_of_a_template_end_in_either_order(
+    world, moment, reader_knows
+):
+    """The reader closes the plan, whose time is over by the database's clock, while the confirm
+    is still at it. What either knows stays."""
+    plan, read = await world.template_plan(), []
+
+    async def reader():
+        await let_time_pass(world.factory, plan, PAST_THE_TEMPLATES_STEP)
+        before = world.inventory.on_templates
+        world.inventory.on_templates = None if reader_knows else lambda *_: httpx.Response(500)
+        read.append(_template_end((await world.get(plan)).json()))
+        world.inventory.on_templates = before
+
+    async def answered(_row, honest):
+        if moment == "before the answer":
+            await reader()
+        return honest
+
+    look_for_template = flow._look_for_template
+
+    async def look(stored, person):
+        # The confirm's own look, and not the reader's.
+        if moment == "before the read-back" and not read:
+            read.append(None)
+            await reader()
+        return await look_for_template(stored, person)
+
+    world.inventory.on_template_import = answered
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(flow, "_look_for_template", look)
+        done = (await world.confirm_template(plan)).json()
+    assert _template_end(done) == ("done", "created", None)
+    assert (await world.get(plan)).json() == done
+    assert done["new_template"]["template_id"]
+    at_the_answer = ("done", "not_known", LOST_TEMPLATE_TEXT)
+    unread = at_the_answer if moment == "before the answer" else None
+    if reader_knows:
+        assert read[-1] == ("done", "created", None)
+    elif unread:
+        assert read[-1] == unread
+    else:
+        assert read[-1] == ("done", "created", TEMPLATE_UNREAD_TEXT)
+
+
+async def test_a_template_of_every_kind_of_value_reads_back_as_it_was_shown(world):
+    fields = [
+        given_field("n", "number", default=2**53 + 1),
+        given_field("m", "number", default=1e300),
+        given_field("s", default="caf\u00e9 \U0001f98c\u200b a\x00b"),
+        given_field("p", "password", required=True),
+    ]
+    plan = await world.template_plan(sections=[{"name": "A", "fields": fields}])
+    assert (await world.get(plan)).json() == plan
+    assert _template_end((await world.confirm_template(plan)).json()) == ("done", "created", None)

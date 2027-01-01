@@ -64,7 +64,7 @@ A device plan has a `state` (issue #2592):
 
 | From | To | Who and when | Rule |
 |---|---|---|---|
-| (new) | `open` | a draft, a refinement, or a plan of the rest, once it is rehearsed | AI-PLAN-8 |
+| (new) | `open` | a draft, a refinement, a plan of the rest, or a new template, once it is rehearsed | AI-PLAN-8, AI-NEW-13 |
 | `open` | `confirmed` | its person's confirm, by a compare-and-swap committed before the import is sent | AI-PLAN-11 |
 | `confirmed` | `done` | the confirm, once its last request ended; or the first reader after the time of every step it marked, who closes it | AI-PLAN-14, AI-NEW-8 |
 | `open` | deleted | the sweeper, 24 hours after the plan was made | AI-PLAN-16 |
@@ -80,7 +80,7 @@ to `reservations.md`.
 | Method | Path | Who may call | Success | Rules |
 |---|---|---|---|---|
 | GET | `/status` | anyone, no token | 200 | AI-PROV-5, AI-PROV-6, AI-PROV-7, AI-PROV-8 |
-| POST | `/generate` | any signed-in user | 200 | AI-PROV-2, AI-PROV-22, AI-GEN-1 to AI-GEN-22, AI-UPLOAD-1 to AI-UPLOAD-28, AI-RESOLVE-1 to AI-RESOLVE-16, AI-QUOTA-2 |
+| POST | `/generate` | any signed-in user | 200 | AI-PROV-2, AI-PROV-22, AI-PROV-23, AI-GEN-1 to AI-GEN-23, AI-UPLOAD-1 to AI-UPLOAD-28, AI-RESOLVE-1 to AI-RESOLVE-16, AI-QUOTA-2 |
 | POST | `/commit` | any signed-in user; upstream services apply their own rules to the caller's JWT | 200 | AI-COMMIT-1 to AI-COMMIT-23 |
 | POST | `/reservations/{id}/assistant` | the reservation's owner (first turn); the conversation's creator on the same reservation (later turns) | 200 | AI-PROV-2, AI-CONV-1 to AI-CONV-14, AI-LOOP-1 to AI-LOOP-9, AI-TURN-1 to AI-TURN-13, AI-STREAM-8, AI-STREAM-9, AI-TOOL-1 to AI-TOOL-18, AI-WRITE-1 to AI-WRITE-8 |
 | POST | `/reservations/{id}/assistant/stream` | as above | 200 (`text/event-stream`) | AI-PROV-2, AI-CONV-1 to AI-CONV-14, AI-LOOP-1 to AI-LOOP-9, AI-TURN-2 to AI-TURN-4, AI-TURN-6 to AI-TURN-8, AI-TURN-10 to AI-TURN-13, AI-STREAM-1 to AI-STREAM-9, AI-TOOL-1 to AI-TOOL-18, AI-WRITE-1 to AI-WRITE-8 |
@@ -94,9 +94,10 @@ to `reservations.md`.
 | POST | `/admin/plans/table/columns` | admin or superadmin, feature on | 200 | AI-TABLE-1, AI-TABLE-3 to AI-TABLE-6, AI-TABLE-13, AI-PLAN-1, AI-PLAN-2, AI-PLAN-4 |
 | POST | `/admin/plans/table` | admin or superadmin, feature on | 201 | AI-TABLE-1 to AI-TABLE-11, AI-TABLE-13, AI-PLAN-1 to AI-PLAN-4, AI-PLAN-8 to AI-PLAN-10, AI-PLAN-17, AI-QUOTA-2 |
 | POST | `/admin/plans/template/proposal` | admin or superadmin, feature on | 200 | AI-NEW-1 to AI-NEW-6, AI-PLAN-1, AI-PLAN-2, AI-PLAN-5, AI-QUOTA-2 |
-| POST | `/admin/plans/{id}/refine` | the plan's person, feature on | 201 | AI-PLAN-1 to AI-PLAN-10, AI-PLAN-16, AI-PLAN-17, AI-QUOTA-2 |
-| POST | `/admin/plans/{id}/again` | the plan's person, feature on | 201 | AI-PLAN-1, AI-PLAN-2, AI-PLAN-4, AI-PLAN-8, AI-PLAN-10, AI-PLAN-14 to AI-PLAN-17 |
-| POST | `/admin/plans/{id}/confirm` | the plan's person, feature on | 200 | AI-PLAN-1, AI-PLAN-2, AI-PLAN-9 to AI-PLAN-14, AI-PLAN-16, AI-PLAN-17 |
+| POST | `/admin/plans/template` | admin or superadmin, feature on | 201 | AI-NEW-10 to AI-NEW-14, AI-NEW-18, AI-PLAN-1, AI-PLAN-2, AI-PLAN-10 |
+| POST | `/admin/plans/{id}/refine` | the plan's person, feature on | 201 | AI-PLAN-1 to AI-PLAN-10, AI-PLAN-16, AI-PLAN-17, AI-NEW-18, AI-QUOTA-2 |
+| POST | `/admin/plans/{id}/again` | the plan's person, feature on | 201 | AI-PLAN-1, AI-PLAN-2, AI-PLAN-4, AI-PLAN-8, AI-PLAN-10, AI-PLAN-14 to AI-PLAN-17, AI-NEW-18 |
+| POST | `/admin/plans/{id}/confirm` | the plan's person, feature on | 200 | AI-PLAN-1, AI-PLAN-2, AI-PLAN-9 to AI-PLAN-14, AI-PLAN-16, AI-PLAN-17, AI-NEW-7 to AI-NEW-9, AI-NEW-12, AI-NEW-14 to AI-NEW-17 |
 | GET | `/admin/plans` | admin or superadmin, feature on; own plans and confirmed ones | 200 | AI-PLAN-1, AI-PLAN-2, AI-PLAN-14, AI-PLAN-16 |
 | GET | `/admin/plans/{id}` | admin or superadmin, feature on; an own plan or a confirmed one | 200 | AI-PLAN-1, AI-PLAN-2, AI-PLAN-10, AI-PLAN-14, AI-PLAN-16 |
 | POST | `/classify-purpose/preview` | any signed-in user, feature on | 200 | AI-PURPOSE-1, AI-PURPOSE-3, AI-PURPOSE-4, AI-PURPOSE-5, AI-PURPOSE-7, AI-PURPOSE-10 to AI-PURPOSE-13 |
@@ -204,9 +205,11 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   Enforced in: `services/ai-orchestrator/app/services/providers/openai_provider.py` (`OpenAICompatProvider`) \
   Pinned by: `services/ai-orchestrator/tests/test_openai_provider.py` (`test_blank_api_key_becomes_empty_placeholder`)
 - **AI-PROV-14.** Stop reasons are normalized to `end_turn`, `tool_use`, `max_tokens`,
-  `stop_sequence`, or `other`; on openai_compat, `stop` is `end_turn`, `tool_calls` and
-  `function_call` are `tool_use`, `length` is `max_tokens`, and any other value or none
-  is `other`. An openai_compat reply that holds a tool call and would map to `end_turn`
+  `stop_sequence`, `unusable`, or `other`; on openai_compat, `stop` is `end_turn`, `tool_calls`
+  and `function_call` are `tool_use`, `length` is `max_tokens`, `content_filter` is `unusable`,
+  and any other value or none is `other`. On anthropic the first four keep their names,
+  `model_context_window_exceeded` is `max_tokens`, `pause_turn`, `refusal`, and
+  `schema_enforcement_failed` are `unusable`, and any other value or none is `other`. An openai_compat reply that holds a tool call and would map to `end_turn`
   is `tool_use` (issue #1983), since an endpoint can answer a call under `stop`, as vLLM
   does for a named tool choice. Only `end_turn` is corrected: a reply cut at the token
   cap keeps `max_tokens` and an unknown reason keeps `other`, whatever they hold. So the
@@ -231,11 +234,17 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   flag. \
   Enforced in: `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_message_to_openai`, `_TOOL_ERROR_SENTINEL`) \
   Pinned by: `services/ai-orchestrator/tests/test_openai_provider.py` (`test_user_with_tool_results_emits_separate_tool_messages`, `test_tool_result_is_error_true_prepends_sentinel`)
-- **AI-PROV-18.** On openai_compat, tool-call arguments that are not a JSON object decode to
-  an empty object, which the dispatcher then refuses as missing arguments; a response
-  with no choices raises `AIError`. \
-  Enforced in: `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_safe_json_loads`, `_response_from_openai`) \
-  Pinned by: `services/ai-orchestrator/tests/test_openai_provider.py` (`test_safe_json_loads_returns_empty_dict_on_malformed`, `test_safe_json_loads_returns_empty_on_non_dict`, `test_malformed_tool_arguments_surface_as_empty_input`, `test_a_number_python_cannot_read_is_malformed_and_its_reply_keeps_its_tokens`, `test_response_raises_on_empty_choices`)
+- **AI-PROV-18.** Tool-call arguments that are not a JSON object are read as an empty object:
+  on openai_compat a text that does not parse to one, on anthropic an input that is none (a text,
+  a null, a list). The dispatcher then refuses the assistant's call as missing arguments, both
+  write tools among them; `list_executions_for_reservation`, which needs none, runs without its
+  filters. Of a streamed anthropic reply the SDK parses the arguments before HERD sees them: a
+  broken text is read up to its break, or fails the turn. The reply says
+  so beside the empty object (`input_fault` `unreadable`). On openai_compat it also says where
+  an object of the arguments holds one key twice (`repeated_key`), of which the last value is
+  read, and a response with no choices raises `AIError`. \
+  Enforced in: `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_safe_json_loads`, `_input_fault`, `_response_from_openai`); `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`_response_from_anthropic`) \
+  Pinned by: `services/ai-orchestrator/tests/test_openai_provider.py` (`test_safe_json_loads_returns_empty_dict_on_malformed`, `test_safe_json_loads_returns_empty_on_non_dict`, `test_malformed_tool_arguments_surface_as_empty_input`, `test_a_number_python_cannot_read_is_malformed_and_its_reply_keeps_its_tokens`, `test_response_raises_on_empty_choices`, `test_a_fault_of_the_arguments_is_reported_beside_an_honest_call`, `test_of_two_faults_the_unreadable_one_is_reported`); `services/ai-orchestrator/tests/test_structured_reply.py` (`test_arguments_that_are_no_json_in_a_reply_that_ended_are_read_as_empty`, `test_the_assistants_call_without_readable_arguments_reaches_no_write`)
 - **AI-PROV-19.** `ANTHROPIC_API_KEY` is never used as a credential; when it is set and
   `AI_API_KEY` is blank, one warning is logged at startup. \
   Enforced in: `services/ai-orchestrator/app/config.py` (`warn_if_anthropic_api_key_unused`) \
@@ -249,8 +258,8 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   classification) each offer one tool and make their requests in
   one place, `AIClient._structured_call`. The first request forces that tool (Anthropic
   `tool_choice` `{"type": "tool", "name": ...}`, OpenAI-compatible
-  `{"type": "function", ...}`), the only request an endpoint that accepts it gets, and its reply is read as
-  before. Anthropic documents that Claude Opus 5.5, Sonnet 5.5, Fable 5.1 and 5.2, and
+  `{"type": "function", ...}`), the only request an endpoint that accepts it gets, and its reply is judged by
+  AI-PROV-23. Anthropic documents that Claude Opus 5.5, Sonnet 5.5, Fable 5.1 and 5.2, and
   Mythos 5.1 and 5.2 refuse a forced choice with a 400 (the fallback is tested against
   the scripted AI mock, not a live model); when the endpoint refuses the forced request
   with the SDK's `BadRequestError` (HTTP 400) or `UnprocessableEntityError` (HTTP 422)
@@ -260,8 +269,8 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   holding no call of the tool (text, nothing, or a call of another name) gets exactly
   one retry that adds `STRUCTURED_CALL_REMINDER`, a text that names no earlier reply
   (the retry does not carry one), unless that reply stopped on `max_tokens` (OpenAI
-  `length`): a retry would send the same `max_tokens`, so that reply is read at once.
-  The reply read last is read as any reply is, so a reply without the call ends in the
+  `length`): a retry would send the same `max_tokens`, so that reply is the last.
+  The last reply is judged by AI-PROV-23 as any reply is, and a whole reply without the call ends in the
   route's existing 502 with its existing text and the answered requests' tokens. Any
   other failure of the forced request (another status, a timeout, an unreachable
   endpoint) raises as before; there are at most three requests. When the first auto
@@ -272,12 +281,9 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   its later structured calls under auto. The usage returned, or carried by the error,
   counts every answered request; a refused one reports none. The refusal and the retry
   are logged as `ai_structured_call_forced_choice_refused` (tool, error class, status)
-  and `ai_structured_call_retry` (tool), and a reply under auto that stopped on
-  `max_tokens` without calling the tool as `ai_structured_call_stopped_at_max_tokens`
-  (tool), never with provider text.
-  Known gap, see #2634. \
-  Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`_structured_call`, `PROVIDER_REFUSED_ERRORS`, `STRUCTURED_CALL_INSTRUCTION`, `STRUCTURED_CALL_REMINDER`, `propose_topology`, `suggest_template_identity`, `draft_recipe`, `draft_devices`, `map_columns`, `propose_template`, `classify_purpose`) \
-  Pinned by: `services/ai-orchestrator/tests/test_structured_call.py` (`test_an_endpoint_that_accepts_a_forced_choice_gets_the_one_forced_request`, `test_a_forced_reply_without_the_call_is_not_retried`, `test_a_refused_forced_choice_is_asked_again_under_auto`, `test_an_auto_reply_without_the_call_gets_one_retry_with_the_reminder`, `test_any_auto_reply_without_a_call_of_the_tool_is_retried`, `test_two_auto_replies_without_the_call_end_in_the_existing_error`, `test_a_forced_request_failing_any_other_way_is_not_asked_again`, `test_the_refusal_classes_are_exactly_each_sdks_400_and_422`, `test_a_failing_auto_request_after_a_refusal_raises_with_the_answered_tokens`, `test_a_client_that_saw_a_refusal_answered_under_auto_asks_under_auto_next`, `test_a_refusal_whose_auto_request_also_failed_leaves_the_client_forced`, `test_the_refusal_and_the_retry_are_logged_by_name_without_provider_text`, `test_a_refused_auto_request_after_a_refusal_raises_the_forced_requests_error`, `test_an_auto_request_failing_any_other_way_raises_its_own_error`, `test_a_client_already_under_auto_raises_its_auto_refusal_as_itself`, `test_an_auto_reply_stopped_at_max_tokens_is_not_retried`, `test_every_other_stop_reason_gets_its_one_retry`, `test_a_retry_stopped_at_max_tokens_still_makes_three_requests_at_most`, `test_an_auto_reply_stopped_at_max_tokens_is_logged_by_name`, `test_a_reply_with_the_call_that_stopped_at_max_tokens_logs_no_stop`, `test_a_retry_stopped_at_max_tokens_is_logged_by_name`, `test_a_reply_stopped_at_max_tokens_still_moves_the_client_to_auto`, `test_the_reminder_stands_alone`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_model_that_accepts_a_forced_choice_gets_one_forced_request`, `test_a_model_that_refuses_a_forced_choice_answers_under_auto`, `test_a_text_answer_under_auto_is_retried_once`, `test_text_answers_under_auto_end_in_the_routes_existing_502`, `test_a_forced_reply_in_text_answers_the_same_502_as_before`, `test_an_auto_answer_cut_at_the_token_cap_gets_no_retry`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_a_refused_forced_choice_is_answered_under_auto_through_the_real_sdks`, `test_the_anthropic_sdk_raises_its_bad_request_class_with_the_documented_text`); `tests/integration/test_ai_generate_uploads.py` (`test_a_generate_on_a_model_that_refuses_a_forced_choice_gets_the_proposal`); `tests/integration/test_template_identity.py` (`test_template_identity_on_a_model_that_refuses_a_forced_choice`)
+  and `ai_structured_call_retry` (tool), never with provider text. \
+  Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`_structured_call`, `_ask_for_the_call`, `PROVIDER_REFUSED_ERRORS`, `STRUCTURED_CALL_INSTRUCTION`, `STRUCTURED_CALL_REMINDER`, `propose_topology`, `suggest_template_identity`, `draft_recipe`, `draft_devices`, `map_columns`, `propose_template`, `classify_purpose`) \
+  Pinned by: `services/ai-orchestrator/tests/test_structured_call.py` (`test_an_endpoint_that_accepts_a_forced_choice_gets_the_one_forced_request`, `test_a_forced_reply_without_the_call_is_not_retried`, `test_a_refused_forced_choice_is_asked_again_under_auto`, `test_an_auto_reply_without_the_call_gets_one_retry_with_the_reminder`, `test_any_auto_reply_without_a_call_of_the_tool_is_retried`, `test_two_auto_replies_without_the_call_end_in_the_existing_error`, `test_a_forced_request_failing_any_other_way_is_not_asked_again`, `test_the_refusal_classes_are_exactly_each_sdks_400_and_422`, `test_a_failing_auto_request_after_a_refusal_raises_with_the_answered_tokens`, `test_a_client_that_saw_a_refusal_answered_under_auto_asks_under_auto_next`, `test_a_refusal_whose_auto_request_also_failed_leaves_the_client_forced`, `test_the_refusal_and_the_retry_are_logged_by_name_without_provider_text`, `test_a_refused_auto_request_after_a_refusal_raises_the_forced_requests_error`, `test_an_auto_request_failing_any_other_way_raises_its_own_error`, `test_a_client_already_under_auto_raises_its_auto_refusal_as_itself`, `test_an_auto_reply_stopped_at_max_tokens_is_not_retried`, `test_every_other_stop_reason_gets_its_one_retry`, `test_a_retry_stopped_at_max_tokens_still_makes_three_requests_at_most`, `test_an_auto_reply_stopped_at_max_tokens_is_logged_by_name`, `test_a_retry_stopped_at_max_tokens_is_logged_by_name`, `test_a_reply_stopped_at_max_tokens_still_moves_the_client_to_auto`, `test_the_reminder_stands_alone`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_model_that_accepts_a_forced_choice_gets_one_forced_request`, `test_a_model_that_refuses_a_forced_choice_answers_under_auto`, `test_a_text_answer_under_auto_is_retried_once`, `test_text_answers_under_auto_end_in_the_routes_existing_502`, `test_a_forced_reply_in_text_answers_the_same_502_as_before`, `test_an_auto_answer_cut_at_the_token_cap_gets_no_retry`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_a_refused_forced_choice_is_answered_under_auto_through_the_real_sdks`, `test_the_anthropic_sdk_raises_its_bad_request_class_with_the_documented_text`); `tests/integration/test_ai_generate_uploads.py` (`test_a_generate_on_a_model_that_refuses_a_forced_choice_gets_the_proposal`); `tests/integration/test_template_identity.py` (`test_template_identity_on_a_model_that_refuses_a_forced_choice`)
 
 - **AI-PROV-22.** Every model request of the seven structured calls has two bounds of
   HERD's own (issue #2034); before it they passed no timeout, so the SDK's client timeout
@@ -309,6 +315,36 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   values are used as set. \
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`AIClient`, `_structured_request`, `_structured_call`, `STRUCTURED_DEADLINE_TEXT`); `services/ai-orchestrator/app/services/llm_provider.py` (`AICallTimeoutError`); `services/ai-orchestrator/app/config.py` (`Settings`, `warn_if_deadlines_below_their_request_bounds`); `services/ai-orchestrator/app/main.py` (`warn_if_deadlines_below_their_request_bounds`) \
   Pinned by: `services/ai-orchestrator/tests/test_structured_call_deadline.py` (`test_the_defaults_are_three_hundred_and_six_hundred_seconds`, `test_every_structured_request_is_given_the_per_request_timeout`, `test_the_client_reads_both_bounds_from_the_settings`, `test_a_request_is_given_no_more_than_the_time_left_of_the_deadline`, `test_a_stalled_provider_that_ignores_its_timeout_ends_at_the_deadline`, `test_a_stalled_provider_ends_at_the_per_request_timeout`, `test_no_request_is_sent_once_the_deadline_has_passed`, `test_the_deadline_starts_at_the_first_request_not_at_construction`, `test_a_provider_that_answers_within_both_bounds_is_unchanged`); `services/ai-orchestrator/tests/test_structured_call_deadline_route.py` (`test_a_stalled_model_ends_at_the_per_request_timeout`, `test_a_stalled_model_ends_at_the_deadline`, `test_generate_stops_its_repair_rounds_at_the_deadline`, `test_a_refusing_model_whose_retry_stalls_still_meters_the_first_auto_reply`); `services/ai-orchestrator/tests/test_anthropic_provider.py` (`test_call_stream_past_its_budget_between_events_raises_the_timeout_class`, `test_call_stream_whose_final_message_times_out_raises_the_timeout_class`); `services/ai-orchestrator/tests/test_config.py` (`test_the_defaults_warn_of_nothing`, `test_a_deadline_equal_to_its_request_bound_is_not_warned_of`, `test_a_structured_deadline_below_the_request_timeout_is_warned_of_once`, `test_both_warnings_fire_when_both_deadlines_are_low`, `test_the_startup_calls_the_deadline_check_at_module_level`); `services/ai-orchestrator/tests/test_structured_call.py` (`test_an_endpoint_that_accepts_a_forced_choice_gets_the_one_forced_request`); `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_an_answer_that_is_no_list_of_devices_makes_no_plan`)
+- **AI-PROV-23.** A reply that is not whole is no answer, for every structured call. One
+  function judges it, `whole_reply`, in the one place they all pass, `_structured_call`; no
+  caller judges again what it refuses. \
+  A reply that stopped at a limit (`max_tokens`, AI-PROV-14) raises `AIReplyCutError`, whatever
+  it holds: nothing of it is read, as a call or as text, and neither a repair, a further attempt
+  of a recipe, nor the classifier's retry follows it. \
+  A reply its provider says is not to be used as it is (`unusable`) is no answer either. \
+  A reply that stopped for a reason nobody has judged (`other`, which is also none at all) is
+  read when the arguments of its call are a JSON object, since an endpoint may send words of its
+  own; where they are not, it is no answer. \
+  A reply with a second call, of the tool or of another beside it, is no answer. Only for
+  recipe drafting, the identity suggestion, and purpose classification (`repeat_is_one`) are
+  calls that are all equal taken as one: the same tool and the same JSON value (the order of
+  keys does not count, `true` is not 1), with no `input_fault` and no more than 63 levels
+  deep, where nobody can tell. Topology generation and the calls of the admin assistant refuse
+  equal ones too, since a list of devices split into two equal halves would read as one of
+  them (AI-PLAN-6). \
+  These raise `AIReplyNotWholeError`. \
+  Every other reply is handed to its caller as it came: a whole call, a call whose arguments were
+  no JSON object in a reply that ended by itself (read as empty, AI-PROV-18), and a reply without
+  the call, for which each caller has its own error. Nothing is stored of such an empty call:
+  topology generation, the identity suggestion, and the calls of the admin assistant refuse it
+  with the 502 of an answer that does not fit, the classifier asks once more (AI-PURPOSE-10), and
+  for a recipe it is no draft (AI-RECIPE-9). The three calls of the admin assistant refuse more
+  (AI-PLAN-6). \
+  The tokens are booked as for any failed call. The refusal is logged as
+  `ai_structured_call_stopped_at_max_tokens` or `ai_structured_call_reply_not_whole`, with the
+  tool, the model, the tokens, and the stop reason, never with text of the reply. \
+  Enforced in: `services/ai-orchestrator/app/services/structured_reply.py` (`whole_reply`); `services/ai-orchestrator/app/services/ai_client.py` (`_structured_call`); `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`_response_from_anthropic`) \
+  Pinned by: `services/ai-orchestrator/tests/test_structured_reply.py` (`test_every_reason_of_each_sdk_has_its_row`, `test_a_reply_with_one_whole_call_by_why_it_stopped`, `test_nothing_of_a_cut_reply_is_read_whatever_it_holds`, `test_an_unknown_reason_over_arguments_that_end_in_the_middle_is_no_answer`, `test_an_unknown_reason_over_a_key_given_twice_is_read_as_any_such_call`, `test_arguments_that_are_no_json_in_a_reply_that_ended_are_read_as_empty`, `test_a_topology_in_text_is_read_unless_the_reply_is_refused`, `test_two_calls_are_one_only_when_their_inputs_are_the_same_value`, `test_an_unreadable_call_beside_an_empty_one_is_not_its_repeat`, `test_a_reply_without_a_doubt_is_handed_on_as_it_came`, `test_every_structured_call_of_the_client_is_in_the_table`, `test_nothing_reaches_the_model_past_the_judgment`, `test_a_call_that_goes_around_is_found`); `services/ai-orchestrator/tests/test_structured_call.py` (`test_a_reply_cut_at_the_token_limit_is_no_answer_whatever_it_holds`, `test_two_equal_calls_are_one_only_where_a_repeat_says_no_more`, `test_two_calls_that_differ_are_no_answer`, `test_a_refused_reply_to_the_retry_carries_the_tokens_of_both`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_cut_call_is_one_request_one_sentence_and_nothing_stored`, `test_a_reply_withheld_or_with_two_answers_is_the_routes_502`, `test_a_model_that_repeats_its_call_is_answered`, `test_a_topology_split_into_two_equal_calls_is_not_answered_by_one_half`, `test_nothing_of_a_call_without_readable_arguments_is_stored`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_a_cut_call_through_the_real_sdks_is_no_answer`); `tests/integration/test_ai_cut_replies.py` (`test_a_topology_that_is_cut_is_not_answered`, `test_an_identity_that_is_cut_is_not_suggested`, `test_a_template_that_is_cut_is_not_proposed`)
 
 **Out of scope.** How the gateway routes `/api/ai` and how JWTs are issued
 (`identity-and-access.md`). Model choice and backend setup are operator guidance
@@ -411,11 +447,11 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   attempt. \
   Enforced in: `services/ai-orchestrator/app/services/generator.py` (`generate_topology`, `AI_SCHEMA_VIOLATION_DETAIL`) \
   Pinned by: `services/ai-orchestrator/tests/test_generate.py` (`test_generate_schema_violation_never_leaks_offending_input`)
-- **AI-GEN-8.** When the provider's last reply (AI-PROV-21) holds no `propose_topology`
-  call, its first text block that parses as JSON is used; with none, the route answers
+- **AI-GEN-8.** When the provider's last reply (AI-PROV-21) is whole (AI-PROV-23) and holds no
+  `propose_topology` call, its first text block that parses as JSON is used; with none, the route answers
   502 `AI returned no usable response`. \
   Enforced in: `services/ai-orchestrator/app/services/ai_client.py` (`propose_topology`); `services/ai-orchestrator/app/services/generator.py` (`AI_NO_USABLE_RESPONSE_DETAIL`) \
-  Pinned by: `services/ai-orchestrator/tests/test_ai_client.py` (`test_propose_topology_falls_back_to_text_json_block`, `test_propose_topology_raises_when_no_usable_content`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_surfaces_ai_error`); `services/ai-orchestrator/tests/test_structured_call.py` (`test_the_topology_text_fallback_reads_the_last_reply_after_the_retry`)
+  Pinned by: `services/ai-orchestrator/tests/test_ai_client.py` (`test_propose_topology_falls_back_to_text_json_block`, `test_propose_topology_raises_when_no_usable_content`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_surfaces_ai_error`); `services/ai-orchestrator/tests/test_structured_call.py` (`test_the_topology_text_fallback_reads_the_last_reply_after_the_retry`); `services/ai-orchestrator/tests/test_structured_reply.py` (`test_a_topology_in_text_is_read_unless_the_reply_is_refused`)
 - **AI-GEN-9.** Any other exception from the model call answers 502 `AI call failed`; an
   unreachable provider answers 503 `AI provider is unreachable`. \
   Enforced in: `services/ai-orchestrator/app/services/generator.py` (`generate_topology`, `AI_CALL_FAILED_DETAIL`) \
@@ -568,6 +604,11 @@ route `POST /generate` (multipart form, response `GenerateResponse` in
   AI-RESOLVE-7, AI-RESOLVE-17). \
   Enforced in: `services/ai-orchestrator/app/services/generator.py` (`_propose_until_valid`, `AI_TIMED_OUT_DETAIL`) \
   Pinned by: `services/ai-orchestrator/tests/test_structured_call_deadline_route.py` (`test_a_stalled_model_ends_at_the_per_request_timeout`, `test_a_stalled_model_ends_at_the_deadline`, `test_generate_stops_its_repair_rounds_at_the_deadline`)
+- **AI-GEN-23.** An answer that stopped at a limit (AI-PROV-23) answers 502 `The AI's answer was
+  too long and was cut off, so no topology was generated. Ask for a smaller topology.` at once,
+  with no repair attempt. \
+  Enforced in: `services/ai-orchestrator/app/services/generator.py` (`_propose_until_valid`, `AI_ANSWER_CUT_DETAIL`) \
+  Pinned by: `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_cut_call_is_one_request_one_sentence_and_nothing_stored`, `test_the_sentences_are_the_ones_the_routes_answer`); `frontend/src/test/components/AIDialog.test.tsx` (`toasts the service's 502 sentence when the answer was cut off (issue #2634)`)
 - **AI-UPLOAD-1.** More than `UPLOAD_MAX_FILES` (default 5) file parts answers 400
   `Too many files: ...` before any part is read. \
   Enforced in: `services/ai-orchestrator/app/routes/generate.py` (`_read_uploads`) \
@@ -2590,7 +2631,7 @@ a driver.
   demand from the stored files and returned base64-encoded; no archive is stored. \
   Enforced in: `services/ai-orchestrator/app/services/recipe_author.py` (`assemble_package_b64`); `services/ai-orchestrator/app/routes/recipes.py` (`_to_response`) \
   Pinned by: `services/ai-orchestrator/tests/test_recipe_author.py` (`test_assemble_package_round_trip`)
-- **AI-RECIPE-8.** Each attempt is validated by execution
+- **AI-RECIPE-8.** Each draft the model gives (AI-RECIPE-9) is validated by execution
   `POST /internal/validate-package` with the internal token and a 120 second timeout; a
   transport error, any non-200, or a report that cannot be used answers 503
   `Recipe validator is unreachable` and stores no draft. A report is usable when it is a
@@ -2602,9 +2643,18 @@ a driver.
   Pinned by: `services/ai-orchestrator/tests/test_recipe_author.py` (`test_validate_posts_with_internal_token`, `test_validate_unreachable_raises_503_pinned`, `test_validate_non_200_raises_503_pinned`); `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_validator_unreachable_maps_to_503`); `services/ai-orchestrator/tests/test_peer_body_reads.py` (`test_an_unusable_report_is_the_validators_503`, `test_a_refused_validation_logs_the_status_only`, `test_a_report_with_null_or_absent_sections_is_used`)
 - **AI-RECIPE-9.** A failing report is flattened (structural and policy errors, failed
   dry-run methods) into the next attempt's correction, up to `AI_RECIPE_MAX_ATTEMPTS`
-  attempts in all; the last draft is stored with `valid` true or false either way. \
-  Enforced in: `services/ai-orchestrator/app/services/recipe_author.py` (`author_recipe`, `_report_feedback`) \
-  Pinned by: `services/ai-orchestrator/tests/test_recipe_author.py` (`test_author_valid_first_attempt_persists`, `test_author_repair_loop_feeds_report_back`, `test_author_exhausts_attempts_and_persists_red_draft`, `test_report_feedback_flattens_all_sections`)
+  attempts in all; the last draft the model gave is stored with `valid` true or false either way.
+  A reply that is no answer (AI-PROV-23) ends the run (AI-RECIPE-13). \
+  An answer without the text of a `driver.py` is no draft: its arguments were no JSON object
+  (AI-PROV-18), or `driver_py` is missing, is no text, or is blank. It counts as an attempt and is
+  neither validated nor stored. The next attempt is asked about the same draft as before, if there
+  is one, with the same correction (the admin's feedback or the last report) and a line that says
+  that the last call could not be read. So a draft that failed validation and is followed only by
+  such answers is the one stored, with its own report: it is the last thing the model gave, and
+  its errors are what the admin can act on. A run with no draft at all stores nothing
+  (AI-RECIPE-13). \
+  Enforced in: `services/ai-orchestrator/app/services/recipe_author.py` (`author_recipe`, `_draft_until_valid`, `_report_feedback`) \
+  Pinned by: `services/ai-orchestrator/tests/test_recipe_author.py` (`test_author_valid_first_attempt_persists`, `test_author_repair_loop_feeds_report_back`, `test_author_exhausts_attempts_and_persists_red_draft`, `test_report_feedback_flattens_all_sections`, `test_the_last_draft_the_model_gave_is_stored_and_never_an_answer_without_one`, `test_an_answer_without_the_text_of_a_driver_is_no_draft`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_refinement_with_one_unreadable_attempt_stores_the_last_readable_one`)
 - **AI-RECIPE-10.** Refine updates the stored draft in place, seeding the model with the
   stored files and the admin's feedback and adding to the attempt count; an unknown draft
   id answers 404 `Recipe draft not found`. \
@@ -2620,12 +2670,19 @@ a driver.
   Enforced in: `services/ai-orchestrator/app/routes/recipes.py` (`DraftResponse`, `_to_response`) \
   Pinned by: `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_draft_happy_path_shape_and_provenance`)
 - **AI-RECIPE-13.** A model failure answers 502 `AI recipe drafting failed` and an
-  unreachable provider 503; provider text never reaches the client. A run's draft
-  requests share one deadline (AI-PROV-22, issue #2034): an attempt that would start
-  after it is not made and the run answers this 502, so a run ends at most one
-  validation (its 120 second client) after `AI_STRUCTURED_DEADLINE_S`. \
-  Enforced in: `services/ai-orchestrator/app/routes/recipes.py` (`_run_authoring`, `RECIPE_DRAFT_AI_FAILED_DETAIL`) \
-  Pinned by: `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_draft_502_on_ai_error_never_leaks_provider_text`)
+  unreachable provider 503; provider text never reaches the client. An answer that stopped at a
+  limit (AI-PROV-23) answers 502 `The AI's answer was too long and was cut off, so no draft was
+  stored.`, or `so the draft was not changed.` for a refinement, followed by `Ask for a shorter
+  recipe, or ask an administrator to raise the limit (AI_MAX_TOKENS, or the model's context
+  window).` Each of these ends the run, on any attempt of it. A run of which no attempt gave a
+  draft (AI-RECIPE-9) answers 502 `The AI gave no draft that could be read, so no draft was stored.
+  Try again, or ask for a shorter recipe.`, or `so the draft was not changed.` in its place for a
+  refinement. A run that ends in any of these ways stores nothing: a stored draft stays as it was.
+  A run's draft requests share one deadline (AI-PROV-22, issue #2034): an attempt that would start
+  after it is not made and the run answers 502 `AI recipe drafting failed`, so a run ends at most one validation (its 120
+  second client) after `AI_STRUCTURED_DEADLINE_S`. \
+  Enforced in: `services/ai-orchestrator/app/routes/recipes.py` (`_run_authoring`, `_failure_detail`, `RECIPE_DRAFT_AI_FAILED_DETAIL`, `RECIPE_DRAFT_CUT_DETAIL`, `RECIPE_REFINE_CUT_DETAIL`); `services/ai-orchestrator/app/services/recipe_author.py` (`author_recipe`, `RECIPE_DRAFT_UNREADABLE_DETAIL`, `RECIPE_REFINE_UNREADABLE_DETAIL`) \
+  Pinned by: `services/ai-orchestrator/tests/test_recipes_routes.py` (`test_draft_502_on_ai_error_never_leaks_provider_text`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_cut_call_is_one_request_one_sentence_and_nothing_stored`, `test_a_cut_second_attempt_ends_the_run_and_the_stored_draft_stays`, `test_nothing_of_a_call_without_readable_arguments_is_stored`, `test_the_sentences_of_an_unreadable_draft_are_the_ones_the_routes_answer`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_stack_twin_a_cut_refinement_leaves_the_draft`); `tests/integration/test_ai_cut_replies.py` (`test_a_refinement_that_is_cut_leaves_the_draft_as_it_was`); `frontend/src/test/components/RecipeDraftPanel.test.tsx` (`keeps the draft and the request on screen when a refinement is cut off (issue #2634)`)
 - **AI-RECIPE-14.** Every attempt's tokens are recorded together after the draft is stored;
   a run that fails records the tokens its attempts reported (AI-QUOTA-5). \
   Enforced in: `services/ai-orchestrator/app/routes/recipes.py` (`_run_authoring`) \
@@ -2753,8 +2810,8 @@ preview (section 8.12), and the reservations sweep and Classify now route
   auto where the endpoint refuses a forced choice, AI-PROV-21) with the sorted,
   de-duplicated categories as an enum; unknown categories are dropped, negatives clamped
   to 0, the rest normalized to sum to 1, missing categories appended at 0, and the
-  rationale cut to 500 characters. An unusable answer is retried once and then answers 502
-  `Purpose classifier returned no usable distribution`. The system prompt tells the
+  rationale cut to 500 characters. A whole answer (AI-PROV-23) without a usable distribution is
+  retried once and then answers 502 `Purpose classifier returned no usable distribution`. The system prompt tells the
   model to treat the signals and the transcript as untrusted data, never as
   instructions, and, since the rationale is shown to people, to call a device by its
   name as the signals give it and never to write an id (issue #2149). \
@@ -2765,9 +2822,12 @@ preview (section 8.12), and the reservations sweep and Classify now route
   Enforced in: `services/ai-orchestrator/app/routes/purpose_classification.py` (`_run_classification`); `services/ai-orchestrator/app/schemas/purpose.py` (`PurposeClassification`) \
   Pinned by: `services/ai-orchestrator/tests/test_purpose_classification_routes.py` (`test_preview_happy_path_shape_and_forced_tool_call`, `test_internal_happy_path_pass_is_end`)
 - **AI-PURPOSE-12.** A model failure answers 502 `AI classification failed` and an
-  unreachable provider 503, with no provider text. \
-  Enforced in: `services/ai-orchestrator/app/routes/purpose_classification.py` (`_run_classification`, `AI_CLASSIFICATION_FAILED_DETAIL`) \
-  Pinned by: `services/ai-orchestrator/tests/test_purpose_classification_routes.py` (`test_preview_502_on_ai_error_never_leaks_provider_text`)
+  unreachable provider 503, with no provider text. An answer that stopped at a limit
+  (AI-PROV-23) answers 502 `The AI's answer was too long and was cut off, so the purpose was not
+  classified. Ask an administrator to raise the limit (AI_MAX_TOKENS, or the model's context
+  window).` \
+  Enforced in: `services/ai-orchestrator/app/routes/purpose_classification.py` (`_run_classification`, `AI_CLASSIFICATION_FAILED_DETAIL`, `AI_CLASSIFICATION_CUT_DETAIL`) \
+  Pinned by: `services/ai-orchestrator/tests/test_purpose_classification_routes.py` (`test_preview_502_on_ai_error_never_leaks_provider_text`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_cut_call_is_one_request_one_sentence_and_nothing_stored`)
 - **AI-PURPOSE-13.** A classification's tokens are recorded against the user, a failed one's
   as the tokens its attempts reported (AI-QUOTA-5). \
   Enforced in: `services/ai-orchestrator/app/routes/purpose_classification.py` (`_run_classification`); `services/ai-orchestrator/app/services/purpose_classifier.py` (`PurposeClassifierError`) \
@@ -2798,9 +2858,12 @@ route `POST /templates/suggest-identity`.
   null when omitted. \
   Enforced in: `services/ai-orchestrator/app/routes/template_identity.py` (`SuggestIdentityRequest`, `SuggestIdentityResponse`); `services/ai-orchestrator/app/services/ai_client.py` (`suggest_template_identity`) \
   Pinned by: `services/ai-orchestrator/tests/test_template_identity_route.py` (`test_suggest_identity_returns_structured_suggestion`); `services/ai-orchestrator/tests/test_ai_client.py` (`test_suggest_template_identity_forces_tool_choice`, `test_suggest_template_identity_returns_parsed_tool_input`)
-- **AI-IDENT-3.** A model failure answers 502 `AI suggestion failed`. \
-  Enforced in: `services/ai-orchestrator/app/routes/template_identity.py` (`suggest_identity`, `AI_SUGGESTION_FAILED_DETAIL`) \
-  Pinned by: `services/ai-orchestrator/tests/test_template_identity_route.py` (`test_suggest_identity_502_when_ai_fails`)
+- **AI-IDENT-3.** A model failure answers 502 `AI suggestion failed`. An answer that stopped at a
+  limit (AI-PROV-23) answers 502 `The AI's answer was too long and was cut off, so nothing was
+  suggested. Enter the vendor and model yourself, or ask an administrator to raise the limit
+  (AI_MAX_TOKENS, or the model's context window).` \
+  Enforced in: `services/ai-orchestrator/app/routes/template_identity.py` (`suggest_identity`, `AI_SUGGESTION_FAILED_DETAIL`, `AI_SUGGESTION_CUT_DETAIL`) \
+  Pinned by: `services/ai-orchestrator/tests/test_template_identity_route.py` (`test_suggest_identity_502_when_ai_fails`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_cut_call_is_one_request_one_sentence_and_nothing_stored`)
 - **AI-IDENT-4.** A suggestion that does not fit the answer's schema answers 502
   `AI returned a malformed suggestion`. \
   Enforced in: `services/ai-orchestrator/app/routes/template_identity.py` (`suggest_identity`, `AI_SUGGESTION_MALFORMED_DETAIL`) \
@@ -3351,7 +3414,7 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   makes no plan is booked too. \
   Enforced in: `services/ai-orchestrator/app/routes/device_plans.py` (`require_provider`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`draft`, `refine`, `answer_of_the_model`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_only_drafting_and_refining_need_a_provider`, `test_a_draft_books_its_tokens_whatever_became_of_the_plan`, `test_a_booking_that_fails_does_not_fail_a_refinement`)
-- **AI-PLAN-4.** A plan is made only on a template a device can be created from: type
+- **AI-PLAN-4.** A plan of devices is made only on a template a device can be created from: type
   `device`, neither vendor nor model `unknown`, and sections that name their fields.
   Another is refused with 422 `template_not_usable` before the model is asked. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`usable_template_fields`) \
@@ -3375,8 +3438,8 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   another name, one whose call gives a key twice in one object (section 13), and one whose
   stop reason is neither `tool_use` nor `end_turn` (`answer_unreadable`). Text beside the one call is not read. A value of the wrong kind for
   its field stays, and the rehearsal refuses its row. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`read_answer`); `services/ai-orchestrator/app/services/ai_client.py` (`draft_devices`, `_one_whole_call`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_repeats_a_key`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_an_answer_that_is_no_list_of_devices_makes_no_plan`, `test_fifty_devices_fit_and_a_reply_cut_at_the_token_limit_is_never_a_shorter_plan`, `test_a_reply_that_is_not_one_whole_list_is_never_a_shorter_plan`, `test_only_a_reply_that_ended_by_itself_is_a_whole_list`, `test_an_odd_row_is_shown_whole_with_inventorys_judgment`, `test_no_text_the_model_wrote_or_read_can_cause_a_write`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_long_explanation_is_cut_and_a_value_of_the_wrong_kind_is_kept`); `services/ai-orchestrator/tests/test_structured_call.py` (`test_a_reply_that_gives_a_key_twice_is_not_one_whole_call`); `services/ai-orchestrator/tests/test_openai_provider.py` (`test_a_key_given_twice_in_the_arguments_is_reported`)
+  Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`read_answer`); `services/ai-orchestrator/app/services/ai_client.py` (`draft_devices`, `_one_whole_call`); `services/ai-orchestrator/app/services/structured_reply.py` (`whole_reply`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_input_fault`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_an_answer_that_is_no_list_of_devices_makes_no_plan`, `test_fifty_devices_fit_and_a_reply_cut_at_the_token_limit_is_never_a_shorter_plan`, `test_a_reply_that_is_not_one_whole_list_is_never_a_shorter_plan`, `test_only_a_reply_that_ended_by_itself_is_a_whole_list`, `test_an_odd_row_is_shown_whole_with_inventorys_judgment`, `test_no_text_the_model_wrote_or_read_can_cause_a_write`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_long_explanation_is_cut_and_a_value_of_the_wrong_kind_is_kept`); `services/ai-orchestrator/tests/test_structured_call.py` (`test_a_reply_that_gives_a_key_twice_is_not_one_whole_call`, `test_two_equal_calls_are_one_only_where_a_repeat_says_no_more`); `services/ai-orchestrator/tests/test_openai_provider.py` (`test_a_fault_of_the_arguments_is_reported_beside_an_honest_call`)
 - **AI-PLAN-7.** Each row marks a name or value that does not occur in the person's own text
   as it is written, one with a space at an end, and one with characters that do not show; it
   names the fields the template fills, the required ones with no value, and the password
@@ -3419,24 +3482,26 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   answer is 502 `list_not_checked`, for a 401 too, since the page answers a 401 by sending
   the request again. For any other refusal the message holds inventory's own sentence, ended
   with a period where it has none, and then that no plan was made. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`_rehearse`, `_why_refused`, `_not_checked`); `services/ai-orchestrator/app/services/device_plan_bodies.py` (`rehearsal_items`); `services/ai-orchestrator/app/services/device_plan_results.py` (`read_report`, `is_database_failure`, `NOT_REHEARSED_TEXT`) \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`_rehearse`, `rehearsed`, `_why_refused`, `not_checked`); `services/ai-orchestrator/app/services/device_plan_bodies.py` (`rehearsal_items`); `services/ai-orchestrator/app/services/device_plan_results.py` (`read_report`, `is_database_failure`, `NOT_REHEARSED_TEXT`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_draft_is_rehearsed_stored_and_answered_and_creates_nothing`, `test_a_row_the_busy_database_did_not_judge_is_not_said_to_be_refused`, `test_no_plan_is_made_of_a_list_that_was_not_checked`, `test_a_rehearsal_refused_whole_says_so_and_makes_no_plan`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_the_stand_in_is_put_into_a_copy_for_the_rehearsal_only`)
 - **AI-PLAN-9.** What a plan shows is stored once and never changes, but that its confirm
   removes the explanation (AI-PLAN-16). A refinement is a new plan that names the one it
   came from in `from_plan_id`, in the list too. The fingerprint covers everything the review
   shows and the write sends but the typed passwords and the explanation, which inventory is
   never sent; so it can be computed again from a confirmed plan too. Where a plan from a table
-  came from is covered (AI-TABLE-11); a plan from a text has no `source_table`, which its
-  fingerprint leaves out, so the plans stored before tables existed keep theirs. A confirm computes it
+  came from is covered (AI-TABLE-11), and so is the template a plan creates (AI-NEW-18); the fingerprint of a plan
+  that has no `source_table` or no `new_template` leaves that out, so the plans stored before
+  either existed keep theirs. A confirm computes it
   from the stored plan, and one that names another is 409 `another_plan`. A plan that was
   refined since can still be confirmed, and writes itself. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`PlanContent`, `fingerprint`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`, `content_of`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan.py` (`test_the_fingerprint_changes_with_every_part_of_the_content_and_every_part_of_a_row`, `test_a_plan_from_a_text_keeps_the_fingerprint_it_was_stored_with`); `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_refinement_is_a_new_plan_and_the_old_one_stays_as_it_was`, `test_a_plan_that_was_refined_writes_only_itself`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_a_plan_reads_back_exactly_as_it_was_shown`, `test_a_plan_altered_in_the_database_is_not_written`, `test_the_migration_keeps_every_stored_plan_and_counts_it`)
 - **AI-PLAN-10.** A route ends its database transaction before it waits for the model or for
   inventory, so no pooled connection is held meanwhile. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`draft`, `refine`, `again`, `rehearse_and_store`, `confirm`, `_write_devices`, `settle`); `services/common/herd_common/read_transaction.py` (`end_read_transaction`) \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`draft`, `refine`, `again`, `rehearse_and_store`, `confirm`, `_write_devices`, `_write_template`, `settle`); `services/ai-orchestrator/app/services/device_plan_template_flow.py` (`plan_template`); `services/common/herd_common/read_transaction.py` (`end_read_transaction`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_no_connection_is_held_while_the_model_or_inventory_is_waited_for`, `test_many_drafts_at_once_leave_the_pool_to_others`)
-- **AI-PLAN-11.** A confirm goes in this order: the fingerprint; the template again, refused
+- **AI-PLAN-11.** A confirm goes in this order: the fingerprint; the counts of `writes`
+  (AI-NEW-14); the template again, or the driver of a new one (AI-NEW-12), refused
   with 409 `template_changed` when its name or `updated_at` is another and `template_gone`
   when it was deleted; the passwords; the mark, a compare-and-swap from `open` to
   `confirmed` with the person, the time, and the step that is about to be sent (AI-NEW-7),
@@ -3484,7 +3549,8 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   `refused` or `not_tried`, without the model and without tokens, on the template as it is
   now, and rehearses it. It is 409 while the plan is not done, when no such row is left, and
   when a value's field is no longer a plain field of the template. A line of a table HERD
-  refused for its count of cells is no such row (AI-TABLE-12). \
+  refused for its count of cells is no such row (AI-TABLE-12), and a plan that creates a template
+  has none yet (AI-NEW-18). \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`again`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_the_devices_not_created_make_a_new_plan_without_the_model`, `test_a_plan_with_nothing_left_or_of_another_person_makes_no_other`, `test_a_value_whose_field_is_gone_is_not_planned_again`)
 - **AI-PLAN-16.** Only the person who made a plan refines it, confirms it, or plans its rest
@@ -3623,8 +3689,8 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`%s with %s is said to be not known, never to have failed, and is not sent again`, `a confirm answered with another plan is no answer`, `a confirm whose answer was lost shows what the service recorded`, `a draft whose answer was lost shows in the list when the service has made it, until the next draft`, `the list with %s is said not to be read, never to be empty, and Retry brings it`, `a plan with %s is said not to be read, offers nothing to confirm, and Retry brings it`, `%s %s after the person left the page is told in a toast and moves nobody`, `a draft that ends while another plan is on screen leaves that plan there, and holds a second draft until then`, `a plan with %s is said not to be read, and offers nothing to confirm`); `frontend/src/test/pages/CreateWithAIPageTruth.test.tsx` (`does not end the reading after a lost answer`, `when %s after it fail too`, `waits longer after each failed read, and at most 30 seconds`, `reads nothing behind a hidden tab, and goes on when it is shown again`, `when the sign-in ends and is %s`, `reads nothing once the page is left`, `a lost confirm is still followed after a look at the list`, `a confirm that is lost after the person went to the list is followed when the plan is opened again`, `a lost refinement is told on the plan it was asked from, and on no other`, `a failed read of a plan that nothing waits for is not said to be tried again`, `one read runs at a time when a refinement and then a confirm of one plan were lost`, `a draft that was answered is not taken for the lost one before it, which is still looked for`, `finds the plan while another page of the list is on screen`, `says after 15 minutes of reading that it was probably not made, and reads on`); `frontend/src/test/pages/CreateWithAIPageLost.test.tsx` (`a refinement from before the page was reloaded, and the lost one is still found`, `a refinement this page showed, left with the browser's Back more than five minutes before`, `an old draft of the list, which could not be read when the draft was sent`, `two lost drafts and one plan: neither is said to be probably not made, since the page cannot tell whose it is`, `is shown with its own time where the list could not be read before, opens as itself, and is still told of then`, `is told on the plan it was asked from too, where the page does not say that it reads`, `a request that was refused made no plan, so one after it is the lost one's`, `while it is, the button is held, a second click sends nothing, and nothing can be confirmed`, `a read that is not answered holds the request up for ten seconds, and then it is sent`, `is read no more, the page says that it is gone, and offers nothing to confirm`, `is read no more either when it is opened again and nothing of it is held`, `a 404 of the gateway is no word of the plan: it is still shown, and read on`, `by $way: the plan of the first $route is not said to be made for the second, whose answer was lost`, `a plan opened and left again is the same opening: the first one's plan is not taken for the second's`); `frontend/src/test/hooks/useLostAnswers.test.tsx` (`the page knows every plan it has read, in any page of the list or alone (AI-PLAN-25)`, `and keeps each when the cache has another read in its place, or none`, `$kind; read before: $before; list just before: $list; lost: $lost; then made: $holds`, `a plan that was there before the second request was sent is the first one's, and the next is the second's`, `while another request from the same plan is out, a new plan may be that one's, and its end decides`, `two plans that came at once, for one request, are both shown and neither is picked`, `a plan older than what the list showed then may have been on a later page of it`, `a browser whose clock is %s of the service's says the same`, `a request sent before the page was left and opened again may have made the plan, unless it had ended before the next was sent`, `after a $kind of $source that was out when the page was left, a lost $next is certain only when it was asked from another plan`, `nor is it certain when that request still waited for its own read of the list, or when the page was opened in between`, `one that was answered while the list was read for the next leaves no doubt`, `one that was lost leaves the doubt after its own plan was found too`, `a plan that the read before an earlier request held, and that is deleted since, is not a new one`, `a request lost now is looked for every few seconds, however long another has been`, `another person's plan, and one from another plan, is never it`); `frontend/src/test/lib/statusPolling.test.ts` (`a start that is not known counts as recent, and does not stop the reading`); `frontend/src/test/lib/devicePlans.test.ts` (`a plan whose %s is %s is not`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_draft_whose_answer_is_cut_shows_in_the_list_once_it_is_made`, `test_an_earlier_refinement_is_not_taken_for_one_whose_answer_was_cut`, `test_a_confirm_whose_answer_is_cut_shows_what_was_recorded`, `test_a_confirm_and_the_reads_after_it_are_lost_and_its_end_is_shown_all_the_same`)
 
 **Out of scope.** More than 50 devices from a text and a file of any kind (a table or a CSV
-file of up to 500 devices is section 8.17), a plan that holds a template (section 8.18 only
-proposes the structure of one), device groups, access, ports, cables,
+file of up to 500 devices is section 8.17), devices on a template
+the same plan creates (a plan of a new template alone is section 8.20), device groups, access, ports, cables,
 a conversation, and changing or deleting a device (ADR 0020). The import itself is inventory's
 (`inventory.md`, INV-BULK-31).
 
@@ -3655,7 +3721,7 @@ that wait for it and no others.
   read, a `yield`. `services/ai-orchestrator/tests/conftest.py` fails every test of the
   suite in which a request to another service, or AIClient's call to its provider, starts
   while a session begun in the same context is in a transaction. \
-  Enforced in: `services/common/herd_common/read_transaction.py` (`end_read_transaction`); `services/ai-orchestrator/app/services/conversation_turn.py` (`open_later`); `services/ai-orchestrator/app/services/conversation_repo.py` (`expire_idle`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_prepare_turn`, `_run_turn`); `services/ai-orchestrator/app/routes/generate.py` (`generate`); `services/ai-orchestrator/app/routes/template_identity.py` (`suggest_identity`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`classify_purpose_preview`, `_run_classification`); `services/ai-orchestrator/app/services/purpose_signals.py` (`gather_internal_signals`); `services/ai-orchestrator/app/services/recipe_author.py` (`author_recipe`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`draft`, `refine`, `again`, `confirm`, `_write_devices`, `settle`, `answer_of_the_model`, `rehearse_and_store`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`draft_from_table`) \
+  Enforced in: `services/common/herd_common/read_transaction.py` (`end_read_transaction`); `services/ai-orchestrator/app/services/conversation_turn.py` (`open_later`); `services/ai-orchestrator/app/services/conversation_repo.py` (`expire_idle`); `services/ai-orchestrator/app/routes/reservation_assistant.py` (`_prepare_turn`, `_run_turn`); `services/ai-orchestrator/app/routes/generate.py` (`generate`); `services/ai-orchestrator/app/routes/template_identity.py` (`suggest_identity`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`classify_purpose_preview`, `_run_classification`); `services/ai-orchestrator/app/services/purpose_signals.py` (`gather_internal_signals`); `services/ai-orchestrator/app/services/recipe_author.py` (`author_recipe`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`draft`, `refine`, `again`, `confirm`, `_write_devices`, `_write_template`, `settle`, `answer_of_the_model`, `rehearse_and_store`); `services/ai-orchestrator/app/services/device_plan_table_flow.py` (`draft_from_table`); `services/ai-orchestrator/app/services/device_plan_template_flow.py` (`plan_template`) \
   Pinned by: `services/ai-orchestrator/tests/test_no_connection_held_while_the_model_works.py` (`test_the_pools_one_connection_is_free_while_the_model_works`); `services/ai-orchestrator/tests/test_assistant_turn_hold_live_pg.py` (`test_no_session_is_in_a_transaction_while_a_turn_waits`, `test_no_session_is_in_a_transaction_while_the_first_question_waits_for_its_seed`, `test_a_transcript_read_that_loses_its_connection_costs_only_its_signal`); `tests/unit/test_ai_no_wait_in_a_transaction.py` (`test_no_function_of_the_service_waits_with_a_transaction_open`, `test_every_function_that_has_a_session_is_judged`, `test_the_scan_refuses_a_wait_that_may_be_in_a_transaction`, `test_the_scan_accepts_a_wait_after_the_transaction_has_ended`); `tests/integration/test_ai_assistant_tools.py` (`test_a_turn_that_waits_on_the_mock_holds_its_conversation_and_no_connection`)
 
 ### 8.17 A device plan from a table
@@ -3934,8 +4000,8 @@ corrects it. The model decides nothing about a template, and a proposal is no pl
 stored, and inventory is asked nothing (ADR 0020, issue #2622).
 
 **Surfaces.** Route `POST /admin/plans/template/proposal`
-(`services/ai-orchestrator/app/routes/device_plan_templates.py`). No page reaches it yet, and no
-route makes a plan of a corrected proposal yet.
+(`services/ai-orchestrator/app/routes/device_plan_templates.py`). No page reaches it yet. A plan
+is made only from the whole template a person sends (8.20).
 
 **Rules.**
 
@@ -3969,7 +4035,7 @@ route makes a plan of a corrected proposal yet.
   characters. Whether a template may have such a key, name, or choice is inventory's to say
   (INV-TPL-5, INV-TPL-7, INV-TPL-32), so a proposal can hold what inventory would refuse. Every
   structure inventory's schema takes in these parts is answered, `required` as a boolean. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_proposal.py` (`read_proposal`, `FieldKind`); `services/ai-orchestrator/app/schemas/device_plan_proposal.py` (`proposal_response`) \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_proposal.py` (`read_proposal`); `services/ai-orchestrator/app/services/device_plan_template.py` (`FieldKind`); `services/ai-orchestrator/app/schemas/device_plan_proposal.py` (`proposal_response`) \
   Pinned by: `tests/unit/test_template_proposal_parity.py` (`test_every_structure_inventory_takes_is_answered_as_it_was_given`, `test_the_parts_and_kinds_of_a_proposal_are_inventorys_own`); `services/ai-orchestrator/tests/test_device_plan_proposal.py` (`test_every_honest_structure_is_answered_as_it_was_given`); `services/ai-orchestrator/tests/test_device_plan_proposal_routes.py` (`test_every_honest_answer_comes_back_as_it_was_given`)
 - **AI-NEW-5.** HERD adds two helps, and nothing rests on either. A field's `secret` is true
   where the model chose the type `password`, or where the key or the label is a credential's
@@ -3977,7 +4043,7 @@ route makes a plan of a corrected proposal yet.
   there is no "no". It is there for a boolean too, whose type the person can still change. The
   name, vendor, model, part number, and each choice carry the marks of AI-PLAN-7, judged by
   the person's own text. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_proposal.py` (`secret_beforehand`, `TemplateProposal`); `services/ai-orchestrator/app/services/device_plan_columns.py` (`held_back_by_header`); `services/ai-orchestrator/app/schemas/device_plan_proposal.py` (`ProposedField`) \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_proposal.py` (`secret_beforehand`, `TemplateProposal`); `services/ai-orchestrator/app/services/device_plan_template.py` (`named_like_a_secret`); `services/ai-orchestrator/app/services/device_plan_columns.py` (`held_back_by_header`); `services/ai-orchestrator/app/schemas/device_plan_proposal.py` (`ProposedField`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_proposal.py` (`test_a_secret_is_only_ever_answered_yes_beforehand`, `test_what_is_not_in_the_persons_text_is_marked_on_four_parts_and_each_choice`); `services/ai-orchestrator/tests/test_device_plan_proposal_routes.py` (`test_a_proposal_is_answered_with_its_help_and_nothing_is_kept`)
 - **AI-NEW-6.** A proposal is billable: the quota is checked before the model (429) and the
   tokens are booked as soon as it has answered, for every refusal of AI-NEW-3 too
@@ -3987,15 +4053,16 @@ route makes a plan of a corrected proposal yet.
   Enforced in: `services/ai-orchestrator/app/services/device_plan_proposal.py` (`propose`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`answer_of_the_model`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_proposal_routes.py` (`test_the_quota_is_asked_before_the_model_and_booked_after_it`, `test_each_broken_reply_is_one_refusal_with_its_tokens_booked`, `test_a_booking_that_fails_does_not_take_the_proposal_away`); `services/ai-orchestrator/tests/test_device_plan_proposal_live_pg.py` (`test_no_connection_is_held_while_the_model_works`, `test_two_proposals_with_room_for_one`, `test_proposals_at_the_same_moment_book_each_answer_once`, `test_a_page_that_goes_away_still_pays_for_what_the_model_wrote`)
 
-**Out of scope.** Making a plan of a template, the driver, defaults, device groups, dynamic
-and port templates, and changing a stored template (issue #2622).
+**Out of scope.** The driver and defaults, which are the person's to give (8.20), device groups,
+dynamic and port templates, and changing a stored template (issue #2622).
 
 ### 8.19 The steps of a confirm
 
 **What it does.** HERD can always say of each request of a confirmed plan whether it was sent
 and how it ended, also when the confirm stopped halfway (ADR 0020, ADM-5 and ADM-6, issue
-#2622). A plan has one step today, its devices. The record and its two writes, the mark and the
-close, take any number of steps, for the plans that will also create a template and groups.
+#2622). A plan has one step today: its devices, or the template it creates (8.20). The record and
+its two writes, the mark and the close, take any number of steps, for the plans that will create
+a template, devices, and groups together.
 
 **Surfaces.** No route and no answer of its own. `device_plans.steps` holds the record
 (`services/ai-orchestrator/app/services/device_plan_steps.py`); `services/ai-orchestrator/app/services/device_plan_store.py` is the one place that writes it.
@@ -4027,18 +4094,139 @@ close, take any number of steps, for the plans that will also create a template 
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_steps.py` (`test_a_confirm_that_stopped_is_closed_by_the_first_read_after_its_time`, `test_a_plan_closed_between_two_steps_says_what_was_never_sent`, `test_a_cancelled_confirm_is_closed_like_one_that_stopped`, `test_an_answer_that_comes_after_the_plan_was_closed_is_added`, `test_a_first_read_that_learns_nothing_still_says_when_the_plan_was_done`, `test_two_writers_of_one_steps_end`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_of_a_mark_and_a_close_the_one_that_holds_the_row_wins`, `test_a_mark_and_a_close_at_the_same_moment_exclude_each_other`, `test_a_reader_of_a_plan_that_is_being_written_waits_for_nobody`, `test_readers_of_a_stopped_plan_at_the_same_moment_say_the_same`)
 - **AI-NEW-9.** No reader closes a plan whose confirm can still send. The time of a step is its
   request's own limit and, where another step follows, what the confirm does before it marks
-  that one; for the devices of today's plans, whose step is the last, the import's 120 seconds.
+  that one; for the devices of today's plans, whose step is the last, the import's 120 seconds,
+  and for a template those and the 30 of reading it back (AI-NEW-17).
   Readers judge it by the database's clock, from the time of the mark. The confirm counts it on
   its own clock from before the mark, ends the import by then, and sends none after: a confirm
   that was held up that long between the mark and the import sends nothing and says so, and its
   rows are `not_tried`, also where a reader closed the plan meanwhile with its rows
   `not_known`. A later step gives the plan time again. A plan confirmed before steps were
   recorded has the import's 120 seconds from its confirm. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_store.py` (`_mark`, `_runs_until`, `close_if_stopped`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`send_import`); `services/ai-orchestrator/app/services/device_plan_results.py` (`HeldUp`, `results_of_import`) \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_store.py` (`_mark`, `_runs_until`, `close_if_stopped`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`send_import`, `_send_file`); `services/ai-orchestrator/app/services/device_plan_results.py` (`HeldUp`, `results_of_import`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_steps.py` (`test_a_confirm_that_stopped_is_closed_by_the_first_read_after_its_time`, `test_a_later_step_gives_the_plan_time_again`, `test_a_plan_is_not_closed_while_any_marked_step_may_still_be_sent`, `test_a_confirm_that_wakes_up_after_its_time_sends_nothing`, `test_an_import_is_sent_only_before_its_deadline`, `test_an_import_that_left_is_never_called_held_up`, `test_an_import_ends_by_its_deadline_or_its_own_limit`, `test_the_time_is_judged_by_the_databases_clock`, `test_the_time_of_a_step_is_over_for_the_confirm_before_it_is_for_a_reader`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_plans_confirmed_before_steps_were_recorded_read_as_they_did`)
 
 **Out of scope.** Going on with a plan that stopped: the passwords live as long as the confirm
 request (AI-PLAN-12), so what was not tried is planned again (AI-PLAN-15).
+
+### 8.20 A plan that creates a template
+
+**What it does.** An administrator sends a whole new device template, with an answer for each
+field whether it holds a password or another secret. HERD rehearses it against inventory, the
+person reads the plan and confirms it, and only then is the template created, with the person's
+own rights, and read back (ADR 0020, issue #2622). No model is asked, and nothing of a proposal
+(8.18) reaches a plan but through the body the person sends. Such a plan holds no devices yet.
+
+**Surfaces.** Route `POST /admin/plans/template`
+(`services/ai-orchestrator/app/routes/device_plan_templates.py`), and the routes of 8.15 for the
+plan it makes. What is planned is in `services/ai-orchestrator/app/services/device_plan_template.py`, what became of it in
+`services/ai-orchestrator/app/services/device_plan_template_ends.py`, and the order of the steps in
+`services/ai-orchestrator/app/services/device_plan_template_flow.py` and `services/ai-orchestrator/app/services/device_plan_flow.py`. No page makes or shows such
+a plan yet.
+
+**Rules.**
+
+- **AI-NEW-10.** `POST /admin/plans/template` is gated as AI-PLAN-1 and AI-PLAN-2 say. It needs
+  no provider, asks no model, and books no tokens. It takes `name`, `vendor`, `model`,
+  `driver_id`, and `sections`, and may take `part_number`, `description`, `exclusive` (true when
+  left out), and `template_type`, which can only be `device`: a dynamic or a port template is 422
+  with a sentence of its own. A key the request does not have, an icon or a poll interval among
+  them, is 422 and never left out without a word. The values are read as inventory's own schema
+  reads them, an empty description or part number as none. Every template that schema takes, with
+  these parts, makes a plan, unless a secret comes with a default or with choices or the answers
+  of one key differ (AI-NEW-11), the driver cannot be used (AI-NEW-12), or the name is taken or
+  differs from a stored one only by spaces at its start or end (INV-BULK-31). \
+  Enforced in: `services/ai-orchestrator/app/routes/device_plan_templates.py` (`plan_new_template`); `services/ai-orchestrator/app/services/device_plan_template.py` (`TemplatePlanRequest`, `GivenSection`, `GivenField`, `planned_template`) \
+  Pinned by: `tests/unit/test_planned_template_parity.py` (`test_every_template_inventory_takes_makes_a_plan_and_is_created_as_it_was_sent`, `test_both_services_name_the_parts_the_kinds_and_the_refusals_alike`); `services/ai-orchestrator/tests/test_device_plan_template.py` (`test_another_type_of_template_is_refused_for_its_type`, `test_a_part_that_would_be_left_out_is_refused`); `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_what_is_planned_rehearsed_and_written_is_what_the_person_sent`, `test_a_dynamic_or_a_port_template_is_refused_in_its_own_sentence`); `tests/integration/test_admin_assistant_templates.py` (`test_a_user_plans_no_template`)
+- **AI-NEW-11.** Of every field but a boolean the person says whether it holds a password or
+  another secret: `secret`, true or false. One left out or null is 422 `field_not_answered`, which
+  names the fields; no answer is filled in for anybody. True stores the field as type `password`,
+  whatever its type was, also for a boolean, and a default or choices sent with it are 422
+  `password_field_has_a_value`, naming the field and never the value. A field of type `password`
+  answered false, and a key that is a secret in one section and not in another, are 422
+  `field_answers_differ`, since inventory hides a key's values by any of its definitions. What is
+  planned has no place for a password default: the type of a planned password field holds null for
+  the default and for the choices, and the plan, its answer, and the row inventory gets are made
+  of that type alone. The answer carries a `warning` beside a field that was answered false
+  although its key or label is a credential's name by the rule of AI-TABLE-5. HERD cannot know
+  whether the person answered rightly (section 13). \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_template.py` (`planned_sections`, `PasswordField`, `PlainField`, `PlannedTemplate`, `named_like_a_secret`); `services/ai-orchestrator/app/schemas/device_plan_template.py` (`NewTemplateField`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_template.py` (`test_a_field_is_planned_only_with_the_persons_answer`, `test_only_true_and_false_are_answers`, `test_the_open_fields_are_named_wherever_they_stand`, `test_a_secret_with_a_default_or_with_choices_is_refused_and_not_quoted`, `test_a_key_that_is_a_secret_in_one_section_is_one_in_every_section`, `test_a_plan_has_no_place_for_a_password_default`); `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_a_template_without_an_honest_answer_goes_nowhere`, `test_a_plain_field_named_like_a_credential_is_planned_with_a_warning`)
+- **AI-NEW-12.** The person names the driver by its id. HERD reads it with the person's token and
+  keeps id and name in the plan: 404 `driver_not_found` when there is none, 422
+  `driver_not_usable` for one of the type `Hypervisor`, and the refusals of a template that cannot
+  be read (AI-PLAN-11) for one that cannot. The confirm reads it again before the mark, and a
+  driver that is gone or has another name is 409 `driver_changed`, since the import finds the
+  driver by its name. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_template_flow.py` (`_driver`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`_refuse_if_changed`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`read_driver`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_a_driver_that_cannot_be_used_or_read_makes_no_plan`, `test_the_driver_is_read_again_before_the_write`); `tests/unit/test_planned_template_parity.py` (`test_both_services_name_the_parts_the_kinds_and_the_refusals_alike`)
+- **AI-NEW-13.** The template is rehearsed before the plan is stored, by inventory's rehearsal of
+  templates and devices together (INV-BULK-32), with no devices, in the row the confirm will send.
+  Only `create` makes a plan. `reject` is 422 `template_refused` with inventory's reason, a taken
+  name among them, so no plan holds a template inventory refused. A rejection that is a failure of
+  inventory's database, an answer that does not report exactly this template, no answer, and a
+  refusal of the whole request are 502 `list_not_checked`; `update` or `skip` is 502
+  `create_only_not_honored`. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_template_flow.py` (`plan_template`, `_rehearse`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`rehearsed`, `not_checked`); `services/ai-orchestrator/app/services/device_plan_results.py` (`read_report`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_only_a_template_the_rehearsal_would_create_makes_a_plan`); `tests/unit/test_planned_template_parity.py` (`test_the_rehearsal_and_the_import_say_the_same_of_every_planned_template`); `tests/integration/test_admin_assistant_templates.py` (`test_inventory_says_what_a_template_may_not_hold`, `test_a_template_name_taken_after_the_review_keeps_its_template`)
+- **AI-NEW-14.** A confirm names what it creates: `writes`, with the counts `template`, `devices`
+  (the rows a confirm sends), and `groups`. For a plan that creates more than devices a missing
+  `writes`, or one with other counts, is 409 `not_all_shown`, in every state of the plan, and
+  nothing is written. A plan of devices alone needs none, and a wrong one refuses it too. The
+  answer of such a plan carries `creates_template: true`, in the list as well, and `new_template`;
+  every other plan's answer has neither key. Create with AI refuses an answer with either of them,
+  or without a topology type, as one it cannot read, since it cannot show the template; its list
+  shows the plan. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`writes_of`, `_refuse_unless_all_was_shown`); `services/ai-orchestrator/app/schemas/device_plan.py` (`PlanWrites`, `PlanSummary`); `frontend/src/lib/devicePlans.ts` (`isDevicePlan`, `isWhole`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_a_confirm_that_does_not_name_the_template_writes_nothing`, `test_counts_that_are_no_counts_are_refused`, `test_a_plan_of_devices_alone_needs_no_counts`); `frontend/src/test/lib/devicePlans.test.ts` (`a plan that creates a template is none the page can show, %s, and the list still reads it`); `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`a plan that creates a template, %s, is in the list, and opened it is neither shown nor confirmed`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_plan_that_creates_a_template_is_listed_and_cannot_be_confirmed_here`)
+- **AI-NEW-15.** The confirm marks the step `template` (AI-NEW-7), sends one import of one row
+  with `create_only=true`, whose body is the stored plan's template with the driver by its name,
+  stores how it ended, and reads the template back: the one of exactly that name in
+  `GET /templates`. Something may be made on the template only when it is the person's, was created
+  not before the mark, nobody has changed it since, and its name, type, driver, vendor, model,
+  part number, description, exclusive flag, and sections are equal to the plan's. Values are
+  compared and not text; the plan holds the full form inventory stores, each key of a field given
+  and a number as a decimal, so a template nobody touched is always equal. A change between this
+  read and a later write is not seen (ADR 0020). \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`, `_write_template`, `_look_for_template`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`send_template_import`, `find_template`); `services/ai-orchestrator/app/services/device_plan_template.py` (`import_row`, `is_as_planned`); `services/ai-orchestrator/app/services/device_plan_template_ends.py` (`why_no_device`) \
+  Pinned by: `tests/unit/test_planned_template_parity.py` (`test_a_template_as_inventory_stored_it_equals_its_plan_every_time`); `services/ai-orchestrator/tests/test_device_plan_template.py` (`test_every_single_changed_value_of_a_stored_template_is_seen`, `test_a_number_is_compared_as_a_number`, `test_the_row_is_the_whole_plan_and_its_driver_by_name`, `test_a_template_reported_as_created_stays_so_and_is_compared`); `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_the_step_is_on_record_when_its_request_arrives`, `test_the_template_is_found_on_a_later_page_and_under_its_exact_name`, `test_a_stored_plan_reads_back_and_confirms_from_its_json_alone`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_two_confirms_of_a_template_at_the_same_moment_send_one_import`, `test_the_record_names_the_person_and_the_template_when_its_request_arrives`, `test_no_connection_is_held_while_a_template_is_planned_and_written`); `tests/integration/test_admin_assistant_templates.py` (`test_a_template_is_stored_after_the_confirm_as_it_was_reviewed`)
+- **AI-NEW-16.** After the confirm `new_template` carries one of the words of AI-PLAN-13 in
+  `result`, with its `reason`, and the stored template's `template_id` once it was read back.
+  A template that is not known, since the answer was lost or inventory's database failed on it, is
+  looked for at once and at each later opening, for at most 30 seconds. It is `created` when the
+  person created it, not before the mark, and it holds what was planned. Another person's, an
+  older one, or one of the person's that holds something else and was never changed has taken the
+  name: `refused`. One without a creator since the mark, and one of the person's that holds
+  something else and was changed, stay `not_known`. With none, a template inventory's database had
+  failed on is `refused` with that reason, and one whose answer was lost stays `not_known`. A
+  template reported as created stays `created`; when it was changed, is gone, cannot be told from
+  another, or could not be read, `reason` says so, and the last is read again at the next opening.
+  An `update` or `skip` is `changed_existing`, with a `problem` and a logged error. Nothing is sent
+  a second time. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_template_ends.py` (`end_of_import`, `settled_template`, `is_to_be_read`, `template_now`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`settle`, `_look_for_template`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_template.py` (`test_each_end_of_the_import_has_its_word`, `test_a_template_that_was_not_sent_or_refused_whole_was_not_tried`, `test_a_template_not_known_is_settled_by_who_made_it_when_and_what_it_holds`, `test_with_no_template_of_the_name_only_a_reported_failure_is_a_refusal`, `test_what_is_known_is_not_read_again_and_bears_no_device`); `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_each_end_of_a_template_is_said_truly_and_every_row_has_a_result`, `test_a_template_not_known_is_looked_for_at_each_opening_and_never_sent_again`, `test_a_created_template_that_cannot_be_read_back_is_read_at_the_next_opening`, `test_a_failure_of_the_database_is_the_reason_until_the_name_is_read`, `test_a_template_answered_in_another_shape_says_nothing`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_a_reader_and_the_confirm_of_a_template_end_in_either_order`); `tests/unit/test_planned_template_parity.py` (`test_both_services_name_the_parts_the_kinds_and_the_refusals_alike`); `tests/integration/test_admin_assistant_templates.py` (`test_a_template_name_taken_after_the_review_keeps_its_template`)
+- **AI-NEW-17.** A confirm that ends at the template gives every row of the plan its result: a row
+  the rehearsal refused keeps its reason, and every other is `not_tried` with why: the template was
+  not created, HERD did not know whether it was, or it was not found as it was reviewed. The step
+  has the import's 120 seconds and the 30 of the read after it; the import ends by its own limit
+  and by the step's, and is not sent after the step's (AI-NEW-9). A confirm that stopped is closed
+  as AI-NEW-8 says: a template whose step was marked is `not_known` until it is read, and the rows
+  are `not_tried`. The first read that opens such a plan writes `finished_at`, also where nothing
+  was left to learn. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`, `_write_template`, `settle`); `services/ai-orchestrator/app/services/device_plan_results.py` (`results_of_stopped`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`_send_file`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_each_end_of_a_template_is_said_truly_and_every_row_has_a_result`, `test_a_confirm_that_stopped_says_what_inventory_holds`, `test_a_stopped_plan_with_nothing_left_to_learn_still_says_when_it_was_done`, `test_a_confirm_held_up_past_its_time_sends_no_template`, `test_the_request_ends_by_the_steps_time_or_its_own`)
+- **AI-NEW-18.** Such a plan is stored in `device_plans` with the template in `new_template`, in
+  the place of `template_id` and `template_updated_at`, which are null; the table asks for exactly
+  one of the two. `topology_type` is null while the plan holds no devices. The fingerprint covers
+  `new_template`, and leaves it out of a plan that has none, which so keeps the fingerprint it was
+  stored with. While such a plan holds no devices, `refine` is 409 `plan_has_no_devices` before a
+  model is asked, `again` is 409 `plan_not_finished` and then `nothing_left`, and the two routes
+  of a table take a stored template and no plan. \
+  Enforced in: `services/ai-orchestrator/app/models/device_plan.py` (`DevicePlan`); `services/ai-orchestrator/app/services/device_plan.py` (`PlanContent`, `fingerprint`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`refine`, `again`, `content_of`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_a_template_altered_in_the_store_is_another_plan`, `test_the_other_routes_answer_a_plan_without_devices_on_purpose`, `test_an_open_plan_of_a_template_is_its_persons_alone`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_plans_stored_before_a_plan_could_create_a_template_stay_as_they_were`, `test_a_plan_is_on_a_stored_template_or_creates_its_own`, `test_a_template_of_every_kind_of_value_reads_back_as_it_was_shown`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_plan_from_a_text_keeps_the_fingerprint_it_was_stored_with`)
+
+**Out of scope.** Devices on the planned template and device groups in the same plan, a page for
+it, dynamic and port templates, an icon or a poll interval, a password default, and changing a
+stored template (issue #2622).
 
 ## 9. Errors
 
@@ -4096,6 +4284,7 @@ stream opens are `error` frames, listed at the end.
 | 429 | `{"error": "conversation_busy", "message": "..."}` | a question in a conversation whose last question is still being answered | AI-CONV-14 |
 | 429 | `{"error": "too_many_turns", "message": "..."}` | a question of a person who has three being answered | AI-STREAM-9 |
 | 502 | `AI returned no usable response`, `AI call failed`, `AI returned a response that did not match the expected schema` | generation model failure | AI-GEN-7, AI-GEN-8, AI-GEN-9, AI-GEN-17 |
+| 502 | `The AI's answer was too long and was cut off, so ...` | the model's answer stopped at a limit: generation, a recipe draft or refinement, the identity suggestion, a classification | AI-PROV-23, AI-GEN-23, AI-RECIPE-13, AI-IDENT-3, AI-PURPOSE-12 |
 | 502 | `AI referenced unknown templates: ...`, `AI proposed more devices than are available: ...`, `AI returned duplicate role names: ...`, `Edge references unknown role: ...`, `AI proposed a self-loop edge ...`, `AI proposed an element_to_element edge ...`, `AI proposed a duplicate edge ...` | a proposal mistake left after the last repair | AI-GEN-10, AI-GEN-11 |
 | 502 | `Unexpected upstream failure (<ExceptionClass>)` | unexpected exception during commit | AI-COMMIT-12 |
 | 502 | `Failed to create topology: cabling's answer could not be read. ...` | the commit's topology create succeeded with a body that holds no readable id | AI-COMMIT-8 |
@@ -4111,6 +4300,7 @@ stream opens are `error` frames, listed at the end.
 | 502 | `Assistant call failed`, followed by the turn's writes when a turn that made any could not be saved | buffered assistant model failure with no side effect, or a turn that could not be saved | AI-TURN-5, AI-TURN-11, AI-TURN-13 |
 | 502 | `AI suggestion failed` or `AI returned a malformed suggestion` | identity model failure or bad answer | AI-IDENT-3, AI-IDENT-4 |
 | 502 | `AI recipe drafting failed` | recipe model failure | AI-RECIPE-13 |
+| 502 | `The AI gave no draft that could be read, so ...` | no attempt of a recipe draft or refinement gave a `driver.py` | AI-RECIPE-9, AI-RECIPE-13 |
 | 502 | `AI classification failed` or `Purpose classifier returned no usable distribution` | purpose model failure | AI-PURPOSE-10, AI-PURPOSE-12 |
 | 503 | `AI orchestrator is not configured` | provider unconfigured or not constructible | AI-PROV-2, AI-PROV-3 |
 | 503 | `AI provider is unreachable` | provider transport failure | AI-PROV-10, AI-GEN-9, AI-TURN-5, AI-RECIPE-13, AI-PURPOSE-12 |
@@ -4135,8 +4325,11 @@ stream opens are `error` frames, listed at the end.
 | 409 | `{code, message}`: `made_from_a_table` | the refinement of a plan made from a table | AI-TABLE-12 |
 | 404 | `{code, message}`: `template_not_found`, `plan_not_found` | a device plan's template or the plan itself | AI-PLAN-11, AI-PLAN-16 |
 | 409 | `{code, message}`: `another_plan`, `template_changed`, `template_gone`, `nothing_to_create`, `plan_not_finished`, `nothing_left` | a confirm, a refinement, or a plan of the rest that no longer fits | AI-PLAN-9, AI-PLAN-11, AI-PLAN-15 |
-| 502 | `{code, message}`: `assistant_failed`, `answer_cut`, `answer_unreadable`, `answer_held_a_password`, `list_not_checked`, `create_only_not_honored` | a draft or a template's proposal (the first two) with no usable answer, or a list inventory did not check | AI-PLAN-6, AI-PLAN-8, AI-PLAN-17, AI-NEW-3 |
-| 401, 403, 503 | `{code, message}`: `inventory_refused`, `inventory_unreachable` | inventory refused the template read, or did not answer it | AI-PLAN-11 |
+| 422 | `{code, message}`: `field_not_answered`, `field_answers_differ`, `password_field_has_a_value`, `driver_not_usable`, `template_refused` | a new template whose answers, driver, or content make no plan | AI-NEW-11, AI-NEW-12, AI-NEW-13 |
+| 404 | `{code, message}`: `driver_not_found` | the driver of a new template | AI-NEW-12 |
+| 409 | `{code, message}`: `not_all_shown`, `driver_changed`, `plan_has_no_devices` | a confirm that does not name all the plan creates, one whose driver was renamed or deleted, or the refinement of a plan without devices | AI-NEW-12, AI-NEW-14, AI-NEW-18 |
+| 502 | `{code, message}`: `assistant_failed`, `answer_cut`, `answer_unreadable`, `answer_held_a_password`, `list_not_checked`, `create_only_not_honored` | a draft or a template's proposal (the first two) with no usable answer, or a list or a new template inventory did not check | AI-PLAN-6, AI-PLAN-8, AI-PLAN-17, AI-NEW-3, AI-NEW-13 |
+| 401, 403, 503 | `{code, message}`: `inventory_refused`, `inventory_unreachable` | inventory refused the read of the template or of a new one's driver, or did not answer it | AI-PLAN-11, AI-NEW-12 |
 | SSE `error` | `Assistant did not respond within <N>s`, `AI provider is unreachable`, `Assistant call failed`, `Assistant produced no answer` | a streamed turn failed with no side effect and no write of unknown outcome, or could not be saved (`Assistant call failed`, then its writes) | AI-STREAM-4, AI-TURN-11, AI-TURN-13 |
 
 Successes that report a failure inside: an assistant turn whose later step failed after a
@@ -4176,6 +4369,10 @@ Calls into this area are in section 7. All user-path calls forward the caller's 
 | Out | cabling | `GET /topologies?id` (JWT, one per conversation) | the assistant seed's topology name | Fail open: described in words, the seed answers (AI-CONV-2) |
 | Out | inventory | `GET /templates/{id}` (JWT, 15 s) | a device plan's template, at the draft and again at the confirm | Fail closed: 401 and 403 relayed, else 503; nothing is written (AI-PLAN-4, AI-PLAN-11) |
 | Out | inventory | `POST /devices/import?create_only=true` (JWT, 120 s, one per rehearsal with `dry_run=true` and one per confirm) | a device plan's rehearsal and its one write | Rehearsal: no plan (AI-PLAN-8). Write: judged by `outcome_of`, never sent again (AI-PLAN-13) |
+| Out | inventory | `GET /drivers/{id}` (JWT, 15 s) | the driver of a new template, at the plan and again at the confirm | Fail closed: 401 and 403 relayed, else 503; nothing is written (AI-NEW-12) |
+| Out | inventory | `POST /import/rehearsal` (JWT, 120 s) | the rehearsal of a new template | No plan (AI-NEW-13) |
+| Out | inventory | `POST /templates/import?create_only=true` (JWT, 120 s, one per confirm) | the one write of a new template | Judged by `outcome_of`, never sent again (AI-NEW-15, AI-NEW-16) |
+| Out | inventory | `GET /templates?skip&limit=500` (JWT, 30 s for one search) | the new template read back, and looked for while it is not known | Nothing is made on it, and it is read again when the plan is opened (AI-NEW-15, AI-NEW-16) |
 | Out | inventory | `GET /devices?template_id&skip&limit=500` (JWT, within the same 30 s) | the devices a plan with rows that are not known created | Each name is read by itself (AI-PLAN-14) |
 | Out | inventory | `GET /devices?search&skip&limit=500` (JWT, 30 s for all of one plan's names) | the device of a row that is not known | The row stays not known until the plan is opened again (AI-PLAN-14) |
 | Out | allowlisted web host | `GET` (no credentials) | `read_doc` web source | `is_error` tool result (AI-DOCS-10 to AI-DOCS-13) |
@@ -4232,7 +4429,7 @@ has the full list.
 
 Fixed in code, not configurable: the status probe cache (30 s); the inventory and seed HTTP
 timeouts (15 s); the seed gather deadline (30 s); the pathfind chunk (200) and timeout
-(20 s); the commit HTTP timeout (15 s); the validate-package timeout (120 s); a device plan's import timeout (120 s), its devices (50 from a text, 500 from a table of at most 60 columns and 1 MiB), the 5 rows of it the assistant sees, the 30 seconds an opening looks for devices, and the 24 hours an unconfirmed one is kept; a proposed template's 10 sections and 60 fields; the
+(20 s); the commit HTTP timeout (15 s); the validate-package timeout (120 s); a device plan's import timeout (120 s), its devices (50 from a text, 500 from a table of at most 60 columns and 1 MiB), the 5 rows of it the assistant sees, the 30 seconds an opening looks for devices, and the 24 hours an unconfirmed one is kept; a proposed template's 10 sections and 60 fields; the 30 seconds a new template is looked for; the
 classifier retry (one) and rationale cap (500); the transcript budget (200 rows, 12000
 characters); the search hit cap (10); the corpus file cap (2 MiB); the redirect cap (3);
 the upload read chunk (64 KiB); a generate window's device scan per template (500) and
@@ -4242,10 +4439,10 @@ availability chunk (200) and timeout (15 s).
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/ai-orchestrator/tests/` (providers, client, resolver, generator, extractor, committer helpers, tools, docs, recipes, device plans, purpose, usage, conversation repo, all with stub providers and mocked HTTP); `tests/unit/test_ai_eval_scoring.py`, `tests/unit/test_template_proposal_parity.py`, `tests/unit/test_compose_settings_wiring.py`, `tests/unit/test_no_yield_inside_cancel_scope.py`, `tests/unit/test_ai_no_wait_in_a_transaction.py`; frontend `frontend/src/test/components/AIDialog.test.tsx`, `AICommitDialog.test.tsx`, `AIAssistantTab.test.tsx`, `AIApplyConfirmModal.test.tsx`, `RecipeDraftPanel.test.tsx`, `frontend/src/test/pages/CreateWithAIPage.test.tsx`, `CreateWithAIPageTable.test.tsx`, `CreateWithAIPageTableShown.test.tsx`, `CreateWithAIPageTruth.test.tsx`, `frontend/src/test/lib/devicePlans.test.ts`, `frontend/src/test/lib/errors.test.ts`, `frontend/src/test/hooks/usePurposeSuggestion.test.tsx` | No unit test calls a real provider |
-| Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_device_plan_routes.py`, `test_device_plan_table_routes.py`, `test_device_plan_proposal_routes.py`, `test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_assistant_turn_ends_once.py`, `test_assistant_deep_tool_input_route.py`, `test_assistant_loop_ending_tool_call_route.py`, `test_assistant_run_names_route.py`, `test_assistant_unreadable_answers_route.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
+| Unit | `services/ai-orchestrator/tests/` (providers, client, resolver, generator, extractor, committer helpers, tools, docs, recipes, device plans, purpose, usage, conversation repo, all with stub providers and mocked HTTP); `tests/unit/test_ai_eval_scoring.py`, `tests/unit/test_template_proposal_parity.py`, `tests/unit/test_planned_template_parity.py`, `tests/unit/test_compose_settings_wiring.py`, `tests/unit/test_no_yield_inside_cancel_scope.py`, `tests/unit/test_ai_no_wait_in_a_transaction.py`; frontend `frontend/src/test/components/AIDialog.test.tsx`, `AICommitDialog.test.tsx`, `AIAssistantTab.test.tsx`, `AIApplyConfirmModal.test.tsx`, `RecipeDraftPanel.test.tsx`, `frontend/src/test/pages/CreateWithAIPage.test.tsx`, `CreateWithAIPageTable.test.tsx`, `CreateWithAIPageTableShown.test.tsx`, `CreateWithAIPageTruth.test.tsx`, `frontend/src/test/lib/devicePlans.test.ts`, `frontend/src/test/lib/errors.test.ts`, `frontend/src/test/hooks/usePurposeSuggestion.test.tsx` | No unit test calls a real provider |
+| Functional (through the service API) | the route tests in `services/ai-orchestrator/tests/` (`test_device_plan_routes.py`, `test_device_plan_table_routes.py`, `test_device_plan_proposal_routes.py`, `test_device_plan_template_routes.py`, `test_generate.py`, `test_commit.py`, `test_reservation_assistant.py`, `test_reservation_assistant_coverage.py`, `test_reservation_assistant_stream_deadline.py`, `test_assistant_turn_ends_once.py`, `test_assistant_deep_tool_input_route.py`, `test_assistant_loop_ending_tool_call_route.py`, `test_assistant_run_names_route.py`, `test_assistant_unreadable_answers_route.py`, `test_recipes_routes.py`, `test_purpose_classification_routes.py`, `test_template_identity_route.py`, `test_quota_route.py`, `test_usage_route.py`, `test_status.py`) via httpx against the app | Upstream services are mocked with respx or dependency overrides |
 | Integration (running stack) | `tests/integration/test_admin_assistant_devices.py`, `test_admin_assistant_tables.py`, `test_admin_assistant_templates.py`, `test_ai_status.py`, `test_ai_provider_wiring.py`, `test_ai_commit_route.py`, `test_ai_commit_outcomes_live.py`, `test_ai_assistant_multi_turn.py`, `test_ai_assistant_tools.py`, `test_ai_assistant_path_names.py`, `test_ai_assistant_run_names.py`, `test_ai_generate_uploads.py`, `test_ai_generate_window.py`, `test_template_identity.py`, `test_recipe_authoring_gate.py`, `test_execution_configure_gate.py`, `test_purpose_review_flow.py` | The gates, CI's integration job, and the nightly run the stack on the scripted AI mock (issue #1408; `docker-compose.ai-mock.yml`, `infra/ai-mock/ai_mock.py`, docs/specs/TESTING.md): every AI path runs there against fixed answers, and the tests named `*_on_the_mock` and the upload tests assert those answers exactly; the unconfigured 503 tests skip there. The tests that judge a real model's own tool-call choices carry `@pytest.mark.ai_model`, skip on the mock, and run only in the opt-in `make test-integration-ai` against a stack whose `.env` names a real provider; no gate runs them (`tests/unit/test_ai_model_marker_wiring.py`, `tests/unit/test_ai_mock_wiring.py`) |
-| Stress and load | `tests/load/locustfile.py` (`DevicePlanner`, `make test-load-device-plans`, and `AssistantCrowd`, `make test-load-assistant-turns`, both in no gate) | Thirty slow device drafts at once beside a quota read, a confirmed plan of 50 devices, and one of 500 from a table, beside device lists, and the list of 100 plans of 500 (AI-PLAN-10, AI-PLAN-14); thirty slow assistant turns at once beside a quota read (AI-POOL-1). No other AI route is called and no archive uploaded. `find_path`'s hop names cost one inventory batch read per call, whatever the hop count, pinned at unit level (`test_a_path_with_many_hops_is_named_in_one_read_of_at_most_the_batch_cap`, AI-TOOL-16); a run list costs one such read and one driver read per distinct driver, at most 8 at once (`test_the_name_reads_are_few_and_carry_the_callers_own_token`, `test_many_distinct_drivers_are_read_once_each_and_a_few_at_a_time`, AI-TOOL-17), and a conversation's seed one topology read. A windowed generation's upstream calls are bounded instead, at unit level: one inventory read and at most three availability requests per template (`test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, AI-GEN-18). The PDF and tgz readers' concurrency caps (AI-UPLOAD-22) are exercised at unit level only (`test_at_most_the_cap_of_children_run_at_once`, `test_at_most_the_cap_of_tgz_children_run_at_once`); a locust scenario of concurrent uploads against the mock (issue #1408's optional item) was left out |
+| Stress and load | `tests/load/locustfile.py` (`DevicePlanner`, `make test-load-device-plans`, and `AssistantCrowd`, `make test-load-assistant-turns`, both in no gate) | Thirty slow device drafts at once beside a quota read, a confirmed plan of 50 devices, and one of 500 from a table, beside device lists, the list of 100 plans of 500 (AI-PLAN-10, AI-PLAN-14), and a new template of 60 fields planned and confirmed (AI-NEW-15); thirty slow assistant turns at once beside a quota read (AI-POOL-1). No other AI route is called and no archive uploaded. `find_path`'s hop names cost one inventory batch read per call, whatever the hop count, pinned at unit level (`test_a_path_with_many_hops_is_named_in_one_read_of_at_most_the_batch_cap`, AI-TOOL-16); a run list costs one such read and one driver read per distinct driver, at most 8 at once (`test_the_name_reads_are_few_and_carry_the_callers_own_token`, `test_many_distinct_drivers_are_read_once_each_and_a_few_at_a_time`, AI-TOOL-17), and a conversation's seed one topology read. A windowed generation's upstream calls are bounded instead, at unit level: one inventory read and at most three availability requests per template (`test_fifty_templates_of_300_devices_make_at_most_100_availability_calls`, AI-GEN-18). The PDF and tgz readers' concurrency caps (AI-UPLOAD-22) are exercised at unit level only (`test_at_most_the_cap_of_children_run_at_once`, `test_at_most_the_cap_of_tgz_children_run_at_once`); a locust scenario of concurrent uploads against the mock (issue #1408's optional item) was left out |
 | Browser end-to-end | `tests/e2e/test_create_with_ai_playwright.py`, `test_ai_feature_gate.py`, `test_ai_generate_dialog.py`, `test_ai_generate_window_playwright.py`, `test_ai_commit_outcome_playwright.py`, `test_recipe_panel_gate.py`, `test_purpose_classify_playwright.py`, `test_tier2_playwright.py` (`test_assistant_stream_token_by_token`), `test_ai_chat_multi_turn.py` | On the AI mock stack all of them run (each skips only on a stack with no AI provider): the classify test asserts the mock's category exactly, and the chat and stream tests assert the mock's `DEFAULT_ANSWER` in each assistant bubble. `tests/e2e/test_device_config_apply_playwright.py` also opens the tab, with both assistant routes answered in the page |
 | Measurement | `tests/ai_eval/` (`make ai-eval`) | Opt-in, in no gate (AI-EVAL-1) |
 
@@ -4295,9 +4492,6 @@ integration, browser, and evaluation suites were read, not run. `test_vllm_live.
   the device may have been configured (AI-COMMIT-17).
 - Issue #2595: when the assistant's stream breaks, the chat says `Failed to ask the
   assistant`, though a write tool of that turn may have acted (AI-UI-20).
-- Issue #2634: topology generation, recipe drafting, the identity suggestion, and purpose
-  classification do not look at why the reply stopped or at a second call, so a reply cut at
-  the token limit, or one with two calls, can be read as the whole answer (AI-PROV-21).
 - Issue #2636: Create with AI renews a sign-in that ends within a fixed 735 seconds, whatever
   `AI_STRUCTURED_DEADLINE_S` is set to, so where that setting is raised a slow draft can
   spend its tokens and make no plan (AI-PLAN-19).
@@ -4456,6 +4650,9 @@ written.
   a table separated by commas or tabs, reaches the model, and could come back in a value,
   which is stored and which every admin reads once the plan is confirmed, or in the
   explanation, which is stored until then. A value under a password field's key never does.
+- Two plans of one person that create the same template, each with its answer lost, both say
+  `created` once one of them is stored: nothing in inventory tells them apart, and the template is
+  the one that was reviewed either way (AI-NEW-16).
 - In a proposed template the protection of a secret is the person's answer, not HERD's or the
   model's (AI-NEW-5): a field the model calls "Site code" for what the text calls a password has
   an open question and no mark that says so. A password pasted without a keyword before it can

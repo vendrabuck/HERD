@@ -53,6 +53,7 @@ from app.services.ai_client import (
     AIClient,
     AIError,
     AIProviderUnavailableError,
+    AIReplyCutError,
     ai_is_configured,
     get_ai_client,
 )
@@ -73,6 +74,10 @@ PURPOSE_CLASSIFICATION_DISABLED_DETAIL = {
     "message": PURPOSE_CLASSIFICATION_DISABLED_MESSAGE,
 }
 AI_CLASSIFICATION_FAILED_DETAIL = "AI classification failed"
+AI_CLASSIFICATION_CUT_DETAIL = (
+    "The AI's answer was too long and was cut off, so the purpose was not classified. Ask an "
+    "administrator to raise the limit (AI_MAX_TOKENS, or the model's context window)."
+)
 
 _get_current_user, _require_admin = make_auth_dependencies(
     secret_key=settings.secret_key,
@@ -141,7 +146,11 @@ async def _run_classification(
         # server-side with the traceback and never reaches the client.
         logger.exception("ai_purpose_classification_failed")
         await usage_repo.record_failed_usage(db, user_id, usage_repo.usage_of(e))
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, AI_CLASSIFICATION_FAILED_DETAIL) from e
+        cut = isinstance(e, AIReplyCutError)
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            AI_CLASSIFICATION_CUT_DETAIL if cut else AI_CLASSIFICATION_FAILED_DETAIL,
+        ) from e
 
     await usage_repo.record_usage(db, user_id, usage, fallback_text=signals_block)
 
