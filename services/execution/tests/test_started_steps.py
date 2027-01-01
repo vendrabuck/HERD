@@ -276,10 +276,11 @@ async def test_a_row_written_since_it_was_read_is_not_started():
         ("FAILED", "RELEASED", TEARDOWN_PENDING_DISCONNECT, TEARDOWN_PENDING_DISCONNECT),
         ("FAILED", "RELEASED", PINNED, DISCONNECT_STARTED),
         ("FAILED", "RELEASED", None, DISCONNECT_STARTED),
+        ("FAILED", "RELEASED", LANDED_JOIN_PENDING_REMOVAL, LANDED_JOIN_PENDING_REMOVAL),
         (
             "FAILED",
             "RELEASED",
-            LANDED_JOIN_PENDING_REMOVAL,
+            f"{PINNED}; {LANDED_JOIN_PENDING_REMOVAL}",
             LANDED_JOIN_PENDING_REMOVAL,
         ),
     ],
