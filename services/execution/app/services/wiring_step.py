@@ -229,16 +229,17 @@ async def _is_settled_under_the_claim(
 ) -> bool:
     """A retried removal is checked at its own call, under the claim the pass just took, since
     a batch is driven row by row (WIRE-LEDGER-16): True when `settle`, the layer's rule at the
-    call, released the row with no driver call, which joins `claims.superseded`, or when the
-    pass holds the row no more (`claims.lost`). False with nothing asked when no retry drives
-    the row: a save and a teardown make this check at the row's own step."""
+    call, released the row with no driver call, which joins `claims.superseded`. False when the
+    pass holds the row no more, and the start itself then refuses it (`_may_take`). False with
+    nothing asked when no retry drives the row: a save and a teardown make this check at the
+    row's own step."""
     if row_id is None:
         return False
     async with write_guard(db, model, row_id, claims) as writable:
         settled = writable and await settle()
     if settled:
         claims.superseded.add(row_id)
-    return settled or not writable
+    return settled
 
 
 def _removal_reason(row, started: str) -> str | None:
