@@ -648,6 +648,22 @@ const plans = () => screen.getAllByRole("link", { name: "2 devices from Leaf swi
     expect(await screen.findByLabelText("Table")).toHaveValue("");
   });
 
+  it("is gone once a plan of it was written, also when the person went back to the list before the answer", async () => {
+    const tables = fakeTables();
+    const { user } = renderCreateWithAI();
+    await toDraft(user);
+    await user.click(button("Draft plan"));
+    await user.type(await passwordBox(), "typed-pw");
+    const rows = tablePlan().rows.map((each) => ({ ...each, result: "created" as const }));
+    const late = held(() => HttpResponse.json(tablePlan({ rows })));
+    tables.service.answers.confirm = late.answer;
+    await user.click(button("Create 2 devices"));
+    await back(user);
+    expect(await screen.findByLabelText("Table")).toHaveValue(TABLE);
+    late.release();
+    await waitFor(() => expect(screen.getByLabelText("Table")).toHaveValue(""));
+  });
+
   it("the whole of both requests: the table, the choices, and nothing else of the page", async () => {
     const tables = fakeTables();
     const { user } = renderCreateWithAI();

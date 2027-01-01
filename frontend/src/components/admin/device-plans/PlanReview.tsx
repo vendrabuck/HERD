@@ -71,7 +71,7 @@ export function PlanReview({
   useEffect(() => heading.current?.focus(), []);
   // The button that had the focus is gone then; the results are under the heading.
   const toHeading = useCallback(() => heading.current?.focus(), []);
-  const confirming = useConfirmPlan(plan, toHeading, () => lost.confirmLost(plan.id));
+  const confirming = useConfirmPlan(plan, toHeading, () => lost.confirmLost(plan.id), heldTable.onWritten);
 
   // Such a line holds a credential: it is shown while it can still help, and no longer.
   const isHeld = heldText?.planId === plan.id && plan.state === "open";

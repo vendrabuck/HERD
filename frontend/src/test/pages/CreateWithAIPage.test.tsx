@@ -106,7 +106,7 @@ describe("Create with AI: a draft (AI-PLAN-19)", () => {
     const { user } = renderCreateWithAI();
     await user.selectOptions(await screen.findByLabelText("Topology type"), "CLOUD");
     await draftWith(user, "leaf-01 10.0.0.1\n leaf-02\t10.0.0.2");
-    expect(await screen.findByRole("heading", { name: "Plan of 2 devices from the template Leaf switch" })).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Plan of 2 devices from the template Leaf switch" })).toHaveFocus());
     expect(service.bodiesOf("draft")).toEqual([
       { template_id: service.templates.map((t) => (t as { id: string }).id)[0], topology_type: "CLOUD", text: "leaf-01 10.0.0.1\n leaf-02\t10.0.0.2" },
     ]);

@@ -19,9 +19,10 @@ import type { DevicePlan } from "@/types/devicePlan.types";
 /**
  * The one confirm of the plan on screen, and the passwords typed for it, which live here
  * and nowhere else (AI-PLAN-21, AI-PLAN-22). `onDone` runs when it was answered and the plan
- * is still on screen; `onLost` when it got no usable answer, on screen or not.
+ * is still on screen, `onWritten` when it was answered and the person has gone on; `onLost`
+ * when it got no usable answer, on screen or not.
  */
-export function useConfirmPlan(plan: DevicePlan, onDone: () => void, onLost: () => void) {
+export function useConfirmPlan(plan: DevicePlan, onDone: () => void, onLost: () => void, onWritten: () => void) {
   const queryClient = useQueryClient();
   const { request, isPending } = useConfirmDevicePlan();
   const oneSend = useOneSend();
@@ -39,8 +40,9 @@ export function useConfirmPlan(plan: DevicePlan, onDone: () => void, onLost: () 
       try {
         const done = await request({ id: plan.id, body: confirmBody(plan, typed) });
         queryClient.setQueryData(devicePlanKey(plan.id), done);
-        if (isShown()) onDone();
-        else if (done.problem !== null) {
+        if (isShown()) return onDone();
+        onWritten();
+        if (done.problem !== null) {
           toastErrorUntilDismissed(`Create with AI: ${done.problem}`, { className: BREAK_ANYWHERE_CLASS });
         } else toast.success(`Create with AI: ${outcomeSummary(done) || "the devices are being created"}.`);
       } catch (err: unknown) {

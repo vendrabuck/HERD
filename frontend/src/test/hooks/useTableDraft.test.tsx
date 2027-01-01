@@ -60,6 +60,16 @@ it("every plan made of the same columns can be changed, not the newest alone (AI
   expect([...table().draft.plans]).toEqual(["p", "q"]);
 });
 
+it("a plan written while a draft is out takes neither the table nor the other plans made of it (AI-TABLE-20)", async () => {
+  const { table } = await read();
+  act(() => table().planMade("q"));
+  act(() => table().planWritten("p", true));
+  expect([...table().draft.plans]).toEqual(["q"]);
+  expect([table().draft.text, table().draft.columns === null]).toEqual(["a,b", false]);
+  act(() => table().planWritten("q", false));
+  expect(table().draft).toEqual(NO_TABLE);
+});
+
 it("a read that is out ends when the page is left (AI-TABLE-20)", async () => {
   const { table, unmount } = await read();
   await act(async () => void table().readColumns("t", 2));

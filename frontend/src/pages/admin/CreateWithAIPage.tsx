@@ -85,6 +85,11 @@ function DevicePlans({ status }: { status: AIStatusResponse }) {
     failureText: tableFailureText,
   });
   const isPending = drafting.isPending || tableDrafting.isPending;
+  // A confirm can be answered when the plan is no longer on screen, and another draft sent since.
+  const isTableOut = useRef(false);
+  useEffect(() => {
+    isTableOut.current = tableDrafting.isPending;
+  }, [tableDrafting.isPending]);
   const tableRefusal = askedOf !== null && askedOf === table.draft.columns ? tableDrafting.refusal : null;
   const { planMade, planWritten, reopen } = table;
   const changeMapping = (plan: DevicePlan) => {
@@ -113,7 +118,7 @@ function DevicePlans({ status }: { status: AIStatusResponse }) {
             isOf: table.draft.plans.has(planId),
             isBusy: isPending,
             onChange: changeMapping,
-            onWritten: () => planWritten(planId, tableDrafting.isPending),
+            onWritten: () => planWritten(planId, isTableOut.current),
           }}
         />
       </>

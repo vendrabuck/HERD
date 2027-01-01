@@ -43,7 +43,7 @@ it("every value the service can give a mark, a reason, a separator, a use, or a 
   expect(Object.keys(MARK_LABELS).sort()).toEqual(valuesOf("Mark ="));
   expect(Object.keys(HELD_BACK_LABELS).sort()).toEqual(valuesOf("HeldBack ="));
   expect(Object.keys(SEPARATOR_LABELS).sort()).toEqual(valuesOf("SeparatorName ="));
-  const results = textsIn("\nclass RowOutcome(", "\n\n\n", /^ {4}\w+ = \x22([^\x22]+)\x22$/gm);
+  const results = textsIn("\nclass RowOutcome(", "\n\n\n", /^ {4}\w+ = \x22([^\x22]+)\x22/gm);
   expect(Object.keys(OUTCOME_LABELS).sort()).toEqual(results);
   // Each mark and each result is a filter of the list too.
   for (const look of [...valuesOf("Mark ="), ...results]) expect(rowLookLabels(1)).toHaveProperty(look);

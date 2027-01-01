@@ -33,6 +33,10 @@ export function useTableDraft() {
   const [fileRefusal, setFileRefusal] = useState<string | null>(null);
   const out = useRef<AbortController | null>(null);
   const fileOut = useRef<object | null>(null);
+  const plans = useRef(draft.plans);
+  useEffect(() => {
+    plans.current = draft.plans;
+  }, [draft.plans]);
   // The columns take the focus when they come, from what asked for them or from nothing, and not
   // from another control the person went on to.
   const askedFrom = useRef<{ control: Element | null } | null>(null);
@@ -109,15 +113,16 @@ export function useTableDraft() {
     change: setDraft,
     forget: useCallback(() => restart(() => NO_TABLE), [restart]),
     /**
-     * A plan made of the columns on screen was written, so the table has done its work and goes.
+     * A plan was written: if it was made of the columns on screen, the table has done its work and goes.
      * While another draft of it is out it stays, and for good: that draft can be refused, and its
      * plan can need another mapping.
      */
     planWritten: useCallback(
-      (id: string, isDraftOut: boolean) =>
-        isDraftOut
-          ? setDraft((before) => ({ ...before, plans: new Set([...before.plans].filter((plan) => plan !== id)) }))
-          : restart(() => NO_TABLE),
+      (id: string, isDraftOut: boolean) => {
+        if (!plans.current.has(id)) return;
+        if (isDraftOut) setDraft((before) => ({ ...before, plans: new Set([...before.plans].filter((plan) => plan !== id)) }));
+        else restart(() => NO_TABLE);
+      },
       [restart],
     ),
     /** A plan was made of the columns on screen, so its mapping can be changed here. */
