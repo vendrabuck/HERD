@@ -271,6 +271,23 @@ async def test_a_save_that_lost_its_claim_stops_and_is_applied_again(sessions, c
     assert stage.wrong == []
 
 
+async def test_a_lost_delta_owes_what_it_configured_and_not_what_it_removed(sessions, clock):
+    stage = _LongCall(sessions, clock, 4)
+    body = await _start_of(stage, "delta")
+    stage.long = 3  # two removals, and then the first of two routes
+
+    async def _end_and_tick():
+        stage.long = None
+        await stage.end()
+        await stage.claims_end()
+        await stage.tick()
+
+    assert await stage.pass_is(body, meanwhile=("after", 3, _end_and_tick)) == "WiringPairHeld"
+    assert [r["destination"] for r in (await stage.pin()).routes] == [stage.routes[2]]
+    await stage.settle()
+    assert stage.wrong == []
+
+
 @pytest.mark.parametrize("stamp", ["another", "none"])
 @pytest.mark.parametrize("call", ["login", "route", "logout", "record"])
 async def test_a_retry_that_lost_its_claim_says_in_progress(sessions, clock, call, stamp, caplog):
