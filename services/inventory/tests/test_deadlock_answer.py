@@ -21,7 +21,7 @@ from app.models.hypervisor import Hypervisor
 from app.models.template import DeviceTemplate
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event, select
-from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -247,11 +247,24 @@ async def test_the_hold_read(client, engine, lab, sqlstate, answer):
     assert _answer(resp) == answer
 
 
+@pytest.mark.parametrize(
+    ("sqlstate", "raised"),
+    [
+        ("40P01", OperationalError),
+        ("57014", OperationalError),
+        (None, OperationalError),
+        ("23503", IntegrityError),
+    ],
+)
 @pytest.mark.parametrize("statement", ["UPDATE device_config_versions", "UPDATE devices"])
-async def test_an_apply_the_device_took_is_not_answered_as_undone(client, engine, statement):
+async def test_an_apply_the_device_took_is_not_answered_as_undone(
+    client, engine, statement, sqlstate, raised
+):
     """The device has the configuration when the record of the immediate apply is refused, so
     the answer does not say to send it again, and it is no 4xx: the page reads a 4xx as
-    "nothing changed" (`REFUSES_WITH_4XX_OR_503`, `frontend/src/lib/removalOutcome.ts`)."""
+    "nothing changed" (`REFUSES_WITH_4XX_OR_503`, `frontend/src/lib/removalOutcome.ts`). Nor
+    is it the run's outcome, as for a version that is gone: the record is missing, the
+    device's pointer and the version's run alike, whichever of the two was refused."""
     archive = {"filename": "d.zip", "size_bytes": 1, "sha256": "0" * 64, "uploaded_by": "a"}
     async with async_sessionmaker(engine, expire_on_commit=False)() as db:
         driver = DriverPackage(name="m", connection_type="Management", storage_key="2", **archive)
@@ -274,6 +287,7 @@ async def test_an_apply_the_device_took_is_not_answered_as_undone(client, engine
         )
         db.add(version)
         await db.commit()
+    before = await _stored(engine)
     execution = AsyncMock()
     execution.__aenter__.return_value = execution
     execution.post.return_value = httpx.Response(
@@ -282,12 +296,12 @@ async def test_an_apply_the_device_took_is_not_answered_as_undone(client, engine
     path = f"/devices/{device.id}/config-versions/{version.id}/apply"
     with (
         patch("app.routers.device_configs.httpx.AsyncClient", return_value=execution),
-        _refusing(engine, "40P01", statement),
+        _refusing(engine, sqlstate, statement, raised=raised),
     ):
         resp = await client.post(path)
     assert execution.post.await_count == 1
-    assert "nothing was stored" not in resp.text
-    assert not 400 <= resp.status_code < 500, resp.text
+    assert _answer(resp) == (500, None)
+    assert await _stored(engine) == before
 
 
 @pytest.mark.parametrize("raised", [OperationalError, DBAPIError])
