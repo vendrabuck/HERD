@@ -974,7 +974,6 @@ class AIClient:
             system=system_prompt,
             user_content=user_content,
             tool=build_topology_tool(template_names),
-            repeat_is_one=True,
         )
 
         for block in resp.content:

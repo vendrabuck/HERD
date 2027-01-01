@@ -610,7 +610,7 @@ async def test_a_reply_withheld_or_with_two_answers_is_the_routes_502(
 
 
 @pytest.mark.parametrize("wire_name", sorted(WIRES))
-@pytest.mark.parametrize("route", sorted(ROUTES))
+@pytest.mark.parametrize("route", sorted(ROUTES.keys() - {"generate"}))
 async def test_a_model_that_repeats_its_call_is_answered(wire_name, route):
     _tool, whole, request, check, _detail = ROUTES[route]
     wire = _route_with(
@@ -618,6 +618,43 @@ async def test_a_model_that_repeats_its_call_is_answered(wire_name, route):
     )
     status, body = await _post(request())
     assert status == 200 and check(body), body
+    assert len(wire.requests) == 1
+
+
+@pytest.mark.parametrize("wire_name", sorted(WIRES))
+async def test_a_topology_split_into_two_equal_calls_is_not_answered_by_one_half(
+    wire_name, monkeypatch
+):
+    """Four devices, two in each call, and the second call counts its roles from one again:
+    one of the two calls would read as a whole topology of two devices, and the lab has the
+    devices for it."""
+
+    async def _inventory() -> InventorySummary:
+        return InventorySummary({"mock-template": 4}, {"mock-template": "tpl-1"})
+
+    async def _devices(token, template_id, count):
+        return [
+            {
+                "id": f"dev-{n}",
+                "name": f"dev-{n}",
+                "template_id": template_id,
+                "status": "AVAILABLE",
+            }
+            for n in range(count)
+        ]
+
+    monkeypatch.setitem(app.dependency_overrides, _inventory_provider, lambda: _inventory)
+    monkeypatch.setattr(generator_module, "fetch_available_devices", _devices)
+    device = {"template_name": "mock-template", "topology_type": "PHYSICAL"}
+    half = {**PROPOSAL, "devices": [{**device, "role": role} for role in ("server1", "server2")]}
+    *_, request, _check, detail = ROUTES["generate"]
+    _route_with(wire_name, "generate", refuses=False, replies=[Calls((half,), ENDED[wire_name])])
+    status, body = await _post(request())
+    assert status == 200 and len(body["devices"]) == 2, "one half alone is a topology"
+    wire = _route_with(
+        wire_name, "generate", refuses=False, replies=[Calls((half, half), ENDED[wire_name])]
+    )
+    assert await _post(request()) == (502, {"detail": detail})
     assert len(wire.requests) == 1
 
 

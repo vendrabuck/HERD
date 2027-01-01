@@ -156,7 +156,7 @@ METHODS = {
 # The methods that refuse every reply about which anything leaves a doubt (AI-PLAN-6).
 ONE_WHOLE_CALL = {"draft_devices", "map_columns", "propose_template"}
 # The methods that take calls which are all equal as one (AI-PROV-23).
-REPEAT_IS_ONE = {"propose_topology", "suggest_identity", "draft_recipe", "classify_purpose"}
+REPEAT_IS_ONE = {"suggest_identity", "draft_recipe", "classify_purpose"}
 SDKS = {"anthropic": anthropic, "openai": openai}
 
 
