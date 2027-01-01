@@ -6,6 +6,7 @@ import { Card, CardHeader } from "@/components/ui/Card";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { cn } from "@/lib/cn";
 import {
+  acceptedRows,
   cellOf,
   countedDevices,
   isPasswordField,
@@ -21,6 +22,7 @@ import {
   type PlanColumn,
 } from "@/lib/devicePlans";
 import { rowLooks, type RowLook } from "@/lib/devicePlanLooks";
+import { comparedWith } from "@/lib/devicePlanTables";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import type { DevicePlan, DevicePlanField, DevicePlanRow } from "@/types/devicePlan.types";
 
@@ -60,8 +62,9 @@ export const PlanRows = memo(function PlanRows({ plan, changes }: { plan: Device
       <CardHeader title={countedDevices(plan.devices)} />
       {plan.state === "open" && source !== undefined && (
         <p className="px-4 py-3 border-b border-gray-200 text-sm text-gray-700">
-          Compare the rows with your table. HERD copied every value from it, so what can be wrong is the column a value was taken from,
-          and a value in the table itself. A device with no note can be wrong too.
+          Compare the rows with your table. HERD copied the values of its columns, so what can be wrong in them is the column a value was
+          taken from, and the table itself. A value you typed for every device, and one from the template, is not from the table. A device
+          with no note can be wrong too.
         </p>
       )}
       {plan.state === "open" && source === undefined && (
@@ -73,7 +76,16 @@ export const PlanRows = memo(function PlanRows({ plan, changes }: { plan: Device
             " A value that came in with a remark of yours carries no such mark, whatever row the assistant put it on. A note says so on each row that holds it, since HERD cannot tell which row you meant."}
         </p>
       )}
-      {source !== undefined && <RowFilter looks={looks} picked={picked} onPick={setAsked} total={plan.rows.length} isOpen={plan.state === "open"} />}
+      {source !== undefined && (
+        <RowFilter
+          looks={looks}
+          picked={picked}
+          onPick={setAsked}
+          total={plan.rows.length}
+          headerLine={source.header_line}
+          hasButton={plan.mine && plan.state === "open" && acceptedRows(plan).length > 0}
+        />
+      )}
       {(shared.length > 0 || passwords.length > 0) && (
         <div className="px-4 py-3 border-b border-gray-200">
           <h4 className="text-xs font-semibold text-gray-600">
@@ -112,7 +124,15 @@ export const PlanRows = memo(function PlanRows({ plan, changes }: { plan: Device
         </thead>
         <tbody className="divide-y divide-gray-200">
           {shown.map((row) => (
-            <PlanRow key={row.number} row={row} own={own} typed={typed} changes={changes} isWriting={plan.state === "confirmed"} />
+            <PlanRow
+              key={row.number}
+              row={row}
+              own={own}
+              typed={typed}
+              headerLine={source?.header_line ?? 0}
+              changes={changes}
+              isWriting={plan.state === "confirmed"}
+            />
           ))}
         </tbody>
       </table>
@@ -128,12 +148,15 @@ const PlanRow = memo(function PlanRow({
   row,
   own,
   typed,
+  headerLine,
   changes,
   isWriting,
 }: {
   row: DevicePlanRow;
   own: PlanColumn[];
   typed: ReadonlySet<string>;
+  /** The line of the headers of the row's table, 0 for none. */
+  headerLine: number;
   changes: PlanChanges | null;
   isWriting: boolean;
 }) {
@@ -152,7 +175,7 @@ const PlanRow = memo(function PlanRow({
             {remarkNote(changes, row, null) !== null && <Note tone="look">{remarkNote(changes, row, null)}</Note>}
             {changes !== null && !changes.before.has(row.number) && <Note tone="change">{PAGE_WORDS.newRow}</Note>}
           </Notes>
-          {row.source !== undefined && <RowSourceNotes source={row.source} />}
+          {row.source !== undefined && <RowSourceNotes source={row.source} others={comparedWith(headerLine)} />}
         </div>
       </th>
       <td className="px-4 text-gray-700">

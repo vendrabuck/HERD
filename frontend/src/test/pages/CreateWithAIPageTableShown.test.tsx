@@ -2,7 +2,7 @@ import { render, screen, waitFor, within } from "@testing-library/react";
 import { HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 import { PlanRows } from "@/components/admin/device-plans/PlanRows";
-import { ROW_LOOKS, rowLooks } from "@/lib/devicePlanLooks";
+import { rowLookLabels, rowLooks } from "@/lib/devicePlanLooks";
 import { isDevicePlan, planColumns } from "@/lib/devicePlans";
 import { HELD_BACK_LABELS } from "@/lib/devicePlanTables";
 import type { DevicePlan, DevicePlanRow, DevicePlanTableColumns } from "@/types/devicePlan.types";
@@ -101,12 +101,12 @@ describe("everything the service says of a plan from a table is on the page befo
     last_line: [ofRow({ source: rowSource(77, { last_line: 79 }) }), /Lines 77 to 79 of the table.*more than one line/],
     written: [ofRow({ source: rowSource(3, { written: { ip: "010.0.0.2" } }) }), /written in the table as value 010\.0\.0\.2/],
     looks_like_credential: [ofRow({ source: rowSource(3, { looks_like_credential: ["ip"] }) }), /looks like a password or a key; it is stored as plain text/],
-    short_line: [ofRow({ source: rowSource(3, { short_line: true }) }), /fewer cells than the rest/],
+    short_line: [ofRow({ source: rowSource(3, { short_line: true }) }), /fewer cells than the header or most lines: a value/],
     long_line: [
       ofRow({ name: "", values: {}, waits_for: [], refused: "Line 3 has 9 cells.", source: rowSource(3, { long_line: true }) }),
       /No name and no value was taken from this line\..*too many cells.*Line 3 has 9 cells\./,
     ],
-    extra_cells: [ofRow({ source: rowSource(3, { extra_cells: true }) }), /more cells than the rest, the last ones empty/],
+    extra_cells: [ofRow({ source: rowSource(3, { extra_cells: true }) }), /more cells than the header or most lines, the last ones empty: a value/],
   };
   const source = (over: Parameters<typeof sourceTable>[0]): Partial<DevicePlan> => ({ source_table: sourceTable(over) });
   const TABLE_SAYS: Said<Partial<DevicePlan>> = {
@@ -241,7 +241,7 @@ describe("what asks for a look is counted and can be filtered (AI-TABLE-18)", ()
     );
     expect(looksOf(tablePlan({ rows: ended }))).toEqual({ created: [1], refused: [2], not_known: [3], not_tried: [4], changed_existing: [5] });
     // Together the two hold every kind there is.
-    expect(Object.keys({ ...looksOf(big), ...looksOf(tablePlan({ rows: ended })) }).sort()).toEqual(Object.keys(ROW_LOOKS).sort());
+    expect(Object.keys({ ...looksOf(big), ...looksOf(tablePlan({ rows: ended })) }).sort()).toEqual(Object.keys(rowLookLabels(1)).sort());
   });
 
   it("every row shows at first; a filter shows its rows, says how many it hides, and holds nothing back from the confirm", async () => {
@@ -262,6 +262,29 @@ describe("what asks for a look is counted and can be filtered (AI-TABLE-18)", ()
     await user.click(button("Show every device"));
     expect(shown()).toHaveLength(13);
     expect(screen.getByText("The list shows every device of the plan: 13.")).toBeVisible();
+  });
+
+  it.each([
+    [1, "the header or most lines"],
+    [0, "most lines"],
+  ])("with the headers on line %i, a row with fewer or more cells is held against %s", async (header_line, others) => {
+    const odd = [row(1, { source: rowSource(2, { short_line: true }) }), row(2, { source: rowSource(3, { extra_cells: true }) })];
+    fakeService(tablePlan({ rows: odd, source_table: sourceTable({ header_line }) }));
+    renderCreateWithAI(PLAN_A);
+    expect(await screen.findByRole("button", { name: `Fewer cells than ${others} (1)` })).toBeVisible();
+    expect(button(`More cells than ${others}, the last ones empty (1)`)).toBeVisible();
+    expect(screen.getByText(`fewer cells than ${others}: a value may be missing or in the wrong column`)).toBeVisible();
+    expect(screen.getByText(`more cells than ${others}, the last ones empty: a value may be in the wrong column`)).toBeVisible();
+  });
+
+  it("speaks of no button, and of no value that all came from the table, where there is none", async () => {
+    const refused = (n: number, over = {}) => row(n, { refused: "taken", source: rowSource(n + 1, over) });
+    fakeService(tablePlan({ rows: [refused(1), refused(2, { last_line: 4 })], source_table: sourceTable({ filled: { login: "admin" } }) }));
+    const { user } = renderCreateWithAI(PLAN_A);
+    await user.click(await screen.findByRole("button", { name: "Runs over several lines (1)" }));
+    expect(screen.getByText("The list shows 1 of 2 devices; 1 not shown.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /^Create/ })).toBeNull();
+    expect(pageText()).not.toMatch(/copied every value/);
   });
 
   it("says beside the button how many are left out while a password is still missing", async () => {

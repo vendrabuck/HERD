@@ -1,3 +1,4 @@
+import { comparedWith } from "@/lib/devicePlanTables";
 import { cellOf, isUnread, MARK_LABELS, OUTCOME_LABELS, type PlanColumn } from "@/lib/devicePlans";
 import type { DevicePlan, DevicePlanMark, DevicePlanOutcome, DevicePlanRow, DevicePlanRowSource } from "@/types/devicePlan.types";
 
@@ -7,14 +8,15 @@ import type { DevicePlan, DevicePlanMark, DevicePlanOutcome, DevicePlanRow, Devi
  * what the service said of the rows, and a kind of mark without a place here does not compile.
  */
 
-const SOURCE_LOOKS = {
-  written: "Read differently than written",
-  looks_like_credential: "Looks like a password or a key",
-  long_line: "Too many cells",
-  short_line: "Fewer cells than the rest",
-  extra_cells: "More cells than the rest, the last ones empty",
-  last_line: "Runs over several lines",
-} satisfies Record<Exclude<keyof DevicePlanRowSource, "line">, string>;
+const sourceLooks = (others: string) =>
+  ({
+    written: "Read differently than written",
+    looks_like_credential: "Looks like a password or a key",
+    long_line: "Too many cells",
+    short_line: `Fewer cells than ${others}`,
+    extra_cells: `More cells than ${others}, the last ones empty`,
+    last_line: "Runs over several lines",
+  }) satisfies Record<Exclude<keyof DevicePlanRowSource, "line">, string>;
 
 const OTHER_LOOKS = {
   left_out: "Left out",
@@ -22,18 +24,22 @@ const OTHER_LOOKS = {
   inexact: "Number the browser cannot show exactly",
 };
 
-type SourceLook = keyof typeof SOURCE_LOOKS;
+type SourceLook = keyof ReturnType<typeof sourceLooks>;
 export type RowLook = keyof typeof OTHER_LOOKS | SourceLook | DevicePlanMark | DevicePlanOutcome;
 
-/** In the order they are shown: how the rows ended, then what is wrong, then what is odd. */
-export const ROW_LOOKS: Record<RowLook, string> = {
+/**
+ * The words for each look at a table whose headers stand on `headerLine`, 0 for none, in the order
+ * they are shown: how the rows ended, then what is wrong, then what is odd.
+ */
+export const rowLookLabels = (headerLine: number): Record<RowLook, string> => ({
   ...OUTCOME_LABELS,
   ...OTHER_LOOKS,
-  ...SOURCE_LOOKS,
+  ...sourceLooks(comparedWith(headerLine)),
   outer_space: "Starts or ends with a space",
   hidden_characters: "Holds characters that do not show",
   not_in_text: MARK_LABELS.not_in_text,
-};
+});
+const IN_ORDER = Object.keys(rowLookLabels(1)) as RowLook[];
 
 const HOLDS: Record<SourceLook, (source: DevicePlanRowSource) => boolean> = {
   written: (source) => Object.keys(source.written).length > 0,
@@ -59,11 +65,11 @@ function looksOf(row: DevicePlanRow, columns: readonly PlanColumn[]): Set<RowLoo
   return looks;
 }
 
-/** The numbers of the rows under each look that a row of the plan has, in the order of `ROW_LOOKS`. */
+/** The numbers of the rows under each look that a row of the plan has, in the order of `rowLookLabels`. */
 export function rowLooks(plan: DevicePlan, columns: readonly PlanColumn[]): ReadonlyMap<RowLook, ReadonlySet<number>> {
   const found = new Map<RowLook, Set<number>>();
   for (const row of plan.rows) {
     for (const look of looksOf(row, columns)) found.set(look, (found.get(look) ?? new Set()).add(row.number));
   }
-  return new Map((Object.keys(ROW_LOOKS) as RowLook[]).flatMap((look) => (found.has(look) ? [[look, found.get(look) ?? new Set()] as const] : [])));
+  return new Map(IN_ORDER.flatMap((look) => (found.has(look) ? [[look, found.get(look) ?? new Set()] as const] : [])));
 }

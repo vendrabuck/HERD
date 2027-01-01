@@ -123,7 +123,7 @@ function DevicePlans({ status }: { status: AIStatusResponse }) {
     <>
       <p className="text-sm text-gray-600">
         {isTable
-          ? "Give a table of devices. HERD copies every value from it, checks the list against the inventory, and you read every value before anything is created."
+          ? "Give a table of devices. HERD copies the values of its columns, checks the list against the inventory, and you read every value before anything is created."
           : "Describe devices in your own words, or paste a list. The AI model turns the text into a plan, HERD checks it against the inventory, and you read every value before anything is created."}
       </p>
       <DraftPlanForm

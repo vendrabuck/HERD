@@ -340,9 +340,15 @@ export const counted = (count: number, one: string, many = `${one}s`) => `${coun
 
 const sentence = (text: string) => text[0].toUpperCase() + text.slice(1);
 
+/**
+ * What the service held the cells of a line against, for one with fewer and for one with more of
+ * them where the last are empty: the header or most lines, and without headers most lines alone.
+ */
+export const comparedWith = (headerLine: number) => (headerLine === 0 ? "most lines" : "the header or most lines");
+
 /** What the service said of the whole table, one sentence for each fact, warnings apart. */
 export function tableFacts(table: DevicePlanTableColumns): { facts: string[]; warnings: string[] } {
-  const others = table.header_line === 0 ? "most lines" : "the header or most lines";
+  const others = comparedWith(table.header_line);
   const facts = [
     `${SEPARATOR_LABELS[table.separator]} between the columns.`,
     `${counted(table.rows, "row")} of devices.`,

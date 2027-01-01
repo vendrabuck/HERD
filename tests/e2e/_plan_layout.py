@@ -79,9 +79,10 @@ def wide_plan(differing: int, rows: int) -> dict:
 
 # What the page says of a row of a table, by what its `source` says.
 SOURCE_TEXTS = {
-    "short_line": "fewer cells than the rest: a value may be missing or in the wrong column",
-    "extra_cells": "more cells than the rest, the last ones empty: a value may be in the wrong "
-    "column",
+    "short_line": "fewer cells than the header or most lines: a value may be missing or in "
+    "the wrong column",
+    "extra_cells": "more cells than the header or most lines, the last ones empty: a value may be "
+    "in the wrong column",
 }
 CREDENTIAL_TEXT = (
     "looks like a password or a key; it is stored as plain text, and every administrator can "

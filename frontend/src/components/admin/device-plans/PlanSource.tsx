@@ -23,8 +23,8 @@ export function CellSourceNotes({ source, isTyped }: { source: CellSource | unde
   );
 }
 
-/** Which line of the table a device stood on, and what is odd about it. */
-export function RowSourceNotes({ source }: { source: DevicePlanRowSource }) {
+/** Which line of the table a device stood on, and what is odd about it. `others` is what its cells were held against (`comparedWith`). */
+export function RowSourceNotes({ source, others }: { source: DevicePlanRowSource; others: string }) {
   const isOverLines = source.last_line > source.line;
   return (
     <>
@@ -33,8 +33,8 @@ export function RowSourceNotes({ source }: { source: DevicePlanRowSource }) {
       </p>
       <Notes>
         {isOverLines && <Note tone="look">a quotation mark carries this row over more than one line</Note>}
-        {source.short_line && <Note tone="look">fewer cells than the rest: a value may be missing or in the wrong column</Note>}
-        {source.extra_cells && <Note tone="look">more cells than the rest, the last ones empty: a value may be in the wrong column</Note>}
+        {source.short_line && <Note tone="look">fewer cells than {others}: a value may be missing or in the wrong column</Note>}
+        {source.extra_cells && <Note tone="look">more cells than {others}, the last ones empty: a value may be in the wrong column</Note>}
         {source.long_line && <Note tone="look">too many cells</Note>}
       </Notes>
     </>
@@ -57,8 +57,8 @@ export function PlanSource({ plan, source }: { plan: DevicePlan; source: DeviceP
           {source.empty_lines > 0 && ` ${counted(source.empty_lines, "empty line")} skipped.`}
           {source.lines_above > 0 && ` ${counted(source.lines_above, "row")} above the headers not read.`}{" "}
           {source.mapped_by === "assistant"
-            ? "The AI model said which column is which field; HERD copied every value from the table."
-            : "The columns were matched to the fields by hand; HERD copied every value from the table."}
+            ? "The AI model said which column is which field; HERD copied the values of these columns from the table."
+            : "The columns were matched to the fields by hand; HERD copied the values of these columns from the table."}
         </p>
         <div className="overflow-x-auto">
           <table aria-label="Columns of the table" className="w-full text-left">
