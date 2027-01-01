@@ -11,7 +11,6 @@ import io
 import json
 import logging
 import random
-import threading
 from collections import Counter
 from unittest.mock import Mock
 
@@ -27,6 +26,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from tests._decodes import decodes_of
 from tests._rehearsal_sets import (
     SECTIONS,
     compared,
@@ -385,23 +385,21 @@ async def test_a_user_who_is_no_admin_is_refused(client):
     assert resp.status_code == 403
 
 
-async def test_the_document_and_its_cells_are_read_off_the_loop(client, monkeypatch):
-    """Every decode of the file and of a JSON text cell runs on a worker thread."""
-    here, threads, loads = threading.get_ident(), [], json.loads
-
-    def recorded(*args, **kwargs):
-        threads.append(threading.get_ident())
-        return loads(*args, **kwargs)
-
-    document = {
-        "templates": [_template("New", sections=json.dumps(SECTIONS))],
-        "devices": [_device("dev", "New", field_data='{"ip": "192.0.2.1"}')],
-    }
-    with monkeypatch.context() as patched:
-        patched.setattr(bulk_service.json, "loads", recorded)
-        resp = await client.post(PATH, files=_file(document))
+async def test_the_document_and_its_cells_are_read_off_the_loop(client):
+    """The file and each of its two JSON text cells are decoded once, on a worker thread,
+    whatever else the process decodes meanwhile."""
+    sections, field_data = json.dumps(SECTIONS, indent=1), '{"ip":"192.0.2.1"}'
+    document = json.dumps(
+        {
+            "templates": [_template("New", sections=sections)],
+            "devices": [_device("dev", "New", field_data=field_data)],
+        },
+        indent=1,
+    )
+    with decodes_of(document, sections, field_data) as seen:
+        resp = await client.post(PATH, files=_file(document.encode()))
     assert [resp.json()[part]["created"] for part in ("templates", "devices")] == [1, 1]
-    assert len(threads) == 3 and here not in threads
+    assert list(seen.values()) == [["worker"], ["worker"], ["worker"]]
 
 
 async def test_no_connection_is_held_while_the_document_is_read(client, monkeypatch):
