@@ -1008,9 +1008,9 @@ async def _import_topology_groups(
             continue
 
         # The group holds each topology it changed until its commit, so every import takes
-        # them in the order of their ids: two that took them in the order of their files
-        # could each hold what the other needs.
-        indices = sorted(indices, key=lambda index: str(_topology_id(records[index].get("id"))))
+        # them in the order of their ids (the parser writes an id in one spelling): two
+        # that took them in the order of their files could each hold what the other needs.
+        indices = sorted(indices, key=lambda index: str(records[index]["id"]))
 
         # Keep each row's commit and rollback local to a savepoint, including
         # version retries. The enclosing savepoint also works inside a dry run.

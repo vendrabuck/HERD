@@ -156,14 +156,16 @@ async def test_a_commit_beside_a_dry_run_gets_what_it_gets_alone(client, session
 @pytest.mark.parametrize("dry_run", [True, False], ids=["a dry run", "another commit"])
 async def test_topologies_of_one_name_are_locked_in_one_order(client, sessions, dry_run):
     """A CSV import commits the topologies of one name together, so it holds the first
-    while it changes the next. Each file names them in the other's order."""
+    while it changes the next. Each file names them in the other's order, and one writes
+    half of the ids in upper case."""
     for _ in range(ROUNDS):
         canvas = lab.pair_canvas("sw-a", "sw-b")
         rows = [("twins", await lab.store(sessions, "twins", lab.ONE, canvas)) for _ in range(12)]
+        other = [(name, i.upper() if n % 2 else i) for n, (name, i) in enumerate(rows[::-1])]
         reports = await asyncio.wait_for(
             asyncio.gather(
                 lab.import_file(client, _file("csv", rows), "csv", False),
-                lab.import_file(client, _file("csv", rows[::-1]), "csv", dry_run),
+                lab.import_file(client, _file("csv", other), "csv", dry_run),
             ),
             60,
         )
