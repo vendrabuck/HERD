@@ -21,7 +21,7 @@ import type { DeviceTemplate } from "@/types/template.types";
 
 /** What a table is for, and what becomes of it, said before one is given (AI-TABLE-14). */
 const TABLE_USE_TEXT =
-  "Leave passwords out of the table: HERD takes none from it. The AI model never gets a cell. It gets the headers of the columns you do not hold back, and what kind of text stands under them. The values of the columns you use are stored with the plan, which every administrator can read once it is confirmed.";
+  "Leave passwords out of the table: HERD fills no password field from it. The AI model never gets a cell. It gets the headers of the columns you do not hold back, and what kind of text stands under them. The values of the columns you use are stored with the plan, which every administrator can read once it is confirmed.";
 
 /**
  * A plan from a table, in three steps on one form: give the table, see the columns HERD read
