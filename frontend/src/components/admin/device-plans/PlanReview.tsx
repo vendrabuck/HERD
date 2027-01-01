@@ -33,7 +33,7 @@ export interface HeldTable {
   /** A draft is out, and nothing of its table changes until it ends. */
   isBusy: boolean;
   onChange: (plan: DevicePlan) => void;
-  /** The plan was written, so the table has done its work and is forgotten. */
+  /** The plan was written, and is not `isOf` the table after that. */
   onWritten: () => void;
 }
 

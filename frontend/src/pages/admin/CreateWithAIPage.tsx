@@ -18,7 +18,7 @@ import { CREATE_WITH_AI_PATH, EMPTY_DRAFT } from "@/lib/devicePlans";
 import { tableFailureText } from "@/lib/devicePlanTables";
 import { loadState } from "@/lib/loadState";
 import type { AIStatusResponse } from "@/types/ai.types";
-import type { DevicePlan } from "@/types/devicePlan.types";
+import type { DevicePlan, DevicePlanTableColumns } from "@/types/devicePlan.types";
 
 /**
  * Administration, Create with AI (ADR 0020, issue #2592; AI-PLAN-18 to AI-PLAN-25,
@@ -55,6 +55,8 @@ function DevicePlans({ status }: { status: AIStatusResponse }) {
   const [heldText, setHeldText] = useState<HeldText | null>(null);
   const [isTable, setIsTable] = useState(false);
   const table = useTableDraft();
+  // The columns the last draft was made from: what it was refused for is told beside them alone.
+  const [askedOf, setAskedOf] = useState<DevicePlanTableColumns | null>(null);
   const request = useDraftDevicePlan();
   const tableRequest = useDraftDevicePlanFromTable();
   const aiOffReason = status.enabled ? null : aiUnavailableReason(status, true);
@@ -83,9 +85,12 @@ function DevicePlans({ status }: { status: AIStatusResponse }) {
     failureText: tableFailureText,
   });
   const isPending = drafting.isPending || tableDrafting.isPending;
-  const { planMade, reopen } = table;
+  const tableRefusal = askedOf !== null && askedOf === table.draft.columns ? tableDrafting.refusal : null;
+  const { planMade, planWritten, reopen } = table;
   const changeMapping = (plan: DevicePlan) => {
     reopen(plan);
+    // A later draft can have been refused for another mapping of the same columns.
+    setAskedOf(null);
     setIsTable(true);
     setDraft((before) => ({ ...before, topology_type: plan.topology_type }));
     setParams({});
@@ -104,7 +109,12 @@ function DevicePlans({ status }: { status: AIStatusResponse }) {
           onNewPlan={openPlan}
           aiOffReason={aiOffReason}
           lost={lost}
-          heldTable={{ isOf: table.draft.plans.has(planId), isBusy: isPending, onChange: changeMapping, onWritten: table.forget }}
+          heldTable={{
+            isOf: table.draft.plans.has(planId),
+            isBusy: isPending,
+            onChange: changeMapping,
+            onWritten: () => planWritten(planId, tableDrafting.isPending),
+          }}
         />
       </>
     );
@@ -133,15 +143,16 @@ function DevicePlans({ status }: { status: AIStatusResponse }) {
             table={table}
             template={template}
             topologyType={draft.topology_type}
-            onDraft={(asked) =>
+            onDraft={(asked) => {
+              setAskedOf(table.draft.columns);
               void tableDrafting.ask(async () => {
                 const plan = await tableRequest.request(asked);
                 planMade(plan.id);
                 return plan;
-              })
-            }
+              });
+            }}
             isPending={isPending}
-            refusal={tableDrafting.refusal}
+            refusal={tableRefusal}
             aiOffReason={aiOffReason}
           />
         )}

@@ -244,6 +244,8 @@ const CHANGES: [string, (user: ReturnType<typeof renderCreateWithAI>["user"]) =>
   ["everything", async (user) => user.click(button("Start over"))],
 ];
 
+const CHANGES_OF_THE_TABLE = CHANGES.filter(([what]) => what !== "the template");
+
 describe("an answer belongs to the table it was asked for (AI-TABLE-16)", () => {
   it.each(CHANGES)("one on its way is dropped when %s changes, and nothing of it shows", async (_what, change) => {
     const tables = fakeTables();
@@ -270,6 +272,54 @@ describe("an answer belongs to the table it was asked for (AI-TABLE-16)", () => 
     expect(screen.queryByRole("heading", { name: "Columns HERD read" })).toBeNull();
     expect(draftButton()).toBeNull();
     expect(tables.sentTables).toEqual([]);
+  });
+
+  it.each(CHANGES_OF_THE_TABLE)("the refusal of a draft is gone when %s changes, also once the columns are read again", async (_what, change) => {
+    const tables = fakeTables();
+    const { user } = renderCreateWithAI();
+    await toDraft(user);
+    tables.table = coded(422, "no_row_to_check", "Every row has more cells than the header.");
+    await user.click(button("Draft plan"));
+    await screen.findByText("Every row has more cells than the header.");
+    await change(user);
+    if (screen.queryByLabelText("Table") !== null) await user.type(screen.getByLabelText("Table"), "a,b");
+    await waitFor(() => expect(button("Read the columns")).toBeEnabled());
+    tables.columns = columns({ separator: (screen.getByLabelText<HTMLSelectElement>("Separator").value || "comma") as never });
+    await user.click(button("Read the columns"));
+    await screen.findByRole("heading", { name: "Columns HERD read" });
+    expect(screen.queryByText("Every row has more cells than the header.")).toBeNull();
+  });
+
+  it("the refusal of a draft is gone with the mapping it was of, and does not come back with a start over", async () => {
+    const tables = fakeTables();
+    const { user } = renderCreateWithAI();
+    await toDraft(user);
+    await user.click(button("Draft plan"));
+    await user.click(await screen.findByRole("link", { name: "Back to all plans" }));
+    tables.table = coded(422, "no_name_column", "No column was recognized.");
+    await user.click(button("Draft plan"));
+    await screen.findByText("No column was recognized.");
+    await user.click(screen.getByRole("link", { name: "2 devices from Leaf switch" }));
+    await user.click(await screen.findByRole("button", { name: "Change the columns" }));
+    expect(screen.getByLabelText("Name of the device, from column")).toHaveValue("1");
+    expect(screen.queryByText("No column was recognized.")).toBeNull();
+    await user.click(button("Start over"));
+    expect(screen.queryByText("No column was recognized.")).toBeNull();
+  });
+
+  it("a draft refused since its template is gone says so, although the columns are gone with it", async () => {
+    const tables = fakeTables();
+    const { user, client } = renderCreateWithAI();
+    await toDraft(user);
+    const late = held(coded(404, "template_not_found", "This template is gone."));
+    tables.table = late.answer;
+    await user.click(button("Draft plan"));
+    await waitFor(() => expect(tables.sentTables).toHaveLength(1));
+    tables.service.templates = [];
+    await act(() => client.invalidateQueries());
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Columns HERD read" })).toBeNull());
+    late.release();
+    expect(await screen.findByText("This template is gone.")).toBeVisible();
   });
 
   it("a second press while one is out sends one request, of the columns and of the draft", async () => {
@@ -515,6 +565,60 @@ describe("the page keeps neither the table nor a password (AI-TABLE-20)", () => 
     await user.click(screen.getByRole("link", { name: "Back to all plans" }));
     expect(await screen.findByLabelText("Table")).toHaveValue("");
     expect(tables.sentTables).toHaveLength(1);
+  });
+
+  /** A plan of the table is written while a second draft of the same table is out. */
+  async function writtenWhileAnotherIsOut(answer: Answer) {
+    const tables = fakeTables();
+    const { user } = renderCreateWithAI();
+    await toDraft(user);
+    await user.click(button("Draft plan"));
+    await passwordBox();
+    await user.click(screen.getByRole("link", { name: "Back to all plans" }));
+    const late = held(answer);
+    tables.table = late.answer;
+    await user.click(button("Draft plan"));
+    await waitFor(() => expect(tables.sentTables).toHaveLength(2));
+    await user.click(screen.getByRole("link", { name: "2 devices from Leaf switch" }));
+    await user.type(await passwordBox(), "typed-pw");
+    await user.click(button("Create 2 devices"));
+    await screen.findByText("2 created.");
+    return { tables, user, late };
+  }
+  const back = (user: ReturnType<typeof renderCreateWithAI>["user"]) => user.click(screen.getByRole("link", { name: "Back to all plans" }));
+
+  it("stays while another draft of it is out, whose refusal is then told on the form", async () => {
+    const { user, late } = await writtenWhileAnotherIsOut(coded(422, "no_name_column", "No column was recognized."));
+    await back(user);
+    expect(await screen.findByLabelText("Table")).toHaveValue(TABLE);
+    late.release();
+    expect(await screen.findByRole("alert")).toHaveTextContent("No column was recognized.");
+    // The plan that was written has nothing to do with the table any more, looked at again or not.
+    await user.click(screen.getByRole("link", { name: "2 devices from Leaf switch" }));
+    await screen.findByText("2 created.");
+    await back(user);
+    expect(await screen.findByLabelText("Table")).toHaveValue(TABLE);
+    expect(screen.getByRole("alert")).toHaveTextContent("No column was recognized.");
+  });
+
+  it("stays for the plan another draft of it makes, also when the person waited on the written one", async () => {
+    const second = tablePlan({ id: PLAN_B });
+    const { tables, user, late } = await writtenWhileAnotherIsOut(() => HttpResponse.json(second, { status: 201 }));
+    tables.service.stored.set(PLAN_B, second);
+    late.release();
+    await waitFor(() => expect(toastCalls).toHaveLength(1));
+    await back(user);
+const plans = () => screen.getAllByRole("link", { name: "2 devices from Leaf switch" });
+    await waitFor(() => expect(plans()).toHaveLength(2));
+    await user.click(plans()[0]);
+    await user.click(await screen.findByRole("button", { name: "Change the columns" }));
+    expect(screen.getByLabelText("Table")).toHaveValue(TABLE);
+    await user.click(button("Draft plan"));
+    await user.type(await passwordBox(), "typed-pw");
+    await user.click(button("Create 2 devices"));
+    await screen.findByText("2 created.");
+    await back(user);
+    expect(await screen.findByLabelText("Table")).toHaveValue("");
   });
 
   it("the whole of both requests: the table, the choices, and nothing else of the page", async () => {

@@ -46,9 +46,11 @@ export function TableForm({
   aiOffReason: string | null;
 }) {
   const { draft } = table;
+  const { columns } = draft;
+  const isRead = columns !== null && template !== null;
   // With no provider only a mapping by hand works, and it asks no model.
   const mappedBy = aiOffReason === null ? draft.mappedBy : "person";
-  const request = template === null || draft.columns === null ? null : draftRequest(draft, template, topologyType, mappedBy);
+  const request = !isRead ? null : draftRequest(draft, template, topologyType, mappedBy);
   const hold = draft.isHeaderNamed
     ? mappedBy === "person" && draft.nameColumn === null
       ? "Choose the column that holds the name of each device first."
@@ -58,34 +60,37 @@ export function TableForm({
   return (
     <>
       <GivenTable table={table} template={template} disabled={isPending} />
-      {draft.columns !== null && template !== null && (
+      {isRead && (
         <>
-          <ColumnsStep table={table} columns={draft.columns} templateId={template.id} mappedBy={mappedBy} disabled={isPending} />
+          <ColumnsStep table={table} columns={columns} templateId={template.id} mappedBy={mappedBy} disabled={isPending} />
           <FieldSources
             draft={draft}
             onChange={table.change}
-            columns={draft.columns.columns}
+            columns={columns.columns}
             fields={plainFields(template)}
             hasPassword={hasPasswordField(template)}
             mappedBy={mappedBy}
             aiOffReason={aiOffReason}
             disabled={isPending}
           />
-          {refusal && <EndNotice>{refusal}</EndNotice>}
-          <div className="flex items-center gap-3">
-            <Button
-              disabled={request === null || hold !== null || isPending || table.isReading}
-              aria-busy={isPending}
-              aria-describedby="table-draft-hint"
-              onClick={() => request !== null && onDraft(request)}
-            >
-              {isPending ? "Drafting..." : "Draft plan"}
-            </Button>
-            <p id="table-draft-hint" role="status" className="text-sm text-gray-600">
-              {isPending ? pendingText(mappedBy === "assistant") : (hold ?? "Nothing is created until you confirm the plan.")}
-            </p>
-          </div>
         </>
+      )}
+      {/* Also when the template is gone by now, and the columns with it: that can be what it says. */}
+      {refusal && <EndNotice>{refusal}</EndNotice>}
+      {isRead && (
+        <div className="flex items-center gap-3">
+          <Button
+            disabled={request === null || hold !== null || isPending || table.isReading}
+            aria-busy={isPending}
+            aria-describedby="table-draft-hint"
+            onClick={() => request !== null && onDraft(request)}
+          >
+            {isPending ? "Drafting..." : "Draft plan"}
+          </Button>
+          <p id="table-draft-hint" role="status" className="text-sm text-gray-600">
+            {isPending ? pendingText(mappedBy === "assistant") : (hold ?? "Nothing is created until you confirm the plan.")}
+          </p>
+        </div>
       )}
     </>
   );

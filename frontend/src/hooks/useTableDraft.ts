@@ -105,6 +105,18 @@ export function useTableDraft() {
     /** A change of what is done with the columns on screen. */
     change: setDraft,
     forget: useCallback(() => restart(() => NO_TABLE), [restart]),
+    /**
+     * A plan made of the columns on screen was written, so the table has done its work and goes.
+     * While another draft of it is out it stays, and for good: that draft can be refused, and its
+     * plan can need another mapping.
+     */
+    planWritten: useCallback(
+      (id: string, isDraftOut: boolean) =>
+        isDraftOut
+          ? setDraft((before) => ({ ...before, plans: new Set([...before.plans].filter((plan) => plan !== id)) }))
+          : restart(() => NO_TABLE),
+      [restart],
+    ),
     /** A plan was made of the columns on screen, so its mapping can be changed here. */
     planMade: useCallback((id: string) => setDraft((before) => ({ ...before, plans: new Set([...before.plans, id]) })), []),
     reopen: useCallback((plan: DevicePlan) => {
