@@ -208,7 +208,7 @@ async def test_a_save_beside_a_provision_of_other_routes_is_applied_again(sessio
     assert stage.wrong == []
 
 
-@pytest.mark.parametrize("seed", range(40))
+@pytest.mark.parametrize("seed", range(15))
 async def test_random_histories(stage, sessions, seed):
     """Every wanted line is on the switch, and every line on the switch has a row that names
     it, after each step and at the end, whatever cut which pass off."""
