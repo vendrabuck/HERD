@@ -178,7 +178,8 @@ change because another piece took a device):
   (rack11-leaf-01 to -03) stay, in `No Pool`, where no user of the story sees them. A
   stack with the assistant for administrators off, or, where a plan must be drafted, with
   an AI that is not the mock, is refused before anything is drafted, and so is one that
-  holds a device of a name the plan is to create.
+  holds a device of a name the plan is to create, or that no longer holds the
+  rack11-leaf-01 whose name the plan under review shows as taken.
 
 Every piece follows the rules of the first: a marker, a time rule, a lookup before any
 create, no write to a row its marker does not name, every account signed in once per
@@ -2807,6 +2808,8 @@ class PlanSample:
     text: str
     names: tuple[str, ...]
     left_out: tuple[str, ...]
+    # The left-out names that exist already, on which the rehearsal's refusal depends.
+    existing: tuple[str, ...] = ()
 
     @property
     def to_create(self) -> tuple[str, ...]:
@@ -2846,6 +2849,7 @@ herd-ai-mock:invent-value rack12-leaf-03""",
         "rack11-leaf-01",
     ),
     left_out=("rack12-leaf-04", "rack11-leaf-01"),
+    existing=("rack11-leaf-01",),
 )
 
 
@@ -2987,7 +2991,8 @@ def _draft(
     story: Story, client: httpx.Client, sample: PlanSample, template_id: str, status: dict
 ) -> dict:
     """A new plan of the sample; refused before the model is asked where its rows could not
-    be the figure's: on a real model, or while a device of a name it is to create exists."""
+    be the figure's: on a real model, while a device of a name it is to create exists, or
+    while one whose name it shows as taken does not."""
     if status.get("model") != MOCK_MODEL:
         raise ManualSeedRefused(
             "the stack's AI answers are not the scripted mock's, so a drafted plan would not "
@@ -3001,6 +3006,13 @@ def _draft(
             f"{', '.join(there)} exist(s) already, so the {sample.what} plan of the Create "
             "with AI figures cannot be drafted; seed-manual changes no device, so remove "
             "what is named and run again"
+        )
+    gone = [name for name in sample.existing if not _by_name(devices, name)]
+    if gone:
+        raise ManualSeedRefused(
+            f"{', '.join(gone)}, which the written plan created, is gone, so the {sample.what} "
+            "plan of the Create with AI figures would not show a name that exists; create a "
+            "device of that name and run again"
         )
     body = {"template_id": template_id, "topology_type": "PHYSICAL", "text": sample.text}
     plan = expect(client.post(f"{BASE}/ai/admin/plans", json=body), {201}).json()

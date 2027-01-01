@@ -174,6 +174,26 @@ def test_the_mock_answers_each_text_with_the_rows_of_its_figure():
     assert mock.INVENTED_VALUE not in REVIEW_PLAN.text
 
 
+def test_the_template_and_the_plans_hold_what_the_figures_show(populated, monkeypatch):
+    """A password the person types, the port from the template, and PHYSICAL throughout,
+    which the fake stack does not judge."""
+    fields = {f["key"]: f for s in manual.LEAF_SECTIONS for f in s["fields"]}
+    assert fields["password"]["required"] is True and "default" not in fields["password"]
+    assert fields["port"]["default"] == 22
+    assert fields["ip"]["required"] is True and "default" not in fields["ip"]
+    stack = populated.clone()
+    drafted: list[dict] = []
+
+    def keep(request):
+        if (request.method, request.url.path.removeprefix("/api")) == ("POST", "/ai/admin/plans"):
+            drafted.append(json.loads(request.content))
+
+    stack.on_request = keep
+    assert _run(stack, monkeypatch)[0] == 0
+    assert [body["topology_type"] for body in drafted] == ["PHYSICAL", "PHYSICAL"]
+    assert _device(stack, manual.TAKEN_NAME)["topology_type"] == "PHYSICAL"
+
+
 # -- the runs ----------------------------------------------------------------------------
 
 
@@ -314,6 +334,18 @@ def test_plans_in_place_are_kept_on_a_stack_whose_model_changed(planned, monkeyp
     stack = planned.clone()
     stack.ai_status["model"] = "another-model"
     assert _run(stack, monkeypatch)[0] == 0
+    assert _writes(stack) == []
+
+
+def test_a_sample_device_that_is_gone_is_named_before_the_next_draft(planned, monkeypatch):
+    """Without rack11-leaf-01 the fifth row of the plan under review is accepted."""
+    stack = planned.clone()
+    del stack.devices[_device(stack, "rack11-leaf-01")["id"]]
+    assert _refusal(stack, monkeypatch, T0 + timedelta(days=2)) == (
+        "rack11-leaf-01, which the written plan created, is gone, so the review plan of the "
+        "Create with AI figures would not show a name that exists; create a device of that "
+        "name and run again"
+    )
     assert _writes(stack) == []
 
 
