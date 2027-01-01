@@ -4,9 +4,9 @@ One row per plan. What the review shows (`fields`, `rows`, `explanation`, `maske
 `source_table`, the template, the topology type) is written once, with the plan's
 `fingerprint`, and never changes, but that the confirmation empties `explanation`; a
 refinement is another row that names this one in `from_plan_id`. Only the confirmation
-(`state`, `confirmed_*`) and the results (`results`, `outcome_counts`, `problem`,
-`looked_up_to`, `finished_at`) are added later. No column is for a password: a row names the
-fields that wait for one.
+(`state`, `confirmed_*`), the record of its steps (`steps`), and the results (`results`,
+`outcome_counts`, `problem`, `looked_up_to`, `finished_at`) are added later. No column is for a
+password: a row names the fields that wait for one.
 
 The list of plans reads `device_count`, `refused_count`, and `outcome_counts`, never the rows
 or the results they count: those of 500 devices are hundreds of KiB a plan.
@@ -30,7 +30,9 @@ from app.database import Base
 _schema = settings.db_schema or None
 
 OPEN = "open"
+# A confirm is writing the plan, or stopped and no reader has come by since.
 CONFIRMED = "confirmed"
+# No request of the plan is sent any more: the confirm ended, or a reader closed it.
 DONE = "done"
 
 
@@ -71,6 +73,9 @@ class DevicePlan(Base):
     confirmed_by_name: Mapped[str | None] = mapped_column(Text, nullable=True)
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Each step the confirm marked as sent, by name (`device_plan_steps.Step`). Null before
+    # the confirm, and in a plan confirmed before steps were recorded: it had the import alone.
+    steps: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     # Row number (as text) to `RowResult`, or null until the import ended.
     results: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     # Outcome to the number of `results` with it, written with them.

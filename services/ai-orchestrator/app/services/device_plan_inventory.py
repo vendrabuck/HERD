@@ -85,23 +85,34 @@ async def read_template(token: str, template_id: uuid.UUID) -> dict[str, Any] | 
 
 
 async def send_import(
-    token: str, items: list[dict[str, Any]], *, dry_run: bool
+    token: str, items: list[dict[str, Any]], *, dry_run: bool, deadline: float | None = None
 ) -> httpx.Response | Exception:
     """THE one import request: how it ended, never raised, for `outcome_of` to judge. It
-    is sent once. Always create-only: a name inventory has is a refused row."""
+    is sent once. Always create-only: a name inventory has is a refused row.
+
+    It ends by `deadline`, a time of the event loop's clock, and is not sent after it: for a
+    step of a confirm, the time up to which readers leave the plan alone."""
+    file = {"file": ("devices.json", json.dumps(items), "application/json")}
+    clock = asyncio.get_running_loop().time
+    own_limit = clock() + IMPORT_TIMEOUT_SECONDS
+    deadline = own_limit if deadline is None else min(deadline, own_limit)
     try:
-        async with asyncio.timeout(IMPORT_TIMEOUT_SECONDS):
-            async with httpx.AsyncClient(timeout=IMPORT_TIMEOUT_SECONDS) as client:
-                return await client.post(
-                    _url("/devices/import"),
-                    params={
-                        "format": "json",
-                        "dry_run": "true" if dry_run else "false",
-                        "create_only": "true",
-                    },
-                    files={"file": ("devices.json", json.dumps(items), "application/json")},
-                    headers=_headers(token),
-                )
+        async with (
+            asyncio.timeout_at(deadline),
+            httpx.AsyncClient(timeout=IMPORT_TIMEOUT_SECONDS) as client,
+        ):
+            if clock() >= deadline:
+                raise TimeoutError
+            return await client.post(
+                _url("/devices/import"),
+                params={
+                    "format": "json",
+                    "dry_run": "true" if dry_run else "false",
+                    "create_only": "true",
+                },
+                files=file,
+                headers=_headers(token),
+            )
     except (httpx.HTTPError, TimeoutError) as exc:
         _log_failure("import_dry_run" if dry_run else "import", exc)
         return exc

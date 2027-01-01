@@ -1,9 +1,10 @@
 """What inventory's answers say of a plan's rows (ADR 0020, ADM-6, issue #2592).
 
 One reader of an import report (`read_report`), used for the rehearsal and for the
-confirmed write; the judgment of each row after a confirm (`results_of_import`); and the
-one way a row that is not known is settled by a later read (`settled`) and added to what is
-stored (`merged`). Nothing here reads or writes.
+confirmed write; the judgment of each row after a confirm (`results_of_import`) and after
+one that stopped (`results_of_stopped`); and the one way a row that is not known is settled by
+a later read (`settled`) and added to what is stored (`merged`, and `merged_end` for a whole
+step). Nothing here reads or writes.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import enum
 import uuid
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -60,6 +61,7 @@ NOT_LOOKED_UP_TEXT = (
     "created all the same. HERD looks again each time this plan is opened."
 )
 NOT_SENT_TEXT = "The inventory could not be reached, so nothing was sent."
+NOT_REACHED_TEXT = "HERD stopped before it came to this device, so nothing was sent."
 CHANGED_EXISTING_TEXT = (
     "The inventory changed the device that already had this name, which this page never "
     "asks for. Check that device."
@@ -93,6 +95,19 @@ class RowResult:
 
 # By row number.
 Results = dict[int, RowResult]
+
+
+@dataclass(frozen=True)
+class StepEnd:
+    """How one step of a confirm ended (`device_plan_steps.Step`): what the end of its
+    request says of it, and what was learned."""
+
+    outcome: Outcome
+    reason: str | None = None
+    # What the step created, by a name of the step's own choice, to the id inventory gave it.
+    ids: Mapping[str, str] = field(default_factory=dict)
+    # For a step over rows of the plan whose ends are not in `DevicePlan.results`.
+    rows: Results = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -165,29 +180,43 @@ def not_sent_rows(rows: Sequence[dict[str, Any]]) -> Results:
     }
 
 
-def results_of_import(rows: list[dict[str, Any]], end: httpx.Response | Exception) -> Results:
-    """What became of each row of a confirmed plan, from the end of its one import request.
+def results_of_import(
+    rows: list[dict[str, Any]], end: httpx.Response | Exception
+) -> tuple[StepEnd, Results]:
+    """What became of the one import request of a confirmed plan, and of each row, from how
+    the request ended.
 
     `outcome_of` judges the request; the report judges its rows, but for a row rejected for
     a failure of the database, which is not known until its name was read again.
     """
     sent = accepted_rows(rows)
     unsent = not_sent_rows(rows)
-    lost = _of_every_row(sent, RowResult(RowOutcome.NOT_KNOWN, LOST_ANSWER_TEXT))
+    lost = StepEnd(Outcome.NOT_KNOWN), results_of_stopped(rows, devices_sent=True)
     outcome = outcome_of(end)
     if outcome is Outcome.NOT_SENT:
-        return unsent | _of_every_row(sent, RowResult(RowOutcome.NOT_TRIED, NOT_SENT_TEXT))
+        not_sent = RowResult(RowOutcome.NOT_TRIED, NOT_SENT_TEXT)
+        return StepEnd(outcome, NOT_SENT_TEXT), unsent | _of_every_row(sent, not_sent)
     if outcome is Outcome.NOT_KNOWN or isinstance(end, Exception):
-        return unsent | lost
+        return lost
     if outcome is Outcome.REFUSED:
         reason = f"The inventory refused the request: {refusal_reason(end)}"
-        return unsent | _of_every_row(sent, RowResult(RowOutcome.NOT_TRIED, reason))
+        not_tried = RowResult(RowOutcome.NOT_TRIED, reason)
+        return StepEnd(outcome, reason), unsent | _of_every_row(sent, not_tried)
     try:
         report = read_report(end, [row["name"] for row in sent], dry_run=False)
     except UpstreamBodyUnusable:
-        return unsent | lost
+        return lost
     judged = zip(sent, report, strict=True)
-    return unsent | {row["number"]: _reported(answer) for row, answer in judged}
+    return StepEnd(outcome), unsent | {row["number"]: _reported(answer) for row, answer in judged}
+
+
+def results_of_stopped(rows: list[dict[str, Any]], *, devices_sent: bool) -> Results:
+    """What is known of each row when a confirm stopped with no answer of its import, or
+    before the import was marked as sent."""
+    left = RowResult(RowOutcome.NOT_TRIED, NOT_REACHED_TEXT)
+    if devices_sent:
+        left = RowResult(RowOutcome.NOT_KNOWN, LOST_ANSWER_TEXT)
+    return not_sent_rows(rows) | _of_every_row(accepted_rows(rows), left)
 
 
 def _reported(answer: ReportRow) -> RowResult:
@@ -278,3 +307,16 @@ def merged(stored: Results, new: Results) -> Results:
         or (result.rejected_with is not None and new[number].outcome is RowOutcome.NOT_KNOWN)
     }
     return new | kept
+
+
+def merged_end(stored: StepEnd | None, new: StepEnd) -> StepEnd:
+    """The same for a whole step: an end that is known is kept, and a reason, an id, or a row
+    that is known is never lost."""
+    if stored is None:
+        return new
+    told = stored
+    if stored.outcome is Outcome.NOT_KNOWN and (new.outcome is not stored.outcome or new.reason):
+        told = new
+    return StepEnd(
+        told.outcome, told.reason, {**new.ids, **stored.ids}, merged(stored.rows, new.rows)
+    )
