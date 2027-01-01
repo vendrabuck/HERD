@@ -5,6 +5,7 @@ import { LostConfirm, LostPlans } from "@/components/admin/device-plans/LostAnsw
 import { ConfirmBar, EndedPlan, RefineCard } from "@/components/admin/device-plans/PlanActions";
 import { PlanPasswords } from "@/components/admin/device-plans/PlanPasswords";
 import { PlanRows } from "@/components/admin/device-plans/PlanRows";
+import { ChangeMapping, PlanSource } from "@/components/admin/device-plans/PlanSource";
 import { EndNotice, PlanNotice } from "@/components/admin/device-plans/PlanText";
 import { StoredText } from "@/components/admin/device-plans/StoredText";
 import { Card, CardHeader } from "@/components/ui/Card";
@@ -25,6 +26,17 @@ export interface HeldText {
   text: string;
 }
 
+/** What the page still holds of the table a plan was made from (`useTableDraft`). */
+export interface HeldTable {
+  /** Whether the table it holds, as it was read, is the one of this plan. */
+  isOf: boolean;
+  /** A draft is out, and nothing of its table changes until it ends. */
+  isBusy: boolean;
+  onChange: (plan: DevicePlan) => void;
+  /** The plan was written, so the table has done its work and is forgotten. */
+  onWritten: () => void;
+}
+
 /**
  * One stored plan: every row and value, what the person does with an open plan of their
  * own (refine it, type its passwords, confirm it once), and after the confirm what became
@@ -37,6 +49,7 @@ export function PlanReview({
   onNewPlan,
   aiOffReason,
   lost,
+  heldTable,
   onLookAgain,
   isReading,
 }: {
@@ -45,6 +58,7 @@ export function PlanReview({
   onNewPlan: (plan: DevicePlan, text: string | null) => void;
   aiOffReason: string | null;
   lost: LostAnswers;
+  heldTable: HeldTable;
   onLookAgain: () => void;
   isReading: boolean;
 }) {
@@ -64,6 +78,11 @@ export function PlanReview({
   const isBusy = confirming.isPending || refinement.isPending || rest.isPending;
   const canChange = plan.mine && plan.state === "open";
   const before = useEarlierPlans(plan, canChange);
+  const isWritten = heldTable.isOf && plan.state !== "open";
+  const { onWritten } = heldTable;
+  useEffect(() => {
+    if (isWritten) onWritten();
+  }, [isWritten, onWritten]);
 
   return (
     <>
@@ -107,20 +126,25 @@ export function PlanReview({
       )}
 
       <EarlierPlans {...before} />
+      {plan.source_table !== undefined && <PlanSource plan={plan} source={plan.source_table} />}
       <PlanRows plan={plan} changes={before.changes} />
       <LostPlans lost={lost.plans} from={plan.id} reading={null} />
 
       {canChange && (
         <>
-          <RefineCard
-            remark={remark}
-            onChange={setRemark}
-            onRefine={() => void refinement.ask(() => refineRequest.request({ id: plan.id, body: { remark } }))}
-            refusal={refinement.refusal}
-            aiOffReason={aiOffReason}
-            isPending={refinement.isPending}
-            isBusy={isBusy}
-          />
+          {plan.source_table !== undefined ? (
+            <ChangeMapping onChange={heldTable.isOf ? () => heldTable.onChange(plan) : null} isBusy={isBusy || heldTable.isBusy} />
+          ) : (
+            <RefineCard
+              remark={remark}
+              onChange={setRemark}
+              onRefine={() => void refinement.ask(() => refineRequest.request({ id: plan.id, body: { remark } }))}
+              refusal={refinement.refusal}
+              aiOffReason={aiOffReason}
+              isPending={refinement.isPending}
+              isBusy={isBusy}
+            />
+          )}
           <PlanPasswords
             plan={plan}
             typed={confirming.typed}

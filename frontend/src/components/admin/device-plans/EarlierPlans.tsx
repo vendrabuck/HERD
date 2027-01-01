@@ -1,5 +1,6 @@
 import { Fragment } from "react";
 import { PlanNotice } from "@/components/admin/device-plans/PlanText";
+import { UnreadLines } from "@/components/admin/device-plans/PlanSource";
 import { StoredText } from "@/components/admin/device-plans/StoredText";
 import { ReadFailure } from "@/components/ui/ReadFailure";
 import type { useEarlierPlans } from "@/hooks/useEarlierPlans";
@@ -40,6 +41,7 @@ export function EarlierPlans({ query, earlier, isLoading, changes }: ReturnType<
               </>
             )}
           </p>
+          <UnreadLines lines={changes.unreadLines} />
           {!earlier.isWhole && (
             <PlanNotice tone="warning">
               The plans before the one of {new Date(earlier.plans[earlier.plans.length - 1].created_at).toLocaleString()} are gone or

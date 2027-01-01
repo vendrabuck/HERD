@@ -2,7 +2,7 @@ import { EndNotice, ModelTextBox } from "@/components/admin/device-plans/PlanTex
 import { Button } from "@/components/ui/Button";
 import { Card, CardHeader } from "@/components/ui/Card";
 import type { useConfirmPlan } from "@/hooks/useConfirmPlan";
-import { acceptedRows, countedDevices, isSendable, missingPasswords, PLAN_REMARK_MAX } from "@/lib/devicePlans";
+import { acceptedRows, countedDevices, isSendable, missingPasswords, PLAN_REMARK_MAX, restOf } from "@/lib/devicePlans";
 import type { DevicePlan } from "@/types/devicePlan.types";
 
 /** The remark that asks for a new plan in place of an open one. */
@@ -112,12 +112,11 @@ export function EndedPlan({
   onLookAgain: () => void;
   isReading: boolean;
 }) {
-  const notCreated = (plan.outcomes.refused ?? 0) + (plan.outcomes.not_tried ?? 0);
   return (
     <div className="space-y-4">
       {refusal && <EndNotice>{refusal}</EndNotice>}
       <div className="flex flex-wrap items-center gap-3">
-        {plan.mine && notCreated > 0 && (
+        {plan.mine && restOf(plan).length > 0 && (
           <Button
             disabled={isPlanning}
             aria-busy={isPlanning}

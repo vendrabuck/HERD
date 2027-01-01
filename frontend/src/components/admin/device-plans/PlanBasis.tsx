@@ -1,22 +1,13 @@
 import { Link } from "react-router-dom";
-import { useTemplates } from "@/api/templates";
 import { ReadFailure, UnreadChoicesOption } from "@/components/ui/ReadFailure";
-import { canBePlanned } from "@/lib/devicePlans";
 import { EMPTY_LAB_TEMPLATES_PATH } from "@/lib/firstRun";
-import { isList, loadState } from "@/lib/loadState";
+import type { usePlannableTemplates } from "@/hooks/usePlannableTemplates";
+import { isList } from "@/lib/loadState";
 import { isolated } from "@/lib/operatorText";
 import type { DevicePlanTopologyType, DraftDevicePlanRequest } from "@/types/devicePlan.types";
 
 const SELECT_CLASS =
   "w-full border border-gray-300 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100";
-
-/** The templates a plan can be made of, and the one picked; one deleted since it was picked is picked no more. */
-export function usePlannableTemplates(templateId: string) {
-  const query = useTemplates("device");
-  const isLoaded = loadState(query, undefined, isList) === "loaded";
-  const offered = (isLoaded ? (query.data ?? []) : []).filter(canBePlanned);
-  return { query, isLoaded, offered, picked: offered.find((template) => template.id === templateId) ?? null };
-}
 
 /** What every draft needs, from a text or from a table: the template and the topology type. */
 export function PlanBasis({
