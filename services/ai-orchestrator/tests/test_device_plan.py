@@ -448,7 +448,7 @@ def test_a_reason_is_never_longer_than_its_limit():
         "dry_run": False,
         "rows": [{"row": 0, "identity": "a1", "action": "reject", "reason": "x" * 5000}],
     }
-    judged = results.results_of_import([row], httpx.Response(200, json=report))
+    _, judged = results.results_of_import([row], httpx.Response(200, json=report))
     assert len(judged[1].reason) == 1000
 
 

@@ -70,6 +70,7 @@ from app.services.device_plan_results import (
     results_of_import,
     settled,
 )
+from app.services.device_plan_steps import DEVICES
 from app.services.llm_provider import Usage
 
 logger = logging.getLogger(__name__)
@@ -260,7 +261,7 @@ def _model_failure(exc: AIError, cut: str, not_whole: PlanRefused) -> Exception:
     if isinstance(exc, AIReplyNotWholeError):
         return not_whole
     return PlanRefused(
-        502, "assistant_failed", "The assistant did not answer, so no plan was made. Try again."
+        502, "assistant_failed", "The assistant did not answer, so nothing was made. Try again."
     )
 
 
@@ -376,8 +377,8 @@ async def confirm(
 ) -> tuple[DevicePlan, Results | None]:
     """Write exactly the plan whose fingerprint was shown, once.
 
-    In order: the fingerprint, the template again, the passwords, the mark (a
-    compare-and-swap, committed), one import, the results. A confirm of a plan that is
+    In order: the fingerprint, the template again, the passwords, the mark of the one step
+    (a compare-and-swap, committed), its import, the results. A confirm of a plan that is
     confirmed already sends nothing and answers what became of it.
     """
     plan = await _own_plan(db, plan_id, person)
@@ -401,26 +402,42 @@ async def confirm(
             "The inventory refused every device of this plan, so there is nothing to create.",
         )
     items = confirmed_items(rows, plan.template_name, plan.topology_type, for_all, for_row)
-    confirmed_at = await store.mark_confirmed(db, plan.id, person.id, person.name)
-    if confirmed_at is None:
+    # No step follows this one, so once its request has ended nothing is left to be sent.
+    limit = inventory.IMPORT_TIMEOUT_SECONDS
+    deadline = await store.mark_confirmed(
+        db, plan.id, person.id, person.name, DEVICES, seconds=limit
+    )
+    if deadline is None:
         plan = await _own_plan(db, plan_id, person)
         return plan, await settle(db, plan, person)
+    plan = await _write_devices(db, person, plan, items, deadline)
+    return plan, await settle(db, plan, person)
 
-    end = await inventory.send_import(person.token, items, dry_run=False)
-    results = results_of_import(rows, end)
+
+async def _write_devices(
+    db: AsyncSession,
+    person: Person,
+    plan: DevicePlan,
+    items: list[dict[str, Any]],
+    deadline: float,
+) -> DevicePlan:
+    """The devices' step, which is marked as sent: its import, and what became of it stored."""
+    await end_read_transaction(db)
+    rows = plan.rows
+    end = await inventory.send_import(person.token, items, dry_run=False, deadline=deadline)
+    step_end, results = results_of_import(rows, end)
     changed = changed_names(rows, results)
     problem = None
     if changed:
         logger.error(
             "device_plan_changed_existing_devices",
-            extra={"plan_id": str(plan_id), "rows": len(changed)},
+            extra={"plan_id": str(plan.id), "rows": len(changed)},
         )
         problem = (
             "The inventory changed devices that existed already instead of refusing their "
             f"names: {_named(changed)}. Check them, and tell whoever runs this HERD."
         )
-    plan = await store.store_results(db, plan_id, results, problem)
-    return plan, await settle(db, plan, person)
+    return await store.store_results(db, plan.id, results, problem, ends={DEVICES: step_end})
 
 
 async def _own_plan(db: AsyncSession, plan_id: uuid.UUID, person: Person) -> DevicePlan:
@@ -471,8 +488,9 @@ async def open_plan(
 
 async def settle(db: AsyncSession, plan: DevicePlan, person: Person) -> Results | None:
     """What became of the plan's rows, after reading in inventory the name of each that is
-    not known yet, and storing what was learned. None while the plan is open or its import
-    may still be running."""
+    not known yet, and storing what was learned. None while the plan is open or its confirm
+    may still be writing; one that stopped is closed first."""
+    plan = await store.close_if_stopped(db, plan)
     results = store.results_now(plan)
     if results is None or not any(
         result.outcome is RowOutcome.NOT_KNOWN for result in results.values()
@@ -480,7 +498,7 @@ async def settle(db: AsyncSession, plan: DevicePlan, person: Person) -> Results 
         return results
     await end_read_transaction(db)
     learned, looked_up_to = await _look_up(plan, results, person)
-    if learned != results or looked_up_to != plan.looked_up_to or plan.results is None:
+    if learned != results or looked_up_to != plan.looked_up_to or plan.finished_at is None:
         plan = await store.store_results(db, plan.id, learned, looked_up_to=looked_up_to)
     return store.results_now(plan)
 
