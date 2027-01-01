@@ -188,6 +188,7 @@ async def test_a_row_the_rehearsal_refuses_says_why_and_one_missing_a_value_is_m
 async def test_a_row_the_busy_database_did_not_judge_is_not_said_to_be_refused(world, reason):
     """Nor is a cause named that these reasons do not hold: "busy" is an example, and another
     person's check is none (AI-PLAN-8)."""
+
     def busy(_sent, honest):
         report = honest.json()
         report["rows"][1] |= {"action": "reject", "reason": reason}
