@@ -18,6 +18,9 @@ from typing import Any
 from app.services.committer import Outcome
 from app.services.device_plan_results import RowResult, StepEnd, merged_end
 
+# The step that creates the plan's own template. What became of it is in the step's `rows`, and
+# its id, once it was read back, in its `ids` (`device_plan_template_ends.py`).
+TEMPLATE = "template"
 # The step that creates the plan's devices. What became of each is in `DevicePlan.results`.
 DEVICES = "devices"
 

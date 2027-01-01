@@ -1,5 +1,6 @@
 """The administrator's assistant: plans of devices, and drafting one from a description
-(ADR 0020, #2592). Drafting one from a table is in `device_plan_tables.py`.
+(ADR 0020, #2592). Drafting one from a table is in `device_plan_tables.py`, and planning a
+new template in `device_plan_templates.py`.
 
 Every route is refused while `ai_admin_assistant_enabled` is off, then needs the admin
 role. Drafting and refining ask the model, so they need a configured provider and count
@@ -133,8 +134,9 @@ async def confirm_plan(
     person: flow.Person = Depends(the_person),
     db: AsyncSession = Depends(get_db),
 ) -> PlanResponse:
-    """Create the devices of the plan whose fingerprint was shown, once, as the caller. A
-    plan that is confirmed already answers what became of it and creates nothing."""
+    """Create what the plan whose fingerprint was shown holds, once, as the caller. A plan that
+    creates more than devices needs `writes`, the counts of what was shown. A plan that is
+    confirmed already answers what became of it and creates nothing."""
     try:
         plan, results = await flow.confirm(
             db,
@@ -143,6 +145,7 @@ async def confirm_plan(
             shown_fingerprint=body.fingerprint,
             for_all=body.passwords,
             for_row=body.row_passwords,
+            shown_writes=body.writes and flow.Writes(**body.writes.model_dump()),
         )
     except PlanRefused as exc:
         raise refusal_of(exc) from exc

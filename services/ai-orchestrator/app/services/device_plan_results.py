@@ -220,10 +220,13 @@ def results_of_import(
     return StepEnd(outcome), unsent | {row["number"]: _reported(answer) for row, answer in judged}
 
 
-def results_of_stopped(rows: list[dict[str, Any]], *, devices_sent: bool) -> Results:
+def results_of_stopped(
+    rows: list[dict[str, Any]], *, devices_sent: bool, because: str | None = None
+) -> Results:
     """What is known of each row when a confirm stopped with no answer of its import, or
-    before the import was marked as sent."""
-    left = RowResult(RowOutcome.NOT_TRIED, NOT_REACHED_TEXT)
+    before the import was marked as sent: `because` of something the confirm learned, or
+    because it came no further."""
+    left = RowResult(RowOutcome.NOT_TRIED, because or NOT_REACHED_TEXT)
     if devices_sent:
         left = RowResult(RowOutcome.NOT_KNOWN, LOST_ANSWER_TEXT)
     return not_sent_rows(rows) | _of_every_row(accepted_rows(rows), left)
