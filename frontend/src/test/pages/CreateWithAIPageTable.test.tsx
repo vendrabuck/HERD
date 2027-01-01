@@ -86,7 +86,8 @@ describe("a table is given and its columns are read (AI-TABLE-14, AI-TABLE-15)",
   it("says that a file could not be read, and of two files chosen in a row takes the second", async () => {
     const tables = fakeTables();
     const { user } = renderCreateWithAI();
-    await giveTable(user, "");
+    // A text is there too, and is not sent in place of a file that is still being opened.
+    await giveTable(user, "typed,before");
     const broken = new File(["a"], "broken.csv");
     broken.arrayBuffer = () => Promise.reject(new DOMException("gone", "NotReadableError"));
     fireEvent.change(screen.getByLabelText(FILE_INPUT), { target: { files: [broken] } });

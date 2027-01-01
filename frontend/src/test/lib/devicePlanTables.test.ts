@@ -160,6 +160,11 @@ describe("the mapping of a plan, to be corrected (AI-TABLE-19)", () => {
     expect([...after.heldBack].sort()).toEqual([2, 4]);
   });
 
+  it("opens a column the plan used, also one that HERD holds back and the person marked since", () => {
+    const used = sourceTable({ columns: [{ number: 4, use: "used", header: "pw", is_name: false, fields: ["ip"], trimmed: 0 }] });
+    expect([...withMappingOf({ ...full, heldBack: new Set([4]) }, used).heldBack]).toEqual([]);
+  });
+
   it("holds back for the person no column that HERD alone held back", () => {
     expect([...withMappingOf({ ...full, heldBack: new Set() }, sourceTable()).heldBack]).toEqual([]);
   });
