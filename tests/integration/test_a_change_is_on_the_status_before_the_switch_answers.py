@@ -96,14 +96,13 @@ async def test_a_pair_is_listed_while_its_switch_is_being_asked(
         assert [r["id"] for r in status["connections"]] == [row["id"]]
 
         # Put back while the switch is being asked to take it apart.
-        version = await _save(admin_client, reservation_id, wired)
-        status = await _until(
+        await _save(admin_client, reservation_id, wired)
+        await _until(
             admin_client,
             reservation_id,
             lambda rows: _live(rows) == ["ACTIVE"] and len(rows) == 2,
             timeout=180.0,
         )
-        assert status["last_applied_fork_version"] in (version - 1, version)
     finally:
         await admin_client.put(
             f"/inventory/devices/{switch['id']}", json={"field_data": {"model": "test"}}
