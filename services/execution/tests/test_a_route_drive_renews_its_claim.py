@@ -392,6 +392,19 @@ async def test_a_renewal_writes_only_over_its_own_stamp(sessions, clock, stamp):
     assert holds.opposed == {(stage.switch, str(step.row_id))}
 
 
+async def test_a_renewal_writes_only_its_own_row(sessions, clock):
+    """Two passes that started at the same instant have the same stamp."""
+    stage, beside = (RouteStage(sessions, clock, 1) for _ in range(2))
+    claims = WiringRowClaims()
+    step = await _started(stage, claims)
+    await _started(beside, WiringRowClaims())
+    clock.advance(200)
+    async with stage.sessions() as s:
+        assert await keep_l3_step(s, step, claims, None)
+    assert await stage.held_for() == LEASE
+    assert await beside.held_for() == LEASE - timedelta(seconds=200)
+
+
 @pytest.mark.parametrize("live", ["FAILED", "ACTIVE", None])
 @pytest.mark.parametrize("routes", [0, 2])
 async def test_the_routes_of_a_lost_drive_are_owed_only_when_no_pin_names_them(
