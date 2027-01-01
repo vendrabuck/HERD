@@ -2528,18 +2528,18 @@ async def _apply_wiring_pairs(
     `parks` (issue #1823) is passed only by the wiring_changed reconcile: the stale
     FAILED builds it settles (WIRE-STALE-1), keyed by (switch_id, canonical pair). Each
     is parked and held (`wiring_claim.RemovalParks.park`) at its own step on its switch,
-    right before its pair_needs_release gate (after the switch's login and the
+    right before its disconnect is started (after the switch's login and the
     removals before it, or right before the failure write on a switch that cannot be
     driven or whose login failed), and a declined park drives and writes nothing for
     the pair. So the hold covers the row's own removal, however long the switches
     ahead of it took. A pair whose row another pass is driving at that moment is left to
     that pass, driven and written nothing for (issue #2283, WIRE-STEP-2).
 
-    A release admitted by `pair_needs_release` is settled with no driver call when a newer
-    row of another reservation holds one of its ports (`settle_release_if_port_held`,
-    issue #2283). The reconcile and the teardown ask right after that gate; a retry pass
-    asks once it holds the row's claim, right before the disconnect
-    (`_apply_one_port_action`), and asked it of the rows it loaded before this call too.
+    A release is settled with no driver call when a newer row of another reservation holds
+    one of its ports (`settle_release_if_port_held`, issue #2283). The reconcile and the
+    teardown ask at the row's own step; a retry pass asks once it holds the row's claim, right
+    before the disconnect (`start_l1_step`), and it asked before this call too, of the rows it
+    loaded.
 
     `holds` (issue #1823) is passed only by the terminal teardown, whose parks ran
     before this apply: at the start of each switch, before its reads, the holds of the
@@ -2558,7 +2558,7 @@ async def _apply_wiring_pairs(
     it was; either way the pair is dropped before any switch is read, so a switch left
     with no pair loads no driver.
     Each connect is driven with the clearance that decision gave, and each disconnect
-    with a ledger-undo clearance taken after its `pair_needs_release` gate, so a
+    with a ledger-undo clearance, for the ledger row its start finds, so a
     release never needs the read.
     """
     from datetime import datetime, timezone
@@ -2587,23 +2587,22 @@ async def _apply_wiring_pairs(
     def _retry_id(switch_id: str, port_a: str, port_b: str) -> uuid.UUID | None:
         return retry_ids.get((switch_id, *canonical_port_pair(port_a, port_b)))
 
-    async def _release_is_due(db, switch_id: str, port_a: str, port_b: str) -> bool:
+    async def _may_release(db, switch_id: str, port_a: str, port_b: str) -> bool:
         # Issue #1823: a stale build the reconcile settles is parked and held here, at its
         # own step, so its hold starts at its own removal.
-        if not await park_planned(
-            parks,
-            db,
-            (switch_id, *canonical_port_pair(port_a, port_b)),
-            holds=holds,
-            model=L1ConnectionAssignment,
-        ):
+        key = (switch_id, *canonical_port_pair(port_a, port_b))
+        if not await park_planned(parks, db, key, holds=holds, model=L1ConnectionAssignment):
             return False
-        if not await pair_needs_release(db, res_uuid, uuid.UUID(switch_id), port_a, port_b):
-            # Nothing believed live for this pair (already released, never applied, or a
-            # FAILED row whose intended is ACTIVE): an idempotent no-op.
-            return False
-        # A retry pass (`claims`) asks under the row's own claim (_apply_one_port_action).
+        # A retry pass (`claims`) asks under the row's own claim (`start_l1_step`).
         return claims is not None or not await settle_release_if_port_held(
+            db, res_uuid, uuid.UUID(switch_id), port_a, port_b
+        )
+
+    async def _release_is_due(db, switch_id: str, port_a: str, port_b: str) -> bool:
+        # For a failure that is recorded with nothing driven: nothing believed live for the pair
+        # (already released, never applied, or a FAILED row whose intended is ACTIVE) is an
+        # idempotent no-op. A disconnect's start judges that itself, under the row's lock.
+        return await _may_release(db, switch_id, port_a, port_b) and await pair_needs_release(
             db, res_uuid, uuid.UUID(switch_id), port_a, port_b
         )
 
@@ -2805,7 +2804,7 @@ async def _apply_wiring_pairs(
             # Release-before-build. Disconnect the released pairs first so a moved
             # cable frees its port before the rebuild claims it.
             for port_a, port_b, phys in release_pairs:
-                if not await _release_is_due(db, switch_id, port_a, port_b):
+                if not await _may_release(db, switch_id, port_a, port_b):
                     continue
                 await _apply_one_port_action(
                     db,
@@ -2822,7 +2821,7 @@ async def _apply_wiring_pairs(
                     phys,
                     retry_row_id=_retry_id(switch_id, port_a, port_b),
                     claims=claims,
-                    # The gate above found the ledger row this disconnect undoes.
+                    # Its start finds the ledger row this disconnect undoes, or drives nothing.
                     clearance=_wiring_undo_clearance(
                         "disconnect_ports", switch_id, (port_a, port_b)
                     ),
@@ -3967,8 +3966,8 @@ async def _apply_l2_memberships(
     """Apply an L2 membership reconcile: leave the removed ports, then join the added ones.
 
     `removes`/`adds` are dicts with switch_device_id, port, vlan_assignment_id, vlan_id.
-    Per switch: login once, drive remove_from_vlan for each removed membership still
-    believed live (membership_needs_remove gate), then add_to_vlan for each added
+    Per switch: login once, drive remove_from_vlan for each removed membership whose row
+    still owes it (`start_l2_removal`), then add_to_vlan for each added
     membership not already ACTIVE (is_membership_active gate; a retried pending join it
     gates out beside an ACTIVE row on another allocation is settled there, issue #2176),
     then logout. Every driver
@@ -4019,7 +4018,7 @@ async def _apply_l2_memberships(
     `parks` (issue #1823) is passed only by the wiring_changed reconcile: the stale
     FAILED joins it settles (WIRE-STALE-2), keyed by (switch_id, port, allocation id).
     Each is parked and held (`wiring_claim.RemovalParks.park`) at its own step on its
-    switch, right before its membership_needs_remove gate (after the define pre-pass,
+    switch, right before its removal is started (after the define pre-pass,
     the switch's login, and the removes before it, or right before the failure write on
     a switch that cannot be driven or whose login failed). A declined park drives and
     writes nothing for that remove, and its allocation joins the emptied-allocation
@@ -4044,7 +4043,7 @@ async def _apply_l2_memberships(
         redact_context_for_logging,
         store_run_result,
     )
-    from app.services.l2_membership_service import membership_needs_remove, membership_owes_undo
+    from app.services.l2_membership_service import membership_owes_undo
     from app.services.wiring_claim import park_planned, switch_walk_budget
 
     res_uuid = uuid.UUID(reservation_id)
@@ -4221,10 +4220,6 @@ async def _apply_l2_memberships(
                 # here, at its own step, so its hold starts at its own removal.
                 if not await _may_remove(db, r):
                     continue
-                if not await membership_needs_remove(
-                    db, res_uuid, switch_uuid, r["port"], r["vlan_assignment_id"]
-                ):
-                    continue
                 await _apply_one_vlan_action(
                     db,
                     "remove_from_vlan",
@@ -4240,7 +4235,7 @@ async def _apply_l2_memberships(
                     r["vlan_assignment_id"],
                     retry_row_id=r.get("row_id"),
                     claims=claims,
-                    # The gate above found the ledger row this removal undoes.
+                    # Its start finds the ledger row this removal undoes, or drives nothing.
                     clearance=_wiring_undo_clearance("remove_from_vlan", switch_id, (r["port"],)),
                     holds=pass_holds,
                 )

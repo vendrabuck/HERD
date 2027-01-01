@@ -900,10 +900,10 @@ async def settle_release_if_port_held(
     """`supersede_release_if_reclaimed` for a pass that names its removal by key, not by a
     row it loaded: the terminal teardown and the wiring_changed reconcile (issue #2283).
 
-    Called right after `pair_needs_release` admitted the pair, on the row that gate judged
-    (the key's first live row in `KEY_ROW_ORDER`), which here is mostly an ACTIVE one. True
-    when a newer row of another reservation holds a port of the pair: the row is then
-    RELEASED and the caller drives nothing for it.
+    Judged on the key's first live row in `KEY_ROW_ORDER`, mostly an ACTIVE one, and only when
+    it is believed live (the rule of `pair_needs_release`). True when a newer row of another
+    reservation holds a port of the pair: the row is then RELEASED and the caller drives
+    nothing for it.
     """
     row = (
         await db.execute(
@@ -919,7 +919,9 @@ async def settle_release_if_port_held(
             .limit(1)
         )
     ).scalar_one_or_none()
-    return row is not None and await supersede_release_if_reclaimed(db, row)
+    if row is None or (row.status != "ACTIVE" and row.intended != "RELEASED"):
+        return False
+    return await supersede_release_if_reclaimed(db, row)
 
 
 async def _record_l1_failed_for_row(
