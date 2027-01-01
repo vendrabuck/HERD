@@ -197,7 +197,7 @@ describe("the columns and the mapping (AI-TABLE-16, AI-TABLE-17)", () => {
     await user.click(screen.getByLabelText("Hold back column 3"));
     await user.click(screen.getByLabelText(/^I do/));
     const name = screen.getByLabelText("Name of the device, from column");
-    expect(within(name).getAllByRole("option").map((each) => each.textContent)).toEqual(["Select a column...", "1: \u2068name\u2069", "2: \u2068ip\u2069", "4: \u2068pw\u2069"]);
+    expect(within(name).getAllByRole("option").map((each) => each.textContent)).toEqual(["Select a column...", "1: \u2068name\u2069", "2: \u2068ip\u2069", "4: \u2068pw\u2069 (HERD holds it back)"]);
     await user.selectOptions(name, "1");
     await user.click(button("Draft plan"));
     await waitFor(() => expect(tables.sentTables[0]?.held_back).toEqual(["3"]));

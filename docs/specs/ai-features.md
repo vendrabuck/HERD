@@ -3865,7 +3865,8 @@ AI-TABLE-20); every other rule of that section holds for a plan from a table too
 - **AI-TABLE-17.** The assistant maps the columns, or the person does, which asks no model and is the
   only way while no provider is configured. A field that is no password field gets one column or
   one value typed for every device, never both. A column the person holds back cannot be picked;
-  one that HERD holds back can, by hand alone (AI-TABLE-5). The page names no password field as
+  one that HERD holds back can, by hand alone (AI-TABLE-5), and the list of columns to pick from
+  says which ones those are. The page names no password field as
   one to fill. \
   Enforced in: `frontend/src/components/admin/device-plans/FieldSources.tsx` (`FieldSources`); `frontend/src/lib/devicePlanTables.ts` (`plainFields`, `withHeldBack`, `draftRequest`) \
   Pinned by: `frontend/src/test/pages/CreateWithAIPageTable.test.tsx` (`a column held back is named in the draft, and is nothing the person can map`, `a mapping by hand sends the columns and the typed values, and needs no provider`, `with a provider the assistant is asked until the person says otherwise, and a typed value goes along`); `frontend/src/test/lib/devicePlanTables.test.ts` (`one source for a field: its column, and the typed value only where it has none`, `nothing for a field the template has no more, a password field, or a column the table has not`, `are all but the password fields, a field of no known type among those`)

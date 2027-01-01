@@ -150,6 +150,7 @@ function ColumnPicker({
         {columns.map((column) => (
           <option key={column.number} value={column.number}>
             {column.number}: {isolated(column.header)}
+            {column.held_back !== null && " (HERD holds it back)"}
           </option>
         ))}
       </select>
