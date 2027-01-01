@@ -1,0 +1,2 @@
+- Tests: The inventory test that a rehearsal's document and its JSON cells are decoded off the event loop counts the decodes of those three texts, no longer every `json.loads` of the process. It failed when no test before it in its file had read stored templates and devices, because SQLAlchemy then decoded those rows through the test's own counter; two tests of the CSV imports count the same way, with one helper (issue #2627).
+- Docs: `docs/specs/TESTING.md` states how a test counts the calls of a function the whole process shares.
