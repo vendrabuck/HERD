@@ -35,8 +35,8 @@ Two entry points share one core:
     still under wiring_retry_max_attempts: a row with a pinned non-retryable reason,
     and a build-direction row of a frozen reservation, are left out by the selects
     themselves (wiring_due.tick_would_drive, issue #1190), so they never fill a batch.
-    The selected rows are reattempted, batch capped exactly like the issue #24 health
-    scheduler.
+    The selected rows are reattempted. Before the selects the same number bounds what
+    the tick settles and releases of ended reservations (owes_nothing, WIRE-RETRY-33).
 
 Both channels share one supersession guard (l1_assignment_service
 supersede_release_if_reclaimed) run before a release retry fires the driver: a
@@ -1935,8 +1935,9 @@ async def run_wiring_retry_tick(
     end of a ledger hid every newer retryable row from every later tick. The frozen
     exclusion is row-scoped and direction-aware (ADR 0009 phase 3, issue #369): a
     RELEASE-direction row is retried even on a frozen reservation, so a stuck
-    disconnect can still finish after the reservation ends. The batch cap bounds one
-    tick exactly as the health scheduler's batch cap does; a repeat failure accumulates
+    disconnect can still finish after the reservation ends. The batch cap bounds the
+    rows of one tick, and, before the selects, what settle_ended_reservations settles and
+    releases of ended reservations (WIRE-RETRY-33); a repeat failure accumulates
     attempts, so a row converges toward the cap and eventually stops being swept. A
     selected row can still end the tick unchanged: a row an upstream read cannot be
     answered for is not driven and counts no attempt, so a batch of them delays newer
