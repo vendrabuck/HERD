@@ -2737,8 +2737,8 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   - `a space or a tab stands before the quotation mark that opens a cell`: or other white
     space. The marks would be stored with the value, and a comma between them would split it.
   - `a carriage return inside it breaks it in two`: a bare `\r` ends a row other than the
-    header in a file whose header line does not end in one, and that row, or the next one when
-    no empty line is between, has fewer cells than the header.
+    header in a file whose header line does not end in one, another row follows with no empty
+    line between, and one of the two has fewer cells than the header.
   - `it has text in more cells than the header line has`: each such cell would be dropped, and
     after a comma that should have been quoted every later cell stands under the wrong header.
 
@@ -2750,10 +2750,15 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   the end of a line); blank cells past the header's last; empty lines; a quotation mark inside a
   cell that does not begin with one (`19" rack`). A NUL character is read too, and the row
   rules judge it as they do in a JSON import. \
-  Two slips cannot be told from a file that means what it says, so they are read: a mark left
+  A slip that leaves a file another person could have meant is read as what the file then says,
+  and the row rules judge it. Such are: a mark left
   open whose cell a later mark closes right before a separator or a line end, for
-  example when the next quoted cell begins with a comma or a line break; and a line break in an
-  unquoted cell of a file whose lines end the same way, which makes two short rows. \
+  example when the next quoted cell begins with a comma or a line break; a mark missing at the
+  start of a quoted cell, or typed after the first character of an unquoted one, which makes the
+  marks a part of the cell; a line break in an
+  unquoted cell of a file whose lines end the same way, which makes two short rows; a missing
+  comma, which makes one; a comma too many that pushes only blank cells past the header, or text
+  under a blank heading; and a file that is cut off outside a quoted cell. \
   A cell may be as long as the file, since the csv module's process-wide field
   limit (131,072 characters by default) is raised to the length of the text, when that
   is longer, for the read and put back after it. Two reads at once (two imports, each

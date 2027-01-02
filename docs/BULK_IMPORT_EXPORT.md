@@ -259,15 +259,17 @@ and empty lines and line breaks inside quoted cells count as lines. The reasons:
 | `text follows a closing quotation mark on line 20, so a mark is missing or in the wrong place` | a cell that was opened on line 14 or later and not closed, or a mark inside a quoted cell that is not written twice |
 | `a space or a tab stands before the quotation mark that opens a cell` | `a, "b"` where `a,"b"` is meant |
 | `a carriage return inside it breaks it in two` | a bare `\r` pasted into a cell that is not quoted |
-| `it has text in more cells than the header line has` | a comma in a cell that is not quoted, or a column without a heading |
+| `it has text in more cells than the header line has` | a comma in a cell that is not quoted, or text past the last cell of the header line |
 
 One fault is named at a time, so dry-run the file again after you correct it. A row may have
 fewer cells than the header: the missing ones are empty. Empty cells past the last heading are
 ignored, and a quotation mark inside a cell that does not begin with one, such as `19" rack`,
-is part of the cell. Two faults look like a file that is meant so and are not found: a line
-break in an unquoted cell, which makes two short rows, and an open mark that a later mark
+is part of the cell. Some faults look like a file that is meant so and are not found: a line
+break in an unquoted cell, which makes two short rows; a missing comma; a comma too many in a
+row whose last cells are empty; a file that was cut off; and an open mark that a later mark
 happens to close right before a comma or a line end. Read the counts of a dry run before you
-import a file written by hand.
+import a file written by hand. For topologies, know that a line that names only one device is
+left out of its topology, and the report does not say so.
 
 ### Names with a space at the start or end
 
