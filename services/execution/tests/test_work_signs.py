@@ -29,7 +29,7 @@ from herd_common.provision_progress import (
     SIGN_EVERY_SECONDS,
     parse_provision_progress,
 )
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests.test_nats_consumer_dynamic import (
@@ -187,6 +187,14 @@ async def sessions(tmp_path):
     above is a single connection, where one session's close takes back what another has
     not committed yet."""
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/signs.db")
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _readers_never_wait(connection, _record):
+        # A write-ahead log: in SQLite's default mode a read can find the file locked by a
+        # commit, for as long as a busy disk takes to sync it. Nothing here outlives a crash.
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=OFF")
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     yield async_sessionmaker(engine, expire_on_commit=False)
