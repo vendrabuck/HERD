@@ -816,6 +816,96 @@ async def test_topology_csv_roundtrip_preserves_chosen_ports(admin_client, fresh
         await _delete_topologies_named(admin_client, copy_name, failure)
 
 
+def _malformed(line: int, why: str) -> dict:
+    """The 422 of a CSV that is not well formed (issue #2611)."""
+    return {
+        "detail": f"Invalid CSV: the row that begins on line {line} could not be read: {why}. "
+        "Nothing was imported; fix the file and retry"
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_topology_csv_with_an_open_mark_is_refused_and_the_topology_kept(
+    admin_client, fresh_devices
+):
+    """Issue #2611 through the gateway: the export of a topology with three lines, one
+    quotation mark typed before one cell of each line in turn. Each file is refused, and the
+    topology keeps its canvas and its versions; it was stored without its later lines."""
+    a, b = await fresh_devices(2)
+    name = f"int-bulk-open-mark-{uuid.uuid4().hex[:8]}"
+    nodes = [
+        {"id": f"n{n}", "data": {"device": {"id": device["id"], "name": device["name"]}}}
+        for n, device in enumerate((a, b))
+    ]
+    ends = {"source": "n0", "target": "n1", "sourceHandle": "right", "targetHandle": "left"}
+    edges = [{"id": f"e{n}", **ends, "data": {"layer": "L1"}} for n in range(3)]
+    create = await admin_client.post("/cabling/topologies", json={"name": name})
+    assert create.status_code == 201, create.text
+    url = f"/cabling/topologies/{create.json()['id']}"
+    try:
+        canvas = {"canvas_data": {"nodes": nodes, "edges": edges}}
+        saved = await admin_client.put(url, json=canvas)
+        assert saved.status_code == 200, saved.text
+        before = [(await admin_client.get(path)).json() for path in (url, f"{url}/versions")]
+        export = await admin_client.get("/cabling/topologies/export", params={"format": "csv"})
+        header, *lines = _file_of(export, "csv", {name}).decode().splitlines()
+        assert len(lines) == 3
+        for at in range(3):
+            # Before the empty source port, whose loss the import took for an update.
+            cells = lines[at].split(",")
+            cells[2] = '"' + cells[2]
+            typed = [header, *lines[:at], ",".join(cells), *lines[at + 1 :]]
+            for dry_run in ("true", "false"):
+                resp = await admin_client.post(
+                    "/cabling/topologies/import",
+                    params={"format": "csv", "dry_run": dry_run},
+                    files={"file": ("t.csv", "\r\n".join(typed).encode(), "text/csv")},
+                )
+                refusal = _malformed(at + 2, "a quotation mark is opened and not closed")
+                assert (resp.status_code, resp.json()) == (422, refusal)
+        after = [(await admin_client.get(path)).json() for path in (url, f"{url}/versions")]
+        assert after == before
+    finally:
+        await delete_topology_checked(admin_client, create.json()["id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", ["true", "false"])
+@pytest.mark.parametrize(
+    ("cells", "why"),
+    [
+        ('"{t},PHYSICAL', "a quotation mark is opened and not closed"),
+        (
+            '"{t}"x,PHYSICAL',
+            "text follows a closing quotation mark on line 3, so a mark is missing or in the "
+            "wrong place",
+        ),
+        ("{t},PHY\rSICAL", "a carriage return inside it breaks it in two"),
+        ("{t},PHYSICAL,lost", "it has text in more cells than the header line has"),
+    ],
+    ids=["open", "text_after", "return", "too_long"],
+)
+async def test_a_malformed_device_csv_is_refused_and_creates_no_device(
+    admin_client, dut_template, cells, why, dry_run
+):
+    """The import dialog's request (issue #2611): the good row before the malformed one is
+    not stored either."""
+    name = f"int-bulk-malformed-{uuid.uuid4().hex[:8]}"
+    template = dut_template["name"]
+    text = (
+        f"name,template_name,topology_type\n{name}-1,{template},PHYSICAL\n"
+        f"{name}-2,{cells.format(t=template)}\n{name}-3,{template},PHYSICAL\n"
+    )
+    resp = await admin_client.post(
+        "/inventory/devices/import",
+        params={"format": "csv", "dry_run": dry_run},
+        files={"file": ("d.csv", text.encode(), "text/csv")},
+    )
+    assert (resp.status_code, resp.json()) == (422, _malformed(3, why))
+    listing = await admin_client.get("/inventory/devices", params={"search": name, "limit": 500})
+    assert listing.json()["items"] == []
+
+
 async def _topologies_named(client, name: str) -> list[dict]:
     listing = await client.get("/cabling/topologies", params={"search": name, "limit": 500})
     assert listing.status_code == 200, listing.text
