@@ -700,8 +700,17 @@ async def test_internal_get_hypervisor(client):
     )
     assert resp.status_code == 200
     data = resp.json()
-    # Exactly the ADR-pinned field set.
-    assert set(data.keys()) == {"id", "name", "endpoint", "hypervisor_type", "secret_id", "enabled"}
+    # Exactly the field set ADR 0004 pinned, and ADR 0021's switch device.
+    assert set(data.keys()) == {
+        "id",
+        "name",
+        "endpoint",
+        "hypervisor_type",
+        "secret_id",
+        "enabled",
+        "switch_device_id",
+    }
+    assert data["switch_device_id"] is None
     assert data["id"] == hid
 
 

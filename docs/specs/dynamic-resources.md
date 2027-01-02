@@ -6,7 +6,7 @@
 | Last full review | 2026-10-06 |
 | Owning services | execution (`services/execution/`: the `provision_requested` handler, the `dynamic_instances` ledger, teardown, the recipe result rules); the booking surfaces in `frontend/` |
 | Other services involved | reservations (the `reservation_dynamic_requests` rows, the `provision_requested` event, the provision-result callback, the timeout backstop), inventory (dynamic templates, the hypervisor registry, the internal device create and delete routes, recipe packages), secrets (the hypervisor credential), the Hypervisor recipe driver run in execution's sandbox |
-| Design records | [ADR 0004](../design/0004-dynamic-resources.md) |
+| Design records | [ADR 0004](../design/0004-dynamic-resources.md), [ADR 0021](../design/0021-dynamic-instances-in-the-wiring.md) |
 | Related guides | [USER_GUIDE.md](../USER_GUIDE.md) (Dynamic resources), [TOPOLOGY_EDITOR.md](../TOPOLOGY_EDITOR.md), [ADMIN_HANDBOOK.md](../ADMIN_HANDBOOK.md), [DRIVERS.md](../DRIVERS.md) (Hypervisor driver contract), [TROUBLESHOOTING.md](../TROUBLESHOOTING.md) (`dynamic_instance_keyed_destroy_failed`), [ROLES.md](../ROLES.md), [ENV_VARS.md](../ENV_VARS.md) |
 
 This document depends on four others. The reservation status machine, the dynamic
@@ -50,8 +50,8 @@ section 8.
 
 | Concept | Meaning | Owner | Stored in |
 |---|---|---|---|
-| Dynamic template | A template with `template_type` `dynamic`, naming a recipe driver (`driver_id`) and a hypervisor (`hypervisor_id`); its fields are instance parameters | inventory | `device_templates` (`inventory.md`) |
-| Hypervisor | A registered endpoint with a type string and a bare `secret_id` into the secrets service | inventory | `hypervisors` (`inventory.md`) |
+| Dynamic template | A template with `template_type` `dynamic`, naming a recipe driver (`driver_id`) and a hypervisor (`hypervisor_id`), and optionally the port template of its instances' ports (`port_template_id`, INV-TPL-36); its fields are instance parameters | inventory | `device_templates` (`inventory.md`) |
+| Hypervisor | A registered endpoint with a type string, a bare `secret_id` into the secrets service, and optionally the device that stands for it in the wiring (`switch_device_id`, INV-HYP-18) | inventory | `hypervisors` (`inventory.md`) |
 | Recipe | A driver package whose connection type is `Hypervisor` | inventory (stored), execution (run) | driver package storage |
 | Dynamic request | One requested instance on a booking. Its `id` is the request id; `template_id` is a bare inventory id | reservations | `reservation_dynamic_requests` (`ReservationDynamicRequest` in `services/reservations/app/models/reservation.py`) |
 | Request id | The dynamic request's `id`, minted once at booking. Execution keys ledger idempotency and inventory keys device-create idempotency on it; the recipe names the instance from it | reservations | as above |
@@ -737,6 +737,14 @@ reservation, which is why its numbering starts at DYN-DEVICE-9.
   row live. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`_release_exclusive_devices_best_effort`); `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`) \
   Pinned by: none
+- **DYN-DEVICE-12.** Inventory can store an instance device with the network cards its
+  recipe reported, as ports (`inventory.md`, INV-DYN-13 to INV-DYN-15; issue #2653, ADR
+  0021), and a hypervisor can name the device that stands for it in the wiring
+  (INV-HYP-18). Nothing uses either yet: execution sends no `ports` (DYN-CREATE-21), reads
+  no `ports` in a recipe's result, and makes no cable, so every instance is created without
+  ports and its recipe's cards are not known to HERD. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_create_dynamic_device`) \
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_create_dynamic_device_maps_status_codes`)
 **Out of scope.** The admin device routes, device groups, and visibility
 (`inventory.md`, `identity-and-access.md`).
 
@@ -1160,11 +1168,12 @@ row is committed. Issues #2004 and #2005 (option 1, the owner's decision of
   with literal statuses, so a generic plan of the prepared statement can use them. \
   Enforced in: `services/execution/app/routers/executions.py` (`internal_dynamic_instance_live_count`, `LIVE_COUNT_KEY_DETAIL`, `_require_internal_token`); `services/execution/app/services/dynamic_instance_service.py` (`count_live_rows`); `services/execution/app/models/dynamic_instance.py` (`LIVE_PREDICATE`, `DynamicInstance`); `services/execution/migrations/versions/0028_dynamic_instances_live_indexes.py` (`upgrade`) \
   Pinned by: `services/execution/tests/test_dynamic_instance_live_rows.py` (`test_the_index_predicate_is_the_ledgers_live_statuses`, `test_the_route_counts_live_rows_naming_the_key`, `test_each_live_status_counts_and_destroyed_never_does`, `test_the_route_names_exactly_one_key`, `test_a_key_that_is_not_a_uuid_is_refused`, `test_the_route_refuses_without_the_internal_token`, `test_count_live_rows_takes_exactly_one_key`); `services/execution/tests/test_dynamic_instance_live_rows_live_pg.py` (`test_the_count_is_exactly_the_live_rows_of_the_key`, `test_the_partial_indexes_hold_the_live_predicate`, `test_the_count_statement_is_planned_on_the_partial_index`)
-- **DYN-HOLD-2.** Inventory asks that route before four writes commit, and fails closed
-  (`inventory.md`, INV-TPL-33, INV-TPL-19, INV-HYP-7): a dynamic template update that
+- **DYN-HOLD-2.** Inventory asks that route before five writes commit, and fails closed
+  (`inventory.md`, INV-TPL-33, INV-TPL-19, INV-HYP-7, INV-HYP-19): a dynamic template update that
   changes `driver_id`, or one that changes `hypervisor_id`, once INV-TPL-33's
   instance-device count is 0; a dynamic template delete once INV-TPL-19's device and
-  port counts are 0; and a hypervisor delete once INV-HYP-7's template count is 0. A
+  reference counts are 0; a hypervisor delete once INV-HYP-7's template count is 0; and a
+  hypervisor update that gives up the switch device it names. A
   count above 0 is that write's 409; any answer that is not a 200 whose JSON object
   holds `live_rows` as a non-negative integer (`read_json_body`, `is_page_total`), a
   transport error, or no answer within `LIVE_ROWS_ASK_TIMEOUT_SECONDS` (3 s, the whole
@@ -1187,8 +1196,8 @@ row is committed. Issues #2004 and #2005 (option 1, the owner's decision of
   5 s; a plain read of the template or the hypervisor (a booking's template check, a
   create's or a teardown's first read, the editor) does not wait. By decision: these
   writes answer 503 while execution is down (`docs/TROUBLESHOOTING.md`). \
-  Enforced in: `services/inventory/app/services/live_ledger.py` (`live_rows`, `refuse_while_live_rows`, `set_lock_timeout`, `refuse_lock_timeout`, `LIVE_ROWS_ASK_TIMEOUT_SECONDS`, `ADMIN_LOCK_TIMEOUT_MS`, `LIVE_ROWS_UNKNOWN_DETAIL`, `ROW_BUSY_DETAIL`); `services/inventory/app/services/template_service.py` (`_refuse_recipe_change_with_instances`, `_lock_template_row`, `delete_template`); `services/inventory/app/services/hypervisor_service.py` (`_lock_hypervisor_row`, `delete_hypervisor`) \
-  Pinned by: `services/inventory/tests/test_live_ledger_rows.py` (`test_a_recipe_change_fails_closed_when_execution_cannot_answer`, `test_an_ask_past_its_timeout_fails_closed`, `test_a_dynamic_template_delete_asks_execution`, `test_a_hypervisor_delete_asks_execution`, `test_a_write_holds_its_row_for_less_than_a_hold_read_waits`, `test_a_lock_wait_past_the_timeout_answers_409_busy_after_a_rollback`, `test_another_database_error_is_left_to_the_caller`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_an_open_hold_read_makes_the_write_wait_then_count_the_row`, `test_a_second_write_on_a_held_row_answers_busy_while_the_first_asks`); `tests/unit/test_recipe_hold_timeouts.py` (`test_a_write_holds_its_row_for_less_than_the_hold_read_waits_for_one_lock`)
+  Enforced in: `services/inventory/app/services/live_ledger.py` (`live_rows`, `refuse_while_live_rows`, `set_lock_timeout`, `refuse_lock_timeout`, `LIVE_ROWS_ASK_TIMEOUT_SECONDS`, `ADMIN_LOCK_TIMEOUT_MS`, `LIVE_ROWS_UNKNOWN_DETAIL`, `ROW_BUSY_DETAIL`); `services/inventory/app/services/template_service.py` (`_refuse_recipe_change_with_instances`, `_lock_template_row`, `delete_template`); `services/inventory/app/services/hypervisor_service.py` (`_lock_hypervisor_row`, `delete_hypervisor`, `_hold_for_switch_change`) \
+  Pinned by: `services/inventory/tests/test_hypervisor_switch.py` (`test_a_named_device_is_given_up_only_while_no_instance_lives`); `services/inventory/tests/test_live_ledger_rows.py` (`test_a_recipe_change_fails_closed_when_execution_cannot_answer`, `test_an_ask_past_its_timeout_fails_closed`, `test_a_dynamic_template_delete_asks_execution`, `test_a_hypervisor_delete_asks_execution`, `test_a_write_holds_its_row_for_less_than_a_hold_read_waits`, `test_a_lock_wait_past_the_timeout_answers_409_busy_after_a_rollback`, `test_another_database_error_is_left_to_the_caller`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_an_open_hold_read_makes_the_write_wait_then_count_the_row`, `test_a_second_write_on_a_held_row_answers_busy_while_the_first_asks`); `tests/unit/test_recipe_hold_timeouts.py` (`test_a_write_holds_its_row_for_less_than_the_hold_read_waits_for_one_lock`)
 - **DYN-HOLD-3.** Every create delivery that reaches its recipe steps, a new row or an
   existing one, makes the hold read after its row is committed and before the recipe
   package is loaded or any recipe step runs: `GET
@@ -1304,7 +1313,7 @@ Browser refusals (toasts and inline alerts, no request sent):
 |---|---|---|---|---|
 | In (from reservations, at booking) | inventory | `GET /templates/{id}` (caller's JWT) | template check (RES-DYN-1) | Fail closed: 503 to the user (`reservations.md`) |
 | Out | reservations | `GET /internal/{id}` (internal token, 10 s) | corroborate `provision_requested` | Fail closed: nack, then dead-letter at the fifth delivery with no create (DYN-CREATE-2) |
-| In (from inventory) | inventory | `GET /internal/dynamic-instances/live-count` (internal token; inventory's whole-request timeout 3 s) | the live rows naming a template or a hypervisor, before four admin writes | Inventory fails closed: 503, nothing changed (DYN-HOLD-2) |
+| In (from inventory) | inventory | `GET /internal/dynamic-instances/live-count` (internal token; inventory's whole-request timeout 3 s) | the live rows naming a template or a hypervisor, before five admin writes | Inventory fails closed: 503, nothing changed (DYN-HOLD-2) |
 | Out | inventory | `GET /templates/{template_id}/recipe-hold/{hypervisor_id}/internal` (internal token, 18 s) | the create's hold read | A 200 with `template_found` or `hypervisor_found` false retires an unstarted row and dead-letters; every other answer, a 404 included, and transport nack (DYN-HOLD-3, DYN-HOLD-4) |
 | Out | inventory | `GET /templates/{id}/internal` (internal token, 10 s) | template, recipe driver and checksum, hypervisor id, fields | Create: 404 dead-letters; any other non-200 (401, 403, 409, 422, 5xx) and transport nack. Teardown: 404 leaves the row live; any other non-200 and transport nack (DYN-CREATE-10, DYN-DESTROY-17) |
 | Out | inventory | `GET /hypervisors/{id}/internal` (internal token, 10 s) | endpoint, type, `secret_id` | Create: 401 or 403 nacks (#1216), any other non-200 below 500 dead-letters, 5xx, transport, and a 200 whose body is not an object nack (#2032). Teardown: 401 or 403 nacks, any other non-200 below 500 leaves the row live, 5xx, transport, and a 200 whose body is not an object nack (#2032) |

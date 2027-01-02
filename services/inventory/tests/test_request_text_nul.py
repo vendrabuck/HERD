@@ -94,6 +94,7 @@ CLASSIFICATION = {
     "DeviceCreate.name": written_to(Device.name),
     "DeviceUpdate.name": written_to(Device.name),
     "InternalDeviceCreate.name": written_to(Device.name),
+    "InternalDevicePort.name": written_to(Port.name),
     "PortCreate.name": written_to(Port.name),
     "PortUpdate.name": written_to(Port.name),
     "BulkPortCreate.name_prefix": written_to(

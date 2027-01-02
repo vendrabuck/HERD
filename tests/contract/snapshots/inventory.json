@@ -728,6 +728,7 @@
         "modified_by_name": "anyOf",
         "name": "string",
         "poll_interval_seconds": "anyOf",
+        "port_count": "anyOf",
         "request_id": "anyOf",
         "resolved_poll_interval_seconds": "anyOf",
         "status": "#/components/schemas/DeviceStatus",
@@ -878,7 +879,8 @@
         "endpoint": "string",
         "hypervisor_type": "string",
         "name": "string",
-        "secret_id": "string"
+        "secret_id": "string",
+        "switch_device_id": "anyOf"
       },
       "required": [
         "endpoint",
@@ -895,7 +897,8 @@
         "hypervisor_type": "string",
         "id": "string",
         "name": "string",
-        "secret_id": "string"
+        "secret_id": "string",
+        "switch_device_id": "anyOf"
       },
       "required": [
         "enabled",
@@ -903,7 +906,8 @@
         "hypervisor_type",
         "id",
         "name",
-        "secret_id"
+        "secret_id",
+        "switch_device_id"
       ],
       "type": "object"
     },
@@ -919,6 +923,7 @@
         "modified_by": "anyOf",
         "name": "string",
         "secret_id": "string",
+        "switch_device_id": "anyOf",
         "updated_at": "string"
       },
       "required": [
@@ -952,7 +957,8 @@
         "endpoint": "anyOf",
         "hypervisor_type": "anyOf",
         "name": "anyOf",
-        "secret_id": "anyOf"
+        "secret_id": "anyOf",
+        "switch_device_id": "anyOf"
       },
       "required": [],
       "type": "object"
@@ -988,6 +994,7 @@
       "properties": {
         "field_data": "object",
         "name": "anyOf",
+        "ports": "anyOf",
         "request_id": "anyOf",
         "reservation_id": "string",
         "template_id": "string"
@@ -995,6 +1002,15 @@
       "required": [
         "reservation_id",
         "template_id"
+      ],
+      "type": "object"
+    },
+    "InternalDevicePort": {
+      "properties": {
+        "name": "string"
+      },
+      "required": [
+        "name"
       ],
       "type": "object"
     },
@@ -1203,6 +1219,7 @@
         "name": "string",
         "part_number": "anyOf",
         "poll_interval_seconds": "anyOf",
+        "port_template_id": "anyOf",
         "sections": "array",
         "template_type": "string",
         "vendor": "anyOf"
@@ -1247,6 +1264,7 @@
         "name": "string",
         "part_number": "anyOf",
         "poll_interval_seconds": "anyOf",
+        "port_template_id": "anyOf",
         "sections": "array",
         "template_type": "string",
         "updated_at": "string",
@@ -1278,6 +1296,7 @@
         "name": "anyOf",
         "part_number": "anyOf",
         "poll_interval_seconds": "anyOf",
+        "port_template_id": "anyOf",
         "sections": "anyOf",
         "vendor": "anyOf"
       },

@@ -847,6 +847,18 @@ ALLOWED = {
         2,
         "subject: the 409 port_cabled, then the 204 once the cable is gone; both asserted",
     ),
+    ("test_machine_ports.py", "test_an_instances_cards_are_cabled_like_any_port", "device"): (
+        1,
+        "subject: the 409 device_cabled of an instance whose card is cabled; asserted",
+    ),
+    ("test_machine_ports.py", "test_an_instances_cards_are_cabled_like_any_port", "port"): (
+        1,
+        "subject: the 409 of a reported port; asserted",
+    ),
+    ("test_machine_ports.py", "test_a_named_switch_device_is_held", "device"): (
+        1,
+        "subject: the 409 of a device a hypervisor names as its switch; asserted",
+    ),
     ("test_topology_delete_guard.py", "_assert_refused", "topology"): (
         1,
         "subject helper: asserts the 409 topology_in_use and its body",

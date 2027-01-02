@@ -1,7 +1,8 @@
 # Decision: Dynamic Instances in the Wiring, and in a Running Reservation
 
-Status: Accepted 2027-01-02. Nothing here is built. The owner decided D1 to D14 that day, each as
-recommended. "What this record adds to the decisions" lists what the owner was not asked. Which of
+Status: Accepted 2027-01-02. Built so far: inventory's part of slice 1 (#2653), which no page and
+no other service uses yet, so no machine can be connected. The owner decided D1 to D14 that day,
+each as recommended. "What this record adds to the decisions" lists what the owner was not asked. Which of
 three lab setups the first real hypervisor has is not answered yet, and the text keeps all three
 open. No code in this document. Issues: #2653 (connecting instances) and #2655 (a running
 reservation takes more of them).

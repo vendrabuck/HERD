@@ -5,9 +5,10 @@ Teardown of a dynamic instance reads its ledger row's template (the recipe drive
 the sections) and the hypervisor the row names, and every recipe step of an instance
 must run with the driver and the hypervisor it was created with. Inventory cannot read
 execution's ledger, and a live row (`CREATING` or `ACTIVE`) can exist with no instance
-device, so four admin writes ask execution first: a change of a dynamic template's
+device, so five admin writes ask execution first: a change of a dynamic template's
 `driver_id` or `hypervisor_id` (INV-TPL-33), a delete of a dynamic template
-(INV-TPL-19), and a hypervisor delete (INV-HYP-7). Each holds the template's row
+(INV-TPL-19), a hypervisor delete (INV-HYP-7), and a change of the switch device a
+hypervisor names (INV-HYP-19). Each holds the template's row
 `FOR UPDATE`, or the hypervisor's `FOR NO KEY UPDATE`, from before the ask until it
 commits (`set_lock_timeout` with ADMIN_LOCK_TIMEOUT_MS bounds every lock wait of it),
 and execution's create reads both rows again `FOR SHARE` after it commits its ledger
@@ -93,6 +94,11 @@ RECIPE_HOLD_BUSY_DETAIL = (
 HYPERVISOR_DELETE_LIVE_ROWS_DETAIL = (
     "Cannot delete hypervisor: execution still tracks an instance on it (one being "
     "created, or one whose teardown has not finished)"
+)
+HYPERVISOR_SWITCH_LIVE_ROWS_DETAIL = (
+    "The switch device of a hypervisor cannot be changed or cleared while execution "
+    "still tracks an instance on it (one being created, or one whose teardown has not "
+    "finished); wait for it to be torn down, then edit the hypervisor"
 )
 
 

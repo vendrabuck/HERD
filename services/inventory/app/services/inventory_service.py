@@ -1,5 +1,6 @@
 import logging
 import uuid
+from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any, NamedTuple
 
@@ -13,10 +14,18 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from app.models.device import Device, DeviceStatus, TopologyType
 from app.models.driver_package import DriverPackage
+from app.models.port import Port
 from app.models.template import DeviceTemplate
 from app.schemas.device import DEVICE_NAME_MAX_LENGTH, DeviceCreate, DeviceUpdate
-from app.services.db_refusal import UNIQUE_VIOLATION, read_committed, sqlstate_of
+from app.services.db_refusal import (
+    FOREIGN_KEY_VIOLATION,
+    UNIQUE_VIOLATION,
+    read_committed,
+    sqlstate_of,
+)
 from app.services.device_group_service import add_device_to_no_pool
+from app.services.hypervisor_switch import refuse_delete_of_a_switch
+from app.services.network_card import port_template_for
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +110,25 @@ def _same_json(stored: Any, sent: Any) -> bool:
     return stored is None and sent is None
 
 
+def _defined_fields(template: DeviceTemplate) -> dict[str, dict]:
+    """The template's field definitions by key, in order. A template whose stored
+    sections do not name its fields (INV-TPL-34) defines none."""
+    if not sections_name_their_fields(template.sections):
+        return {}
+    return {field["key"]: field for section in template.sections for field in section["fields"]}
+
+
+def _is_empty(value: Any) -> bool:
+    return value is None or value == ""
+
+
+def _fill_defaults(fields: dict[str, dict], field_data: dict[str, Any]) -> None:
+    """Give each missing or empty field of `field_data` its definition's default."""
+    for key, defn in fields.items():
+        if _is_empty(field_data.get(key)) and defn.get("default") is not None:
+            field_data[key] = defn["default"]
+
+
 def validate_field_data(
     template: DeviceTemplate,
     field_data: dict[str, Any],
@@ -120,11 +148,7 @@ def validate_field_data(
     spelling, into `field_data`. An update that leaves such a key out removes it.
     A template whose stored sections do not name its fields (INV-TPL-34) defines none.
     """
-    all_fields: dict[str, dict] = {}
-    if sections_name_their_fields(template.sections):
-        for section in template.sections:
-            for field in section["fields"]:
-                all_fields[field["key"]] = field
+    all_fields = _defined_fields(template)
 
     # Check for unknown keys
     if not allow_unknown:
@@ -145,23 +169,19 @@ def validate_field_data(
         for key in undefined:
             field_data[key] = kept[key]
 
-    # Apply defaults for missing/empty fields
-    for key, defn in all_fields.items():
-        missing = key not in field_data or field_data[key] is None or field_data[key] == ""
-        if missing and defn.get("default") is not None:
-            field_data[key] = defn["default"]
+    _fill_defaults(all_fields, field_data)
 
     for key, defn in all_fields.items():
         value = field_data.get(key)
 
         # Required check
-        if defn.get("required") and (value is None or value == ""):
+        if defn.get("required") and _is_empty(value):
             raise HTTPException(
                 status_code=422,
                 detail=f"Required field missing: {key}",
             )
 
-        if value is None or value == "":
+        if _is_empty(value):
             continue
 
         # Type check
@@ -293,8 +313,9 @@ async def create_device(
 
 
 async def _store_new_device(db: AsyncSession, device: Device) -> Device | None:
-    """THE one place a device is stored: its row and its "No Pool" membership in one
-    transaction, both or neither (issue #2599, INV-DEV-4). Every creator comes here.
+    """THE one place a device is stored: its row, the ports it was given (a dynamic
+    instance's, INV-DYN-13), and its "No Pool" membership in one transaction, all or none
+    (issue #2599, INV-DEV-4). Every creator comes here.
 
     Returns the device read back after the commit, or None when its insert hit a unique
     violation (its name, or its request_id, is taken; classified by the SQLSTATE alone,
@@ -302,7 +323,7 @@ async def _store_new_device(db: AsyncSession, device: Device) -> Device | None:
     refusal (`_device_write_refused`, INV-DEV-11). A failure of the membership, of the
     read, or of the commit propagates as raised. In each of these cases the transaction
     is rolled back first and no device is stored; only a connection lost while the
-    commit is under way leaves it open which of the two, both or neither, it was.
+    commit is under way leaves it open which of the two, all or none, it was.
 
     The device is loaded, template included, before the commit: what the answer needs is
     then in hand before the create is final."""
@@ -395,7 +416,15 @@ async def delete_device(db: AsyncSession, device_id: uuid.UUID) -> bool:
     if not device:
         return False
     await db.delete(device)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        # A hypervisor that named the device as its switch after the route asked
+        # (INV-HYP-20); any other refusal propagates.
+        await db.rollback()
+        if sqlstate_of(exc) == FOREIGN_KEY_VIOLATION:
+            await refuse_delete_of_a_switch(db, device_id)
+        raise
     return True
 
 
@@ -428,25 +457,37 @@ async def _get_device_by_request_id(db: AsyncSession, request_id: uuid.UUID) -> 
     return result.unique().scalar_one_or_none()
 
 
+class _Instance(NamedTuple):
+    """What a dynamic instance is stored from, read and validated in the transaction that
+    stores it: its template, its field_data, and its ports as (name, port template,
+    field_data)."""
+
+    template: DeviceTemplate
+    field_data: dict[str, Any]
+    ports: list[tuple[str, uuid.UUID, dict[str, Any]]]
+
+
 async def _insert_dynamic_device(
-    db: AsyncSession,
-    name: str,
-    template_id: uuid.UUID,
-    field_data: dict[str, Any],
-    request_id: uuid.UUID | None = None,
+    db: AsyncSession, name: str, instance: _Instance, request_id: uuid.UUID | None = None
 ) -> Device | None:
-    """Store one RESERVED dynamic-instance device through ``_store_new_device``, or
-    answer None when the name or the request_id is taken, so the caller can look for a
-    device holding the request_id and otherwise treat the name as taken (issue #275)."""
+    """Store one RESERVED dynamic-instance device with its ports through
+    ``_store_new_device``, or answer None when the name or the request_id is taken, so the
+    caller can look for a device holding the request_id and otherwise treat the name as
+    taken (issue #275)."""
     return await _store_new_device(
         db,
         Device(
             name=name,
-            template_id=template_id,
+            template_id=instance.template.id,
             topology_type=TopologyType.CLOUD,
             status=DeviceStatus.RESERVED,
-            field_data=field_data,
+            field_data=instance.field_data,
             request_id=request_id,
+            ports_reported=bool(instance.ports),
+            ports=[
+                Port(name=port_name, template_id=port_template_id, field_data=dict(field_data))
+                for port_name, port_template_id, field_data in instance.ports
+            ],
         ),
     )
 
@@ -460,11 +501,19 @@ async def _holder_of_request_id(db: AsyncSession, request_id: uuid.UUID | None) 
     return await _get_device_by_request_id(db, request_id)
 
 
-async def _dynamic_template_and_field_data(
-    db: AsyncSession, template_id: uuid.UUID, given: dict[str, Any] | None
-) -> tuple[DeviceTemplate, dict[str, Any]]:
-    """The dynamic template, read `FOR SHARE`, and a copy of `given` validated
-    against it with the template's defaults filled in.
+async def _read_instance(
+    db: AsyncSession,
+    template_id: uuid.UUID,
+    given: dict[str, Any] | None,
+    port_names: Sequence[str],
+) -> _Instance:
+    """The dynamic template, read `FOR SHARE`, a copy of `given` validated against it with
+    the template's defaults filled in, and one port for each of `port_names`.
+
+    The ports are made from the template's port template (`port_template_for`), with that
+    one's defaults. A field it requires and has no default for is left out, and is no
+    refusal: the recipe reports a card's name alone, and by now the machine exists. An
+    admin may fill it in as on any port.
 
     The shared lock is held until the instance's insert commits or rolls back, so a
     dynamic template update that sends sections (INV-TPL-31) or names `driver_id` or
@@ -486,7 +535,14 @@ async def _dynamic_template_and_field_data(
         raise HTTPException(status_code=422, detail="Template is not a dynamic template")
     field_data = dict(given or {})
     validate_field_data(template, field_data, allow_unknown=True)
-    return template, field_data
+    if not port_names:
+        return _Instance(template, field_data, [])
+    port_template = await port_template_for(db, template)
+    port_data: dict[str, Any] = {}
+    _fill_defaults(_defined_fields(port_template), port_data)
+    return _Instance(
+        template, field_data, [(name, port_template.id, port_data) for name in port_names]
+    )
 
 
 async def create_dynamic_instance_device(
@@ -496,8 +552,10 @@ async def create_dynamic_instance_device(
     name: str | None = None,
     field_data: dict[str, Any] | None = None,
     request_id: uuid.UUID | None = None,
+    port_names: Sequence[str] = (),
 ) -> Device:
-    """Materialize a dynamic template as a RESERVED device (internal path only).
+    """Materialize a dynamic template as a RESERVED device (internal path only), with a port
+    for each of `port_names`, the network cards its recipe reported (INV-DYN-13).
 
     Accepts only dynamic templates. When name is omitted the server generates
     "<template-name>-<first 8 chars of reservation_id>-<n>", disambiguating n on
@@ -511,10 +569,10 @@ async def create_dynamic_instance_device(
     instead of erroring, so the execution consumer converges on one device row
     across a NATS redelivery. The endpoint returns 201 in both the fresh and the
     return-existing cases: the response body is the same device shape either way,
-    so the consumer needs no branching on a 200-vs-201 distinction.
+    so the consumer needs no branching on a 200-vs-201 distinction. A device that exists
+    is answered as it is: no port is added to it.
     """
-    given = field_data
-    template, field_data = await _dynamic_template_and_field_data(db, template_id, given)
+    instance = await _read_instance(db, template_id, field_data, port_names)
 
     # Fast path: a redelivery whose request_id already has a device converges on
     # it without re-inserting. The insert paths below look again after a unique
@@ -524,13 +582,8 @@ async def create_dynamic_instance_device(
         if existing is not None:
             return existing
 
-    # Ports are created from the template's port sub-templates exactly as the
-    # admin create path (create_device) does, which is to say none are created
-    # here: a device/dynamic template carries no embedded port sub-templates, so
-    # both paths add a bare device row.
-
     if name is not None:
-        device = await _insert_dynamic_device(db, name, template_id, field_data, request_id)
+        device = await _insert_dynamic_device(db, name, instance, request_id)
         if device is None:
             existing = await _holder_of_request_id(db, request_id)
             if existing is not None:
@@ -540,7 +593,7 @@ async def create_dynamic_instance_device(
         # Read once, before the loop: a refused insert rolls back, which expires the
         # template row. The prefix is named in the exhaustion detail only; each tried
         # name is generated_device_name's.
-        template_name = template.name
+        template_name = instance.template.name
         prefix = f"{template_name}-{str(reservation_id)[:8]}"
         device: Device | None = None
         n = 1
@@ -548,8 +601,7 @@ async def create_dynamic_instance_device(
             device = await _insert_dynamic_device(
                 db,
                 generated_device_name(template_name, reservation_id, n),
-                template_id,
-                field_data,
+                instance,
                 request_id,
             )
             if device is None:
@@ -562,7 +614,7 @@ async def create_dynamic_instance_device(
                 n += 1
                 # The refused insert rolled back, which let go of the template row:
                 # read it again FOR SHARE and validate against what it holds now.
-                _, field_data = await _dynamic_template_and_field_data(db, template_id, given)
+                instance = await _read_instance(db, template_id, field_data, port_names)
         if device is None:
             raise HTTPException(
                 status_code=409,

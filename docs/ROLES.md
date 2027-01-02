@@ -1003,6 +1003,15 @@ create: a device template keeps a non-Hypervisor driver and no hypervisor, and a
 template keeps a Hypervisor recipe driver and a hypervisor. A violation answers HTTP 422
 with the create path's message (for example `Device templates must have a driver`).
 
+A dynamic template may also name a `port_template_id`, on create or in an update: the port
+template the ports of its instances are made from (INV-TPL-36 in `docs/specs/inventory.md`).
+Null, the default, means "Network card", a port template inventory stores at startup.
+Anything but a template of type `port` is refused with 422, and so is the field on a device
+or port template.
+
+The driver of a device template cannot be changed to one of another type than `Layer 2
+Switch` while a hypervisor names a device of the template as its switch (409).
+
 The driver or the hypervisor of a dynamic template cannot be changed, and none of its
 `password` fields removed, renamed, or retyped, while an instance device of it exists
 (409). The driver and hypervisor changes also ask the execution service whether it still
@@ -1015,7 +1024,8 @@ DELETE /api/inventory/templates/{template_id}
 Authorization: Bearer <admin-token>
 ```
 
-Returns HTTP 204. Blocked if devices or ports reference the template (409). A dynamic
+Returns HTTP 204. Blocked if devices or ports reference the template, or if a dynamic
+template names it as its port template (409); "Network card" cannot be deleted. A dynamic
 template is also blocked while the execution service still tracks an instance of it (409),
 and when it cannot say (503).
 
@@ -1148,7 +1158,8 @@ Content-Type: application/json
   "hypervisor_type": "proxmox",
   "secret_id": "uuid-of-secret",
   "enabled": true,
-  "device_group_id": "uuid-of-device-group"
+  "device_group_id": "uuid-of-device-group",
+  "switch_device_id": "uuid-of-a-layer-2-switch-device"
 }
 ```
 
@@ -1166,6 +1177,13 @@ templates that use this hypervisor (issue #1053): the user groups with a permiss
 that device group. Null means admins only. A device group that does not exist is refused
 with 422 `Device group does not exist`; deleting the device group sets the field back to
 null.
+
+`switch_device_id` (optional, default null) names the device that stands for this
+hypervisor in the wiring, its virtual bridge seen as a Layer 2 switch (issue #2653;
+INV-HYP-18 to INV-HYP-20 in `docs/specs/inventory.md`). The device must exist and use a
+driver of type `Layer 2 Switch` (422), and no other hypervisor may name it (409). While it is
+named, the device cannot be deleted and its template and its driver keep that type (409).
+No route uses it for a cable yet.
 
 `enabled` (default true) is enforced (issue #1033): while it is false, a booking that
 names a dynamic template of this hypervisor is refused with 422
@@ -1190,6 +1208,9 @@ secret is validated again against the secrets service, as on create, only when t
 actually changes `secret_id`, `endpoint`, or `hypervisor_type` (INV-HYP-5, INV-HYP-6); a
 field sent with its stored value is not a change.
 `"device_group_id": null` clears the device group (admins only from then on).
+`"switch_device_id": null` clears the switch device. Clearing it, or naming another one in its
+place, is refused with 409 while the execution service still tracks an instance on the
+hypervisor, and with 503 when it cannot say; naming the first one is not.
 
 ### Delete a hypervisor
 
@@ -1209,7 +1230,8 @@ X-Internal-Token: <internal-api-token>
 ```
 
 Service-to-service read used by the execution service's dynamic-resources create and
-teardown flows to resolve a hypervisor's endpoint, type, and secret reference.
+teardown flows to resolve a hypervisor's endpoint, type, secret reference, and switch
+device.
 Internal-token only.
 
 ### List hypervisors referencing a secret (internal)
@@ -2148,7 +2170,9 @@ Content-Type: application/json
   "template_id": "uuid-of-dynamic-template",
   "reservation_id": "uuid-of-reservation",
   "name": null,
-  "field_data": { "image": "ubuntu-24.04", "cpu": 2, "memory_mb": 4096 }
+  "field_data": { "image": "ubuntu-24.04", "cpu": 2, "memory_mb": 4096 },
+  "request_id": "uuid-of-the-dynamic-request",
+  "ports": [{ "name": "net1" }, { "name": "net2" }]
 }
 ```
 
@@ -2161,6 +2185,14 @@ against the template's fields but tolerates unknown keys, since the recipe's
 `create_instance` result carries instance attributes (e.g. a management address) that
 are not template fields. Returns HTTP 201.
 
+`ports` (optional; absent, null, and an empty list are the same) are the network cards the
+recipe reported, at most 16, each with a name of its own (422 otherwise). They are stored
+with the device, both or neither, and are ordinary ports for every reader. Nobody adds,
+renames, or deletes a port of such a device afterwards: the admin port routes answer 409. A
+create whose `request_id` already has a device returns that device and adds no port to it;
+the answer's `port_count` says how many it has. The execution service does not send `ports`
+yet.
+
 ### Delete a dynamic instance (internal, ADR 0004)
 
 ```
@@ -2169,7 +2201,8 @@ X-Internal-Token: <internal-api-token>
 ```
 
 Used by the execution service after a dynamic-resources recipe's `destroy_instance`
-succeeds. Returns HTTP 204; 404 if the device is absent; 409 if the device exists but
+succeeds. The device's ports go with it; cabling is not asked. Returns HTTP 204; 404 if the
+device is absent; 409 if the device exists but
 is not a dynamic instance, since this surface only manages dynamic instances (physical
 devices stay admin-managed through the endpoints above).
 

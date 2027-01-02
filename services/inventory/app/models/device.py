@@ -3,11 +3,25 @@ import uuid
 from datetime import datetime
 
 from herd_common.enums import TopologyType
-from sqlalchemy import JSON, BigInteger, DateTime, Enum, ForeignKey, Integer, String, Uuid, func
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Integer,
+    String,
+    Uuid,
+    case,
+    func,
+    select,
+)
+from sqlalchemy.orm import Mapped, column_property, mapped_column, relationship
 
 from app.config import settings
 from app.database import Base
+from app.models.port import Port
 
 _schema = settings.db_schema or None
 
@@ -58,6 +72,12 @@ class Device(Base):
     request_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), nullable=True, unique=True
     )
+    # True when the device was stored with the ports its recipe reported (INV-DYN-14):
+    # those are the instance's network cards, and nobody adds, renames, or deletes one.
+    # Written by the create alone.
+    ports_reported: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -87,3 +107,20 @@ class Device(Base):
     ports = relationship(
         "Port", back_populates="device", lazy="select", cascade="all, delete-orphan"
     )
+
+
+# How many ports a dynamic instance has (INV-DYN-15), null for every other device. Read
+# with the row, so every read and answer of a device has it, and no port is looked at for
+# a device that is no instance (`request_id`, INV-DYN-11).
+Device.port_count = column_property(
+    case(
+        (
+            Device.request_id.is_not(None),
+            select(func.count(Port.id))
+            .where(Port.device_id == Device.id)
+            .correlate_except(Port)
+            .scalar_subquery(),
+        ),
+        else_=None,
+    )
+)

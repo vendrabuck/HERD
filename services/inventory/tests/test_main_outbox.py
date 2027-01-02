@@ -30,6 +30,7 @@ def _startup_stubs(stack: ExitStack) -> None:
     """Everything the lifespan does before the broker, stood in for."""
     stack.enter_context(patch.object(main, "create_all_and_stamp", AsyncMock()))
     stack.enter_context(patch.object(main, "_seed_no_pool", AsyncMock()))
+    stack.enter_context(patch.object(main, "ensure_network_card_template", AsyncMock()))
     stack.enter_context(patch.object(main, "report_stored_field_keys", AsyncMock()))
     stack.enter_context(patch.object(main, "init_storage", lambda: None))
     stack.enter_context(patch.object(main, "shutdown_storage_executor", lambda: None))

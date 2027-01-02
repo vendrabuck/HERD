@@ -30,6 +30,7 @@ from app.routers.ports import router as ports_router
 from app.routers.templates import router as templates_router
 from app.services.activity_events import INVENTORY_STREAM, INVENTORY_STREAM_SUBJECTS
 from app.services.db_refusal import answer_deadlock
+from app.services.network_card import ensure_network_card_template
 from app.services.template_service import report_stored_field_keys
 from app.storage import init_storage, shutdown_storage_executor
 
@@ -122,6 +123,7 @@ async def lifespan(app: FastAPI):
         migrate=settings.db_migrate_on_start,
     )
     await _seed_no_pool()
+    await ensure_network_card_template(AsyncSessionLocal)
     # Names only, never fails startup (INV-TPL-5, INV-TPL-32; issues #1785, #1802).
     await report_stored_field_keys(AsyncSessionLocal)
     init_storage()

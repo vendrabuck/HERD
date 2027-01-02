@@ -106,9 +106,7 @@ services/integration/app/services/delivery.py::deliver_one 129 7 176448d7
 
 services/inventory/app/routers/apply_jobs.py::_validate_reservation_for_job 67 21 afa2963d
 
-services/inventory/app/services/inventory_service.py::validate_field_data 62 32 6899ad87
-
-services/inventory/app/services/template_service.py::update_template 51 21 bc293094
+services/inventory/app/services/inventory_service.py::validate_field_data 55 22 9c5e1392
 
 services/reservations/app/routers/reservations.py::get_my_reservations 115 9 7486b8dd
 

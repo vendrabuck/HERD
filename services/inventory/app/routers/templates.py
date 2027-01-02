@@ -61,6 +61,7 @@ def _template_to_response(template: DeviceTemplate, *, redact: bool) -> Template
         driver_sha256=template.driver.sha256 if template.driver else None,
         driver_filename=template.driver.filename if template.driver else None,
         hypervisor_id=template.hypervisor_id,
+        port_template_id=template.port_template_id,
         connection_type=template.driver.connection_type if template.driver else None,
         exclusive=template.exclusive,
         icon=template.icon,

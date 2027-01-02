@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String, Uuid, func
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.config import settings
@@ -15,7 +15,10 @@ _template_fk = f"{_schema}.device_templates.id" if _schema else "device_template
 
 class Port(Base):
     __tablename__ = "ports"
-    __table_args__ = {"schema": _schema} if _schema else {}
+    __table_args__ = (
+        Index("ix_ports_device_id", "device_id"),
+        {"schema": _schema} if _schema else {},
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(255), nullable=False)

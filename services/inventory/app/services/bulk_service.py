@@ -93,6 +93,7 @@ TEMPLATE_CSV_COLUMNS = [
     "template_type",
     "driver_name",
     "hypervisor_name",
+    "port_template_name",
     "exclusive",
     "icon",
     "description",
@@ -114,6 +115,7 @@ TEMPLATE_CSV_TEXT_COLUMNS = {
     "name",
     "driver_name",
     "hypervisor_name",
+    "port_template_name",
     "icon",
     "description",
     "vendor",
@@ -170,10 +172,10 @@ NAME_DIFFERS_BY_OUTER_SPACE_REASON = (
 # The same refusal in a create-only import, which updates nothing.
 CREATE_ONLY_NAME_DIFFERS_REASON = _DIFFERS_BY_OUTER_SPACE + "give a new {kind} another name"
 
-# A reference cell (`template_name`, `driver_name`, `hypervisor_name`) that is present,
-# not null, and not a string, in a JSON import; a poll interval cell that is not a
-# whole number; and an `exclusive` cell that is none of the words `_coerce_bool` reads.
-# `{field}` is the column's name, never its value.
+# A reference cell (`template_name`, `driver_name`, `hypervisor_name`,
+# `port_template_name`) that is present, not null, and not a string, in a JSON import; a
+# poll interval cell that is not a whole number; and an `exclusive` cell that is none of
+# the words `_coerce_bool` reads. `{field}` is the column's name, never its value.
 CELL_NOT_A_STRING_REASON = "{field}: must be a string"
 POLL_NOT_A_WHOLE_NUMBER_REASON = "poll_interval_seconds: must be a whole number"
 EXCLUSIVE_NOT_A_BOOLEAN_REASON = "exclusive: must be true, yes, y, or 1, or else false, no, n, or 0"
@@ -519,23 +521,25 @@ def exportable_device_records(
 
 
 def template_to_record(
-    template: DeviceTemplate, hypervisor_names: dict[uuid.UUID, str] | None = None
+    template: DeviceTemplate,
+    hypervisor_names: Mapping[uuid.UUID, str] | None = None,
+    port_template_names: Mapping[uuid.UUID, str] | None = None,
 ) -> dict[str, Any]:
     """Serialize a template to an instance-portable record.
 
     The driver reference is emitted as `driver_name`, not the raw `driver_id`,
     and a dynamic template's hypervisor as `hypervisor_name` (issue #1024),
     resolved through `hypervisor_names` (id to name, built once by the
-    exporter), so a dynamic template round-trips into another instance.
+    exporter), so a dynamic template round-trips into another instance. The
+    port template it names (INV-TPL-36) is `port_template_name`, resolved the
+    same way through `port_template_names`; null when it names none.
     """
-    hypervisor_name = None
-    if template.hypervisor_id is not None:
-        hypervisor_name = (hypervisor_names or {}).get(template.hypervisor_id)
     return {
         "name": template.name,
         "template_type": template.template_type,
         "driver_name": template.driver.name if template.driver else None,
-        "hypervisor_name": hypervisor_name,
+        "hypervisor_name": (hypervisor_names or {}).get(template.hypervisor_id),
+        "port_template_name": (port_template_names or {}).get(template.port_template_id),
         "exclusive": template.exclusive,
         "icon": template.icon,
         "description": template.description,
@@ -1066,8 +1070,7 @@ async def import_templates(
 def _template_update(
     raw_row: dict[str, Any],
     stored_type: str,
-    driver_id: uuid.UUID | None,
-    hypervisor_id: uuid.UUID | None,
+    references: Mapping[str, uuid.UUID | None],
     sections: Any,
     poll: int | None,
 ) -> TemplateUpdate:
@@ -1089,11 +1092,7 @@ def _template_update(
             raise _RowReasonError(
                 TEMPLATE_OF_ANOTHER_TYPE_REASON.format(stored=stored_type, named=named_type)
             )
-    update_kwargs: dict[str, Any] = {}
-    if driver_id is not None:
-        update_kwargs["driver_id"] = driver_id
-    if hypervisor_id is not None:
-        update_kwargs["hypervisor_id"] = hypervisor_id
+    update_kwargs: dict[str, Any] = {k: v for k, v in references.items() if v is not None}
     if _given_cell(raw_row, "exclusive") is not None:
         update_kwargs["exclusive"] = _coerce_bool(raw_row["exclusive"], True)
     for field in ("icon", "description", "vendor", "model", "part_number"):
@@ -1113,13 +1112,35 @@ async def _template_named(db: AsyncSession, name: str) -> DeviceTemplate | None:
     return (await db.execute(stmt)).scalar_one_or_none()
 
 
+# What a template row names by name, with the field of the template each fills.
+TEMPLATE_REFERENCES = {
+    "driver_name": ("driver", "driver_id"),
+    "hypervisor_name": ("hypervisor", "hypervisor_id"),
+    "port_template_name": ("port template", "port_template_id"),
+}
+
+
+def _template_references(
+    raw_row: dict[str, Any], ids_by_name: Mapping[str, Mapping[str, uuid.UUID]]
+) -> tuple[dict[str, uuid.UUID | None], str | None]:
+    """The ids of what the row names, None for a cell it does not give, by the template's
+    field; and the reason the row is rejected for, when a name it gives is not stored."""
+    references: dict[str, uuid.UUID | None] = {}
+    for column, (kind, field) in TEMPLATE_REFERENCES.items():
+        stored = ids_by_name[column]
+        named = _reference_cell(raw_row, column, stored)
+        if named and named not in stored:
+            return {}, f"{kind} not found by name: {named!r}"
+        references[field] = stored[named] if named else None
+    return references, None
+
+
 async def _import_template_row(
     db: AsyncSession,
     index: int,
     raw_row: dict[str, Any],
     name: str,
-    driver_ids_by_name: Mapping[str, uuid.UUID],
-    hypervisor_ids_by_name: Mapping[str, uuid.UUID],
+    ids_by_name: Mapping[str, Mapping[str, uuid.UUID]],
     actor_id: uuid.UUID,
     create_only: bool,
 ) -> RowResult:
@@ -1131,14 +1152,9 @@ async def _import_template_row(
     if refused is not None:
         return refused
 
-    driver_name = _reference_cell(raw_row, "driver_name", driver_ids_by_name)
-    driver_id = driver_ids_by_name.get(driver_name) if driver_name else None
-    if driver_name and driver_id is None:
-        return _rejected(index, name, f"driver not found by name: {driver_name!r}")
-    hypervisor_name = _reference_cell(raw_row, "hypervisor_name", hypervisor_ids_by_name)
-    hypervisor_id = hypervisor_ids_by_name.get(hypervisor_name) if hypervisor_name else None
-    if hypervisor_name and hypervisor_id is None:
-        return _rejected(index, name, f"hypervisor not found by name: {hypervisor_name!r}")
+    references, unknown = _template_references(raw_row, ids_by_name)
+    if unknown is not None:
+        return _rejected(index, name, unknown)
 
     sections = _coerce_json_cell(raw_row.get("sections"), [])
     poll = _coerce_int(raw_row.get("poll_interval_seconds"))
@@ -1152,8 +1168,7 @@ async def _import_template_row(
         create = TemplateCreate(
             name=name,
             template_type="device" if template_type is None else template_type,
-            driver_id=driver_id,
-            hypervisor_id=hypervisor_id,
+            **references,
             exclusive=exclusive,
             icon=_given_cell(raw_row, "icon"),
             description=_given_cell(raw_row, "description"),
@@ -1166,15 +1181,38 @@ async def _import_template_row(
         await create_template(db, create, created_by=actor_id)
         return RowResult(row=index, action="create", identity=name)
 
-    update = _template_update(
-        raw_row, existing.template_type, driver_id, hypervisor_id, sections, poll
-    )
+    update = _template_update(raw_row, existing.template_type, references, sections, poll)
     updated = await update_template(db, existing.id, update, modified_by=actor_id)
     if updated is None:
         # Another request deleted the template after the lookup above: the row is refused
         # with the create path's detail for the same case.
         raise HTTPException(status_code=404, detail="Template not found")
     return RowResult(row=index, action="update", identity=name)
+
+
+def _import_order(rows: list[Any]) -> list[int]:
+    """The order in which the template rows are written: a port template another row names
+    (`port_template_name`) goes before the rest, since the row that names it must find it
+    stored, and a file lists the two in any order (an export sorts by name). Rows of one
+    name keep their order, and a file with no such cell is written as it stands."""
+    named: set[str] = set()
+    for row in rows:
+        cell = row.get("port_template_name") if isinstance(row, dict) else None
+        if isinstance(cell, str) and cell:
+            named |= {cell, cell.strip()}
+    first = [
+        index
+        for index, row in enumerate(rows)
+        if isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"] in named
+    ]
+    return first + sorted(set(range(len(rows))) - set(first))
+
+
+async def _port_template_ids_by_name(db: AsyncSession) -> dict[str, uuid.UUID]:
+    stmt = select(DeviceTemplate.name, DeviceTemplate.id).where(
+        DeviceTemplate.template_type == "port"
+    )
+    return {name: template_id for name, template_id in await db.execute(stmt)}
 
 
 async def _import_template_rows(
@@ -1192,25 +1230,29 @@ async def _import_template_rows(
     # cached ORM object on a later row would trigger an async lazy-refresh and
     # raise. Only the id is needed downstream.
     driver_rows = (await db.execute(select(DriverPackage))).scalars().all()
-    driver_ids_by_name = {d.name: d.id for d in driver_rows}
+    ids_by_name = {"driver_name": {d.name: d.id for d in driver_rows}}
     # issue #1024: a dynamic template's hypervisor resolves by name the same way.
     hypervisor_rows = (await db.execute(select(Hypervisor.name, Hypervisor.id))).all()
-    hypervisor_ids_by_name = {hv_name: hv_id for hv_name, hv_id in hypervisor_rows}
+    ids_by_name["hypervisor_name"] = {hv_name: hv_id for hv_name, hv_id in hypervisor_rows}
+    ids_by_name["port_template_name"] = {}
 
-    for index, raw_row in enumerate(rows):
+    for index in _import_order(rows):
+        raw_row = rows[index]
         shape_reason = _row_shape_reason(raw_row)
         if shape_reason is not None:
             report.rows.append(_rejected(index, None, shape_reason))
             continue
         name = raw_row.get("name") or ""
         try:
+            if _given_cell(raw_row, "port_template_name") is not None:
+                # Read for the row: one before it may have created the one it names.
+                ids_by_name["port_template_name"] = await _port_template_ids_by_name(db)
             result = await _import_template_row(
                 db,
                 index,
                 raw_row,
                 name,
-                driver_ids_by_name,
-                hypervisor_ids_by_name,
+                ids_by_name,
                 actor_id,
                 create_only,
             )
@@ -1225,6 +1267,7 @@ async def _import_template_rows(
             result = _rejected(index, name or None, _row_failure_reason(exc))
         report.rows.append(result)
 
+    report.rows.sort(key=lambda result: result.row)
     return _tally(report)
 
 

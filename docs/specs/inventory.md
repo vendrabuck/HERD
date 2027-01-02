@@ -6,7 +6,7 @@
 | Last full review | 2026-10-06 |
 | Owning services | inventory (`services/inventory/`) |
 | Other services involved | auth (user group membership and names), reservations (device delete guard, device holds), cabling (device delete guard, device-group boundary and visibility lookups), secrets (hypervisor secret reference), execution (reads devices, templates, drivers, and hypervisors; creates and deletes dynamic-instance devices; health polling) |
-| Design records | [ADR 0002](../design/0002-driver-published-config-schemas.md), [ADR 0004](../design/0004-dynamic-resources.md), [ADR 0014](../design/0014-first-class-layer-3-routing.md) |
+| Design records | [ADR 0002](../design/0002-driver-published-config-schemas.md), [ADR 0004](../design/0004-dynamic-resources.md), [ADR 0014](../design/0014-first-class-layer-3-routing.md), [ADR 0021](../design/0021-dynamic-instances-in-the-wiring.md) |
 | Related guides | [ADMIN_HANDBOOK.md](../ADMIN_HANDBOOK.md), [USER_GUIDE.md](../USER_GUIDE.md), [ROLES.md](../ROLES.md), [BULK_IMPORT_EXPORT.md](../BULK_IMPORT_EXPORT.md), [DRIVERS.md](../DRIVERS.md), [ENV_VARS.md](../ENV_VARS.md) |
 
 All API paths below are the inventory service's own paths. Through the gateway they are
@@ -41,7 +41,7 @@ redaction) are numbered rules in section 8.
 
 | Concept | Meaning | Owner | Stored in |
 |---|---|---|---|
-| Device template | A kind of device or port: typed custom field definitions grouped in sections, an optional driver, hardware identity (vendor, model, part number), an icon, the exclusive flag, and an optional poll interval. `template_type` is `device`, `port`, or `dynamic` | inventory | `device_templates` (`DeviceTemplate` in `services/inventory/app/models/template.py`) |
+| Device template | A kind of device or port: typed custom field definitions grouped in sections, an optional driver, hardware identity (vendor, model, part number), an icon, the exclusive flag, and an optional poll interval. `template_type` is `device`, `port`, or `dynamic`; a dynamic one may name the port template of its instances' ports, `port_template_id` | inventory | `device_templates` (`DeviceTemplate` in `services/inventory/app/models/template.py`) |
 | Field definition | One custom field: `key`, `label`, `type` (`string`, `number`, `boolean`, `dropdown`, `password`), `required`, optional `default`, and `options` for a dropdown | inventory | inside `device_templates.sections` (JSON) |
 | Device | One piece of lab equipment (or one materialized virtual instance): name, template, topology type, status, `field_data` values, optional poll interval, audit names | inventory | `devices` (`Device` in `services/inventory/app/models/device.py`) |
 | Topology type | `PHYSICAL` or `CLOUD`; reservations and cabling refuse to mix them | inventory (set per device) | `devices.topology_type` |
@@ -50,10 +50,11 @@ redaction) are numbered rules in section 8.
 | Port | A named port on a device, created from a port template, with its own `field_data` | inventory | `ports` (`Port`) |
 | Driver package | An admin-uploaded `.zip` or `.tar.gz` archive with a connection type, SHA256, and two capability flags read from `driver_metadata.json` | inventory | `driver_packages` (`DriverPackage`) plus the archive in local storage or MinIO |
 | Connection type | `Management`, `Layer 1 Switch`, `Layer 2 Switch`, `Layer 3 Switch`, or `Hypervisor`. A device's connection type is its template's driver's; a device is a DUT when that is `Management` | inventory | `driver_packages.connection_type` |
-| Hypervisor | A registered virtualization host: endpoint, type, enabled flag, a reference to a credential, and the device group whose users may book its dynamic templates. `secret_id` is a bare secrets-service id, no foreign key; `device_group_id` is a foreign key to `device_groups` | inventory | `hypervisors` (`Hypervisor`) |
+| Hypervisor | A registered virtualization host: endpoint, type, enabled flag, a reference to a credential, and the device group whose users may book its dynamic templates. `secret_id` is a bare secrets-service id, no foreign key; `device_group_id` is a foreign key to `device_groups`, and `switch_device_id`, the device that stands for the hypervisor in the wiring, one to `devices` | inventory | `hypervisors` (`Hypervisor`) |
 | Device group | A named set of devices, granted to user groups. `user_group_id` is a bare auth-service id, no foreign key | inventory | `device_groups`, `device_group_devices`, `device_group_permissions` |
 | No Pool | The default device group every new device joins | inventory | a `device_groups` row named `No Pool` |
-| Dynamic-instance device | A device materialized from a `dynamic` template by execution; `request_id` is the booking's dynamic-request id, a bare reservations id | inventory (created on execution's request) | `devices.request_id` |
+| Dynamic-instance device | A device materialized from a `dynamic` template by execution; `request_id` is the booking's dynamic-request id, a bare reservations id. `ports_reported` says that it was stored with the ports its recipe reported | inventory (created on execution's request) | `devices.request_id`, `devices.ports_reported` |
+| Network card | The port template an instance's ports are made from when its template names no other | inventory | a `device_templates` row with a fixed id, named `Network card` unless an admin renamed it |
 | Config versions and apply jobs | Device configuration history and scheduled applies | inventory | `device_config_versions`, `device_config_apply_jobs`; specified in `device-configuration.md` |
 
 ## 4. State model
@@ -212,31 +213,31 @@ in the same order (INV-STATUS-11).
 | POST | `/devices/batch` | any signed-in user (non-admins: visible devices only) | 200 | INV-AUTH-1, INV-BATCH-1 to INV-BATCH-5, INV-RED-1, INV-DEV-19, INV-RED-6 |
 | GET | `/devices/{id}` | any signed-in user (non-admins: visible devices only) | 200 | INV-AUTH-1, INV-VIS-6, INV-VIS-7, INV-RED-1, INV-DEV-19, INV-RED-6 |
 | PUT | `/devices/{id}` | admin | 200 | INV-AUTH-2, INV-DEV-8 to INV-DEV-11, INV-DEV-19, INV-STATUS-4, INV-STATUS-9, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-7, INV-COL-8 |
-| DELETE | `/devices/{id}` | admin | 204 | INV-AUTH-2, INV-DEL-1 to INV-DEL-9 |
+| DELETE | `/devices/{id}` | admin | 204 | INV-AUTH-2, INV-DEL-1 to INV-DEL-9, INV-HYP-20 |
 | GET | `/devices/{id}/ports` | any signed-in user (non-admins: visible devices only) | 200 | INV-AUTH-1, INV-PORT-1, INV-PORT-2, INV-PORT-12, INV-RED-1, INV-RED-6 |
-| POST | `/devices/{id}/ports` | admin | 201 | INV-AUTH-2, INV-PORT-3, INV-PORT-4, INV-COL-1 to INV-COL-3, INV-COL-7, INV-COL-8 |
-| POST | `/devices/{id}/ports/bulk` | admin | 201 | INV-AUTH-2, INV-PORT-3, INV-PORT-5, INV-PORT-6, INV-PORT-9, INV-COL-1 to INV-COL-3, INV-COL-7 |
+| POST | `/devices/{id}/ports` | admin | 201 | INV-AUTH-2, INV-PORT-3, INV-PORT-4, INV-COL-1 to INV-COL-3, INV-COL-7, INV-COL-8, INV-DYN-14 |
+| POST | `/devices/{id}/ports/bulk` | admin | 201 | INV-AUTH-2, INV-PORT-3, INV-PORT-5, INV-PORT-6, INV-PORT-9, INV-COL-1 to INV-COL-3, INV-COL-7, INV-DYN-14 |
 | GET | `/ports/{id}` | any signed-in user (non-admins: ports of visible devices only) | 200 | INV-AUTH-1, INV-PORT-2, INV-PORT-12, INV-RED-1, INV-RED-6 |
-| PUT | `/ports/{id}` | admin | 200 | INV-AUTH-2, INV-PORT-7, INV-PORT-10, INV-PORT-12, INV-COL-1 to INV-COL-3, INV-COL-5, INV-COL-7, INV-COL-8 |
-| DELETE | `/ports/{id}` | admin | 204 | INV-AUTH-2, INV-PORT-8 |
+| PUT | `/ports/{id}` | admin | 200 | INV-AUTH-2, INV-PORT-7, INV-PORT-10, INV-PORT-12, INV-COL-1 to INV-COL-3, INV-COL-5, INV-COL-7, INV-COL-8, INV-DYN-14 |
+| DELETE | `/ports/{id}` | admin | 204 | INV-AUTH-2, INV-PORT-8, INV-DYN-14 |
 | GET | `/templates` | any signed-in user | 200 | INV-AUTH-1, INV-TPL-1, INV-TPL-20, INV-TPL-25, INV-TPL-27, INV-RED-5, INV-TPL-34 |
 | GET | `/templates/{id}` | any signed-in user | 200 | INV-AUTH-1, INV-TPL-1, INV-TPL-20, INV-TPL-25, INV-RED-5, INV-TPL-34 |
-| POST | `/templates` | admin | 201 | INV-AUTH-2, INV-TPL-2 to INV-TPL-14, INV-TPL-32, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-8 |
-| PUT | `/templates/{id}` | admin | 200 | INV-AUTH-2, INV-TPL-5, INV-TPL-14 to INV-TPL-18, INV-TPL-24, INV-TPL-31 to INV-TPL-33, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5, INV-TPL-34, INV-TPL-35, INV-COL-8 |
-| DELETE | `/templates/{id}` | admin | 204 | INV-AUTH-2, INV-TPL-19 |
+| POST | `/templates` | admin | 201 | INV-AUTH-2, INV-TPL-2 to INV-TPL-14, INV-TPL-32, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-8, INV-TPL-36 |
+| PUT | `/templates/{id}` | admin | 200 | INV-AUTH-2, INV-TPL-5, INV-TPL-14 to INV-TPL-18, INV-TPL-24, INV-TPL-31 to INV-TPL-33, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5, INV-TPL-34, INV-TPL-35, INV-COL-8, INV-TPL-36, INV-HYP-20 |
+| DELETE | `/templates/{id}` | admin | 204 | INV-AUTH-2, INV-TPL-19, INV-TPL-37 |
 | GET | `/drivers` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-1 |
 | GET | `/drivers/{id}` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-1 |
 | GET | `/drivers/{id}/download` | any signed-in user | 200 | INV-AUTH-1, INV-DRV-2, INV-DRV-17 |
 | POST | `/drivers` (multipart) | admin | 201 | INV-AUTH-2, INV-DRV-3 to INV-DRV-9, INV-DRV-20, INV-DRV-25, INV-COL-8 |
-| PUT | `/drivers/{id}` | admin | 200 | INV-AUTH-2, INV-DRV-10, INV-DRV-11, INV-DRV-25, INV-COL-5, INV-COL-8 |
+| PUT | `/drivers/{id}` | admin | 200 | INV-AUTH-2, INV-DRV-10, INV-DRV-11, INV-DRV-25, INV-COL-5, INV-COL-8, INV-HYP-20 |
 | PUT | `/drivers/{id}/file` (multipart) | admin | 200 | INV-AUTH-2, INV-DRV-3, INV-DRV-4, INV-DRV-12, INV-DRV-18, INV-DRV-20, INV-DRV-25 |
 | DELETE | `/drivers/{id}` | admin | 204 | INV-AUTH-2, INV-DRV-13 |
 | GET | `/drivers/{id}/config-schema` | any signed-in user | 200 | none here; belongs to `device-configuration.md` |
 | GET | `/hypervisors` | admin | 200 | INV-HYP-1, INV-HYP-13 |
 | GET | `/hypervisors/{id}` | admin | 200 | INV-HYP-1 |
-| POST | `/hypervisors` | admin | 201 | INV-HYP-1 to INV-HYP-4, INV-HYP-11, INV-HYP-12, INV-HYP-14, INV-COL-1, INV-COL-2, INV-COL-8 |
-| PUT | `/hypervisors/{id}` | admin | 200 | INV-HYP-1, INV-HYP-2, INV-HYP-5, INV-HYP-6, INV-HYP-11, INV-HYP-12, INV-HYP-14, INV-COL-1, INV-COL-2, INV-COL-5, INV-COL-8 |
-| DELETE | `/hypervisors/{id}` | admin | 204 | INV-HYP-1, INV-HYP-7 |
+| POST | `/hypervisors` | admin | 201 | INV-HYP-1 to INV-HYP-4, INV-HYP-11, INV-HYP-12, INV-HYP-14, INV-COL-1, INV-COL-2, INV-COL-8, INV-HYP-18 |
+| PUT | `/hypervisors/{id}` | admin | 200 | INV-HYP-1, INV-HYP-2, INV-HYP-5, INV-HYP-6, INV-HYP-11, INV-HYP-12, INV-HYP-14, INV-COL-1, INV-COL-2, INV-COL-5, INV-COL-8, INV-HYP-18, INV-HYP-19 |
+| DELETE | `/hypervisors/{id}` | admin | 204 | INV-HYP-1, INV-HYP-7, INV-HYP-19 |
 | GET | `/device-groups` | admin | 200 | INV-AUTH-2, INV-GRP-1 |
 | POST | `/device-groups` | admin | 201 | INV-AUTH-2, INV-GRP-2, INV-GRP-17, INV-COL-1, INV-COL-2, INV-COL-8 |
 | GET | `/device-groups/{id}` | admin | 200 | INV-AUTH-2, INV-GRP-1 |
@@ -248,8 +249,8 @@ in the same order (INV-STATUS-11).
 | POST | `/device-groups/{id}/permissions/bulk-remove` | admin | 200 | INV-AUTH-2, INV-GRP-9 |
 | GET | `/device-groups/visible-devices?user_id` | the user themself, or any admin | 200 | INV-VIS-8, INV-VIS-9 |
 | GET | `/device-groups/device/{id}` | any signed-in user (non-admins: visible devices only) | 200 | INV-GRP-10 to INV-GRP-13, INV-VIS-6 |
-| GET | `/devices/export`, `/templates/export` | admin | 200 | INV-BULK-1 to INV-BULK-3, INV-BULK-19, INV-BULK-21, INV-BULK-29, INV-CSV-1, INV-CSV-2 |
-| POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-TPL-32, INV-TPL-35, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-BULK-30, INV-BULK-31 (`create_only`), INV-BULK-34 (`template_id`, `template_updated_at`), INV-CSV-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-COL-8 |
+| GET | `/devices/export`, `/templates/export` | admin | 200 | INV-BULK-1 to INV-BULK-3, INV-BULK-19, INV-BULK-21, INV-BULK-29, INV-BULK-35, INV-CSV-1, INV-CSV-2 |
+| POST | `/devices/import`, `/templates/import` (multipart) | admin | 200 | INV-TPL-5, INV-TPL-32, INV-TPL-35, INV-BULK-4 to INV-BULK-16, INV-BULK-18 to INV-BULK-20, INV-BULK-25, INV-BULK-26, INV-BULK-28, INV-BULK-30, INV-BULK-31 (`create_only`), INV-BULK-34 (`template_id`, `template_updated_at`), INV-BULK-35, INV-CSV-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-COL-8 |
 | POST | `/import/rehearsal` (multipart) | admin | 200 (writes nothing) | INV-BULK-23, INV-BULK-32 |
 | `/devices/{id}/config-versions...`, `/devices/{id}/apply-jobs`, `/apply-jobs/...` | | see `device-configuration.md` | | none here |
 
@@ -264,8 +265,8 @@ name (driver and group names are unique, so both orders are total); each takes `
 and `limit` with the same bounds. `GET /devices/{id}/ports` takes no `skip` or `limit`
 and orders a device's ports oldest first by `created_at`, with no tie-break. A device response carries the template's name, icon, vendor, model, part
 number, the driver's id, name, SHA256, filename, and connection type, the template's
-exclusive flag, the audit fields, `poll_interval_seconds`, and
-`resolved_poll_interval_seconds`.
+exclusive flag, the audit fields, `poll_interval_seconds`,
+`resolved_poll_interval_seconds`, `request_id` (INV-DYN-11), and `port_count` (INV-DYN-15).
 
 ## 6. Events
 
@@ -288,12 +289,12 @@ Every route here requires `X-Internal-Token` (INV-INT-1).
 | POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation; device types; the names at the ends of the cables it lists; the names a topology export writes), execution (the switch names of the wiring status; whether the device of a health row still exists, and its poll interval), reservations (the status of the held devices, once a tick) | list of `{id, name, connection_type, status, exclusive, resolved_poll_interval_seconds}` | INV-INT-1, INV-INT-3, INV-INT-4 |
 | POST | `/devices/resolve-by-name` | `X-Internal-Token` | cabling (topology import) | `{resolved: {name: id}}` | INV-INT-1, INV-INT-5 |
 | GET | `/devices/health-config` | `X-Internal-Token` | execution (health scheduler) | list of `{device_id, resolved_interval_seconds}` | INV-INT-1, INV-POLL-3 |
-| POST | `/devices/internal` | `X-Internal-Token` | execution (dynamic provisioning) | the created or existing device | INV-INT-1, INV-DYN-1 to INV-DYN-6, INV-DYN-9, INV-STATUS-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-DEV-19, INV-COL-8 |
-| DELETE | `/devices/{id}/internal` | `X-Internal-Token` | execution (dynamic teardown) | 204 | INV-INT-1, INV-DYN-7, INV-DYN-8 |
+| POST | `/devices/internal` | `X-Internal-Token` | execution (dynamic provisioning) | the created or existing device | INV-INT-1, INV-DYN-1 to INV-DYN-6, INV-DYN-9, INV-DYN-13, INV-STATUS-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-DEV-19, INV-COL-8 |
+| DELETE | `/devices/{id}/internal` | `X-Internal-Token` | execution (dynamic teardown) | 204 | INV-INT-1, INV-DYN-7, INV-DYN-8, INV-DYN-14 |
 | GET | `/templates/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the template, password-field defaults in clear | INV-INT-1, INV-TPL-20, INV-RED-5, INV-TPL-34 |
 | GET | `/templates/{template_id}/recipe-hold/{hypervisor_id}/internal` | `X-Internal-Token` | execution (a dynamic instance create's hold read) | `{template_found, driver_id, hypervisor_id, hypervisor_found}` | INV-INT-1, INV-DYN-12 |
 | GET | `/drivers/{id}/internal-download` | `X-Internal-Token` | execution (driver loader) | the archive bytes | INV-INT-1, INV-DRV-2 |
-| GET | `/hypervisors/{id}/internal` | `X-Internal-Token` | execution (dynamic provisioning) | `{id, name, endpoint, hypervisor_type, secret_id, enabled}` | INV-INT-1, INV-HYP-8 |
+| GET | `/hypervisors/{id}/internal` | `X-Internal-Token` | execution (dynamic provisioning) | `{id, name, endpoint, hypervisor_type, secret_id, enabled, switch_device_id}` | INV-INT-1, INV-HYP-8 |
 | GET | `/hypervisors/by-secret/{secret_id}/internal` | `X-Internal-Token` | secrets (delete guard) | list of `{id, name}` | INV-INT-1, INV-HYP-9 |
 
 ## 8. Features
@@ -462,7 +463,8 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   parameter, a header, or an import row is ignored. A create whose token has a `sub` that
   is not a UUID answers 401 `Invalid subject in token` (IAM-CLAIM-3) and stores nothing. No
   route creates a template for an `X-Internal-Token`. One function of the service inserts
-  templates, and it cannot be called without a creator. No later write changes
+  templates for a caller, and it cannot be called without a creator; the startup stores
+  "Network card" with none (INV-TPL-37). No later write changes
   `created_by` or `created_at`: an update, through `PUT /templates/{id}` or an import,
   records the caller's id as `modified_by`, and an update that changes a stored value
   advances `updated_at`. A template stored before migration 0030, or by an inventory of the earlier release that still
@@ -471,7 +473,7 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   carries `created_by`, for the same readers (INV-TPL-1), as a device's does (INV-DEV-5).
   The export has neither, and no page shows `created_by`. \
   Enforced in: `services/inventory/app/routers/templates.py` (`create_new_template`, `update_template_by_id`, `_template_to_response`); `services/inventory/app/services/template_service.py` (`create_template`, `update_template`); `services/inventory/app/services/bulk_service.py` (`_import_template_row`); `services/inventory/app/models/template.py` (`DeviceTemplate`) \
-  Pinned by: `services/inventory/tests/test_template_creator.py` (`test_a_created_template_names_the_account_of_the_request`, `test_every_template_answer_has_the_creator_beside_the_last_editor`, `test_no_update_changes_the_creator`, `test_an_import_that_updates_leaves_the_creator`, `test_no_later_write_moves_the_time_of_the_create`, `test_a_refused_create_leaves_the_creator`, `test_a_template_stored_before_names_nobody_and_stays_so`, `test_an_account_named_by_the_request_itself_is_ignored`, `test_a_token_that_names_no_account_creates_nothing`, `test_the_internal_token_creates_no_template`, `test_a_rehearsed_create_is_the_callers_and_stores_nothing`, `test_the_export_names_no_creator`, `test_a_create_that_names_no_creator_cannot_be_called`, `test_one_function_of_the_service_makes_a_template_row`); `services/inventory/tests/test_bulk_create_only.py` (`test_each_kind_of_row_has_its_exact_answer_and_leaves_exactly_its_writes`, `test_the_mode_leaves_every_column_of_a_template_that_an_import_writes`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_of_two_requests_for_one_name_exactly_one_gets_it`, `test_beside_every_other_write_a_template_names_whose_create_won`); `services/inventory/tests/test_device_audit.py` (`test_template_driver_and_hypervisor_updates_stamp_the_editor`, `test_bulk_import_stamps_the_importing_user`); `tests/integration/test_bulk_import_export.py` (`test_a_create_only_import_leaves_a_stored_template_as_it_was`)
+  Pinned by: `services/inventory/tests/test_template_creator.py` (`test_a_created_template_names_the_account_of_the_request`, `test_every_template_answer_has_the_creator_beside_the_last_editor`, `test_no_update_changes_the_creator`, `test_an_import_that_updates_leaves_the_creator`, `test_no_later_write_moves_the_time_of_the_create`, `test_a_refused_create_leaves_the_creator`, `test_a_template_stored_before_names_nobody_and_stays_so`, `test_an_account_named_by_the_request_itself_is_ignored`, `test_a_token_that_names_no_account_creates_nothing`, `test_the_internal_token_creates_no_template`, `test_a_rehearsed_create_is_the_callers_and_stores_nothing`, `test_the_export_names_no_creator`, `test_a_create_that_names_no_creator_cannot_be_called`, `test_one_function_of_the_service_makes_a_template_row_for_a_caller`); `services/inventory/tests/test_bulk_create_only.py` (`test_each_kind_of_row_has_its_exact_answer_and_leaves_exactly_its_writes`, `test_the_mode_leaves_every_column_of_a_template_that_an_import_writes`); `services/inventory/tests/test_bulk_import_reasons_live_pg.py` (`test_of_two_requests_for_one_name_exactly_one_gets_it`, `test_beside_every_other_write_a_template_names_whose_create_won`); `services/inventory/tests/test_device_audit.py` (`test_template_driver_and_hypervisor_updates_stamp_the_editor`, `test_bulk_import_stamps_the_importing_user`); `tests/integration/test_bulk_import_export.py` (`test_a_create_only_import_leaves_a_stored_template_as_it_was`)
 - **INV-TPL-16.** An update whose body names `driver_id` or `hypervisor_id` re-runs the
   create-time requirements of INV-TPL-9, INV-TPL-11, and INV-TPL-12 and the
   connection-type rule of INV-TPL-13 on the merged driver and hypervisor against the
@@ -482,8 +484,9 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   neither is not re-checked. On a `dynamic` template the checks run on the values the
   row holds once the update has read it `FOR UPDATE` (INV-TPL-33), and a change of
   either that passes them is still refused while an instance device of the template
-  exists (INV-TPL-33). \
-  Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_lock_template_row`, `_validate_driver_and_hypervisor_presence`, `_validate_driver_connection_type`) \
+  exists (INV-TPL-33). On a `device` template a change of the driver is also judged by
+  INV-HYP-20. \
+  Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_judge_merged_references`, `_lock_template_row`, `_validate_driver_and_hypervisor_presence`, `_validate_driver_connection_type`) \
   Pinned by: `services/inventory/tests/test_dynamic_templates.py` (`test_update_device_template_clearing_driver_is_422`, `test_update_device_template_to_hypervisor_driver_is_422`, `test_update_device_template_adding_hypervisor_is_422`, `test_update_dynamic_template_clearing_hypervisor_or_driver_is_422`, `test_update_template_driver_swap_within_contract_still_succeeds`)
 - **INV-TPL-17.** An update that replaces `sections` keeps at least one section and
   does not re-validate existing devices' `field_data` against the new sections. \
@@ -493,22 +496,24 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   every device read reports its template's current flag. \
   Enforced in: `services/inventory/app/models/template.py` (`DeviceTemplate`); `services/inventory/app/routers/devices.py` (`_device_to_response`) \
   Pinned by: `services/inventory/tests/test_templates.py` (`test_create_template_exclusive_default`, `test_update_template_exclusive`); `services/inventory/tests/test_devices.py` (`test_device_response_includes_exclusive`, `test_every_device_read_answers_the_stored_template_and_driver_fields`)
-- **INV-TPL-19.** A template that any device or port still references cannot be deleted:
-  409 `Cannot delete template: devices still reference it` (checked first) or
-  `Cannot delete template: ports still reference it`. Otherwise one DELETE statement
+- **INV-TPL-19.** A template that any device or port still references, or that a dynamic
+  template names as its port template (INV-TPL-36, issue #2653), cannot be deleted:
+  409 `Cannot delete template: devices still reference it` (checked first),
+  `Cannot delete template: ports still reference it`, or `Cannot delete template: dynamic
+  templates still name it for their ports`. Otherwise one DELETE statement
   removes the row and the commit follows (issue #1829). A device, dynamic instance,
   or port committed by another request after the counts makes the foreign key refuse
   the delete, at the statement or at the commit (a dynamic instance create holds the
   template `FOR SHARE`, so the delete waits for it and is then refused); the delete is
-  rolled back and answers the same 409, naming devices or ports as the counts, run
-  again, find them, and devices when the reference was already removed again. Only a
+  rolled back and answers the same 409, naming devices, ports, or dynamic templates as the
+  counts, run again, find them, and devices when the reference was already removed again. Only a
   foreign-key refusal (SQLSTATE 23503, through `db_refusal.sqlstate_of`) answers the
   409; any other refusal is not reported as a reference and answers 500. A DELETE that
   matches no row (another delete committed first) answers 404 `Template not found`. A
   `dynamic` template is also held while execution tracks a live instance of it (issue
   #2005): its delete reads the row `FOR UPDATE` (`_lock_template_row`, bounded as in
   INV-TPL-33) before the counts and holds it until the DELETE commits, and after the
-  device and port counts, which answer first with no call, asks execution for the live
+  reference counts, which answer first with no call, asks execution for the live
   ledger rows (`CREATING` or `ACTIVE`) that name the template (`dynamic-resources.md`,
   DYN-HOLD-2): one or more answers 409 `Cannot delete template: execution still tracks
   an instance of it (one being created, or one whose teardown has not finished)`, and an
@@ -518,8 +523,8 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   count reads the template again `FOR SHARE` after its row is committed (INV-DYN-12) and
   finds it gone before any recipe step. A `device` or `port` template is deleted
   without a lock or a call. \
-  Enforced in: `services/inventory/app/services/template_service.py` (`delete_template`, `_refuse_while_referenced`, `_lock_template_row`, `TEMPLATE_DEVICES_DETAIL`, `TEMPLATE_PORTS_DETAIL`); `services/inventory/app/services/live_ledger.py` (`refuse_while_live_rows`, `TEMPLATE_LIVE_ROWS_DETAIL`, `LIVE_ROWS_UNKNOWN_DETAIL`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `FOREIGN_KEY_VIOLATION`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`) \
-  Pinned by: `services/inventory/tests/test_devices.py` (`test_delete_template_blocked_by_devices`); `services/inventory/tests/test_ports.py` (`test_delete_port_template_blocked_by_ports`); `services/inventory/tests/test_template_service_unit.py` (`test_delete_template_with_port_refs`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_reference_committed_after_the_counts_makes_the_template_delete_answer_409`, `test_a_template_delete_refused_at_its_commit_answers_the_count_checks_409`, `test_a_template_delete_refused_by_a_reference_gone_again_answers_the_device_409`, `test_a_template_delete_refused_for_another_reason_is_not_the_reference_409`, `test_a_template_deleted_by_another_request_after_the_read_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_committed_after_the_counts_makes_the_template_delete_answer_409`, `test_an_open_instance_create_makes_the_template_delete_wait_then_answer_409`, `test_a_port_committed_after_the_counts_makes_the_template_delete_answer_409`); `services/inventory/tests/test_live_ledger_rows.py` (`test_a_dynamic_template_delete_asks_execution`, `test_a_device_or_port_template_is_deleted_without_a_call`, `test_the_device_count_of_a_dynamic_template_delete_answers_first`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_a_write_holding_its_row_makes_the_hold_read_wait_and_see_it`, `test_an_open_hold_read_makes_the_write_wait_then_count_the_row`); `tests/integration/test_dynamic_resources.py` (`test_a_live_row_with_no_device_holds_its_templates_recipe`)
+  Enforced in: `services/inventory/app/services/template_service.py` (`delete_template`, `_refuse_while_referenced`, `_lock_template_row`, `TEMPLATE_DEVICES_DETAIL`, `TEMPLATE_PORTS_DETAIL`); `services/inventory/app/services/live_ledger.py` (`refuse_while_live_rows`, `TEMPLATE_LIVE_ROWS_DETAIL`, `LIVE_ROWS_UNKNOWN_DETAIL`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `FOREIGN_KEY_VIOLATION`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`); `services/inventory/app/services/template_service.py` (`_refuse_while_referenced`, `TEMPLATE_NAMED_DETAIL`) \
+  Pinned by: `services/inventory/tests/test_devices.py` (`test_delete_template_blocked_by_devices`); `services/inventory/tests/test_ports.py` (`test_delete_port_template_blocked_by_ports`); `services/inventory/tests/test_template_service_unit.py` (`test_delete_template_with_port_refs`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_reference_committed_after_the_counts_makes_the_template_delete_answer_409`, `test_a_template_delete_refused_at_its_commit_answers_the_count_checks_409`, `test_a_template_delete_refused_by_a_reference_gone_again_answers_the_device_409`, `test_a_template_delete_refused_for_another_reason_is_not_the_reference_409`, `test_a_template_deleted_by_another_request_after_the_read_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_device_committed_after_the_counts_makes_the_template_delete_answer_409`, `test_an_open_instance_create_makes_the_template_delete_wait_then_answer_409`, `test_a_port_committed_after_the_counts_makes_the_template_delete_answer_409`); `services/inventory/tests/test_live_ledger_rows.py` (`test_a_dynamic_template_delete_asks_execution`, `test_a_device_or_port_template_is_deleted_without_a_call`, `test_the_device_count_of_a_dynamic_template_delete_answers_first`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_a_write_holding_its_row_makes_the_hold_read_wait_and_see_it`, `test_an_open_hold_read_makes_the_write_wait_then_count_the_row`); `tests/integration/test_dynamic_resources.py` (`test_a_live_row_with_no_device_holds_its_templates_recipe`); `services/inventory/tests/test_machine_ports.py` (`test_a_port_template_a_dynamic_template_names_is_not_deleted`); `services/inventory/tests/test_machine_ports_live_pg.py` (`test_a_refused_delete_of_a_port_template_changes_no_row`, `test_a_port_templates_delete_beside_a_template_that_names_it`)
 - **INV-TPL-20.** A template read returns the driver's name, SHA256, filename, and
   connection type (null for a template without a driver), and returns its sections as
   stored for admin and internal callers; a non-admin read masks password-field defaults
@@ -645,7 +650,7 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   device create and a device import row refuse a dynamic template before inserting);
   a template import updates each row through `update_template` and commits it on its
   own, while a dry run holds every row it updated until the rehearsal ends. \
-  Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_lock_template_row`, `_refuse_password_field_change_with_instances`, `PASSWORD_FIELD_IN_USE_DETAIL`); `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`, `_dynamic_template_and_field_data`); `services/common/herd_common/field_masking.py` (`password_keys_not_kept`); `services/inventory/app/services/bulk_service.py` (`_import_template_row`) \
+  Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_lock_template_row`, `_refuse_password_field_change_with_instances`, `PASSWORD_FIELD_IN_USE_DETAIL`); `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`, `_read_instance`); `services/common/herd_common/field_masking.py` (`password_keys_not_kept`); `services/inventory/app/services/bulk_service.py` (`_import_template_row`) \
   Pinned by: `services/inventory/tests/test_dynamic_template_instance_lock_live_pg.py` (`test_an_open_instance_create_makes_the_update_wait_and_then_refuse_it`, `test_an_open_update_makes_the_instance_create_wait_and_store_the_new_fields`, `test_a_generated_name_retry_reads_the_template_again_after_its_rollback`, `test_an_update_that_waited_judges_the_sections_stored_while_it_waited`); `services/common/tests/test_field_masking.py` (`test_each_change_to_a_templates_fields_keeps_or_drops_its_password_keys`, `test_a_duplicate_stored_key_is_one_password_key`, `test_a_stored_template_with_no_password_field_keeps_everything`); `services/inventory/tests/test_dynamic_template_password_fields.py` (`test_a_password_field_change_is_refused_while_an_instance_exists`, `test_a_password_field_change_is_allowed_with_no_instance`, `test_a_password_field_change_is_allowed_once_the_instances_are_torn_down`, `test_an_edit_that_keeps_every_password_field_is_allowed_with_an_instance`, `test_an_update_without_sections_is_allowed_with_an_instance`, `test_a_device_templates_password_field_change_is_not_refused`, `test_a_template_import_row_that_renames_a_password_field_is_rejected`, `test_the_refusal_text_is_the_one_the_service_raises`)
 - **INV-TPL-32.** A `device` or `dynamic` template may not hold two different field
   keys that differ only in case (`ip` and `IP`), in one section or in two: the sandbox
@@ -729,7 +734,7 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   its insert sees it and stops before any recipe step. A template import rejects the
   row with the same words. What the rule does not hold: the template's sections, and a
   driver package's file replaced in place (INV-DRV-12). \
-  Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_lock_template_row`, `_refuse_recipe_change_with_instances`, `_instance_device_count`, `DRIVER_IN_USE_DETAIL`, `HYPERVISOR_IN_USE_DETAIL`); `services/inventory/app/services/live_ledger.py` (`refuse_while_live_rows`, `live_rows`, `set_lock_timeout`, `refuse_lock_timeout`, `DRIVER_LIVE_ROWS_DETAIL`, `HYPERVISOR_LIVE_ROWS_DETAIL`, `ROW_BUSY_DETAIL`); `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`, `_dynamic_template_and_field_data`); `services/inventory/app/services/bulk_service.py` (`_import_template_row`) \
+  Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_lock_template_row`, `_refuse_recipe_change_with_instances`, `_instance_device_count`, `DRIVER_IN_USE_DETAIL`, `HYPERVISOR_IN_USE_DETAIL`); `services/inventory/app/services/live_ledger.py` (`refuse_while_live_rows`, `live_rows`, `set_lock_timeout`, `refuse_lock_timeout`, `DRIVER_LIVE_ROWS_DETAIL`, `HYPERVISOR_LIVE_ROWS_DETAIL`, `ROW_BUSY_DETAIL`); `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`, `_read_instance`); `services/inventory/app/services/bulk_service.py` (`_import_template_row`) \
   Pinned by: `services/inventory/tests/test_dynamic_template_recipe_held_by_instances.py` (`test_a_recipe_change_is_refused_exactly_while_an_instance_of_the_template_exists`, `test_the_change_is_allowed_once_the_instances_are_torn_down`, `test_the_hypervisor_of_a_template_with_an_instance_cannot_be_deleted`, `test_the_refusals_come_after_the_body_checks_and_before_the_password_rule`, `test_a_template_import_row_that_moves_the_recipe_is_rejected`, `test_the_refusal_texts_are_the_ones_the_service_raises`); `services/inventory/tests/test_dynamic_template_instance_lock_live_pg.py` (`test_an_open_instance_create_makes_a_recipe_change_wait_and_then_refuse_it`, `test_an_open_recipe_change_makes_the_instance_create_wait_and_commits_first`, `test_a_recipe_change_that_waited_judges_the_value_stored_while_it_waited`); `services/inventory/tests/test_live_ledger_rows.py` (`test_the_texts_are_the_ones_the_specification_states`, `test_a_recipe_change_is_refused_while_execution_counts_a_live_row`, `test_a_recipe_change_goes_through_when_execution_counts_no_live_row`, `test_a_recipe_change_fails_closed_when_execution_cannot_answer`, `test_a_write_that_changes_no_recipe_makes_no_call`, `test_an_instance_device_answers_first_with_no_call`, `test_a_template_import_row_that_changes_the_driver_is_rejected`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_a_write_holding_its_row_makes_the_hold_read_wait_and_see_it`, `test_an_open_hold_read_makes_the_write_wait_then_count_the_row`, `test_a_second_write_on_a_held_row_answers_busy_while_the_first_asks`); `tests/integration/test_dynamic_resources.py` (`test_a_live_instance_holds_its_templates_driver_and_hypervisor`, `test_a_live_row_with_no_device_holds_its_templates_recipe`)
 - **INV-TPL-34.** A stored template names its fields when its `sections` is a list of at
   least one object, each with a list of `fields`, each an object with a non-empty text
@@ -778,6 +783,33 @@ Copy, delete) and `frontend/src/pages/TemplateEditorPage.tsx` (view and edit); r
   a time and only their keys are kept. \
   Enforced in: `services/inventory/app/services/template_service.py` (`update_template`, `_row_field_keys`, `_refuse_undefined_row_fields`, `_refuse_added_field_keys`, `UNDEFINED_ROW_FIELDS_DETAIL_PREFIX`, `ROW_FIELD_KEYS_BATCH`); `services/inventory/app/services/bulk_service.py` (`_import_template_row`) \
   Pinned by: `services/inventory/tests/test_unnamed_template_fields.py` (`test_the_missing_fields_text_is_the_one_the_service_raises`, `test_a_save_must_define_every_field_the_templates_rows_store`, `test_a_stored_password_field_left_out_beside_an_instance_answers_the_password_refusal`, `test_a_stored_key_is_defined_by_its_spelling_in_another_case`, `test_a_key_counts_when_a_row_stores_a_value_under_it`, `test_the_keys_of_every_row_of_the_template_count_and_no_other_templates`, `test_a_template_with_no_row_is_saved_with_any_sections`, `test_a_save_that_lists_every_stored_key_is_accepted`, `test_a_missing_key_that_ends_in_a_newline_is_named_quoted`, `test_a_key_no_template_can_define_is_not_asked_for`, `test_a_template_import_row_that_leaves_a_stored_field_out_is_rejected`, `test_an_edit_of_a_template_that_names_its_fields_never_reads_its_rows`, `test_an_update_without_sections_never_reads_the_rows`); `services/inventory/tests/test_unnamed_template_fields_live_pg.py` (`test_a_save_must_define_every_field_the_rows_store`, `test_a_stored_value_holding_an_escaped_nul_does_not_stop_the_save`); `frontend/src/test/pages/TemplateEditorPage.editflow.test.tsx` (`shows which stored fields the sections of a template opened without any still miss, and keeps the form`)
+- **INV-TPL-36.** A `dynamic` template may name the port template its instances' ports are
+  made from, as `port_template_id` (issue #2653, ADR 0021); null, the default and the value
+  of every template stored before migration 0031, means "Network card" (INV-TPL-37). On
+  create and on update an id no template has answers 422 `Port template does not exist`, an
+  id of a template of another type 422 `port_template_id must name a port template`, and any
+  id on a `device` or `port` template 422 `port_template_id is only valid on dynamic
+  templates`; nothing is changed. An update may name another one or clear it at any time,
+  while instances exist too: the ports there are keep the template they were made from, and
+  the next instance's are made from the new one. The write holds the port template's row, so
+  one that another request deletes first is answered as one that does not exist, and a
+  delete that comes after waits and is refused (INV-TPL-19). Every template answer carries
+  the field, for the readers of the template. \
+  Enforced in: `services/inventory/app/schemas/template.py` (`validate_sections`, `PORT_TEMPLATE_ON_DYNAMIC_ONLY_MESSAGE`); `services/inventory/app/services/template_service.py` (`create_template`, `_judge_merged_references`); `services/inventory/app/services/network_card.py` (`validate_port_template`, `port_template_for`); `services/inventory/app/routers/templates.py` (`_template_to_response`) \
+  Pinned by: `services/inventory/tests/test_machine_ports.py` (`test_the_ports_are_made_from_the_port_template_the_template_names`, `test_an_update_names_another_port_template_and_clears_it`, `test_only_a_port_template_can_be_named`, `test_only_a_dynamic_template_names_a_port_template`); `services/inventory/tests/test_machine_ports_live_pg.py` (`test_a_port_templates_delete_beside_a_template_that_names_it`, `test_a_naming_waits_for_an_open_delete_of_the_port_template`)
+- **INV-TPL-37.** Inventory stores the port template "Network card" at every startup when it
+  is not there (issue #2653), so that an instance's ports need nothing set up first. It has
+  a fixed id, no fields, and a null `created_by`, and it is known by the id alone: renamed
+  or edited, which an admin may do as with any port template, it stays the one, and no
+  second one is stored. A name another template has is left to it, and the next free one of
+  `Network card (2)`, `Network card (3)`, and so on is taken. Of services that start at the
+  same moment one stores it. It cannot be deleted: 409 `Cannot delete template: the network
+  cards of dynamic instances are made from it when their template names no other`. Were its
+  row gone all the same, an instance with ports whose template names no other answers 503
+  `The port template for network cards is not stored; restart the inventory service, which
+  stores it at startup`, and stores nothing. \
+  Enforced in: `services/inventory/app/services/network_card.py` (`ensure_network_card_template`, `port_template_for`, `NETWORK_CARD_TEMPLATE_ID`); `services/inventory/app/services/template_service.py` (`delete_template`); `services/inventory/app/main.py` (`lifespan`) \
+  Pinned by: `services/inventory/tests/test_machine_ports.py` (`test_network_card_is_an_ordinary_port_template_that_stays`, `test_startup_leaves_a_taken_name_to_its_template`, `test_a_card_with_no_port_template_stored_is_asked_for_again`, `test_an_error_at_startup_that_is_no_taken_name_is_not_swallowed`); `services/inventory/tests/test_machine_ports_live_pg.py` (`test_services_that_start_together_store_one_network_card`)
 
 **Out of scope.** The AI identity suggestion in the editor (`ai-features.md`). What a
 dynamic template does at booking time (`dynamic-resources.md`).
@@ -2175,8 +2207,8 @@ under `/hypervisors`.
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`validate_secret_exists`, `SECRET_UNREADABLE_DETAIL`) \
   Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_create_hypervisor_secrets_transport_error_503`, `test_create_hypervisor_secrets_5xx_503`, `test_create_hypervisor_with_an_unreadable_secret_is_422_not_503`)
 - **INV-HYP-5.** An update changes only the fields it names (an omitted field is kept,
-  and an explicit null clears the description or the device group; a null on a NOT NULL
-  field is INV-COL-5) and does not consult the secrets service when `secret_id`,
+  and an explicit null clears the description, the device group, or the switch device
+  (INV-HYP-19); a null on a NOT NULL field is INV-COL-5) and does not consult the secrets service when `secret_id`,
   `endpoint`, and `hypervisor_type` are each absent or equal to the stored value (a
   field sent with its stored value is not a change). An unknown hypervisor, or one
   another request deleted after the update read it, answers 404 `Hypervisor not
@@ -2217,6 +2249,47 @@ under `/hypervisors`.
   shows the 422 as it shows every refused save. Issue #1650. \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`validate_secret_exists`, `update_hypervisor`, `SECRET_MANAGED_DETAIL`, `SECRETS_ANSWER_UNREADABLE_DETAIL`); `frontend/src/pages/admin/HypervisorsPage.tsx` (`HypervisorsPage`) \
   Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_create_hypervisor_with_a_managed_secret_is_422_and_stores_nothing`, `test_update_pointing_a_hypervisor_at_a_managed_secret_is_422_and_changes_nothing`, `test_a_hypervisor_already_pointing_at_a_managed_secret_can_still_be_edited`, `test_create_hypervisor_fails_closed_on_an_answer_without_managed_by`, `test_update_to_a_new_secret_fails_closed_on_an_answer_without_managed_by`, `test_moving_a_hypervisor_that_points_at_a_managed_secret_is_422_and_changes_nothing`, `test_moving_a_hypervisor_fails_closed_on_an_answer_without_managed_by`); `frontend/src/test/pages/HypervisorsPage.test.tsx` (`the note on a managed secret says the endpoint and the type cannot change with it`, `moving a hypervisor that keeps a managed secret toasts inventory's 422`); `tests/integration/test_webhooks_flow.py` (`test_a_webhook_signing_key_is_managed_by_the_integration_service`)
+- **INV-HYP-18.** A hypervisor may name one device that stands for it in the wiring, its
+  virtual bridge seen as a Layer 2 switch, as `switch_device_id` (issue #2653, ADR 0021,
+  D3); null, the default and the value of every hypervisor registered before migration 0031,
+  names none. On create and on update a device that does not exist answers 422 `Switch
+  device does not exist`; one whose driver is not a `Layer 2 Switch` package, a dynamic
+  instance always among them (INV-TPL-13), 422 `The switch device of a hypervisor must use a
+  driver of type 'Layer 2 Switch'`; and one another hypervisor names 409 `Hypervisor
+  '<name>' already names this device as its switch`. Of two hypervisors that name one device
+  at the same moment one gets it. The field is in every hypervisor answer, so administrators
+  and execution read it (INV-HYP-1, INV-HYP-8), and nobody else. A named device is an
+  ordinary device of its type in every other answer, and no device under test
+  (INV-LIST-3). \
+  Enforced in: `services/inventory/app/services/hypervisor_switch.py` (`validate_switch_device`); `services/inventory/app/services/hypervisor_service.py` (`create_hypervisor`, `_hold_for_switch_change`); `services/inventory/app/models/hypervisor.py` (`Hypervisor`) \
+  Pinned by: `services/inventory/tests/test_hypervisor_switch.py` (`test_a_hypervisor_names_its_switch_device_on_every_read`, `test_only_a_layer_2_switch_can_be_named`, `test_a_device_stands_for_one_hypervisor`, `test_a_named_device_is_no_device_under_test`); `services/inventory/tests/test_machine_ports_live_pg.py` (`test_of_two_hypervisors_that_name_one_device_one_gets_it`)
+- **INV-HYP-19.** A named switch device is given up, for another one or with an explicit null,
+  only while execution counts no live ledger row on the hypervisor, asked as by a hypervisor
+  delete (INV-HYP-7, DYN-HOLD-2): 409 `The switch device of a hypervisor cannot be changed or
+  cleared while execution still tracks an instance on it (one being created, or one whose
+  teardown has not finished); wait for it to be torn down, then edit the hypervisor`, and 503
+  when execution cannot say; the update changes nothing. Naming one where none was named
+  asks nothing, and neither does a body that holds the stored value or leaves the field out.
+  A body that holds the field reads the hypervisor's row `FOR NO KEY UPDATE` until it
+  commits, each lock wait bounded to 1 s as in INV-TPL-33 (409 `Another change to this
+  template or hypervisor is in progress; nothing was changed. Try again`). A hypervisor that
+  is deleted lets its device go. \
+  Enforced in: `services/inventory/app/services/hypervisor_service.py` (`update_hypervisor`, `_hold_for_switch_change`, `_lock_hypervisor_row`); `services/inventory/app/services/live_ledger.py` (`HYPERVISOR_SWITCH_LIVE_ROWS_DETAIL`) \
+  Pinned by: `services/inventory/tests/test_hypervisor_switch.py` (`test_an_update_names_changes_and_clears_the_switch_device`, `test_a_named_device_is_given_up_only_while_no_instance_lives`, `test_a_hypervisor_deleted_while_its_row_is_waited_for_is_unknown`, `test_a_deleted_hypervisor_lets_its_device_go`); `services/inventory/tests/test_machine_ports_live_pg.py` (`test_a_change_of_the_switch_device_waits_for_an_open_create`); `tests/integration/test_machine_ports.py` (`test_a_live_instance_keeps_its_hypervisors_switch_device`)
+- **INV-HYP-20.** While a hypervisor names a device, the device stays and stays a `Layer 2
+  Switch`. Its delete answers 409 `Cannot delete device: hypervisor '<name>' names it as its
+  switch`, after the unknown device's 404 and before reservations and cabling are asked
+  (INV-DEL-2); a naming that commits after that question makes the foreign key refuse the
+  delete with the same answer. An update that gives its template a driver of another type
+  answers 409 `Cannot change the driver: a hypervisor names a device of this template as its
+  switch, and that takes a driver of type 'Layer 2 Switch'`, and one that gives its driver
+  another type 409 `Cannot change connection_type: a hypervisor names a device with this
+  driver as its switch, and that takes a driver of type 'Layer 2 Switch'`. A change to a
+  `Hypervisor` driver keeps the refusals of INV-TPL-13 and INV-DRV-11, which come first.
+  Nothing is changed on a refusal. A naming beside one of these three at the same moment
+  ends with one of the two stored, never with both. \
+  Enforced in: `services/inventory/app/services/hypervisor_switch.py` (`refuse_delete_of_a_switch`, `refuse_ending_a_switch`); `services/inventory/app/routers/devices.py` (`delete_device_by_id`); `services/inventory/app/services/inventory_service.py` (`delete_device`); `services/inventory/app/services/template_service.py` (`_judge_merged_references`); `services/inventory/app/services/driver_service.py` (`update_driver`) \
+  Pinned by: `services/inventory/tests/test_hypervisor_switch.py` (`test_a_named_device_is_not_deleted_until_it_is_taken_off`, `test_a_named_device_stays_a_layer_2_switch`, `test_a_device_nobody_names_may_change_its_type_beside_a_named_one`, `test_other_edits_of_a_named_device_its_template_and_its_driver_go_on`); `services/inventory/tests/test_machine_ports_live_pg.py` (`test_a_naming_beside_a_change_of_the_device`, `test_a_naming_after_the_deletes_question_is_still_an_answer_in_words`); `tests/integration/test_machine_ports.py` (`test_a_named_switch_device_is_held`)
 - **INV-HYP-7.** A hypervisor any template references cannot be deleted (409
   `Cannot delete hypervisor: templates still reference it`). Otherwise one DELETE
   statement removes the row and the commit follows (issue #1829). A template committed
@@ -2246,7 +2319,7 @@ under `/hypervisors`.
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`delete_hypervisor`, `_lock_hypervisor_row`, `HYPERVISOR_IN_USE_DETAIL`); `services/inventory/app/services/live_ledger.py` (`refuse_while_live_rows`, `HYPERVISOR_DELETE_LIVE_ROWS_DETAIL`); `services/inventory/app/services/template_service.py` (`_refuse_recipe_change_with_instances`); `services/inventory/app/services/db_refusal.py` (`sqlstate_of`, `FOREIGN_KEY_VIOLATION`); `services/common/herd_common/db_refusal.py` (`sqlstate_of`) \
   Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_delete_hypervisor_blocked_by_template`, `test_delete_hypervisor`); `services/inventory/tests/test_reference_overlap_refusals.py` (`test_a_template_committed_after_the_count_makes_the_hypervisor_delete_answer_409`, `test_a_hypervisor_delete_refused_at_its_commit_answers_the_count_checks_409`, `test_a_hypervisor_delete_refused_for_another_reason_is_not_the_reference_409`, `test_a_hypervisor_deleted_by_another_request_after_the_read_answers_404`); `services/inventory/tests/test_reference_overlap_races_live_pg.py` (`test_a_template_committed_after_the_count_makes_the_hypervisor_delete_answer_409`); `services/inventory/tests/test_dynamic_template_recipe_held_by_instances.py` (`test_the_hypervisor_of_a_template_with_an_instance_cannot_be_deleted`); `services/inventory/tests/test_live_ledger_rows.py` (`test_a_hypervisor_delete_asks_execution`, `test_the_template_count_of_a_hypervisor_delete_answers_first`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_a_write_holding_its_row_makes_the_hold_read_wait_and_see_it`, `test_an_open_hold_read_makes_the_write_wait_then_count_the_row`)
 - **INV-HYP-8.** The internal read answers exactly `id`, `name`, `endpoint`,
-  `hypervisor_type`, `secret_id`, and `enabled`; an unknown id answers 404
+  `hypervisor_type`, `secret_id`, `enabled`, and `switch_device_id` (INV-HYP-18); an unknown id answers 404
   `Hypervisor not found`. \
   Enforced in: `services/inventory/app/schemas/hypervisor.py` (`HypervisorInternalResponse`); `services/inventory/app/routers/hypervisors.py` (`get_hypervisor_internal`) \
   Pinned by: `services/inventory/tests/test_hypervisors.py` (`test_internal_get_hypervisor`, `test_internal_get_hypervisor_not_found`); `services/inventory/tests/test_refusal_wording.py` (`test_an_unknown_id_answers_404_with_its_fixed_detail`)
@@ -2319,8 +2392,8 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_export_requires_admin`, `test_import_requires_admin`); `services/inventory/tests/test_bulk_rehearsal.py` (`test_a_user_who_is_no_admin_is_refused`)
 - **INV-BULK-2.** A device record carries `template_name` instead of the template id,
   and a template record carries `driver_name` instead of the driver id and
-  `hypervisor_name` instead of the hypervisor id (null when the template has none);
-  JSON export is
+  `hypervisor_name` instead of the hypervisor id, and `port_template_name` instead of
+  `port_template_id` (INV-BULK-35), each null when the template has none; JSON export is
   `{resource, version: 1, items}`. Both exports, CSV or JSON, list their records by
   name (device and template names are unique, so the order is total). \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`device_to_record`, `template_to_record`, `records_to_json`); `services/inventory/app/routers/bulk.py` (`export_devices`, `export_templates`) \
@@ -2496,6 +2569,19 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   is read for them. \
   Enforced in: `services/inventory/app/routers/bulk.py` (`import_devices_endpoint`, `_template_read`); `services/inventory/app/services/bulk_service.py` (`TemplateRead`, `_hold_template_as_read`, `_import_device_row`, `TEMPLATE_CHANGED_REASON`, `TEMPLATE_GONE_REASON`, `ANOTHER_TEMPLATE_READ_REASON`); `services/inventory/app/models/template.py` (`DeviceTemplate`) \
   Pinned by: `services/inventory/tests/test_bulk_template_read.py` (`test_a_file_made_from_the_template_as_it_is_gets_the_report_it_always_got`, `test_a_row_whose_template_changed_since_is_refused`, `test_a_version_that_is_almost_the_stored_one_is_another`, `test_the_version_is_an_instant_in_any_zone`, `test_the_version_is_what_the_template_s_own_answer_says`, `test_a_row_whose_template_is_gone_is_refused`, `test_a_row_that_names_another_template_is_refused_and_the_others_are_not`, `test_a_reason_never_says_that_the_template_a_row_names_is_the_one_read`, `test_the_other_refusals_of_a_row_stay_what_they_were`, `test_a_change_between_two_rows_refuses_every_row_after_it`, `test_values_that_name_no_state_of_a_template_refuse_the_request`, `test_the_first_and_the_last_instant_are_only_other_versions`, `test_the_judgment_costs_one_read_for_each_row_and_nothing_without_the_values`); `services/inventory/tests/test_bulk_template_read_live_pg.py` (`test_a_change_waits_for_the_row_that_was_judged`, `test_a_row_waits_for_a_change_that_is_under_way`, `test_two_imports_hold_one_template_together`, `test_a_refused_row_lets_go_of_the_template_at_once`, `test_every_write_of_a_template_moves_its_version`, `test_a_device_on_the_template_does_not_move_its_version`, `test_imports_beside_changes_at_the_same_moment`); `tests/integration/test_bulk_import_export.py` (`test_a_file_that_names_its_template_is_written_only_while_that_has_not_changed`)
+- **INV-BULK-35.** The port template a dynamic template names (INV-TPL-36) travels in the
+  template files as `port_template_name`, beside `hypervisor_name` (issue #2653). An import
+  resolves it against the stored templates of type `port`, as written first, then trimmed,
+  and rejects the row `port template not found by name: '<name>'` when none has the name, a
+  template of another type included; on a row of another type than `dynamic` it is rejected
+  as on the interactive routes. A row that gives the cell names that port template; an
+  absent, null, or empty cell keeps the stored one, so an import cannot clear it, and a file
+  exported before the column existed imports as it did. The file may hold the port template
+  itself, in any place: the rows whose name another row's `port_template_name` gives are
+  written before the others, rows of one name keep their order, and the report lists every
+  row in the file's order. \
+  Enforced in: `services/inventory/app/services/bulk_service.py` (`template_to_record`, `_template_references`, `_import_order`, `_import_template_rows`); `services/inventory/app/routers/bulk.py` (`export_templates`) \
+  Pinned by: `services/inventory/tests/test_bulk_port_template.py` (`test_an_export_imported_elsewhere_names_the_same_port_template`, `test_a_row_that_names_no_port_template_is_refused_by_the_name`, `test_a_row_of_another_type_names_no_port_template`, `test_a_cell_left_out_or_empty_keeps_what_is_stored`, `test_a_port_template_that_is_refused_is_not_found`, `test_a_rehearsal_of_templates_finds_a_port_template_of_the_file`, `test_only_a_port_template_another_row_names_is_moved`)
 - **INV-BULK-32.** `POST /import/rehearsal` (issue #2610) rehearses templates and the devices
   that use them in one request, so that devices can be judged on templates that are not
   stored yet. It is admin-only and takes one multipart `file`, a JSON document
@@ -2563,8 +2649,8 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   `update` (INV-BULK-31), is reported so only when the template then holds
   every value the row carries in the import's columns (issue #2397), as INV-BULK-12 says
   of a device row. The value is the cell's as the import reads it, which is not always the
-  cell's own characters: `name`, `driver_name`, and `hypervisor_name` are read by
-  INV-BULK-8, INV-BULK-13, and INV-BULK-15, a text cell of a CSV file by INV-CSV-3 (a
+  cell's own characters: `name`, `driver_name`, `hypervisor_name`, and `port_template_name`
+  are read by INV-BULK-8, INV-BULK-13, INV-BULK-15, and INV-BULK-35, a text cell of a CSV file by INV-CSV-3 (a
   `description` of `'=1` is stored `=1`), `exclusive` by INV-BULK-16, the poll interval by
   INV-BULK-28 (`+90` is stored 90), and `sections` as the template routes read them: a key
   that is no part of a section or a field is not kept, a field's `required` of `"yes"` or
@@ -2578,9 +2664,9 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   found`. A cell that cannot be read as its column's type rejects the row, on a new
   template and on an update alike (INV-BULK-16, INV-BULK-28). Only an absent, null, or
   empty cell is not given; in a JSON import `0`, `false`, `[]`, and `{}` are values, which
-  each column judges. There are two exceptions. A `driver_name` or `hypervisor_name` of
-  nothing but white space, that no driver or hypervisor has as its name, is not given
-  either (INV-BULK-13, INV-BULK-15). Nor is an empty `sections` list, in a JSON import, in
+  each column judges. There are two exceptions. A `driver_name`, `hypervisor_name`, or
+  `port_template_name` of nothing but white space, that nothing of its kind has as its name,
+  is not given either (INV-BULK-13, INV-BULK-15, INV-BULK-35). Nor is an empty `sections` list, in a JSON import, in
   JSON text, and in a CSV cell alike: it keeps the stored sections on an
   update row and rejects a new template, which needs a section. An export writes an empty
   list for a template that has none, and so its file imports back. As for a device row, a
@@ -2607,7 +2693,7 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   Enforced in: `services/inventory/app/services/bulk_service.py` (`_coerce_bool`, `EXCLUSIVE_NOT_A_BOOLEAN_REASON`, `import_templates`) \
   Pinned by: `services/inventory/tests/test_bulk_service_unit.py` (`test_coerce_bool_string_truthiness`, `test_coerce_bool_empty_returns_default`, `test_an_exclusive_cell_that_is_no_boolean_raises_the_fixed_reason`); `services/inventory/tests/test_bulk.py` (`test_the_csv_exclusive_cell_reads_its_truthy_words_and_an_empty_cell_as_the_default`, `test_a_template_cell_that_is_not_of_its_columns_type_rejects_the_row`)
 - **INV-CSV-1.** CSV export passes each free-text cell (device `name` and
-  `template_name`; template `name`, `driver_name`, `hypervisor_name`, `icon`,
+  `template_name`; template `name`, `driver_name`, `hypervisor_name`, `port_template_name`, `icon`,
   `description`, `vendor`,
   `model`, `part_number`) through `csv_safe_cell`, which prefixes one quote when the
   first non-space character is `=`, `+`, `-`, `@`, a tab, or a carriage return, or when
@@ -2960,7 +3046,8 @@ bulk delete show the refusal (INV-DEV-13, INV-LIST-15).
   Pinned by: none
 - **INV-DEL-9.** The internal dynamic-instance delete is exempt from this guard by
   decision: its caller is the owning reservation's own teardown (recorded in the
-  `delete_dynamic_device_internal` docstring). \
+  `delete_dynamic_device_internal` docstring). So it asks cabling nothing: a cable of the
+  instance has to be removed before it is called. \
   Enforced in: `services/inventory/app/routers/devices.py` (`delete_dynamic_device_internal`) \
   Pinned by: `services/inventory/tests/test_devices_internal.py` (`test_internal_delete_204`)
 
@@ -3114,6 +3201,40 @@ instance lifecycle is `dynamic-resources.md`'s.
   is under its 20 s deadline for the whole read. \
   Enforced in: `services/inventory/app/routers/templates.py` (`get_template_recipe_hold_internal`); `services/inventory/app/services/live_ledger.py` (`hold_recipe`, `set_lock_timeout`, `RECIPE_HOLD_LOCK_TIMEOUT_MS`, `RECIPE_HOLD_BUSY_DETAIL`); `services/inventory/app/schemas/template.py` (`TemplateRecipeHoldResponse`) \
   Pinned by: `services/inventory/tests/test_live_ledger_rows.py` (`test_the_hold_read_answers_the_recipe_and_whether_the_hypervisor_exists`, `test_the_hold_read_of_a_gone_template_says_so_in_a_200`, `test_a_hold_read_past_its_lock_wait_is_503`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_a_write_holding_its_row_makes_the_hold_read_wait_and_see_it`, `test_an_open_hold_read_makes_the_write_wait_then_count_the_row`, `test_a_hold_read_past_its_lock_wait_raises_the_lock_timeout`); `services/inventory/tests/test_refusal_wording.py` (`test_a_wrong_internal_token_answers_403_invalid_internal_token`, `test_the_routes_that_do_not_refuse_an_unknown_id_answer_200`); `tests/unit/test_recipe_hold_timeouts.py` (`test_a_write_holds_its_row_for_less_than_the_hold_read_waits_for_one_lock`, `test_the_hold_routes_worst_case_is_below_the_clients_timeout`, `test_the_clients_timeout_is_below_its_read_deadline`)
+- **INV-DYN-13.** The internal create takes `ports`, the network cards the recipe reported
+  for the instance (issue #2653, ADR 0021): a list of at most 16 objects with a `name`, each
+  name a port name (INV-PORT-4, INV-COL-2, INV-COL-8) and no name twice, compared exactly.
+  Anything else is a 422 and stores no device. The instance is stored with one port for each
+  entry, or is not stored: device, ports, and "No Pool" membership are one transaction
+  (INV-DEV-4). Absent, null, and an empty list all store an instance with no ports. The
+  ports are made from the template's port template (INV-TPL-36) with that one's defaults
+  filled in; a field it requires and has no default for is left out and is no refusal, since
+  the machine exists by then and its recipe reports a name alone. A key of an entry other
+  than `name` is not read. A create that finds the device of its `request_id` (INV-DYN-4)
+  adds no port to it and changes none, whatever list it carries; of creates at the same
+  moment one device with the whole list of one of them is stored. Such a port is an ordinary
+  port for every reader: it has every key another port has, the port routes answer, page,
+  and mask it as any other, and who sees the instance (INV-VIS-9) sees its ports. \
+  Enforced in: `services/inventory/app/schemas/device.py` (`InternalDeviceCreate`, `InternalDevicePort`, `MAX_REPORTED_PORTS`); `services/inventory/app/services/inventory_service.py` (`create_dynamic_instance_device`, `_read_instance`, `_insert_dynamic_device`, `_store_new_device`) \
+  Pinned by: `services/inventory/tests/test_machine_ports.py` (`test_an_instance_has_exactly_the_ports_its_create_carried`, `test_a_list_that_cannot_be_stored_stores_no_device`, `test_a_name_that_is_not_valid_text_stores_no_device`, `test_a_create_sent_again_answers_the_device_as_it_is`, `test_a_taken_device_name_leaves_no_port_behind`, `test_a_create_that_fails_after_its_ports_stores_neither`, `test_the_ports_are_made_from_the_port_template_the_template_names`, `test_a_card_is_seen_and_masked_like_any_port`, `test_a_card_has_every_key_any_other_port_has`); `services/inventory/tests/test_machine_ports_live_pg.py` (`test_creates_of_one_instance_at_one_moment_store_one_list`, `test_instances_of_one_reservation_at_one_moment_keep_their_own_cards`); `tests/integration/test_machine_ports.py` (`test_an_instances_cards_are_cabled_like_any_port`)
+- **INV-DYN-14.** An instance stored with ports keeps exactly those for as long as it lives:
+  a port create, a bulk create, a port delete, and a rename answer 409 `The ports of this
+  device are the network cards its recipe reported; they cannot be added, renamed, or
+  deleted`, before cabling is asked (INV-PORT-8, INV-PORT-10). A port update that keeps the
+  name still changes `field_data`. `devices.ports_reported` holds which instances those are;
+  only the create writes it, and it is false for every device stored before migration 0031.
+  An instance whose create carried no ports is as any device here: an admin may add, rename,
+  and delete ports on it. The ports go with the device, in the delete's own transaction, and
+  no port is left for a device that is gone. \
+  Enforced in: `services/inventory/app/services/port_service.py` (`_validate_new_port`, `update_port`, `delete_port`, `REPORTED_PORTS_DETAIL`); `services/inventory/app/models/device.py` (`Device`); `services/inventory/app/models/port.py` (`Port`) \
+  Pinned by: `services/inventory/tests/test_machine_ports.py` (`test_reported_cards_stay_as_reported`, `test_a_deleted_instance_takes_its_ports_along`); `services/inventory/tests/test_machine_ports_live_pg.py` (`test_a_deleted_instance_leaves_no_port`, `test_the_migration_changes_no_row_there_is`); `tests/integration/test_machine_ports.py` (`test_an_instances_cards_are_cabled_like_any_port`)
+- **INV-DYN-15.** Every device answer carries `port_count`: for a device with a `request_id`
+  (INV-DYN-11) how many ports it has, those an admin added included, and null for every
+  other device, whose ports are not counted. It is read in the statement that reads the
+  device, so every route that answers a device has it, and that statement looks at no port
+  for a device that is no instance. \
+  Enforced in: `services/inventory/app/models/device.py` (`Device`); `services/inventory/app/routers/devices.py` (`_device_to_response`); `services/inventory/app/schemas/device.py` (`DeviceResponse`) \
+  Pinned by: `services/inventory/tests/test_machine_ports.py` (`test_every_answer_of_a_device_counts_an_instances_ports`, `test_a_read_of_other_devices_looks_at_no_port`)
 
 **Out of scope.** The execution ledger, retries, and teardown order
 (`dynamic-resources.md`).
@@ -3415,13 +3536,17 @@ other error carries `detail` as a string or as the object shown.
 | 409 | `{"error": "device_in_use", "reservation_ids", "transit_reservation_ids", "transit_reservations"}` | delete of a device a live reservation depends on | INV-DEL-3 |
 | 409 | `{"error": "device_cabled", "connection_count", "connection_ids"}` | delete of a device a connection names | INV-DEL-4 |
 | 409 | `{"error": "port_cabled", "connection_count", "connection_ids"}` | delete or rename of a port a connection names | INV-PORT-8, INV-PORT-10 |
+| 409 | `The ports of this device are the network cards its recipe reported; they cannot be added, renamed, or deleted` | a port create, delete, or rename on an instance stored with its ports | INV-DYN-14 |
+| 409 | `Cannot delete device: hypervisor '<name>' names it as its switch` | delete of a device a hypervisor names | INV-HYP-20 |
+| 409 | `Cannot change the driver: a hypervisor names a device of this template as its switch, ...`, `Cannot change connection_type: a hypervisor names a device with this driver as its switch, ...` | a template's driver or a driver's type changed to another type than `Layer 2 Switch` while a hypervisor names a device of it | INV-HYP-20 |
 | 409 | `Device with name '<name>' already exists` | duplicate device name | INV-DEV-1, INV-DEV-11, INV-DYN-5 |
 | 409 | `Device violates a database constraint` | a non-unique integrity error on device create or update, or on a dynamic-instance create | INV-DEV-11, INV-DYN-10 |
 | 409 | `Port violates a database constraint` | a port create, bulk create, or update the database refuses at its commit, for any reason but a create's device being gone (its template deleted after the read, for one) | INV-PORT-3, INV-PORT-7 |
 | 409 | `Could not generate a unique device name for prefix '<prefix>'` | the dynamic-instance name search ran out | INV-DYN-9 |
 | 409 | `Device is not a dynamic instance` | internal delete of a non-dynamic device | INV-DYN-7 |
 | 409 | `Template with name '<name>' already exists` or `Template violates a database constraint` | duplicate template name; another integrity error | INV-TPL-3 |
-| 409 | `Cannot delete template: devices still reference it` or `... ports still reference it` | template delete while referenced, a reference committed after its counts included | INV-TPL-19 |
+| 409 | `Cannot delete template: devices still reference it` `... ports still reference it`, or `... dynamic templates still name it for their ports` | template delete while referenced, a reference committed after its counts included | INV-TPL-19 |
+| 409 | `Cannot delete template: the network cards of dynamic instances are made from it when their template names no other` | delete of "Network card" | INV-TPL-37 |
 | 409 | `Cannot delete template: execution still tracks an instance of it (one being created, or one whose teardown has not finished)` | a dynamic template delete, no device or port referencing it, while execution counts a live ledger row of it | INV-TPL-19 |
 | 409 | `A password field of a dynamic template cannot be removed, renamed, or retyped while instance devices of the template exist; ...` | a dynamic template update that does not keep a password field while an instance device of it exists | INV-TPL-31 |
 | 409 | `The devices and ports of this template store fields that the new sections do not define; ... Missing: <keys>` | a template update with `sections`, the stored ones not naming the template's fields (INV-TPL-34), that leaves out a field a device or a port of the template stores | INV-TPL-35 |
@@ -3437,6 +3562,8 @@ other error carries `detail` as a string or as the object shown.
 | 409 | `Driver file was replaced by another request during this upload; this file was not applied, upload it again` | a file replace whose row another replace changed after this one read it; nothing is changed by this one | INV-DRV-12 |
 | 409 | `Cannot change connection_type: device templates use this driver, ...` or `Cannot change connection_type: dynamic templates use this driver, ...` | a driver connection-type change that breaks a template using it | INV-DRV-11 |
 | 409 | `Hypervisor with name '<name>' already exists` | duplicate hypervisor name | INV-HYP-2, INV-HYP-14 |
+| 409 | `Hypervisor '<name>' already names this device as its switch` | a second hypervisor names the device | INV-HYP-18 |
+| 409 | `The switch device of a hypervisor cannot be changed or cleared while execution still tracks an instance on it (...)` | another switch device, or none, while execution counts a live ledger row naming the hypervisor | INV-HYP-19 |
 | 409 | `Hypervisor violates a database constraint` | a non-unique integrity error on hypervisor create or update | INV-HYP-14 |
 | 409 | `Cannot delete hypervisor: templates still reference it` | hypervisor delete while referenced, a template committed after its count included | INV-HYP-7 |
 | 409 | `Cannot delete hypervisor: execution still tracks an instance on it (one being created, or one whose teardown has not finished)` | a hypervisor delete, no template referencing it, while execution counts a live ledger row naming it | INV-HYP-7 |
@@ -3444,6 +3571,8 @@ other error carries `detail` as a string or as the object shown.
 | 422 | validation list | schema violations: name lengths, a string past its column's length, a NUL character in a text field, a number that is not finite in `field_data` or a section default, a `field_data` or a configuration `config` nested deeper than 63 levels, unknown enum values, an explicit null on a NOT NULL field of an update body (INV-DEV-11, INV-COL-5), poll interval below the floor or above 2147483647, template field and section rules, batch over 500 ids, a status batch with no ids or over 500, group bulk over 500 ids, port bulk bounds, a blank name or other text that must not be (INV-COL-8), bad export or import `format`, missing internal token header | INV-DEV-1, INV-DEV-6, INV-DEV-11, INV-POLL-1, INV-POLL-5, INV-COL-1 to INV-COL-3, INV-COL-5, INV-COL-7, INV-TPL-2, INV-TPL-4 to INV-TPL-12, INV-BATCH-1, INV-STATUS-13, INV-GRP-2, INV-GRP-4, INV-GRP-9, INV-GRP-17, INV-PORT-4, INV-PORT-5, INV-HYP-11, INV-BULK-19, INV-INT-1, INV-INT-3, INV-DRV-25 |
 | 422 | `Devices not found: <ids>` | group bulk add naming a device that does not exist, or one another request deleted before the add's rows were written | INV-GRP-7 |
 | 422 | `Template not found`, `Template is not a device template`, `Template is not a port template`, `Template is not a dynamic template` | device, port, or dynamic-instance create from the wrong template | INV-DEV-2, INV-PORT-3, INV-DYN-1 |
+| 422 | `Port template does not exist`, `port_template_id must name a port template`, `port_template_id is only valid on dynamic templates` | a template create or update | INV-TPL-36 |
+| 422 | `Switch device does not exist`, `The switch device of a hypervisor must use a driver of type 'Layer 2 Switch'` | a hypervisor create or update | INV-HYP-18 |
 | 422 | `Template '<name>' has unknown hardware identity. ...` | device create from a template whose vendor or model is `unknown` | INV-DEV-3 |
 | 422 | `Unknown fields: <keys>`, `Required field missing: <key>`, `Field '<key>' must be a string`, `... a number`, `... a boolean`, `... one of: <options>` | `field_data` validation | INV-FIELD-1 to INV-FIELD-6 |
 | 422 | `Dynamic templates require a Hypervisor-type driver` or `Device templates cannot use a Hypervisor-type driver` | template driver of the wrong connection type, on create or update | INV-TPL-13, INV-TPL-16 |
@@ -3470,7 +3599,8 @@ other error carries `detail` as a string or as the object shown.
 | 503 | `Could not verify port is not cabled` | the port delete or rename guard could not ask cabling | INV-PORT-8, INV-PORT-10 |
 | 503 | `secrets service unreachable while validating secret` or `secrets service returned <status> while validating secret` | hypervisor secret check failed | INV-HYP-4, INV-HYP-6 |
 | 503 | `secrets service returned an unreadable answer while validating secret` | the secrets service answered 200 without a readable `managed_by` | INV-HYP-17, INV-HYP-6 |
-| 503 | `The execution service could not say whether a dynamic instance still depends on this; nothing was changed. Try again once the execution service answers` | a dynamic template's driver or hypervisor change, a dynamic template delete, or a hypervisor delete that asked execution for its live ledger rows and got no usable count | INV-TPL-33, INV-TPL-19, INV-HYP-7 |
+| 503 | `The execution service could not say whether a dynamic instance still depends on this; nothing was changed. Try again once the execution service answers` | a dynamic template's driver or hypervisor change, a dynamic template delete, a hypervisor delete, or another switch device that asked execution for its live ledger rows and got no usable count | INV-TPL-33, INV-TPL-19, INV-HYP-7, INV-HYP-19 |
+| 503 | `The port template for network cards is not stored; restart the inventory service, which stores it at startup` | an instance with ports whose template names no port template, "Network card" gone | INV-TPL-37 |
 | 503 | `The template or the hypervisor is held by a change in progress; try again` | the hold read waited past 8 s for a lock | INV-DYN-12 |
 | 503 | `Another request held what this one needed; nothing was stored. Send it again` | the same deadlock, on a call that carries `X-Internal-Token` | INV-ERR-1 |
 | 503 | `fault injection: simulated inventory status-update failure` | the test seam fired, on the per-device route or for a whole status batch | INV-STATUS-6 |
@@ -3512,8 +3642,8 @@ The calls other services make to inventory are section 7.
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/inventory/tests/` (`test_*_unit.py`, `test_db_refusal.py`, `test_deadlock_answer.py`, `test_template_schema_validators.py`, `test_schema_bounds.py`, `test_update_explicit_null.py`, `test_storage.py`, `test_storage_atomic_write.py`, `test_storage_constraints.py`, `test_device_delete_guard.py`); `services/common/tests/test_csv_safety.py`, `services/common/tests/test_csv_import.py`; `tests/unit/test_poll_floor_parity.py`; frontend `frontend/src/test/api/deleteDeviceErrorMessage.test.ts` | SQLite in memory; `test_storage_constraints.py` turns on SQLite foreign keys, no other inventory suite does |
-| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_archive_ceilings.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_bulk_create_only.py`, `test_bulk_template_read.py`, `test_bulk_rehearsal.py`, `test_devices_internal.py`, `test_device_stored_with_its_group.py`, `test_field_data_depth.py`, `test_device_status_batch.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28), `test_bulk_round_trip_live_pg.py` imports HERD's own export back there (INV-BULK-8), `test_bulk_rehearsal_live_pg.py` holds the rehearsal of templates and devices to the two imports there (INV-BULK-32), `test_bulk_template_read_live_pg.py` puts changes of a template beside a device import that names it (INV-BULK-34), and `test_device_status_batch_live_pg.py` proves the status batch all or nothing there (INV-STATUS-10, INV-STATUS-11), and `test_device_stored_with_its_group_live_pg.py` proves a device and its group stored together or not at all there (INV-DEV-4) |
-| Integration (running stack) | `tests/integration/test_device_delete_guard.py`, `test_device_group_visibility.py`, `test_device_batch_fetch.py`, `test_bulk_import_export.py`, `test_driver_flow.py`, `test_driver_archive_ceilings.py`, `test_dynamic_resources.py`, `test_provisioning_failed.py`, `test_device_status_batch.py`, `test_template_description_clear.py` | Run by the required CI `integration` job and the gates |
+| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_archive_ceilings.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_hypervisor_switch.py`, `test_machine_ports.py`, `test_device_groups.py`, `test_bulk.py`, `test_bulk_port_template.py`, `test_bulk_create_only.py`, `test_bulk_template_read.py`, `test_bulk_rehearsal.py`, `test_devices_internal.py`, `test_device_stored_with_its_group.py`, `test_field_data_depth.py`, `test_device_status_batch.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28), `test_bulk_round_trip_live_pg.py` imports HERD's own export back there (INV-BULK-8), `test_bulk_rehearsal_live_pg.py` holds the rehearsal of templates and devices to the two imports there (INV-BULK-32), `test_bulk_template_read_live_pg.py` puts changes of a template beside a device import that names it (INV-BULK-34), and `test_device_status_batch_live_pg.py` proves the status batch all or nothing there (INV-STATUS-10, INV-STATUS-11), and `test_device_stored_with_its_group_live_pg.py` proves a device and its group stored together or not at all there (INV-DEV-4) |
+| Integration (running stack) | `tests/integration/test_device_delete_guard.py`, `test_device_group_visibility.py`, `test_device_batch_fetch.py`, `test_bulk_import_export.py`, `test_driver_flow.py`, `test_driver_archive_ceilings.py`, `test_dynamic_resources.py`, `test_machine_ports.py`, `test_provisioning_failed.py`, `test_device_status_batch.py`, `test_template_description_clear.py` | Run by the required CI `integration` job and the gates |
 | Stress and load | `tests/load/locustfile.py` (`InventoryBrowser`, `BulkExporter`; `ReservationUser` writes status batches through its bookings; `ImportRehearser`, `make test-load-import-rehearsals`, in no gate) | Read and export load, and the status batches every booking and release sends, three devices at a time in `create_and_release_several`; `ImportRehearser` rehearses a template with 50 devices beside device lists, its users all on the same names (INV-BULK-32, INV-BULK-33) |
 | Browser end-to-end | `tests/e2e/test_inventory_filters_playwright.py`, `test_inventory_expanded_playwright.py`, `test_inventory_saved_search_late_load_playwright.py`, `test_inventory_effects_playwright.py`, `test_templates_playwright.py`, `test_dynamic_template_authoring_playwright.py`, `test_device_groups.py`, `test_drivers.py`, `test_bulk_import_export.py`, `test_add_device_ui.py` | Nightly and the gates, not per-PR CI |
 
@@ -3552,6 +3682,10 @@ INV-PORT-6, by a throwaway script against the service on SQLite with foreign key
 - The device export leaves out dynamic-instance devices rather than exporting them
   marked for the importer to skip (the `export_devices` docstring, issue #1068)
   (INV-BULK-21).
+- A dynamic instance's ports may lack a field their port template requires, when it has no
+  default for it: the recipe reports a card's name alone (INV-DYN-13).
+- An instance create sent again with another list of ports answers the instance as it is
+  (INV-DYN-13); `port_count` says how many ports it has (INV-DYN-15).
 - The delete guard has no force flag (the `device_delete_guard.py` module docstring)
   (INV-DEL-7), and neither has the port delete and rename guard (the
   `port_cabling_guard.py` module docstring) (INV-PORT-8).
