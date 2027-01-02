@@ -11,6 +11,8 @@ Proven with the real functions on PostgreSQL 16, a save and a retry on an engine
     lock: the second one reads what the first one wrote, also a claim written since it began;
   - a failure written by key beside a claim taken at the same moment, and beside one that ends
     while the writer waits: the row is the claim's or the failure's, never both;
+  - a join that lands while a retry removes the port from the same number on another allocation:
+    its record held at its commit, and the retry held before each of its statements;
   - a save's park of a stale join beside the start of a join on the port's other row;
   - two passes that lock the port's rows, one of them before a commit that changes the rows'
     rank and one after it: both get their locks.
@@ -38,6 +40,7 @@ from app.services.l2_join_start import start_l2_join
 from app.services.l2_membership_service import (
     park_stale_l2_build_unless_number_held,
     record_l2_failed,
+    record_l2_membership_active,
 )
 from app.services.l2_port_drive import live_rows_of_port
 from app.services.wiring_claim import ParkHolds, WiringRowClaims
@@ -229,6 +232,26 @@ async def test_a_start_that_waited_for_a_claim_reads_it(makers, schema, stage):
     assert removes is True and started is None
     assert holds.opposed == {(stage.s1, P1, str(va))}
     assert [row[:2] for row in await stage.port_rows(P1)] == [REMOVAL]
+
+
+async def test_a_removal_that_waited_for_a_landing_join_settles(makers, schema, stage):
+    """The record of a join that landed is held at its commit, the row still to be read as
+    started; the retry has its claim and waits for the port's rows."""
+    owed = await stage.owes(P1, va := await stage.beside_n1(stage.vlan, older=False))
+    joins, claims = WiringRowClaims(), WiringRowClaims()
+    async with makers[0]() as s:
+        join = await start_l2_join(s, stage.a, stage.n1, stage.s1, P1, claims=joins)
+
+    async def _record(db):
+        row = (stage.a, stage.n1, stage.s1, P1)
+        return await record_l2_membership_active(db, *row, row_id=join.row_id, claims=joins)
+
+    recorded, removes = await one_after_the_other(
+        PG_DSN, makers[0], schema, _record, _removing(stage, owed, va, claims)
+    )
+    assert recorded.status == "ACTIVE" and removes is False
+    assert claims.superseded == {owed}
+    assert [row[:2] for row in await stage.port_rows(P1)] == [("ACTIVE", "ACTIVE")]
 
 
 # --- a failure written by key beside a claim on the row ---

@@ -98,7 +98,8 @@ async def one_after_the_other(dsn, sessions, schema, first, second) -> tuple:
     gate, waits_as = Gate(), f"w{schema[-12:]}"
     holder, waiter = engine_on(dsn, schema, "holder"), engine_on(dsn, schema, waits_as)
     try:
-        async with gate.sessions(holder)() as h, async_sessionmaker(waiter)() as w:
+        waiting = async_sessionmaker(waiter, expire_on_commit=False)  # as the service makes them
+        async with gate.sessions(holder)() as h, waiting() as w:
             one = asyncio.create_task(first(h))
             await asyncio.wait_for(gate.inside.wait(), WAIT_SECONDS)
             two = asyncio.create_task(second(w))
