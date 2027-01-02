@@ -25,7 +25,8 @@ from app.models.reservation import (
     TopologyType,
 )
 from app.routers.reservations import bearer_scheme
-from app.services import fork_instances
+from app.services import fork_instances, reservation_service
+from app.services.fork_device_set import DeviceSet
 from app.tasks import expiration
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import update
@@ -78,7 +79,7 @@ class Network:
         self.devices: dict[str, dict] = {}
         self.forks: dict[str, set[str]] = {}
         self.creates: list[dict] = []
-        self.reads = 0
+        self.reads = self.device_reads = 0
         self.cabling_says: httpx.Response | None = None
         router.get(url__regex=rf"{INV}/devices/(?P<id>[^/]+)/internal$").mock(
             side_effect=self._device
@@ -107,6 +108,7 @@ class Network:
         return made
 
     def _device(self, request, id):
+        self.device_reads += 1
         found = self.devices.get(id, 404)
         if isinstance(found, int):
             return httpx.Response(found, json={"detail": "x"})
@@ -146,10 +148,10 @@ def _ids(devices) -> list[str]:
     return sorted(map(str, devices))
 
 
-async def _book(*, devices=(), requests=0, status=LIVE, topology=None) -> uuid.UUID:
+async def _book(*, devices=(), requests=0, status=LIVE, topology=None, rid=None) -> uuid.UUID:
     now = datetime.now(timezone.utc)
     row = Reservation(
-        id=uuid.uuid4(),
+        id=rid or uuid.uuid4(),
         user_id=OWNER,
         topology_id=topology,
         topology_type=TopologyType.PHYSICAL,
@@ -255,6 +257,7 @@ async def test_a_reservation_with_no_dynamic_request_is_asked_about_as_ever(
     }
     await _sweep()
     assert (len(network.creates), network.reads) == (1, 2 if topology is None else 1)
+    assert network.device_reads == 0
 
 
 # --- a fork that was made before ---
@@ -290,16 +293,38 @@ async def test_the_sweep_reaches_every_fork_from_before(client, network):
 
 
 async def test_a_fork_that_keeps_failing_holds_no_other_back(client, network):
-    broken = [await _book(devices=[network.device(instance=True)], requests=1) for _ in range(6)]
-    for rid in broken:
+    rids = []
+    for number in range(1, 8):
+        rid = uuid.UUID(int=number)
+        rids.append(await _book(devices=[network.device(instance=True)], requests=1, rid=rid))
         network.forks[str(rid)] = set()
-    for device in network.devices.values():
+    fine = rids[-1]
+    for device in list(network.devices.values())[:-1]:
         network.devices[device["id"]] = 503
-    fine = await _book(devices=[network.device(instance=True)], requests=1)
-    network.forks[str(fine)] = set()
     for _ in range(2):
         await _sweep()
     assert network.drawn(fine) != []
+
+
+async def test_a_fork_cabling_refused_for_good_is_not_asked_for_again(client, network):
+    """Drawing waits for the fork: it is no second way to ask for one that was refused."""
+    rid = await _book(devices=[network.device(instance=True)], requests=1, topology=TOPOLOGY)
+    network.cabling_says = httpx.Response(409, json={"detail": {"error": "fork_device_not_member"}})
+    for _ in range(3):
+        await _sweep()
+    assert len(network.creates) == 1
+    reservation_service.clear_fork_membership_refused(rid)
+
+
+@pytest.mark.parametrize("status", [s for s in ReservationStatus if s != LIVE])
+async def test_a_set_read_as_not_live_names_no_instance(status):
+    async def never(device_ids):
+        raise AssertionError("inventory was asked")
+
+    devices = DeviceSet(1, (uuid.uuid4(),), status, None, books_instances=True)
+    assert await fork_instances.held_instances(devices, never, LookupError) == (
+        fork_instances.HeldInstances()
+    )
 
 
 async def test_a_read_is_answered_when_the_drawing_fails(client, network):

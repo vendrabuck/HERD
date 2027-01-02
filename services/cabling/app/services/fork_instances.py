@@ -215,8 +215,8 @@ async def keep_instances(
     instances: Iterable[InstanceDevice],
     members: Collection[uuid.UUID],
 ) -> None:
-    """Store which of ``members`` are instances. One that left the set stays known as one
-    that is not held, so that no older canvas brings it back. Does not commit."""
+    """Store the instances, and which of them are ``members``. One that left the set stays
+    known as one that is not held, so that no older canvas brings it back. Does not commit."""
     known = {
         row.device_id: row
         for row in (
@@ -224,8 +224,6 @@ async def keep_instances(
         ).scalars()
     }
     for instance in instances:
-        if instance.id not in members:
-            continue
         row = known.get(instance.id)
         if row is None:
             row = known[instance.id] = ForkInstance(fork_id=fork_id, device_id=instance.id)
