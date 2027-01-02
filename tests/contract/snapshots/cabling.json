@@ -169,6 +169,10 @@
       "/topologies/{topology_id}/clone"
     ],
     [
+      "GET",
+      "/topologies/{topology_id}/stored/internal"
+    ],
+    [
       "POST",
       "/topologies/{topology_id}/validate"
     ],
@@ -1137,6 +1141,15 @@
         "restore_name": "boolean"
       },
       "required": [],
+      "type": "object"
+    },
+    "TopologyStoredResponse": {
+      "properties": {
+        "topology_id": "string"
+      },
+      "required": [
+        "topology_id"
+      ],
       "type": "object"
     },
     "TopologyUpdate": {
