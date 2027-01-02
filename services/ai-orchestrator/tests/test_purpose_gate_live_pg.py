@@ -4,7 +4,7 @@ time and without a model request, and one that is lost while the model works tak
 classification away.
 
 The route, the AIClient, and the OpenAI SDK are the real ones, and the model is an endpoint of
-the test's own on a local port, which counts its requests. SQLite has one connection and no
+the test's own on a Unix socket, which counts its requests. SQLite has one connection and no
 lock to wait for, so it can show none of it.
 
 Env contract identical to the other live suites (HERD_TEST_PG_DSN, HERD_TEST_PG_REQUIRED).
@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
+import httpx
 import pytest
 from app.config import settings
 from app.database import Base, get_db
@@ -112,7 +113,7 @@ class World:
 
 
 @pytest.fixture
-async def world(monkeypatch) -> AsyncIterator[World]:
+async def world(monkeypatch, tmp_path) -> AsyncIterator[World]:
     async def no_fork(client, reservation_id):
         return None
 
@@ -153,12 +154,18 @@ async def world(monkeypatch) -> AsyncIterator[World]:
             await writer.drain()
             writer.close()
 
-        async with await asyncio.start_server(model, "127.0.0.1", 0) as server:
-            url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1"
-            app.dependency_overrides[get_db] = own_session
-            app.dependency_overrides[get_ai_client] = lambda: AIClient(
-                provider=OpenAICompatProvider(api_key="", base_url=url, model="m"), max_tokens=64
+        path = str(tmp_path / "model")
+
+        def client() -> AIClient:
+            provider = OpenAICompatProvider(api_key="", base_url="http://model.test/v1", model="m")
+            provider._client = provider._client.with_options(
+                http_client=httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=path))
             )
+            return AIClient(provider=provider, max_tokens=64)
+
+        async with await asyncio.start_unix_server(model, path):
+            app.dependency_overrides[get_db] = own_session
+            app.dependency_overrides[get_ai_client] = client
             try:
                 yield made
             finally:
