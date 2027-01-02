@@ -2213,7 +2213,7 @@ routes in section 5; background work `purpose_classify_loop` every
   transaction as every terminal transition, seven today: cancel, release,
   auto-complete, provision-result failure, the dynamic timeout, the elapsed-window
   failure, and the create-path flip failure (RES-CREATE-15). Afterwards only the sweep moves
-  it, forward (RES-PURPOSE-19). Only a stamped row is ever
+  it, forward (RES-PURPOSE-6, RES-PURPOSE-19). Only a stamped row is ever
   classified by the sweep. A unit test enumerates every terminal status
   compare-and-swap in the service and fails when one has no matching stamp. \
   Enforced in: `services/reservations/app/services/purpose_service.py` (`stamp_purpose_classify_requested`) \
@@ -2226,8 +2226,8 @@ routes in section 5; background work `purpose_classify_loop` every
   review list compares the category with the suggestion (RES-PURPOSE-9). \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_purpose_classify_reconcile`, `_next_to_classify`) \
   Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_skips_rows_at_attempt_cap`, `test_reconcile_respects_batch_size`, `test_reconcile_oldest_requested_first`, `test_reconcile_ignores_rows_not_yet_requested`, `test_reconcile_batch_is_filled_only_by_eligible_rows`, `test_a_row_whose_category_a_person_set_is_still_classified`, `test_an_owner_over_the_quota_waits_and_nobody_waits_for_them`, `test_more_owners_over_the_quota_than_a_tick_takes_rows_stop_nobody`)
-- **RES-PURPOSE-6.** When nothing could be asked, the tick ends and no row has an attempt
-  counted, however long that lasts: a feature-off answer (403 with the disabled marker, or
+- **RES-PURPOSE-6.** These endings end the tick with no attempt counted for any row, however
+  long they last: a feature-off answer (403 with the disabled marker, or
   404), a 403 without the marker, a call that ended with no answer for any cause but the
   read timeout of RES-PURPOSE-7, and a 429 or a 5xx other than 500 whose `reason`
   (AI-PURPOSE-14) is `not_configured`, `provider_unreachable`, or `provider_error`, or is
@@ -2236,14 +2236,23 @@ routes in section 5; background work `purpose_classify_loop` every
   pooled connection free in time, a request not sent whole in time) and those whose answer was
   lost on the way, where nothing says whether the row had a part in it: an attempt counted
   wrongly is lost for good, a tick ended wrongly costs one interval. So while an
-  ai-orchestrator of before issue #2648 runs beside this service, a row whose own answer is a 502 still
-  ends every tick, as it did; no row loses an attempt to it. A 403 whose body does
+  ai-orchestrator of before issue #2648 runs beside this service, a row whose own answer is a 502
+  ends the tick that asks for it; no row loses an attempt to it. A 403 whose body does
   not parse (not JSON, not UTF-8, or nested deeper than the decoder's recursion limit)
   carries no marker (issue #1577). A refusal of the request itself
   (`request_refused`) does not end the tick, and a tick in which the provider refused every
-  request it was sent has no attempt counted either (RES-PURPOSE-19). \
-  Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_purpose_classify_reconcile`); `services/reservations/app/services/purpose_service.py` (`PURPOSE_CLASSIFY_ROW_OUTCOMES`, `_STATUSES_WITH_A_REASON`, `_OUTCOME_OF_REASON`, `_refusal_reason`, `_outcome_of_refusal`, `_ask_for_suggestion`, `classify_purpose_one`) \
-  Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_403_structured_marker_ends_tick_without_touching_any_row`, `test_reconcile_transient_status_ends_tick_without_bump`, `test_reconcile_403_bad_token_is_not_feature_off`, `test_reconcile_transport_error_ends_tick_without_bump`, `test_a_port_nobody_listens_on_costs_no_row_an_attempt`, `test_classify_one_maps_each_answer_to_its_outcome`, `test_reconcile_ends_or_continues_the_tick_by_answer`, `test_an_hour_of_outage_costs_no_row_an_attempt`, `test_an_outage_that_begins_after_a_refused_row_costs_only_that_row`, `test_every_word_of_the_orchestrator_has_its_row`); `services/reservations/tests/test_purpose_classify_sweep_live_pg.py` (`test_an_hour_without_the_orchestrator_moves_no_column_of_any_row`)
+  request it was sent has no attempt counted either (RES-PURPOSE-19).
+  Such an ending is an outage, or one row's own at every tick: a model endpoint that
+  answers that row's prompt with a 5xx, a 429, or a 403, or drops the connection. Nothing in
+  it says which, so no attempt is counted for it, and the row does not stay in front: unless
+  the feature is off, a tick that ends before the provider answered for any row (RES-PURPOSE-19)
+  gives the row it ended on the present time as its `purpose_classify_requested_at`, which puts
+  it behind every waiting row. Each time its turn comes such a row ends one tick when it is asked
+  first, and a few where the provider answered before it, and it is asked again without end. A row that ended a tick in which the provider had answered stays
+  where it is and is asked first in the next one, so a rate limit passes no row over. Nothing
+  else of the row moves, `updated_at` included. \
+  Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_purpose_classify_reconcile`); `services/reservations/app/services/purpose_service.py` (`send_to_back_of_queue`, `PURPOSE_CLASSIFY_ROW_OUTCOMES`, `_STATUSES_WITH_A_REASON`, `_OUTCOME_OF_REASON`, `_refusal_reason`, `_outcome_of_refusal`, `_ask_for_suggestion`, `classify_purpose_one`) \
+  Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_403_structured_marker_ends_tick_without_touching_any_row`, `test_reconcile_transient_status_ends_tick_without_bump`, `test_reconcile_403_bad_token_is_not_feature_off`, `test_reconcile_transport_error_ends_tick_without_bump`, `test_a_port_nobody_listens_on_costs_no_row_an_attempt`, `test_classify_one_maps_each_answer_to_its_outcome`, `test_reconcile_ends_or_continues_the_tick_by_answer`, `test_an_hour_of_outage_costs_no_row_an_attempt`, `test_an_outage_that_begins_after_a_refused_row_costs_only_that_row`, `test_every_word_of_the_orchestrator_has_its_row`, `test_a_row_that_ends_every_tick_by_itself_stops_nobody`, `test_rows_that_each_end_a_tick_cost_the_others_one_tick_each`, `test_a_row_that_meets_a_rate_limit_after_an_answer_keeps_its_place`); `services/reservations/tests/test_purpose_classify_sweep_live_pg.py` (`test_an_hour_without_the_orchestrator_costs_no_row_an_attempt`, `test_a_row_that_ends_every_tick_by_itself_stops_nobody`)
 - **RES-PURPOSE-7.** One row never stands in the way of the rows behind it (issue #2648).
   A request that was sent whole and had no answer within `PURPOSE_CLASSIFY_TIMEOUT_SECONDS`
   (`httpx.ReadTimeout`), a 429 or a 5xx other than 500 whose `reason` (AI-PURPOSE-14) is
@@ -2395,11 +2404,11 @@ routes in section 5; background work `purpose_classify_loop` every
   answered for none, no attempt is counted, however long that lasts; and when the tick had no
   place left, the refused rows get the present time as their `purpose_classify_requested_at`,
   which puts them behind every waiting row, so that as many of them as a tick takes never
-  stop the others. A refused request spends no tokens. Classify now answers it `failed` and
+  stop the others; nothing else of them moves, `updated_at` included. A refused request spends no tokens. Classify now answers it `failed` and
   counts no attempt. Each refusal is logged as one WARNING with the action
   `purpose_classify_request_refused`, and a tick that counts or moves rows as one more,
   `purpose_classify_requests_settled`, with their ids and `counted`. \
-  Enforced in: `services/reservations/app/services/purpose_service.py` (`settle_refused_requests`, `REQUEST_REFUSED`, `PROVIDER_ANSWERED_OUTCOMES`, `outcome_for_classify_now`); `services/reservations/app/tasks/expiration.py` (`_run_purpose_classify_reconcile`) \
+  Enforced in: `services/reservations/app/services/purpose_service.py` (`settle_refused_requests`, `send_to_back_of_queue`, `REQUEST_REFUSED`, `PROVIDER_ANSWERED_OUTCOMES`, `outcome_for_classify_now`); `services/reservations/app/tasks/expiration.py` (`_run_purpose_classify_reconcile`) \
   Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_a_refused_request_is_the_rows_own_when_the_provider_answered_another`, `test_an_answer_that_is_not_the_providers_says_nothing_of_a_refused_request`, `test_a_provider_that_refuses_every_request_costs_no_row_an_attempt`, `test_more_refused_requests_than_a_tick_takes_stop_nobody`, `test_a_refused_request_is_settled_when_an_outage_ends_the_tick`); `services/reservations/tests/test_purpose_classify_trigger.py` (`test_trigger_answers_the_outcome_word_for_every_answer`)
 
 **Out of scope.** The classifier, its prompt, and its feature gate are

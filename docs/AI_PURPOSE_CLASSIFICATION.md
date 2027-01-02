@@ -159,9 +159,12 @@ The reconciler's outcome taxonomy, all documented in
   orchestrator or lost the connection before its answer: refused, no such host,
   `httpx.ConnectTimeout`, `httpx.PoolTimeout`, `httpx.WriteTimeout`, and every
   other error but `httpx.ReadTimeout`. Ends the tick; no attempt counted,
-  so an outage costs no row anything. An orchestrator of before issue #2648
+  so an outage costs no row an attempt. A model endpoint can also fail this way
+  on one row's prompt at every tick, so a tick that ends before the provider
+  answered for any row sends the row it ended on to the back of the queue
+  (RES-PURPOSE-6). An orchestrator of before issue #2648
   sends no `reason`: until it is upgraded too, a row with an unusable answer
-  still ends every tick.
+  ends the tick that asks for it.
 - `timeout` (2026-09-05 amendment, issue #706 follow-up): the call raised
   `httpx.ReadTimeout`, so the orchestrator had the whole request. Unlike the
   transient outcomes, such a timeout is per-row evidence, not provider-wide evidence: it costs the provider up to
@@ -175,8 +178,8 @@ The reconciler's outcome taxonomy, all documented in
   waited behind it). A provider uniformly slower than the timeout still
   burns every row's attempts, which `POST /admin/purpose/backfill` recovers
   from by resetting them.
-- `forbidden`: 403 without the disabled marker. Ends the tick; no attempt
-  counted, but logged at WARNING (not `feature_off`'s INFO) since this is a
+- `forbidden`: 403 without the disabled marker. Ends the tick as `transient`
+  does; no attempt counted, but logged at WARNING (not `feature_off`'s INFO) since this is a
   problem an operator needs to see and fix, not an expected state.
 - `failed`: any other non-200 status, or a 200 whose body is not a usable
   suggestion: one that does not parse (not JSON, not UTF-8, or nested past the

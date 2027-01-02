@@ -450,7 +450,9 @@ neither changing storage, the eligibility marker, or any response shape.
    only when the provider answered for another row of the same tick. Of the timeouts,
    only one that waits for the answer (`httpx.ReadTimeout`) is still the row's: a
    connection that is not made in time asked nobody, so it is `transient` like a
-   refused one. One set, `PURPOSE_CLASSIFY_ROW_OUTCOMES`, replaces
+   refused one. An outcome that ends the tick can still be one row's own at every
+   tick, so the sweep sends the row it ended on to the back of its queue, with no
+   attempt counted, unless the provider answered earlier in the tick. One set, `PURPOSE_CLASSIFY_ROW_OUTCOMES`, replaces
    `_PURPOSE_CLASSIFY_TICK_ENDING_OUTCOMES`.
 
    Owner-based metering of the internal pass (phase 2 amendment, unchanged
