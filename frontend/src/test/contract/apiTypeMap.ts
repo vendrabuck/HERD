@@ -455,6 +455,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "cabling.ForkDevicesBatchResponse",
       "cabling.ForkPruneResponse",
       "cabling.StoredTopologyValidationResponse",
+      "cabling.TopologyStoredResponse",
       "cabling.ProtectedPortsEntry",
       "cabling.ProtectedPortsResponse",
       "execution.DeviceCheckResponse",
