@@ -48,6 +48,7 @@ import { ValuesWithheldBadge } from "@/components/devices/ValuesWithheldBadge";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 import { usePurposeCategoryEdit } from "@/hooks/usePurposeCategoryEdit";
 import { useReservationLocks } from "@/hooks/useReservationLocks";
+import { ReservationDevicesList } from "./ReservationDevicesList";
 import { ReservationInventoryTab } from "./ReservationInventoryTab";
 import { ReservationRoutesTab } from "./ReservationRoutesTab";
 import { ReservationStatusTab } from "./ReservationStatusTab";
@@ -169,13 +170,15 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   // for a non-admin holds only DUTs, so it leaves out the instance devices a
   // dynamic request booked although their owner may read them. The shared
   // name source (`useDeviceNames`, issue #2141) asks the ids it lacks in one
-  // batch read, which applies the caller's visibility with no DUT filter;
-  // nothing is asked when the map names every device.
+  // batch read, which applies the caller's visibility with no DUT filter.
+  // It asks for the others too (`readEach`): which device's page opens for this
+  // viewer is that read's to say, not the listing's (issue #2582).
   // Once the reservation has ended a device of it may be gone from inventory;
   // it then reads by the name the reservation kept (issue #2150).
   const names = useDeviceNames(reservation?.device_ids ?? [], {
     names: deviceNames,
     kept: reservation?.device_names,
+    readEach: true,
   });
 
   if (!reservation) return null;
@@ -429,22 +432,11 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
                 {reservation.topology_type}
               </span>
             </div>
-            <div>
-              <span className="text-gray-500">Devices ({reservation.device_ids.length})</span>
-              <ul className="mt-1 space-y-0.5">
-                {reservation.device_ids.map((id) => {
-                  const label = names.label(id);
-                  return (
-                    <li
-                      key={id}
-                      className={`font-mono text-xs ${label.named ? "text-gray-700" : "text-gray-500"}`}
-                    >
-                      {label.text}
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
+            <ReservationDevicesList
+              deviceIds={reservation.device_ids}
+              status={reservation.status}
+              names={names}
+            />
             {dynamicRequests.length > 0 && (
               <div>
                 <span className="text-gray-500">
@@ -504,6 +496,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
         {shownTab === "inventory" && (
           <ReservationInventoryTab
             deviceIds={reservation.device_ids}
+            status={reservation.status}
             keptNames={reservation.device_names}
           />
         )}
