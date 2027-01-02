@@ -3,7 +3,7 @@
 #
 # Needs `make seed` then `make seed-manual` (seedtools/manual.py, piece
 # purpose-queue): three finished bookings of user8 and user11 with suggestions in two
-# categories. The figure shows the two in "QA and regression", the second with an owner
+# categories. The figure shows the two in "QA and regression", one of them with an owner
 # category that disagrees with its suggestion. The suggestions come from the stack's
 # classifier, so the chips' percentages are not quoted in the caption.
 #
