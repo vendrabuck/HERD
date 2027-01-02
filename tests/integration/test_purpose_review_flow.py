@@ -24,12 +24,19 @@ repo before removal).
 """
 
 import asyncio
+import subprocess
 import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from _ai_helpers import ai_mock_active, ai_mock_settings, ai_provider_configured
-from conftest import _psql
+from _ai_helpers import (
+    ai_mock_active,
+    ai_mock_settings,
+    ai_provider_configured,
+    require_ai_mock,
+)
+from _reservation_teardown import cancel_reservation_checked, cancel_reservations_checked
+from conftest import REPO_ROOT, _psql
 
 pytestmark = pytest.mark.asyncio
 
@@ -202,6 +209,92 @@ async def test_backfill_marks_and_is_idempotent(admin_client, fresh_device):
         assert second.json()["marked"] == 0
     finally:
         await admin_client.post(f"/reservations/admin/purpose-review/{reservation_id}/dismiss")
+
+
+# One tick of the sweep's own step, in the reservations container, over the two oldest rows:
+# the stacks with the AI mock run the sweep once a day, and no other row may be taken.
+_ONE_TICK = (
+    "import asyncio; from app.tasks.expiration import _run_purpose_classify_reconcile as tick; "
+    "asyncio.run(tick())"
+)
+
+
+def _run_one_tick_over_two_rows() -> None:
+    tick = ["docker", "compose", "exec", "-T", "-e", "PURPOSE_CLASSIFY_BATCH_SIZE=2"]
+    done = subprocess.run(
+        [*tick, "reservations", "python", "-c", _ONE_TICK],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, (done.stdout, done.stderr)
+
+
+def _sql(statement: str) -> str:
+    done = _psql(statement, tuples_only=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
+
+
+@pytest.mark.seeded_skip_ok("reads the AI mock's answers; the AI mock stacks have them")
+@pytest.mark.timeout(120)
+async def test_a_refused_reservation_does_not_stop_the_one_behind_it(admin_client, fresh_device):
+    """Issue #2648, RES-PURPOSE-7, through the real services: the model's answer for the
+    first reservation is cut at its limit every time, and the second is classified in the
+    same tick. The first has one attempt counted, and Classify now says that its answer
+    could not be used.
+
+    The first row would never leave the queue, and `_gate-purpose-drain` needs every ended
+    row classified, so the test ends by taking the script out of its purpose and classifying
+    it like any other."""
+    require_ai_mock()
+    table = "reservations.reservations"
+    live: list[str] = []
+    ended: list[str] = []
+    try:
+        for day, purpose in (("01", "herd-ai-mock:cut"), ("02", "a run of its own")):
+            body = {**_reservation_body(fresh_device["id"]), "purpose": purpose}
+            create = await admin_client.post("/reservations/", json=body)
+            assert create.status_code == 201, create.text
+            rid = create.json()["id"]
+            live.append(rid)
+            await cancel_reservation_checked(admin_client, rid)
+            ended.append(live.pop())
+            # Before every other row of a used stack.
+            _sql(
+                f"UPDATE {table} SET purpose_classify_requested_at = '2000-01-{day}' "
+                f"WHERE id = '{rid}'"
+            )
+        refused, behind = ended
+
+        _run_one_tick_over_two_rows()
+
+        rows = _sql(
+            "SELECT purpose_classify_attempts, purpose_suggestion->>'top_category' "
+            f"FROM {table} WHERE id IN ('{refused}', '{behind}') "
+            "ORDER BY purpose_classify_requested_at"
+        )
+        assert rows.splitlines() == ["1|", "0|other"]
+
+        again = await admin_client.post(f"/reservations/admin/purpose-review/{refused}/classify")
+        assert again.status_code == 200, again.text
+        assert again.json() == {
+            "reservation_id": refused,
+            "outcome": "unusable",
+            "purpose_suggestion": None,
+        }
+        attempts = f"SELECT purpose_classify_attempts FROM {table} WHERE id = '{refused}'"
+        assert _sql(attempts) == "2"
+    finally:
+        await cancel_reservations_checked(admin_client, live)
+        for rid in ended:
+            _sql(f"UPDATE {table} SET purpose = 'a run of its own' WHERE id = '{rid}'")
+            review = f"/reservations/admin/purpose-review/{rid}"
+            classified = await admin_client.post(f"{review}/classify")
+            assert classified.status_code in (200, 409), classified.text
+            dismissed = await admin_client.post(f"{review}/dismiss")
+            assert dismissed.status_code == 200, dismissed.text
 
 
 async def test_purpose_review_list_is_admin_only(user_client):

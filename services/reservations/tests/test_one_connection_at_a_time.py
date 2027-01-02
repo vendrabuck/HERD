@@ -442,7 +442,7 @@ async def test_an_on_demand_classification_is_in_no_transaction_when_the_classif
     assert resp.json()["outcome"] == outcome
     # The answer is read after the classifier committed, in a session of the route's own.
     assert resp.json()["purpose_suggestion"] == (suggestion if outcome == "ok" else None)
-    second = "classify_purpose_one" if outcome == "ok" else "_bump_purpose_classify_attempts"
-    openers = ["classify_purpose_one", second, "trigger_purpose_classify"]
+    second = "_store_suggestion" if outcome == "ok" else "_bump_purpose_classify_attempts"
+    openers = ["_classify_payload", second, "trigger_purpose_classify"]
     assert sessions.opened == [(name, False) for name in openers]
     assert sessions.at_the_end is False

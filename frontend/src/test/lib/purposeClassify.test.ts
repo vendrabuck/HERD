@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  PURPOSE_CLASSIFY_OUTCOME_MESSAGES,
   suggestionDistribution,
   suggestionTopCategory,
   suggestionTopShare,
@@ -146,5 +147,13 @@ describe("suggestionTopShare", () => {
   it("returns null when the top category's entry has no probability", () => {
     const suggestion = withField("distribution", [{ category: "training" }]);
     expect(suggestionTopShare(suggestion)).toBeNull();
+  });
+});
+
+describe("the sentence of an answer that could not be used (RES-PURPOSE-13)", () => {
+  it("says so, and names the limit that can cut an answer off", () => {
+    expect(PURPOSE_CLASSIFY_OUTCOME_MESSAGES.unusable).toBe(
+      "The AI's answer could not be used, so there is no suggestion. Try again. If it keeps happening, check the AI orchestrator logs: the answer may be cut off at AI_MAX_TOKENS.",
+    );
   });
 });

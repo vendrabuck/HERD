@@ -438,6 +438,23 @@ neither changing storage, the eligibility marker, or any response shape.
    behavior, instead stalled the whole queue behind one slow row
    indefinitely, which is worse.
 
+   Amended by issue #2648: a 429 or a 502 does not say whose it is, so the
+   orchestrator now sends a fixed word, `reason`, beside the detail. A row's own
+   refusal (an answer that cannot be used, a model that ran out of time) is
+   counted like a timeout and the tick goes on; only a provider that could not be
+   asked is still `transient`. The owner's spent quota is a third kind: point 2's
+   sustained 429 still costs no row an attempt, and it no longer stops the rows of
+   other owners until the day ends, since the tick leaves out the rows of an owner
+   it has just seen refused. So is a request the provider refuses (400, 413, 422): it
+   is the row's or everybody's, the status does not say which, and it is counted
+   only when the provider answered for another row of the same tick. Of the timeouts,
+   only one that waits for the answer (`httpx.ReadTimeout`) is still the row's: a
+   connection that is not made in time asked nobody, so it is `transient` like a
+   refused one. An outcome that ends the tick can still be one row's own at every
+   tick, so the sweep sends the row it ended on to the back of its queue, with no
+   attempt counted, unless the provider answered earlier in the tick. One set, `PURPOSE_CLASSIFY_ROW_OUTCOMES`, replaces
+   `_PURPOSE_CLASSIFY_TICK_ENDING_OUTCOMES`.
+
    Owner-based metering of the internal pass (phase 2 amendment, unchanged
    from ADR text: "there is no other acting user for a background call") was
    explicitly out of scope for this amendment; a system-principal alternative
