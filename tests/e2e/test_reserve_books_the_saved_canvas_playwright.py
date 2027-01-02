@@ -8,7 +8,8 @@ holds (issue #2343; TOPO-UI-9).
   the save it offers is then refused with the Topology changed dialog.
 - The topology written after Create read it, while the booking is on its way (issue #2427;
   TOPO-UI-43): another canvas books nothing and the editor asks; a rename is booked on the
-  page's second try, once.
+  page's second try, once. Deleted then (issue #2669), it books nothing either: the form
+  stays open and shows the service's sentence.
 - A person who may not save the topology is offered a clone instead of a save. The clone
   holds the canvas on screen, and the topology keeps its own.
 
@@ -242,6 +243,31 @@ def test_a_topology_renamed_while_the_booking_is_on_its_way_is_booked_once(
     expect(_dialog(pw_page, QUESTION)).to_have_count(0)
     assert [body["topology_revision"] for body in bodies] == [read, read + 1]
     assert _live_reservations_of(lab, path) == [reservation_id]
+
+
+def test_a_topology_deleted_while_the_booking_is_on_its_way_is_not_booked(
+    pw_page, lab, cleanup, open_form
+):
+    form, path = open_form
+
+    def delete():
+        lab.api.call("DELETE", path)
+        cleanup.topology_ids.remove(path.rsplit("/", 1)[1])
+
+    bodies = _write_under_the_first_booking(pw_page, delete)
+    with pw_page.expect_response(lambda r: _is_booking(r.request), timeout=WAIT_MS) as refused:
+        form.get_by_role("button", name="Create", exact=True).click()
+    assert refused.value.status == 409, refused.value.text()
+    detail = refused.value.json()["detail"]
+    assert detail["error"] == "topology_gone"
+
+    said = "The topology was deleted after it was read, so nothing was booked"
+    assert detail["message"] == said
+    expect(pw_page.get_by_text(said, exact=True)).to_be_visible(timeout=WAIT_MS)
+    expect(form).to_be_visible()
+    expect(form.get_by_role("button", name="Create", exact=True)).to_be_enabled()
+    assert len(bodies) == 1
+    assert _live_reservations_of(lab, path) == []
 
 
 def _register_user() -> tuple[str, str]:
