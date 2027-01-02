@@ -355,8 +355,8 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   logged as `ai_usage_count_unreadable`, with the count's name and the type of what came, unless
   the reply reports no usage at all; a cache count is not, since it is null where nothing was cached. \
   A reply whose content the provider class cannot read is an `AIError` that carries the tokens the
-  reply counts, so they are booked (AI-QUOTA-5) and a classification's is `answer_unusable`
-  (AI-PURPOSE-14); its text names the class of the error alone. One that counts none fails as any
+  reply counts, so those of a structured call are booked (AI-QUOTA-5) and a classification's is
+  `answer_unusable` (AI-PURPOSE-14); its text names the class of the error alone. One that counts none fails as any
   error of the provider does (AI-PROV-4): a gateway's page has the status of an answer too. \
   Enforced in: `services/ai-orchestrator/app/services/llm_provider.py` (`reported_count`, `reading_a_reply`, `Usage`); `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`_response_from_anthropic`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_response_from_openai`) \
   Pinned by: `services/ai-orchestrator/tests/test_reported_token_counts.py` (`test_what_is_no_count_is_zero_and_said`, `test_a_count_and_an_endpoint_that_reports_none_are_not_logged`, `test_an_error_with_its_own_tokens_keeps_them`, `test_what_cannot_be_read_carries_what_it_cost_and_none_of_its_text`, `test_a_null_count_of_a_real_sdk_reply_is_zero`, `test_every_route_answers_a_reply_whose_counts_are_null`); `services/ai-orchestrator/tests/test_purpose_fault_boundary.py` (`test_a_reply_that_cannot_be_read_costs_an_attempt_when_it_cost_tokens`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_null_counts_through_the_real_sdks_are_zero`); `tests/integration/test_purpose_review_flow.py` (`test_a_reply_that_counts_no_tokens_is_still_a_classification`)
