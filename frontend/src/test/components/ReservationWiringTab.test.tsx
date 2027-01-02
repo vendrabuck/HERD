@@ -824,6 +824,21 @@ describe("ReservationWiringTab switch names", () => {
       expect(screen.queryByRole("button", { name: "Retry failed" })).not.toBeInTheDocument();
     });
 
+    it.each([
+      ["l1", "ACTIVE", "CONNECTING", "Connecting these ports on the switch."],
+      ["l1", "RELEASED", "DISCONNECTING", "Disconnecting these ports on the switch."],
+      ["l2", "RELEASED", "DISCONNECTING", "Removing this port from the VLAN on the switch."],
+      ["l3", "ACTIVE", "CONNECTING", "Configuring the routes on the switch."],
+      ["l3", "RELEASED", "DISCONNECTING", "Removing the routes from the switch."],
+    ] as const)("a change in progress on %s, intended %s, reads %s", (layer, intended, label, text) => {
+      const make = { l1: conn, l2: l2Conn, l3: l3Conn }[layer];
+      show(make({ status: "FAILED", intended, last_error: "started", retryable: true, in_progress: true }));
+      expect(screen.getByText(label)).toHaveClass("bg-amber-100", "text-amber-800");
+      expect(screen.getByText(text)).toBeInTheDocument();
+      expect(screen.queryByText(/failed|release pending|started/i)).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Retry failed" })).not.toBeInTheDocument();
+    });
+
     it("counts and offers to retry only the row that did fail", () => {
       show(joining(), joining({ id: "m-2", port: "et9", in_progress: false }));
       expect(screen.getByText("1 failed")).toBeInTheDocument();

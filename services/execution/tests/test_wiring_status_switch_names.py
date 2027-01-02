@@ -30,6 +30,7 @@ from app.services import device_names
 
 # The real fetcher, imported before the autouse fixture replaces the module's name.
 from app.services.device_names import fetch_device_names
+from app.services.wiring_settle import SETTLE_MODELS
 from herd_common.internal_client import internal_client_lifespan
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
@@ -489,28 +490,26 @@ async def test_the_name_read_runs_with_no_database_transaction_open(client, monk
     assert {c["layer"] for c in body["connections"]} == {"l1", "l2", "l3"}
 
 
+@pytest.mark.parametrize("layer", ["l1", "l2", "l3"])
+@pytest.mark.parametrize("intended", ["ACTIVE", "RELEASED"])
 @pytest.mark.parametrize(
-    ("intended", "claim_minutes", "in_progress"),
-    [("ACTIVE", 5, True), ("ACTIVE", -5, False), ("ACTIVE", None, False), ("RELEASED", 5, False)],
-    ids=["started", "claim_ended", "failed", "being_removed"],
+    ("status", "claim_minutes", "in_progress"),
+    [("FAILED", 5, True), ("FAILED", -5, False), ("FAILED", None, False), ("ACTIVE", None, False)],
+    ids=["started", "claim_ended", "failed", "at_rest"],
 )
-async def test_an_l2_row_is_in_progress_while_its_join_is_being_driven(
-    client, real_names, intended, claim_minutes, in_progress
+async def test_a_row_is_in_progress_while_its_change_is_being_driven(
+    client, real_names, layer, intended, status, claim_minutes, in_progress
 ):
-    """WIRE-STATUS-1: the row names the VLAN the port is joining, and reads as in progress
-    until the result is recorded or the claim has ended. Rows of other layers never do."""
+    """WIRE-STATUS-4: the row reads as in progress, in either direction, until the result is
+    recorded or the claim has ended, and no row of another layer does."""
     await _seed_three_layers(SWITCH_A)
     async with TestSessionLocal() as s:
-        row = await s.scalar(select(L2PortAssignment))
-        row.intended = intended
+        row = await s.scalar(select(SETTLE_MODELS[layer]))
+        row.status, row.intended = status, intended
         if claim_minutes is not None:
             row.claimed_until = datetime.now(timezone.utc) + timedelta(minutes=claim_minutes)
         await s.commit()
     async with Inventory({SWITCH_A: NAME_A}).lifespan():
         rows = (await _read_status(client)).json()["connections"]
-    assert {r["layer"]: r["in_progress"] for r in rows} == {
-        "l1": False,
-        "l2": in_progress,
-        "l3": False,
-    }
+    assert {r["layer"] for r in rows if r["in_progress"]} == ({layer} if in_progress else set())
     assert [r["vlan"] for r in rows if r["layer"] == "l2"] == [1952]

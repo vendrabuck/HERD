@@ -24,10 +24,10 @@ from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services import nats_consumer, vlan_service, wiring_retry_service
 from app.services.l2_join_numbers import move_pending_join
-from app.services.l2_membership_service import JOIN_STARTED
 from app.services.ledger_live_key import LiveRowWriteRefused
 from app.services.wiring.upstream import TransientUpstreamError
 from app.services.wiring_claim import WiringRowClaims
+from app.services.wiring_due import JOIN_STARTED
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool

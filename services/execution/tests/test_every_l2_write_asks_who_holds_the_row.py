@@ -62,10 +62,6 @@ ASKS = {
     "write_guard",
 }
 NEED_NOT_ASK = {
-    "l2_join_start.py::_start_once": "asks through `_may_start`",
-    "l2_join_start.py::owe_a_started_join": (
-        "the reservation has ended, and the write turns the direction and keeps the claim"
-    ),
     "l2_membership_service.py::_after_a_refused_flip": (
         "writes the reason alone, on a row that owes the removal and goes on owing it"
     ),
@@ -78,6 +74,14 @@ NEED_NOT_ASK = {
     "wiring_claim.py::ParkHolds.clear": "compares the stamp this pass wrote",
     "wiring_claim.py::ParkHolds.renew": "compares the stamp this pass wrote",
     "wiring_claim.py::WiringRowClaims.give_back": "compares the stamp this pass wrote",
+    "wiring_claim.py::WiringRowClaims.renew": "compares the stamp this pass wrote",
+    "wiring_step.py::commit_start": (
+        "its callers ask, through `_may_start` or `_may_take`, under the row's lock, and it "
+        "compares the revision they read"
+    ),
+    "wiring_step.py::owe_a_started_step": (
+        "the reservation has ended, and the write turns the direction and keeps the claim"
+    ),
 }
 DRIVES_A_PORT = {
     "nats_consumer.py::_apply_one_vlan_action",  # asks at a join's start and a removal's claim

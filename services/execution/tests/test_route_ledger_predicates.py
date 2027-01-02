@@ -28,7 +28,6 @@ from app.services.route_service import (
     record_route_active,
     record_route_failed,
     record_route_reconcile_failed,
-    record_route_reconciled,
     release_route_membership,
     release_unapplied_route_pin,
     route_needs_remove,
@@ -389,8 +388,6 @@ async def test_a_reconcile_writes_only_its_own_active_pin():
     neighbors = await _seed_neighbors("ACTIVE", routes=OLD)
     neighbors["failed"] = await _seed(KEY, "FAILED", routes=OLD)
     before = await _snapshot(neighbors)
-    async with TestSessionLocal() as s:
-        assert await record_route_reconciled(s, RES, SW, NEW, OLD) is None
     async with TestSessionLocal() as s:
         assert await record_route_reconcile_failed(s, RES, SW, 2, "boom", OLD) is None
     assert await _snapshot(neighbors) == before

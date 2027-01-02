@@ -380,12 +380,13 @@ def test_no_driver_call_in_the_source_follows_an_open_transaction():
     # judges nothing.
     assert judged == {
         "_apply_l2_memberships",
-        "_apply_l3_adjacency",
         "_apply_one_port_action",
         "_drive_vlan_call",
         "_apply_wiring_pairs",
         "_drive_l3_route",
         "_drive_run",
+        "_log_in_to_l3_switch",
+        "_log_out_of_l3_switch",
         "_run_recipe_step",
         "_run_vlan_definition_op",
         "load_driver",

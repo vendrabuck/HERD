@@ -494,6 +494,31 @@ async def record_allocation_defined(
     return True
 
 
+async def list_definition_to_delete(
+    db: AsyncSession, allocation_id: uuid.UUID, switch_id: str
+) -> bool:
+    """Before a delete_vlan is driven on a switch: True when the RELEASED allocation lists it
+    among those where HERD created the VLAN. A create that could not be recorded because the
+    allocation was released meanwhile is listed here (`nats_consumer._undo_unrecorded_definition`),
+    so a pass cut off before its delete leaves the VLAN named. False, with nothing written, for
+    an allocation that is ACTIVE or gone. Under the row's lock; commits."""
+    row = (
+        await db.execute(
+            select(VlanAssignment)
+            .where(VlanAssignment.id == allocation_id, VlanAssignment.status == "RELEASED")
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if row is not None:
+        for name in ("defined_switch_ids", "created_switch_ids"):
+            listed = {str(s) for s in (getattr(row, name) or [])}
+            if switch_id not in listed:
+                setattr(row, name, sorted({*listed, switch_id}))
+    await db.commit()
+    return row is not None
+
+
 async def trim_allocation_definitions(
     db: AsyncSession, allocation_id: uuid.UUID, deleted: list[str]
 ) -> None:

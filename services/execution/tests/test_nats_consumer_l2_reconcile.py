@@ -43,6 +43,7 @@ from tests._driver_audit import (
     run_input_params,
 )
 from tests._ledger_live_key_index import drop_live_key_indexes
+from tests._port_clearance import under_a_step
 from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
@@ -1249,6 +1250,7 @@ async def test_lost_join_undo_writes_one_run_matching_its_sandbox_call(recorder_
                 uuid.UUID(RES_ID),
                 "0/0/7",
                 321,
+                step=under_a_step("remove_from_vlan", SW_L2, "0/0/7"),
             )
 
     assert ok is not ("fail" in recorder_kwargs or "raises" in recorder_kwargs)
@@ -1343,10 +1345,10 @@ async def test_a_join_racing_another_replicas_failed_join_leaves_one_row():
     of its started row. The one-live-row index refuses the insert, and the lost round starts
     the join on the other replica's FAILED row, its attempts kept: one live row for the key,
     ACTIVE once the switch answered."""
-    from app.services import l2_join_start
+    from app.services import wiring_step
     from app.services.l2_membership_service import record_l2_failed
 
-    real_insert = l2_join_start.insert_live_row
+    real_insert = wiring_step.insert_live_row
     raced = []
 
     async def insert_after_the_other_replica(db, row, what):
@@ -1365,7 +1367,7 @@ async def test_a_join_racing_another_replicas_failed_join_leaves_one_row():
                 )
         return await real_insert(db, row, what)
 
-    with patch.object(l2_join_start, "insert_live_row", new=insert_after_the_other_replica):
+    with patch.object(wiring_step, "insert_live_row", new=insert_after_the_other_replica):
         calls = await _reconcile([_wire(DUT1, "eth0", SW_L2, "0/0/1")])
     assert raced == [("FAILED", "ACTIVE")], "the start reached its insert"
     assert [(a, p) for a, p, _v in calls if a == "add_to_vlan"] == [("add_to_vlan", "0/0/1")]

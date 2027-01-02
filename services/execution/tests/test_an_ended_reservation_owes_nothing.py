@@ -53,18 +53,16 @@ from tests._held_allocation_stage import P1
 from tests._save_at_the_end_stage import ORDERS, STEPS, SaveAtTheEndStage, a_save_beside_the_end
 from tests._settle_stage import PACKAGE_PIN
 from tests._unpaired_hops_stage import (
-    BEFORE_THE_CONNECT,
     CUT_SCENES,
+    EARLIER,
     PAIR,
     SAME_KEY,
     SAME_KEY_TAGGED,
     TAGGED,
     UNTAGGED,
-    WITH_NO_LIVE_ROW,
     CutLines,
     Lines,
-    a_connect_whose_save_outlives_its_reservation,
-    a_pair_with_no_live_row_when_its_reservation_ends,
+    a_connect_at_the_end_of_its_reservation,
     a_save_cut_at_every_step,
     a_save_that_lost_its_slot,
     a_save_that_outlives_its_reservation,
@@ -209,10 +207,10 @@ async def test_what_one_allocation_raises_keeps_no_other_from_its_release(stage,
     ids = [await stage.new_allocation(700 + n, age=n) for n in range(3)]
     real = nats_consumer._run_vlan_definition_op
 
-    async def _broken(switch, op, vlan, *args, **kwargs):
-        if vlan == 700:
+    async def _broken(switch, op, allocation, *args, **kwargs):
+        if allocation.vlan_id == 700:
             raise error("a password")
-        return await real(switch, op, vlan, *args, **kwargs)
+        return await real(switch, op, allocation, *args, **kwargs)
 
     with patch.object(nats_consumer, "_run_vlan_definition_op", _broken):
         await stage.tick()
@@ -784,64 +782,6 @@ async def test_the_run_history_says_whether_a_call_was_sent_for_a_hops_key(stage
     assert (await stage.read("l1", rid)).status == ("RELEASED" if settled else "FAILED")
 
 
-# state: (the key's row, a run beside a wiring pass's connect of the key, driven on after the end)
-A_CONNECT: dict = {}
-NOW_RELEASED = {"status": "RELEASED", "released_at": "soon"}
-DRIVEN_ON = {
-    "nothing": (None, None, False),
-    "a_hop": (L1_HOP, None, False),
-    "a_hop_and_a_connect_by_hand": (L1_HOP, BY_HAND, True),
-    "a_failed_connect": ({"intended": "ACTIVE", "last_error": "boom"}, None, True),
-    "a_pair_that_is_connected": ({"status": "ACTIVE", "intended": "ACTIVE"}, None, True),
-    "a_failed_connect_of_another_reservation": ({"reservation_id": uuid.uuid4()}, None, False),
-    "a_failed_connect_on_another_switch": ({"switch_device_id": uuid.uuid4()}, None, False),
-    "a_connect": (None, A_CONNECT, True),
-    "a_connect_with_its_ports_the_other_way": (
-        None,
-        {"port_a": "0/0/2", "port_b": "0/0/1"},
-        True,
-    ),
-    "a_connect_by_hand": (None, {"initiator": "user"}, True),
-    "a_connect_by_hand_with_its_ports_in_the_arguments": (None, BY_HAND, False),
-    "a_disconnect": (None, {"action": "disconnect_ports"}, False),
-    "a_connect_of_its_first_port_alone": (None, {"port_b": "0/0/3"}, False),
-    "a_connect_of_its_second_port_alone": (None, {"port_a": "0/0/3"}, False),
-    "a_connect_of_one_of_its_ports_twice": (None, {"port_b": "0/0/1"}, False),
-    "a_connect_on_another_switch": (None, {"device_id": uuid.uuid4()}, False),
-    "a_connect_of_another_reservation": (None, {"reservation_id": uuid.uuid4()}, False),
-    "released_since_the_connect": (NOW_RELEASED, A_CONNECT, False),
-    "released_before_the_connect": (
-        {**NOW_RELEASED, "released_at": LONG_AGO},
-        A_CONNECT,
-        True,
-    ),
-    "another_pair_released_since": ({**NOW_RELEASED, "port_b": "0/0/3"}, A_CONNECT, True),
-    "another_pair_of_its_second_port_released_since": (
-        {**NOW_RELEASED, "port_a": "0/0/0"},
-        A_CONNECT,
-        True,
-    ),
-}
-
-
-@pytest.mark.parametrize("state", DRIVEN_ON)
-async def test_a_connect_is_driven_on_after_the_end_only_where_one_may_have_landed(stage, state):
-    """The question a save asks of its reservation's own rows and runs, ports in any order."""
-    row, run, driven_on = DRIVEN_ON[state]
-    switch, mine = uuid.uuid4(), uuid.UUID(stage.a)
-    key = {"switch_device_id": switch, "port_a": "0/0/1", "port_b": "0/0/2"}
-    if row is not None:
-        values = {**key, **row}
-        if values.get("released_at") == "soon":
-            values["released_at"] = datetime.now(timezone.utc) + SOON
-        await stage.layer_row("l1", **values)
-    if run is not None:
-        await _store_run(stage, switch, run)
-    async with stage.sessions() as s:
-        asked = await owes_nothing.may_have_been_driven(s, mine, switch, "0/0/2", "0/0/1")
-    assert asked is driven_on
-
-
 async def test_the_run_of_a_connect_is_stored_before_the_switch_is_asked(on_disk):
     """What makes a missing run a proof: another connection reads the run when the call is sent."""
     lines = Lines(on_disk)
@@ -880,27 +820,21 @@ async def test_a_save_cut_at_every_step_writes_off_no_call_and_keeps_no_undriven
     on_disk, scene, then
 ):
     ends = await a_save_cut_at_every_step(on_disk, scene, then)
-    # Cuts before and after the connect's run was stored.
-    assert ends["settled"] and ends["left"]
+    # A cut before the connect was started leaves the hop's row, which is settled; one after it
+    # leaves the connect's, which is disconnected.
+    assert ends["settled"] and ends["neither"] and not ends["left"]
 
 
-@pytest.mark.parametrize("step", BEFORE_THE_CONNECT)
-async def test_a_save_connects_no_pair_once_its_reservation_has_ended(on_disk, step):
-    await a_save_that_outlives_its_reservation(on_disk, step)
+async def test_a_save_connects_no_pair_once_its_reservation_has_ended(on_disk):
+    await a_save_that_outlives_its_reservation(on_disk)
 
 
-@pytest.mark.parametrize("earlier", ["failed", "cut_off"])
-@pytest.mark.parametrize("step", BEFORE_THE_CONNECT)
-async def test_a_connect_a_save_holds_at_the_end_is_disconnected(on_disk, step, earlier):
-    await a_connect_whose_save_outlives_its_reservation(on_disk, step, earlier)
-
-
-@pytest.mark.parametrize("before", WITH_NO_LIVE_ROW)
-@pytest.mark.parametrize("step", BEFORE_THE_CONNECT)
-async def test_a_pair_with_no_live_row_is_driven_on_only_where_a_connect_was_cut_off(
-    on_disk, step, before
+@pytest.mark.parametrize("started", [True, False])
+@pytest.mark.parametrize("earlier", EARLIER)
+async def test_a_connect_at_the_end_of_its_reservation_is_not_made_or_is_taken_apart(
+    on_disk, earlier, started
 ):
-    await a_pair_with_no_live_row_when_its_reservation_ends(on_disk, step, before)
+    await a_connect_at_the_end_of_its_reservation(on_disk, earlier, started)
 
 
 async def test_a_save_that_lost_its_slot_settles_no_hop_a_newer_save_recorded(stage):

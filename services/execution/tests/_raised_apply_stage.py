@@ -35,8 +35,8 @@ from unittest.mock import patch
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services import l2_membership_service, vlan_service
-from app.services.l2_join_start import JOIN_STARTED
 from app.services.l2_membership_service import JOIN_UNDO_PENDING_REMOVAL
+from app.services.wiring_due import JOIN_STARTED
 from sqlalchemy import update
 from sqlalchemy.exc import OperationalError
 

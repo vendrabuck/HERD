@@ -57,12 +57,12 @@ from app.models.execution_run import RunInitiator
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.route_assignment import RouteAssignment
+from app.models.vlan_assignment import VlanAssignment
 from app.services import l2_join_numbers, l2_join_start
 from app.services.execution_service import device_field_data_withheld, driver_result_failed
 from app.services.health_scheduler import apply_reservation_event_tiers
-from app.services.l2_port_drive import another_pass_drives, live_rows_of_port, membership_key
+from app.services.l2_port_drive import membership_key
 from app.services.owes_nothing import (
-    may_have_been_driven,
     record_unpaired_hops,
     settle_paired_hops,
     settle_rows_of_the_ended,
@@ -144,6 +144,18 @@ from app.services.wiring.upstream import (
 )
 from app.services.wiring.upstream import (
     _raise_if_token_refused as _raise_if_token_refused,
+)
+from app.services.wiring_step import (
+    SESSION_ACTIONS,
+    StartedStep,
+    keep_l3_step,
+    lose_l3_step,
+    owe_a_started_step,
+    start_l1_step,
+    start_l2_removal,
+    start_l3_step,
+    start_vlan_create,
+    start_vlan_delete,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -319,6 +331,12 @@ def wiring_uncleared_port_action_reason(action: str) -> str:
     """The pinned reason `_run_driver_with_retry` answers for a port action that holds
     no clearance for the ports it names (BB-PROT-3): no driver child is started."""
     return f"{WIRING_UNRESOLVABLE_REASON}: {action} not cleared by the protected-port check"
+
+
+def wiring_unstarted_action_reason(action: str) -> str:
+    """The pinned reason `_run_driver_with_retry` answers for a change no start was committed
+    for (WIRE-STEP-1): no driver child is started."""
+    return f"{WIRING_UNRESOLVABLE_REASON}: {action} was not recorded before its call"
 
 
 def _wiring_port_decision(
@@ -2319,6 +2337,7 @@ async def _run_driver_with_retry(
     *,
     device_id: uuid.UUID,
     clearance: PortClearance | None = None,
+    step: StartedStep | None = None,
 ) -> tuple[bool, int, str | None, dict | None]:
     """Run one driver action in the sandbox with bounded in-line retry/backoff.
 
@@ -2360,10 +2379,30 @@ async def _run_driver_with_retry(
     is installed or started: the answer is (False, 0,
     `wiring_uncleared_port_action_reason(action)`, None) and an ERROR
     `wiring_port_action_uncleared` is logged.
+
+    Every action but a session's `login` and `logout` changes the switch, and runs only under
+    the `step` whose start was committed for it (`wiring_step`, WIRE-STEP-1). Without one that
+    admits the action, the device, and the ports, nothing is installed or started either: the
+    answer is (False, 0, `wiring_unstarted_action_reason(action)`, None) and an ERROR
+    `wiring_action_without_a_start` is logged.
     """
     from app.services.driver_sandbox import driver_raised_text
 
     device = str(device_id)
+    if action not in SESSION_ACTIONS and (
+        step is None or not step.admits(action, device_id, method_kwargs)
+    ):
+        logger.error(
+            "Wiring driver call %s on device %s refused: no ledger row was written for it first",
+            action,
+            device,
+            extra={
+                "action": "wiring_action_without_a_start",
+                "driver_action": action,
+                "device_id": device,
+            },
+        )
+        return False, 0, wiring_unstarted_action_reason(action), None
     if action in PORT_ACTIONS and (
         clearance is None
         or not clearance.admits(action, device_id, named_ports(None, None, method_kwargs))
@@ -2486,24 +2525,23 @@ async def _apply_wiring_pairs(
     with `retry_row_ids`: each retried row is claimed by a compare-and-swap on
     `claimed_until` immediately before its own driver call, and a row another channel
     already holds is not driven at all. The reconcile path passes neither; it drives the
-    intended set, not a loaded FAILED row, and holds a pair's FAILED row through `parks`.
+    intended set, not a loaded FAILED row, and its starts claim the rows (WIRE-STEP-1).
 
     `parks` (issue #1823) is passed only by the wiring_changed reconcile: the stale
     FAILED builds it settles (WIRE-STALE-1), keyed by (switch_id, canonical pair). Each
     is parked and held (`wiring_claim.RemovalParks.park`) at its own step on its switch,
-    right before its pair_needs_release gate (after the switch's login and the
+    right before its disconnect is started (after the switch's login and the
     removals before it, or right before the failure write on a switch that cannot be
     driven or whose login failed), and a declined park drives and writes nothing for
     the pair. So the hold covers the row's own removal, however long the switches
-    ahead of it took. Its ledger also holds the FAILED row of each pair the reconcile
-    connects, at the same step (`hold_l1_build`, issue #2283): a pair whose row a retry
-    pass is driving at that moment is left to that pass, driven and written nothing for.
+    ahead of it took. A pair whose row another pass is driving at that moment is left to
+    that pass, driven and written nothing for (issue #2283, WIRE-STEP-2).
 
-    A release admitted by `pair_needs_release` is settled with no driver call when a newer
-    row of another reservation holds one of its ports (`settle_release_if_port_held`,
-    issue #2283). The reconcile and the teardown ask right after that gate; a retry pass
-    asks once it holds the row's claim, right before the disconnect
-    (`_apply_one_port_action`), and asked it of the rows it loaded before this call too.
+    A release may be settled with no driver call (`settle_release_if_port_held`, issue #2283,
+    WIRE-LEDGER-16). The reconcile and the
+    teardown ask at the row's own step; a retry pass asks once it holds the row's claim, right
+    before the disconnect (`start_l1_step`), and it asked before this call too, of the rows it
+    loaded.
 
     `holds` (issue #1823) is passed only by the terminal teardown, whose parks ran
     before this apply: at the start of each switch, before its reads, the holds of the
@@ -2522,7 +2560,7 @@ async def _apply_wiring_pairs(
     it was; either way the pair is dropped before any switch is read, so a switch left
     with no pair loads no driver.
     Each connect is driven with the clearance that decision gave, and each disconnect
-    with a ledger-undo clearance taken after its `pair_needs_release` gate, so a
+    with a ledger-undo clearance, for the ledger row its start finds, so a
     release never needs the read.
     """
     from datetime import datetime, timezone
@@ -2537,8 +2575,6 @@ async def _apply_wiring_pairs(
     )
     from app.services.l1_assignment_service import (
         canonical_port_pair,
-        hold_l1_build,
-        is_pair_active,
         pair_needs_release,
         record_l1_failed,
         settle_release_if_port_held,
@@ -2547,33 +2583,29 @@ async def _apply_wiring_pairs(
 
     res_uuid = uuid.UUID(reservation_id)
     retry_ids = retry_row_ids or {}
+    # The ledger of the save or the teardown this apply runs in; None in a retry.
+    pass_holds = parks.holds if parks is not None else holds
 
     def _retry_id(switch_id: str, port_a: str, port_b: str) -> uuid.UUID | None:
         return retry_ids.get((switch_id, *canonical_port_pair(port_a, port_b)))
 
-    async def _release_is_due(db, switch_id: str, port_a: str, port_b: str) -> bool:
+    async def _may_release(db, switch_id: str, port_a: str, port_b: str) -> bool:
         # Issue #1823: a stale build the reconcile settles is parked and held here, at its
         # own step, so its hold starts at its own removal.
-        if not await park_planned(
-            parks,
-            db,
-            (switch_id, *canonical_port_pair(port_a, port_b)),
-            holds=holds,
-            model=L1ConnectionAssignment,
-        ):
+        key = (switch_id, *canonical_port_pair(port_a, port_b))
+        if not await park_planned(parks, db, key, holds=holds, model=L1ConnectionAssignment):
             return False
-        if not await pair_needs_release(db, res_uuid, uuid.UUID(switch_id), port_a, port_b):
-            # Nothing believed live for this pair (already released, never applied, or a
-            # FAILED row whose intended is ACTIVE): an idempotent no-op.
-            return False
-        # A retry pass (`claims`) asks under the row's own claim (_apply_one_port_action).
+        # A retry pass (`claims`) asks under the row's own claim (`start_l1_step`).
         return claims is not None or not await settle_release_if_port_held(
             db, res_uuid, uuid.UUID(switch_id), port_a, port_b
         )
 
-    async def _may_build(db, switch_id: str, port_a: str, port_b: str) -> bool:
-        return parks is None or await hold_l1_build(
-            db, res_uuid, uuid.UUID(switch_id), port_a, port_b, parks.holds
+    async def _release_is_due(db, switch_id: str, port_a: str, port_b: str) -> bool:
+        # For a failure that is recorded with nothing driven: nothing believed live for the pair
+        # (already released, never applied, or a FAILED row whose intended is ACTIVE) is an
+        # idempotent no-op. A disconnect's start judges that itself, under the row's lock.
+        return await _may_release(db, switch_id, port_a, port_b) and await pair_needs_release(
+            db, res_uuid, uuid.UUID(switch_id), port_a, port_b
         )
 
     # Protected ports (BB-PROT-3): one read for every switch with a build, before any
@@ -2618,6 +2650,7 @@ async def _apply_wiring_pairs(
                     intended="ACTIVE",
                     row_id=_retry_id(switch_id, port_a, port_b),
                     claims=claims,
+                    holds=pass_holds,
                 )
 
     await record_unpaired_hops(res_uuid, unresolvable, get_db_session)
@@ -2669,8 +2702,6 @@ async def _apply_wiring_pairs(
         if load_error is not None or driver_path is None:
             async with get_db_session() as db:
                 for port_a, port_b, phys in build_pairs:
-                    if not await _may_build(db, switch_id, port_a, port_b):
-                        continue
                     await record_l1_failed(
                         db,
                         res_uuid,
@@ -2683,6 +2714,7 @@ async def _apply_wiring_pairs(
                         intended="ACTIVE",
                         row_id=_retry_id(switch_id, port_a, port_b),
                         claims=claims,
+                        holds=pass_holds,
                     )
                 for port_a, port_b, phys in release_pairs:
                     if await _release_is_due(db, switch_id, port_a, port_b):
@@ -2698,6 +2730,7 @@ async def _apply_wiring_pairs(
                             intended="RELEASED",
                             row_id=_retry_id(switch_id, port_a, port_b),
                             claims=claims,
+                            holds=pass_holds,
                         )
             continue
 
@@ -2738,8 +2771,6 @@ async def _apply_wiring_pairs(
                 # would have applied on this switch is parked FAILED with the attempts,
                 # tagged with the direction it was going (issue #369).
                 for port_a, port_b, phys in build_pairs:
-                    if not await _may_build(db, switch_id, port_a, port_b):
-                        continue
                     await record_l1_failed(
                         db,
                         res_uuid,
@@ -2752,6 +2783,7 @@ async def _apply_wiring_pairs(
                         intended="ACTIVE",
                         row_id=_retry_id(switch_id, port_a, port_b),
                         claims=claims,
+                        holds=pass_holds,
                     )
                 for port_a, port_b, phys in release_pairs:
                     if await _release_is_due(db, switch_id, port_a, port_b):
@@ -2767,13 +2799,14 @@ async def _apply_wiring_pairs(
                             intended="RELEASED",
                             row_id=_retry_id(switch_id, port_a, port_b),
                             claims=claims,
+                            holds=pass_holds,
                         )
                 continue
 
             # Release-before-build. Disconnect the released pairs first so a moved
             # cable frees its port before the rebuild claims it.
             for port_a, port_b, phys in release_pairs:
-                if not await _release_is_due(db, switch_id, port_a, port_b):
+                if not await _may_release(db, switch_id, port_a, port_b):
                     continue
                 await _apply_one_port_action(
                     db,
@@ -2790,20 +2823,15 @@ async def _apply_wiring_pairs(
                     phys,
                     retry_row_id=_retry_id(switch_id, port_a, port_b),
                     claims=claims,
-                    # The gate above found the ledger row this disconnect undoes.
+                    # Its start finds the ledger row this disconnect undoes, or drives nothing.
                     clearance=_wiring_undo_clearance(
                         "disconnect_ports", switch_id, (port_a, port_b)
                     ),
+                    holds=pass_holds,
                 )
 
             # Build the built pairs.
             for port_a, port_b, phys in build_pairs:
-                if not await _may_build(db, switch_id, port_a, port_b):
-                    continue
-                if await is_pair_active(db, res_uuid, switch_uuid, port_a, port_b):
-                    # Convergent replay: the pair is already ACTIVE for this
-                    # reservation, so the build is a no-op success, not a driver call.
-                    continue
                 await _apply_one_port_action(
                     db,
                     "connect_ports",
@@ -2820,6 +2848,7 @@ async def _apply_wiring_pairs(
                     retry_row_id=_retry_id(switch_id, port_a, port_b),
                     claims=claims,
                     clearance=build_clearances.get((switch_id, port_a, port_b)),
+                    holds=pass_holds,
                 )
 
             # Logout once per switch.
@@ -2853,71 +2882,6 @@ async def _apply_wiring_pairs(
             )
 
 
-async def _claimed_release_is_due(
-    db, model, row_id: uuid.UUID | None, claims: "WiringRowClaims | None", settle
-) -> bool:
-    """Check a release row a retry pass claimed, before its driver call; True when the call is
-    due (WIRE-LEDGER-16).
-
-    A batch is driven row by row, so this is asked for each row at its own step. `settle` is
-    the layer's rule at the call: it releases the row with no driver call and answers True
-    when that rule settles it. It runs in `write_guard`, under the claim the pass just took,
-    and a settled row joins `claims.superseded`. A row the pass no longer holds is not driven
-    (`claims.lost`). True with nothing asked when no retry pass drives the row: the reconcile
-    and the teardown make their own check at the row's step.
-    """
-    from app.services.wiring_claim import write_guard
-
-    if claims is None or row_id is None:
-        return True
-    async with write_guard(db, model, row_id, claims) as writable:
-        settled = writable and await settle()
-    if settled:
-        claims.superseded.add(row_id)
-    return writable and not settled
-
-
-async def _port_action_may_start(
-    db,
-    intended: str,
-    res_uuid: uuid.UUID,
-    switch_uuid: uuid.UUID,
-    port_a: str,
-    port_b: str,
-    retry_row_id: uuid.UUID | None,
-    claims: "WiringRowClaims | None",
-) -> bool:
-    """Whether `_apply_one_port_action` may store its run and ask the switch.
-
-    A retry pass (`claims`) takes its row, and a removal is checked under that claim. A save's
-    connect is not started once the reservation has ended, since a hop's row of the key may be
-    settled by then as never driven (WIRE-RETRY-33), unless an earlier connect of the key may
-    have landed (`may_have_been_driven`): the save drives that one on, and the record parks it
-    for its disconnect (WIRE-LEDGER-4, WIRE-LEDGER-17). True for a save's connect leaves the
-    wiring state held, and the caller's commit of the run ends that, so a freeze comes after the
-    run is stored."""
-    from app.services.l1_assignment_service import hold_wiring_state, settle_release_if_port_held
-
-    if claims is not None and not await claims.claim(
-        db, L1ConnectionAssignment, retry_row_id, intended=intended
-    ):
-        return False
-    if intended == "RELEASED":
-        return await _claimed_release_is_due(
-            db,
-            L1ConnectionAssignment,
-            retry_row_id,
-            claims,
-            lambda: settle_release_if_port_held(db, res_uuid, switch_uuid, port_a, port_b),
-        )
-    if claims is not None or not await hold_wiring_state(db, res_uuid):
-        return True
-    if await may_have_been_driven(db, res_uuid, switch_uuid, port_a, port_b):
-        return True
-    await db.commit()
-    return False
-
-
 async def _apply_one_port_action(
     db,
     action: str,
@@ -2934,6 +2898,7 @@ async def _apply_one_port_action(
     retry_row_id: uuid.UUID | None = None,
     claims: "WiringRowClaims | None" = None,
     clearance: PortClearance | None = None,
+    holds: "ParkHolds | None" = None,
 ) -> None:
     """Apply one connect/disconnect cross-connect, flipping its assignment row.
 
@@ -2955,12 +2920,18 @@ async def _apply_one_port_action(
     same way. The claim is per row and taken HERE, not at selection, because a selected
     batch is driven sequentially behind a per-switch login and the last row of a
     batch can reach its driver call minutes after selection. A disconnect is then checked
-    under that claim (`_claimed_release_is_due`, WIRE-LEDGER-16): one the port rule settles,
-    as the ledger stands then, makes no execution_run and no driver call.
+    under that claim (`wiring_step._is_settled_under_the_claim`, WIRE-LEDGER-16): one the
+    port rule settles, as the ledger stands then, makes no execution_run and no driver call.
 
     `clearance` (BB-PROT-3, BB-PROT-4) is the protected-port clearance the caller got
     for this action, switch, and pair; it is handed to `_run_driver_with_retry`, which
     starts no driver child without one that admits the call.
+
+    The pair's row is committed before the run and the call, in every pass
+    (`start_l1_step`, WIRE-STEP-1), and the outcome is recorded on that row. A start that is
+    refused (the pair is connected already, another pass drives it, the reservation has ended)
+    returns with nothing driven; `holds`, the ledger of a save or a teardown, is told of a
+    drive the other way.
     """
     from datetime import datetime, timezone
 
@@ -2974,16 +2945,26 @@ async def _apply_one_port_action(
         record_l1_failed,
         release_l1_connection,
     )
+    from app.services.wiring_claim import WiringRowClaims
 
     # The direction this call drives (issue #1496): the claim requires the row to
     # intend it, and a failure write records it (WIRE-LEDGER-5).
     intended = "ACTIVE" if action == "connect_ports" else "RELEASED"
-    if not await _port_action_may_start(
-        db, intended, res_uuid, switch_uuid, port_a, port_b, retry_row_id, claims
-    ):
+    claims = claims if claims is not None else WiringRowClaims()
+    step = await start_l1_step(
+        db,
+        res_uuid,
+        switch_uuid,
+        (port_a, port_b),
+        intended,
+        claims=claims,
+        row_id=retry_row_id,
+        holds=holds,
+        physical_connection_id=phys,
+    )
+    if step is None:
         return
 
-    redacted = redact_context_for_logging(context, password_keys)
     port_kwargs = {"port_a": port_a, "port_b": port_b}
     run = await create_execution_run(
         db,
@@ -2992,7 +2973,7 @@ async def _apply_one_port_action(
         driver_sha256,
         action,
         WIRING_SYSTEM_USER,
-        redacted,
+        redact_context_for_logging(context, password_keys),
         res_uuid,
         port_a,
         port_b,
@@ -3008,29 +2989,18 @@ async def _apply_one_port_action(
         method_kwargs=port_kwargs,
         device_id=switch_uuid,
         clearance=clearance,
+        step=step,
     )
-    if ok:
-        await store_run_result(
-            db,
-            run,
-            "SUCCESS",
-            output=json.dumps(result["output"], default=str) if result else None,
-            started_at=started,
-            completed_at=datetime.now(timezone.utc),
-        )
-        if action == "connect_ports":
-            await record_l1_connect(db, res_uuid, switch_uuid, port_a, port_b, phys)
-        else:
-            await release_l1_connection(db, res_uuid, switch_uuid, port_a, port_b)
-    else:
-        await store_run_result(
-            db,
-            run,
-            "FAILED",
-            error=err,
-            started_at=started,
-            completed_at=datetime.now(timezone.utc),
-        )
+    await store_run_result(
+        db,
+        run,
+        "SUCCESS" if ok else "FAILED",
+        output=json.dumps(result["output"], default=str) if ok and result else None,
+        error=None if ok else err,
+        started_at=started,
+        completed_at=datetime.now(timezone.utc),
+    )
+    if not ok:
         await record_l1_failed(
             db,
             res_uuid,
@@ -3041,8 +3011,14 @@ async def _apply_one_port_action(
             err,
             phys,
             intended=intended,
-            row_id=retry_row_id,
+            row_id=step.row_id,
             claims=claims,
+        )
+    elif action == "connect_ports":
+        await record_l1_connect(db, res_uuid, switch_uuid, port_a, port_b, phys)
+    else:
+        await release_l1_connection(
+            db, res_uuid, switch_uuid, port_a, port_b, row_id=step.row_id, claims=claims
         )
 
 
@@ -3153,12 +3129,14 @@ async def _derive_l2_definition_scope(
 async def _run_vlan_definition_op(
     switch_id: str,
     action: str,
-    vlan_id: int,
-    res_uuid: uuid.UUID,
+    allocation: VlanAssignment,
     ctx: UpstreamReader | ReleasePassReads,
     get_db_session,
 ) -> tuple[bool, int, str | None, bool]:
-    """Drive one create_vlan/delete_vlan definition op on a switch (issue #442).
+    """Drive one create_vlan/delete_vlan definition op of `allocation` on a switch (issue
+    #442). Its start (`start_vlan_create`, `start_vlan_delete`) comes before the run and the
+    login: an allocation released since the caller read it gets no create, answered as
+    (False, 0, JOIN_LOST_ALLOCATION_RELEASED, False).
 
     `ctx` is the event's UpstreamReader for a create, and the release pass's
     ReleasePassReads view for a delete (issue #1358); only get_device and
@@ -3190,6 +3168,7 @@ async def _run_vlan_definition_op(
         store_run_result,
         vlan_create_reported_created,
     )
+    from app.services.l2_membership_service import JOIN_LOST_ALLOCATION_RELEASED
 
     switch_uuid = uuid.UUID(switch_id)
     switch_data = await ctx.get_device(switch_id)
@@ -3204,7 +3183,7 @@ async def _run_vlan_definition_op(
     driver_sha256 = switch_data.get("driver_sha256", "unknown")
     driver_filename = switch_data.get("driver_filename", "driver.zip")
     connection_type = switch_data.get("connection_type", "Layer 2 Switch")
-    context = build_context(switch_data, switch_uuid, WIRING_SYSTEM_USER, res_uuid)
+    context = build_context(switch_data, switch_uuid, WIRING_SYSTEM_USER, allocation.reservation_id)
     password_keys = extract_password_keys(template_data, context)
     async with get_db_session() as db:
         try:
@@ -3216,8 +3195,14 @@ async def _run_vlan_definition_op(
             return False, load_attempts, reason, False
 
     redacted = redact_context_for_logging(context, password_keys)
-    method_kwargs = {"vlan_id": vlan_id}
+    method_kwargs = {"vlan_id": allocation.vlan_id}
     async with get_db_session() as db:
+        if action == "create_vlan":
+            step = await start_vlan_create(db, allocation.id, switch_id)
+        else:
+            step = await start_vlan_delete(db, allocation.id, switch_id)
+        if step is None:
+            return False, 0, JOIN_LOST_ALLOCATION_RELEASED, False
         run = await create_execution_run(
             db,
             switch_uuid,
@@ -3226,7 +3211,7 @@ async def _run_vlan_definition_op(
             action,
             WIRING_SYSTEM_USER,
             redacted,
-            res_uuid,
+            allocation.reservation_id,
             method_kwargs=method_kwargs,
             initiator=RunInitiator.WIRING,
         )
@@ -3252,6 +3237,7 @@ async def _run_vlan_definition_op(
             password_keys,
             method_kwargs=method_kwargs,
             device_id=switch_uuid,
+            step=step,
         )
         await store_run_result(
             db,
@@ -3282,7 +3268,9 @@ async def _undo_unrecorded_definition(
     the allocation `row` was released meanwhile (issue #1413).
 
     The release winner deletes only the switches it read in defined_switch_ids, and this
-    switch was never added there, so this is the one delete it gets. It runs only when
+    switch was never added there, so this is the one delete it gets. The start of that delete
+    lists the switch on the released allocation, and a delete that succeeded takes it off
+    again, so a VLAN that stays is listed (WIRE-VLAN-12). It runs only when
     that create_vlan reported that it created the VLAN (`created`, issue #1769): a VLAN
     that was already on the switch, or a create whose driver could not tell, is left in
     place with one line logged with the action `vlan_define_undo_skipped_not_created`,
@@ -3295,7 +3283,11 @@ async def _undo_unrecorded_definition(
     the definition lingers, as with a release's failed delete. Anything else raised
     propagates, as from the create before it.
     """
-    from app.services.vlan_service import FabricResolver, find_superseding_allocation
+    from app.services.vlan_service import (
+        FabricResolver,
+        find_superseding_allocation,
+        trim_allocation_definitions,
+    )
 
     if not created:
         logger.info(
@@ -3339,9 +3331,12 @@ async def _undo_unrecorded_definition(
         )
         return
     ok, _attempts, err, _created = await _run_vlan_definition_op(
-        switch_id, "delete_vlan", row.vlan_id, row.reservation_id, ctx, get_db_session
+        switch_id, "delete_vlan", row, ctx, get_db_session
     )
-    if not ok:
+    if ok:
+        async with get_db_session() as db:
+            await trim_allocation_definitions(db, row.id, [switch_id])
+    else:
         logger.error(
             "delete_vlan undoing VLAN %d on switch %s (allocation %s released meanwhile) "
             "failed: %s; the empty VLAN definition lingers on the switch",
@@ -3387,7 +3382,6 @@ async def _define_pending_for_allocations(
     are still driven on that number, and each loses at the join's guard and is undone
     like any lost join (_undo_lost_join).
     """
-    from app.models.vlan_assignment import VlanAssignment
     from app.services.l2_membership_service import JOIN_LOST_ALLOCATION_RELEASED
     from app.services.vlan_service import record_allocation_defined
 
@@ -3415,7 +3409,7 @@ async def _define_pending_for_allocations(
         ]
         for index, switch_id in enumerate(pending):
             ok, attempts, err, created = await _run_vlan_definition_op(
-                switch_id, "create_vlan", row.vlan_id, row.reservation_id, ctx, get_db_session
+                switch_id, "create_vlan", row, ctx, get_db_session
             )
             if ok:
                 async with get_db_session() as db:
@@ -3489,7 +3483,6 @@ async def _refresh_allocation_scopes(
     the accepted bounded lingering. A fabric lookup that cannot be answered raises
     TransientUpstreamError (fail closed, no stand-in fabric).
     """
-    from app.models.vlan_assignment import VlanAssignment
     from app.services.vlan_service import FabricResolver, allocation_anchor_switches
 
     resolver = resolver if resolver is not None else FabricResolver()
@@ -3534,7 +3527,6 @@ async def _vlan_ids_for(
     at, ACTIVE or RELEASED alike (a RELEASED allocation still carries the number the
     hardware was configured with), so the driver call names the right VLAN.
     """
-    from app.models.vlan_assignment import VlanAssignment
 
     if not vlan_assignment_ids:
         return {}
@@ -3557,7 +3549,6 @@ async def _log_kept_allocation(db, va_id: uuid.UUID) -> None:
     (WIRE-VLAN-4), `vlan_release_lost_race` when another pass released it (that pass owns its
     delete_vlan). An allocation its ACTIVE members alone keep is the ordinary case, and says
     nothing."""
-    from app.models.vlan_assignment import VlanAssignment
 
     failed_row = (
         select(L2PortAssignment.id)
@@ -3665,7 +3656,6 @@ async def _release_orphaned_allocations(
     here and propagates to the caller, as everywhere else in this module: it is not
     specific to one allocation.
     """
-    from app.models.vlan_assignment import VlanAssignment
     from app.services.vlan_service import (
         FabricResolver,
         find_superseding_allocation,
@@ -3740,7 +3730,7 @@ async def _release_orphaned_allocations(
         for index, switch_id in enumerate(targets):
             try:
                 ok, _attempts, err, _created = await _run_vlan_definition_op(
-                    switch_id, "delete_vlan", row.vlan_id, row.reservation_id, reads, get_db_session
+                    switch_id, "delete_vlan", row, reads, get_db_session
                 )
             except TransientUpstreamError as exc:
                 # Issue #1209: this allocation only. The switch read failed before any
@@ -3978,8 +3968,8 @@ async def _apply_l2_memberships(
     """Apply an L2 membership reconcile: leave the removed ports, then join the added ones.
 
     `removes`/`adds` are dicts with switch_device_id, port, vlan_assignment_id, vlan_id.
-    Per switch: login once, drive remove_from_vlan for each removed membership still
-    believed live (membership_needs_remove gate), then add_to_vlan for each added
+    Per switch: login once, drive remove_from_vlan for each removed membership whose row
+    still owes it (`start_l2_removal`), then add_to_vlan for each added
     membership not already ACTIVE (is_membership_active gate; a retried pending join it
     gates out beside an ACTIVE row on another allocation is settled there, issue #2176),
     then logout. Every driver
@@ -4030,7 +4020,7 @@ async def _apply_l2_memberships(
     `parks` (issue #1823) is passed only by the wiring_changed reconcile: the stale
     FAILED joins it settles (WIRE-STALE-2), keyed by (switch_id, port, allocation id).
     Each is parked and held (`wiring_claim.RemovalParks.park`) at its own step on its
-    switch, right before its membership_needs_remove gate (after the define pre-pass,
+    switch, right before its removal is started (after the define pre-pass,
     the switch's login, and the removes before it, or right before the failure write on
     a switch that cannot be driven or whose login failed). A declined park drives and
     writes nothing for that remove, and its allocation joins the emptied-allocation
@@ -4055,7 +4045,7 @@ async def _apply_l2_memberships(
         redact_context_for_logging,
         store_run_result,
     )
-    from app.services.l2_membership_service import membership_needs_remove, membership_owes_undo
+    from app.services.l2_membership_service import membership_owes_undo
     from app.services.wiring_claim import park_planned, switch_walk_budget
 
     res_uuid = uuid.UUID(reservation_id)
@@ -4232,10 +4222,6 @@ async def _apply_l2_memberships(
                 # here, at its own step, so its hold starts at its own removal.
                 if not await _may_remove(db, r):
                     continue
-                if not await membership_needs_remove(
-                    db, res_uuid, switch_uuid, r["port"], r["vlan_assignment_id"]
-                ):
-                    continue
                 await _apply_one_vlan_action(
                     db,
                     "remove_from_vlan",
@@ -4251,7 +4237,7 @@ async def _apply_l2_memberships(
                     r["vlan_assignment_id"],
                     retry_row_id=r.get("row_id"),
                     claims=claims,
-                    # The gate above found the ledger row this removal undoes.
+                    # Its start finds the ledger row this removal undoes, or drives nothing.
                     clearance=_wiring_undo_clearance("remove_from_vlan", switch_id, (r["port"],)),
                     holds=pass_holds,
                 )
@@ -4328,6 +4314,7 @@ async def _drive_vlan_call(
     method_kwargs: dict,
     *,
     clearance: PortClearance | None,
+    step: StartedStep,
 ) -> tuple[bool, int, str | None]:
     """Drive one add_to_vlan or remove_from_vlan as an execution run of its own: the run
     row, the call (`_run_driver_with_retry`, gated on the driver RESULT, Decision 3), and
@@ -4362,6 +4349,7 @@ async def _drive_vlan_call(
         method_kwargs=method_kwargs,
         device_id=switch_uuid,
         clearance=clearance,
+        step=step,
     )
     await store_run_result(
         db,
@@ -4386,6 +4374,8 @@ async def _undo_lost_join(
     res_uuid: uuid.UUID,
     port: str,
     vlan_id: int,
+    *,
+    step: StartedStep,
 ) -> bool:
     """Remove the port of a join that lost to the release of its allocation from the
     number its add_to_vlan used (issue #1413); True when the port is known not to be left
@@ -4429,6 +4419,7 @@ async def _undo_lost_join(
         {"port": port, "vlan_id": vlan_id},
         # The join this removes was just recorded on the row it undoes (BB-PROT-4).
         clearance=_wiring_undo_clearance(action, switch_uuid, (port,)),
+        step=step,
     )
     if not ok:
         logger.error(
@@ -4443,43 +4434,6 @@ async def _undo_lost_join(
     return ok
 
 
-async def _vlan_removal_is_due(
-    db,
-    port_key: tuple[uuid.UUID, uuid.UUID, str],
-    row_id: uuid.UUID | None,
-    vlan_assignment_id,
-    vlan_id: int,
-    claims: "WiringRowClaims | None",
-) -> bool:
-    """The three checks before one removal's driver call in `_apply_one_vlan_action`, for the
-    port `port_key` names, (reservation, switch, port): the retry's claim on the row, then,
-    under it, that no other pass is joining the port in the same number (WIRE-L2-10: the claim
-    is given back, and a later pass drives the removal), and the own-number rule. True when the
-    call is due. A save (no `claims`) makes these checks at the row's park, and a teardown all
-    but the second, since a join that lands after its removal is owed as one more."""
-    from app.services.l2_membership_service import settle_removal_if_number_held
-
-    if claims is None or row_id is None:
-        return True
-    if not await claims.claim(db, L2PortAssignment, row_id, intended="RELEASED"):
-        return False
-    # Read after the claim's commit: a start that was under way has committed, since both
-    # write under the lock of this row, and a later one finds the claim.
-    rows = await live_rows_of_port(db, *port_key, lock=False)
-    beside = [row for row in rows if row.id != row_id]
-    if await another_pass_drives(db, beside, toward="RELEASED", allocation_id=vlan_assignment_id):
-        await claims.give_back(db, L2PortAssignment, row_id)
-        return False
-
-    async def _settle_removal() -> bool:
-        row = await db.get(L2PortAssignment, row_id, populate_existing=True)
-        return row.vlan_assignment_id == vlan_assignment_id and (
-            await settle_removal_if_number_held(db, row, vlan_id, own_claim=claims.held.get(row_id))
-        )
-
-    return await _claimed_release_is_due(db, L2PortAssignment, row_id, claims, _settle_removal)
-
-
 async def _record_vlan_removal(
     db,
     res_uuid: uuid.UUID,
@@ -4487,20 +4441,16 @@ async def _record_vlan_removal(
     port: str,
     vlan_assignment_id,
     *,
-    own_claim: datetime | None,
-    holds: "ParkHolds | None",
+    row_id: uuid.UUID,
+    own_claim: datetime,
 ) -> None:
-    """Record a remove_from_vlan that succeeded, on the port's row of the allocation it drove.
+    """Record a remove_from_vlan that succeeded, on `row_id`, the row its start wrote.
     A row that owed a lost join's undo there becomes a pending join again
     (`settle_undone_join`, issue #1413); every other one is released. A row now on another
     allocation, moved there after the removal was planned, is left as it is, and so is one
-    another pass holds (WIRE-L2-10): `own_claim` is a retry's stamp on the row, and `holds` the
-    ledger that has a save's or a teardown's."""
+    another pass holds (WIRE-L2-10): `own_claim` is the stamp of the removal's start."""
     from app.services.l2_membership_service import release_l2_membership, settle_undone_join
 
-    if holds is not None:
-        key = (str(switch_uuid), port, str(vlan_assignment_id))
-        own_claim = holds.stamp_of(L2PortAssignment, key)
     if await settle_undone_join(
         db,
         res_uuid,
@@ -4516,6 +4466,7 @@ async def _record_vlan_removal(
         switch_uuid,
         port,
         expected_vlan_assignment_id=vlan_assignment_id,
+        row_id=row_id,
         own_claim=own_claim,
     )
 
@@ -4555,7 +4506,7 @@ async def _apply_one_vlan_action(
     a row another pass holds returns without an execution_run, a driver call, or a ledger
     write, and so does a row that no longer intends this action's direction (issue #1496).
     `holds` is told of such a drive of a save's port. A removal is then checked under that
-    claim, as a disconnect is (`_claimed_release_is_due`), by the own-number rule alone
+    claim, as a disconnect is, by the own-number rule alone
     (`settle_removal_if_number_held`): it is settled with no driver call when an ACTIVE
     membership on the port holds the number it names, while its row is on the allocation
     it names. A membership in another number does not settle it: a removal touches only
@@ -4580,11 +4531,9 @@ async def _apply_one_vlan_action(
     # The direction this call drives (issue #1496): the claim requires the row to
     # intend it, and a failure write records it (WIRE-LEDGER-5).
     intended = "ACTIVE" if action == "add_to_vlan" else "RELEASED"
+    claims = claims if claims is not None else WiringRowClaims()
     if action == "add_to_vlan":
-        # WIRE-L2-9: the row is committed under its claim before the switch is asked, and
-        # the outcome is recorded on that row.
-        claims = claims if claims is not None else WiringRowClaims()
-        retry_row_id = await l2_join_start.start_l2_join(
+        step = await l2_join_start.start_l2_join(
             db,
             res_uuid,
             vlan_assignment_id,
@@ -4594,11 +4543,18 @@ async def _apply_one_vlan_action(
             row_id=retry_row_id,
             holds=holds,
         )
-        if retry_row_id is None:
-            return
-    elif not await _vlan_removal_is_due(
-        db, (res_uuid, switch_uuid, port), retry_row_id, vlan_assignment_id, vlan_id, claims
-    ):
+    else:
+        step = await start_l2_removal(
+            db,
+            res_uuid,
+            switch_uuid,
+            port,
+            (vlan_assignment_id, vlan_id),
+            claims=claims,
+            row_id=retry_row_id,
+            holds=holds,
+        )
+    if step is None:
         return
 
     method_kwargs = (
@@ -4609,7 +4565,7 @@ async def _apply_one_vlan_action(
     # What every call of this port in this switch session names, in the callees' order.
     session = (driver_path, context, password_keys, switch_uuid, driver_id, driver_sha256)
     ok, attempts, err = await _drive_vlan_call(
-        db, action, *session, res_uuid, port, method_kwargs, clearance=clearance
+        db, action, *session, res_uuid, port, method_kwargs, clearance=clearance, step=step
     )
     if ok:
         if action == "add_to_vlan":
@@ -4619,9 +4575,11 @@ async def _apply_one_vlan_action(
                 vlan_assignment_id,
                 switch_uuid,
                 port,
-                row_id=retry_row_id,
+                row_id=step.row_id,
                 claims=claims,
-                undo_lost_join=partial(_undo_lost_join, db, *session, res_uuid, port, vlan_id),
+                undo_lost_join=partial(
+                    _undo_lost_join, db, *session, res_uuid, port, vlan_id, step=step
+                ),
             )
             if holds is not None and left_to_another_pass(recorded):
                 holds.opposed.add(membership_key(recorded))
@@ -4632,8 +4590,8 @@ async def _apply_one_vlan_action(
                 switch_uuid,
                 port,
                 vlan_assignment_id,
-                own_claim=claims.held.get(retry_row_id) if claims is not None else None,
-                holds=holds,
+                row_id=step.row_id,
+                own_claim=claims.held[step.row_id],
             )
     else:
         await record_l2_failed(
@@ -4645,9 +4603,8 @@ async def _apply_one_vlan_action(
             attempts,
             err,
             intended=intended,
-            row_id=retry_row_id,
+            row_id=step.row_id,
             claims=claims,
-            holds=holds,
         )
 
 
@@ -5289,6 +5246,8 @@ async def _drive_l3_route(
     res_uuid: uuid.UUID,
     route: dict,
     supports_vrf: bool = False,
+    *,
+    step: StartedStep,
 ) -> tuple[bool, int, str | None]:
     """Drive one configure_route/remove_route call: create the execution_run row,
     run the sandbox call with result gating, and record the outcome.
@@ -5345,6 +5304,7 @@ async def _drive_l3_route(
         password_keys,
         method_kwargs=route_kwargs,
         device_id=switch_uuid,
+        step=step,
     )
     await store_run_result(
         db,
@@ -5358,6 +5318,223 @@ async def _drive_l3_route(
         completed_at=datetime.now(timezone.utc),
     )
     return ok, attempts, err
+
+
+class _LoadedL3Switch(NamedTuple):
+    """One switch of `_apply_l3_adjacency` with its driver loaded: what each of its driver calls
+    needs."""
+
+    res_uuid: uuid.UUID
+    switch_uuid: uuid.UUID
+    driver_id: uuid.UUID
+    driver_sha256: str
+    driver_path: str
+    context: dict
+    password_keys: set
+    redacted: dict
+    supports_vrf: bool
+
+
+async def _log_in_to_l3_switch(db, switch: _LoadedL3Switch) -> tuple[bool, int, str | None]:
+    """The login before one switch's route calls, with its run."""
+    from datetime import datetime, timezone
+
+    from app.services.execution_service import create_execution_run, store_run_result
+
+    run = await create_execution_run(
+        db,
+        switch.switch_uuid,
+        switch.driver_id,
+        switch.driver_sha256,
+        "login",
+        WIRING_SYSTEM_USER,
+        switch.redacted,
+        switch.res_uuid,
+        initiator=RunInitiator.WIRING,
+    )
+    started = datetime.now(timezone.utc)
+    ok, attempts, err, result = await _run_driver_with_retry(
+        switch.driver_path,
+        "login",
+        switch.context,
+        switch.password_keys,
+        device_id=switch.switch_uuid,
+    )
+    await store_run_result(
+        db,
+        run,
+        "SUCCESS" if ok else "FAILED",
+        output=json.dumps(result["output"], default=str) if ok and result else None,
+        error=None if ok else err,
+        started_at=started,
+        completed_at=datetime.now(timezone.utc),
+    )
+    return ok, attempts, err
+
+
+async def _log_out_of_l3_switch(db, switch: _LoadedL3Switch) -> tuple[bool, int, str | None]:
+    """The logout after one switch's route calls, with its run."""
+    from datetime import datetime, timezone
+
+    from app.services.execution_service import create_execution_run, store_run_result
+
+    run = await create_execution_run(
+        db,
+        switch.switch_uuid,
+        switch.driver_id,
+        switch.driver_sha256,
+        "logout",
+        WIRING_SYSTEM_USER,
+        switch.redacted,
+        switch.res_uuid,
+        initiator=RunInitiator.WIRING,
+    )
+    started = datetime.now(timezone.utc)
+    ok, attempts, err, result = await _run_driver_with_retry(
+        switch.driver_path,
+        "logout",
+        switch.context,
+        switch.password_keys,
+        device_id=switch.switch_uuid,
+    )
+    await store_run_result(
+        db,
+        run,
+        "SUCCESS" if ok else "FAILED",
+        output=json.dumps(result["output"], default=str)
+        if ok and result and result.get("output")
+        else None,
+        error=None if ok else err,
+        started_at=started,
+        completed_at=datetime.now(timezone.utc),
+    )
+    return ok, attempts, err
+
+
+async def _drive_l3_switch(
+    db,
+    switch: _LoadedL3Switch,
+    intended: str,
+    item: dict,
+    drive_sequence: list[tuple[str, dict]],
+    *,
+    routes: list[dict],
+    residue: list[dict],
+    step: StartedStep,
+    claims: "WiringRowClaims",
+    keep: Callable[..., Awaitable[bool]],
+) -> None:
+    """One switch of `_apply_l3_adjacency`, whose pin `step` has started: the login, the calls
+    of `drive_sequence` in order, the logout, and the record of what came of them. A call that
+    fails does not stop the ones after it; a failed login does, and so does a claim that is
+    lost: `keep` is asked before each call and before the record (`_keep_l3_pins`), and a
+    success is recorded only under the claim."""
+    from app.services.route_service import (
+        owe_routes_of_a_lost_drive,
+        record_route_failed,
+        union_routes,
+    )
+
+    switch_id = str(switch.switch_uuid)
+    if not await keep(db):
+        return
+    login_ok, login_attempts, login_err = await _log_in_to_l3_switch(db, switch)
+    if not login_ok:
+        # Nothing was asked of the switch, so the pin records what it did before.
+        await record_route_failed(
+            db,
+            switch.res_uuid,
+            switch_id,
+            union_routes(item.get("previous_routes"), routes, residue),
+            login_attempts,
+            f"driver login failed: {login_err}",
+            intended=intended,
+            row_id=step.row_id,
+            claims=claims,
+        )
+        return
+
+    switch_ok = True
+    switch_attempts = 0
+    switch_last_error: str | None = None
+
+    # Removals that did not confirm (issue #1001): with the routes this pass
+    # configured, they are what may still be installed if the switch fails.
+    unremoved: list[dict] = []
+    configured: list[dict] = []
+    for op_method, route in drive_sequence:
+        if not await keep(db):
+            break
+        if op_method == "configure_route":
+            configured.append(route)
+        ok, attempts, err = await _drive_l3_route(
+            db,
+            switch.switch_uuid,
+            switch.driver_id,
+            switch.driver_sha256,
+            switch.driver_path,
+            op_method,
+            switch.context,
+            switch.password_keys,
+            switch.redacted,
+            switch.res_uuid,
+            route,
+            switch.supports_vrf,
+            step=step,
+        )
+        if not ok:
+            switch_ok = False
+            switch_attempts += attempts
+            switch_last_error = err
+            if op_method == "remove_route":
+                unremoved.append(route)
+    else:
+        if await keep(db):
+            await _log_out_of_l3_switch(db, switch)
+            if await keep(db):
+                if await _record_l3_outcome(
+                    db,
+                    switch.res_uuid,
+                    switch_id,
+                    intended,
+                    item,
+                    (switch_ok, switch_attempts, switch_last_error),
+                    routes=routes,
+                    unremoved=unremoved,
+                    step=step,
+                    claims=claims,
+                ):
+                    return
+                await keep(db, lost=True)
+    # The claim is lost: the pin is another pass's now.
+    await owe_routes_of_a_lost_drive(db, switch.res_uuid, switch_id, configured)
+
+
+async def _keep_l3_pins(
+    get_db_session,
+    step: StartedStep,
+    claims: "WiringRowClaims",
+    holds: "ParkHolds | None",
+    later: list[tuple[str, dict]],
+    db,
+    *,
+    lost: bool = False,
+) -> bool:
+    """Whether `_drive_l3_switch` may go on under `step` (`wiring_step.keep_l3_step`). First the
+    holds this pass has on the pins of the `later` switches, which only the terminal teardown
+    has, are renewed by the same margin. `lost`: the record found that it may not."""
+    from app.services.wiring_claim import l3_call_margin
+
+    if lost:
+        lose_l3_step(step, claims, holds)
+        return False
+
+    if holds is not None:
+        waiting = {str(item["device_id"]) for _direction, item in later}
+        await holds.renew(
+            get_db_session, RouteAssignment, waiting, claims.budget, margin=l3_call_margin()
+        )
+    return await keep_l3_step(db, step, claims, holds)
 
 
 async def _apply_l3_adjacency(
@@ -5395,7 +5572,7 @@ async def _apply_l3_adjacency(
 
     A clean provision records the switch ACTIVE (record_route_active); a clean
     removal releases the pin (release_route_membership); a clean reconcile advances
-    the pin to the new set (record_route_reconciled). A per-switch failure (any
+    the pin to the new set (record_route_active). A per-switch failure (any
     route failed, a login failure, or an undrivable switch) lands a FAILED row
     tagged with its direction (issue #369) and the pass continues (Decision 6,
     never NAKs). This one apply is shared by the reconcile and both retry
@@ -5410,26 +5587,14 @@ async def _apply_l3_adjacency(
     then configure_route for its set, in the one login/logout, so a rebuild never
     forgets a route an earlier failed pass left on the switch.
 
-    Review fix P2 (issue #34 phase 3 review, the #412 extension): both
-    record_route_reconciled and record_route_reconcile_failed are called with
-    `previous_routes` and compare it against the row's CURRENT `.routes` before
-    writing anything; a mismatch means a faster concurrent writer already moved
-    this row (reachable only with more than one process pulling the durable
-    wiring_changed consumer, EXECUTION_POLLER_ONLY), and the call is a logged,
-    silent no-op rather than downgrading or corrupting what the faster writer
-    established. See both functions' docstrings in route_service.py.
+    A reconcile item was computed from `previous_routes`. Its start (`start_l3_step`), and
+    `record_route_reconcile_failed` when nothing could be started, compare them with the
+    pin's current routes under its lock and do nothing when another writer moved the pin.
 
-    Direction scoping for a reconcile item (ADR 0014 addendum X3, ADR 0009 Decision
-    5): when the reservation's wiring is frozen at the START of processing this
-    switch, `remove_routes` still drives (a release is always permitted) and
-    `add_routes` does not; a frozen reconcile whose `remove_routes` is empty (only
-    additions) is skipped entirely with one INFO log, no driver call. Since freeze
-    is monotonic (never reverts), a reconcile that saw frozen at the start of this
-    switch's processing still sees it frozen at record time, so
-    record_route_reconciled parks the row FAILED intended RELEASED with the prior
-    routes this function hands it (a superset of what is left, which is safe: removing
-    an already-removed route is idempotent). One that saw it frozen only at record time
-    hands it the full target, and the parked pin keeps the prior routes and those.
+    Once the reservation's wiring is frozen no provision and no reconcile item is started,
+    its removals included: the terminal teardown removes what the pin records. One that was
+    started before goes on to its last route, and its record parks the pin FAILED intended
+    RELEASED with every route that may be installed (WIRE-STEP-2).
 
     `retry_row_ids` (issue #814) is passed ONLY by the retry channels, which call this
     per reservation and only ever with deprovisions/provisions (never reconciles): it
@@ -5447,9 +5612,8 @@ async def _apply_l3_adjacency(
     other retry channel already holds is skipped with no driver call and no ledger
     write, and so is a pin that no longer intends the item's direction (issue #1496). A
     reconcile item never carries a retry row id, so it never claims. The
-    claim's budget is `l3_pin_claim_budget` of the switch's drive sequence, counted
-    before the claim, so the one claim outlives the login, every route operation, and
-    the logout (issue #1482).
+    claim lasts `claim_budget()`, whatever the number of routes, and is renewed between
+    the switch's calls while this pass runs (`_keep_l3_pins`, WIRE-CLAIM-13).
 
     A provision's route set is deduplicated by route identity and then held to the
     per-switch route limit (issue #1493) before anything else is read: over the limit,
@@ -5477,36 +5641,30 @@ async def _apply_l3_adjacency(
     before this apply and whose deprovision of a parked pin carries the pin's id
     (`row_id`): at the start of each work item, after its gate and before its reads,
     the holds of the pins of that item and the items not started yet are renewed for
-    this item's walk (`wiring_claim.ParkHolds.renew`, `switch_walk_budget` of its
-    login, route operations, and logout), and an item whose pin the renewal found no
+    `claim_budget()` (`wiring_claim.ParkHolds.renew`), as they are again between this
+    item's calls (`_keep_l3_pins`), and an item whose pin the renewal found no
     longer held by this pass (`ParkHolds.is_lost`) is driven and written nothing for.
     """
-    from datetime import datetime, timezone
-
     from app.services.driver_loader import get_driver_metadata, load_driver
     from app.services.execution_service import (
         build_context,
-        create_execution_run,
         extract_password_keys,
         redact_context_for_logging,
-        store_run_result,
     )
-    from app.services.l1_assignment_service import get_wiring_state
     from app.services.route_service import (
         possibly_installed_routes,
-        record_route_active,
         record_route_failed,
         record_route_reconcile_failed,
-        record_route_reconciled,
-        release_route_membership,
         route_needs_remove,
         routes_not_in,
         union_routes,
     )
-    from app.services.wiring_claim import l3_pin_claim_budget, switch_walk_budget
+    from app.services.wiring_claim import WiringRowClaims, claim_budget
 
     res_uuid = uuid.UUID(reservation_id)
     retry_ids = retry_row_ids or {}
+    # The ledger of the save or the teardown this apply runs in; None in a retry.
+    pass_holds = parks.holds if parks is not None else holds
     work = (
         [("deprovision", d) for d in deprovisions]
         + [("provision", p) for p in provisions]
@@ -5526,25 +5684,11 @@ async def _apply_l3_adjacency(
         residue: list[dict] = []
         method = ""
         intended = "ACTIVE"
-        frozen_now = False
 
         if direction == "reconcile":
             remove_routes = item.get("remove_routes") or []
             add_routes = item.get("add_routes") or []
             previous_routes = item.get("previous_routes") or []
-            async with get_db_session() as db:
-                state = await get_wiring_state(db, res_uuid)
-            frozen_now = state is not None and state.frozen
-            if frozen_now:
-                if not remove_routes:
-                    logger.info(
-                        "L3 reconcile for frozen reservation %s switch %s has only "
-                        "additions; skipped (ADR 0009 decision 5 direction scoping)",
-                        reservation_id,
-                        switch_id,
-                    )
-                    continue
-                add_routes = []
             if not remove_routes and not add_routes:
                 continue
         else:
@@ -5602,6 +5746,7 @@ async def _apply_l3_adjacency(
                             intended=intended,
                             row_id=retry_ids.get(switch_id),
                             claims=claims,
+                            holds=pass_holds,
                         )
                     continue
                 # A provision over a FAILED pin (a reconcile-time rebuild or a retry)
@@ -5614,14 +5759,13 @@ async def _apply_l3_adjacency(
                     )
 
         # Issue #1823: the terminal teardown's held pins are renewed at the start of
-        # each item, for this item's walk, and a pin no longer held is left alone.
+        # each item, and a pin no longer held is left alone.
         if holds is not None:
-            operations = len(routes) + len(residue) + len(remove_routes) + len(add_routes)
             await holds.renew(
                 get_db_session,
                 RouteAssignment,
                 {str(later["device_id"]) for _direction, later in work[index:]},
-                switch_walk_budget(2 + operations),
+                claim_budget(),
             )
             held_id = item.get("row_id")
             if held_id is not None and holds.is_lost(RouteAssignment, (switch_id, str(held_id))):
@@ -5692,12 +5836,11 @@ async def _apply_l3_adjacency(
                         intended=intended,
                         row_id=retry_ids.get(switch_id),
                         claims=claims,
+                        holds=pass_holds,
                     )
             continue
 
-        # The route operations this switch's drive makes between its login and logout,
-        # fixed here, before the claim, so the claim is sized from the exact sequence
-        # driven below (issue #1482).
+        # The route operations this switch's drive makes between its login and logout.
         if direction == "reconcile":
             drive_sequence = [("remove_route", r) for r in remove_routes] + [
                 ("configure_route", r) for r in add_routes
@@ -5705,195 +5848,109 @@ async def _apply_l3_adjacency(
         else:
             drive_sequence = [("remove_route", r) for r in residue] + [(method, r) for r in routes]
 
-        # Per-row drive claim (issue #817): an L3 row is the whole per-switch pin, so
-        # the claim is taken here, immediately before this switch's first driver call,
-        # and a pin the other retry channel holds is left entirely alone. The one
-        # claim covers the login, every route operation, and the logout, so its
-        # budget is sized for all of them (issue #1482). The claim also requires the pin
-        # to still intend this item's direction (issue #1496): RELEASED for a
-        # deprovision, ACTIVE for a provision. A reconcile item has no retry row id, so
-        # its claim is always granted and its `intended` is never compared.
-        if claims is not None:
-            async with get_db_session() as db:
-                if not await claims.claim(
-                    db,
-                    RouteAssignment,
-                    retry_ids.get(switch_id),
-                    intended=intended,
-                    budget=l3_pin_claim_budget(len(drive_sequence)),
-                ):
-                    continue
-
-        redacted = redact_context_for_logging(context, password_keys)
+        # The pin is claimed and written before the switch's login. From here on it records what
+        # may be installed (WIRE-STEP-1); one another pass holds is left alone.
+        step_claims = claims if claims is not None else WiringRowClaims()
         async with get_db_session() as db:
-            login_run = await create_execution_run(
+            step = await start_l3_step(
                 db,
-                switch_uuid,
-                driver_id,
-                driver_sha256,
-                "login",
-                WIRING_SYSTEM_USER,
-                redacted,
                 res_uuid,
-                initiator=RunInitiator.WIRING,
+                switch_id,
+                intended,
+                drive_sequence,
+                claims=step_claims,
+                row_id=retry_ids.get(switch_id),
+                pin_id=item.get("row_id"),
+                holds=pass_holds,
+                previous_routes=item.get("previous_routes"),
             )
-            login_started = datetime.now(timezone.utc)
-            login_ok, login_attempts, login_err, login_result = await _run_driver_with_retry(
-                driver_path, "login", context, password_keys, device_id=switch_uuid
-            )
-            await store_run_result(
+        if step is None:
+            continue
+
+        switch = _LoadedL3Switch(
+            res_uuid,
+            switch_uuid,
+            driver_id,
+            driver_sha256,
+            driver_path,
+            context,
+            password_keys,
+            redact_context_for_logging(context, password_keys),
+            supports_vrf,
+        )
+        async with get_db_session() as db:
+            await _drive_l3_switch(
                 db,
-                login_run,
-                "SUCCESS" if login_ok else "FAILED",
-                output=(
-                    json.dumps(login_result["output"], default=str)
-                    if login_ok and login_result
-                    else None
+                switch,
+                intended,
+                item,
+                drive_sequence,
+                routes=routes,
+                residue=residue,
+                step=step,
+                claims=step_claims,
+                keep=partial(
+                    _keep_l3_pins, get_db_session, step, step_claims, pass_holds, work[index + 1 :]
                 ),
-                error=None if login_ok else login_err,
-                started_at=login_started,
-                completed_at=datetime.now(timezone.utc),
-            )
-            if not login_ok:
-                if direction == "reconcile":
-                    await record_route_reconcile_failed(
-                        db,
-                        res_uuid,
-                        switch_id,
-                        login_attempts,
-                        f"driver login failed: {login_err}",
-                        previous_routes,
-                    )
-                else:
-                    await record_route_failed(
-                        db,
-                        res_uuid,
-                        switch_id,
-                        union_routes(routes, residue),
-                        login_attempts,
-                        f"driver login failed: {login_err}",
-                        intended=intended,
-                        row_id=retry_ids.get(switch_id),
-                        claims=claims,
-                    )
-                continue
-
-            switch_ok = True
-            switch_attempts = 0
-            switch_last_error: str | None = None
-
-            # Removals that did not confirm (issue #1001): with the routes this pass
-            # configured, they are what may still be installed if the switch fails.
-            unremoved: list[dict] = []
-            for op_method, route in drive_sequence:
-                ok, attempts, err = await _drive_l3_route(
-                    db,
-                    switch_uuid,
-                    driver_id,
-                    driver_sha256,
-                    driver_path,
-                    op_method,
-                    context,
-                    password_keys,
-                    redacted,
-                    res_uuid,
-                    route,
-                    supports_vrf,
-                )
-                if not ok:
-                    switch_ok = False
-                    switch_attempts += attempts
-                    switch_last_error = err
-                    if op_method == "remove_route":
-                        unremoved.append(route)
-
-            logout_run = await create_execution_run(
-                db,
-                switch_uuid,
-                driver_id,
-                driver_sha256,
-                "logout",
-                WIRING_SYSTEM_USER,
-                redacted,
-                res_uuid,
-                initiator=RunInitiator.WIRING,
-            )
-            logout_started = datetime.now(timezone.utc)
-            logout_ok, _la, logout_err, logout_result = await _run_driver_with_retry(
-                driver_path, "logout", context, password_keys, device_id=switch_uuid
-            )
-            await store_run_result(
-                db,
-                logout_run,
-                "SUCCESS" if logout_ok else "FAILED",
-                output=(
-                    json.dumps(logout_result["output"], default=str)
-                    if logout_ok and logout_result and logout_result.get("output")
-                    else None
-                ),
-                error=None if logout_ok else logout_err,
-                started_at=logout_started,
-                completed_at=datetime.now(timezone.utc),
             )
 
-            if direction == "reconcile":
-                if switch_ok:
-                    # What the switch now holds is the full target intent, or, when
-                    # `frozen_now` caught the freeze at the top of this switch's
-                    # processing (skipping `add_routes`), no more than the prior pin. Freeze
-                    # is monotonic (never reverts), so the record then sees it too and parks
-                    # the pin FAILED intended RELEASED with these routes added to its own
-                    # (a superset of what is installed, which is safe: removing an
-                    # already-removed route is idempotent).
-                    new_pin = previous_routes if frozen_now else item.get("intent") or []
-                    await record_route_reconciled(db, res_uuid, switch_id, new_pin, previous_routes)
-                else:
-                    # Issue #1001: what may now be on the switch is the previous pin
-                    # minus the removals that confirmed, plus every route this pass
-                    # tried to add.
-                    removed = routes_not_in(remove_routes, unremoved)
-                    await record_route_reconcile_failed(
-                        db,
-                        res_uuid,
-                        switch_id,
-                        switch_attempts or 1,
-                        switch_last_error,
-                        previous_routes,
-                        possibly_installed=union_routes(
-                            routes_not_in(previous_routes, removed), add_routes
-                        ),
-                    )
-            elif switch_ok:
-                if direction == "provision":
-                    await record_route_active(db, res_uuid, switch_id, routes)
-                else:
-                    # Issue #1987: the pin this removal was driven for when the item
-                    # names one (a pin the teardown parked, a retry's pin), so a key that
-                    # also holds another pin never has that one released instead.
-                    await release_route_membership(
-                        db,
-                        res_uuid,
-                        switch_id,
-                        row_id=item.get("row_id") or retry_ids.get(switch_id),
-                    )
-            else:
-                # A failed provision keeps its own routes plus any residue whose removal
-                # did not confirm (issue #1001); a failed deprovision drives no residue,
-                # so this is its `routes` unchanged. Route calls before the failure may
-                # have changed the switch and only this write records them, so it lands
-                # as on main unless another retry pass holds a live claim (#1479).
-                await record_route_failed(
-                    db,
-                    res_uuid,
-                    switch_id,
-                    union_routes(routes, unremoved if direction == "provision" else []),
-                    switch_attempts or 1,
-                    switch_last_error,
-                    intended=intended,
-                    row_id=retry_ids.get(switch_id),
-                    claims=claims,
-                    holder_or_unclaimed=True,
-                )
+
+async def _record_l3_outcome(
+    db,
+    res_uuid: uuid.UUID,
+    switch_id: str,
+    intended: str,
+    item: dict,
+    outcome: tuple[bool, int, str | None],
+    *,
+    routes: list[dict],
+    unremoved: list[dict],
+    step: StartedStep,
+    claims: "WiringRowClaims",
+) -> bool:
+    """Record one switch's route calls of `_apply_l3_adjacency`, after its logout, on the pin
+    their start wrote. `outcome` is whether every call succeeded, the attempts of those that
+    did not, and the last error; `routes` is the set of a provision or a deprovision, and
+    `unremoved` the removals that did not confirm. False when a success was not recorded, because
+    another pass has taken the pin since the last check of the claim."""
+    from app.services.route_service import (
+        CLAIM_LOST,
+        record_route_active,
+        record_route_failed,
+        release_route_membership,
+        routes_not_in,
+        union_routes,
+    )
+
+    ok, attempts, error = outcome
+    if not ok:
+        # What may be installed now (issue #1001): the routes that were there and whose removal
+        # did not confirm, and every route this pass configured or tried to. Only this write
+        # records them, so it is refused only while another pass holds a live claim (#1479).
+        removed = routes_not_in(item.get("remove_routes"), unremoved)
+        kept = routes_not_in(item.get("previous_routes"), removed)
+        await record_route_failed(
+            db,
+            res_uuid,
+            switch_id,
+            union_routes(kept, routes, item.get("add_routes"), unremoved),
+            attempts or 1,
+            error,
+            intended=intended,
+            row_id=step.row_id,
+            claims=claims,
+            holder_or_unclaimed=True,
+        )
+    elif intended == "ACTIVE":
+        # A delta's switch now holds the fork's whole intent.
+        held = (step.row_id, claims.held[step.row_id])
+        recorded = await record_route_active(
+            db, res_uuid, switch_id, item.get("intent") or routes, held=held
+        )
+        return recorded is not CLAIM_LOST
+    else:
+        await release_route_membership(db, res_uuid, switch_id, row_id=step.row_id, claims=claims)
+    return True
 
 
 def _route_set_identity_keys(routes: list[dict]) -> set[str]:
@@ -5907,6 +5964,19 @@ def _route_set_identity_keys(routes: list[dict]) -> set[str]:
         )
         for r in routes
     }
+
+
+async def _refuse_provision(
+    reservation_id: str, switch_id: str, reason: str, get_db_session, holds: "ParkHolds"
+) -> None:
+    """Record a switch a save may not provision, with nothing driven and no attempt counted:
+    FAILED under `reason`, its pin's routes kept."""
+    from app.services.route_service import record_route_failed
+
+    async with get_db_session() as db:
+        await record_route_failed(
+            db, reservation_id, switch_id, None, 0, reason, intended="ACTIVE", holds=holds
+        )
 
 
 async def _reconcile_l3_adjacency(
@@ -5957,7 +6027,6 @@ async def _reconcile_l3_adjacency(
         get_effective_pinned_routes,
         get_route_assignments,
         park_stale_route_build,
-        record_route_failed,
         record_route_reconcile_failed,
         release_unapplied_route_pin,
     )
@@ -6015,10 +6084,7 @@ async def _reconcile_l3_adjacency(
                 wired_ports=wired_ports.get(switch_id, set()),
             )
             if reason is not None:
-                async with get_db_session() as db:
-                    await record_route_failed(
-                        db, reservation_id, switch_id, None, 0, reason, intended="ACTIVE"
-                    )
+                await _refuse_provision(reservation_id, switch_id, reason, get_db_session, holds)
                 continue
             provisions.append({"device_id": switch_id, "routes": clean})
             continue
@@ -6035,16 +6101,9 @@ async def _reconcile_l3_adjacency(
                 # are unknown, not absent, so the switch is recorded FAILED, the way the
                 # gate records an intent it cannot judge, never skipped or released as
                 # having none. Nothing is driven or removed (WIRE-ORDER-14).
-                async with get_db_session() as db:
-                    await record_route_failed(
-                        db,
-                        reservation_id,
-                        switch_id,
-                        None,
-                        0,
-                        L3_SWITCH_UNCONFIGURED_REASON,
-                        intended="ACTIVE",
-                    )
+                await _refuse_provision(
+                    reservation_id, switch_id, L3_SWITCH_UNCONFIGURED_REASON, get_db_session, holds
+                )
                 continue
             pinned = ((detail or {}).get("config") or {}).get("routes") or []
         if not pinned:
@@ -6672,17 +6731,20 @@ async def _teardown_from_ledgers(
     reads and driver load), and the apply, given this pass's ledger, renews the holds
     of the rows on each switch and the switches after it at that switch's start, to
     that switch's walk (`ParkHolds.renew`, a compare-and-swap on the stamp this pass
-    last wrote). A row whose renewal matches nothing is no longer this pass's (its
-    hold lapsed and another pass took it, or a writer changed its stamp), and the apply
-    drives and writes nothing for it (`ParkHolds.is_lost`).
+    last wrote). An L3 pin is held for `claim_budget()` instead, by its park and by each
+    renewal, and is renewed between the calls of a switch too (`_keep_l3_pins`), since one
+    switch's walk may be a thousand routes. A row whose renewal matches nothing is no longer
+    this pass's (its hold lapsed and another pass took it, or a writer changed its stamp), and
+    the apply drives and writes nothing for it (`ParkHolds.is_lost`).
     This pass's release or failure write clears the stamp; and when the pass ends, by
     returning, by an exception, or by a cancellation, `ParkHolds.clear` sets each stamp
     this pass wrote back to null where it is still that stamp
     (`park_holds_cleared_at_end`), so a row the pass did not reach (an upstream read
     that raised, the message nacked) is due for the next tick at once. Only a process
-    that dies mid-pass leaves a hold, which then expires by time: at most one switch's
-    walk after the start of the switch it died on (or after the park, when it died
-    before its layer's first switch). GeneratorExit, KeyboardInterrupt, and SystemExit run no
+    that dies mid-pass leaves a hold, which then expires by time: on L1 and L2 at most one
+    switch's walk after the start of the switch it died on (or after the park, when it died
+    before its layer's first switch), on L3 at most `claim_budget()` after the last renewal.
+    GeneratorExit, KeyboardInterrupt, and SystemExit run no
     clear (the coroutine is being closed or the process is ending; nothing may be
     awaited), as in `record_l2_membership_active`'s owed-removal write.
 
@@ -6710,8 +6772,7 @@ async def _park_l2_for_teardown(
     False when the pass must drive nothing for it: another pass holds its claim, a live
     membership holds the number on the port (`settle_removal_if_number_held`), or the row is
     no longer FAILED. A join another pass has started then owes the removal, under that
-    pass's claim (`owe_a_started_join`)."""
-    from app.services.l2_join_start import owe_a_started_join
+    pass's claim (`owe_a_started_step`)."""
     from app.services.l2_membership_service import (
         TEARDOWN_PENDING_VLAN_REMOVAL,
         park_stale_l2_build,
@@ -6728,10 +6789,31 @@ async def _park_l2_for_teardown(
             parked = await park_stale_l2_build(
                 db, row.id, TEARDOWN_PENDING_VLAN_REMOVAL, hold=holds, hold_budget=budget
             )
-    if not unclaimed_now and row.intended == "ACTIVE":
+    if not unclaimed_now:
         async with get_db_session() as db:
-            await owe_a_started_join(db, row.id)
+            await owe_a_started_step(db, L2PortAssignment, row.id)
     return parked is not None and parked.status == "FAILED"
+
+
+async def _park_for_teardown(row, park, reason: str, holds, budget: timedelta, get_db_session):
+    """The terminal teardown's step for one FAILED build of L1 or L3 before it drives the
+    removals: the row, parked by `park` under `reason` and held for this pass's removal. None
+    when this pass drives nothing for it: the row is no longer such a build, or another pass
+    holds its claim. That pass has started the build, which then owes its removal under the
+    claim (`owe_a_started_step`)."""
+    from app.services.wiring_claim import WiringRowClaims, write_guard
+
+    parked = None
+    async with (
+        get_db_session() as db,
+        write_guard(db, type(row), row.id, WiringRowClaims()) as unclaimed_now,
+    ):
+        if unclaimed_now:
+            parked = await park(db, row.id, reason, hold=holds, hold_budget=budget)
+    if not unclaimed_now:
+        async with get_db_session() as db:
+            await owe_a_started_step(db, type(row), row.id)
+    return parked if parked is not None and parked.status == "FAILED" else None
 
 
 async def _teardown_ledger_rows(
@@ -6764,7 +6846,7 @@ async def _teardown_ledger_rows(
         park_stale_route_build,
         release_route_membership,
     )
-    from app.services.wiring_claim import WiringRowClaims, switch_walk_budget, write_guard
+    from app.services.wiring_claim import claim_budget, switch_walk_budget
 
     res_str = str(reservation_id)
 
@@ -6799,10 +6881,12 @@ async def _teardown_ledger_rows(
     # was the FAILED twin of an ACTIVE row of one key, which only a concurrent-insert
     # race created; since #2029 a key holds at most one live row
     # (`uq_l1_live_per_res_switch_pair`), so the skip meets only a row recorded ACTIVE
-    # between the two reads, which is disconnected with the ACTIVE ones. A row a retry
-    # pass holds a live claim on is left as it is (the holder's own record settles it):
-    # the park runs only inside write_guard with an empty claim ledger, which locks the
-    # row only while it is unclaimed, so a claim taken after the read is respected too.
+    # between the two reads, which is disconnected with the ACTIVE ones. A row another pass
+    # holds a live claim on is a connect it has started: it owes the disconnect from now on,
+    # under that claim (`_park_for_teardown`), so the retry drives it also when the holder
+    # ends before its record. The park runs only inside write_guard with an empty claim
+    # ledger, which locks the row only while it is unclaimed, so a claim taken after the read
+    # is respected too.
     # Issue #1814: the park leaves the row held (`hold`) until this pass's release or
     # failure write, or the caller's clear of `holds`, so the tick cannot select and
     # drive the same disconnect meanwhile. Issue #1823: the rows are parked before the
@@ -6825,16 +6909,10 @@ async def _teardown_ledger_rows(
     l1_per_switch = Counter(str(row.switch_device_id) for row in [*l1_rows, *l1_to_park])
     l1_hold = switch_walk_budget(2 + max(l1_per_switch.values(), default=0))
     for row in l1_to_park:
-        parked = None
-        async with (
-            get_db_session() as db,
-            write_guard(db, L1ConnectionAssignment, row.id, WiringRowClaims()) as unclaimed_now,
-        ):
-            if unclaimed_now:
-                parked = await park_stale_l1_build(
-                    db, row.id, TEARDOWN_PENDING_DISCONNECT, hold=holds, hold_budget=l1_hold
-                )
-        if parked is None or parked.status != "FAILED":
+        parked = await _park_for_teardown(
+            row, park_stale_l1_build, TEARDOWN_PENDING_DISCONNECT, holds, l1_hold, get_db_session
+        )
+        if parked is None:
             continue
         phys = str(parked.physical_connection_id) if parked.physical_connection_id else None
         release_by_switch.setdefault(str(parked.switch_device_id), []).append(
@@ -7001,28 +7079,24 @@ async def _teardown_ledger_rows(
     # read intended ACTIVE that is intended RELEASED by the time of its park (another
     # teardown of the reservation parked it first and holds it, issue #1814): the park
     # answers None for it. Issue #1814: the park leaves the pin held for its
-    # deprovision, as on L1, unless a retry pass holds a live build claim on it, whose
-    # claim is cleared as before. Issue #1823: held for one switch's walk and renewed
-    # by the apply at the start of every deprovision, as on L1; the first hold is sized
-    # for the largest deprovision the layer may drive (its login, routes, and logout).
-    # A parked pin's deprovision carries its id, so a renewal that loses the pin skips
-    # exactly that deprovision.
+    # deprovision, as on L1; a pin another pass is building owes its removal under that
+    # pass's claim, also as on L1. Issue #1823: held for `claim_budget()`, whatever the
+    # number of routes, and renewed by the apply at the start of every deprovision and
+    # between its calls. A parked pin's deprovision carries its id, so a renewal that loses
+    # the pin skips exactly that deprovision.
     l3_to_park = [row for row in l3_failed if row.intended == "ACTIVE"]
-    l3_routes = [len(item["routes"] or []) for item in deprovisions] + [
-        len(row.routes or []) for row in l3_to_park
-    ]
-    l3_hold = switch_walk_budget(2 + max(l3_routes, default=0))
+    l3_hold = claim_budget()
     for row in l3_to_park:
-        async with get_db_session() as db:
-            parked = await park_stale_route_build(
-                db, row.id, TEARDOWN_PENDING_REMOVAL, hold=holds, hold_budget=l3_hold
-            )
-            if parked is None or parked.status != "FAILED":
-                continue
-            if not parked.routes:
-                # Issue #1987: this parked pin, never an ACTIVE pin of the same key.
+        parked = await _park_for_teardown(
+            row, park_stale_route_build, TEARDOWN_PENDING_REMOVAL, holds, l3_hold, get_db_session
+        )
+        if parked is None:
+            continue
+        if not parked.routes:
+            # Issue #1987: this parked pin, never an ACTIVE pin of the same key.
+            async with get_db_session() as db:
                 await release_route_membership(db, res_str, str(row.device_id), row_id=parked.id)
-                continue
+            continue
         deprovisions.append(
             {"device_id": str(row.device_id), "routes": parked.routes, "row_id": parked.id}
         )

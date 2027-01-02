@@ -51,13 +51,6 @@ ROW_STATUS_RANK = case(_RANKED, value=L2PortAssignment.status, else_=len(_RANKED
 KEY_ROW_ORDER = (ROW_STATUS_RANK, L2PortAssignment.created_at.asc(), L2PortAssignment.id.asc())
 
 
-def is_started_join(row: L2PortAssignment) -> bool:
-    """True for a join another pass is driving: FAILED, intended ACTIVE, under a live claim
-    (`l2_join_start`, WIRE-L2-9). No pass but its holder writes, parks, or releases it; the
-    terminal teardown alone turns its direction."""
-    return (row.status, row.intended) == ("FAILED", "ACTIVE") and claim_is_live(row.claimed_until)
-
-
 def not_held_by_another(own_claim: datetime | None = None):
     """SQL: no other pass holds the row: it is under no live claim, or under `own_claim`, the
     stamp the asking pass wrote on it."""

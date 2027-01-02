@@ -17,9 +17,8 @@ neither keeps a copy of the number.
 A constant, not a setting, deliberately: a setting is read from each service's
 own environment, so two services could be configured with different values and
 cabling would then admit intent execution refuses (or refuse intent execution
-would drive). The number also fixes how long an L3 pin's drive claim can last
-(``execution``'s ``l3_pin_claim_budget``, WIRE-CLAIM-3); changing it is a code
-change reviewed together with that arithmetic.
+would drive). The number also bounds how many driver calls ``execution`` makes
+for one provision of a switch, one for each route (WIRE-L3-20).
 
 What is counted: DISTINCT routes, by the shared four-field identity
 (``l3_route_identity.route_identity_key``), so a duplicate never counts twice;
