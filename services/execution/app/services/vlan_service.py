@@ -557,7 +557,10 @@ class NumberHold:
 
     `until` is the stamp this pass wrote last. `shared`: the pass met the live hold of another
     one on the allocation. Neither of the two ends the hold then, since the other may still be
-    deleting, and it ends with its time."""
+    deleting, and it ends with its time.
+
+    The time is on this host's clock, as a row's claim is, and a replica on code from before the
+    column neither sets a hold nor counts one."""
 
     until: datetime | None
     shared: bool = False

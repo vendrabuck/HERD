@@ -1994,7 +1994,10 @@ trusts a stored id alone (`provisioning-and-wiring.md`, WIRE-VLAN-2).
 
 - **TOPO-FABRIC-1.** The fabric is the device's connected component in the cabling graph
   (just the device when it has no cable); `fabric_id` is the UUID5 of the sorted member
-  ids joined by `|`, so every member gets the same id. \
+  ids joined by `|`, so every member gets the same id.
+  `device_ids` names every member as the same read found them, the device included, and
+  `component_size` is their number. A cable made or removed anywhere in the component changes the
+  id, so a caller that compares several devices takes them from one answer. \
   Enforced in: `services/cabling/app/services/fabric_service.py` (`find_connected_component`, `compute_fabric_id`); `services/cabling/app/routes/fabric.py` (`get_fabric_internal`) \
   Pinned by: `services/cabling/tests/test_fabric.py` (`test_fabric_id_deterministic`, `test_fabric_id_same_from_any_member`, `test_fabric_endpoint_same_component`, `test_fabric_endpoint_different_components`, `test_fabric_endpoint_unknown_device`, `test_fabric_endpoint_invalid_token`, `test_fabric_updates_after_connection_added`)
 
