@@ -262,7 +262,27 @@ async def test_a_reservation_with_no_dynamic_request_is_asked_about_as_ever(
     assert network.device_reads == 0
 
 
+async def test_a_booking_that_starts_with_neither_makes_no_fork(client, network):
+    rid = await _book(devices=[network.device(instance=False)])
+    async with Session() as db:
+        started = await reservation_service.get_reservation(db, rid, OWNER)
+        await reservation_service._make_fork_of_started_booking(db, started)
+    assert network.creates == []
+
+
 # --- a fork that was made before ---
+
+
+@pytest.mark.parametrize("answer", [409, 500])
+async def test_instances_cabling_refused_are_owed_to_the_next_sweep(client, network, answer):
+    vm = network.device(instance=True)
+    rid = await _book(devices=[vm], requests=1)
+    network.forks[str(rid)] = set()
+    network.cabling_says = httpx.Response(answer, json={"detail": "no"})
+    await _sweep()
+    network.cabling_says = None
+    await _sweep()
+    assert network.drawn(rid) == [str(vm)]
 
 
 @pytest.mark.parametrize("step", ["a read", "the sweep"])
@@ -444,11 +464,16 @@ async def test_a_fork_does_not_wait_for_an_inventory_that_hangs(client, network,
     async def hangs(device_ids):
         await asyncio.sleep(60)
 
-    monkeypatch.setattr(fork_instances, "READ_SECONDS", 0.05)
-    monkeypatch.setattr("app.services.reservation_service._fetch_devices_best_effort", hangs)
-    rid = await _book(devices=[network.device(instance=True)], requests=1, topology=TOPOLOGY)
-    await _sweep()
+    vm = network.device(instance=True)
+    rid = await _book(devices=[vm], requests=1, topology=TOPOLOGY)
+    with monkeypatch.context() as hanging:
+        hanging.setattr(fork_instances, "READ_SECONDS", 0.05)
+        hanging.setattr("app.services.reservation_service._fetch_devices_best_effort", hangs)
+        await _sweep()
     assert network.drawn(rid) == []
+    # They are owed until inventory answers.
+    await _sweep()
+    assert network.drawn(rid) == [str(vm)]
 
 
 async def test_what_is_kept_goes_with_the_reservation(client, network):
