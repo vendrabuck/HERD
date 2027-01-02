@@ -1844,6 +1844,30 @@ async def _delete_device_of_row(row, reservation_id: str, client) -> bool:
     return False
 
 
+async def _retire_destroyed(row, reservation_id: str, ctx: UpstreamReader, get_db_session) -> str:
+    """The steps after a successful destroy, in their order: the row's device is deleted,
+    then the row is DESTROYED. Returns the outcome `_teardown_attempt` ends with."""
+    from app.services.dynamic_instance_service import mark_destroyed
+
+    if not await _delete_device_of_row(row, reservation_id, ctx.client):
+        return "left_live"
+    async with get_db_session() as db:
+        won = await mark_destroyed(
+            db, row.request_id, instance_ref=row.instance_ref, device_id=row.device_id
+        )
+    if not won:
+        # The row moved while the recipe ran (a create on another replica
+        # recorded its instance_ref or device): what was destroyed is not
+        # everything the row now holds. Never retire it from this snapshot.
+        return "row_changed"
+    logger.info(
+        "Destroyed dynamic instance for request %s%s",
+        row.request_id,
+        "" if row.instance_ref else " (keyed by request id)",
+    )
+    return "destroyed"
+
+
 async def _teardown_attempt(
     row,
     reservation_id: str,
@@ -1876,7 +1900,6 @@ async def _teardown_attempt(
     this snapshot; _teardown_one_instance then re-reads and goes again.
     """
     from app.services.driver_loader import DriverPackageError, load_driver
-    from app.services.dynamic_instance_service import mark_destroyed
     from app.services.execution_service import (
         extract_password_keys,
         redact_context_for_logging,
@@ -2012,25 +2035,7 @@ async def _teardown_attempt(
         )
         return "left_live"
 
-    # Instance is gone hypervisor-side; retire its device.
-    if not await _delete_device_of_row(row, reservation_id, ctx.client):
-        return "left_live"
-
-    async with get_db_session() as db:
-        won = await mark_destroyed(
-            db, request_id, instance_ref=row.instance_ref, device_id=row.device_id
-        )
-    if not won:
-        # The row moved while the recipe ran (a create on another replica
-        # recorded its instance_ref or device): what was destroyed is not
-        # everything the row now holds. Never retire it from this snapshot.
-        return "row_changed"
-    logger.info(
-        "Destroyed dynamic instance for request %s%s",
-        request_id,
-        " (keyed by request id)" if keyed else "",
-    )
-    return "destroyed"
+    return await _retire_destroyed(row, reservation_id, ctx, get_db_session)
 
 
 # Bounded re-reads when a create keeps landing under a teardown (issue #937).
