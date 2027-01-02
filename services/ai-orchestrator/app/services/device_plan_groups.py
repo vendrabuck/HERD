@@ -97,7 +97,7 @@ NO_DEVICE_FOUND_TEXT = (
     "HERD did not find the devices of this group that it knew were created, so nothing was sent."
 )
 NO_DEVICE_KNOWN_TEXT = (
-    "HERD could not tell from the inventory whether any device of this group was created, so "
+    "When HERD came to the groups it did not know whether any device of this group was created, so "
     "nothing was sent."
 )
 
@@ -114,8 +114,8 @@ DEVICE_NOT_FOUND_TEXT = (
     "in the group."
 )
 DEVICE_NOT_KNOWN_TEXT = (
-    "When HERD came to the groups it could not tell from the inventory whether this device was "
-    "created, so it was not put in the group."
+    "When HERD came to the groups it did not know whether this device was created, so it was not "
+    "put in the group."
 )
 NO_GROUP_TEXT = "The group was not created, so nothing was sent."
 GROUP_NOT_KNOWN_TEXT = "HERD had no answer about the group, so nothing was sent."

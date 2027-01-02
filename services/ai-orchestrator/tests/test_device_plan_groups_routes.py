@@ -728,6 +728,8 @@ class TestTheIds:
             no_group = ("not_tried", groups.NO_GROUP_TEXT)
             wanted.append((("not_tried", why), [no_group] * len(its)))
         assert _ends(done) == wanted
+        # The list the ids came from held the second kind, so no sentence may blame the inventory.
+        assert "inventory" not in groups.DEVICE_NOT_KNOWN_TEXT + groups.NO_DEVICE_KNOWN_TEXT
         world.inventory.on_search = None
         later = (await world.get(made)).json()
         assert outcomes(later) == [CREATED] * 3 and _ends(later) == _ends(done)

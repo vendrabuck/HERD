@@ -4458,7 +4458,7 @@ plan yet.
   or could not be read, the group was not created, not known, or changed, or HERD stopped before. A
   device that was not created is not tried as a member, and the others of its group are. Nor is one
   without an id when the ids are read: `created` by then, HERD did not find it on its template; not
-  known by then, since its name could not be read or no device had it, HERD could not tell whether
+  known by then, since its name could not be read or no device had it, HERD did not know whether
   it was created. What was known then is on record, so a later opening that learns of the device
   gives no other reason. The reason of a group that was stopped ends with one sentence on how to
   finish it: a created device is in `No Pool` until it is put in a group, and the group can be
