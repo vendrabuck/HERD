@@ -4,6 +4,8 @@
   their user groups holds a permission on the device group named by the
   template's hypervisor (`hypervisors.device_group_id`). A hidden template answers
   the same 404 as an unknown id; a hypervisor with no device group is admin-only.
+- #2582: who may read the page of each device of one reservation, by viewer, status, and
+  kind of device; the reservation dialog links a device exactly where this read answers.
 - #1030 B(a): an instance device (a device carrying `request_id`) is visible to a
   non-admin whose own live reservation holds it, through every read gated by
   `_resolve_visible_device_ids`. Physical devices never gain visibility this way,
@@ -21,6 +23,7 @@ from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.models.device import Device, DeviceStatus
 from app.models.device_group import DeviceGroup, DeviceGroupDevice, DeviceGroupPermission
+from app.models.driver_package import DriverPackage
 from app.models.hypervisor import Hypervisor
 from app.models.template import DeviceTemplate
 from herd_common.enums import TopologyType
@@ -122,7 +125,24 @@ async def _hypervisor(device_group_id=None) -> uuid.UUID:
     return hid
 
 
-async def _template(template_type="dynamic", hypervisor_id=None) -> uuid.UUID:
+async def _driver(connection_type: str) -> uuid.UUID:
+    did = uuid.uuid4()
+    await _add(
+        DriverPackage(
+            id=did,
+            name=f"drv-{did.hex[:8]}",
+            connection_type=connection_type,
+            filename="driver.tar.gz",
+            storage_key=f"{did.hex}.tar.gz",
+            size_bytes=1,
+            sha256="0" * 64,
+            uploaded_by="a",
+        )
+    )
+    return did
+
+
+async def _template(template_type="dynamic", hypervisor_id=None, driver_id=None) -> uuid.UUID:
     tid = uuid.uuid4()
     await _add(
         DeviceTemplate(
@@ -130,6 +150,7 @@ async def _template(template_type="dynamic", hypervisor_id=None) -> uuid.UUID:
             name=f"t-{tid.hex[:8]}",
             template_type=template_type,
             hypervisor_id=hypervisor_id,
+            driver_id=driver_id,
             sections=[],
         )
     )
@@ -391,3 +412,102 @@ async def test_reservations_is_not_asked_when_no_instance_device_is_hidden(user_
     assert seen.status_code == 200
     assert hidden.status_code == 404
     assert route.call_count == 0
+
+
+# --- issue #2582: the read behind a device's page, for each device of one reservation ---
+
+OTHER_USER_ID = uuid.UUID("00000000-0000-0000-0000-0000000000bb")
+VIEWERS = {
+    "holder": {"sub": str(USER_ID), "username": "u", "role": "user"},
+    "another user": {"sub": str(OTHER_USER_ID), "username": "o", "role": "user"},
+    "admin": {"sub": str(OTHER_USER_ID), "username": "a", "role": "admin"},
+    "superadmin": {"sub": str(OTHER_USER_ID), "username": "s", "role": "superadmin"},
+}
+# The statuses in which reservations' held-devices answers a row, pinned there by
+# test_held_devices_lists_a_row_by_its_own_status_alone.
+HOLDING = {"PENDING_PROVISION", "ACTIVE"}
+STATUSES = ("PENDING", "PENDING_PROVISION", "ACTIVE", "COMPLETED", "CANCELLED", "FAILED")
+
+
+async def _one_reservations_devices() -> dict[str, uuid.UUID]:
+    """A device under test and an instance, each once in a group both users may see and
+    once outside every such group."""
+    shown = await _group(permitted=True)
+    unshown = await _group(permitted=False)
+    dut = await _template(template_type="device", driver_id=await _driver("Management"))
+    vm = await _template(driver_id=await _driver("Hypervisor"))
+    return {
+        "granted device": await _device(dut, instance=False, group_id=shown),
+        "ungranted device": await _device(dut, instance=False, group_id=unshown),
+        "granted instance": await _device(vm, instance=True, group_id=shown),
+        "ungranted instance": await _device(vm, instance=True, group_id=unshown),
+    }
+
+
+def _readable_kinds(viewer: str, status: str) -> set[str]:
+    if viewer in ("admin", "superadmin"):
+        return {"granted device", "ungranted device", "granted instance", "ungranted instance"}
+    kinds = {"granted device", "granted instance"}
+    if viewer == "holder" and status in HOLDING:
+        kinds.add("ungranted instance")
+    return kinds
+
+
+@pytest.mark.parametrize("status", STATUSES)
+@pytest.mark.parametrize("viewer", VIEWERS)
+async def test_who_may_read_the_page_of_each_device_of_a_reservation(viewer, status):
+    """The device's own read answers 200 or the 404 of an unknown id, the batch read the
+    dialog makes answers exactly the same devices, and a regular user's device list holds
+    the device under test alone, also while their reservation holds the instances."""
+    devices = await _one_reservations_devices()
+
+    async def held_devices(*_args, params, **_kwargs):
+        mine = params["user_id"] == str(USER_ID) and status in HOLDING
+        return _held(*devices.values()) if mine else _held()
+
+    async with await _client(lambda: VIEWERS[viewer]) as client:
+        with (
+            patch(GROUPS, new=AsyncMock(return_value=[USER_GROUP])),
+            patch(CALL, new=held_devices),
+        ):
+            reads = {k: await client.get(f"/devices/{d}") for k, d in devices.items()}
+            unknown = await client.get(f"/devices/{uuid.uuid4()}")
+            batch = await client.post(
+                "/devices/batch", json={"device_ids": [str(d) for d in devices.values()]}
+            )
+            listing = await client.get("/devices", params={"limit": 500})
+    app.dependency_overrides.clear()
+
+    readable = _readable_kinds(viewer, status)
+    assert {k for k, r in reads.items() if r.status_code == 200} == readable
+    for kind in devices.keys() - readable:
+        assert (reads[kind].status_code, reads[kind].json()) == (404, unknown.json())
+    answered = {d["id"]: d for d in batch.json()["items"]}
+    assert set(answered) == {str(devices[k]) for k in readable}
+    for kind in readable:
+        is_instance = answered[str(devices[kind])]["request_id"] is not None
+        assert is_instance == kind.endswith("instance")
+    listed = {d["id"] for d in listing.json()["items"]}
+    regular = viewer in ("holder", "another user")
+    expected = {"granted device"} if regular else set(devices)
+    assert listed == {str(devices[k]) for k in expected}
+
+
+@pytest.mark.parametrize("viewer", VIEWERS)
+async def test_a_destroyed_instance_has_no_page_for_anyone(viewer):
+    devices = await _one_reservations_devices()
+    async with Session() as s:
+        for kind in ("granted instance", "ungranted instance"):
+            await s.delete(await s.get(Device, devices[kind]))
+        await s.commit()
+    async with await _client(lambda: VIEWERS[viewer]) as client:
+        with (
+            patch(GROUPS, new=AsyncMock(return_value=[USER_GROUP])),
+            patch(CALL, new=_reservations(_held())),
+        ):
+            reads = [
+                await client.get(f"/devices/{devices[kind]}")
+                for kind in ("granted instance", "ungranted instance")
+            ]
+    app.dependency_overrides.clear()
+    assert [r.status_code for r in reads] == [404, 404]

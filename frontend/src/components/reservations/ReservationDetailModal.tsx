@@ -170,13 +170,15 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   // for a non-admin holds only DUTs, so it leaves out the instance devices a
   // dynamic request booked although their owner may read them. The shared
   // name source (`useDeviceNames`, issue #2141) asks the ids it lacks in one
-  // batch read, which applies the caller's visibility with no DUT filter;
-  // nothing is asked when the map names every device.
+  // batch read, which applies the caller's visibility with no DUT filter.
+  // It asks for the others too (`readEach`): which device's page opens for this
+  // viewer is that read's to say, not the listing's (issue #2582).
   // Once the reservation has ended a device of it may be gone from inventory;
   // it then reads by the name the reservation kept (issue #2150).
   const names = useDeviceNames(reservation?.device_ids ?? [], {
     names: deviceNames,
     kept: reservation?.device_names,
+    readEach: true,
   });
 
   if (!reservation) return null;
@@ -430,7 +432,11 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
                 {reservation.topology_type}
               </span>
             </div>
-            <ReservationDevicesList deviceIds={reservation.device_ids} label={names.label} />
+            <ReservationDevicesList
+              deviceIds={reservation.device_ids}
+              status={reservation.status}
+              names={names}
+            />
             {dynamicRequests.length > 0 && (
               <div>
                 <span className="text-gray-500">
@@ -490,6 +496,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
         {shownTab === "inventory" && (
           <ReservationInventoryTab
             deviceIds={reservation.device_ids}
+            status={reservation.status}
             keptNames={reservation.device_names}
           />
         )}
