@@ -1,0 +1,1 @@
+- Changed: the topology editor names the dynamic instance it cannot connect, `<name> has no network port HERD can connect.`, beside Connect selected and in a message when a drag ends on one. Before, a drag that ended on one said nothing (issue #2673).
