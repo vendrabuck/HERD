@@ -113,16 +113,19 @@ async def refuse_unseen_wiring(
     latest = versions[newest]
     now = drawn_by(await _readable(latest)).among(members)
     wired = _wired_of(latest, now)
+    sent = drawn_by(canvas)
     before = versions.get(seen)
     if before is not None:
         base = drawn_by(await _readable(before)).among(members)
+        base_wired = _wired_of(before, base)
         if (
             wired <= base.lines
-            and _wired_of(before, base) <= now.lines
+            # One that version drew without a cable was on no list of what goes.
+            and wired - sent.lines <= base_wired
+            and base_wired <= now.lines
             and now.routes.keys() == base.routes.keys()
         ):
             return
-    sent = drawn_by(canvas)
     raise HTTPException(
         status_code=409,
         detail={

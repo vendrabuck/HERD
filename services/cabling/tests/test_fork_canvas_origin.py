@@ -250,6 +250,21 @@ async def test_a_line_that_got_no_cable_is_not_a_change_of_the_wiring(fork):
     assert await fork.wired() == {"ab", "cd"}
 
 
+async def test_a_line_wired_since_that_the_named_version_drew_without_a_cable_is_listed(fork):
+    """Version 2 draws ad, which has no cable yet, so its refusal does not list it. Then the
+    cable is laid and the same drawing is committed again: version 3 wires ad."""
+    assert (await fork.save("ab", "ad", "ac", made_from=1)).status_code == 200
+    first = _stale(await fork.save("ab", made_from=1))
+    assert fork.named(first["released_lines"]) == ["ac"]
+    await _make_physical(fork.device["a"], "to-d", fork.device["d"], "to-a")
+    assert (await fork.save("ab", "ad", "ac", made_from=2)).status_code == 200
+    again = _stale(await fork.save("ab", made_from=first["current_version"]))
+    assert again["current_version"] == 3
+    assert fork.named(again["released_lines"]) == ["ac", "ad"]
+    # A canvas that still draws the line releases nothing of it, and is not asked.
+    assert (await fork.save("ab", "ad", "ac", "cd", made_from=2)).status_code == 200
+
+
 async def test_a_route_committed_since_is_listed_too(fork, routes_pass):
     """One the canvas draws too is not."""
     both = [ROUTE, OTHER_ROUTE]
