@@ -64,7 +64,6 @@ never a second resolve or a second gate call.
 """
 
 import asyncio
-import hashlib
 import heapq
 import logging
 import uuid
@@ -88,9 +87,18 @@ from app.models.fork import (
 )
 from app.schemas.pathfind import PathHop
 from app.schemas.topology import InvalidEdge
+from app.services.canvas_lines import (
+    Hop,
+    cable_key,
+    device_lines,
+    line_keys,
+    link_identity,
+    link_paths_from_json,
+    link_paths_to_json,
+    made_line_key,
+)
 from app.services.canvas_nodes import (
     classify_element_edge,
-    edge_port_constraints,
     node_to_device_map,
     node_to_element_map,
 )
@@ -113,9 +121,6 @@ from app.services.pathfind_service import build_adjacency_graph, choose_path
 from app.services.version_service import commit_fork_with_new_version
 
 logger = logging.getLogger(__name__)
-
-# One cable of a path: (device, port it leaves on, next device, port it enters on).
-Hop = tuple[uuid.UUID, str, uuid.UUID, str]
 
 
 @dataclass(frozen=True)
@@ -345,71 +350,6 @@ class RestartPathChoice(Exception):
         self.refusal = refusal
 
 
-def _cable_key(da: uuid.UUID, pa: str | None, db_dev: uuid.UUID, pb: str | None) -> tuple:
-    return tuple(sorted(((str(da), pa or ""), (str(db_dev), pb or ""))))
-
-
-def link_identity(
-    source: uuid.UUID, target: uuid.UUID, source_port: str | None, target_port: str | None
-) -> tuple:
-    """A link is its two devices and its chosen ports, either way round, not its canvas
-    edge id (BB-PATH-2). An unchosen port reads as the empty name. The two ends are in
-    a fixed order, the first being the smaller ``(device id text, port)``."""
-    return _cable_key(source, source_port, target, target_port)
-
-
-def device_lines(canvas: dict | None) -> list[tuple[int, tuple]]:
-    """The lines of a canvas that ask for wiring, in canvas order: each committed (not a
-    proposal) edge between two device nodes, as its position in ``edges`` and its info
-    ``(source device, target device, source port, target port, edge id)``. An edge that
-    ends on a network element, or on no known device, is not one. The one reading of
-    this shared by the resolver and by everything that matches a stored wire to a line."""
-    canvas = canvas or {}
-    node_to_device = node_to_device_map(canvas)
-    node_to_element = node_to_element_map(canvas)
-    lines: list[tuple[int, tuple]] = []
-    for idx, edge in enumerate(canvas.get("edges") or []):
-        if (edge.get("data") or {}).get("isProposal"):
-            continue
-        if classify_element_edge(edge, node_to_device, node_to_element) is not None:
-            continue
-        source = node_to_device.get(edge.get("source"))
-        target = node_to_device.get(edge.get("target"))
-        if source is None or target is None:
-            continue
-        # Per-edge port constraints (issue #531), read through the helper the
-        # validator shares (issue #1007) so the two judges cannot drift.
-        source_port, target_port = edge_port_constraints(edge)
-        edge_id = str(edge["id"]) if edge.get("id") is not None else None
-        lines.append((idx, (source, target, source_port, target_port, edge_id)))
-    return lines
-
-
-def _made_line_key(identity: tuple) -> str:
-    """The key of a line whose edge id cannot serve as one (see ``line_keys``)."""
-    text = "|".join(part for end in identity for part in end)
-    return f"line:{hashlib.sha256(text.encode()).hexdigest()[:40]}"
-
-
-def line_keys(lines: list[tuple[int, tuple]]) -> dict[tuple, str]:
-    """The key each line of a canvas gives its wiring rows (``edge_key``), by the line's
-    ``link_identity``: the id of its first edge, so execution can group the hops of one
-    line. A line drawn with no id, or whose id another line of the canvas already uses,
-    gets a key made from its identity instead, so no two lines share a group."""
-    keys: dict[tuple, str] = {}
-    used: set[str] = set()
-    for _idx, info in lines:
-        identity = link_identity(*info[:4])
-        if identity in keys:
-            continue
-        edge_id = info[4]
-        keys[identity] = (
-            edge_id if edge_id is not None and edge_id not in used else _made_line_key(identity)
-        )
-        used.add(keys[identity])
-    return keys
-
-
 def _hops_of(path: list[PathHop]) -> tuple[Hop, ...]:
     return tuple(
         (first.device_id, first.port_out, second.device_id, second.port_in)
@@ -444,39 +384,6 @@ def _link_hops(path: list[PathHop], info: tuple, key: tuple) -> tuple[Hop, ...]:
 def _edge_path(hops: tuple[Hop, ...], info: tuple, key: tuple) -> list[PathHop]:
     """The inverse of ``_link_hops``: the path from the edge's source to its target."""
     return _path_of(hops if _starts_at_first_end(info, key) else _reversed_hops(hops))
-
-
-def link_paths_to_json(link_paths: dict[tuple, tuple[Hop, ...]]) -> list[dict]:
-    """The stored form of ``link_paths`` (``fork_versions.link_paths``), sorted by link."""
-    return [
-        {
-            "link": [list(end) for end in key],
-            "hops": [[str(da), pa, str(db_dev), pb] for da, pa, db_dev, pb in hops],
-        }
-        for key, hops in sorted(link_paths.items())
-    ]
-
-
-def link_paths_from_json(stored) -> dict[tuple, tuple[Hop, ...]] | None:
-    """Read ``fork_versions.link_paths``; None when it is NULL or not the stored form
-    (a version written before link paths were stored)."""
-    if not isinstance(stored, list):
-        return None
-    out: dict[tuple, tuple[Hop, ...]] = {}
-    try:
-        for entry in stored:
-            ends = entry["link"]
-            key = tuple((str(uuid.UUID(device)), str(port)) for device, port in ends)
-            hops = tuple(
-                (uuid.UUID(da), str(pa), uuid.UUID(db_dev), str(pb))
-                for da, pa, db_dev, pb in entry["hops"]
-            )
-            if len(key) != 2 or not hops:
-                return None
-            out[key] = hops
-    except (KeyError, TypeError, ValueError):
-        return None
-    return out
 
 
 @dataclass
@@ -619,7 +526,7 @@ class ForkPathContext:
         def excluded(u, lp, v, rp) -> bool:
             if avoid_held and ((u, lp) in held or (v, rp) in held):
                 return True
-            key = _cable_key(u, lp, v, rp)
+            key = cable_key(u, lp, v, rp)
             return key in self.layer1_cables and bool(pair_of_cable.get(key, set()) - {pair})
 
         while True:
@@ -638,7 +545,7 @@ class ForkPathContext:
                 (first.device_id, first.port_out, second.device_id, second.port_in)
                 for first, second in zip(path, path[1:])
                 if pair_of_cable.get(
-                    _cable_key(first.device_id, first.port_out, second.device_id, second.port_in),
+                    cable_key(first.device_id, first.port_out, second.device_id, second.port_in),
                     set(),
                 )
                 - {pair}
@@ -658,7 +565,7 @@ class ForkPathContext:
             # loop ends after at most one round per cable of the graph.
             learned = False
             for da, pa, db_dev, pb in crossing:
-                key = _cable_key(da, pa, db_dev, pb)
+                key = cable_key(da, pa, db_dev, pb)
                 if key in self.layer1_cables:
                     continue
                 if LAYER_1_SWITCH in (self.device_types[da], self.device_types[db_dev]):
@@ -854,7 +761,7 @@ class ForkLines:
         for identity in [*keys, *sorted(set(self.paths or {}) - set(keys))]:
             for hop in (self.paths or {}).get(identity, ()):
                 out.setdefault(
-                    connection_identity(*hop, "L1"), keys.get(identity) or _made_line_key(identity)
+                    connection_identity(*hop, "L1"), keys.get(identity) or made_line_key(identity)
                 )
         return out
 
@@ -1038,7 +945,7 @@ async def resolve_canvas_wiring(
         pair = frozenset((info[0], info[1]))
         for first, second in zip(path, path[1:]):
             pair_of_cable.setdefault(
-                _cable_key(first.device_id, first.port_out, second.device_id, second.port_in),
+                cable_key(first.device_id, first.port_out, second.device_id, second.port_in),
                 set(),
             ).add(pair)
         key = link_identity(info[0], info[1], info[2], info[3])
