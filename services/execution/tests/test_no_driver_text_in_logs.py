@@ -12,6 +12,7 @@ The functional level, through the routes and on PostgreSQL, is
 `tests/unit/test_driver_text_in_logs.py`.
 """
 
+import ast
 import base64
 import hashlib
 import io
@@ -19,6 +20,7 @@ import json
 import logging
 import tarfile
 import uuid
+import warnings
 import zipfile
 from contextlib import ExitStack
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -28,7 +30,7 @@ from app.config import settings
 from app.models.execution_run import ExecutionRun
 from app.services import execution_service as ex_service
 from app.services import nats_consumer
-from app.services.driver_loader import extract_config_schema_json
+from app.services.driver_loader import extract_config_schema_json, validate_driver
 from app.services.driver_text import failure_told, length_told, returned_failure_told
 from app.services.execution_service import run_driver_action
 from app.services.nats_consumer import (
@@ -326,6 +328,23 @@ def test_a_driver_under_validation_is_told_without_its_text(monkeypatch, case):
             assert report["structural"]["passed"] and report["policy"]["passed"]
             assert [m["action"] for m in report["dry_run"]["methods"]][0] == "login"
     assert log.holding(MARKER) == []
+
+
+def test_a_warning_of_the_parser_is_written_nowhere(tmp_path):
+    """Python writes a parser's warning to stderr and not to the log, so it is looked for
+    where `warnings` hands it over. The first call proves that this sees one."""
+    source = f'NOTE = "\\{MARKER}"\n'.encode() + TEXT_CASES[0].source.encode()
+    package = _zip({"driver.py": source, f"{MARKER}.py": source, "driver_metadata.json": _METADATA})
+    (tmp_path / "driver.py").write_bytes(source)
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("always")
+        ast.parse(source, filename="driver.py")
+        assert [str(w.message) for w in shown] == ["invalid escape sequence '\\M'"]
+        shown.clear()
+        assert validate_driver(tmp_path, "Hypervisor") == []
+        report = validate_package(base64.b64encode(package).decode(), "recipe.zip", "Hypervisor")
+    assert report["structural"]["passed"] and report["policy"]["passed"]
+    assert shown == []
 
 
 # --- what a recipe returned, in the consumer's own lines ---------------------------------

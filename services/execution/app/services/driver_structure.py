@@ -68,6 +68,8 @@ checked-in driver under drivers/ without importing the execution service.
 """
 
 import ast
+import threading
+import warnings
 from pathlib import Path
 
 # Required methods per connection type. driver_loader re-exports this name, which is
@@ -144,9 +146,20 @@ class DriverSourceError(Exception):
     """
 
 
+# The warning filters belong to the whole process, and a load and a validation can parse at
+# the same time on two threads.
+_PARSER_WARNINGS = threading.Lock()
+
+
 def _parse_source(source: bytes, filename: str) -> ast.Module:
-    """The one parser call; a module-level seam so tests can make the parse fail."""
-    return ast.parse(source, filename=filename)
+    """The one parser call; a module-level seam so tests can make the parse fail.
+
+    A warning of the parser is dropped: Python would write it to the service's stderr,
+    past the log (CFG-SBX-13).
+    """
+    with _PARSER_WARNINGS, warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return ast.parse(source, filename=filename)
 
 
 def parse_python_file(path: Path, filename: str) -> ast.Module:
