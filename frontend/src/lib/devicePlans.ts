@@ -248,9 +248,13 @@ export function planInFlightSince(plan: DevicePlan | undefined, confirmLostAt: n
 /** How long after the last result HERD may still read the new template once more (AI-NEW-22). */
 const TEMPLATE_READ_MS = 45_000;
 
-/** A plan is done a little before it can say that its new template was changed meanwhile, so the page reads on for that long. */
+/**
+ * A plan is done a little before it can say that its new template was changed meanwhile, so the page reads on for that
+ * long. HERD looks whenever it sent devices, also when the change had every one of them refused.
+ */
 function templateReadSince({ new_template, outcomes, problem, finished_at }: DevicePlan): number | null {
-  if (new_template?.result !== "created" || !outcomes.created || problem !== null || finished_at === null) return null;
+  const wasSent = Object.entries(outcomes).some(([outcome, count]) => outcome !== "not_tried" && count > 0);
+  if (new_template?.result !== "created" || !wasSent || problem !== null || finished_at === null) return null;
   const since = Date.parse(finished_at);
   return Math.abs(Date.now() - since) < TEMPLATE_READ_MS ? since : null;
 }

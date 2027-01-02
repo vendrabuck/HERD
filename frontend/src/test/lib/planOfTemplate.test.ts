@@ -160,11 +160,15 @@ describe("what became of a plan with a new template (AI-PLAN-31)", () => {
     const rows = [row(1, { result: "created" })];
     const made = planOfBoth({ rows, finished_at }, "created");
     expect(planInFlightSince(made, null)).toBe(Date.parse(finished_at));
+    // A change before the first device has every device refused, and the problem comes after that too.
+    for (const result of ["refused", "not_known"] as const) {
+      expect(planInFlightSince(planOfBoth({ rows: [row(1, { result }), row(2, { result: "not_tried" })], finished_at }, "created"), null)).toBe(Date.parse(finished_at));
+    }
     for (const other of [
       { ...made, finished_at: "2030-01-01T00:00:10Z" },
       { ...made, finished_at: null },
       { ...made, problem: "Somebody changed it." },
-      planOfBoth({ rows: [row(1, { result: "refused" })], finished_at }, "created"),
+      planOfBoth({ rows: [row(1, { result: "not_tried" })], finished_at }, "created"),
       planOfBoth({ rows: [row(1, { result: "not_tried" })], finished_at }, "refused"),
       planOfTemplate({ finished_at }, "created"),
       done({ finished_at }),
