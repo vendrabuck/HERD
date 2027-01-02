@@ -58,6 +58,7 @@ import { AIAssistantTab } from "./AIAssistantTab";
 import { EditDevicesModal } from "./EditDevicesModal";
 import { ActivitySection } from "./ActivitySection";
 import { LongRunningSection } from "./LongRunningSection";
+import { ProvisioningNotice } from "./ProvisioningNotice";
 import { PurposeCategoryRow } from "./PurposeCategoryRow";
 import type { PendingApply } from "@/types/ai.types";
 import type { DynamicRequestResponse, Reservation } from "@/types/reservation.types";
@@ -350,6 +351,8 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
           className="mb-3"
         />
         {isOwner && <AIStatusFailure query={aiStatusQuery} className="mb-3" />}
+
+        <ProvisioningNotice reservation={reservation} />
 
         {/* A wiring refusal, on every tab: the Wiring tab says it in full, so
             the others carry one line and a button that opens it. */}
