@@ -3792,9 +3792,10 @@ its rules are AI-PLAN-18 to AI-PLAN-32.
   `Create 1 template` where it has no device or every one is left out. What it says and the
   `writes` its press sends (AI-NEW-14) are one object, counted from the rows on screen and not read
   from the plan's own counts. A plan of devices alone sends no `writes`. Above the button the page
-  says in which order HERD writes, that nothing is rolled back, and that only administrators see
-  the new devices until access is given on the Device Groups page. The confirm may take 330 seconds,
-  the service's own limits for both steps, and a sign-in that ends sooner is renewed first. \
+  says in which order HERD writes, that nothing is rolled back, and that each new device joins
+  `No Pool` (INV-DEV-4), where administrators and people with access to that group see it until it
+  is put in another group. The confirm may take 330 seconds, the service's own limits for both
+  steps, and a sign-in that ends sooner is renewed first. \
   Enforced in: `frontend/src/lib/devicePlans.ts` (`writesOf`, `writesText`, `confirmBody`); `frontend/src/components/admin/device-plans/PlanActions.tsx` (`ConfirmBar`); `frontend/src/components/admin/device-plans/NewTemplate.tsx` (`WriteOrder`); `frontend/src/hooks/useConfirmPlan.ts` (`useConfirmPlan`); `frontend/src/api/devicePlans.ts` (`confirmDevicePlan`, `CONFIRM_WITH_TEMPLATE_MS`) \
   Pinned by: `frontend/src/test/lib/planOfTemplate.test.ts` (`a confirm that was given no counts sends none, and the service refuses it`); `frontend/src/test/pages/CreateWithAIPageTemplate.test.tsx` (`stands above its devices, and the button counts and sends both`, `without devices it can be confirmed alone, once for a double click`, `whose every device was left out still creates its template`, `a sign-in that %s is renewed first, once`, `a confirm refused for %s says so, and can be sent again`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_template_is_proposed_corrected_and_created_with_its_devices`)
 - **AI-PLAN-31.** After the confirm the template says its result with the service's `reason` in

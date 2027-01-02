@@ -425,7 +425,7 @@ describe("Create with AI: a plan with a new template is shown whole (AI-PLAN-29)
     const card = await templateCard();
     const devices = screen.getByRole("table", { name: "Devices of this plan" });
     expect(card.compareDocumentPosition(devices) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(screen.getByText(/^HERD creates the template first/)).toHaveTextContent("Only administrators see the new devices until access is given on the Device Groups page.");
+    expect(screen.getByText(/^HERD creates the template first/)).toHaveTextContent("Each new device joins the device group No Pool, so only administrators and people with access to that group see it until you put it in another group on the Device Groups page.");
     expect(screen.getByText(/plans no default for a password field/)).toBeVisible();
     await user.type(await passwordBox(), "typed");
     await user.click(button("Create 1 template and 2 devices"));

@@ -209,7 +209,8 @@ export function WriteOrder({ plan }: { plan: DevicePlan }) {
       {hasDevices ? (
         <Fragment>
           HERD creates the template first and the devices only when it has found the template stored as you read it here. Nothing is
-          rolled back. Only administrators see the new devices until access is given on the Device Groups page.
+          rolled back. Each new device joins the device group No Pool, so only administrators and people with access to that group
+          see it until you put it in another group on the Device Groups page.
         </Fragment>
       ) : (
         "The plan creates this template and no device."
