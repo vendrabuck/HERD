@@ -38,7 +38,7 @@ from app.services import nats_consumer
 from app.services.vlan_define import DefineRecord, owed_switches
 from app.services.vlan_define_retry import owed_defines
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
-from sqlalchemy import select, text, update
+from sqlalchemy import event, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from tests._held_allocation_stage import P1, P3
@@ -317,12 +317,14 @@ async def test_what_is_owed_is_read_through_an_index_and_not_the_history(session
         await s.execute(text(row.format("'[\"a\"]'", "'ACTIVE'", 50)))
         await s.commit()
         await s.execute(text("ANALYZE vlan_assignments"))
-        with statements(sessions.kw["bind"]) as sent:
-            assert await owed_defines(s) == []
-        (sql,) = sent
-        for name, value in (("$1", "'ACTIVE'"), ("$2", "'RELEASED'"), ("$3", "1")):
-            sql = sql.replace(name, value)
-        plan = "\n".join(await s.scalars(text(f"EXPLAIN {sql}")))
+        sent = []
+        engine = sessions.kw["bind"].sync_engine
+        event.listen(engine, "before_cursor_execute", note := lambda *a: sent.append(a[2:4]))
+        assert await owed_defines(s) == []
+        event.remove(engine, "before_cursor_execute", note)
+        ((sql, values),) = sent
+        explained = await (await s.connection()).exec_driver_sql(f"EXPLAIN {sql}", values)
+        plan = "\n".join(explained.scalars())
     assert "Seq Scan on vlan_assignments" not in plan, plan
 
 
