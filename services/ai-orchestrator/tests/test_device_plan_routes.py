@@ -668,6 +668,23 @@ async def test_a_template_changed_after_the_confirm_read_it_gets_no_device(world
     assert world.inventory.writes[-1].template == (TEMPLATE_ID, now["updated_at"])
 
 
+async def test_the_devices_name_the_template_as_it_was_reviewed_and_not_as_it_is_read_later(world):
+    """The confirm's check reads the template once, as the plan has it. Whatever a later read
+    would answer, the import names the version the person reviewed."""
+    plan = await world.plan()
+    reads = []
+
+    async def change_after_the_first_read():
+        reads.append(None)
+        if len(reads) > 1:
+            world.inventory.template = template(updated_at="2026-12-02T10:00:00Z")
+
+    world.inventory.before_template = change_after_the_first_read
+    assert (await world.confirm(plan)).status_code == 200
+    [write] = world.inventory.writes
+    assert write.template == (TEMPLATE_ID, template()["updated_at"])
+
+
 async def test_a_second_confirm_writes_nothing_and_answers_the_first(world):
     plan = await world.plan()
     first = (await world.confirm(plan)).json()
