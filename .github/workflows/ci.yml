@@ -310,9 +310,10 @@ jobs:
     runs-on: ubuntu-latest
     # The job runs the suite twice. An ordinary run takes about 15 minutes and a slow
     # runner has needed more than 20 (2027-01-02); the same code has taken 12 minutes on
-    # one runner and 19 on another. The limit bounds a hang and leaves room for a slow
-    # runner and a growing suite.
-    timeout-minutes: 30
+    # one runner and 19 on another. 35 is 1.7 times the slowest honest run (about 20
+    # minutes) and, at that week's growth of about 500 tests a day, lasts about three
+    # weeks. The limit bounds a hang well under the backend's 45 minutes.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
