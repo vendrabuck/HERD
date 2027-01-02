@@ -46,6 +46,7 @@ from tests._plan_world import (
     let_time_pass,
     make_world,
     outcomes,
+    token,
 )
 from tests._tables import form, mapped
 
@@ -197,8 +198,17 @@ async def test_groups_that_cannot_be_made_make_no_plan(world, given, refusal):
     world.inventory.store("leaf-02", OTHER_ADMIN)
     world.inventory.store_group("Stored", OTHER_ADMIN)
     plan = await _plan(world, devices=3)
+    asked = len(world.inventory.requests)
     assert _refusal(await world.group(plan, *given)) == refusal
     assert await _count() == 1
+    # What the plan alone can say is said before inventory is asked anything.
+    assert (len(world.inventory.requests) == asked) is (refusal[0] == 422)
+
+
+@pytest.mark.parametrize("blank", ["", " \t"])
+async def test_a_blank_description_is_none(world, blank):
+    made = await world.grouped(await _plan(world), _named("x", description=blank))
+    assert made["new_groups"][0]["description"] is None
 
 
 @pytest.mark.parametrize("name", ["stored", "Stored  Two", "Store\u0301d", "Stored."])
@@ -600,11 +610,13 @@ class TestTheIds:
         [
             ("refused, another person's", False),
             ("refused, the person's own from before", False),
+            ("refused, the person's own, made by hand since the mark", False),
             ("lost, another person's", False),
             ("lost, the person's own from before", False),
             ("lost, created", True),
             ("created, then replaced by another person", False),
             ("created, then replaced on another template", False),
+            ("created, then deleted, and an older one of the person's given its name", False),
             ("created, then deleted", False),
             ("created, then renamed", False),
             ("created, and listed without an id", False),
@@ -623,9 +635,10 @@ class TestTheIds:
 
         def imported(_sent, honest):
             what, _, whose = case.partition(", ")
-            if "before" in whose or whose.startswith("another person's"):
+            if "own" in whose or whose.startswith("another person's"):
                 person = ADMIN if "own" in whose else OTHER_ADMIN
-                world.inventory.store("leaf-02", person, before, on())
+                at = None if "by hand" in whose else before
+                world.inventory.store("leaf-02", person, at, on())
                 rows = honest.json()["rows"]
                 rows[1] |= {"action": "reject", "reason": "Device with name 'leaf-02' exists"}
                 honest = httpx.Response(200, json={"dry_run": False, "rows": rows})
@@ -633,6 +646,8 @@ class TestTheIds:
                 world.inventory.store("leaf-02", OTHER_ADMIN, template_id=on())
             if whose == "then replaced on another template":
                 world.inventory.store("leaf-02", ADMIN, template_id=str(uuid.uuid4()))
+            if whose.startswith("then deleted, and an older one"):
+                world.inventory.store("leaf-02", ADMIN, before, on())
             if whose == "then deleted":
                 del taken["leaf-02"]
             if whose == "then renamed":
@@ -746,6 +761,7 @@ class TestTheEnds:
             (False, httpx.Response(500), LOST_MEMBER),
             (False, httpx.Response(200, json={"added": 0, "skipped": 2}), LOST_MEMBER),
             (False, httpx.Response(200, json={"added": 1, "skipped": 1}), LOST_MEMBER),
+            (False, httpx.Response(200, json={"added": 1, "skipped": 0}), LOST_MEMBER),
             (False, httpx.Response(200, json={"added": 2, "skipped": 1}), LOST_MEMBER),
             (False, httpx.Response(200, json=[]), LOST_MEMBER),
             (False, httpx.Response(404, json={"detail": "gone"}), ("refused", "gone")),
@@ -819,14 +835,14 @@ class TestTheEnds:
 
     async def test_a_group_gets_the_devices_that_were_created(self, world):
         plan = await _plan(world, devices=4)
-        made = await world.grouped(plan, _named("Leaves", [1, 2]), _named("None", [3, 4]))
+        made = await world.grouped(plan, _named("None", [3, 4]), _named("Leaves", [1, 2]))
         for name in ("leaf-02", "leaf-03", "leaf-04"):
             world.inventory.store(name, OTHER_ADMIN)
         done = (await world.confirm_all(made)).json()
         not_created = ("not_tried", groups.DEVICE_NOT_CREATED_TEXT)
         assert _ends(done) == [
-            (CREATED, [CREATED, not_created]),
             (("not_tried", groups.NO_DEVICE_CREATED_TEXT), [not_created] * 2),
+            (CREATED, [CREATED, not_created]),
         ]
         assert "None" not in world.inventory.groups
         assert world.inventory.members("Leaves") == ["leaf-01"]
@@ -955,6 +971,31 @@ class TestTheTemplateAfterTheDevices:
         if with_groups:
             not_tried = ("not_tried", groups.TEMPLATE_UNREAD_NO_GROUP_TEXT)
             assert _ends(done)[0][0] == not_tried
+
+    @pytest.mark.parametrize("end", ["changed", "not read", "as it was"])
+    async def test_only_the_last_write_of_a_confirm_makes_the_plan_done(
+        self, world, monkeypatch, end
+    ):
+        made = await world.grouped(await _plan(world, creates_template=True))
+
+        def meanwhile(_sent, honest):
+            [stored] = world.inventory.templates.values()
+            if end == "changed":
+                stored["modified_by"] = str(OTHER_ADMIN)
+            if end == "not read":
+                world.inventory.template_answer = httpx.Response(500)
+            return honest
+
+        world.inventory.on_import, states, write = meanwhile, [], store.store_results
+
+        async def noted(*args, **kwargs):
+            plan = await write(*args, **kwargs)
+            states.append(plan.state)
+            return plan
+
+        monkeypatch.setattr(store, "store_results", noted)
+        assert (await world.confirm_all(made)).json()["state"] == "done"
+        assert len(states) > 3 and states == ["confirmed"] * (len(states) - 1) + ["done"]
 
     async def test_the_plan_is_done_only_after_the_last_member_step(self, world):
         made = await world.grouped(await _plan(world, creates_template=True))
@@ -1107,17 +1148,26 @@ class TestAConfirmThatStopped:
             assert _ends(done) == [(CREATED, [held_up] * 2)]
             assert _sent(world) == ["devices", "group"]
 
-    async def test_a_request_that_gets_no_answer_ends_by_its_own_limit(self, world, monkeypatch):
-        made = await world.grouped(await _plan(world))
-        monkeypatch.setattr(inventory, "GROUP_TIMEOUT_SECONDS", 0.05)
+    @pytest.mark.parametrize(("seconds", "limit"), [(0.05, 600), (600, 0.05)])
+    async def test_a_request_ends_by_the_steps_time_or_its_own(
+        self, world, monkeypatch, seconds, limit
+    ):
+        monkeypatch.setattr(inventory, "GROUP_TIMEOUT_SECONDS", limit)
+        arrived = asyncio.Event()
 
         async def never(*_):
-            await asyncio.sleep(60)
+            arrived.set()
+            await asyncio.Event().wait()
 
         world.inventory.on_group = never
-        done = (await world.confirm_all(made)).json()
-        # It was stored before its answer was lost, and is found.
-        assert _ends(done) == [(CREATED, [CREATED, CREATED])]
+        group = groups.PlannedGroup("x", None, [1])
+        deadline = asyncio.get_running_loop().time() + seconds
+        async with asyncio.timeout(60):
+            end = await inventory.send_group(
+                headers()["Authorization"][7:], group, deadline=deadline
+            )
+        # It left, so it is never called held up.
+        assert arrived.is_set() and type(end) is TimeoutError
 
     async def test_the_time_of_each_step_covers_its_request_and_what_follows_it(self, world):
         made = await world.grouped(await _plan(world, creates_template=True))
@@ -1186,7 +1236,9 @@ async def test_five_hundred_devices_in_one_group_and_in_five(world, count):
         _named(f"G{n}", "all" if count == 1 else list(range(n * share + 1, (n + 1) * share + 1)))
         for n in range(count)
     ]
-    made = await world.grouped(resp.json(), *given)
+    plan = resp.json()
+    made = await world.grouped(plan, *given)
+    assert made["source_table"] == plan["source_table"] and made["rows"] == plan["rows"]
     done = (await world.confirm_all(made)).json()
     assert done["outcomes"] == {"created": 500}
     assert all(group == CREATED and members == [CREATED] * share for group, members in _ends(done))
