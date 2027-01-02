@@ -8,6 +8,7 @@ Through the real route, each request's session on its own connection:
   the device is, and every row after it is refused;
 - a change, a rename, or a delete that is under way when a row is judged makes the row wait;
   it is refused once the change commits and written once it is undone;
+- two imports on one template do not wait for each other;
 - a refused row lets go of the template at once, and not when the import ends;
 - every write of a template that an API caller has moves the version, whichever field it
   sends, and a device created or updated on the template does not;
@@ -213,6 +214,22 @@ async def test_a_change_waits_for_the_row_that_was_judged(
     ends = await _import(client, template, [f"d{i}" for i in range(4)])
     assert judged == [False] and ends == [CREATED] * 2 + [("reject", CHANGED)] * 2
     assert await _units(sessions) == {"d0": 7, "d1": 7}
+
+
+async def test_two_imports_hold_one_template_together(client, sessions, monkeypatch):
+    """A row that was judged and is not stored yet makes no row of another import wait."""
+    template = await _template(client, sessions)
+    real, others = bulk_service.create_device, []
+
+    async def create(db, data, **kwargs):
+        if data.name == "a":
+            async with asyncio.timeout(20):
+                others.append(await _import(client, template, ["b", "c"]))
+        return await real(db, data, **kwargs)
+
+    monkeypatch.setattr(bulk_service, "create_device", create)
+    assert await _import(client, template, ["a"]) == [CREATED]
+    assert others == [[CREATED] * 2] and set(await _units(sessions)) == {"a", "b", "c"}
 
 
 @pytest.mark.parametrize("create_only", [True, False])
