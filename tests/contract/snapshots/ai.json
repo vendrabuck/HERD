@@ -38,6 +38,10 @@
     ],
     [
       "POST",
+      "/admin/plans/{plan_id}/devices"
+    ],
+    [
+      "POST",
       "/admin/plans/{plan_id}/refine"
     ],
     [
@@ -141,13 +145,13 @@
         "header_line": "anyOf",
         "held_back": "array",
         "mapping": "anyOf",
+        "plan_id": "anyOf",
         "separator": "anyOf",
-        "template_id": "string",
+        "template_id": "anyOf",
         "topology_type": "string"
       },
       "required": [
         "file",
-        "template_id",
         "topology_type"
       ],
       "type": "object"
@@ -168,12 +172,12 @@
       "properties": {
         "file": "string",
         "header_line": "anyOf",
+        "plan_id": "anyOf",
         "separator": "anyOf",
-        "template_id": "string"
+        "template_id": "anyOf"
       },
       "required": [
-        "file",
-        "template_id"
+        "file"
       ],
       "type": "object"
     },
@@ -272,6 +276,17 @@
         "device_id",
         "role",
         "status"
+      ],
+      "type": "object"
+    },
+    "DraftDevicesRequest": {
+      "properties": {
+        "text": "string",
+        "topology_type": "string"
+      },
+      "required": [
+        "text",
+        "topology_type"
       ],
       "type": "object"
     },
