@@ -1,5 +1,5 @@
 import { http, HttpResponse } from "msw";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -239,6 +239,57 @@ describe("useDeviceNames", () => {
     const { result } = renderHook(() => useDeviceNames([DUT]), { wrapper: wrapper() });
     await waitFor(() => expect(result.current.settled).toBe(true));
     expect(result.current.state(SWITCH)).toEqual({ kind: "failed" });
+  });
+
+  it("asks the batch read for every id for a caller that needs each device, and answers those it returned (issue #2582)", async () => {
+    server.use(listing([]), batch({ [DUT]: "dut-now", [INSTANCE]: "client-vm-1" }));
+    const given = new Map([[DUT, "dut-old"], [GONE, "vm-gone"]]);
+    const { result } = renderHook(
+      () => useDeviceNames([INSTANCE, GONE, DUT, DUT], { names: given, readEach: true }),
+      { wrapper: wrapper() },
+    );
+    expect(result.current.device(DUT)).toBeUndefined();
+    await waitFor(() => expect(result.current.settled).toBe(true));
+    expect(batchBodies).toEqual([[DUT, INSTANCE, GONE]]);
+    expect(result.current.device(DUT)?.id).toBe(DUT);
+    expect(result.current.device(INSTANCE)?.name).toBe("client-vm-1");
+    expect(result.current.device(GONE)).toBeUndefined();
+    expect([DUT, INSTANCE, GONE].map(result.current.text)).toEqual([
+      "dut-now",
+      "client-vm-1",
+      "vm-gone",
+    ]);
+  });
+
+  it("answers no device the listing alone named", async () => {
+    server.use(listing([{ id: DUT, name: "dut-1" }]), batch({ [INSTANCE]: "client-vm-1" }));
+    const { result } = renderHook(() => useDeviceNames([DUT, INSTANCE]), { wrapper: wrapper() });
+    await waitFor(() => expect(result.current.settled).toBe(true));
+    expect(result.current.text(DUT)).toBe("dut-1");
+    expect(result.current.device(DUT)).toBeUndefined();
+    expect(result.current.device(INSTANCE)?.id).toBe(INSTANCE);
+  });
+
+  it("keeps the batch read's last answer when a refresh of it fails", async () => {
+    server.use(listing([]), batch({ [INSTANCE]: "client-vm-1" }));
+    const client = createQueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result } = renderHook(() => useDeviceNames([INSTANCE, GONE]), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    await waitFor(() => expect(result.current.text(INSTANCE)).toBe("client-vm-1"));
+    server.use(batch("fail"));
+    await act(() => client.invalidateQueries({ queryKey: ["devices", "list", "by-ids"] }));
+    expect(batchBodies).toHaveLength(2);
+    // The failure is drawn in a later task than the one the read ends in.
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    const failed = client.getQueryCache().findAll({ predicate: (q) => q.state.status === "error" });
+    expect(failed).toHaveLength(1);
+    expect(result.current.text(INSTANCE)).toBe("client-vm-1");
+    expect(result.current.device(INSTANCE)?.id).toBe(INSTANCE);
+    expect(result.current.text(GONE)).toBe("Hidden device");
+    expect(result.current.settled).toBe(true);
   });
 
   it("never answers any part of an id as text, in any state", async () => {

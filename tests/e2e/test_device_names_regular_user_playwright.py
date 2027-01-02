@@ -439,14 +439,17 @@ def test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_
     # The Devices list and the Activity table both name the switch.
     expect(dialog.get_by_role("listitem").filter(has_text=granted["name"])).to_have_count(1)
     expect(dialog.get_by_role("cell", name=granted["name"], exact=True)).to_be_visible()
-    # The Routes tab asks the shared source for the same ids the dialog already
-    # had named (the booked devices; the only hop is the switch), so it is named
-    # from the cached batch answer with no new request.
-    batch_posts: list[str] = []
+    # The dialog links each device its one batch read answered (RES-VIEW-12).
+    for device in (dut_a, dut_b, granted):
+        link = dialog.get_by_role("link", name=device["name"], exact=True)
+        expect(link).to_have_attribute("href", f"/inventory/{device['id']}")
+    # The Routes tab asks the shared source, which sends at most one batch read, for the
+    # ids the device list leaves out: the switch alone (RES-VIEW-8).
+    batch_posts: list[list[str]] = []
     user.on(
         "request",
         lambda request: (
-            batch_posts.append(request.url)
+            batch_posts.append(request.post_data_json["device_ids"])
             if request.method == "POST" and request.url.endswith("/api/inventory/devices/batch")
             else None
         ),
@@ -456,7 +459,7 @@ def test_a_regular_user_reads_device_names_on_the_calendar_routes_and_inventory_
     # The switch heads the cards of its pairs and is the hop between the DUTs.
     expect(dialog.get_by_text(granted["name"], exact=True).first).to_be_visible()
     assert dialog.get_by_text(granted["name"], exact=True).count() >= 2
-    assert batch_posts == []
+    assert batch_posts == [[granted["id"]]]
     for short in lab.short_ids:
         expect(dialog).not_to_contain_text(short)
 

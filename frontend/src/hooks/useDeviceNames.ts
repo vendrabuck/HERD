@@ -10,6 +10,7 @@ import {
 } from "@/lib/deviceLabels";
 import type { DeviceNameLookup } from "@/lib/errors";
 import { ownValue } from "@/lib/ownValue";
+import type { Device } from "@/types/device.types";
 
 /** What `useDeviceNames` answers for the ids it was given. */
 export interface DeviceNames {
@@ -23,6 +24,12 @@ export interface DeviceNames {
   text: (id: string) => string;
   /** Every name known so far, from the listing and the batch read together. */
   known: ReadonlyMap<string, string>;
+  /**
+   * The device as the batch read answered it, which applies the visibility the
+   * device's own read does: a device answered here is one the viewer may read.
+   * Nothing for a device only the listing names (`readEach` asks for those too).
+   */
+  device: (id: string) => Device | undefined;
   /** No read for these ids is out: each is named, withheld, or failed. */
   settled: boolean;
 }
@@ -44,6 +51,12 @@ export interface UseDeviceNamesOptions {
    * `state`, `nameOf`, and `known` never hold a kept one.
    */
   kept?: Readonly<Record<string, string>>;
+  /**
+   * The batch read asks every id, not only those the listing lacks, for a screen
+   * that needs `device` of each: a name can outlive the device, or the viewer's
+   * right to read it, in a listing read minutes ago.
+   */
+  readEach?: boolean;
 }
 
 const NO_NAMES: ReadonlyMap<string, string> = new Map();
@@ -57,7 +70,8 @@ const NO_NAMES: ReadonlyMap<string, string> = new Map();
  * (`POST /inventory/devices/batch`, which applies the caller's visibility with
  * no DUT filter, INV-BATCH-4), keyed on the sorted ids it lacks, so the same
  * set is asked once however often the page renders and whatever the order of
- * `ids`, and nothing is asked when the listing names every id.
+ * `ids`, and nothing is asked when the listing names every id (unless the
+ * caller asks for each with `readEach`).
  */
 export function useDeviceNames(
   ids: readonly string[],
@@ -66,6 +80,7 @@ export function useDeviceNames(
   const enabled = options.enabled ?? true;
   const given = options.names;
   const kept = options.kept;
+  const readEach = options.readEach ?? false;
   const isAdmin = isAdminRole(useAuthStore((s) => s.user?.role));
   const walk = useAllDeviceNames({ enabled: enabled && given === undefined });
   const base = given ?? walk.data ?? NO_NAMES;
@@ -74,22 +89,26 @@ export function useDeviceNames(
   // The key is the sorted distinct ids, so a new array with the same ids
   // changes nothing below.
   const idsKey = [...new Set(ids)].sort().join("\n");
-  const missing = useMemo(() => {
+  const asked = useMemo(() => {
     if (!baseSettled || idsKey === "") return [];
-    return idsKey.split("\n").filter((id) => usableName(base.get(id)) === undefined);
-  }, [baseSettled, base, idsKey]);
-  const batch = useDevicesByIds(missing);
-  const batchData = batch.isSuccess ? batch.data : undefined;
+    const distinct = idsKey.split("\n");
+    return readEach ? distinct : distinct.filter((id) => usableName(base.get(id)) === undefined);
+  }, [baseSettled, base, idsKey, readEach]);
+  const batch = useDevicesByIds(asked);
+  // A failed refresh keeps the last answer, as the Inventory tab's rows do.
+  const batchData = batch.data;
   const batchFailed = batch.isError;
 
   return useMemo(() => {
-    const missingSet = new Set(missing);
+    const askedSet = new Set(asked);
     const known = new Map<string, string>();
     // A device a read returned with a name that is empty or only white space:
     // the caller may read it, it just has no name to show.
     const returnedUnnamed = new Set<string>();
+    const returned = new Map<string, Device>();
     for (const [id, name] of base) if (usableName(name) !== undefined) known.set(id, name);
     for (const d of batchData ?? []) {
+      returned.set(d.id, d);
       if (usableName(d.name) !== undefined) known.set(d.id, d.name);
       else returnedUnnamed.add(d.id);
     }
@@ -98,7 +117,7 @@ export function useDeviceNames(
       const name = known.get(id);
       if (name !== undefined) return { kind: "named", name };
       if (!baseSettled) return { kind: "pending" };
-      if (!missingSet.has(id)) return { kind: "failed" };
+      if (!askedSet.has(id)) return { kind: "failed" };
       if (returnedUnnamed.has(id)) return { kind: "unnamed" };
       if (batchData) return { kind: "withheld" };
       if (batchFailed) return { kind: "failed" };
@@ -111,7 +130,8 @@ export function useDeviceNames(
       label,
       text: (id: string) => label(id).text,
       known,
-      settled: baseSettled && (missing.length === 0 || batchData !== undefined || batchFailed),
+      device: (id: string) => returned.get(id),
+      settled: baseSettled && (asked.length === 0 || batchData !== undefined || batchFailed),
     };
-  }, [base, batchData, batchFailed, baseSettled, missing, isAdmin, kept]);
+  }, [base, batchData, batchFailed, baseSettled, asked, isAdmin, kept]);
 }
