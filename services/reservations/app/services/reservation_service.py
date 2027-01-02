@@ -4186,14 +4186,19 @@ def _starts_later(data: ReservationCreate) -> bool:
     return ahead.total_seconds() > settings.reservation_start_grace_seconds
 
 
-def _status_to_store(*, is_future: bool, waits: bool) -> ReservationStatus:
-    """The status a booking is stored with. A scheduled one is PENDING: it holds the window
-    (the row is visible to _check_conflicts), and the activation cycle does the rest at
-    start_time. One that starts now is ACTIVE at once only when it waits for nothing. Dynamic
-    requests are waited for too: the provision-result callback activates it (ADR 0004)."""
+def _stored_as(*, is_future: bool, waits: bool, booked_at: datetime) -> dict:
+    """The status a booking is stored with, and the provisioning backstops' clock, which is set
+    in the same INSERT that enters PENDING_PROVISION (issue #997).
+
+    A scheduled booking is PENDING: it holds the window (the row is visible to
+    _check_conflicts), and the activation cycle does the rest at start_time. One that starts
+    now is ACTIVE at once only when it waits for nothing. Dynamic requests are waited for too:
+    the provision-result callback activates it (ADR 0004)."""
     if is_future:
-        return ReservationStatus.PENDING
-    return ReservationStatus.PENDING_PROVISION if waits else ReservationStatus.ACTIVE
+        return dict(status=ReservationStatus.PENDING)
+    if waits:
+        return dict(status=ReservationStatus.PENDING_PROVISION, provision_started_at=booked_at)
+    return dict(status=ReservationStatus.ACTIVE)
 
 
 async def create_reservation(
@@ -4270,13 +4275,13 @@ async def create_reservation(
     # What a booking that starts now has to wait for before it may start: the flip of its
     # exclusive devices, and cabling's answer that its topology stays (RES-TOPO-10).
     waits = bool(exclusive_uuid_ids) or data.topology_id is not None
-    initial_status = _status_to_store(is_future=is_future, waits=waits or has_dynamic)
     booked_at = datetime.now(timezone.utc)
+    stored_as = _stored_as(is_future=is_future, waits=waits or has_dynamic, booked_at=booked_at)
     reservation = Reservation(
         user_id=user_id,
         owner_name=username,
         topology_id=data.topology_id,
-        booked_topology_version_id=_version_to_book(judged_version, initial_status),
+        booked_topology_version_id=_version_to_book(judged_version, stored_as["status"]),
         topology_type=topology_type,
         purpose=data.purpose,
         purpose_category=data.purpose_category,
@@ -4284,12 +4289,7 @@ async def create_reservation(
         purpose_category_set_at=booked_at if data.purpose_category is not None else None,
         start_time=data.start_time,
         end_time=data.end_time,
-        status=initial_status,
-        # The provisioning backstops' clock (issue #997), set in the same INSERT
-        # that enters PENDING_PROVISION.
-        provision_started_at=(
-            booked_at if initial_status == ReservationStatus.PENDING_PROVISION else None
-        ),
+        **stored_as,
     )
     reservation.add_devices(data.device_ids, _device_names(devices))
     reservation.dynamic_requests = [
@@ -4327,7 +4327,7 @@ async def create_reservation(
             "action": "reservation_create",
             "reservation_id": str(reservation.id),
             "user_id": str(user_id),
-            "initial_status": initial_status.value,
+            "initial_status": stored_as["status"].value,
         },
     )
     # Nothing is done for a booking before its topology is known to stay.
