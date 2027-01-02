@@ -1,0 +1,1 @@
+- CI: The `frontend` job has a time limit of 30 minutes, where it had 20. The job runs the frontend suite twice, an ordinary run takes about 15 minutes, and on a slow runner a pull request's job was cancelled at the old limit during its build step, after both test runs had passed.
