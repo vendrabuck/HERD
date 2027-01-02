@@ -96,6 +96,7 @@ describe("Create with AI: the form of a new template (AI-PLAN-26, AI-PLAN-27)", 
     await user.type(screen.getByLabelText("Name"), "Leaf 7280");
     expect(screen.getByLabelText("Name")).not.toHaveAccessibleDescription();
     expect(screen.getByText(/^HERD answered/)).toHaveTextContent(`HERD answered "Yes, a secret" for these 2 fields, and you did not change it: ${stored("Password")}, ${stored("SNMP community")}.`);
+    expect(screen.getAllByText("HERD set this answer; change it if it is wrong. The name of this field is one that passwords often have.")).toHaveLength(1);
     await pickDriver(user);
     await user.click(screen.getByRole("checkbox", { name: /^Exclusive/ }));
     await answer(user, "IP address", "No");

@@ -258,8 +258,7 @@ function SecretQuestion({ field, id, onChange }: { field: FieldDraft; id: string
         {(field.isPreset || hint !== null) && (
           <Notes>
             <Note tone="look">
-              {field.isPreset && PRESET_TEXT} 
-              {hint !== null && HINT_TEXT[hint]}
+              {[...(field.isPreset ? [PRESET_TEXT] : []), ...(hint === null ? [] : [HINT_TEXT[hint]])].join(" ")}
             </Note>
           </Notes>
         )}
