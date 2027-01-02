@@ -91,7 +91,11 @@ jobs:
       # tests/unit/test_ci_stack_up.py.
       HERD_GATEWAY_HTTP_PORT: "10080"
       HERD_GATEWAY_HTTPS_PORT: "10443"
-    timeout-minutes: 90
+    # An ordinary run takes 66 to 90 minutes (the last twenty green runs, 2026-12-26 to
+    # 2027-01-01). On 2027-01-02 two runs were cancelled at the former limit of 90 in the
+    # manual screenshots check, with every step before it green. The limit bounds a hang
+    # and leaves room for a slow run.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
