@@ -52,7 +52,8 @@ What is pinned:
 - no Python file in a folder named `tests`, and no script under `frontend/src/test`, holds
   tests under a name its runner does not collect, unless a phase names that file;
 - the Makefile holds nothing the reading cannot account for that could change a recipe: an
-  `include`, a `define`, `.IGNORE`, `.ONESHELL`, and an assignment of SHELL, MAKEFLAGS,
+  `include`, a `define`, `.IGNORE`, `.ONESHELL`, a rule whose target names or whose
+  existence only a shell can tell, and an assignment of SHELL, MAKEFLAGS,
   PYTEST_ADDOPTS, or another name of _REACHES_EVERY_RECIPE and _REACHES_EVERY_PYTEST in
   _gate_phases.py are each refused.
 
@@ -926,6 +927,10 @@ CHANGED_COLLECTION = {
     "pytest options for every recipe": {"Makefile": "export PYTEST_ADDOPTS = --co\n" + _MAKEFILE},
     "errors ignored everywhere": {"Makefile": ".IGNORE:\n" + _MAKEFILE},
     "a define": {"Makefile": "define SERVICES\nalpha\nendef\n" + _MAKEFILE},
+    "a rule only a shell can name": {"Makefile": _MAKEFILE + "\n$(shell ls):\n\ttrue\n"},
+    "a rule only a shell lets in": {
+        "Makefile": _MAKEFILE + "\nifeq ($(shell id),)\nlab:\n\ttrue\nendif\n"
+    },
     "a recipe with an open quote": {"Makefile": _MAKEFILE.replace("uv sync", "echo 'a")},
 }
 
