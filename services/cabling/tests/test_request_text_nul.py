@@ -79,7 +79,6 @@ CLASSIFICATION = {
             "topology_type",
             "connection_type",
             "template_name",
-            "template_icon",
         )
     },
     "ForkSaveRequest.created_by": written_to(ForkConnection.created_by, ForkL3Route.created_by),

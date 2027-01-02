@@ -39,7 +39,6 @@ class InstanceDevice(BaseModel):
     topology_type: str | None = Field(default=None, max_length=50)
     connection_type: str | None = Field(default=None, max_length=50)
     template_name: str | None = Field(default=None, max_length=255)
-    template_icon: str | None = None
 
     def as_drawn(self) -> dict:
         return self.model_dump(exclude={"id"}, exclude_none=True)

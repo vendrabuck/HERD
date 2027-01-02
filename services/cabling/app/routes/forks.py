@@ -295,6 +295,8 @@ def _to_delta(spec: WireSpec) -> ForkConnectionDelta:
 
 
 @router.post("", response_model=ForkCreateResponse, status_code=status.HTTP_201_CREATED)
+# The instances it names carry two names each, which together can pass the default.
+@extends_body_limit(lambda: LARGE_JSON_BODY_BYTES)
 async def create_fork_internal(
     body: ForkCreate,
     x_internal_token: str = Header(..., alias="X-Internal-Token"),

@@ -22,8 +22,9 @@ logger = logging.getLogger(__name__)
 # take longer the fork is made without the instances, and they are drawn afterwards.
 READ_SECONDS = 3.0
 
-# What a node shows of its device, beside its name.
-_SHOWN = ("topology_type", "connection_type", "template_name", "template_icon")
+# What a node shows of its device, beside its name. Not the template's icon, which can be a
+# whole image: the editor reads it with the device.
+_SHOWN = ("topology_type", "connection_type", "template_name")
 
 # The number of the device set whose instances cabling was told, by reservation. In memory:
 # after a restart each live reservation is told once more, which changes nothing that is
