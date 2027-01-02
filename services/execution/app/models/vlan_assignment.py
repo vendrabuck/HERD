@@ -39,13 +39,21 @@ _unreleased_vlan_reservation = Index(
 )
 
 
+# Partial index for the picker, which reads the ACTIVE rows and the few RELEASED ones whose
+# number is still held (WIRE-VLAN-14), never the table's history.
+_held_vlan_number = Index(
+    "ix_vlan_assignments_number_held",
+    "number_held_until",
+    sqlite_where=text("number_held_until IS NOT NULL"),
+    postgresql_where=text("number_held_until IS NOT NULL"),
+)
+
+_indexes = (_active_vlan_unique, _unreleased_vlan_reservation, _held_vlan_number)
+
+
 class VlanAssignment(Base):
     __tablename__ = "vlan_assignments"
-    __table_args__ = (
-        (_active_vlan_unique, _unreleased_vlan_reservation, {"schema": _schema})
-        if _schema
-        else (_active_vlan_unique, _unreleased_vlan_reservation)
-    )
+    __table_args__ = (*_indexes, {"schema": _schema}) if _schema else _indexes
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     reservation_id: Mapped[uuid.UUID] = mapped_column(
@@ -69,10 +77,18 @@ class VlanAssignment(Base):
     # not on the switch before HERD defined it. The release deletes the VLAN only from
     # these switches; a switch where the VLAN was already present, or where the driver
     # could not tell, is left as it is. Written only by record_allocation_defined (which
-    # only adds) and trim_allocation_definitions (which removes what a release deleted).
+    # only adds), settle_deletes (which removes what a pass deleted), and the start of a delete
+    # (which lists its switch).
     # An allocation made before the column existed has it empty, so its VLAN is never
     # deleted (migration 0024).
     created_switch_ids: Mapped[dict] = mapped_column(JSON, nullable=False, default=list)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="ACTIVE")
+    # On a RELEASED row: until when its number still counts as in use, because its VLAN is
+    # being deleted from a switch (WIRE-VLAN-14). Set by the release, renewed before each
+    # delete, and NULL again once the deletes are settled; a pass that is cut off leaves it to
+    # end by itself. NULL on an ACTIVE row.
+    number_held_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

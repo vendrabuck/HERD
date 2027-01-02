@@ -158,7 +158,16 @@ TRANSIENT_SITES = {
     "fabric": (
         lambda c: fetch_fabric_id(A),
         200,
-        [{}, {"fabric_id": None}, {"fabric_id": MARKER}, {"fabric_id": int("1" * 32)}],
+        [
+            {},
+            {"fabric_id": None},
+            {"fabric_id": MARKER},
+            {"fabric_id": int("1" * 32)},
+            {"fabric_id": A, "device_ids": None},
+            {"fabric_id": A, "device_ids": {B: B}},
+            {"fabric_id": A, "device_ids": [B, MARKER]},
+            {"fabric_id": A, "device_ids": [B, None]},
+        ],
     ),
     "verify_event": (
         _verify,

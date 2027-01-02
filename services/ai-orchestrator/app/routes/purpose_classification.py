@@ -21,6 +21,11 @@ different problem with the same status code; the reservations-service
 caller distinguishes the two by this marker rather than by status code
 alone, so a bad token is never misread as the feature being off.
 
+Issue #2648: every 429, 502, and 503 of the internal route carries `reason`, a
+word of `herd_common.purpose_refusal.PurposeRefusal`, beside its `detail`: the
+status alone cannot say whether the answer for this reservation was unusable or
+nothing could be asked.
+
 One forced classify_purpose tool call per request, through the LLMProvider
 abstraction (app/services/purpose_classifier.py). A signal-fetch failure
 (inventory, cabling, or the transcript read) never fails the request: see
@@ -33,8 +38,10 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi.responses import JSONResponse
 from herd_common.auth import make_auth_dependencies
 from herd_common.internal_auth import internal_token_matches
+from herd_common.purpose_refusal import PurposeRefusal
 from herd_common.read_transaction import end_read_transaction
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -50,6 +57,7 @@ from app.services import purpose_signals, usage_repo
 from app.services.ai_client import (
     AI_NOT_CONFIGURED_DETAIL,
     AI_PROVIDER_UNREACHABLE_DETAIL,
+    AICallTimeoutError,
     AIClient,
     AIError,
     AIProviderUnavailableError,
@@ -107,13 +115,55 @@ def _check_internal_token(x_internal_token: str) -> None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid internal token")
 
 
+class PurposeRefused(HTTPException):
+    """No classification, and the fixed word that says why. Every refusal of the gate and of
+    the classification itself is one, so none can go out without its word. Raised out of a
+    route it answers as any HTTPException does; the internal route adds the word."""
+
+    def __init__(self, status_code: int, detail: object, reason: PurposeRefusal) -> None:
+        super().__init__(status_code, detail)
+        self.reason = reason
+
+
+# The statuses with which a provider refuses a request for what is in it: malformed or too long
+# for the model (400, 422), too large (413). No other status is about the request: a wrong key
+# is 401 or 403, an unknown model 404, the rate limit 429, and an outage 5xx.
+_REQUEST_REFUSED_STATUSES = frozenset({400, 413, 422})
+
+
+def _reason_of_failure(error: AIError) -> PurposeRefusal:
+    """Whose failure this is. An error that carries a `usage` had a request answered, in this
+    attempt or the one before, so the tokens are spent and the failure is the ask's own, even
+    when what ended it was the provider; one without is the provider's, and of those the
+    refusal of the request itself has its own word, since it can be the reservation's."""
+    if isinstance(error, AIReplyCutError):
+        return PurposeRefusal.ANSWER_CUT
+    if error.usage is not None:
+        return PurposeRefusal.ANSWER_UNUSABLE
+    if isinstance(error, AICallTimeoutError):
+        return PurposeRefusal.MODEL_TIMEOUT
+    if isinstance(error, AIProviderUnavailableError):
+        return PurposeRefusal.PROVIDER_UNREACHABLE
+    # The provider's own error, which the AIClient chains (the SDKs' have a `status_code`).
+    if getattr(error.__cause__, "status_code", None) in _REQUEST_REFUSED_STATUSES:
+        return PurposeRefusal.REQUEST_REFUSED
+    return PurposeRefusal.PROVIDER_ERROR
+
+
 async def _gate_before_gather(db: AsyncSession, user_id: uuid.UUID) -> None:
     """Provider-configured (503) then quota (429), evaluated before any
     signal fetch is issued (issue #709). Every sibling AI route gates in this
     order before doing work; the gather is this route's work."""
     if not ai_is_configured():
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, AI_NOT_CONFIGURED_DETAIL)
-    await usage_repo.enforce_quota(db, user_id)
+        raise PurposeRefused(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            AI_NOT_CONFIGURED_DETAIL,
+            PurposeRefusal.NOT_CONFIGURED,
+        )
+    try:
+        await usage_repo.enforce_quota(db, user_id)
+    except HTTPException as over:
+        raise PurposeRefused(over.status_code, over.detail, PurposeRefusal.OWNER_QUOTA) from None
 
 
 async def _run_classification(
@@ -134,12 +184,16 @@ async def _run_classification(
     except PurposeClassifierError as e:
         # Issue #1034 on every failure branch: meter what the attempts spent.
         await usage_repo.record_failed_usage(db, user_id, usage_repo.usage_of(e))
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(e)) from e
+        raise PurposeRefused(
+            status.HTTP_502_BAD_GATEWAY, str(e), PurposeRefusal.ANSWER_UNUSABLE
+        ) from e
     except AIProviderUnavailableError as e:
         await usage_repo.record_failed_usage(db, user_id, usage_repo.usage_of(e))
         logger.warning("ai_purpose_classification_provider_unreachable: %s", e)
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE, AI_PROVIDER_UNREACHABLE_DETAIL
+        raise PurposeRefused(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            AI_PROVIDER_UNREACHABLE_DETAIL,
+            _reason_of_failure(e),
         ) from e
     except AIError as e:
         # Fixed detail (issue #713): the provider's status/body text is logged
@@ -147,9 +201,10 @@ async def _run_classification(
         logger.exception("ai_purpose_classification_failed")
         await usage_repo.record_failed_usage(db, user_id, usage_repo.usage_of(e))
         cut = isinstance(e, AIReplyCutError)
-        raise HTTPException(
+        raise PurposeRefused(
             status.HTTP_502_BAD_GATEWAY,
             AI_CLASSIFICATION_CUT_DETAIL if cut else AI_CLASSIFICATION_FAILED_DETAIL,
+            _reason_of_failure(e),
         ) from e
 
     await usage_repo.record_usage(db, user_id, usage, fallback_text=signals_block)
@@ -203,8 +258,20 @@ async def classify_purpose_internal(
     x_internal_token: str = Header(...),
     ai: AIClient = Depends(get_ai_client),
     db: AsyncSession = Depends(get_db),
-) -> PurposeClassification:
+) -> PurposeClassification | JSONResponse:
     _check_internal_token(x_internal_token)
+    try:
+        return await _classify_ended_reservation(body, ai, db)
+    except PurposeRefused as refused:
+        return JSONResponse(
+            status_code=refused.status_code,
+            content={"detail": refused.detail, "reason": refused.reason},
+        )
+
+
+async def _classify_ended_reservation(
+    body: InternalClassifyRequest, ai: AIClient, db: AsyncSession
+) -> PurposeClassification:
     await _gate_before_gather(db, body.user_id)
 
     signals_block, signals_used = await purpose_signals.gather_internal_signals(
