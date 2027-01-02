@@ -329,7 +329,7 @@ class Inventory:
         path, content = request.url.path, _uploaded(request)
         self.template_bodies.append((path, content))
         is_rehearsal = path == "/import/rehearsal"
-        rows = []
+        rows, planned = [], {}
         for index, row in enumerate(content["templates"] if is_rehearsal else content):
             answer = {"row": index, "identity": row["name"] or None, "action": "create"}
             if row["name"] in self.templates:
@@ -339,10 +339,12 @@ class Inventory:
                 token = request.headers["authorization"].split()[1]
                 claims = jwt.decode(token, options={"verify_signature": False})
                 self.store_template(row, uuid.UUID(claims["sub"]))
+            planned[row["name"]] = row if answer["action"] == "create" else None
             rows.append(answer)
         report = {"dry_run": is_rehearsal, "rows": rows}
         if is_rehearsal:
-            report = {"templates": report, "devices": {"dry_run": True, "rows": []}}
+            devices = self._device_rows(content["devices"], planned)
+            report = {"templates": report, "devices": {"dry_run": True, "rows": devices}}
         honest = httpx.Response(200, json=report)
         change = self.on_template_rehearsal if is_rehearsal else self.on_template_import
         end = change(content, honest) if change else honest
@@ -361,6 +363,12 @@ class Inventory:
         self.requests.append(request)
         if self.before_template:
             await self.before_template()
+        asked = request.url.path.rsplit("/", 1)[1]
+        for stored in self.templates.values():
+            if stored["id"] == asked:
+                return httpx.Response(200, json=stored)
+        if asked != TEMPLATE_ID:
+            return httpx.Response(404, json={"detail": "Template not found"})
         if isinstance(self.template, (httpx.Response, Exception)):
             return self._end(self.template)
         return httpx.Response(200, json=self.template)
@@ -384,30 +392,46 @@ class Inventory:
         person = jwt.decode(
             request.headers["authorization"].split()[1], options={"verify_signature": False}
         )["sub"]
-        taken, rows = set(self.devices), []
-        for index, item in enumerate(sent.items):
-            row = {"row": index, "identity": item["name"] or None, "action": "create"}
-            reason = self._refusal(item, taken)
-            if reason:
-                row |= {"action": "reject", "reason": reason}
-            else:
-                taken.add(item["name"])
-                if not sent.dry_run:
-                    self.store(item["name"], uuid.UUID(person))
-            rows.append(row)
+        rows = self._device_rows(sent.items, self.templates)
+        if not sent.dry_run:
+            for item, row in zip(sent.items, rows, strict=True):
+                if row["action"] == "create":
+                    on = self.templates.get(item["template_name"], {"id": TEMPLATE_ID})
+                    self.store(item["name"], uuid.UUID(person), template_id=on["id"])
+                    self.devices[item["name"]]["field_data"] = item["field_data"]
         honest = httpx.Response(200, json={"dry_run": sent.dry_run, "rows": rows})
         change = self.on_rehearsal if sent.dry_run else self.on_import
         end = change(sent, honest) if change else honest
         return self._end(await end if hasattr(end, "__await__") else end)
 
+    def _device_rows(
+        self, items: list[dict[str, Any]], templates: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """Each device judged by its name and then on its template: of `templates`, where None
+        is one refused in the same file, or else `SECTIONS`. A refused row leaves its name free."""
+        taken, rows = set(self.devices), []
+        for index, item in enumerate(items):
+            row = {"row": index, "identity": item["name"] or None, "action": "create"}
+            on = templates.get(item["template_name"], {"sections": SECTIONS})
+            reason = self._refusal(item, taken, on)
+            if reason:
+                row |= {"action": "reject", "reason": reason}
+            else:
+                taken.add(item["name"])
+            rows.append(row)
+        return rows
+
     @staticmethod
-    def _refusal(item: dict[str, Any], taken: set[str]) -> str | None:
+    def _refusal(item: dict[str, Any], taken: set[str], on: dict[str, Any] | None) -> str | None:
         if not item["name"]:
             return "missing required field: name"
         if item["name"] in taken:
             return f"Device with name '{item['name']}' already exists"
-        for key in ("ip", "password"):
-            if not item["field_data"].get(key):
+        if on is None:
+            return f"its template '{item['template_name']}' was refused in the same file"
+        for field_ in (f for section in on["sections"] for f in section["fields"]):
+            key, value = field_["key"], item["field_data"].get(field_["key"])
+            if field_.get("required") and not value and field_.get("default") is None:
                 return f"Required field missing: {key}"
         return None
 
@@ -469,6 +493,33 @@ class World:
         """A confirm that names the one template, with nothing typed."""
         body = {"passwords": {}, "writes": ONE_TEMPLATE, **body}
         return await self.confirm(plan, sent_headers, **body)
+
+    async def draft_on(self, plan: dict[str, Any], text: str | None = None, **body: Any):
+        """Devices from a text on the template the plan creates."""
+        text = text or "leaf-01 10.0.0.1\nleaf-02 10.0.0.2"
+        body = {"topology_type": "PHYSICAL", "text": text, **body}
+        return await self.client.post(
+            f"/admin/plans/{plan['id']}/devices", json=body, headers=headers()
+        )
+
+    async def plan_of_both(self, text: str | None = None, **changes: Any) -> dict[str, Any]:
+        """A plan that creates a template and, by default, two devices on it."""
+        resp = await self.draft_on(await self.template_plan(**changes), text)
+        assert resp.status_code == 201, resp.text
+        return resp.json()
+
+    async def confirm_all(
+        self, plan: dict[str, Any], sent_headers: dict | None = None, **body: Any
+    ):
+        """A confirm that names all a plan creates, with the one password typed."""
+        devices = plan["devices"] - plan["refused"]
+        writes = {"template": int("new_template" in plan), "devices": devices, "groups": 0}
+        return await self.confirm(plan, sent_headers, **{"writes": writes, **body})
+
+    async def again(self, plan: dict[str, Any], person: uuid.UUID = ADMIN):
+        return await self.client.post(
+            f"/admin/plans/{plan['id']}/again", headers=headers(person=person)
+        )
 
     async def confirm(self, plan: dict[str, Any], sent_headers: dict | None = None, **body: Any):
         body = {"fingerprint": plan["fingerprint"], "passwords": {"password": TYPED}, **body}

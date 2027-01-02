@@ -255,6 +255,11 @@ def changed_names(rows: Sequence[Mapping[str, Any]], results: Results) -> list[s
     ]
 
 
+def named(names: list[str]) -> str:
+    rest = f" and {len(names) - 5} more" if len(names) > 5 else ""
+    return f"{', '.join(names[:5])}{rest}"
+
+
 # --- Settling a row that is not known --------------------------------------------------
 
 

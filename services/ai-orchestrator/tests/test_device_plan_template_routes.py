@@ -11,6 +11,7 @@ import asyncio
 import json
 import time
 import uuid
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -25,7 +26,6 @@ from app.schemas.device_plan_template import READ_BY_EVERYONE_TEXT
 from app.services import device_plan_flow as flow
 from app.services import device_plan_inventory as inventory
 from app.services import device_plan_store as store
-from app.services.device_plan import fingerprint
 from app.services.device_plan_results import (
     DATABASE_UNAVAILABLE_REASON,
     HELD_UP_TEXT,
@@ -54,12 +54,14 @@ from tests._plan_world import (
     ONE_TEMPLATE,
     OTHER_ADMIN,
     TEMPLATE_ID,
+    device,
     driver,
     given_field,
     given_template,
     headers,
     let_time_pass,
     make_world,
+    outcomes,
 )
 
 HIDDEN = "never-show-7c1d"
@@ -381,6 +383,9 @@ async def test_a_plan_of_devices_alone_needs_no_counts(world, writes, is_taken):
         (None, "driver_changed"),
         (driver(name="eos-ssh "), "driver_changed"),
         (driver(name="EOS-SSH"), "driver_changed"),
+        # It has the name still, and no device of it can be created any more.
+        (driver(connection_type="Hypervisor"), "driver_changed"),
+        (driver(connection_type="L3"), None),
         (httpx.Response(500), "inventory_unreachable"),
         (driver(description="new words"), None),
     ],
@@ -449,8 +454,8 @@ def _as_it_is(_world):
 
 SETTLED = {
     # How the import was answered, what inventory holds when the name is read: what is said of
-    # the template, and what of a device that waits for it.
-    "created": (None, _as_it_is, ("created", None), NOT_REACHED_TEXT),
+    # the template, and what of a device that waits for it, None where it is sent.
+    "created": (None, _as_it_is, ("created", None), None),
     "created, then changed": (
         None,
         _changed(vendor="Juniper", modified_by=str(OTHER_ADMIN)),
@@ -485,7 +490,7 @@ SETTLED = {
         _answers("reject", DATABASE_UNAVAILABLE_REASON),
         _as_it_is,
         ("created", None),
-        NOT_REACHED_TEXT,
+        None,
     ),
     "lost, nothing stored": (
         _lost,
@@ -493,7 +498,7 @@ SETTLED = {
         ("not_known", LOST_TEMPLATE_TEXT),
         TEMPLATE_NOT_KNOWN_TEXT,
     ),
-    "lost, stored": (_lost, _as_it_is, ("created", None), NOT_REACHED_TEXT),
+    "lost, stored": (_lost, _as_it_is, ("created", None), None),
     "lost, another person's": (
         _lost,
         _changed(created_by=str(OTHER_ADMIN)),
@@ -533,28 +538,17 @@ SETTLED = {
 }
 
 
-async def _given_rows(plan: dict) -> dict:
-    """The plan with three rows, one of them refused, as a plan of a template with devices on it
-    will hold them, and the fingerprint that goes with them."""
-    rows = [
-        {
-            "number": number,
-            "name": f"leaf-{number}",
-            "values": {"ip": f"10.0.0.{number}"},
-            "waits_for": [],
-            "marks": {"name": [], "values": {}, "from_template": [], "missing": []},
-            "refused": "its name is taken" if number == 2 else None,
-        }
-        for number in (1, 2, 3)
-    ]
-    async with AsyncSessionLocal() as db:
-        query = select(DevicePlan).where(DevicePlan.id == uuid.UUID(plan["id"]))
-        stored = (await db.execute(query)).scalar_one()
-        stored.rows, stored.device_count, stored.refused_count = rows, 3, 1
-        stored.topology_type = "PHYSICAL"
-        stored.fingerprint = fingerprint(flow.content_of(stored))
-        await db.commit()
-        return {**plan, "fingerprint": stored.fingerprint}
+LEAF_TAKEN = "Device with name 'leaf-2' already exists"
+
+
+async def _with_devices(world) -> dict:
+    """A plan of the template with three devices on it, the second of them refused."""
+    world.inventory.store("leaf-2", OTHER_ADMIN)
+    names = [f"leaf-{number}" for number in (1, 2, 3)]
+    world.model.answer = {"devices": [device(name, ip="10.0.0.1") for name in names]}
+    plan = await world.plan_of_both()
+    assert (plan["devices"], plan["refused"]) == (3, 1)
+    return plan
 
 
 @pytest.mark.parametrize("has_rows", [False, True])
@@ -562,40 +556,41 @@ async def _given_rows(plan: dict) -> dict:
 async def test_each_end_of_a_template_is_said_truly_and_every_row_has_a_result(
     world, answer, then, said, of_a_device, has_rows
 ):
-    plan = await world.template_plan()
-    if has_rows:
-        plan = await _given_rows(plan)
+    plan = await (_with_devices(world) if has_rows else world.template_plan())
+    typed = {"password": "typed"} if has_rows else {}
 
     def import_it(row, honest):
         then(world)
         return answer(row, honest) if answer else honest
 
     world.inventory.on_template_import = import_it
-    writes = {**ONE_TEMPLATE, "devices": 2 if has_rows else 0}
-    resp = await world.confirm_template(plan, writes=writes)
+    resp = await world.confirm_all(plan, passwords=typed)
     assert resp.status_code == 200, resp.text
     done = resp.json()
     assert _end(done) == ("done", *said) and done["finished_at"]
-    assert len(world.inventory.template_writes) == 1 and not world.inventory.writes
+    goes_on = has_rows and of_a_device is None
+    assert len(world.inventory.template_writes) == 1
+    assert len(world.inventory.writes) == int(goes_on)
     is_found = said[0] == "created" and said[1] != TEMPLATE_GONE_TEXT
     stored_id = world.inventory.templates[NAME]["id"] if is_found else None
     assert done["new_template"]["template_id"] == stored_id
-    expected = [(1, of_a_device), (2, "its name is taken"), (3, of_a_device)] if has_rows else []
-    assert [(r["number"], r["reason"]) for r in done["rows"]] == expected
-    assert all(row["result"] == "not_tried" for row in done["rows"])
-    assert done["outcomes"] == ({"not_tried": 3} if has_rows else {})
+    of_sent = ("created", None) if goes_on else ("not_tried", of_a_device)
+    expected = [of_sent, ("not_tried", LEAF_TAKEN), of_sent] if has_rows else []
+    assert outcomes(done) == expected
+    assert done["outcomes"] == Counter(result for result, _ in expected)
     is_loud = said[0] == "changed_existing"
     assert (NAME in (done["problem"] or "")) == is_loud
 
     # Every later reader is told the same, and nothing is sent again.
     readers = [await world.get(plan), await world.get(plan, OTHER_ADMIN)]
-    readers.append(await world.confirm_template(plan, writes=writes))
+    readers.append(await world.confirm_all(plan, passwords=typed))
     for read in readers:
         assert read.status_code == 200 and {**read.json(), "mine": True} == done
     listed = await _listed(world, plan)
     assert (listed["state"], listed["outcomes"]) == ("done", done["outcomes"])
     assert listed["creates_template"] is True and "new_template" not in listed
     assert len(world.inventory.template_writes) == 1
+    assert len(world.inventory.writes) == int(goes_on)
 
 
 async def test_a_template_not_known_is_looked_for_at_each_opening_and_never_sent_again(world):
@@ -624,10 +619,9 @@ async def test_a_template_not_known_is_looked_for_at_each_opening_and_never_sent
 async def test_a_created_template_that_cannot_be_read_back_is_read_at_the_next_opening(
     world, answer
 ):
-    plan = await _given_rows(await world.template_plan())
+    plan = await _with_devices(world)
     world.inventory.on_templates = lambda *_: answer
-    writes = {**ONE_TEMPLATE, "devices": 2}
-    done = (await world.confirm_template(plan, writes=writes)).json()
+    done = (await world.confirm_all(plan)).json()
     assert _end(done) == ("done", "created", TEMPLATE_UNREAD_TEXT)
     assert done["new_template"]["template_id"] is None
     assert [row["reason"] for row in done["rows"]][::2] == [TEMPLATE_NOT_AS_REVIEWED_TEXT] * 2
@@ -635,7 +629,8 @@ async def test_a_created_template_that_cannot_be_read_back_is_read_at_the_next_o
     read = (await world.get(plan)).json()
     assert _end(read) == ("done", "created", None)
     assert read["new_template"]["template_id"] == world.inventory.templates[NAME]["id"]
-    assert read["rows"] == done["rows"]
+    # It is as it was reviewed, and still no device is sent by a reader.
+    assert read["rows"] == done["rows"] and not world.inventory.writes
 
 
 async def test_a_failure_of_the_database_is_the_reason_until_the_name_is_read(world):
@@ -706,14 +701,15 @@ def _stop_before_the_read_back(patch, _world):
 
 
 def _stop_after_the_read_back(patch, _world):
-    store_results = store.store_results
+    store_results, stored = store.store_results, []
 
-    async def last_one_is_lost(*args, steps_follow=False, **kwargs):
-        if not steps_follow:
+    async def second_one_is_lost(*args, **kwargs):
+        if stored:
             raise Stopped
-        return await store_results(*args, steps_follow=True, **kwargs)
+        stored.append(await store_results(*args, **kwargs))
+        return stored[0]
 
-    patch.setattr(store, "store_results", last_one_is_lost)
+    patch.setattr(store, "store_results", second_one_is_lost)
 
 
 # Where the process stops: whether inventory got the request, and the words of the template and
@@ -732,29 +728,29 @@ STOPS = {
         ("created", None),
     ),
     "after its end is stored, before the read": (_stop_before_the_read_back, 1, ("created", None)),
-    "after the read": (_stop_after_the_read_back, 1, ("created", None)),
+    "after the read, before its id is stored": (_stop_after_the_read_back, 1, ("created", None)),
 }
 
 
 @pytest.mark.parametrize("first", ["the list", "a reader"])
 @pytest.mark.parametrize("how, writes, said", STOPS.values(), ids=STOPS)
 async def test_a_confirm_that_stopped_says_what_inventory_holds(world, how, writes, said, first):
-    plan = await _given_rows(await world.template_plan())
-    counts = {**ONE_TEMPLATE, "devices": 2}
+    plan = await _with_devices(world)
     with pytest.MonkeyPatch.context() as patch, pytest.raises(Stopped):
         how(patch, world)
-        await world.confirm_template(plan, writes=counts)
+        await world.confirm_all(plan)
     world.inventory.on_template_import = None
     assert len(world.inventory.template_writes) == writes
     if said is None:
         assert (await world.get(plan)).json()["state"] == "open"
-        done = (await world.confirm_template(plan, writes=counts)).json()
+        done = (await world.confirm_all(plan)).json()
         assert _end(done) == ("done", "created", None)
+        assert done["outcomes"] == {"created": 2, "not_tried": 1}
         return
 
     async def every_reader() -> list[dict]:
         answers = [await world.get(plan), await world.get(plan, OTHER_ADMIN)]
-        answers.append(await world.confirm_template(plan, writes=counts))
+        answers.append(await world.confirm_all(plan))
         assert [resp.status_code for resp in answers] == [200] * 3
         return [{**resp.json(), "mine": None} for resp in answers]
 
@@ -770,8 +766,9 @@ async def test_a_confirm_that_stopped_says_what_inventory_holds(world, how, writ
     assert _end(read) == ("done", *said)
     # The first reader that opens it says when it was done, and each row why it was not tried.
     assert read["finished_at"] and all(other == read for other in others)
-    reasons = [NOT_REACHED_TEXT, "its name is taken", NOT_REACHED_TEXT]
-    assert [(r["result"], r["reason"]) for r in read["rows"]] == [("not_tried", r) for r in reasons]
+    reasons = [NOT_REACHED_TEXT, LEAF_TAKEN, NOT_REACHED_TEXT]
+    assert outcomes(read) == [("not_tried", reason) for reason in reasons]
+    assert not world.inventory.writes
     holds = NAME in world.inventory.templates
     assert holds == (said[0] == "created") and len(world.inventory.template_writes) == writes
     assert (await _listed(world, plan))["finished_at"] == read["finished_at"]
@@ -780,12 +777,11 @@ async def test_a_confirm_that_stopped_says_what_inventory_holds(world, how, writ
 @pytest.mark.parametrize("first", ["the list", "a reader"])
 async def test_a_stopped_plan_with_nothing_left_to_learn_still_says_when_it_was_done(world, first):
     """Its template was refused, so no row and no template is looked for."""
-    plan = await _given_rows(await world.template_plan())
+    plan = await _with_devices(world)
     world.inventory.on_template_import = _answers("reject", TAKEN)
-    counts = {**ONE_TEMPLATE, "devices": 2}
     with pytest.MonkeyPatch.context() as patch, pytest.raises(Stopped):
         _stop_before_the_read_back(patch, world)
-        await world.confirm_template(plan, writes=counts)
+        await world.confirm_all(plan)
     await let_time_pass(AsyncSessionLocal, plan, PAST_THE_STEP)
     asked = len(world.inventory.requests)
     if first == "the list":
@@ -876,13 +872,7 @@ async def test_the_other_routes_answer_a_plan_without_devices_on_purpose(world, 
     assert _refusal(refine) == (409, "plan_has_no_devices") and not world.model.calls
     again = await world.client.post(f"/admin/plans/{plan['id']}/again", headers=headers())
     assert _refusal(again) == (409, "nothing_left" if is_done else "plan_not_finished")
-    # A table still needs a stored template, and no plan stands in its place.
-    for path in ("/table", "/table/columns"):
-        form = {"plan_id": plan["id"], "topology_type": "PHYSICAL", "header_line": "1"}
-        table = await world.client.post(
-            f"/admin/plans{path}", data=form, files={"file": b"name\na"}, headers=headers()
-        )
-        assert table.status_code == 422 and "template_id" in table.text
+    assert is_done == ("To try the template again, plan it again." in again.text)
     assert len(world.inventory.requests) == asked and await _count() == 1
     listed = await _listed(world, plan)
     parts = ("id", "state", "template_name", "creates_template", "topology_type", "devices")

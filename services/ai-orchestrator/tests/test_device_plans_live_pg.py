@@ -3,9 +3,9 @@ is written once however many confirm it at the same moment, a reader that settle
 the confirm that wrote it can end in either order, a stored plan reads back exactly as it was
 shown, and no pooled connection is held while the model or inventory is waited for. The mark
 of a step and a reader's close of the plan exclude each other, in both orders and at the same
-moment. The same holds for a plan of 500 rows from a table and for one that creates a template,
-and the migrations that made room for tables, for steps, and for templates leave the plans
-stored before them as they were.
+moment. The same holds for a plan of 500 rows from a table, for one that creates a template, and
+for one that creates a template and devices on it, and the migrations that made room for tables,
+for steps, and for templates leave the plans stored before them as they were.
 
 SQLite, which the unit suites run on, has no row lock and no pool to show these with. The
 routes run as they are, each request with a session of its own from a small pool, in a
@@ -41,6 +41,7 @@ from app.services.device_plan_results import (
     DATABASE_UNAVAILABLE_REASON,
     LOST_ANSWER_TEXT,
     NOT_LOOKED_UP_TEXT,
+    NOT_REACHED_TEXT,
 )
 from app.services.device_plan_steps import DEVICES, TEMPLATE, Step, read_steps, stored_steps
 from app.services.device_plan_template_ends import LOST_TEMPLATE_TEXT, TEMPLATE_UNREAD_TEXT
@@ -62,7 +63,7 @@ from tests._plan_world import (
     make_world,
     outcomes,
 )
-from tests._tables import form, mapped
+from tests._tables import columns_form, form, mapped
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -883,8 +884,13 @@ async def test_plans_stored_before_a_plan_could_create_a_template_stay_as_they_w
             elif state in ("lost", "done"):
                 world.inventory.on_import = lose if state == "lost" else None
                 assert (await world.confirm(plan)).status_code == 200
+    world.model.answer = {"devices": [device("planned", ip="10.0.0.1")]}
     templates = [await world.template_plan(name=f"T{n}") for n in range(2)]
-    assert (await world.confirm_template(templates[1])).status_code == 200
+    templates += [await world.plan_of_both(name=f"T{n}") for n in (2, 3)]
+    confirmed = templates[1::2]
+    for plan in confirmed:
+        typed = {"password": TYPED} if plan["rows"] else {}
+        assert (await world.confirm_all(plan, passwords=typed)).status_code == 200
 
     async def kept() -> dict:
         async with world.factory() as db:
@@ -894,16 +900,22 @@ async def test_plans_stored_before_a_plan_could_create_a_template_stay_as_they_w
             )
             return {row.id: tuple(row) for row in await db.execute(query)}
 
-    gone = {uuid.UUID(plan["id"]) for plan in templates}
+    async with world.factory() as db:
+        query = select(DevicePlan.id).where(DevicePlan.new_template.is_not(None))
+        gone = set((await db.execute(query)).scalars())
+    # The plans of both, and the ones their templates were planned in.
+    assert gone > {uuid.UUID(plan["id"]) for plan in templates} and len(gone) == 6
     before = {key: row for key, row in (await kept()).items() if key not in gone}
     migration = _migration("device_plans_create_a_template")
     everything = await kept()
-    with pytest.raises(RuntimeError, match=r"^1 confirmed plan\(s\) in device_plans"):
+    with pytest.raises(RuntimeError, match=r"^2 confirmed plan\(s\) in device_plans"):
         await _run(world, migration.downgrade)
     assert await kept() == everything
-    assert (await world.get(templates[1])).json()["new_template"]["result"] == "created"
+    for plan in confirmed:
+        assert (await world.get(plan)).json()["new_template"]["result"] == "created"
     async with world.factory() as db:
-        await db.execute(delete(DevicePlan).where(DevicePlan.id == uuid.UUID(templates[1]["id"])))
+        ids = [uuid.UUID(plan["id"]) for plan in confirmed]
+        await db.execute(delete(DevicePlan).where(DevicePlan.id.in_(ids)))
         await db.commit()
     for step in (migration.downgrade, migration.upgrade) * 2:
         await _run(world, step)
@@ -1040,3 +1052,184 @@ async def test_a_template_of_every_kind_of_value_reads_back_as_it_was_shown(worl
     plan = await world.template_plan(sections=[{"name": "A", "fields": fields}])
     assert (await world.get(plan)).json() == plan
     assert _template_end((await world.confirm_template(plan)).json()) == ("done", "created", None)
+
+
+# --- A plan that creates a template and devices on it (issue #2622) ----------------------------
+
+
+async def _plan_of_both(world, mark: str) -> dict:
+    """A template and two devices on it, whose names nobody else uses."""
+    names = [f"{mark}-{n}" for n in "ab"]
+    world.model.answer = {"devices": [device(name, ip="10.0.0.1") for name in names]}
+    return await world.plan_of_both(mark, name=f"T {mark}")
+
+
+def _sent(world) -> tuple[int, int]:
+    return len(world.inventory.template_writes), len(world.inventory.writes)
+
+
+async def test_two_confirms_of_both_at_the_same_moment_send_each_request_once(world):
+    async def slowly(_row, honest):
+        await asyncio.sleep(0.001)
+        return honest
+
+    world.inventory.on_template_import = world.inventory.on_import = slowly
+    for number in range(ROUNDS):
+        plan = await _plan_of_both(world, f"r{number}")
+        answers = await asyncio.gather(*(world.confirm_all(plan) for _ in range(2)))
+        assert [resp.status_code for resp in answers] == [200, 200]
+        assert {resp.json()["state"] for resp in answers} <= {"confirmed", "done"}
+        assert _sent(world) == (number + 1, number + 1)
+        final = (await world.get(plan)).json()
+        assert _template_end(final) == ("done", "created", None)
+        assert outcomes(final) == [CREATED, CREATED]
+
+
+async def test_the_record_names_each_step_of_both_when_its_request_arrives(world):
+    """Read on a second connection, so it is committed. With the devices' step the id of the
+    template they go on is on record."""
+    plan, seen = await _plan_of_both(world, "x"), []
+
+    async def look(_row, honest):
+        row = await _plan_row(world, plan)
+        steps = read_steps(row.steps)
+        ids = [step.end and dict(step.end.ids) for step in steps.values()]
+        seen.append((row.state, row.confirmed_by, row.confirmed_by_name, list(steps), ids))
+        assert steps[TEMPLATE].sent_at == row.confirmed_at
+        assert sorted(s.sent_at for s in steps.values()) == [s.sent_at for s in steps.values()]
+        return honest
+
+    world.inventory.on_template_import = world.inventory.on_import = look
+    done = (await world.confirm_all(plan)).json()
+    made = {"template": done["new_template"]["template_id"]}
+    who = ("confirmed", ADMIN, "ada")
+    assert seen == [(*who, [TEMPLATE], [None]), (*who, [TEMPLATE, DEVICES], [made, None])]
+
+
+@pytest.mark.parametrize("by", ["a text", "a table", "a table the model maps"])
+async def test_no_connection_is_held_while_devices_go_on_a_planned_template(world, monkeypatch, by):
+    """In each wait of the draft, the refinement, the confirm, its settling, and the rest."""
+    monkeypatch.setattr(settings, "ai_daily_token_quota", 10**9)
+    held: dict[str, set[int]] = {}
+
+    def seen(what, answer=None):
+        def look(*args):
+            held.setdefault(what, set()).add(world.held())
+            return answer or (args[1] if len(args) == 2 else None)
+
+        return look
+
+    async def during():
+        seen("model")()
+
+    async def on_a_thread(func, *args):
+        seen("thread")()
+        return func(*args)
+
+    monkeypatch.setattr(device_plan_table_flow, "run_bulk_work", on_a_thread)
+    world.model.during = during
+    world.inventory.on_template_rehearsal = seen("check")
+    world.inventory.on_template_import = seen("template")
+    world.inventory.on_import = seen("devices", httpx.ReadTimeout("slow"))
+    world.inventory.on_templates = seen("read back")
+    world.inventory.on_list = world.inventory.on_search = seen("search", httpx.Response(500))
+    # The third row is refused by the rehearsal, so there is a rest to plan again.
+    base = await world.template_plan()
+    if by == "a text":
+        rows = [device("a", ip="1"), device("b", ip="2"), device("c")]
+        world.model.answer = {"devices": rows}
+        plan = (await world.draft_on(base)).json()
+        path = f"/admin/plans/{plan['id']}/refine"
+        refined = await world.client.post(path, json={"remark": "x"}, headers=headers())
+        assert refined.status_code == 201
+    else:
+        world.model.answer = {**mapped(1, ip=2), "explanation": "x"}
+        mapping = mapped(1, ip=2) if by == "a table" else None
+        parts = {"plan_id": base["id"], "header_line": "1", "mapping": mapping}
+        table = "name,ip\na,1\nb,2\nc,\n"
+        shown = columns_form(table, plan_id=base["id"])
+        columns = await world.client.post("/admin/plans/table/columns", **shown)
+        assert columns.json()["rows"] == 3
+        made = await world.client.post("/admin/plans/table", **form(table, **parts))
+        plan = made.json()
+    assert (plan["devices"], plan["refused"]) == (3, 1)
+    done = (await world.confirm_all(plan)).json()
+    assert done["outcomes"] == {"not_known": 2, "not_tried": 1}
+    assert (await world.get(plan)).json()["outcomes"] == done["outcomes"]
+    assert (await world.again(plan)).status_code == 201
+    waits = {"check", "template", "read back", "devices", "search"}
+    waits |= {"model"} if by != "a table" else set()
+    waits |= {"thread"} if by != "a text" else set()
+    assert held == {what: {0} for what in waits}
+
+
+async def test_many_drafts_on_planned_templates_leave_the_pool_to_others(world, monkeypatch):
+    monkeypatch.setattr(settings, "ai_daily_token_quota", 10**9)
+    bases = [await world.template_plan(name=f"T{n}") for n in range(20)]
+    everyone_asked, let_go = asyncio.Event(), asyncio.Event()
+
+    async def wait():
+        if len(world.model.calls) == len(bases):
+            everyone_asked.set()
+        await let_go.wait()
+
+    world.model.during = wait
+    drafts = [asyncio.create_task(world.draft_on(base)) for base in bases]
+    await asyncio.wait_for(everyone_asked.wait(), 30)
+    quota = await asyncio.wait_for(world.client.get("/quota", headers=headers()), 5)
+    assert quota.status_code == 200
+    let_go.set()
+    assert {resp.status_code for resp in await asyncio.gather(*drafts)} == {201}
+
+
+async def test_a_reader_beside_the_second_mark_of_a_confirm_excludes_it_or_waits(world):
+    """The template took all of its time, and a reader comes by just as the confirm goes on to
+    the devices. Either they are sent and the reader sees a plan that is being written, or the
+    reader closes it and they are never sent: what it was told stays true."""
+    sent_won, ahead = 0, 0.0
+    mark = store.mark_step
+    for number in range(ROUNDS):
+        plan, early = await _plan_of_both(world, f"m{number}"), []
+
+        async def after(seconds, work):
+            await asyncio.sleep(seconds)
+            return await work
+
+        async def beside_a_reader(*args, **kwargs):
+            await let_time_pass(world.factory, plan, PAST_THE_TEMPLATES_STEP)
+            reading = after(max(-ahead, 0), world.get(plan, OTHER_ADMIN))
+            deadline, read = await asyncio.gather(
+                after(max(ahead, 0), mark(*args, **kwargs)), reading
+            )
+            early.append(read.json())
+            return deadline
+
+        writes = len(world.inventory.writes)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(store, "mark_step", beside_a_reader)
+            done = (await world.confirm_all(plan)).json()
+        was_sent = len(world.inventory.writes) - writes
+        expected = [CREATED] * 2 if was_sent else [("not_tried", NOT_REACHED_TEXT)] * 2
+        assert was_sent in (0, 1) and outcomes(done) == expected
+        [read] = early
+        assert read["state"] == ("confirmed" if was_sent else "done")
+        assert was_sent or {**read, "mine": True} == done
+        assert (await world.get(plan)).json() == done
+        assert _template_end(done) == ("done", "created", None) and done["finished_at"]
+        sent_won += was_sent
+        ahead += 0.0005 if was_sent else -0.0005
+    assert len(world.inventory.template_writes) == ROUNDS
+    assert 0 < sent_won < ROUNDS, "both have to win sometimes for this to prove anything"
+
+
+@pytest.mark.parametrize("rows", [2, 500])
+async def test_a_plan_of_both_reads_back_exactly_as_it_was_shown(world, rows):
+    base = await world.template_plan()
+    lines = "".join(f"t-{n:03},10.0.{n // 250}.{n % 250}\n" for n in range(rows))
+    parts = {"plan_id": base["id"], "header_line": "1", "mapping": mapped(1, ip=2)}
+    made = await world.client.post("/admin/plans/table", **form(f"name,ip\n{lines}", **parts))
+    plan = made.json()
+    assert plan["devices"] == rows and (await world.get(plan)).json() == plan
+    done = (await world.confirm_all(plan)).json()
+    assert done["outcomes"] == {"created": rows} and done["fingerprint"] == plan["fingerprint"]
+    assert _stored_rows(done) == _stored_rows(plan) and _sent(world) == (1, 1)

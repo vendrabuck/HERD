@@ -68,24 +68,30 @@ async def _read_one(
             resp = await client.get(_url(path), headers=_headers(token))
         if resp.status_code == 404:
             return None
-        if resp.status_code in (401, 403):
-            raise PlanRefused(
-                resp.status_code,
-                "inventory_refused",
-                f"The inventory refused to show the {what}: {refusal_reason(resp)}",
-            )
         resp.raise_for_status()
         found = read_json_body(resp, expect=dict)
         if not all(isinstance(found.get(key), str) for key in texts):
             raise UpstreamBodyUnusable(WRONG_FIELD)
     except (httpx.HTTPError, UpstreamBodyUnusable) as exc:
-        _log_failure(f"{what}_read", exc)
-        raise PlanRefused(
-            503,
-            "inventory_unreachable",
-            f"The {what} could not be read from the inventory. Nothing was created. Try again.",
-        ) from exc
+        raise not_read(what, exc) from exc
     return found
+
+
+def not_read(what: str, exc: Exception) -> PlanRefused:
+    """`what` could not be read, as the refusal of a plan."""
+    resp = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
+    if resp is not None and resp.status_code in (401, 403):
+        return PlanRefused(
+            resp.status_code,
+            "inventory_refused",
+            f"The inventory refused to show the {what}: {refusal_reason(resp)}",
+        )
+    _log_failure(f"{what}_read", exc)
+    return PlanRefused(
+        503,
+        "inventory_unreachable",
+        f"The {what} could not be read from the inventory. Nothing was created. Try again.",
+    )
 
 
 async def read_template(token: str, template_id: uuid.UUID) -> dict[str, Any] | None:

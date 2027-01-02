@@ -37,9 +37,11 @@ def written(cells: list[str], separator: str, quote_all: bool = False) -> str:
 
 
 def form(text: str | bytes, **parts: Any) -> dict[str, Any]:
-    """The arguments of a request that sends the table."""
+    """The arguments of a request that sends the table, for the stored template unless a
+    `plan_id` names the plan that creates one."""
     raw = text.encode() if isinstance(text, str) else text
-    data = {"template_id": TEMPLATE_ID, "topology_type": "PHYSICAL"}
+    data = {} if "plan_id" in parts else {"template_id": TEMPLATE_ID}
+    data |= {"topology_type": "PHYSICAL"}
     data |= {
         key: json.dumps(part) if key in ("mapping", "fill") and not isinstance(part, str) else part
         for key, part in parts.items()
